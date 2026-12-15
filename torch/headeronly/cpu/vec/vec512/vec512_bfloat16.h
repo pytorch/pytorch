@@ -3,9 +3,10 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_float.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/irange.h>
 
 #include <limits>
 
@@ -156,11 +157,11 @@ template <
     typename std::enable_if_t<is_reduced_floating_point_v<T>, int> = 0>
 inline void cvt_to_fp32(const __m256i& a, __m512& o);
 template <>
-inline void cvt_to_fp32<BFloat16>(const __m256i& a, __m512& o) {
+inline void cvt_to_fp32<torch::headeronly::BFloat16>(const __m256i& a, __m512& o) {
   cvtbf16_fp32(a, o);
 }
 template <>
-inline void cvt_to_fp32<Half>(const __m256i& a, __m512& o) {
+inline void cvt_to_fp32<torch::headeronly::Half>(const __m256i& a, __m512& o) {
   cvtfp16_fp32(a, o);
 }
 
@@ -169,11 +170,11 @@ template <
     typename std::enable_if_t<is_reduced_floating_point_v<T>, int> = 0>
 inline void cvt_to_fp32(const __m512i& a, __m512& o1, __m512& o2);
 template <>
-inline void cvt_to_fp32<BFloat16>(const __m512i& a, __m512& o1, __m512& o2) {
+inline void cvt_to_fp32<torch::headeronly::BFloat16>(const __m512i& a, __m512& o1, __m512& o2) {
   cvtbf16_fp32(a, o1, o2);
 }
 template <>
-inline void cvt_to_fp32<Half>(const __m512i& a, __m512& o1, __m512& o2) {
+inline void cvt_to_fp32<torch::headeronly::Half>(const __m512i& a, __m512& o1, __m512& o2) {
   cvtfp16_fp32(a, o1, o2);
 }
 
@@ -183,21 +184,21 @@ template <
     typename std::enable_if_t<is_reduced_floating_point_v<T>, int> = 0>
 inline __m512i cvt_from_fp32(const __m512& a, const __m512& b);
 template <>
-inline __m512i cvt_from_fp32<BFloat16, false>(
+inline __m512i cvt_from_fp32<torch::headeronly::BFloat16, false>(
     const __m512& a,
     const __m512& b) {
   return cvtfp32_bf16(a, b);
 }
 template <>
-inline __m512i cvt_from_fp32<BFloat16, true>(const __m512& a, const __m512& b) {
+inline __m512i cvt_from_fp32<torch::headeronly::BFloat16, true>(const __m512& a, const __m512& b) {
   return merge_compare_result(a, b);
 }
 template <>
-inline __m512i cvt_from_fp32<Half, false>(const __m512& a, const __m512& b) {
+inline __m512i cvt_from_fp32<torch::headeronly::Half, false>(const __m512& a, const __m512& b) {
   return cvtfp32_fp16(a, b);
 }
 template <>
-inline __m512i cvt_from_fp32<Half, true>(const __m512& a, const __m512& b) {
+inline __m512i cvt_from_fp32<torch::headeronly::Half, true>(const __m512& a, const __m512& b) {
   return cvtfp32_fp16(a, b);
 }
 
@@ -547,8 +548,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp1), lo);
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp2), hi);
     for (int64_t i = 0; i < size() / 2; i++) {
-      tmp1[i] = calc_erfinv(tmp1[i]);
-      tmp2[i] = calc_erfinv(tmp2[i]);
+      tmp1[i] = torch::headeronly::calc_erfinv(tmp1[i]);
+      tmp2[i] = torch::headeronly::calc_erfinv(tmp2[i]);
     }
     auto o1 = _mm512_loadu_ps(tmp1);
     auto o2 = _mm512_loadu_ps(tmp2);
@@ -594,8 +595,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp1), lo);
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp2), hi);
     for (int64_t i = 0; i < size() / 2; i++) {
-      tmp1[i] = calc_i0(tmp1[i]);
-      tmp2[i] = calc_i0(tmp2[i]);
+      tmp1[i] = torch::headeronly::calc_i0(tmp1[i]);
+      tmp2[i] = torch::headeronly::calc_i0(tmp2[i]);
     }
     auto o1 = _mm512_loadu_ps(tmp1);
     auto o2 = _mm512_loadu_ps(tmp2);
@@ -610,8 +611,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp2), hi);
 
     for (auto i = decltype(sz){0}; i < sz / 2; i++) {
-      tmp1[i] = calc_i0e(tmp1[i]);
-      tmp2[i] = calc_i0e(tmp2[i]);
+      tmp1[i] = torch::headeronly::calc_i0e(tmp1[i]);
+      tmp2[i] = torch::headeronly::calc_i0e(tmp2[i]);
     }
     const auto o1 = _mm512_loadu_ps(tmp1);
     const auto o2 = _mm512_loadu_ps(tmp2);
@@ -626,8 +627,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmp2), hi);
 
     for (auto i = decltype(sz){0}; i < sz / 2; i++) {
-      tmp1[i] = calc_digamma(tmp1[i]);
-      tmp2[i] = calc_digamma(tmp2[i]);
+      tmp1[i] = torch::headeronly::calc_digamma(tmp1[i]);
+      tmp2[i] = torch::headeronly::calc_digamma(tmp2[i]);
     }
     const auto o1 = _mm512_loadu_ps(tmp1);
     const auto o2 = _mm512_loadu_ps(tmp2);
@@ -645,8 +646,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmpx1), xlo);
     _mm512_storeu_ps(reinterpret_cast<float*>(tmpx2), xhi);
     for (int64_t i = 0; i < size() / 2; ++i) {
-      tmp1[i] = calc_igamma(tmp1[i], tmpx1[i]);
-      tmp2[i] = calc_igamma(tmp2[i], tmpx2[i]);
+      tmp1[i] = torch::headeronly::calc_igamma(tmp1[i], tmpx1[i]);
+      tmp2[i] = torch::headeronly::calc_igamma(tmp2[i], tmpx2[i]);
     }
     auto o1 = _mm512_loadu_ps(tmp1);
     auto o2 = _mm512_loadu_ps(tmp2);
@@ -665,8 +666,8 @@ class Vectorized16 {
     _mm512_storeu_ps(reinterpret_cast<float*>(tmpx1), xlo);
     _mm512_storeu_ps(reinterpret_cast<float*>(tmpx2), xhi);
     for (int64_t i = 0; i < size() / 2; ++i) {
-      tmp1[i] = calc_igammac(tmp1[i], tmpx1[i]);
-      tmp2[i] = calc_igammac(tmp2[i], tmpx2[i]);
+      tmp1[i] = torch::headeronly::calc_igammac(tmp1[i], tmpx1[i]);
+      tmp2[i] = torch::headeronly::calc_igammac(tmp2[i], tmpx2[i]);
     }
     auto o1 = _mm512_loadu_ps(tmp1);
     auto o2 = _mm512_loadu_ps(tmp2);
@@ -851,110 +852,111 @@ static inline Vectorized<T> binary_op_as_fp32(
 }
 
 template <>
-struct is_vec_specialized_for<BFloat16> : std::bool_constant<true> {};
+struct is_vec_specialized_for<torch::headeronly::BFloat16> : std::bool_constant<true> {};
 
 template <>
-class Vectorized<BFloat16> : public Vectorized16<BFloat16> {
+class Vectorized<torch::headeronly::BFloat16> : public Vectorized16<torch::headeronly::BFloat16> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
-  using value_type = BFloat16;
+  using value_type = torch::headeronly::BFloat16;
 
-  Vectorized<BFloat16> frac() const;
+  Vectorized<torch::headeronly::BFloat16> frac() const;
 
-  Vectorized<BFloat16> eq(const Vectorized<BFloat16>& other) const;
-  Vectorized<BFloat16> ne(const Vectorized<BFloat16>& other) const;
-  Vectorized<BFloat16> gt(const Vectorized<BFloat16>& other) const;
-  Vectorized<BFloat16> ge(const Vectorized<BFloat16>& other) const;
-  Vectorized<BFloat16> lt(const Vectorized<BFloat16>& other) const;
-  Vectorized<BFloat16> le(const Vectorized<BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> eq(const Vectorized<torch::headeronly::BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> ne(const Vectorized<torch::headeronly::BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> gt(const Vectorized<torch::headeronly::BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> ge(const Vectorized<torch::headeronly::BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> lt(const Vectorized<torch::headeronly::BFloat16>& other) const;
+  Vectorized<torch::headeronly::BFloat16> le(const Vectorized<torch::headeronly::BFloat16>& other) const;
 };
 
-Vectorized<BFloat16> inline operator+(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator+(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_add_ps(x, y);
   });
 }
-Vectorized<BFloat16> inline operator-(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator-(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_sub_ps(x, y);
   });
 }
-Vectorized<BFloat16> inline operator*(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator*(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_mul_ps(x, y);
   });
 }
-Vectorized<BFloat16> inline operator/(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator/(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_div_ps(x, y);
   });
 }
-Vectorized<BFloat16> inline operator&(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator&(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return _mm512_and_si512(a, b);
 }
-Vectorized<BFloat16> inline operator|(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator|(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return _mm512_or_si512(a, b);
 }
-Vectorized<BFloat16> inline operator^(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator^(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return _mm512_xor_si512(a, b);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::eq(
-    const Vectorized<BFloat16>& other) const {
-  return (*this == other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::eq(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::ne(
-    const Vectorized<BFloat16>& other) const {
-  return (*this != other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::ne(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this != other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::gt(
-    const Vectorized<BFloat16>& other) const {
-  return (*this > other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::gt(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::ge(
-    const Vectorized<BFloat16>& other) const {
-  return (*this >= other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::ge(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::lt(
-    const Vectorized<BFloat16>& other) const {
-  return (*this < other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::lt(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
-inline Vectorized<BFloat16> Vectorized<BFloat16>::le(
-    const Vectorized<BFloat16>& other) const {
-  return (*this <= other) & Vectorized<BFloat16>(1.0f);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::le(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::BFloat16>(1.0f);
 }
 
 // frac. Implement this here so we can use subtraction
-inline Vectorized<BFloat16> Vectorized<BFloat16>::frac() const {
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::frac() const {
   return *this - this->trunc();
 }
 
 // Implements the IEEE 754 201X `maximum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<BFloat16> inline maximum(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline maximum(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   cvtbf16_fp32(__m512i(a), a_lo, a_hi);
@@ -974,9 +976,9 @@ Vectorized<BFloat16> inline maximum(
 // Implements the IEEE 754 201X `minimum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<BFloat16> inline minimum(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline minimum(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   __m512i zero_vec = _mm512_set1_epi32(0);
@@ -997,10 +999,10 @@ Vectorized<BFloat16> inline minimum(
 }
 
 template <>
-Vectorized<BFloat16> inline clamp(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& min,
-    const Vectorized<BFloat16>& max) {
+Vectorized<torch::headeronly::BFloat16> inline clamp(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& min,
+    const Vectorized<torch::headeronly::BFloat16>& max) {
   __m512 a_lo, a_hi;
   __m512 min_lo, min_hi;
   __m512 max_lo, max_hi;
@@ -1013,9 +1015,9 @@ Vectorized<BFloat16> inline clamp(
 }
 
 template <>
-Vectorized<BFloat16> inline clamp_max(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& max) {
+Vectorized<torch::headeronly::BFloat16> inline clamp_max(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& max) {
   __m512 a_lo, a_hi;
   __m512 max_lo, max_hi;
   cvtbf16_fp32(__m512i(a), a_lo, a_hi);
@@ -1026,9 +1028,9 @@ Vectorized<BFloat16> inline clamp_max(
 }
 
 template <>
-Vectorized<BFloat16> inline clamp_min(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& min) {
+Vectorized<torch::headeronly::BFloat16> inline clamp_min(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& min) {
   __m512 a_lo, a_hi;
   __m512 min_lo, min_hi;
   cvtbf16_fp32(__m512i(a), a_lo, a_hi);
@@ -1039,13 +1041,13 @@ Vectorized<BFloat16> inline clamp_min(
 }
 
 template <>
-inline void convert(const BFloat16* src, BFloat16* dst, int64_t n) {
+inline void convert(const torch::headeronly::BFloat16* src, torch::headeronly::BFloat16* dst, int64_t n) {
   int64_t i;
 #ifndef __msvc_cl__
 #pragma unroll
 #endif
-  for (i = 0; i <= (n - Vectorized<BFloat16>::size());
-       i += Vectorized<BFloat16>::size()) {
+  for (i = 0; i <= (n - Vectorized<torch::headeronly::BFloat16>::size());
+       i += Vectorized<torch::headeronly::BFloat16>::size()) {
     auto vsrc =
         _mm512_loadu_si512(reinterpret_cast<__m512i*>((void*)(src + i)));
     _mm512_storeu_si512(reinterpret_cast<__m512i*>((void*)(dst + i)), vsrc);
@@ -1059,10 +1061,10 @@ inline void convert(const BFloat16* src, BFloat16* dst, int64_t n) {
 }
 
 template <>
-inline void convert(const float* src, BFloat16* dst, int64_t n) {
+inline void convert(const float* src, torch::headeronly::BFloat16* dst, int64_t n) {
   int64_t i;
-  for (i = 0; i + Vectorized<BFloat16>::size() <= n;
-       i += Vectorized<BFloat16>::size()) {
+  for (i = 0; i + Vectorized<torch::headeronly::BFloat16>::size() <= n;
+       i += Vectorized<torch::headeronly::BFloat16>::size()) {
     __m512 a = _mm512_loadu_ps(&src[i]);
     __m512 b = _mm512_loadu_ps(&src[i + 16]);
 
@@ -1070,12 +1072,12 @@ inline void convert(const float* src, BFloat16* dst, int64_t n) {
     _mm512_storeu_si512(reinterpret_cast<__m512i*>(&dst[i]), bf);
   }
   for (; i < n; i++) {
-    dst[i] = c10::convert<BFloat16>(src[i]);
+    dst[i] = c10::convert<torch::headeronly::BFloat16>(src[i]);
   }
 }
 
 template <>
-inline void convert(const double* src, BFloat16* dst, int64_t n) {
+inline void convert(const double* src, torch::headeronly::BFloat16* dst, int64_t n) {
   auto load_float = [](const double* src) -> __m512 {
     // Load one float vector from an array of doubles
     __m256 a = cvtpd_ps_round_to_odd(_mm512_loadu_pd(src));
@@ -1084,8 +1086,8 @@ inline void convert(const double* src, BFloat16* dst, int64_t n) {
   };
 
   int64_t i;
-  for (i = 0; i + Vectorized<BFloat16>::size() <= n;
-       i += Vectorized<BFloat16>::size()) {
+  for (i = 0; i + Vectorized<torch::headeronly::BFloat16>::size() <= n;
+       i += Vectorized<torch::headeronly::BFloat16>::size()) {
     __m512 a = load_float(&src[i]);
     __m512 b = load_float(&src[i + 16]);
 
@@ -1093,15 +1095,15 @@ inline void convert(const double* src, BFloat16* dst, int64_t n) {
     _mm512_storeu_si512(reinterpret_cast<__m512i*>(&dst[i]), bf);
   }
   for (; i < n; i++) {
-    dst[i] = c10::convert<BFloat16>(src[i]);
+    dst[i] = c10::convert<torch::headeronly::BFloat16>(src[i]);
   }
 }
 
 template <>
-Vectorized<BFloat16> inline fmadd(
-    const Vectorized<BFloat16>& a,
-    const Vectorized<BFloat16>& b,
-    const Vectorized<BFloat16>& c) {
+Vectorized<torch::headeronly::BFloat16> inline fmadd(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b,
+    const Vectorized<torch::headeronly::BFloat16>& c) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   __m512 c_lo, c_hi;
@@ -1121,7 +1123,7 @@ static inline void _transpose_mxn_half_16_16(__m256i t[], __m512i u[]) {
 #ifndef __msvc_cl__
 #pragma unroll(4)
 #endif
-  for (const auto i : c10::irange(4)) {
+  for (const auto i : torch::headeronly::irange(4)) {
     r[i] = _mm512_inserti64x4(_mm512_castsi256_si512(t[i]), t[i + 4], 0x01);
     r[i + 4] =
         _mm512_inserti64x4(_mm512_castsi256_si512(t[i + 8]), t[i + 12], 0x01);
@@ -1201,7 +1203,7 @@ static inline void _transpose_mxn_half_16_16(__m256i t[], __m512i u[]) {
 #ifndef __msvc_cl__
 #pragma unroll(4)
 #endif
-  for (const auto i : c10::irange(4)) {
+  for (const auto i : torch::headeronly::irange(4)) {
     u[i] = _mm512_permutex2var_epi16(r[i], const1, r[i + 4]);
     u[i + 4] = _mm512_permutex2var_epi16(r[i], const2, r[i + 4]);
   }
@@ -1211,10 +1213,10 @@ static inline void _transpose_mxn_half_16_16(__m256i t[], __m512i u[]) {
 // Code referred to FBGEMM:
 // https://github.com/pytorch/FBGEMM/blob/39a423e4ad1a04b77fea81c7d09c3e6f8984fae9/src/UtilsAvx512.cc#L1483-L1607
 template <>
-inline void transpose_mxn<BFloat16, 16, 16>(
-    const BFloat16* src,
+inline void transpose_mxn<torch::headeronly::BFloat16, 16, 16>(
+    const torch::headeronly::BFloat16* src,
     int64_t ld_src,
-    BFloat16* dst,
+    torch::headeronly::BFloat16* dst,
     int64_t ld_dst) {
   __m256i t[16];
   // load from src to registers
@@ -1237,7 +1239,7 @@ inline void transpose_mxn<BFloat16, 16, 16>(
 #ifndef __msvc_cl__
 #pragma unroll(16)
 #endif
-  for (const auto i : c10::irange(16)) {
+  for (const auto i : torch::headeronly::irange(16)) {
     t[i] =
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * ld_src));
   }
@@ -1248,7 +1250,7 @@ inline void transpose_mxn<BFloat16, 16, 16>(
 #ifndef __msvc_cl__
 #pragma unroll(8)
 #endif
-  for (const auto i : c10::irange(8)) {
+  for (const auto i : torch::headeronly::irange(8)) {
     _mm256_storeu_si256(
         reinterpret_cast<__m256i*>(dst + (i * 2) * ld_dst),
         _mm512_extracti32x8_epi32(u[i], 0x0));
@@ -1261,10 +1263,10 @@ inline void transpose_mxn<BFloat16, 16, 16>(
 // Code referred to FBGEMM:
 // https://github.com/pytorch/FBGEMM/blob/39a423e4ad1a04b77fea81c7d09c3e6f8984fae9/src/UtilsAvx512.cc#L1483-L1607
 template <>
-inline void transpose_mxn<Half, 16, 16>(
-    const Half* src,
+inline void transpose_mxn<torch::headeronly::Half, 16, 16>(
+    const torch::headeronly::Half* src,
     int64_t ld_src,
-    Half* dst,
+    torch::headeronly::Half* dst,
     int64_t ld_dst) {
   __m256i t[16];
   // load from src to registers
@@ -1272,7 +1274,7 @@ inline void transpose_mxn<Half, 16, 16>(
 #ifndef __msvc_cl__
 #pragma unroll(16)
 #endif
-  for (const auto i : c10::irange(16)) {
+  for (const auto i : torch::headeronly::irange(16)) {
     t[i] =
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * ld_src));
   }
@@ -1283,7 +1285,7 @@ inline void transpose_mxn<Half, 16, 16>(
 #ifndef __msvc_cl__
 #pragma unroll(8)
 #endif
-  for (const auto i : c10::irange(8)) {
+  for (const auto i : torch::headeronly::irange(8)) {
     _mm256_storeu_si256(
         reinterpret_cast<__m256i*>(dst + (i * 2) * ld_dst),
         _mm512_extracti32x8_epi32(u[i], 0x0));
@@ -1319,7 +1321,7 @@ static inline void _transpose_mxn_half_32_32(__m512i r[], __m512i d[]) {
 #ifndef __msvc_cl__
 #pragma unroll(16)
 #endif
-  for (const auto i : c10::irange(16)) {
+  for (const auto i : torch::headeronly::irange(16)) {
     d[i * 2] = _mm512_unpacklo_epi16(r[i * 2], r[i * 2 + 1]);
     d[i * 2 + 1] = _mm512_unpackhi_epi16(r[i * 2], r[i * 2 + 1]);
   }
@@ -1349,7 +1351,7 @@ static inline void _transpose_mxn_half_32_32(__m512i r[], __m512i d[]) {
 #ifndef __msvc_cl__
 #pragma unroll(8)
 #endif
-  for (const auto i : c10::irange(8)) {
+  for (const auto i : torch::headeronly::irange(8)) {
     r[i * 4] = _mm512_unpacklo_epi32(d[i * 4], d[i * 4 + 2]);
     r[i * 4 + 1] = _mm512_unpackhi_epi32(d[i * 4], d[i * 4 + 2]);
     r[i * 4 + 2] = _mm512_unpacklo_epi32(d[i * 4 + 1], d[i * 4 + 3]);
@@ -1380,7 +1382,7 @@ static inline void _transpose_mxn_half_32_32(__m512i r[], __m512i d[]) {
 #ifndef __msvc_cl__
 #pragma unroll(4)
 #endif
-  for (const auto i : c10::irange(4)) {
+  for (const auto i : torch::headeronly::irange(4)) {
     d[i * 8] = _mm512_unpacklo_epi64(r[i * 8], r[i * 8 + 4]);
     d[i * 8 + 1] = _mm512_unpackhi_epi64(r[i * 8], r[i * 8 + 4]);
     d[i * 8 + 2] = _mm512_unpacklo_epi64(r[i * 8 + 1], r[i * 8 + 5]);
@@ -1433,7 +1435,7 @@ static inline void _transpose_mxn_half_32_32(__m512i r[], __m512i d[]) {
 #ifndef __msvc_cl__
 #pragma unroll(8)
 #endif
-  for (const auto i : c10::irange(8)) {
+  for (const auto i : torch::headeronly::irange(8)) {
     r[i] = _mm512_permutex2var_epi64(d[i], /*idx*/ const1, d[i + 8]);
     r[i + 8] = _mm512_permutex2var_epi64(d[i], /*idx*/ const2, d[i + 8]);
     r[i + 16] = _mm512_permutex2var_epi64(d[i + 16], /*idx*/ const1, d[i + 24]);
@@ -1484,237 +1486,119 @@ static inline void _transpose_mxn_half_32_32(__m512i r[], __m512i d[]) {
 #ifndef __msvc_cl__
 #pragma unroll(16)
 #endif
-  for (const auto i : c10::irange(16)) {
+  for (const auto i : torch::headeronly::irange(16)) {
     d[i] = _mm512_permutex2var_epi64(r[i], /*idx*/ const3, r[i + 16]);
     d[i + 16] = _mm512_permutex2var_epi64(r[i], /*idx*/ const4, r[i + 16]);
   }
 }
 
-// Code referred to FBGEMM:
-// https://github.com/pytorch/FBGEMM/blob/39a423e4ad1a04b77fea81c7d09c3e6f8984fae9/src/UtilsAvx512.cc#LL19C6-L19C6
 template <>
-inline void transpose_mxn<BFloat16>(
-    const BFloat16* src,
-    int64_t ld_src,
-    BFloat16* dst,
-    int64_t ld_dst,
-    int M,
-    int N) {
-  // load from src
-  TORCH_CHECK(
-      M <= 32 && N <= 32, "transpose_mxn<BFloat16> expects M, N <= 32.");
-  __m512i r[32];
-  int i;
-  if (N == 32) {
-    for (i = 0; i < M; ++i) {
-      r[i] = _mm512_loadu_si512(&src[i * ld_src]);
-    }
-  } else {
-    __mmask32 src_mask = (1 << N) - 1;
-    for (i = 0; i < M; ++i) {
-      r[i] = _mm512_maskz_loadu_epi16(src_mask, &src[i * ld_src]);
-    }
-  }
-  for (; i < 32; ++i) {
-    r[i] = _mm512_setzero_si512();
-  }
-
-  __m512i d[32];
-  _transpose_mxn_half_32_32(r, d);
-
-  // store to dst
-  if (M == 32) {
-    for (i = 0; i < N; ++i) {
-      _mm512_storeu_si512(&dst[i * ld_dst], d[i]);
-    }
-  } else {
-    __mmask32 dst_mask = (1 << M) - 1;
-    for (i = 0; i < N; ++i) {
-      _mm512_mask_storeu_epi16(&dst[i * ld_dst], dst_mask, d[i]);
-    }
-  }
-}
-
-template <
-    typename T,
-    int M,
-    int N,
-    typename std::enable_if_t<
-        std::is_same_v<T, BFloat16> &&
-            ((M <= 32 && M != 16) || (N <= 32 && N != 16)),
-        int> = 0>
-inline void transpose_mxn(
-    const BFloat16* src,
-    int64_t ld_src,
-    BFloat16* dst,
-    int64_t ld_dst) {
-  transpose_mxn<BFloat16>(src, ld_src, dst, ld_dst, M, N);
-}
+struct is_vec_specialized_for<torch::headeronly::Half> : std::bool_constant<true> {};
 
 template <>
-inline void transpose_mxn<Half>(
-    const Half* src,
-    int64_t ld_src,
-    Half* dst,
-    int64_t ld_dst,
-    int M,
-    int N) {
-  TORCH_CHECK(M <= 32 && N <= 32, "transpose_mxn<Half> expects M, N <= 32.");
-  // load from src
-  __m512i r[32];
-  int i;
-  if (N == 32) {
-    for (i = 0; i < M; ++i) {
-      r[i] = _mm512_loadu_si512(&src[i * ld_src]);
-    }
-  } else {
-    __mmask32 src_mask = (1 << N) - 1;
-    for (i = 0; i < M; ++i) {
-      r[i] = _mm512_maskz_loadu_epi16(src_mask, &src[i * ld_src]);
-    }
-  }
-  for (; i < 32; ++i) {
-    r[i] = _mm512_setzero_si512();
-  }
-
-  __m512i d[32];
-  _transpose_mxn_half_32_32(r, d);
-
-  // store to dst
-  if (M == 32) {
-    for (i = 0; i < N; ++i) {
-      _mm512_storeu_si512(&dst[i * ld_dst], d[i]);
-    }
-  } else {
-    __mmask32 dst_mask = (1 << M) - 1;
-    for (i = 0; i < N; ++i) {
-      _mm512_mask_storeu_epi16(&dst[i * ld_dst], dst_mask, d[i]);
-    }
-  }
-}
-
-template <
-    typename T,
-    int M,
-    int N,
-    typename std::enable_if_t<
-        std::is_same_v<T, Half> &&
-            ((M <= 32 && M != 16) || (N <= 32 && N != 16)),
-        int> = 0>
-inline void transpose_mxn(
-    const Half* src,
-    int64_t ld_src,
-    Half* dst,
-    int64_t ld_dst) {
-  transpose_mxn<Half>(src, ld_src, dst, ld_dst, M, N);
-}
-
-template <>
-struct is_vec_specialized_for<Half> : std::bool_constant<true> {};
-
-template <>
-class Vectorized<Half> : public Vectorized16<Half> {
+class Vectorized<torch::headeronly::Half> : public Vectorized16<torch::headeronly::Half> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
-  using value_type = Half;
+  using value_type = torch::headeronly::Half;
 
-  Vectorized<Half> frac() const;
+  Vectorized<torch::headeronly::Half> frac() const;
 
-  Vectorized<Half> eq(const Vectorized<Half>& other) const;
-  Vectorized<Half> ne(const Vectorized<Half>& other) const;
-  Vectorized<Half> gt(const Vectorized<Half>& other) const;
-  Vectorized<Half> ge(const Vectorized<Half>& other) const;
-  Vectorized<Half> lt(const Vectorized<Half>& other) const;
-  Vectorized<Half> le(const Vectorized<Half>& other) const;
+  Vectorized<torch::headeronly::Half> eq(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ne(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> gt(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ge(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> lt(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> le(const Vectorized<torch::headeronly::Half>& other) const;
 };
 
-Vectorized<Half> inline operator+(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator+(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_add_ps(x, y);
   });
 }
-Vectorized<Half> inline operator-(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator-(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_sub_ps(x, y);
   });
 }
-Vectorized<Half> inline operator*(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator*(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_mul_ps(x, y);
   });
 }
-Vectorized<Half> inline operator/(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator/(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return binary_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_div_ps(x, y);
   });
 }
 
-Vectorized<Half> inline operator&(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator&(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return _mm512_and_si512(a, b);
 }
-Vectorized<Half> inline operator|(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator|(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return _mm512_or_si512(a, b);
 }
-Vectorized<Half> inline operator^(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator^(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   return _mm512_xor_si512(a, b);
 }
 
-inline Vectorized<Half> Vectorized<Half>::eq(
-    const Vectorized<Half>& other) const {
-  return (*this == other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::eq(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
-inline Vectorized<Half> Vectorized<Half>::ne(
-    const Vectorized<Half>& other) const {
-  return (*this != other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ne(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this != other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
-inline Vectorized<Half> Vectorized<Half>::gt(
-    const Vectorized<Half>& other) const {
-  return (*this > other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::gt(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
-inline Vectorized<Half> Vectorized<Half>::ge(
-    const Vectorized<Half>& other) const {
-  return (*this >= other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ge(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
-inline Vectorized<Half> Vectorized<Half>::lt(
-    const Vectorized<Half>& other) const {
-  return (*this < other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::lt(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
-inline Vectorized<Half> Vectorized<Half>::le(
-    const Vectorized<Half>& other) const {
-  return (*this <= other) & Vectorized<Half>(1.0f);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::le(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::Half>(1.0f);
 }
 
 // frac. Implement this here so we can use subtraction
-inline Vectorized<Half> Vectorized<Half>::frac() const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::frac() const {
   return *this - this->trunc();
 }
 
 // Implements the IEEE 754 201X `maximum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<Half> inline maximum(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline maximum(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   cvtfp16_fp32(__m512i(a), a_lo, a_hi);
@@ -1734,9 +1618,9 @@ Vectorized<Half> inline maximum(
 // Implements the IEEE 754 201X `minimum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<Half> inline minimum(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b) {
+Vectorized<torch::headeronly::Half> inline minimum(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   __m512i zero_vec = _mm512_set1_epi32(0);
@@ -1757,10 +1641,10 @@ Vectorized<Half> inline minimum(
 }
 
 template <>
-Vectorized<Half> inline clamp(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& min,
-    const Vectorized<Half>& max) {
+Vectorized<torch::headeronly::Half> inline clamp(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& min,
+    const Vectorized<torch::headeronly::Half>& max) {
   __m512 a_lo, a_hi;
   __m512 min_lo, min_hi;
   __m512 max_lo, max_hi;
@@ -1773,9 +1657,9 @@ Vectorized<Half> inline clamp(
 }
 
 template <>
-Vectorized<Half> inline clamp_max(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& max) {
+Vectorized<torch::headeronly::Half> inline clamp_max(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& max) {
   __m512 a_lo, a_hi;
   __m512 max_lo, max_hi;
   cvtfp16_fp32(__m512i(a), a_lo, a_hi);
@@ -1786,9 +1670,9 @@ Vectorized<Half> inline clamp_max(
 }
 
 template <>
-Vectorized<Half> inline clamp_min(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& min) {
+Vectorized<torch::headeronly::Half> inline clamp_min(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& min) {
   __m512 a_lo, a_hi;
   __m512 min_lo, min_hi;
   cvtfp16_fp32(__m512i(a), a_lo, a_hi);
@@ -1799,13 +1683,13 @@ Vectorized<Half> inline clamp_min(
 }
 
 template <>
-inline void convert(const Half* src, Half* dst, int64_t n) {
+inline void convert(const torch::headeronly::Half* src, torch::headeronly::Half* dst, int64_t n) {
   int64_t i;
 #ifndef __msvc_cl__
 #pragma unroll
 #endif
-  for (i = 0; i <= (n - Vectorized<Half>::size());
-       i += Vectorized<Half>::size()) {
+  for (i = 0; i <= (n - Vectorized<torch::headeronly::Half>::size());
+       i += Vectorized<torch::headeronly::Half>::size()) {
     auto vsrc =
         _mm512_loadu_si512(reinterpret_cast<__m512i*>((void*)(src + i)));
     _mm512_storeu_si512(reinterpret_cast<__m512i*>((void*)(dst + i)), vsrc);
@@ -1819,10 +1703,10 @@ inline void convert(const Half* src, Half* dst, int64_t n) {
 }
 
 template <>
-inline void convert(const float* src, Half* dst, int64_t n) {
+inline void convert(const float* src, torch::headeronly::Half* dst, int64_t n) {
   int64_t i;
-  for (i = 0; i + Vectorized<Half>::size() <= n;
-       i += Vectorized<Half>::size()) {
+  for (i = 0; i + Vectorized<torch::headeronly::Half>::size() <= n;
+       i += Vectorized<torch::headeronly::Half>::size()) {
     __m512 a = _mm512_loadu_ps(&src[i]);
     __m512 b = _mm512_loadu_ps(&src[i + 16]);
 
@@ -1830,12 +1714,12 @@ inline void convert(const float* src, Half* dst, int64_t n) {
     _mm512_storeu_si512(reinterpret_cast<__m512i*>(&dst[i]), bf);
   }
   for (; i < n; i++) {
-    dst[i] = c10::convert<Half>(src[i]);
+    dst[i] = c10::convert<torch::headeronly::Half>(src[i]);
   }
 }
 
 template <>
-inline void convert(const double* src, Half* dst, int64_t n) {
+inline void convert(const double* src, torch::headeronly::Half* dst, int64_t n) {
   auto load_float = [](const double* src) -> __m512 {
     // Load one float vector from an array of doubles
     __m256 a = cvtpd_ps_round_to_odd(_mm512_loadu_pd(src));
@@ -1844,8 +1728,8 @@ inline void convert(const double* src, Half* dst, int64_t n) {
   };
 
   int64_t i;
-  for (i = 0; i + Vectorized<Half>::size() <= n;
-       i += Vectorized<Half>::size()) {
+  for (i = 0; i + Vectorized<torch::headeronly::Half>::size() <= n;
+       i += Vectorized<torch::headeronly::Half>::size()) {
     __m512 a = load_float(&src[i]);
     __m512 b = load_float(&src[i + 16]);
 
@@ -1853,15 +1737,15 @@ inline void convert(const double* src, Half* dst, int64_t n) {
     _mm512_storeu_si512(reinterpret_cast<__m512i*>(&dst[i]), bf);
   }
   for (; i < n; i++) {
-    dst[i] = c10::convert<Half>(src[i]);
+    dst[i] = c10::convert<torch::headeronly::Half>(src[i]);
   }
 }
 
 template <>
-Vectorized<Half> inline fmadd(
-    const Vectorized<Half>& a,
-    const Vectorized<Half>& b,
-    const Vectorized<Half>& c) {
+Vectorized<torch::headeronly::Half> inline fmadd(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b,
+    const Vectorized<torch::headeronly::Half>& c) {
   __m512 a_lo, a_hi;
   __m512 b_lo, b_hi;
   __m512 c_lo, c_hi;
@@ -1885,8 +1769,8 @@ Vectorized<Half> inline fmadd(
       const Vectorized<float>& a, const Vectorized<float>& b) { \
     return cvt_from_fp32<type>(__m512(a), __m512(b));           \
   }
-CONVERT_VECTORIZED_INIT(BFloat16, bfloat16)
-CONVERT_VECTORIZED_INIT(Half, half)
+CONVERT_VECTORIZED_INIT(torch::headeronly::BFloat16, bfloat16)
+CONVERT_VECTORIZED_INIT(torch::headeronly::Half, half)
 
 #else // defined(CPU_CAPABILITY_AVX512)
 
@@ -1897,7 +1781,7 @@ CONVERT_VECTORIZED_INIT(Half, half)
     __at_align__ float arr[K];                                      \
     __at_align__ type arr2[K];                                      \
     a.store(arr2);                                                  \
-    for (const auto k : c10::irange(K)) {                           \
+    for (const auto k : torch::headeronly::irange(K)) {                           \
       arr[k] = c10::convert<float>(arr2[k]);                        \
     }                                                               \
     return std::make_tuple(                                         \
@@ -1912,13 +1796,13 @@ CONVERT_VECTORIZED_INIT(Half, half)
     __at_align__ type arr2[K];                                      \
     a.store(arr);                                                   \
     b.store(arr + Vectorized<float>::size());                       \
-    for (const auto k : c10::irange(K)) {                           \
+    for (const auto k : torch::headeronly::irange(K)) {                           \
       arr2[k] = c10::convert<type>(arr[k]);                         \
     }                                                               \
     return Vectorized<type>::loadu(arr2);                           \
   }
-CONVERT_NON_VECTORIZED_INIT(BFloat16, bfloat16)
-CONVERT_NON_VECTORIZED_INIT(Half, half)
+CONVERT_NON_VECTORIZED_INIT(torch::headeronly::BFloat16, bfloat16)
+CONVERT_NON_VECTORIZED_INIT(torch::headeronly::Half, half)
 
 #endif // defined(CPU_CAPABILITY_AVX512)
 
@@ -1940,15 +1824,15 @@ CONVERT_NON_VECTORIZED_INIT(Half, half)
     out1 = out1_values;                                                       \
     out2 = out2_values;                                                       \
   }
-LOAD_FP32_VECTORIZED_INIT(BFloat16, bf16)
-LOAD_FP32_VECTORIZED_INIT(Half, fp16)
+LOAD_FP32_VECTORIZED_INIT(torch::headeronly::BFloat16, bf16)
+LOAD_FP32_VECTORIZED_INIT(torch::headeronly::Half, fp16)
 
 #else // defined(CPU_CAPABILITY_AVX512)
 #define LOAD_FP32_NON_VECTORIZED_INIT(type, name)                           \
   inline void load_fp32_from_##name(                                        \
       const type* data, Vectorized<float>& out) {                           \
     __at_align__ float values[Vectorized<float>::size()];                   \
-    for (const auto k : c10::irange(Vectorized<float>::size())) {           \
+    for (const auto k : torch::headeronly::irange(Vectorized<float>::size())) {           \
       values[k] = data[k];                                                  \
     }                                                                       \
     out = Vectorized<float>::loadu(values);                                 \
@@ -1960,8 +1844,8 @@ LOAD_FP32_VECTORIZED_INIT(Half, fp16)
     data += Vectorized<float>::size();                                      \
     load_fp32_from_##name(data, out2);                                      \
   }
-LOAD_FP32_NON_VECTORIZED_INIT(BFloat16, bf16)
-LOAD_FP32_NON_VECTORIZED_INIT(Half, fp16)
+LOAD_FP32_NON_VECTORIZED_INIT(torch::headeronly::BFloat16, bf16)
+LOAD_FP32_NON_VECTORIZED_INIT(torch::headeronly::Half, fp16)
 
 #endif
 } // namespace CPU_CAPABILITY

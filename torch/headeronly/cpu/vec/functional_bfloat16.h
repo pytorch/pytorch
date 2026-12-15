@@ -3,7 +3,7 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/vec.h>
+#include <torch/headeronly/cpu/vec/functional_base.h>
 
 namespace at::vec {
 // BFloat16 specification
@@ -12,11 +12,11 @@ struct VecScalarType {
   using type = scalar_t;
 };
 template <>
-struct VecScalarType<BFloat16> {
+struct VecScalarType<torch::headeronly::BFloat16> {
   using type = float;
 };
 template <>
-struct VecScalarType<Half> {
+struct VecScalarType<torch::headeronly::Half> {
   using type = float;
 };
 
@@ -27,25 +27,25 @@ using vec_scalar_t = typename VecScalarType<scalar_t>::type;
 // Vector conversion between float and bfloat16/half
 template <>
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<
-    BFloat16>(const Vectorized<BFloat16>& a) {
+    torch::headeronly::BFloat16>(const Vectorized<torch::headeronly::BFloat16>& a) {
   return convert_bfloat16_float(a);
 }
 
 template <>
-inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<Half>(
-    const Vectorized<Half>& a) {
+inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<torch::headeronly::Half>(
+    const Vectorized<torch::headeronly::Half>& a) {
   return convert_half_float(a);
 }
 
 template <>
-inline Vectorized<BFloat16> convert_from_float<BFloat16>(
+inline Vectorized<torch::headeronly::BFloat16> convert_from_float<torch::headeronly::BFloat16>(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
   return convert_float_bfloat16(a, b);
 }
 
 template <>
-inline Vectorized<Half> convert_from_float<Half>(
+inline Vectorized<torch::headeronly::Half> convert_from_float<torch::headeronly::Half>(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
   return convert_float_half(a, b);
@@ -60,16 +60,16 @@ inline void load_to_float(
     Vectorized<float>& out2);
 
 template <>
-inline void load_to_float<BFloat16>(
-    const BFloat16* data,
+inline void load_to_float<torch::headeronly::BFloat16>(
+    const torch::headeronly::BFloat16* data,
     Vectorized<float>& out1,
     Vectorized<float>& out2) {
   load_fp32_from_bf16(data, out1, out2);
 }
 
 template <>
-inline void load_to_float<Half>(
-    const Half* data,
+inline void load_to_float<torch::headeronly::Half>(
+    const torch::headeronly::Half* data,
     Vectorized<float>& out1,
     Vectorized<float>& out2) {
   load_fp32_from_fp16(data, out1, out2);
@@ -81,14 +81,14 @@ template <
 inline void load_to_float(const scalar_t* data, Vectorized<float>& out);
 
 template <>
-inline void load_to_float<BFloat16>(
-    const BFloat16* data,
+inline void load_to_float<torch::headeronly::BFloat16>(
+    const torch::headeronly::BFloat16* data,
     Vectorized<float>& out) {
   load_fp32_from_bf16(data, out);
 }
 
 template <>
-inline void load_to_float<Half>(const Half* data, Vectorized<float>& out) {
+inline void load_to_float<torch::headeronly::Half>(const torch::headeronly::Half* data, Vectorized<float>& out) {
   load_fp32_from_fp16(data, out);
 }
 
@@ -113,7 +113,7 @@ inline void load_to_float<Half>(const Half* data, Vectorized<float>& out) {
 //   3. accumulation done on data type of fp32.
 //
 //  If you plan to extend this file, please ensure adding unit tests at
-//    aten/src/ATen/test/vec_test_all_types.cpp
+//    test/cpp/aoti_abi_check/vec_test_all_types.cpp
 //
 template <
     typename scalar_t,
@@ -645,3 +645,98 @@ inline void map4(
 }
 
 } // namespace at::vec
+
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
+inline namespace CPU_CAPABILITY {
+
+template <detail::HeaderOnlyVectorScalar T, typename Op>
+inline auto reduce_all(
+    const Op& reduce_fun,
+    const T* data,
+    int64_t size) {
+  return at::vec::reduce_all<T>(reduce_fun, data, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename Op1, typename Op2>
+inline auto reduce2_all(
+    const Op1& reduce1_fun,
+    const Op2& reduce2_fun,
+    const T* data,
+    int64_t size) {
+  return at::vec::reduce2_all<T>(reduce1_fun, reduce2_fun, data, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
+inline auto map_reduce_all(
+    const MapOp& map_fun,
+    const ReduceOp& reduce_fun,
+    const T* data,
+    int64_t size) {
+  return at::vec::map_reduce_all<T>(map_fun, reduce_fun, data, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
+inline auto map2_reduce_all(
+    const MapOp& map_fun,
+    const ReduceOp& reduce_fun,
+    const T* data,
+    const T* data2,
+    int64_t size) {
+  return at::vec::map2_reduce_all<T>(map_fun, reduce_fun, data, data2, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
+inline auto map3_reduce_all(
+    const MapOp& map_fun,
+    const ReduceOp& reduce_fun,
+    const T* data,
+    const T* data2,
+    const T* data3,
+    int64_t size) {
+  return at::vec::map3_reduce_all<T>(map_fun, reduce_fun, data, data2, data3, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename Op, detail::HeaderOnlyVectorScalar Src>
+inline void map(
+    const Op& vec_fun,
+    T* output,
+    const Src* input,
+    int64_t size) {
+  at::vec::map<T>(vec_fun, output, input, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename Op>
+inline void map2(
+    const Op& vec_fun,
+    T* output,
+    const T* input,
+    const T* input2,
+    int64_t size) {
+  at::vec::map2<T>(vec_fun, output, input, input2, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename Op>
+inline void map3(
+    const Op& vec_fun,
+    T* output,
+    const T* input,
+    const T* input2,
+    const T* input3,
+    int64_t size) {
+  at::vec::map3<T>(vec_fun, output, input, input2, input3, size);
+}
+
+template <detail::HeaderOnlyVectorScalar T, typename Op>
+inline void map4(
+    const Op& vec_fun,
+    T* output,
+    const T* input,
+    const T* input2,
+    const T* input3,
+    const T* input4,
+    int64_t size) {
+  at::vec::map4<T>(vec_fun, output, input, input2, input3, input4, size);
+}
+
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(torch, headeronly, vec)

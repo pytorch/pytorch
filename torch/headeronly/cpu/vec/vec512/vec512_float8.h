@@ -3,8 +3,9 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 #if (defined(CPU_CAPABILITY_AVX512))
 #define SLEEF_STATIC_LIBS
 #include <sleef.h>
@@ -284,8 +285,8 @@ template <typename T>
 class Vectorizedf8 {
   static_assert(
       std::integral_constant < bool,
-      std::is_same_v<T, at::Float8_e4m3fn> || std::is_same_v < T,
-      at::Float8_e5m2 >> ::value,
+      std::is_same_v<T, torch::headeronly::Float8_e4m3fn> || std::is_same_v < T,
+      torch::headeronly::Float8_e5m2 >> ::value,
       "Support only float8 e4m3.");
 
  private:
@@ -295,7 +296,7 @@ class Vectorizedf8 {
     __m512 a0, a1, a2, a3;
     __m512 b0, b1, b2, b3;
     __m512 o0, o1, o2, o3;
-    if constexpr (std::is_same_v<T, c10::Float8_e4m3fn>) {
+    if constexpr (std::is_same_v<T, torch::headeronly::Float8_e4m3fn>) {
       cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(values, 0), a0);
       cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(b.values, 0), b0);
       cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(values, 1), a1);
@@ -320,7 +321,7 @@ class Vectorizedf8 {
     o2 = op(a2, b2);
     o3 = op(a3, b3);
     __m128i o128_0, o128_1, o128_2, o128_3;
-    if constexpr (std::is_same_v<T, c10::Float8_e4m3fn>) {
+    if constexpr (std::is_same_v<T, torch::headeronly::Float8_e4m3fn>) {
       o128_0 = cvtfp32_fp8e4m3(o0);
       o128_1 = cvtfp32_fp8e4m3(o1);
       o128_2 = cvtfp32_fp8e4m3(o2);
@@ -455,26 +456,27 @@ class Vectorizedf8 {
 };
 
 template <>
-class Vectorized<Float8_e4m3fn> : public Vectorizedf8<Float8_e4m3fn> {
+class Vectorized<torch::headeronly::Float8_e4m3fn> : public Vectorizedf8<torch::headeronly::Float8_e4m3fn> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
-  using value_type = Float8_e4m3fn;
+  using value_type = torch::headeronly::Float8_e4m3fn;
 
-  Vectorized<Float8_e4m3fn> eq(const Vectorized<Float8_e4m3fn>& other) const;
-  Vectorized<Float8_e4m3fn> ne(const Vectorized<Float8_e4m3fn>& other) const;
-  Vectorized<Float8_e4m3fn> gt(const Vectorized<Float8_e4m3fn>& other) const;
-  Vectorized<Float8_e4m3fn> ge(const Vectorized<Float8_e4m3fn>& other) const;
-  Vectorized<Float8_e4m3fn> lt(const Vectorized<Float8_e4m3fn>& other) const;
-  Vectorized<Float8_e4m3fn> le(const Vectorized<Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> eq(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> ne(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> gt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> ge(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> lt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> le(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
 };
 
 template <
     typename T,
     typename Op,
     std::enable_if_t<
-        std::is_same_v<T, c10::Float8_e4m3fn> ||
-            std::is_same_v<T, c10::Float8_e5m2>,
+        std::is_same_v<T, torch::headeronly::Float8_e4m3fn> ||
+            std::is_same_v<T, torch::headeronly::Float8_e5m2>,
         int> = 0>
 static inline Vectorized<T> binary_fp8_op_as_fp32(
     const Vectorized<T>& a,
@@ -483,7 +485,7 @@ static inline Vectorized<T> binary_fp8_op_as_fp32(
   __m512 a0, a1, a2, a3;
   __m512 b0, b1, b2, b3;
   __m512 o0, o1, o2, o3;
-  if constexpr (std::is_same_v<T, c10::Float8_e4m3fn>) {
+  if constexpr (std::is_same_v<T, torch::headeronly::Float8_e4m3fn>) {
     cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(a, 0), a0);
     cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(b, 0), b0);
     cvtfp8e4m3_fp32(_mm512_extracti32x4_epi32(a, 1), a1);
@@ -508,7 +510,7 @@ static inline Vectorized<T> binary_fp8_op_as_fp32(
   o3 = op(a3, b3);
 
   __m128i o128_0, o128_1, o128_2, o128_3;
-  if constexpr (std::is_same_v<T, c10::Float8_e4m3fn>) {
+  if constexpr (std::is_same_v<T, torch::headeronly::Float8_e4m3fn>) {
     o128_0 = cvtfp32_fp8e4m3(o0);
     o128_1 = cvtfp32_fp8e4m3(o1);
     o128_2 = cvtfp32_fp8e4m3(o2);
@@ -533,162 +535,178 @@ static inline Vectorized<T> binary_fp8_op_as_fp32(
 // https://github.com/pytorch/pytorch/pull/153364#discussion_r2086509353 FP8 +,
 // -, *, /, planned to be deleted in the future and here is just to make
 // compiler happy
-Vectorized<Float8_e4m3fn> inline operator+(
-    const Vectorized<Float8_e4m3fn>& a,
-    const Vectorized<Float8_e4m3fn>& b) {
+Vectorized<torch::headeronly::Float8_e4m3fn> inline operator+(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& a,
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_add_ps(x, y);
   });
 }
 
-Vectorized<Float8_e4m3fn> inline operator-(
-    const Vectorized<Float8_e4m3fn>& a,
-    const Vectorized<Float8_e4m3fn>& b) {
+Vectorized<torch::headeronly::Float8_e4m3fn> inline operator-(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& a,
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_sub_ps(x, y);
   });
 }
 
-Vectorized<Float8_e4m3fn> inline operator*(
-    const Vectorized<Float8_e4m3fn>& a,
-    const Vectorized<Float8_e4m3fn>& b) {
+Vectorized<torch::headeronly::Float8_e4m3fn> inline operator*(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& a,
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_mul_ps(x, y);
   });
 }
 
-Vectorized<Float8_e4m3fn> inline operator/(
-    const Vectorized<Float8_e4m3fn>& a,
-    const Vectorized<Float8_e4m3fn>& b) {
+Vectorized<torch::headeronly::Float8_e4m3fn> inline operator/(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& a,
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_div_ps(x, y);
   });
 }
 
-Vectorized<Float8_e4m3fn> inline operator&(
-    const Vectorized<Float8_e4m3fn>& a,
-    const Vectorized<Float8_e4m3fn>& b) {
+Vectorized<torch::headeronly::Float8_e4m3fn> inline operator&(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& a,
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& b) {
   return _mm512_and_si512(a, b);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::eq(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this == other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::eq(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::ne(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this == other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::ne(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::gt(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this > other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::gt(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::ge(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this >= other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::ge(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::lt(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this < other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::lt(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<Float8_e4m3fn> Vectorized<Float8_e4m3fn>::le(
-    const Vectorized<Float8_e4m3fn>& other) const {
-  return (*this <= other) & Vectorized<Float8_e4m3fn>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::le(
+    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
 template <>
-class Vectorized<Float8_e5m2> : public Vectorizedf8<Float8_e5m2> {
+class Vectorized<torch::headeronly::Float8_e5m2> : public Vectorizedf8<torch::headeronly::Float8_e5m2> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
-  using value_type = Float8_e5m2;
+  using value_type = torch::headeronly::Float8_e5m2;
 
-  Vectorized<Float8_e5m2> eq(const Vectorized<Float8_e5m2>& other) const;
-  Vectorized<Float8_e5m2> ne(const Vectorized<Float8_e5m2>& other) const;
-  Vectorized<Float8_e5m2> gt(const Vectorized<Float8_e5m2>& other) const;
-  Vectorized<Float8_e5m2> ge(const Vectorized<Float8_e5m2>& other) const;
-  Vectorized<Float8_e5m2> lt(const Vectorized<Float8_e5m2>& other) const;
-  Vectorized<Float8_e5m2> le(const Vectorized<Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> eq(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> ne(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> gt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> ge(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> lt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> le(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
 };
 
 // Refer to
 // https://github.com/pytorch/pytorch/pull/153364#discussion_r2086509353 FP8 +,
 // -, *, /, planned to be deleted in the future and here is just to make
 // compiler happy
-Vectorized<Float8_e5m2> inline operator+(
-    const Vectorized<Float8_e5m2>& a,
-    const Vectorized<Float8_e5m2>& b) {
+Vectorized<torch::headeronly::Float8_e5m2> inline operator+(
+    const Vectorized<torch::headeronly::Float8_e5m2>& a,
+    const Vectorized<torch::headeronly::Float8_e5m2>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_add_ps(x, y);
   });
 }
 
-Vectorized<Float8_e5m2> inline operator-(
-    const Vectorized<Float8_e5m2>& a,
-    const Vectorized<Float8_e5m2>& b) {
+Vectorized<torch::headeronly::Float8_e5m2> inline operator-(
+    const Vectorized<torch::headeronly::Float8_e5m2>& a,
+    const Vectorized<torch::headeronly::Float8_e5m2>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_sub_ps(x, y);
   });
 }
 
-Vectorized<Float8_e5m2> inline operator*(
-    const Vectorized<Float8_e5m2>& a,
-    const Vectorized<Float8_e5m2>& b) {
+Vectorized<torch::headeronly::Float8_e5m2> inline operator*(
+    const Vectorized<torch::headeronly::Float8_e5m2>& a,
+    const Vectorized<torch::headeronly::Float8_e5m2>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_mul_ps(x, y);
   });
 }
 
-Vectorized<Float8_e5m2> inline operator/(
-    const Vectorized<Float8_e5m2>& a,
-    const Vectorized<Float8_e5m2>& b) {
+Vectorized<torch::headeronly::Float8_e5m2> inline operator/(
+    const Vectorized<torch::headeronly::Float8_e5m2>& a,
+    const Vectorized<torch::headeronly::Float8_e5m2>& b) {
   return binary_fp8_op_as_fp32(a, b, [](const __m512& x, const __m512& y) {
     return _mm512_div_ps(x, y);
   });
 }
 
-Vectorized<Float8_e5m2> inline operator&(
-    const Vectorized<Float8_e5m2>& a,
-    const Vectorized<Float8_e5m2>& b) {
+Vectorized<torch::headeronly::Float8_e5m2> inline operator&(
+    const Vectorized<torch::headeronly::Float8_e5m2>& a,
+    const Vectorized<torch::headeronly::Float8_e5m2>& b) {
   return _mm512_and_si512(a, b);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::eq(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this == other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::eq(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::ne(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this == other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::ne(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::gt(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this > other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::gt(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::ge(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this >= other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::ge(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::lt(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this < other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::lt(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<Float8_e5m2> Vectorized<Float8_e5m2>::le(
-    const Vectorized<Float8_e5m2>& other) const {
-  return (*this <= other) & Vectorized<Float8_e5m2>(1.0f);
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::le(
+    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
 #endif
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec
+
+#if defined(CPU_CAPABILITY_AVX512) && !defined(_MSC_VER)
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
+inline namespace CPU_CAPABILITY {
+
+using at::vec::cvtfp8e4m3_fp32;
+using at::vec::cvtfp8e5m2_fp32;
+using at::vec::fp32_to_fp8e4m3_scalar;
+using at::vec::fp32_to_fp8e5m2_scalar;
+using at::vec::fp8e4m3_to_fp32_scalar;
+using at::vec::fp8e5m2_to_fp32_scalar;
+
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(torch, headeronly, vec)
+#endif

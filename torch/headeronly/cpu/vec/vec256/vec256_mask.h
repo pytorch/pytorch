@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <ATen/cpu/vec/vec_mask.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec_mask.h>
 
 namespace at::vec {
 inline namespace CPU_CAPABILITY {

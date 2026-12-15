@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
 
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 
 #if defined(CPU_CAPABILITY_SVE256)
 

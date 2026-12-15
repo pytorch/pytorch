@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 #include <sleef.h>
 namespace at {
 namespace vec {
@@ -29,6 +29,7 @@ class Vectorized<float> {
   } __attribute__((__may_alias__));
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = float;
   using vec_internal_type = vfloat32;
   using vec_internal_mask_type = vbool32;
@@ -252,13 +253,13 @@ class Vectorized<float> {
   }
 
   bool has_inf_nan() const {
-    for (const auto i : c10::irange(size() / 2)) {
-      if (_isnan(_vec0[i]) || _isinf(_vec0[i])) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
+      if (torch::headeronly::_isnan(_vec0[i]) || torch::headeronly::_isinf(_vec0[i])) {
         return true;
       }
     }
-    for (const auto i : c10::irange(size() / 2)) {
-      if (_isnan(_vec1[i]) || _isinf(_vec1[i])) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
+      if (torch::headeronly::_isnan(_vec1[i]) || torch::headeronly::_isinf(_vec1[i])) {
         return true;
       }
     }
@@ -323,14 +324,14 @@ class Vectorized<float> {
   }
 
   Vectorized<float> erfinv() const {
-    return map(calc_erfinv);
+    return map(torch::headeronly::calc_erfinv);
   }
 
   Vectorized<float> angle() const {
     auto tmp = blendv(
         Vectorized<float>(0),
-        Vectorized<float>(c10::pi<float>),
-        Vectorized<float>(c10::pi<float>).copysign(*this) <
+        Vectorized<float>(torch::headeronly::pi<float>),
+        Vectorized<float>(torch::headeronly::pi<float>).copysign(*this) <
             Vectorized<float>(0));
     return blendv(tmp, *this, isnan());
   }
@@ -441,23 +442,23 @@ class Vectorized<float> {
   }
 
   Vectorized<float> igamma(const Vectorized<float>& x) const {
-    return mapbi(calc_igamma, x);
+    return mapbi(torch::headeronly::calc_igamma, x);
   }
 
   Vectorized<float> igammac(const Vectorized<float>& x) const {
-    return mapbi(calc_igammac, x);
+    return mapbi(torch::headeronly::calc_igammac, x);
   }
 
   Vectorized<float> i0() const {
-    return map(calc_i0);
+    return map(torch::headeronly::calc_i0);
   }
 
   Vectorized<float> i0e() const {
-    return map(calc_i0e);
+    return map(torch::headeronly::calc_i0e);
   }
 
   Vectorized<float> digamma() const {
-    return map(calc_digamma);
+    return map(torch::headeronly::calc_digamma);
   }
 
   DEFINE_MEMBER_OP(operator==, float, vec_cmpeq)

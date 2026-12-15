@@ -3,9 +3,9 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/irange.h>
 
 #include <limits>
 #if (defined(CPU_CAPABILITY_AVX512))
@@ -28,6 +28,7 @@ class Vectorized<double> {
   static constexpr __m512i zero_vector{0, 0, 0, 0, 0, 0, 0, 0};
 
  public:
+  using headeronly_vector_tag = std::true_type;
   // values needs to be public for compilation with clang
   // as vec512.h uses it
   __m512d values;
@@ -147,7 +148,7 @@ class Vectorized<double> {
   Vectorized<double> map(double (*const f)(double)) const {
     __at_align__ double tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
     return loadu(tmp);
@@ -169,7 +170,7 @@ class Vectorized<double> {
         _mm512_mask_set1_epi64(zero_vector, not_nan_mask, 0xFFFFFFFFFFFFFFFF);
     const auto nan_mask =
         _mm512_cmp_pd_mask(_mm512_castsi512_pd(not_nan), zero_vec, _CMP_EQ_OQ);
-    const auto pi = _mm512_set1_pd(c10::pi<double>);
+    const auto pi = _mm512_set1_pd(torch::headeronly::pi<double>);
 
     const auto neg_mask = _mm512_movepi64_mask(_mm512_castpd_si512(values));
     auto angle = _mm512_mask_blend_pd(neg_mask, zero_vec, pi);
@@ -216,7 +217,7 @@ class Vectorized<double> {
     return Vectorized<double>(Sleef_erfcd8_u15(values));
   }
   Vectorized<double> erfinv() const {
-    return map(calc_erfinv);
+    return map(torch::headeronly::calc_erfinv);
   }
   Vectorized<double> exp() const {
     return Vectorized<double>(Sleef_expd8_u10(values));
@@ -240,21 +241,21 @@ class Vectorized<double> {
     return Vectorized<double>(Sleef_hypotd8_u05(values, b));
   }
   Vectorized<double> i0() const {
-    return map(calc_i0);
+    return map(torch::headeronly::calc_i0);
   }
   Vectorized<double> i0e() const {
-    return map(calc_i0e);
+    return map(torch::headeronly::calc_i0e);
   }
   Vectorized<double> digamma() const {
-    return map(calc_digamma);
+    return map(torch::headeronly::calc_digamma);
   }
   Vectorized<double> igamma(const Vectorized<double>& x) const {
     __at_align__ double tmp[size()];
     __at_align__ double tmp_x[size()];
     store(tmp);
     x.store(tmp_x);
-    for (const auto i : c10::irange(size())) {
-      tmp[i] = calc_igamma(tmp[i], tmp_x[i]);
+    for (const auto i : torch::headeronly::irange(size())) {
+      tmp[i] = torch::headeronly::calc_igamma(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }
@@ -263,8 +264,8 @@ class Vectorized<double> {
     __at_align__ double tmp_x[size()];
     store(tmp);
     x.store(tmp_x);
-    for (const auto i : c10::irange(size())) {
-      tmp[i] = calc_igammac(tmp[i], tmp_x[i]);
+    for (const auto i : torch::headeronly::irange(size())) {
+      tmp[i] = torch::headeronly::calc_igammac(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }

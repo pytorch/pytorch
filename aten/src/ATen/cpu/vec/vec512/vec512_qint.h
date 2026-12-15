@@ -5,6 +5,7 @@
 
 #include <ATen/cpu/vec/intrinsics.h>
 #include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
 #include <ATen/native/quantized/AffineQuantizerBase.h>
 
 #include <c10/util/irange.h>
@@ -64,13 +65,6 @@ struct Vectorizedqi {
   }
 };
 
-template <typename T>
-__m512i pack_saturate_and_clamp(
-    __m512i first,
-    __m512i second,
-    T min_val,
-    T max_val);
-
 template <>
 inline __m512i pack_saturate_and_clamp<int32_t>(
     __m512i first [[maybe_unused]],
@@ -80,132 +74,6 @@ inline __m512i pack_saturate_and_clamp<int32_t>(
   // This function is for linkage only, will not be used
   TORCH_CHECK(false, "pack_saturate_and_clamp<int32_t> is not supported");
   return __m512i{};
-}
-
-template <>
-inline __m512i pack_saturate_and_clamp<int8_t>(
-    __m512i first,
-    __m512i second,
-    int8_t min_val,
-    int8_t max_val) {
-  __m512i packed_and_sat = _mm512_packs_epi16(first, second);
-  return _mm512_max_epi8(
-      _mm512_set1_epi8(min_val),
-      _mm512_min_epi8(packed_and_sat, _mm512_set1_epi8(max_val)));
-}
-
-template <>
-inline __m512i pack_saturate_and_clamp<uint8_t>(
-    __m512i first,
-    __m512i second,
-    uint8_t min_val,
-    uint8_t max_val) {
-  __m512i packed_and_sat = _mm512_packus_epi16(first, second);
-  return _mm512_max_epu8(
-      _mm512_set1_epi8(min_val),
-      _mm512_min_epu8(packed_and_sat, _mm512_set1_epi8(max_val)));
-}
-
-template <typename T>
-typename std::enable_if_t<
-    std::is_same_v<T, uint8_t> || std::is_same_v<T, int8_t>,
-    at::vec::Vectorized<
-        float>> inline convert_int8_to_float(at::vec::Vectorized<T> src) {
-  // Note: this function only convert inputs number of elements equal to
-  // at::vec::Vectorized<float>.size() Only handle first 16*8 bits
-  __m128i input_128 = _mm512_castsi512_si128(src);
-  // Convert from 16*uint8/int8 to 16*int32
-  __m512i input_512_extended;
-  if constexpr (std::is_same_v<T, uint8_t>)
-    input_512_extended = _mm512_cvtepu8_epi32(input_128);
-  else
-    input_512_extended = _mm512_cvtepi8_epi32(input_128);
-  // Convert from 16*int32 to 16*float32
-  return _mm512_cvtepi32_ps(input_512_extended);
-}
-
-template <typename T>
-at::vec::Vectorized<T> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src);
-
-template <>
-at::vec::Vectorized<int8_t> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // Convert from float32 to int32 with truncation
-  __m512i x_values_int32 = _mm512_cvttps_epi32(src);
-
-  // Convert from int32 to int16 using signed saturation
-  __m512i xy_packed_v = _mm512_packs_epi32(x_values_int32, x_values_int32);
-
-  constexpr auto min_val = std::numeric_limits<int8_t>::min();
-  constexpr auto max_val = std::numeric_limits<int8_t>::max();
-
-  // Convert from int16 to int8 using unsigned saturation
-  __m512i xyzw_clamped_v = pack_saturate_and_clamp<int8_t>(
-      xy_packed_v, xy_packed_v, min_val, max_val);
-  __m512i permute_mask_v = _mm512_set_epi32(
-      0x0f,
-      0x0b,
-      0x07,
-      0x03,
-      0x0e,
-      0x0a,
-      0x06,
-      0x02,
-      0x0d,
-      0x09,
-      0x05,
-      0x01,
-      0x0c,
-      0x08,
-      0x04,
-      0x00);
-  return _mm512_permutexvar_epi32(permute_mask_v, xyzw_clamped_v);
-}
-
-template <>
-at::vec::Vectorized<uint8_t> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // The type of *_val should be int32_t to ensure correct clamping behavior.
-  constexpr auto min_val = std::numeric_limits<int32_t>::min();
-  constexpr auto max_val = std::numeric_limits<int32_t>::max();
-  __m512 float32_min_val = _mm512_set1_ps(float(min_val));
-  __m512 float32_max_val = _mm512_set1_ps(float(max_val));
-  __m512 float32_src = _mm512_max_ps(src, float32_min_val);
-  float32_src = _mm512_min_ps(float32_src, float32_max_val);
-  __m512i int32_src_clamped = _mm512_cvttps_epi32(float32_src);
-  __m128i int8_src = _mm512_cvtepi32_epi8(int32_src_clamped);
-  return _mm512_castsi128_si512(int8_src);
-}
-
-template <typename T>
-at::vec::Vectorized<T> inline round_convert_float_to_int8(
-    at::vec::Vectorized<float> src);
-
-template <>
-at::vec::Vectorized<int8_t> inline round_convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // Convert from float32 to int32 with round nearest
-  __m512i int32_src_round = _mm512_cvt_roundps_epi32(
-      src, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-  // Convert from int32 to int8 with saturate
-  __m128i int8_src = _mm512_cvtsepi32_epi8(int32_src_round);
-  return _mm512_castsi128_si512(int8_src);
-}
-
-template <>
-at::vec::Vectorized<uint8_t> inline round_convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // Clamp float32 to unsigned int range
-  constexpr auto min_val = std::numeric_limits<uint8_t>::min();
-  __m512 float32_min_val = _mm512_set1_ps(float(min_val));
-  __m512 float32_src = _mm512_max_ps(src, float32_min_val);
-  // Convert from float32 to int32 with round nearest
-  __m512i int32_src_round = _mm512_cvt_roundps_epi32(
-      float32_src, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-  // Convert from int32 to int8 with saturate
-  __m128i int8_src = _mm512_cvtusepi32_epi8(int32_src_round);
-  return _mm512_castsi128_si512(int8_src);
 }
 
 template <typename T>

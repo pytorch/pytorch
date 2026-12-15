@@ -1,9 +1,9 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/macros/Macros.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/macros/Macros.h>
+#include <torch/headeronly/util/irange.h>
 #include <cmath>
 
 #if defined(__ARM_FEATURE_SVE)
@@ -59,6 +59,7 @@ class Vectorized<double> {
   float64x2_t values;
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = double;
   using size_type = int;
   static constexpr size_type size() {
@@ -181,7 +182,7 @@ class Vectorized<double> {
   }
   Vectorized<double> angle() const {
     auto zero = Vectorized<double>(0.0);
-    auto pi = Vectorized<double>(c10::pi<double>);
+    auto pi = Vectorized<double>(torch::headeronly::pi<double>);
     auto tmp = blendv(
         zero,
         pi,
@@ -298,7 +299,7 @@ class Vectorized<double> {
         });
   }
   Vectorized<double> i0() const {
-    return map(calc_i0);
+    return map(torch::headeronly::calc_i0);
   }
   Vectorized<double> nextafter(const Vectorized<double>& b) const {
     USE_SLEEF(
@@ -377,7 +378,7 @@ class Vectorized<double> {
         Vectorized<double>(Sleef_lgammad2_u10(values)), map(std::lgamma));
   }
   Vectorized<double> erfinv() const {
-    return map(calc_erfinv);
+    return map(torch::headeronly::calc_erfinv);
   }
   Vectorized<double> exp_u20() const {
     return exp();
@@ -386,10 +387,10 @@ class Vectorized<double> {
     return exp();
   }
   Vectorized<double> i0e() const {
-    return map(calc_i0e);
+    return map(torch::headeronly::calc_i0e);
   }
   Vectorized<double> digamma() const {
-    return map(calc_digamma);
+    return map(torch::headeronly::calc_digamma);
   }
   Vectorized<double> igamma(const Vectorized<double>& x) const {
     __at_align__ double tmp[size()];
@@ -397,7 +398,7 @@ class Vectorized<double> {
     store(tmp);
     x.store(tmp_x);
     for (int64_t i = 0; i < size(); i++) {
-      tmp[i] = calc_igamma(tmp[i], tmp_x[i]);
+      tmp[i] = torch::headeronly::calc_igamma(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }
@@ -407,7 +408,7 @@ class Vectorized<double> {
     store(tmp);
     x.store(tmp_x);
     for (int64_t i = 0; i < size(); i++) {
-      tmp[i] = calc_igammac(tmp[i], tmp_x[i]);
+      tmp[i] = torch::headeronly::calc_igammac(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }

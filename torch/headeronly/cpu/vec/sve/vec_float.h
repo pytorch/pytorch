@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/sve/sve_helper.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/sve/sve_helper.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 #include <cmath>
 #if defined(__aarch64__) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
 #include <sleef.h>
@@ -11,15 +11,7 @@
 #define USE_SLEEF(sleef_code, non_sleef_code) non_sleef_code
 #endif
 
-namespace at::vec {
-// Note [CPU_CAPABILITY namespace]
-// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// This header, and all of its subheaders, will be compiled with
-// different architecture flags for each supported set of vector
-// intrinsics. So we need to make sure they aren't inadvertently
-// linked together. We do this by declaring objects in an `inline
-// namespace` which changes the name mangling, but can still be
-// accessed as `at::vec`.
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
@@ -106,6 +98,25 @@ static inline svfloat32_t fexp_u20(svfloat32_t values) {
 }
 #endif
 
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(torch, headeronly, vec)
+
+namespace at::vec {
+// Note [CPU_CAPABILITY namespace]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// This header, and all of its subheaders, will be compiled with
+// different architecture flags for each supported set of vector
+// intrinsics. So we need to make sure they aren't inadvertently
+// linked together. We do this by declaring objects in an `inline
+// namespace` which changes the name mangling, but can still be
+// accessed as `at::vec`.
+inline namespace CPU_CAPABILITY {
+
+#if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
+using torch::headeronly::vec::exp_u20_fast_path;
+using torch::headeronly::vec::fexp_u20;
+#endif
+
 #if defined(CPU_CAPABILITY_SVE256)
 
 template <>
@@ -122,6 +133,7 @@ class Vectorized<float> {
   vls_float32_t values;
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = float;
   using size_type = int;
   static constexpr size_type size() {
@@ -267,7 +279,7 @@ class Vectorized<float> {
   Vectorized<float> angle() const {
     const auto nan_vec = svdup_n_f32(NAN);
     const auto nan_mask = svcmpuo_f32(ptrue, values, ZERO_F32);
-    const auto pi = svdup_n_f32(c10::pi<float>);
+    const auto pi = svdup_n_f32(torch::headeronly::pi<float>);
 
     const auto neg_mask =
         svcmplt_n_s32(ptrue, svreinterpret_s32_f32(values), 0);
@@ -366,7 +378,7 @@ class Vectorized<float> {
         Vectorized<float>(Sleef_erfcfx_u15sve(values)), map(std::erfc));
   }
   Vectorized<float> erfinv() const {
-    return map(calc_erfinv);
+    return map(torch::headeronly::calc_erfinv);
   }
   Vectorized<float> exp() const {
     return USE_SLEEF(
@@ -388,10 +400,10 @@ class Vectorized<float> {
     if (svptest_any(svptrue_b32(), is_special_case)) {
       return exp();
     }
-    return at::vec::exp_u20_fast_path(values);
+    return torch::headeronly::vec::exp_u20_fast_path(values);
   }
   Vectorized<float> fexp_u20() const {
-    return at::vec::fexp_u20(values);
+    return torch::headeronly::vec::fexp_u20(values);
   }
 #ifdef AT_VEC_CUSTOM_MATH
   Vectorized<float> fmod(const Vectorized<float>& q) const;
@@ -436,13 +448,13 @@ class Vectorized<float> {
         });
   }
   Vectorized<float> i0() const {
-    return map(calc_i0);
+    return map(torch::headeronly::calc_i0);
   }
   Vectorized<float> i0e() const {
-    return map(calc_i0e);
+    return map(torch::headeronly::calc_i0e);
   }
   Vectorized<float> digamma() const {
-    return map(calc_digamma);
+    return map(torch::headeronly::calc_digamma);
   }
   Vectorized<float> igamma(const Vectorized<float>& x) const {
     __at_align__ float tmp[size()];
@@ -450,7 +462,7 @@ class Vectorized<float> {
     store(tmp);
     x.store(tmp_x);
     for (int64_t i = 0; i < size(); i++) {
-      tmp[i] = calc_igamma(tmp[i], tmp_x[i]);
+      tmp[i] = torch::headeronly::calc_igamma(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }
@@ -460,7 +472,7 @@ class Vectorized<float> {
     store(tmp);
     x.store(tmp_x);
     for (int64_t i = 0; i < size(); i++) {
-      tmp[i] = calc_igammac(tmp[i], tmp_x[i]);
+      tmp[i] = torch::headeronly::calc_igammac(tmp[i], tmp_x[i]);
     }
     return loadu(tmp);
   }
@@ -814,15 +826,15 @@ inline void convert(const float* src, float* dst, int64_t n) {
 
 // The Half conversions below access Half values as their only member.
 static_assert(
-    std::is_standard_layout_v<at::Half> &&
-    std::is_same_v<decltype(at::Half::x), uint16_t> &&
-    sizeof(at::Half) == sizeof(uint16_t));
+    std::is_standard_layout_v<torch::headeronly::Half> &&
+    std::is_same_v<decltype(torch::headeronly::Half::x), uint16_t> &&
+    sizeof(torch::headeronly::Half) == sizeof(uint16_t));
 
 template <>
-inline void convert(const float* src, at::Half* dst, int64_t n) {
+inline void convert(const float* src, torch::headeronly::Half* dst, int64_t n) {
   const int64_t fraction = n % Vectorized<float>::size();
   // Access the values as their uint16_t member: GCC assumes that float16_t
-  // accesses cannot alias at::Half (strict aliasing).
+  // accesses cannot alias torch::headeronly::Half (strict aliasing).
   auto dst_u16 = reinterpret_cast<uint16_t*>(dst);
   svbool_t pg_16 = svwhilelt_b16(0ull, Vectorized<float>::size());
   svbool_t pg_32 = svwhilelt_b32(0ull, Vectorized<float>::size());
@@ -843,7 +855,7 @@ inline void convert(const float* src, at::Half* dst, int64_t n) {
 }
 
 template <>
-inline void convert(const at::Half* src, float* dst, int64_t n) {
+inline void convert(const torch::headeronly::Half* src, float* dst, int64_t n) {
   const int64_t fraction = n % Vectorized<float>::size();
   // Access the values as their uint16_t member, as above.
   auto src_u16 = reinterpret_cast<const uint16_t*>(src);

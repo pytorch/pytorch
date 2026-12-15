@@ -1,16 +1,18 @@
+#pragma once
+
 
 #pragma once
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/complex.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/complex.h>
+#include <torch/headeronly/util/irange.h>
 
 namespace at {
 namespace vec {
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
-using ComplexFlt = c10::complex<float>;
+using ComplexFlt = torch::headeronly::complex<float>;
 
 template <>
 struct is_vec_specialized_for<ComplexFlt> : std::bool_constant<true> {};
@@ -31,6 +33,7 @@ class Vectorized<ComplexFlt> {
   } __attribute__((__may_alias__));
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = ComplexFlt;
   using vec_internal_type = vfloat32;
   using vec_internal_mask_type = vbool32;
@@ -241,7 +244,7 @@ class Vectorized<ComplexFlt> {
   Vectorized<ComplexFlt> map(ComplexFlt (*const f)(ComplexFlt)) const {
     __at_align__ ComplexFlt tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
     return loadu(tmp);
@@ -250,7 +253,7 @@ class Vectorized<ComplexFlt> {
   Vectorized<ComplexFlt> map(ComplexFlt (*const f)(const ComplexFlt&)) const {
     __at_align__ ComplexFlt tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
     return loadu(tmp);
@@ -459,7 +462,7 @@ class Vectorized<ComplexFlt> {
     __at_align__ ComplexFlt y_tmp[size()];
     store(x_tmp);
     exp.store(y_tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       x_tmp[i] = std::pow(x_tmp[i], y_tmp[i]);
     }
     return loadu(x_tmp);
@@ -511,16 +514,16 @@ class Vectorized<ComplexFlt> {
   Vectorized<ComplexFlt> inline operator/(
       const Vectorized<ComplexFlt>& b) const {
 #if 1
-    __at_align__ c10::complex<float>
-        tmp1[Vectorized<c10::complex<float>>::size()];
-    __at_align__ c10::complex<float>
-        tmp2[Vectorized<c10::complex<float>>::size()];
-    __at_align__ c10::complex<float>
-        out[Vectorized<c10::complex<float>>::size()];
+    __at_align__ torch::headeronly::complex<float>
+        tmp1[Vectorized<torch::headeronly::complex<float>>::size()];
+    __at_align__ torch::headeronly::complex<float>
+        tmp2[Vectorized<torch::headeronly::complex<float>>::size()];
+    __at_align__ torch::headeronly::complex<float>
+        out[Vectorized<torch::headeronly::complex<float>>::size()];
     this->store(tmp1);
     b.store(tmp2);
 
-    for (const auto i : c10::irange(Vectorized<c10::complex<float>>::size())) {
+    for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<float>>::size())) {
       out[i] = tmp1[i] / tmp2[i];
     }
     return loadu(out);
@@ -569,7 +572,7 @@ class Vectorized<ComplexFlt> {
     return map(std::exp);
   }
   Vectorized<ComplexFlt> exp2() const {
-    return map(exp2_impl);
+    return map(torch::headeronly::exp2_impl);
   }
   Vectorized<ComplexFlt> expm1() const {
     return map(std::expm1);
@@ -589,7 +592,7 @@ class Vectorized<ComplexFlt> {
   }
 
   Vectorized<ComplexFlt> sgn() const {
-    return map(at::native::sgn_impl);
+    return map(torch::headeronly::native::sgn_impl);
   }
 
   Vectorized<ComplexFlt> operator<(const Vectorized<ComplexFlt>&) const =
@@ -746,16 +749,16 @@ template <>
 Vectorized<ComplexFlt> C10_ALWAYS_INLINE
 operator/(const Vectorized<ComplexFlt>& a, const Vectorized<ComplexFlt>& b) {
   // Take absolute values of real and imaginary parts of b
-  __at_align__ c10::complex<float>
-      tmp1[Vectorized<c10::complex<float>>::size()];
-  __at_align__ c10::complex<float>
-      tmp2[Vectorized<c10::complex<float>>::size()];
-  __at_align__ c10::complex<float> out[Vectorized<c10::complex<float>>::size()];
+  __at_align__ torch::headeronly::complex<float>
+      tmp1[Vectorized<torch::headeronly::complex<float>>::size()];
+  __at_align__ torch::headeronly::complex<float>
+      tmp2[Vectorized<torch::headeronly::complex<float>>::size()];
+  __at_align__ torch::headeronly::complex<float> out[Vectorized<torch::headeronly::complex<float>>::size()];
   a.store(tmp1);
   b.store(tmp2);
   for (const auto i :
-       c10::irange(Vectorized<c10::complex<float>>::
-                       size())) { //{Vectorized<c10::complex<float>>::size()))
+       torch::headeronly::irange(Vectorized<torch::headeronly::complex<float>>::
+                       size())) { //{Vectorized<torch::headeronly::complex<float>>::size()))
                                   //{
     out[i] = tmp1[i] / tmp2[i];
   }

@@ -3,12 +3,12 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec128/vec128_float_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_reduced_precision_common_neon.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/Half.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec128/vec128_float_neon.h>
+#include <torch/headeronly/cpu/vec/vec128/vec128_reduced_precision_common_neon.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/Half.h>
+#include <torch/headeronly/util/irange.h>
 
 namespace at::vec {
 // See Note [CPU_CAPABILITY namespace]
@@ -58,26 +58,26 @@ struct BlendHalfRegs<index, false> {
 };
 
 template <>
-struct is_vec_specialized_for<c10::Half> : std::bool_constant<true> {};
+struct is_vec_specialized_for<torch::headeronly::Half> : std::bool_constant<true> {};
 
 // On ARM, Half type supports float16_t->Half constructor and Half->float16_t
 // conversion
 template <>
-class Vectorized<c10::Half> : public Vectorized16<
+class Vectorized<torch::headeronly::Half> : public Vectorized16<
                                   float16x8_t,
-                                  c10::Half,
+                                  torch::headeronly::Half,
                                   BlendHalfRegs,
-                                  Vectorized<c10::Half>> {
+                                  Vectorized<torch::headeronly::Half>> {
   using Base = Vectorized16<
       float16x8_t,
-      c10::Half,
+      torch::headeronly::Half,
       BlendHalfRegs,
-      Vectorized<c10::Half>>;
+      Vectorized<torch::headeronly::Half>>;
   friend Base;
 
  private:
   // We use these private map functions to implement various methods
-  Vectorized<c10::Half> map_with_vec_float_method(
+  Vectorized<torch::headeronly::Half> map_with_vec_float_method(
       Vectorized<float> (Vectorized<float>::*m)() const) const {
     float32x4_t v00 = vcvt_f32_f16(vget_low_f16(values));
     float32x4_t v01 = vcvt_f32_f16(vget_high_f16(values));
@@ -85,11 +85,11 @@ class Vectorized<c10::Half> : public Vectorized16<
     Vectorized<float> mv1 = (Vectorized<float>(v01).*m)();
     float16x4_t r00 = vcvt_f16_f32(mv0);
     float16x4_t r01 = vcvt_f16_f32(mv1);
-    return Vectorized<c10::Half>(vcombine_f16(r00, r01));
+    return Vectorized<torch::headeronly::Half>(vcombine_f16(r00, r01));
   }
 
-  Vectorized<c10::Half> map2_with_vec_float_method(
-      const Vectorized<c10::Half>& second,
+  Vectorized<torch::headeronly::Half> map2_with_vec_float_method(
+      const Vectorized<torch::headeronly::Half>& second,
       Vectorized<float> (Vectorized<float>::*m)(const Vectorized<float>&)
           const) const {
     float32x4_t v00 = vcvt_f32_f16(vget_low_f16(values));
@@ -104,11 +104,11 @@ class Vectorized<c10::Half> : public Vectorized16<
     float16x4_t r01 = vcvt_f16_f32(mv1);
 
     // Pack result into Vectorized<c10::Half>
-    return Vectorized<c10::Half>(vcombine_f16(r00, r01));
+    return Vectorized<torch::headeronly::Half>(vcombine_f16(r00, r01));
   }
 
-  Vectorized<c10::Half> map2_bitmask_with_vec_float_method(
-      const Vectorized<c10::Half>& second,
+  Vectorized<torch::headeronly::Half> map2_bitmask_with_vec_float_method(
+      const Vectorized<torch::headeronly::Half>& second,
       Vectorized<float> (Vectorized<float>::*m)(const Vectorized<float>&)
           const) const {
     float32x4_t v00 = vcvt_f32_f16(vget_low_f16(values));
@@ -128,17 +128,18 @@ class Vectorized<c10::Half> : public Vectorized16<
         vreinterpret_f16_u16(vmovn_u32(vreinterpretq_u32_f32(mv1)));
 
     // Pack result into Vectorized<c10::Half>
-    return Vectorized<c10::Half>(vcombine_f16(r00, r01));
+    return Vectorized<torch::headeronly::Half>(vcombine_f16(r00, r01));
   }
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
   Vectorized() = default;
 
   // A ctor that accepts c10::Half is needed to fit interface with vec_base.h
   // A second constructor that takes float16_t is also included
-  Vectorized(c10::Half val) : Vectorized((float16_t)val) {}
+  Vectorized(torch::headeronly::Half val) : Vectorized((float16_t)val) {}
   Vectorized(float16_t val) : Vectorized16(vdupq_n_f16(val)) {}
   Vectorized(
       value_type val0,
@@ -152,10 +153,10 @@ class Vectorized<c10::Half> : public Vectorized16<
       : Vectorized16(
             float16x8_t{val0, val1, val2, val3, val4, val5, val6, val7}) {}
 
-  static Vectorized<c10::Half> blendv(
-      const Vectorized<c10::Half>& a,
-      const Vectorized<c10::Half>& b,
-      const Vectorized<c10::Half>& mask) {
+  static Vectorized<torch::headeronly::Half> blendv(
+      const Vectorized<torch::headeronly::Half>& a,
+      const Vectorized<torch::headeronly::Half>& b,
+      const Vectorized<torch::headeronly::Half>& mask) {
     // Note: using blendv is very awkward because 0xFFFF is one of
     // many NaN's in FP16 It's unfortunate that the mask has type Half
     // (required from vec_base)
@@ -169,16 +170,16 @@ class Vectorized<c10::Half> : public Vectorized16<
     // NOTE [vbslq_f16]: vbslq_f16 doesn't work on clang without
     // __ARM_FEATURE_FP16_VECTOR_ARITHMETIC. vbslq_u16 generates the
     // same instruction anyway. see https://godbolt.org/z/cY4a55Y7P
-    Vectorized<c10::Half> vec(mask.values);
+    Vectorized<torch::headeronly::Half> vec(mask.values);
     vec.values = vreinterpretq_f16_u16(vbslq_u16(
         vreinterpretq_u16_f16(vec.values),
         vreinterpretq_u16_f16(b.values),
         vreinterpretq_u16_f16(a.values)));
     return vec;
   }
-  static Vectorized<c10::Half> set(
-      const Vectorized<c10::Half>& a,
-      const Vectorized<c10::Half>& b,
+  static Vectorized<torch::headeronly::Half> set(
+      const Vectorized<torch::headeronly::Half>& a,
+      const Vectorized<torch::headeronly::Half>& b,
       int64_t count = size()) {
     uint16_t pre_mask[size()] = {0};
     for (int i = 0; i < count; i++) {
@@ -188,14 +189,14 @@ class Vectorized<c10::Half> : public Vectorized16<
 
     // Using blendv is awkward because 0xFFFF is one of many NaN's in FP16
     // so we directly use vbslq_u16 instead. (See NOTE [vbslq_f16] above.)
-    Vectorized<c10::Half> vec(vreinterpretq_f16_u16(vbslq_u16(
+    Vectorized<torch::headeronly::Half> vec(vreinterpretq_f16_u16(vbslq_u16(
         mask,
         vreinterpretq_u16_f16(b.values),
         vreinterpretq_u16_f16(a.values))));
 
     return vec;
   }
-  static Vectorized<c10::Half> loadu(const void* ptr, int64_t count = size()) {
+  static Vectorized<torch::headeronly::Half> loadu(const void* ptr, int64_t count = size()) {
     if (count == size()) {
       return vld1q_f16(reinterpret_cast<const float16_t*>(ptr));
     }
@@ -246,75 +247,75 @@ class Vectorized<c10::Half> : public Vectorized16<
     return mask;
 #endif // __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
   }
-  Vectorized<c10::Half> isnan() const {
+  Vectorized<torch::headeronly::Half> isnan() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return vreinterpretq_f16_u16(vmvnq_u16(vceqq_f16(values, values)));
 #else
     // NOTE: we could make this faster by doing vectorized checks of
     // exponent/payload bits.
-    __at_align__ c10::Half tmp[size()];
-    __at_align__ c10::Half res[size()];
+    __at_align__ torch::headeronly::Half tmp[size()];
+    __at_align__ torch::headeronly::Half res[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
-      if (_isnan(tmp[i])) {
-        std::memset(static_cast<void*>(&res[i]), 0xFF, sizeof(c10::Half));
+    for (const auto i : torch::headeronly::irange(size())) {
+      if (torch::headeronly::_isnan(tmp[i])) {
+        std::memset(static_cast<void*>(&res[i]), 0xFF, sizeof(torch::headeronly::Half));
       } else {
-        std::memset(static_cast<void*>(&res[i]), 0, sizeof(c10::Half));
+        std::memset(static_cast<void*>(&res[i]), 0, sizeof(torch::headeronly::Half));
       }
     }
     return loadu(res);
 #endif
   }
   bool has_inf_nan() const {
-    __at_align__ c10::Half tmp[size()];
+    __at_align__ torch::headeronly::Half tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
-      if (_isnan(tmp[i]) || _isinf(tmp[i])) {
+    for (const auto i : torch::headeronly::irange(size())) {
+      if (torch::headeronly::_isnan(tmp[i]) || torch::headeronly::_isinf(tmp[i])) {
         return true;
       }
     }
     return false;
   }
-  Vectorized<c10::Half> abs() const {
+  Vectorized<torch::headeronly::Half> abs() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(vabsq_f16(values));
+    return Vectorized<torch::headeronly::Half>(vabsq_f16(values));
 #else
     return map_with_vec_float_method(&Vectorized<float>::abs);
 #endif
   }
-  Vectorized<c10::Half> frac() const;
-  Vectorized<c10::Half> neg() const {
+  Vectorized<torch::headeronly::Half> frac() const;
+  Vectorized<torch::headeronly::Half> neg() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(vnegq_f16(values));
+    return Vectorized<torch::headeronly::Half>(vnegq_f16(values));
 #else
     return map_with_vec_float_method(&Vectorized<float>::neg);
 #endif
   }
-  Vectorized<c10::Half> trunc() const {
+  Vectorized<torch::headeronly::Half> trunc() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(vrndq_f16(values));
+    return Vectorized<torch::headeronly::Half>(vrndq_f16(values));
 #else
     return map_with_vec_float_method(&Vectorized<float>::trunc);
 #endif
   }
-  Vectorized<c10::Half> sqrt() const {
+  Vectorized<torch::headeronly::Half> sqrt() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(vsqrtq_f16(values));
+    return Vectorized<torch::headeronly::Half>(vsqrtq_f16(values));
 #else
     return map_with_vec_float_method(&Vectorized<float>::sqrt);
 #endif
   }
-  Vectorized<c10::Half> reciprocal() const {
+  Vectorized<torch::headeronly::Half> reciprocal() const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     auto ones = vdupq_n_f16(1.0f);
-    return Vectorized<c10::Half>(vdivq_f16(ones, values));
+    return Vectorized<torch::headeronly::Half>(vdivq_f16(ones, values));
 #else
     return map_with_vec_float_method(&Vectorized<float>::reciprocal);
 #endif
   }
-  Vectorized<c10::Half> operator==(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator==(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vceqq_f16(values, other.values)));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -322,9 +323,9 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> operator!=(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator!=(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vmvnq_u16(vceqq_f16(values, other.values))));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -332,9 +333,9 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> operator<(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator<(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcltq_f16(values, other.values)));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -342,9 +343,9 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> operator<=(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator<=(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcleq_f16(values, other.values)));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -352,9 +353,9 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> operator>(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator>(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcgtq_f16(values, other.values)));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -362,9 +363,9 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> operator>=(const Vectorized<c10::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator>=(const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    return Vectorized<c10::Half>(
+    return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcgeq_f16(values, other.values)));
 #else
     return map2_bitmask_with_vec_float_method(
@@ -372,38 +373,38 @@ class Vectorized<c10::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<c10::Half> eq(const Vectorized<c10::Half>& other) const;
-  Vectorized<c10::Half> ne(const Vectorized<c10::Half>& other) const;
-  Vectorized<c10::Half> gt(const Vectorized<c10::Half>& other) const;
-  Vectorized<c10::Half> ge(const Vectorized<c10::Half>& other) const;
-  Vectorized<c10::Half> lt(const Vectorized<c10::Half>& other) const;
-  Vectorized<c10::Half> le(const Vectorized<c10::Half>& other) const;
+  Vectorized<torch::headeronly::Half> eq(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ne(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> gt(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ge(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> lt(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> le(const Vectorized<torch::headeronly::Half>& other) const;
 }; // Vectorized<Half>
 
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_half_float(
-    const Vectorized<Half>& a) {
-  static_assert(Vectorized<Half>::size() == 2 * Vectorized<float>::size());
+    const Vectorized<torch::headeronly::Half>& a) {
+  static_assert(Vectorized<torch::headeronly::Half>::size() == 2 * Vectorized<float>::size());
   float16x8_t x = a;
   float32x4_t x1 = vcvt_f32_f16(vget_low_f16(x));
   float32x4_t x2 = vcvt_f32_f16(vget_high_f16(x));
   return {Vectorized<float>(x1), Vectorized<float>(x2)};
 }
-inline Vectorized<Half> convert_float_half(
+inline Vectorized<torch::headeronly::Half> convert_float_half(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
-  static_assert(Vectorized<Half>::size() == 2 * Vectorized<float>::size());
+  static_assert(Vectorized<torch::headeronly::Half>::size() == 2 * Vectorized<float>::size());
   float32x4_t x = a;
   float32x4_t y = b;
   float16x4_t x1 = vcvt_f16_f32(x);
   float16x4_t x2 = vcvt_f16_f32(y);
-  return Vectorized<Half>(vcombine_f16(x1, x2));
+  return Vectorized<torch::headeronly::Half>(vcombine_f16(x1, x2));
 }
 
 template <typename Op>
-Vectorized<c10::Half> binary_operator_via_float(
+Vectorized<torch::headeronly::Half> binary_operator_via_float(
     Op op,
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
   const auto [a_float_low, a_float_high] = convert_half_float(a);
   const auto [b_float_low, b_float_high] = convert_half_float(b);
   return convert_float_half(
@@ -411,62 +412,62 @@ Vectorized<c10::Half> binary_operator_via_float(
 }
 
 template <>
-Vectorized<c10::Half> inline operator+(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator+(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vaddq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vaddq_f16(a, b));
 #else
   return binary_operator_via_float(std::plus<Vectorized<float>>(), a, b);
 #endif
 }
 
 template <>
-Vectorized<c10::Half> inline operator-(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator-(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vsubq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vsubq_f16(a, b));
 #else
   return binary_operator_via_float(std::minus<Vectorized<float>>(), a, b);
 #endif
 }
 
 template <>
-Vectorized<c10::Half> inline operator*(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator*(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vmulq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vmulq_f16(a, b));
 #else
   return binary_operator_via_float(std::multiplies<Vectorized<float>>(), a, b);
 #endif
 }
 
 template <>
-Vectorized<c10::Half> inline operator/(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline operator/(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vdivq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vdivq_f16(a, b));
 #else
   return binary_operator_via_float(std::divides<Vectorized<float>>(), a, b);
 #endif
 }
 
 // frac. Implement this here so we can use subtraction
-inline Vectorized<c10::Half> Vectorized<c10::Half>::frac() const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::frac() const {
   return *this - this->trunc();
 }
 
 // Implements the IEEE 754 201X `maximum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<c10::Half> inline maximum(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline maximum(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vmaxq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vmaxq_f16(a, b));
 #else
   return binary_operator_via_float(
       static_cast<Vectorized<float> (*)(
@@ -479,11 +480,11 @@ Vectorized<c10::Half> inline maximum(
 // Implements the IEEE 754 201X `minimum` operation, which propagates NaN if
 // either input is a NaN.
 template <>
-Vectorized<c10::Half> inline minimum(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
+Vectorized<torch::headeronly::Half> inline minimum(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vminq_f16(a, b));
+  return Vectorized<torch::headeronly::Half>(vminq_f16(a, b));
 #else
   return binary_operator_via_float(
       static_cast<Vectorized<float> (*)(
@@ -494,88 +495,88 @@ Vectorized<c10::Half> inline minimum(
 }
 
 template <>
-Vectorized<c10::Half> inline clamp(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& min,
-    const Vectorized<c10::Half>& max) {
+Vectorized<torch::headeronly::Half> inline clamp(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& min,
+    const Vectorized<torch::headeronly::Half>& max) {
   return minimum(max, maximum(min, a));
 }
 
 template <>
-Vectorized<c10::Half> inline clamp_max(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& max) {
+Vectorized<torch::headeronly::Half> inline clamp_max(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& max) {
   return minimum(max, a);
 }
 
 template <>
-Vectorized<c10::Half> inline clamp_min(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& min) {
+Vectorized<torch::headeronly::Half> inline clamp_min(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& min) {
   return maximum(min, a);
 }
 
 template <>
-Vectorized<c10::Half> inline operator&(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
-  return Vectorized<c10::Half>(vreinterpretq_f16_u16(
+Vectorized<torch::headeronly::Half> inline operator&(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
+  return Vectorized<torch::headeronly::Half>(vreinterpretq_f16_u16(
       vandq_u16(vreinterpretq_u16_f16(a), vreinterpretq_u16_f16(b))));
 }
 
 template <>
-Vectorized<c10::Half> inline operator|(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
-  return Vectorized<c10::Half>(vreinterpretq_f16_u16(
+Vectorized<torch::headeronly::Half> inline operator|(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
+  return Vectorized<torch::headeronly::Half>(vreinterpretq_f16_u16(
       vorrq_u16(vreinterpretq_u16_f16(a), vreinterpretq_u16_f16(b))));
 }
 
 template <>
-Vectorized<c10::Half> inline operator^(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b) {
-  return Vectorized<c10::Half>(vreinterpretq_f16_u16(
+Vectorized<torch::headeronly::Half> inline operator^(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b) {
+  return Vectorized<torch::headeronly::Half>(vreinterpretq_f16_u16(
       veorq_u16(vreinterpretq_u16_f16(a), vreinterpretq_u16_f16(b))));
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::eq(
-    const Vectorized<c10::Half>& other) const {
-  return (*this == other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::eq(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::ne(
-    const Vectorized<c10::Half>& other) const {
-  return (*this != other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ne(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this != other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::gt(
-    const Vectorized<c10::Half>& other) const {
-  return (*this > other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::gt(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::ge(
-    const Vectorized<c10::Half>& other) const {
-  return (*this >= other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ge(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::lt(
-    const Vectorized<c10::Half>& other) const {
-  return (*this < other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::lt(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<c10::Half> Vectorized<c10::Half>::le(
-    const Vectorized<c10::Half>& other) const {
-  return (*this <= other) & Vectorized<c10::Half>(1);
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::le(
+    const Vectorized<torch::headeronly::Half>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::Half>(1);
 }
 
 template <>
-Vectorized<c10::Half> inline fmadd(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b,
-    const Vectorized<c10::Half>& c) {
+Vectorized<torch::headeronly::Half> inline fmadd(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b,
+    const Vectorized<torch::headeronly::Half>& c) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-  return Vectorized<c10::Half>(vfmaq_f16(c, a, b));
+  return Vectorized<torch::headeronly::Half>(vfmaq_f16(c, a, b));
 #else
   // Compute in float, where the product is exact, rather than round the
   // product to Half before adding.
@@ -592,27 +593,27 @@ Vectorized<c10::Half> inline fmadd(
 // fmadd above.
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 template <>
-Vectorized<c10::Half> inline fnmadd(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b,
-    const Vectorized<c10::Half>& c) {
-  return Vectorized<c10::Half>(vfmsq_f16(c, a, b));
+Vectorized<torch::headeronly::Half> inline fnmadd(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b,
+    const Vectorized<torch::headeronly::Half>& c) {
+  return Vectorized<torch::headeronly::Half>(vfmsq_f16(c, a, b));
 }
 
 template <>
-Vectorized<c10::Half> inline fmsub(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b,
-    const Vectorized<c10::Half>& c) {
-  return Vectorized<c10::Half>(vnegq_f16(vfmsq_f16(c, a, b)));
+Vectorized<torch::headeronly::Half> inline fmsub(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b,
+    const Vectorized<torch::headeronly::Half>& c) {
+  return Vectorized<torch::headeronly::Half>(vnegq_f16(vfmsq_f16(c, a, b)));
 }
 
 template <>
-Vectorized<c10::Half> inline fnmsub(
-    const Vectorized<c10::Half>& a,
-    const Vectorized<c10::Half>& b,
-    const Vectorized<c10::Half>& c) {
-  return Vectorized<c10::Half>(vnegq_f16(vfmaq_f16(c, a, b)));
+Vectorized<torch::headeronly::Half> inline fnmsub(
+    const Vectorized<torch::headeronly::Half>& a,
+    const Vectorized<torch::headeronly::Half>& b,
+    const Vectorized<torch::headeronly::Half>& c) {
+  return Vectorized<torch::headeronly::Half>(vnegq_f16(vfmaq_f16(c, a, b)));
 }
 #endif
 #endif // !defined(C10_MOBILE) && defined(__aarch64__)
