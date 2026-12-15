@@ -194,8 +194,9 @@ unchecked. CUDA tensor arguments must be plain strided tensors or
 `nn.Parameter`, and in grad mode no argument may require grad. Replay runs eager
 functions under the grad, autocast and inference mode active at replay.
 
-Annotation scopes must not span eager functions under `enable_annotations`,
-dispatch modes not under `check_input_liveness`. `check_input_liveness` does not
+With `enable_annotations`, annotation scopes must not span eager functions; with
+`check_input_liveness`, dispatch modes entered inside the capture must not span
+eager functions. `check_input_liveness` does not
 cover eager function arguments.
 
 Join side streams back into the capture stream before each eager function and

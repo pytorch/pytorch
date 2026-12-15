@@ -566,8 +566,9 @@ class breakable_graph:
         stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
         capture_error_mode, enable_annotations, annotation_config, check_input_liveness (optional):
             As in :class:`torch.cuda.graph`, applied to each segment.
-            Annotation scopes must not span breaks under ``enable_annotations``,
-            dispatch modes not under ``check_input_liveness``.
+            With ``enable_annotations``, annotation scopes must not span
+            breaks; with ``check_input_liveness``, dispatch modes entered
+            inside the capture must not span breaks.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)

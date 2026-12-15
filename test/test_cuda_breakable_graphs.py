@@ -675,7 +675,7 @@ class TestBreakableCUDAGraph(TestCase):
             eager(buf)
 
         # Compiling the record-or-run decision into a graph would be wrong.
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "marked as skipped"):
             fn(x)
 
     def test_capture_without_cuda_work(self, device):
