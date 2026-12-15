@@ -264,6 +264,47 @@ def normal(
     return normal_(key, result, mean=mean, std=std)
 
 
+def normal_like(
+    key: torch.Tensor,
+    input: torch.Tensor,
+    *,
+    mean: float | torch.Tensor = 0.0,
+    std: float | torch.Tensor = 1.0,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> torch.Tensor:
+    r"""Generate normal random values with the same size as ``input`` from a PRNG key.
+
+    ``normal_like(key, input, ...)`` is equivalent to
+    ``normal_(key, torch.empty_like(input, ...), ...)``.
+    Values depend only on each element's logical position, not on the output's
+    strides, so the result equals :func:`normal` called with ``input.shape``
+    and the same dtype.
+
+    Args:
+        key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
+            :func:`fold_in`.
+        input (Tensor): The size of ``input`` determines the output size.
+        mean (float or Tensor): Mean of the normal distribution. See
+            :func:`normal_`. Default: ``0.0``.
+        std (float or Tensor): Standard deviation of the normal distribution.
+            See :func:`normal_`. Default: ``1.0``.
+        dtype (:class:`torch.dtype`, optional): The desired dtype. Default: the
+            dtype of ``input``.
+        device (:class:`torch.device`, optional): The desired device. Must match
+            the device of ``key``. Default: the device of ``input``.
+        memory_format (:class:`torch.memory_format`, optional): The desired
+            memory format. Default: ``torch.preserve_format``.
+
+    Returns:
+        A tensor with the size of ``input`` filled with normal random values.
+    """
+    fmt = memory_format
+    result = torch.empty_like(input, dtype=dtype, device=device, memory_format=fmt)
+    return normal_(key, result, mean=mean, std=std)
+
+
 def uniform_(
     key: torch.Tensor,
     result: torch.Tensor,
@@ -360,6 +401,47 @@ def uniform(
         dtype = torch.float32
     # pyrefly: ignore [no-matching-overload]
     result = torch.empty(shape, dtype=dtype, device=key.device)
+    return uniform_(key, result, low=low, high=high)
+
+
+def uniform_like(
+    key: torch.Tensor,
+    input: torch.Tensor,
+    *,
+    low: float | torch.Tensor = 0.0,
+    high: float | torch.Tensor = 1.0,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> torch.Tensor:
+    r"""Generate uniform random values with the same size as ``input`` from a PRNG key.
+
+    ``uniform_like(key, input, ...)`` is equivalent to
+    ``uniform_(key, torch.empty_like(input, ...), ...)``.
+    Values depend only on each element's logical position, not on the output's
+    strides, so the result equals :func:`uniform` called with ``input.shape``
+    and the same dtype.
+
+    Args:
+        key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
+            :func:`fold_in`.
+        input (Tensor): The size of ``input`` determines the output size.
+        low (float or Tensor): Lower bound (inclusive). See :func:`uniform_`.
+            Default: ``0.0``.
+        high (float or Tensor): Upper bound (exclusive). See :func:`uniform_`.
+            Default: ``1.0``.
+        dtype (:class:`torch.dtype`, optional): The desired dtype. Default: the
+            dtype of ``input``.
+        device (:class:`torch.device`, optional): The desired device. Must match
+            the device of ``key``. Default: the device of ``input``.
+        memory_format (:class:`torch.memory_format`, optional): The desired
+            memory format. Default: ``torch.preserve_format``.
+
+    Returns:
+        A tensor with the size of ``input`` filled with uniform random values.
+    """
+    fmt = memory_format
+    result = torch.empty_like(input, dtype=dtype, device=device, memory_format=fmt)
     return uniform_(key, result, low=low, high=high)
 
 
@@ -699,6 +781,51 @@ def randint(
     return randint_(key, result, low=low, high=high)
 
 
+def randint_like(
+    key: torch.Tensor,
+    input: torch.Tensor,
+    *,
+    low: int | None = 0,
+    high: int | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> torch.Tensor:
+    r"""Generate random integers with the same size as ``input`` from a PRNG key.
+
+    ``randint_like(key, input, ...)`` is equivalent to
+    ``randint_(key, torch.empty_like(input, ...), ...)``.
+    Values depend only on each element's logical position, not on the output's
+    strides, so the result equals :func:`randint` called with ``input.shape``
+    and the same dtype.
+
+    Unlike :func:`torch.randint_like`, the bounds are keyword-only and the
+    dtype must be an integer dtype other than ``torch.bool``.
+
+    Args:
+        key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
+            :func:`fold_in`.
+        input (Tensor): The size of ``input`` determines the output size.
+        low (int, optional): Lower bound (inclusive). ``None`` means the dtype's
+            smallest value. Default: ``0``.
+        high (int, optional): Upper bound (exclusive). ``None`` means the dtype's
+            largest value plus one. See :func:`randint` for range limits.
+            Default: ``None``.
+        dtype (:class:`torch.dtype`, optional): The desired dtype. Default: the
+            dtype of ``input``.
+        device (:class:`torch.device`, optional): The desired device. Must match
+            the device of ``key``. Default: the device of ``input``.
+        memory_format (:class:`torch.memory_format`, optional): The desired
+            memory format. Default: ``torch.preserve_format``.
+
+    Returns:
+        A tensor with the size of ``input`` filled with random integers.
+    """
+    fmt = memory_format
+    result = torch.empty_like(input, dtype=dtype, device=device, memory_format=fmt)
+    return randint_(key, result, low=low, high=high)
+
+
 def bits_(key: torch.Tensor, result: torch.Tensor) -> torch.Tensor:
     r"""Fill ``result`` in-place with raw random bits from a PRNG key.
 
@@ -765,6 +892,41 @@ def bits(
     if dtype is None:
         dtype = torch.int32
     return randint(key, *shape, low=None, high=None, dtype=dtype)
+
+
+def bits_like(
+    key: torch.Tensor,
+    input: torch.Tensor,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> torch.Tensor:
+    r"""Generate raw random bits with the same size as ``input`` from a PRNG key.
+
+    ``bits_like(key, input, ...)`` is equivalent to
+    ``bits_(key, torch.empty_like(input, ...))``.
+    Values depend only on each element's logical position, not on the output's
+    strides, so the result equals :func:`bits` called with ``input.shape``
+    and the same dtype.
+
+    Args:
+        key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
+            :func:`fold_in`.
+        input (Tensor): The size of ``input`` determines the output size.
+        dtype (:class:`torch.dtype`, optional): The desired dtype: any integer
+            dtype other than ``torch.bool``. Default: the dtype of ``input``.
+        device (:class:`torch.device`, optional): The desired device. Must match
+            the device of ``key``. Default: the device of ``input``.
+        memory_format (:class:`torch.memory_format`, optional): The desired
+            memory format. Default: ``torch.preserve_format``.
+
+    Returns:
+        A tensor with the size of ``input`` filled with raw random bits.
+    """
+    fmt = memory_format
+    result = torch.empty_like(input, dtype=dtype, device=device, memory_format=fmt)
+    return bits_(key, result)
 
 
 def dropout(
