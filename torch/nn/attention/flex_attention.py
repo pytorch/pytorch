@@ -2426,13 +2426,14 @@ def _check_traced_kv_batch(
                 lambda: "Expect query and key to have the same batch size.",
             )
 
-    # Read before _check_kv_batch, whose asserts can replace an unbacked bq or bk with
-    # a constant.
+    # Value must match key's batch, since the Triton templates index value with
+    # key's batch. When query's and key's batches are not unbacked, a value batch
+    # statically different from key's keeps main's behavior (eager broadcasts a
+    # batch-1 value). Read before _check_kv_batch, whose asserts can replace an
+    # unbacked bq or bk with a constant.
     unbacked_qk = has_free_unbacked_symbols(bq) or has_free_unbacked_symbols(bk)
     _check_kv_batch(bk)
-    if not statically_known_true(bk == bv) and (
-        unbacked_qk or not statically_known_true(bk != bv)
-    ):
+    if unbacked_qk or not statically_known_true(bk != bv):
         torch._check_value(
             bk == bv, lambda: "Expect key and value to have the same batch size."
         )
