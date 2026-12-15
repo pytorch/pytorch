@@ -153,9 +153,21 @@ class Binomial(Distribution):
             + self.total_count * torch.log1p(torch.exp(-torch.abs(self.logits)))
             - log_factorial_n
         )
-        return (
+        log_prob = (
             value * self.logits - log_factorial_k - log_factorial_nmk - normalize_term
         )
+        if self._param is self.__dict__.get("probs"):
+            log_prob = torch.where(
+                self._param == 0,
+                torch.where(value == 0, 0, -float("inf")),
+                log_prob,
+            )
+            log_prob = torch.where(
+                self._param == 1,
+                torch.where(value == self.total_count, 0, -float("inf")),
+                log_prob,
+            )
+        return log_prob
 
     def entropy(self):
         total_count = int(self.total_count.max())
@@ -165,7 +177,8 @@ class Binomial(Distribution):
             )
 
         log_prob = self.log_prob(self.enumerate_support(False))
-        return -(torch.exp(log_prob) * log_prob).sum(0)
+        probs = log_prob.exp()
+        return -(probs * torch.where(probs > 0, log_prob, 0)).sum(0)
 
     def enumerate_support(self, expand=True):
         total_count = int(self.total_count.max())
