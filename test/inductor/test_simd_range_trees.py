@@ -47,7 +47,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import dummy_graph, MockGraphHandler
 from torch.testing._internal.logging_utils import logs_to_string
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, Min, ModularIndexing
 from torch.utils._sympy.symbol import SymT
 
 
@@ -571,6 +571,49 @@ class TestSIMDRangeTrees(TestCase):
 
                 self.assertEqual(kernel.simplify_indexing.cache_info().currsize, 0)
                 self.assertEqual(kernel.range_trees, [x_tree, r_tree])
+
+    def _make_pointwise_kernel(self, numel):
+        return TritonKernel(
+            {"x": numel, "r0_": sympy.S.One},
+            features=SIMDKernelFeatures([], numel, sympy.S.One),
+        )
+
+    def test_split_range_vars(self):
+        with V.set_graph_handler(self._make_graph()):
+            kernel = self._make_pointwise_kernel(sympy.Integer(2048))
+            with V.set_kernel_handler(kernel):
+                x_tree = kernel.range_trees[0]
+                # x1 = xindex // 64, x0 = xindex % 64
+                x1, x0 = x_tree.construct([sympy.Integer(32), sympy.Integer(64)])
+
+                # 1 + 2*(x0 // 2) + 64*x1 -> 1 + 2*pair, with pair = xindex // 2
+                index = kernel.prepare_indexing(1 + 2 * FloorDiv(x0, 2) + 64 * x1)
+                (pair,) = index.free_symbols
+                self.assertEqual(index, 1 + 2 * pair)
+                self.assertEqual(
+                    kernel.range_tree_nodes[pair].expr,
+                    FloorDiv(x_tree.index_sym(), 2),
+                )
+
+                # x0 is read next to its own high part x0 // 2: no split.
+                for index in [
+                    64 * x1 + FloorDiv(x0, 2) * ModularIndexing(x0, 1, 4),
+                    64 * x1 + x0 * FloorDiv(x0, 2),
+                    64 * x1 + Min(FloorDiv(x0, 2), x0),
+                ]:
+                    self.assertEqual(kernel.prepare_indexing(index), index)
+
+    def test_split_range_vars_skips_high_part_of_length_one(self):
+        # x0 has length u0 == 2, so x0 // 2 is 0 and has no high part to split.
+        graph = self._make_graph()
+        shape_env = graph.sizevars.shape_env
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.guard_or_defer_runtime_assert(sympy.Eq(u0, 2), "u0 == 2")
+        with V.set_graph_handler(graph):
+            kernel = self._make_pointwise_kernel(32 * u0)
+            with V.set_kernel_handler(kernel):
+                _, x0 = kernel.range_trees[0].construct([sympy.Integer(32), u0])
+                self.assertEqual(kernel.prepare_indexing(FloorDiv(x0, 2)), 0)
 
 
 if __name__ == "__main__":
