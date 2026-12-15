@@ -474,6 +474,24 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         x = torch.zeros(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_functools_partial_of_super_descriptor(self):
+        class A:
+            @classmethod
+            def cm(cls, x):
+                return x + 1
+
+            @staticmethod
+            def sm(x):
+                return x + 2
+
+        class B(A):
+            def f(self, x):
+                cm, sm, partial = super().cm, super().sm, functools.partial
+                return partial(cm, x)(), partial(sm, x)(), callable(cm)
+
+        b, x = B(), torch.zeros(1)
+        self.assertEqual(torch.compile(b.f, backend="eager", fullgraph=True)(x), b.f(x))
+
     def test_functools_partial_from_unregistered_module(self):
         module_name = "test_dynamo_unregistered_module"
         self.assertNotIn(module_name, sys.modules)

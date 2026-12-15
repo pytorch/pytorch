@@ -257,7 +257,17 @@ class SuperVariable(VariableTracker):
         # not just AttrSource).
         value, source = self._resolved_getattr_and_source(tx, name)
         if not variables.ConstantVariable.is_literal(value):
-            return GetAttrVariable(self, name, py_type=type(value))
+            # value is the raw class __dict__ entry, which super() binds on
+            # access, so a descriptor's own type is not the attribute's type.
+            # Leave other descriptors (property, partialmethod, ...) untyped.
+            py_type: type | None = type(value)
+            if isinstance(value, classmethod):
+                py_type = types.MethodType
+            elif hasattr(py_type, "__get__") and not isinstance(
+                value, (types.FunctionType, staticmethod)
+            ):
+                py_type = None
+            return GetAttrVariable(self, name, py_type=py_type)
         if source:
             install_guard(source.make_guard(GuardBuilder.CONSTANT_MATCH))
         return variables.ConstantVariable.create(value, source=source)
