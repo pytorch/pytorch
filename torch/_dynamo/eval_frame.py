@@ -60,6 +60,7 @@ import sympy
 
 import torch
 import torch.fx
+import torch.fx.traceback as fx_traceback  # noqa: F401 (used by _DISABLE_WRAPPER_TEMPLATE)
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch import _guards
@@ -101,10 +102,7 @@ from torch.export.dynamic_shapes import (
     _RelaxedConstraint,
     Constraint,
 )
-from torch.fx import (  # noqa: F401 (used by _DISABLE_WRAPPER_TEMPLATE)
-    GraphModule,
-    traceback as fx_traceback,
-)
+from torch.fx import GraphModule
 from torch.fx.experimental._dynamism import (
     clone_and_convert_to_meta,
     track_dynamism_across_examples,
@@ -1693,37 +1691,59 @@ def _make(_dynamo_fn, _dynamo_fn_name{default_params}):
 """
 
 
-def _signature_forwarding_code(
-    sig: inspect.Signature, prefix: str
+def _function_forwarding_code(
+    fn: types.FunctionType, prefix: str, forbidden: frozenset[str]
 ) -> tuple[str, str, dict[str, object]] | None:
-    """Source for a function that takes sig's parameters and passes them on,
+    """Source for a function that takes fn's parameters and passes them on,
     avoiding the cost of forwarding ``*args, **kwargs``.
 
-    Returns ``(params, call_args, env)``: ``params`` declares sig's parameters,
+    Reads ``fn.__code__`` and ``fn.__defaults__`` / ``fn.__kwdefaults__``
+    directly so annotations are never evaluated.
+
+    Returns ``(params, call_args, env)``: ``params`` declares fn's parameters,
     with defaults bound to names in ``env``, and ``call_args`` passes them on,
     positionally except for keyword-only ones. Names starting with ``prefix``
     are left to the caller, except ``{prefix}default_*``, which ``env`` uses.
-    Returns None if sig has ``*args``, ``**kwargs``, positional-only
-    parameters, or a parameter named with ``prefix``.
+    Returns None if fn has ``*args``, ``**kwargs``, positional-only
+    parameters, or a parameter named with ``prefix`` or in ``forbidden``.
     """
+    co = fn.__code__
+    if co.co_posonlyargcount or (
+        co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+    ):
+        return None
+    pos_names = co.co_varnames[: co.co_argcount]
+    kw_names = co.co_varnames[co.co_argcount : co.co_argcount + co.co_kwonlyargcount]
+    all_names = pos_names + kw_names
+    if any(
+        name.startswith(prefix) or name in forbidden or not name.isidentifier()
+        for name in all_names
+    ):
+        return None
+    pos_defaults = fn.__defaults__ or ()
+    if len(pos_defaults) > len(pos_names):
+        return None
+    kw_defaults = fn.__kwdefaults__ or {}
+    first_default = len(pos_names) - len(pos_defaults)
     params: list[str] = []
     call_args: list[str] = []
     env: dict[str, object] = {}
-    for p in sig.parameters.values():
-        if p.name.startswith(prefix) or p.kind not in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return None
-        kwarg_only = p.kind is inspect.Parameter.KEYWORD_ONLY
-        if kwarg_only and "*" not in params:
-            params.append("*")
-        if p.default is inspect.Parameter.empty:
-            params.append(p.name)
+    for i, name in enumerate(pos_names):
+        if i < first_default:
+            params.append(name)
         else:
-            env[f"{prefix}default_{p.name}"] = p.default
-            params.append(f"{p.name}={prefix}default_{p.name}")
-        call_args.append(f"{p.name}={p.name}" if kwarg_only else p.name)
+            env[f"{prefix}default_{name}"] = pos_defaults[i - first_default]
+            params.append(f"{name}={prefix}default_{name}")
+        call_args.append(name)
+    if kw_names:
+        params.append("*")
+        for name in kw_names:
+            if name in kw_defaults:
+                env[f"{prefix}default_{name}"] = kw_defaults[name]
+                params.append(f"{name}={prefix}default_{name}")
+            else:
+                params.append(name)
+            call_args.append(f"{name}={name}")
     return ", ".join(params), ", ".join(call_args), env
 
 
@@ -1787,29 +1807,10 @@ def _disabled_wrapper(
         and isinstance(fn, types.FunctionType)
         and not hasattr(fn, "__signature__")
     ):
-        sig: inspect.Signature | None
-        try:
-            if sys.version_info >= (3, 14):
-                import annotationlib
-
-                # The wrapper doesn't use fn's annotations. Names they can't
-                # resolve (e.g. TYPE_CHECKING-only imports, which lazy
-                # annotations allow) become ForwardRefs instead of raising.
-                sig = inspect.signature(
-                    fn,
-                    follow_wrapped=False,
-                    annotation_format=annotationlib.Format.FORWARDREF,
-                )
-            else:
-                sig = inspect.signature(fn, follow_wrapped=False)
-        except Exception:
-            # E.g. an annotation that raises when evaluated.
-            sig = None
-        if sig is not None and _disable_wrapper_names().isdisjoint(sig.parameters):
-            code = _signature_forwarding_code(sig, "_dynamo_")
-            if code is not None:
-                params, call_args, defaults = code
-                explicit = True
+        code = _function_forwarding_code(fn, "_dynamo_", _disable_wrapper_names())
+        if code is not None:
+            params, call_args, defaults = code
+            explicit = True
     make = _disable_wrapper_factory(params, call_args, tuple(defaults))
     fn_name = getattr(fn, "__name__", type(fn).__name__)
     _fn = make(fn, fn_name, *defaults.values())
