@@ -378,14 +378,7 @@ std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
 
 std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
 getCurrentAllocator() {
-  auto* current = c10::cuda::CUDACachingAllocator::allocator.load();
-  if (current_custom_allocator && current_custom_allocator.get() == current) {
-    return current_custom_allocator;
-  }
-  // e.g. the native caching allocator, which is never destroyed: a handle
-  // that does not own it, so that it can be made current again
-  return std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>(
-      current, [](c10::cuda::CUDACachingAllocator::CUDAAllocator*) {});
+  return current_custom_allocator;
 }
 
 // TODO: add more functions in the argument
@@ -399,14 +392,19 @@ createCustomAllocator(
   return allocator;
 }
 
-// See change_current_allocator's docstring for the hazards of swapping after
-// initialization.
 void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator) {
-  TORCH_CHECK(allocator, "change_current_allocator needs an allocator");
+  TORCH_CHECK(
+      !c10::cuda::CUDACachingAllocator::allocator.load()->initialized(),
+      "Can't swap an already initialized allocator");
   c10::cuda::CUDACachingAllocator::allocator.store(allocator.get());
   current_custom_allocator = allocator;
+}
+
+c10::cuda::CUDACachingAllocator::CUDAAllocator* swapCurrentAllocator(
+    c10::cuda::CUDACachingAllocator::CUDAAllocator* allocator) {
+  return c10::cuda::CUDACachingAllocator::allocator.exchange(allocator);
 }
 
 void custom_raw_deleter(void* ptr) {
