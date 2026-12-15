@@ -5642,6 +5642,26 @@ Please use `add.register_fake` to add an fake impl.""",
         self.assertEqual(y, x.sin())
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    def test_register_kernel_stale_stub_does_not_overwrite(self):
+        @torch.library.custom_op("_torch_testing::f", mutates_args=())
+        def f(x: Tensor) -> Tensor:
+            return x + 1
+
+        @f.register_kernel("cpu")
+        def kernel_a(x):
+            return x + 2
+
+        stale = f._backend_fns["cpu"]
+
+        @f.register_kernel("cpu")
+        def kernel_b(x):
+            return x + 3
+
+        x = torch.ones(1)
+        self.assertEqual(stale(x), x + 2)
+        self.assertEqual(f(x), x + 3)
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_multi_types_register_kernel_for_one(self):
         @torch.library.custom_op(
             "_torch_testing::f", mutates_args=(), device_types=("cpu", "cuda")
@@ -5717,21 +5737,100 @@ Please use `add.register_fake` to add an fake impl.""",
         def f(x: Tensor) -> Tensor:
             return x + 1
 
-        # A name the annotations can't resolve, as if imported only under
-        # TYPE_CHECKING, still gets a wrapper with the kernel's own parameters.
-        # An annotation that raises otherwise gets the generic wrapper.
+        # Building the wrapper reads __code__ directly and never evaluates lazy
+        # annotations, so undefined names, raising annotations, and
+        # side-effecting annotations all still get an explicit wrapper.
         x = torch.ones(1)
-        for annotation, wrapper_sig in (
-            ("Undefined", "(x, n=None)"),
-            ("1 / 0", "(*args, **kwargs)"),
-        ):
-            ns: dict[str, object] = {}
+        ran: list[int] = []
+
+        def side_effect():
+            ran.append(1)
+            return int
+
+        for annotation in ("Undefined", "1 / 0", "side_effect()"):
+            ns: dict[str, object] = {"side_effect": side_effect}
             exec(f"def kernel(x, n: {annotation} = None):\n    return x + 2", ns)
             f.register_kernel("cpu")(ns["kernel"])
             self.assertEqual(f(x), x + 2)
             self.assertEqual(f(x), x + 2)
             sig = str(inspect.signature(f._backend_fns["cpu"]))
-            self.assertEqual(sig, wrapper_sig, msg=annotation)
+            self.assertEqual(sig, "(x, n=None)", msg=annotation)
+        self.assertEqual(ran, [])
+
+    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    @parametrize(
+        "kind",
+        [
+            "shadow_torch",
+            "shadow_set_eval_frame",
+            "dynamo_prefix",
+            "pos_only",
+            "varargs",
+            "varkwargs",
+            "partial",
+            "callable_instance",
+            "explicit_signature_attr",
+        ],
+    )
+    def test_register_kernel_wrapper_fallbacks(self, kind):
+        @torch.library.custom_op("_torch_testing::f", mutates_args=())
+        def f(x: Tensor) -> Tensor:
+            return x + 1
+
+        class CallableKernel:
+            def __call__(self, x):
+                return x + 2
+
+        if kind == "shadow_torch":
+
+            def kernel(x, torch=None):
+                return x + 2
+
+        elif kind == "shadow_set_eval_frame":
+
+            def kernel(x, set_eval_frame=None):
+                return x + 2
+
+        elif kind == "dynamo_prefix":
+
+            def kernel(x, _dynamo_arg=None):
+                return x + 2
+
+        elif kind == "pos_only":
+
+            def kernel(x, /):
+                return x + 2
+
+        elif kind == "varargs":
+
+            def kernel(*args):
+                return args[0] + 2
+
+        elif kind == "varkwargs":
+
+            def kernel(x, **kwargs):
+                return x + 2
+
+        elif kind == "partial":
+            kernel = partial(lambda x, c: x + c, c=2)
+        elif kind == "callable_instance":
+            kernel = CallableKernel()
+        elif kind == "explicit_signature_attr":
+
+            def kernel(x):
+                return x + 2
+
+            kernel.__signature__ = inspect.signature(kernel)
+        else:
+            raise AssertionError(f"unknown kind: {kind}")
+
+        f.register_kernel("cpu")(kernel)
+        x = torch.ones(1)
+        self.assertEqual(f(x), x + 2)
+        self.assertEqual(f(x), x + 2)
+        self.assertEqual(
+            str(inspect.signature(f._backend_fns["cpu"])), "(*args, **kwargs)"
+        )
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_overloading(self):
