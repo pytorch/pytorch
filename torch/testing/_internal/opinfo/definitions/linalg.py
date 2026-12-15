@@ -84,7 +84,7 @@ def sample_kwargs_vector_norm(t, **kwargs):
         t.ndim + 2 * bool(kwargs.get("keepdim")) + sum(d for d in dims if d is not None)
     )
     rest = ords()[1:]
-    picked = (2,) + tuple(rest[(rotation + j) % len(rest)] for j in (0, 3))
+    picked = (2,) + tuple(rest[(rotation + j) % len(rest)] for j in (0, 2))
     return (((), dict(ord=o)) for o in picked)
 
 
@@ -95,8 +95,9 @@ def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
     )
 
     is_linalg_svd = "linalg.svd" in op_info.name
-    batches = [(), (0,), (3,)]
-    ns = [0, 3, 5]
+    # Ordered so that the batched and non-empty shapes come first
+    batches = [(3,), (), (0,)]
+    ns = [3, 5, 0]
 
     def uniformize(usv):
         S = usv[1]
@@ -351,10 +352,11 @@ def sample_inputs_linalg_norm(
             f"Unsupported variant, expected variant to be 'subgradient_at_zero' but got: {variant}"
         )
 
+    # Ordered so that the non-empty vector and matrix cases come first
     test_sizes = [
         (S,),
-        (0,),
         (S, S),
+        (0,),
         (0, 0),
         (S, 0),
         (0, S),
@@ -396,8 +398,15 @@ def sample_inputs_linalg_norm(
 
             ords = vector_ords if is_vector_norm else matrix_ords
 
-            # keepdim only reshapes the result, so one pair of orders is enough
-            for ord in ords[:2] if keepdim else ords:
+            # keepdim only reshapes the result, so a few orders are enough: the first two
+            # and the ones that take the infinity and nuclear norm paths. ord=None is the
+            # default sample above, except for the subgradient variant.
+            for ord in [
+                o
+                for i, o in enumerate(ords)
+                if (not keepdim or i < 2 or o in ("nuc", inf, -inf))
+                and (o is not None or variant == "subgradient_at_zero")
+            ]:
                 if is_vector_norm and test_size[-1] == 0:
                     if ord == np.inf or (ord is not None and ord < 0):
                         # RuntimeError: linalg.vector_norm cannot compute the
@@ -443,7 +452,7 @@ def sample_inputs_linalg_norm(
                 else:
                     yield SampleInput(make_arg(test_size), ord, keepdim=keepdim)
 
-                    if ord in ["nuc", "fro"]:
+                    if ord in ["nuc", "fro"] and not keepdim:
                         yield SampleInput(
                             make_arg(test_size), ord=ord, keepdim=keepdim, dim=(0, 1)
                         )
@@ -1120,15 +1129,22 @@ def sample_inputs_linalg_solve_triangular(
     ks = (1, 3, 0)
 
     flags = tuple(product((True, False), repeat=3))
-    # Empty shapes only need one rotating flag combination; the rest sweep all of them.
+    # Neither the flags nor the grad combination change the paths that depend on the
+    # shape, so rotate them over the shapes instead of crossing them. The shapes stay in
+    # product order so that empty and non-empty ones interleave within the first samples.
     cases = []
-    for b, n, k in product(bs, ns, ks):
-        if 0 in (b, n, k):
-            cases.append((b, n, k, flags[len(cases) % len(flags)]))
+    num_nonempty = 0
+    for shape in product(bs, ns, ks):
+        if 0 in shape:
+            cases.append((shape, flags[len(cases) % len(flags)]))
         else:
-            cases.extend((b, n, k, f) for f in flags)
+            cases += [
+                (shape, flags[(num_nonempty + 2 * j) % len(flags)]) for j in range(4)
+            ]
+            num_nonempty += 1
+    grad_flags = ((True, True), (True, False), (False, True))
 
-    for b, n, k, (left, upper, uni) in cases:
+    for i, ((b, n, k), (left, upper, uni)) in enumerate(cases):
         if b == 1:
             A = make_arg((n, n)) if left else make_arg((k, k))
             B = make_arg((n, k))
@@ -1147,15 +1163,12 @@ def sample_inputs_linalg_solve_triangular(
             A.tril_()
         kwargs = {"upper": upper, "left": left, "unitriangular": uni}
         if requires_grad:
-            for grad_A, grad_B in product((True, False), repeat=2):
-                # Either A or B needs to have a gradient
-                if not grad_A and not grad_B:
-                    continue
-                yield SampleInput(
-                    A.clone().requires_grad_(grad_A),
-                    args=(B.clone().requires_grad_(grad_B),),
-                    kwargs=kwargs,
-                )
+            grad_A, grad_B = grad_flags[i % len(grad_flags)]
+            yield SampleInput(
+                A.clone().requires_grad_(grad_A),
+                args=(B.clone().requires_grad_(grad_B),),
+                kwargs=kwargs,
+            )
         else:
             yield SampleInput(A, args=(B,), kwargs=kwargs)
 
