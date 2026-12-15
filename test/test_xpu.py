@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     OpDTypes,
     ops,
 )
+from torch.testing._internal.common_dtype import float8_types
 from torch.testing._internal.common_methods_invocations import ops_and_refs
 from torch.testing._internal.common_optimizers import (
     _get_optim_inputs_including_global_cliquey_kwargs,
@@ -172,6 +173,7 @@ class TestXpu(TestCase):
         self.assertTrue(device_capability["last_level_cache_size"] > 0)
         self.assertTrue(device_capability["memory_clock_rate"] > 0)
         self.assertTrue(device_capability["memory_bus_width"] > 0)
+        self.assertTrue(device_capability["xe_core_count"] > 0)
         self.assertEqual(
             device_properties.driver_version, device_capability["driver_version"]
         )
@@ -849,20 +851,6 @@ print(torch.xpu.is_initialized())
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
-        if int(torch.version.xpu) < 20260200:
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e0.record()
-
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e1.ipc_handle()
-            return
-
         if IS_WINDOWS:
             with self.assertRaisesRegex(
                 RuntimeError, "XPU IPC events are not supported on Windows"
@@ -875,6 +863,20 @@ print(torch.xpu.is_initialized())
             ):
                 e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
                 e3.ipc_handle()
+            return
+
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e0.record()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e1.ipc_handle()
             return
 
         # IPC and timing cannot both be enabled; error fires at record() time.
@@ -1837,7 +1839,7 @@ if __name__ == "__main__":
                 self.assertTrue(b"libsycl.so" in result)
 
     def test_xpu_header_installed(self):
-        include_dir = os.path.join(os.path.dirname(torch.__file__), "include")
+        include_dir = torch._utils_internal.get_file_path("torch", "include")
         aten_dir = os.path.join(include_dir, "ATen")
         aten_ops_dir = os.path.join(aten_dir, "ops")
         self.assertTrue(os.path.exists(os.path.join(aten_dir, "XPUFunctions.h")))
@@ -4133,6 +4135,36 @@ class TestXpuOps(TestCase):
                 rtol=0,
                 msg=lambda msg: f"{msg}\nw_grad shape={shape}, dtype={dtype}",
             )
+
+    # See https://github.com/pytorch/pytorch/issues/208703
+    @dtypes(*float8_types())
+    def test_float8_to_float32(self, device, dtype):
+        x = torch.zeros(8, dtype=dtype, device=device)
+        self.assertEqual(x.to(torch.float32), torch.zeros(8, device=device))
+
+        x_cpu = torch.randn(64).to(dtype)
+        y = x_cpu.to(device).to(torch.float32)
+        self.assertEqual(y.cpu(), x_cpu.to(torch.float32))
+
+    # See https://github.com/pytorch/pytorch/issues/191871
+    def test_topk(self, device):
+        x = torch.randn(4096, device=device, dtype=torch.float32)
+        values, indices = torch.topk(x, 50)
+        ref_values, _ = torch.topk(x.cpu(), 50)
+        self.assertEqual(values.cpu(), ref_values)
+        self.assertEqual(x[indices], values)
+
+    # See https://github.com/pytorch/pytorch/issues/201672
+    @parametrize("mode", ["sync", "sum"])
+    def test_index_put_then_next_op(self, device, mode):
+        x = torch.zeros(2, 2, device=device)
+        index = torch.tensor([0], device=device)
+        x[index, index] = 1
+        if mode == "sync":
+            torch.xpu.synchronize()
+        else:
+            x.sum()
+        self.assertEqual(x[0, 0].item(), 1.0)
 
 
 instantiate_device_type_tests(TestXpuOps, globals(), only_for="xpu", allow_xpu=True)
