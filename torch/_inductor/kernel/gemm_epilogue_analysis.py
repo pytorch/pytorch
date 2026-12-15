@@ -616,8 +616,14 @@ class GemmLocalReduceAnalysis:
             ],
             mixed_match_error,
         )
-        if (grouped_layout is not None and grouped_layout.axis == 1) or (
-            match is not None and match.geometry.axis == 1
+        node_val = node.meta.get("val")
+        if (
+            isinstance(node_val, torch.Tensor)
+            and len(node_val.shape) == 3
+            and (
+                (grouped_layout is not None and grouped_layout.axis == 1)
+                or (match is not None and match.geometry.axis == 1)
+            )
         ):
             # An un-viewed [M, 1] column capture right-aligns to [1, M, 1] on a
             # 3-D [M, N/g, g] N-grouped tensor when M == N/g, indexing N-groups
