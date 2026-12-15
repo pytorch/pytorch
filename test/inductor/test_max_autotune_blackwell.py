@@ -20,6 +20,7 @@ from torch._inductor.heuristics.template.bmm import (
     CUDABlackwellBMMTemplateConfigHeuristic,
 )
 from torch._inductor.heuristics.template.triton import (
+    _KEEP_LISTED_SES,
     _use_template_autows,
     BaseHeuristicSingleton,
     BlackwellGPUGemmConfig,
@@ -2174,6 +2175,44 @@ class TestBlackwellAutoWSConfigs(TestCase):
                                 heuristic.blackwell_persistent_mm_configs
                                 + heuristic.blackwell_persistent_addmm_configs,
                             )
+
+    @parametrize(
+        "heuristic_cls",
+        (
+            CUDABlackwellPersistentTMATemplateConfigHeuristic,
+            CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic,
+        ),
+    )
+    def test_autows_ses_default_follows_triton(self, heuristic_cls):
+        # Without Triton's AUTOWS_SES_REVISION marker, the hand-picked configs
+        # keep their listed SEPARATE_EPILOGUE_STORE; with it, every config uses
+        # SES except _KEEP_LISTED_SES, and SES-off twins collapse.
+        def shape(cfg):
+            return (
+                cfg.block_m,
+                cfg.block_n,
+                cfg.block_k,
+                cfg.num_stages,
+                cfg.num_warps,
+                cfg.epilogue_subtile,
+                cfg.data_partition_factor,
+                cfg.two_ctas,
+            )
+
+        target = "torch._inductor.heuristics.template.triton.has_autows_ses"
+        with mock.patch(target, return_value=False):
+            listed = heuristic_cls()._generate_autows_configs()
+        with mock.patch(target, return_value=True):
+            ses = heuristic_cls()._generate_autows_configs()
+        self.assertTrue(any(not cfg.separate_epilogue_store for cfg in listed))
+        for cfg in ses:
+            self.assertEqual(
+                cfg.separate_epilogue_store, shape(cfg) not in _KEEP_LISTED_SES
+            )
+        self.assertEqual(
+            len(ses), len({(shape(c), c.separate_epilogue_store) for c in ses})
+        )
+        self.assertEqual({shape(c) for c in ses}, {shape(c) for c in listed})
 
     @parametrize("global_meta_ws", (False, True))
     def test_global_meta_ws_disables_flatten(self, global_meta_ws):
