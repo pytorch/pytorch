@@ -246,7 +246,7 @@ class ForeachTests(TestCase):
         foreach_inputs = inputs
         indirect_input = None
         if cross_lane_read or indirect_cross_lane_read:
-            assert num_inputs == 2
+            assert num_inputs == 2  # noqa: S101
             if indirect_cross_lane_read:
                 indirect_input = graph.call_function(
                     torch.ops.aten.mul.Scalar, args=(inputs[0], 2)
