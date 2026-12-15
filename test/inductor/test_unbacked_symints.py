@@ -1587,7 +1587,7 @@ class TestUnbackedSymints(InductorTestCase):
     def test_unbacked_op_deferred_checks(self, device):
         import torch._decomp.decompositions_for_jvp as djvp
 
-        # TorchScript compatibility for nll_loss_backward JVP table & functional ops.
+        # decompositions_for_jvp must still import, and the losses below must still script.
         _ = djvp.decomposition_table
         for mod, inp in [
             (
