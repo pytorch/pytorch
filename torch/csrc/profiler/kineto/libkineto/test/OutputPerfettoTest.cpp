@@ -4137,11 +4137,11 @@ TEST(
   const std::string& outputPath = traceFile.path();
 
   constexpr int64_t kRootDeviceId = 2;
-  constexpr int64_t kCcpSubdeviceId = 100;
+  constexpr int64_t kSubdeviceId = 100;
   constexpr int64_t kComputeResId = 0;
   constexpr int64_t kDmaLane0ResId = 1 + (1 << 8);
   constexpr int64_t kDmaLane1ResId = 1 + (2 << 8);
-  constexpr int64_t kJobStatsResId = 3;
+  constexpr int64_t kStatsResId = 3;
 
   {
     PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
@@ -4149,22 +4149,21 @@ TEST(
 
     const std::string deviceProperties =
         R"({"id": 2, "name": "Accel", "vendor": "Example"},)"
-        R"({"id": 100, "parentId": 2, "name": "CCP"})";
+        R"({"id": 100, "parentId": 2, "name": "Subdevice A"})";
     logger.handleTraceStart({}, deviceProperties);
     logger.handleDeviceInfo({kRootDeviceId, 0, "Device 2", "Device 2"});
-    logger.handleDeviceInfo({kCcpSubdeviceId, 0, "CCP", "CCP"});
-    logger.handleResourceInfo({kComputeResId, 0, kCcpSubdeviceId, "Compute"});
-    logger.handleResourceInfo({kDmaLane0ResId, 1, kCcpSubdeviceId, "DMA"});
-    logger.handleResourceInfo({kDmaLane1ResId, 1, kCcpSubdeviceId, "DMA"});
-    logger.handleResourceInfo(
-        {kJobStatsResId, 3, kCcpSubdeviceId, "Job Stats"});
+    logger.handleDeviceInfo({kSubdeviceId, 0, "Subdevice A", "Subdevice A"});
+    logger.handleResourceInfo({kComputeResId, 0, kSubdeviceId, "Compute"});
+    logger.handleResourceInfo({kDmaLane0ResId, 1, kSubdeviceId, "DMA"});
+    logger.handleResourceInfo({kDmaLane1ResId, 1, kSubdeviceId, "DMA"});
+    logger.handleResourceInfo({kStatsResId, 3, kSubdeviceId, "Stats"});
 
     libkineto::GenericTraceActivity kernel;
     kernel.startTime = 1000;
     kernel.endTime = 2000;
     kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
     kernel.activityName = "subdevice_gemm";
-    kernel.device = kCcpSubdeviceId;
+    kernel.device = kSubdeviceId;
     kernel.resource = kComputeResId;
     logger.handleActivity(kernel);
 
@@ -4173,7 +4172,7 @@ TEST(
     dma0.endTime = 2400;
     dma0.activityType = libkineto::ActivityType::GPU_MEMCPY;
     dma0.activityName = "dma_h2d_0";
-    dma0.device = kCcpSubdeviceId;
+    dma0.device = kSubdeviceId;
     dma0.resource = kDmaLane0ResId;
     logger.handleActivity(dma0);
 
@@ -4182,27 +4181,28 @@ TEST(
     dma1.endTime = 2800;
     dma1.activityType = libkineto::ActivityType::GPU_MEMCPY;
     dma1.activityName = "dma_h2d_1";
-    dma1.device = kCcpSubdeviceId;
+    dma1.device = kSubdeviceId;
     dma1.resource = kDmaLane1ResId;
     logger.handleActivity(dma1);
 
-    // Generic resource slices on CCP: one on a sibling resource ("Job Stats")
-    // and one sharing the "Compute" resource with the render-stage queue.
-    libkineto::GenericTraceActivity jobStats;
-    jobStats.startTime = 3000;
-    jobStats.endTime = 3500;
-    jobStats.activityType = libkineto::ActivityType::USER_ANNOTATION;
-    jobStats.activityName = "job_stat_slice";
-    jobStats.device = kCcpSubdeviceId;
-    jobStats.resource = kJobStatsResId;
-    logger.handleActivity(jobStats);
+    // Generic resource slices on Subdevice A: one on a sibling resource
+    // ("Stats") and one sharing the "Compute" resource with the render-stage
+    // queue.
+    libkineto::GenericTraceActivity statsSlice;
+    statsSlice.startTime = 3000;
+    statsSlice.endTime = 3500;
+    statsSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
+    statsSlice.activityName = "stat_slice";
+    statsSlice.device = kSubdeviceId;
+    statsSlice.resource = kStatsResId;
+    logger.handleActivity(statsSlice);
 
     libkineto::GenericTraceActivity computeSlice;
     computeSlice.startTime = 3600;
     computeSlice.endTime = 4000;
     computeSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
     computeSlice.activityName = "compute_resource_slice";
-    computeSlice.device = kCcpSubdeviceId;
+    computeSlice.device = kSubdeviceId;
     computeSlice.resource = kComputeResId;
     logger.handleActivity(computeSlice);
 
@@ -4261,58 +4261,58 @@ TEST(
     EXPECT_NE(t.name, "Device 2");
   }
 
-  // Find root Accel #3 track and CCP subdevice track (each emitted once).
+  // Find root Accel #3 track and Subdevice A track (each emitted once).
   uint64_t rootUuid = 0;
-  uint64_t ccpUuid = 0;
+  uint64_t subdeviceUuid = 0;
   int rootCount = 0;
-  int ccpCount = 0;
+  int subdeviceCount = 0;
   for (const auto& t : tracks) {
     if (t.name == "Accel #3") {
       rootUuid = t.uuid;
       ++rootCount;
       EXPECT_EQ(t.parentUuid, 0u);
       EXPECT_EQ(t.gpuId, std::optional<int32_t>{kRootDeviceId});
-    } else if (t.name == "CCP") {
-      ccpUuid = t.uuid;
-      ++ccpCount;
+    } else if (t.name == "Subdevice A") {
+      subdeviceUuid = t.uuid;
+      ++subdeviceCount;
       EXPECT_EQ(t.parentUuid, rootUuid);
       EXPECT_FALSE(t.gpuId.has_value());
     }
   }
   ASSERT_EQ(rootCount, 1);
-  ASSERT_EQ(ccpCount, 1);
+  ASSERT_EQ(subdeviceCount, 1);
   ASSERT_NE(rootUuid, 0u);
-  ASSERT_NE(ccpUuid, 0u);
+  ASSERT_NE(subdeviceUuid, 0u);
 
-  // Verify HW queues and resource tracks all parent directly under CCP with
-  // matching resource names and sort indices.
+  // Verify HW queues and resource tracks all parent directly under Subdevice A
+  // with matching resource names and sort indices.
   std::optional<uint64_t> computeHwQueueIid;
   std::optional<uint64_t> dmaHwQueueIid;
-  bool foundJobStats = false;
+  bool foundStats = false;
   bool foundComputeResourceTrack = false;
   for (const auto& t : tracks) {
     if (t.name == "Compute" && t.hwQueueIid.has_value()) {
-      EXPECT_EQ(t.parentUuid, ccpUuid);
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
       computeHwQueueIid = t.hwQueueIid;
     } else if (t.name == "Compute" && !t.hwQueueIid.has_value()) {
-      EXPECT_EQ(t.parentUuid, ccpUuid);
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
       foundComputeResourceTrack = true;
     } else if (t.name == "DMA" && t.hwQueueIid.has_value()) {
-      EXPECT_EQ(t.parentUuid, ccpUuid);
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{1});
       dmaHwQueueIid = t.hwQueueIid;
-    } else if (t.name == "Job Stats") {
-      EXPECT_EQ(t.parentUuid, ccpUuid);
+    } else if (t.name == "Stats") {
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{3});
-      foundJobStats = true;
+      foundStats = true;
     }
   }
   ASSERT_TRUE(computeHwQueueIid.has_value());
   ASSERT_TRUE(dmaHwQueueIid.has_value());
   EXPECT_NE(*computeHwQueueIid, *dmaHwQueueIid);
-  EXPECT_TRUE(foundJobStats);
+  EXPECT_TRUE(foundStats);
   EXPECT_TRUE(foundComputeResourceTrack);
 
   // All 3 render-stage events carry root gpu_id == 2; both DMA lanes share the
@@ -4336,7 +4336,7 @@ TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
   const std::string& outputPath = traceFile.path();
 
   constexpr int64_t kRootDeviceId = 2;
-  constexpr int64_t kCcpSubdeviceId = 900002;
+  constexpr int64_t kSubdeviceId = 900002;
   constexpr int64_t kComputeResId = 0;
 
   {
@@ -4346,16 +4346,16 @@ TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
     logger.handleTraceStart(
         {},
         R"({"id": 2, "name": "Accel", "vendor": "Example"},)"
-        R"({"id": 900002, "parentId": 2, "name": "CCP"})");
-    logger.handleDeviceInfo({kCcpSubdeviceId, 0, "CCP", "CCP"});
-    logger.handleResourceInfo({kComputeResId, 0, kCcpSubdeviceId, "Compute"});
+        R"({"id": 900002, "parentId": 2, "name": "Subdevice A"})");
+    logger.handleDeviceInfo({kSubdeviceId, 0, "Subdevice A", "Subdevice A"});
+    logger.handleResourceInfo({kComputeResId, 0, kSubdeviceId, "Compute"});
 
     libkineto::GenericTraceActivity kernel;
     kernel.startTime = 1000;
     kernel.endTime = 2000;
     kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
     kernel.activityName = "subdevice_kernel";
-    kernel.device = kCcpSubdeviceId;
+    kernel.device = kSubdeviceId;
     kernel.resource = kComputeResId;
     logger.handleActivity(kernel);
 
@@ -4376,7 +4376,7 @@ TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
 
   int accelRootCount = 0;
   uint64_t accelRootUuid = 0;
-  uint64_t ccpUuid = 0;
+  uint64_t subdeviceUuid = 0;
   uint64_t rootResourceUuid = 0;
   std::optional<int32_t> eventGpuId;
 
@@ -4394,8 +4394,8 @@ TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
         accelRootUuid = td.uuid();
         EXPECT_EQ(td.parent_uuid(), 0u);
         EXPECT_EQ(generic.gpuId, std::optional<int32_t>{kRootDeviceId});
-      } else if (name == "CCP") {
-        ccpUuid = td.uuid();
+      } else if (name == "Subdevice A") {
+        subdeviceUuid = td.uuid();
         EXPECT_EQ(td.parent_uuid(), accelRootUuid);
         EXPECT_FALSE(generic.gpuId.has_value());
       } else if (name == "Root Resource") {
@@ -4414,7 +4414,7 @@ TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
   EXPECT_EQ(accelRootCount, 1)
       << "root physical GPU track must be emitted once";
   EXPECT_NE(accelRootUuid, 0u);
-  EXPECT_NE(ccpUuid, 0u);
+  EXPECT_NE(subdeviceUuid, 0u);
   EXPECT_NE(rootResourceUuid, 0u);
   EXPECT_EQ(eventGpuId, std::optional<int32_t>{kRootDeviceId});
 }
