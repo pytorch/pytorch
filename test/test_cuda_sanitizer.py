@@ -2,6 +2,7 @@
 
 import sys
 import textwrap
+import time
 import traceback
 
 import torch
@@ -394,6 +395,82 @@ class TestEventHandler(TestCase):
         self.assert_good_kernel_launch(stream_id(2), read_write=[tensor_id(1)])
         self.assert_bad_kernel_launch(1, stream_id(2), read_write=[tensor_id(2)])
 
+    def test_deallocation_retains_unrecorded_stream_access_for_uaf(self):
+        # Missing record_stream(s1): freeing on s0 and reusing the same pointer
+        # on s0 while s1 still has a pending read must report a data race.
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+        self.handler._handle_event_record(event_id(0), stream_id(0))
+        self.handler._handle_event_wait(event_id(0), stream_id(1))
+        self.assert_good_kernel_launch(stream_id(1), read_only=[tensor_id(1)])
+
+        self.handler._handle_memory_deallocation(tensor_id(1))
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_bad_kernel_launch(1, stream_id(0), read_write=[tensor_id(1)])
+
+    def test_deallocation_with_record_stream_allows_reuse(self):
+        # Calling record_stream(s1) makes the allocator defer reuse until s1
+        # finishes, so reusing the block on s0 after deallocation is safe.
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+        self.handler._handle_event_record(event_id(0), stream_id(0))
+        self.handler._handle_event_wait(event_id(0), stream_id(1))
+        self.assert_good_kernel_launch(stream_id(1), read_only=[tensor_id(1)])
+        self.handler._handle_record_stream(tensor_id(1), stream_id(1))
+
+        self.handler._handle_memory_deallocation(tensor_id(1))
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+
+    def test_record_stream_does_not_suppress_live_race(self):
+        # record_stream only protects reuse after deallocation; writing on s0
+        # while the tensor is still live and s1 is reading is still a race.
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+        self.handler._handle_event_record(event_id(0), stream_id(0))
+        self.handler._handle_event_wait(event_id(0), stream_id(1))
+        self.assert_good_kernel_launch(stream_id(1), read_only=[tensor_id(1)])
+        self.handler._handle_record_stream(tensor_id(1), stream_id(1))
+
+        self.assert_bad_kernel_launch(1, stream_id(0), read_write=[tensor_id(1)])
+
+    def test_deallocation_partial_record_stream_catches_unrecorded_stream(self):
+        # Recording s1 but forgetting s2 must still catch the race with s2.
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+        self.handler._handle_event_record(event_id(0), stream_id(0))
+        self.handler._handle_event_wait(event_id(0), stream_id(1))
+        self.handler._handle_event_wait(event_id(0), stream_id(2))
+        self.assert_good_kernel_launch(stream_id(1), read_only=[tensor_id(1)])
+        self.assert_good_kernel_launch(stream_id(2), read_only=[tensor_id(1)])
+        self.handler._handle_record_stream(tensor_id(1), stream_id(1))
+
+        self.handler._handle_memory_deallocation(tensor_id(1))
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_bad_kernel_launch(1, stream_id(0), read_write=[tensor_id(1)])
+
+    def test_deallocation_prunes_synced_and_alloc_stream_accesses(self):
+        # Single-stream accesses on the allocation stream are cleared on free,
+        # and stream/device sync prunes any retained deallocated entries.
+        self.handler._handle_memory_allocation(tensor_id(1), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(0), read_write=[tensor_id(1)])
+        self.handler._handle_memory_deallocation(tensor_id(1))
+        self.assertNotIn(tensor_id(1), self.handler.tensors_accessed.accesses)
+
+        self.handler._handle_memory_allocation(tensor_id(2), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(1), read_only=[tensor_id(2)])
+        self.handler._handle_memory_deallocation(tensor_id(2))
+        self.assertIn(tensor_id(2), self.handler.tensors_accessed.accesses)
+        self.handler._handle_stream_synchronization(stream_id(1))
+        self.assertNotIn(tensor_id(2), self.handler.tensors_accessed.accesses)
+
+        self.handler._handle_memory_allocation(tensor_id(3), stream_id(0))
+        self.assert_good_kernel_launch(stream_id(2), read_only=[tensor_id(3)])
+        self.handler._handle_memory_deallocation(tensor_id(3))
+        self.assertIn(tensor_id(3), self.handler.tensors_accessed.accesses)
+        self.handler._handle_device_synchronization()
+        self.assertNotIn(tensor_id(3), self.handler.tensors_accessed.accesses)
+
 
 class TestMessages(TestCase):
     def setUp(self):
@@ -517,6 +594,76 @@ class TestMessages(TestCase):
             TwoTensor(torch.rand(2), torch.rand(2))
             MyT(torch.rand(2))
         finally:
+            csan.cuda_sanitizer.disable()
+
+    def test_missing_record_stream_uaf_detected(self):
+        s0 = torch.cuda.Stream()
+        s1 = torch.cuda.Stream()
+        with torch.cuda.stream(s0):
+            w = torch.empty(1024, device="cuda").fill_(1.0)
+            _ = w.sum()
+            del w
+        torch.cuda.synchronize()
+
+        try:
+            csan.enable_cuda_sanitizer()
+            with torch.cuda.stream(s0):
+                a = torch.empty((1024, 1024), device="cuda").fill_(1.0)
+                a_ptr = a.data_ptr()
+                ev = torch.cuda.Event()
+                ev.record(s0)
+
+            with torch.cuda.stream(s1):
+                s1.wait_event(ev)
+                _ = a.sum()
+
+            with torch.cuda.stream(s0):
+                del a  # intentionally omit a.record_stream(s1)
+                with self.assertRaises(csan.CUDASanitizerErrors) as ctx:
+                    b = torch.empty((1024, 1024), device="cuda")
+                    b.fill_(99.0)
+                self.assertEqual(ctx.exception.errors[0].data_ptr, a_ptr)
+        finally:
+            torch.cuda.synchronize()
+            csan.cuda_sanitizer.disable()
+
+    def test_record_stream_prevents_false_positive_on_reuse(self):
+        s0 = torch.cuda.Stream()
+        s1 = torch.cuda.Stream()
+        with torch.cuda.stream(s0):
+            w = torch.empty(1024, device="cuda").fill_(1.0)
+            _ = w.sum()
+            del w
+        torch.cuda.synchronize()
+
+        try:
+            csan.enable_cuda_sanitizer()
+            with torch.cuda.stream(s0):
+                a = torch.empty((1024, 1024), device="cuda").fill_(1.0)
+                a_ptr = a.data_ptr()
+                ev = torch.cuda.Event()
+                ev.record(s0)
+
+            with torch.cuda.stream(s1):
+                s1.wait_event(ev)
+                out = a.sum()
+                a.record_stream(s1)
+                ev_done = torch.cuda.Event()
+                ev_done.record(s1)
+
+            with torch.cuda.stream(s0):
+                del a
+                # Poll without triggering sanitizer sync callbacks so the
+                # allocator actually returns a_ptr to s0 via process_events().
+                while not ev_done.query():
+                    time.sleep(0.001)
+                b = torch.empty((1024, 1024), device="cuda")
+                self.assertEqual(b.data_ptr(), a_ptr)
+                b.fill_(99.0)
+            torch.cuda.synchronize()
+            self.assertEqual(out.item(), 1024.0 * 1024.0)
+        finally:
+            torch.cuda.synchronize()
             csan.cuda_sanitizer.disable()
 
 
