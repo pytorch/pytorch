@@ -411,6 +411,7 @@ CI_SERIAL_LIST = [
     "test_backward_compatible_arguments",  # OOM
     "test_autocast",  # OOM
     "test_native_mha",  # OOM
+    "inductor/test_cudagraph_pool_borrow",  # GiB-sized cudagraph pools: OOM
     "test_module_hooks",  # OOM
     "inductor/test_max_autotune",
     "inductor/test_cutlass_backend",  # slow due to many nvcc compilation steps,
