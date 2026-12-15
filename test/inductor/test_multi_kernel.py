@@ -21,12 +21,17 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    LazyVal,
     parametrize,
     skipIfXpu,
     TEST_WITH_ROCM,
 )
 from torch.testing._internal.inductor_utils import is_big_gpu, requires_triton
 from torch.utils._triton import has_triton
+
+
+IS_BIG_GPU = LazyVal(lambda: torch.accelerator.is_available() and is_big_gpu())
 
 
 class TransformerSnippet(nn.Module):
@@ -105,18 +110,19 @@ def _benchmark_lock_call(events):
     return multi_kernel_call
 
 
+@instantiate_parametrized_tests
 class MultiKernelTestGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_run_binds_the_picked_kernel(self):
         events = []
-        call = self._benchmark_lock_call(events)
+        call = _benchmark_lock_call(events)
         call.picked_kernel, call._recorded = 1, True
         call.run("arg")
         self.assertIs(call._bound_run, call._kernels[1].run)
         self.assertNotIn("run", vars(call))
         call.run("arg")
-        split = self._benchmark_lock_call(events)
+        split = _benchmark_lock_call(events)
         split.arg_index = {i: [slice(0, 1), slice(2, 3)] for i in (0, 1)}
         split.picked_kernel, split._recorded = 0, True
         split.run("a", "b", "c")
@@ -125,7 +131,7 @@ class MultiKernelTestGeneric(TestCase):
 
     @parametrize("baseline_us,picked", [(15, 0), (30, 1)])
     def test_tma_pick_needs_a_20us_baseline(self, baseline_us, picked):
-        call = self._benchmark_lock_call([])
+        call = _benchmark_lock_call([])
         call.multi_kernel_name = "multi_kernel_test"
         call.picked_kernel, call.disable_cache, call._recorded = None, True, True
         for kernel, meta in zip(call._kernels, ({}, {"tma_variant": True})):
@@ -139,7 +145,7 @@ class MultiKernelTestGeneric(TestCase):
 
     def test_cache_file_path_separates_coordinate_descent(self):
         def call_with_cd(cd):
-            call = self._benchmark_lock_call([])
+            call = _benchmark_lock_call([])
             for i, kernel in enumerate(call._kernels):
                 kernel.fn = SimpleNamespace(cache_key=f"k{i}")
                 kernel.size_hints = {"x": 1}
@@ -165,7 +171,7 @@ class MultiKernelTestGeneric(TestCase):
             )
         self.assertEqual(counters["precompile"]["forbidden_compilation"], 0)
         events = []
-        call = self._benchmark_lock_call(events)
+        call = _benchmark_lock_call(events)
         k0, k1 = call._kernels
         call.multi_kernel_name = "multi_kernel_test"
         call._kernels = [k0, failed, k1]
@@ -174,7 +180,7 @@ class MultiKernelTestGeneric(TestCase):
         self.assertEqual(call.arg_index, {0: [slice(0, 1)], 1: [slice(2, 3)]})
         self.assertEqual(call._get_filtered_args(("a", "b", "c"), 1), ["c"])
 
-        single = self._benchmark_lock_call(events)
+        single = _benchmark_lock_call(events)
         single.multi_kernel_name = "multi_kernel_test"
         single._kernels[0] = failed
         single.arg_index = {0: [slice(0, 1)], 1: [slice(1, 2)]}
@@ -357,11 +363,9 @@ class MultiKernelTest(TestCase):
         self._check_softmax(device, expect_multi_kernel)
 
     @requires_triton()
+    @unittest.skipIf(not IS_BIG_GPU, "requires big gpu")
     @skipIfXpu(msg="driver issue, torch-xpu-ops: 2295")
     def test_triton_gemm(self, device):
-        if not is_big_gpu(torch.device(device)):
-            self.skipTest("templates require big gpu")
-
         def fn(x, y):
             return x @ y
 
@@ -389,11 +393,9 @@ class MultiKernelTest(TestCase):
         self.assertTrue(_contains_size_hint_multi_kernel_code(wrapper_code))
 
     @skipIfXpu(msg="driver issue, torch-xpu-ops: 2295")
+    @unittest.skipIf(not IS_BIG_GPU, "requires big gpu")
     @requires_triton()
     def test_triton_relu_fused_gemm(self, device):
-        if not is_big_gpu(torch.device(device)):
-            self.skipTest("templates require big gpu")
-
         def fn(x, y):
             return (x @ y).relu()
 
