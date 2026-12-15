@@ -61,7 +61,12 @@ class ReplicateTest(MultiProcContinuousTest):
         # with a PrivateUse1 accelerator selected, torch.accelerator would
         # count and bind extension devices while backend_str resolves the
         # injected device's default backend, leaving the CUDA variant on a
-        # mismatched device binding.
+        # mismatched device binding. The CPU variant spawns workers too, but
+        # its tests skip at the decorator before any collective runs; exiting
+        # here with the multi-device skip code keeps that skip clean and
+        # before worker setup.
+        if cls.device_type == "cpu":
+            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
         device_mod = torch.get_device_module(cls.device_type)
         if device_mod.device_count() < world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
@@ -342,7 +347,7 @@ class ReplicateTest(MultiProcContinuousTest):
 
 
 instantiate_device_type_tests(
-    ReplicateTest, globals(), except_for="cpu", allow_xpu=True
+    ReplicateTest, globals(), allow_xpu=True
 )
 
 if __name__ == "__main__":
