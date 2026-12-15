@@ -3,6 +3,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ScalarOps.h>
 #include <ATen/TensorIterator.h>
+#include <torch/csrc/Exceptions.h>
 #include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 
@@ -221,7 +222,7 @@ void initTensorIteratorBindings(PyObject* module) {
       .def_readwrite("static_device", &PySpec::static_device)
       .def_readwrite("static_shape", &PySpec::static_shape)
       .def_readwrite("squash_dims", &PySpec::squash_dims)
-      .def("build", &build_from_spec);
+      .def("build", torch::wrap_pybind_function(&build_from_spec));
 
   py::class_<TensorIterator>(m, "_TensorIterator")
       .def_property_readonly("ndim", &TensorIterator::ndim)
@@ -253,10 +254,16 @@ void initTensorIteratorBindings(PyObject* module) {
           "data_offset",
           [](const TensorIterator& it, int64_t i) {
             check_operand_index(it, i);
+            if (it.is_meta()) {
+              int64_t offset = 0;
+              for (const auto dim : c10::irange(it.ndim())) {
+                offset += it.view_offsets()[dim] * it.strides(i)[dim];
+              }
+              return offset / it.element_size(i);
+            }
             const auto& tensor = it.tensor(i);
-            const auto base = tensor.is_meta()
-                ? uintptr_t{0}
-                : reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
+            const auto base =
+                reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
             return static_cast<int64_t>(
                        reinterpret_cast<uintptr_t>(it.data_ptr(i)) - base) /
                 it.element_size(i);
