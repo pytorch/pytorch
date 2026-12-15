@@ -2664,11 +2664,9 @@ class triton:
     # hint to Triton when arguments are divisible by 16
     divisible_by_16 = os.environ.get("TORCHINDUCTOR_DIVISIBLE_BY_16", "1") == "1"
 
-    # For pointwise and reduction kernels, also compile a tt.divisibility=16
-    # specialization for symbolic size arguments that are not provably divisible
-    # by 16, and launch it when their runtime values are (as Triton's JIT does).
-    # Built lazily at the first such launch, pinned to the autotuned config.
-    # Python wrapper only: the C++ wrapper launches kernels directly.
+    # Also compile pointwise/reduction kernels with tt.divisibility=16 on symbolic
+    # sizes, launched when the runtime sizes are divisible (as Triton's JIT does).
+    # Python wrapper only.
     dynamic_divisibility_variants = (
         os.environ.get("TORCHINDUCTOR_DYNAMIC_DIVISIBILITY_VARIANTS", "0") == "1"
     )

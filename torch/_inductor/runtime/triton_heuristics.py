@@ -705,8 +705,7 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
 
 
 _NO_VARIANT = object()
-# tt.divisibility variants kept per kernel, and runtime value tuples remembered
-# per kernel before the dispatch table is reset.
+# Per-kernel caps on kept variants and on remembered runtime value tuples.
 _MAX_DIVISIBILITY_VARIANTS = 4
 _MAX_DIVISIBILITY_DISPATCH = 64
 
@@ -864,16 +863,13 @@ class CachingAutotuner(KernelInterface):
         # _cached_profiler_kwargs is read only while _cached_launcher is set.
         self._cached_launcher: LauncherType | None = None
         self._cached_profiler_kwargs: dict[str, Any] = {}
-        # Symbolic size arguments that may be divisible by 16 at runtime (see
-        # config.triton.dynamic_divisibility_variants), and the tt.divisibility
-        # specializations built for the runtime divisibility patterns seen so far.
+        # See config.triton.dynamic_divisibility_variants.
         self._divisibility_variant_args: tuple[int, ...] = tuple(
             self.inductor_meta.get("dynamic_divisibility_variant_args", ())
         )
         # Keyed by the divisible arg indices; None = launch this kernel itself.
         self._divisibility_variants: dict[tuple[int, ...], CachingAutotuner | None] = {}
-        # Runtime values of those args -> variant (or None), so a steady-state
-        # launch costs one itemgetter call and a dict lookup.
+        # Runtime values -> variant (or None): one dict lookup per launch.
         self._divisibility_dispatch: dict[Any, CachingAutotuner | None] = {}
         self._divisibility_values = (
             operator.itemgetter(*self._divisibility_variant_args)
@@ -2876,15 +2872,10 @@ class CachingAutotuner(KernelInterface):
         self, key: tuple[int, ...], args: tuple[Any, ...]
     ) -> None:
         """
-        Compile this kernel with ``tt.divisibility=16`` added for the size
-        arguments in ``key``, pinned to the config this kernel autotuned to, so
-        later launches whose runtime values are divisible take the specialization
-        (Triton's JIT specializes the same way). A specialization that compiles to
-        the same binary gains nothing, so variants are then turned off for this
-        kernel, which also drops the per-launch dispatch. A different binary is
-        kept only if it benchmarks faster than this kernel on ``args``, since the
-        hints can also make codegen slower. The variant is a plain
-        CachingAutotuner: only plain launches (not benchmark_run) dispatch to it.
+        Compile this kernel with ``tt.divisibility=16`` on the args in ``key``,
+        pinned to its autotuned config. The variant is kept only if it compiles to
+        a different binary and benchmarks faster on ``args`` (the hints can also
+        make codegen slower).
         """
         from torch.compiler._no_compile import is_compilation_forbidden
 
@@ -3011,9 +3002,8 @@ class CachingAutotuner(KernelInterface):
                     if isinstance(v, int) and v % 16 == 0
                 )
                 if key and key not in self._divisibility_variants:
-                    # Launch this kernel (it autotunes on first use), then build
-                    # the specialization for later launches, so it is ready
-                    # before e.g. a CUDA graph capture.
+                    # Launch (and autotune) first, then build the variant so it
+                    # is ready before e.g. a CUDA graph capture.
                     self._divisibility_base_launch = True
                     try:
                         result = self.run(*args, stream=stream, **kwargs)
@@ -3028,8 +3018,7 @@ class CachingAutotuner(KernelInterface):
                         self._divisibility_dispatch.clear()
                     self._divisibility_dispatch[values] = variant
             if variant is not None:
-                # Steady state launches the variant's cached launcher through the
-                # fast path below, rather than through a second run() call.
+                # Launch the variant's cached launcher via the fast path below.
                 launcher = variant._cached_launcher
                 if launcher is None or kwargs or get_active_debug_mode():
                     return variant.run(*args, stream=stream, **kwargs)

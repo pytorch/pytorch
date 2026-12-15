@@ -21289,8 +21289,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
         def f(x, y):
-            # The store is contiguous along the dynamic dim, so its vectorization
-            # depends on that size being divisible by 16.
+            # The store's vectorization depends on the dynamic dim's divisibility.
             cat = torch.cat([x, y], dim=1).float() * 2
             return cat.to(torch.bfloat16).transpose(0, 1).contiguous()
 
@@ -21301,8 +21300,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             )
 
         compiled = torch.compile(f, dynamic=True)
-        # 6034 and 6161 are not divisible by 16, 6176 is (and equals no product
-        # of the static dims, so it identifies the batch-size argument).
+        # Only 6176 is divisible by 16 (and matches no static-dim product).
         sizes = (6034, 6176, 6161, 6176)
         cases = [inputs(n) for n in sizes]
         # A variant is kept only if it benchmarks faster; make that deterministic.
@@ -21326,9 +21324,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             outputs = [actual] + [compiled(*args) for args in cases[1:]]
         self.assertIn("dynamic_divisibility_variant_args", code)
 
-        # Variants were compiled, and each size launched the one matching which
-        # of its size arguments are divisible: the batch-size argument (6176 vs
-        # 6161) is specialized only for 6176.
+        # The batch-size argument is specialized only for 6176.
         tuner = build.call_args.args[0]
         variants = tuner._divisibility_variants
         self.assertGreaterEqual(sum(v is not None for v in variants.values()), 2)
