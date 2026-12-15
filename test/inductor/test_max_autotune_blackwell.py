@@ -2183,9 +2183,7 @@ class TestBlackwellAutoWSConfigs(TestCase):
         ),
     )
     def test_autows_configs_use_separate_epilogue_store(self, heuristic_cls):
-        # Every hand-picked config uses SEPARATE_EPILOGUE_STORE except the
-        # 256x256 EPILOGUE_SUBTILE=8 DATA_PARTITION_FACTOR=2 addmm config, which
-        # has a separate pending Triton fix; no config is listed twice.
+        # Only the 256x256 ES8 DP2 addmm config keeps SES off (pending Triton fix).
         configs = heuristic_cls()._generate_autows_configs()
         without_ses = [
             (cfg.block_m, cfg.block_n, cfg.epilogue_subtile, cfg.data_partition_factor)

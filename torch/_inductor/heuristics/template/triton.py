@@ -542,7 +542,7 @@ class BlackwellGPUGemmConfig(GemmConfig):
     # Meta Triton autoWS knobs (meta-WS builds only)
     use_meta_ws: bool = dataclasses.field(kw_only=True, default=False)
     data_partition_factor: int = dataclasses.field(kw_only=True, default=1)
-    separate_epilogue_store: bool = dataclasses.field(kw_only=True, default=False)
+    separate_epilogue_store: bool = dataclasses.field(kw_only=True, default=True)
     two_ctas: bool = dataclasses.field(kw_only=True, default=False)
 
 
@@ -3755,7 +3755,6 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 cfg,
                 use_meta_ws=True,
                 flatten=False,
-                separate_epilogue_store=True,
                 data_partition_factor=data_partition_factor,
                 two_ctas=two_ctas,
             )
@@ -4346,7 +4345,6 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
                 num_warps,
                 epilogue_subtile=epilogue_subtile,
                 data_partition_factor=data_partition_factor,
-                separate_epilogue_store=separate_epilogue_store,
                 two_ctas=two_ctas,
                 use_meta_ws=True,
                 flatten=False,
@@ -4359,27 +4357,26 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
                 num_warps,
                 epilogue_subtile,
                 data_partition_factor,
-                separate_epilogue_store,
                 two_ctas,
             ) in [
-                (64, 32, 256, 4, 4, 1, 1, True, False),
-                (128, 64, 64, 8, 4, 1, 1, True, False),
-                (128, 256, 64, 7, 8, 8, 1, True, True),
-                (128, 64, 64, 8, 4, 2, 1, True, False),
-                (128, 256, 64, 6, 8, 8, 2, True, True),
-                (32, 32, 256, 2, 4, 1, 1, True, False),
-                (32, 32, 256, 4, 4, 1, 1, True, False),
-                (128, 128, 128, 4, 4, 4, 2, True, True),
-                (128, 256, 128, 3, 4, 8, 2, True, True),
-                (64, 128, 128, 3, 4, 2, 1, True, False),
-                (128, 256, 128, 3, 4, 8, 1, True, True),
-                (128, 256, 64, 7, 4, 8, 1, True, True),
-                (128, 256, 64, 5, 4, 4, 2, True, True),
-                (128, 256, 128, 2, 4, 4, 1, True, True),
-                (256, 256, 64, 5, 4, 8, 2, True, False),
-                (128, 256, 64, 6, 8, 8, 1, True, True),
-                (64, 64, 256, 4, 4, 1, 1, True, False),
-                (256, 128, 64, 4, 4, 4, 2, True, False),
+                (64, 32, 256, 4, 4, 1, 1, False),
+                (128, 64, 64, 8, 4, 1, 1, False),
+                (128, 256, 64, 7, 8, 8, 1, True),
+                (128, 64, 64, 8, 4, 2, 1, False),
+                (128, 256, 64, 6, 8, 8, 2, True),
+                (32, 32, 256, 2, 4, 1, 1, False),
+                (32, 32, 256, 4, 4, 1, 1, False),
+                (128, 128, 128, 4, 4, 4, 2, True),
+                (128, 256, 128, 3, 4, 8, 2, True),
+                (64, 128, 128, 3, 4, 2, 1, False),
+                (128, 256, 128, 3, 4, 8, 1, True),
+                (128, 256, 64, 7, 4, 8, 1, True),
+                (128, 256, 64, 5, 4, 4, 2, True),
+                (128, 256, 128, 2, 4, 4, 1, True),
+                (256, 256, 64, 5, 4, 8, 2, False),
+                (128, 256, 64, 6, 8, 8, 1, True),
+                (64, 64, 256, 4, 4, 1, 1, False),
+                (256, 128, 64, 4, 4, 4, 2, False),
             ]
         ]
 
@@ -4417,7 +4414,7 @@ class CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic(
         self.exhaustive_configs = self._generate_exhaustive_configs()
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
-        return [
+        configs: list[BaseConfig] = [
             BlackwellGPUGemmConfig(
                 block_m,
                 block_n,
@@ -4426,7 +4423,6 @@ class CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic(
                 num_warps,
                 epilogue_subtile=epilogue_subtile,
                 data_partition_factor=data_partition_factor,
-                separate_epilogue_store=separate_epilogue_store,
                 two_ctas=two_ctas,
                 use_meta_ws=True,
                 flatten=False,
@@ -4439,27 +4435,42 @@ class CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic(
                 num_warps,
                 epilogue_subtile,
                 data_partition_factor,
-                separate_epilogue_store,
                 two_ctas,
             ) in [
-                (64, 32, 256, 4, 4, 1, 1, True, False),
-                (256, 128, 64, 4, 4, 4, 2, True, False),
-                (256, 256, 64, 2, 8, 2, 2, True, True),
-                (128, 64, 64, 8, 4, 1, 1, True, False),
-                (128, 256, 64, 7, 4, 8, 1, True, True),
-                (32, 32, 256, 2, 4, 1, 1, True, False),
-                (32, 32, 64, 2, 4, 1, 1, True, False),
-                (128, 256, 64, 7, 4, 8, 2, True, True),
-                (256, 256, 64, 6, 4, 8, 2, False, True),
-                (128, 128, 128, 4, 4, 4, 2, True, True),
-                (32, 64, 32, 2, 4, 1, 1, True, False),
-                (256, 128, 64, 4, 4, 2, 2, True, False),
-                (64, 32, 256, 5, 4, 1, 1, True, False),
-                (128, 256, 64, 5, 4, 4, 1, True, True),
-                (128, 128, 64, 8, 4, 1, 1, True, False),
-                (64, 64, 256, 7, 4, 1, 1, True, False),
+                (64, 32, 256, 4, 4, 1, 1, False),
+                (256, 128, 64, 4, 4, 4, 2, False),
+                (256, 256, 64, 2, 8, 2, 2, True),
+                (128, 64, 64, 8, 4, 1, 1, False),
+                (128, 256, 64, 7, 4, 8, 1, True),
+                (32, 32, 256, 2, 4, 1, 1, False),
+                (32, 32, 64, 2, 4, 1, 1, False),
+                (128, 256, 64, 7, 4, 8, 2, True),
+                (128, 128, 128, 4, 4, 4, 2, True),
+                (32, 64, 32, 2, 4, 1, 1, False),
+                (256, 128, 64, 4, 4, 2, 2, False),
+                (64, 32, 256, 5, 4, 1, 1, False),
+                (128, 256, 64, 5, 4, 4, 1, True),
+                (128, 128, 64, 8, 4, 1, 1, False),
+                (64, 64, 256, 7, 4, 1, 1, False),
             ]
         ]
+        # SEPARATE_EPILOGUE_STORE stays off here until a pending Triton fix lands.
+        configs.append(
+            BlackwellGPUGemmConfig(
+                256,
+                256,
+                64,
+                6,
+                4,
+                epilogue_subtile=8,
+                data_partition_factor=2,
+                separate_epilogue_store=False,
+                two_ctas=True,
+                use_meta_ws=True,
+                flatten=False,
+            )
+        )
+        return configs
 
 
 @register_template_heuristic(
