@@ -965,6 +965,13 @@ max_autotune_subproc_terminate_timeout_seconds = 0.0
 # If autotuning in subprocess, whether to use multiple devices
 autotune_multi_device = os.environ.get("TORCHINDUCTOR_AUTOTUNE_MULTI_DEVICE") == "1"
 
+# If autotuning in subprocess, whether an idle subprocess releases its cached device memory
+autotune_subproc_release_memory_when_idle: bool = Config(
+    justknob="pytorch/inductor:autotune_subproc_release_memory_when_idle",
+    env_name_force="TORCHINDUCTOR_AUTOTUNE_SUBPROC_RELEASE_MEMORY_WHEN_IDLE",
+    default=True,
+)
+
 # should_reinplace_scatter() controls whether a chain of scatter ops in the fxgraph is
 # functionalized (scatter chain) or mutate in-place (mutation).
 # Functionalized scatter usually can be fused into a single kernel, but each threadblock
