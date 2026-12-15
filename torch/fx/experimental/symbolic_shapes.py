@@ -126,6 +126,7 @@ log = logging.getLogger(__name__)
 from torch.fx.experimental._size_hinting import (
     _guarding_hint_or_throw_base,
     _optimization_hint_base,
+    _sub_unbacked_exprs,
 )
 
 
@@ -4276,6 +4277,8 @@ class ShapeEnv:
 
         # Version counter used to invalidate cached values
         self._var_to_range_version_counter = 0
+        # Bumped when backed hints change after their symbols were created.
+        self._hints_version_counter = 0
         self._prev_cache_key = self._get_key()
         self._version_counter = 0
         # Separate counter tracking only replacement changes. Together with
@@ -4355,6 +4358,11 @@ class ShapeEnv:
         self.trace_asserts = trace_asserts
 
         self.specializations: OrderedSet[Specialization] = OrderedSet()
+        # Axioms of the specialization being compiled (patch_source_specialization).
+        # Part of the FX graph cache key: that compile reuses the generic graph's symbols.
+        self.specialization_axioms: dict[
+            SympyBoolean, sympy.logic.boolalg.BooleanAtom
+        ] = {}
 
         from torch.fx.experimental.validator import translation_validation_enabled
 
@@ -4430,52 +4438,175 @@ class ShapeEnv:
 
     @contextmanager
     def patch_source_specialization(
-        self, source: Source, check_fn: Callable[[sympy.Symbol], sympy.Expr]
+        self,
+        source: Source,
+        check_fn: Callable[[sympy.Symbol], sympy.Expr],
+        *,
+        hints: Mapping[sympy.Symbol, int] | None = None,
     ) -> Generator[None, None, None]:
-        """
-        Temporarily add symbol-level axioms to the ShapeEnv. This is useful when you want to "fork"
-        and have parallel universes of ShapeEnvs. For example, we use this when doing multi-graph
-        compile so we can support various graphs with varying levels of specializations.
+        """Temporarily apply a specialization's axioms and hints, then restore all state.
 
-        This context manager allows for temporarily adding constraints to the shape environment
-        based on a specialization function applied to a symbol associated with a source.
+        Snapshots and restores guards, deferred runtime asserts, axioms, replacements,
+        divisibility facts, symbol ranges, backed hints, hint overrides, and `frozen`.
 
         Args:
-            source: The source of the symbol to specialize
-            check_fn: A function that takes a sympy Symbol and returns a sympy expression
-                     representing a constraint/specialization to be applied
+            source: The source of the symbol to specialize.
+            check_fn: Predicate taking a SymInt and returning a SymPy boolean constraint.
+            hints: Backed hints to use while patched, e.g. `{s0: 32, s1: 80}` from the
+                call that matched `check_fn`. Replaced backed symbols whose replacement
+                evaluates from `hints` are hinted too; others keep their original hints.
         """
         name = source.name
         # The size after guard replacements: a symbol (`s_gate`) or expr (`2*s_a`).
         size_expr = self.replace(self.source_to_var[name])
         expr = check_fn(SymInt(SymNode(size_expr, self, int, None))).node._expr
         new_axioms = dict(self.get_implications(self.simplify(expr)))
-        added_replacements = {}
 
-        for axiom in new_axioms:
-            if (
-                isinstance(axiom, sympy.Eq)
-                and isinstance(axiom.lhs, sympy.Symbol)
-                and isinstance(axiom.rhs, sympy.Integer)
-                and axiom.lhs not in self.replacements
-            ):
-                self.replacements[axiom.lhs] = axiom.rhs
-                added_replacements[axiom.lhs] = axiom.rhs
-        self.axioms.update(new_axioms)
-        self._bump_replacements_version()
+        # A frozen ShapeEnv still records new guards, deferred runtime asserts, axioms,
+        # replacements, and ranges; it only logs them. Restore all on exit so the next
+        # compile never sees this one's facts.
+        original_guard_count = len(self.guards)
+        original_deferred_runtime_asserts = {
+            key: list(asserts) for key, asserts in self.deferred_runtime_asserts.items()
+        }
+        original_num_deferred_runtime_asserts = self.num_deferred_runtime_asserts
+        original_axioms = dict(self.axioms)
+        original_replacements = dict(self.replacements)
+        original_divisible = set(self.divisible)
+        original_var_to_range = dict(self.var_to_range)
+        original_specialization_axioms = self.specialization_axioms
+        original_frozen = self.frozen
+        original_hints: dict[sympy.Symbol, int] = {}
+        original_overrides: dict[sympy.Symbol, int] = {}
 
-        # We need to freeze the ShapeEnv because any additional modification of
-        # the ShapeEnv will cause unsoundness for subsequent specialization calls.
-        self.frozen = True
         try:
+            # Only an axiom that holds can replace: `s < 10` also gives `Eq(s, 10): false`.
+            for axiom, value in new_axioms.items():
+                if (
+                    value is sympy.true
+                    and isinstance(axiom, sympy.Eq)
+                    and isinstance(axiom.lhs, sympy.Symbol)
+                    and isinstance(axiom.rhs, sympy.Integer)
+                    and axiom.lhs not in self.replacements
+                ):
+                    self.replacements[axiom.lhs] = axiom.rhs
+
+            self.axioms.update(new_axioms)
+            self.specialization_axioms = new_axioms
+
+            patched_hints = self._derive_replaced_hints(hints or {})
+            original_hints = self._set_backed_hints(patched_hints)
+
+            # hint_override only applies to the generic graph; pop it while patched so
+            # FX/AOT cache keys do not depend on which matching size triggered compile.
+            overridden = self.var_to_hint_override.keys() & patched_hints.keys()
+            original_overrides = {
+                symbol: self.var_to_hint_override.pop(symbol) for symbol in overridden
+            }
+
+            self._bump_replacements_version()
+
+            # Freeze the ShapeEnv so unexpected guards during specialization are logged.
+            self.frozen = True
             yield
         finally:
-            for k in new_axioms:
-                self.axioms.pop(k, None)
-            for k in added_replacements:
-                self.replacements.pop(k, None)
+            del self.guards[original_guard_count:]
+            self.deferred_runtime_asserts = original_deferred_runtime_asserts
+            self.num_deferred_runtime_asserts = original_num_deferred_runtime_asserts
+            self._equality_graph = None
+            self._unbacked_replacements = None
+            self.axioms = original_axioms
+            # In place: inductor's SizeVarAllocator shares this dict.
+            self.replacements.clear()
+            self.replacements.update(original_replacements)
+            self.divisible = original_divisible
+            # Symbols made while patched keep their ranges.
+            self.var_to_range.update(original_var_to_range)
+            self._var_to_range_version_counter += 1
+            self.specialization_axioms = original_specialization_axioms
+            self._set_backed_hints(original_hints)
+            self.var_to_hint_override.update(original_overrides)
             self._bump_replacements_version()
-            self.frozen = False
+            self.frozen = original_frozen
+
+    def _derive_replaced_hints(
+        self, hints: Mapping[sympy.Symbol, int]
+    ) -> dict[sympy.Symbol, int]:
+        """Extend `hints` to backed symbols whose guard replacements evaluate from it.
+
+        Example:
+
+            replacements = {s_x: 2 * s_a, s_y: s_x + 1}
+            hints = {s_a: 16}
+            -> {s_a: 16, s_x: 32, s_y: 33}
+        """
+        patched_hints: dict[sympy.Symbol, int] = dict(hints)
+        if not self.replacements:
+            return patched_hints
+
+        resolved: dict[sympy.Basic, sympy.Basic] = {
+            symbol: sympy.Integer(hint) for symbol, hint in patched_hints.items()
+        }
+        pending = [symbol for symbol in self.replacements if symbol not in resolved]
+        while pending:
+            next_pending = []
+            progressed = False
+            for symbol in pending:
+                replacement = self.replacements[symbol]
+                free_symbols = replacement.free_symbols
+                if not free_symbols <= resolved.keys():
+                    next_pending.append(symbol)
+                    continue
+
+                try:
+                    value = (
+                        replacement.xreplace(resolved) if free_symbols else replacement
+                    )
+                except (ZeroDivisionError, ValueError):
+                    continue
+
+                if isinstance(value, sympy.Integer):
+                    resolved[symbol] = value
+                    progressed = True
+                    if isinstance(self.backed_var_to_val.get(symbol), sympy.Integer):
+                        patched_hints[symbol] = int(value)
+
+            if not progressed:
+                break
+            pending = next_pending
+
+        return patched_hints
+
+    def _set_backed_hints(
+        self, hints: Mapping[sympy.Symbol, int]
+    ) -> dict[sympy.Symbol, int]:
+        """Set backed hints and clear the caches that assume the ShapeEnv only gains facts.
+
+        Called on patch and on restore. Returns the old hints, to restore them.
+        """
+        original_hints = {
+            symbol: int(self.backed_var_to_val[symbol]) for symbol in hints
+        }
+        for symbol, hint in hints.items():
+            self.backed_var_to_val[symbol] = sympy.Integer(hint)
+
+        # _lru_cache methods (e.g. _maybe_evaluate_static) clear on a _get_key() change.
+        self._hints_version_counter += 1
+        self._update_version_counter()
+
+        # These caches assume hints never change and axioms are never removed.
+        for cached_fn in (
+            ShapeEnv.size_hint,
+            ShapeEnv.guarding_hint_or_throw,
+            ShapeEnv.has_guarding_hint,
+            ShapeEnv._cached_evaluate_expr,
+            ShapeEnv.guard_or_defer_runtime_assert,
+            ShapeEnv._maybe_guard_rel,
+            ShapeEnv.constrain_symbol_range,
+            _sub_unbacked_exprs,
+        ):
+            cached_fn.cache_clear()
+        return original_hints
 
     def check_equal(self, other: ShapeEnv) -> None:
         """Compare another ShapeEnv for equivalence"""
@@ -4502,6 +4633,7 @@ class ShapeEnv:
             "_prev_cache_key",
             "_version_counter",
             "_var_to_range_version_counter",
+            "_hints_version_counter",
             "dim_constraints",
             # source locations are OK to diverge
             "var_to_range_sloc",
@@ -4892,10 +5024,10 @@ class ShapeEnv:
             self.frozen = old_frozen
             self._error_on_new_guards = old_error
 
-    def _get_key(self) -> tuple[int, int, int, int, int, int]:
+    def _get_key(self) -> tuple[int, int, int, int, int, int, int]:
         """
-        Defines the current "state" of the guards we've accumulated in this ShapeEnv.
-        Determines when we need to invalidate our cache
+        Defines the current "state" of the guards and hints we've accumulated in this
+        ShapeEnv. Determines when we need to invalidate our cache
         """
         return (
             len(self.replacements),
@@ -4904,6 +5036,7 @@ class ShapeEnv:
             len(self.real_tensor_prop_unbacked_vals),
             len(self.axioms),
             self._var_to_range_version_counter,
+            self._hints_version_counter,
         )
 
     def _bump_replacements_version(self) -> None:
@@ -5322,7 +5455,9 @@ class ShapeEnv:
     ]:
         dim = len(ex_size)
 
-        if not hint_overrides:
+        # During a specialization compile, hints come from the selecting call
+        # (patch_source_specialization), not from mark_dynamic's hint_override.
+        if not hint_overrides or self.specialization_axioms:
             hint_overrides = {}
 
         # Reimplement the legacy behavior

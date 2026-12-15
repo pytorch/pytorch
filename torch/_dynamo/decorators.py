@@ -1269,6 +1269,8 @@ def mark_dynamic(
     multiple specialized compilations in addition to a single generic compilation. NB: For now we only support
     per dimension specialization, or in other words we do not generate a cross product of specializations.
     At runtime, we will dispatch to a specialized compiled region if the input matches the specialization criteria.
+    A specialized region compiles on the first call that matches it, with that call's sizes as size hints
+    (hint_override only applies to the generic region).
 
     For example:
         mark_dynamic(..., specialize_on=[
