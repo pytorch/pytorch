@@ -65,6 +65,13 @@ struct TORCH_API TensorWrapper : public c10::TensorImpl {
       c10::VariableVersion&& version_counter,
       bool allow_tensor_metadata_change) const override;
   void shallow_copy_from(const c10::intrusive_ptr<TensorImpl>& impl) override;
+  // Note [release_resources in tensor wrappers]
+  // release_resources() runs instead of the destructor when the strong
+  // refcount hits zero while weak refs remain. The profiler holds such weak
+  // refs to op inputs when record_shapes=True and profile_memory=True, until
+  // it exits. A wrapper must drop its inner tensor here, or the inner tensor
+  // and its storage stay alive until the last weak ref goes away.
+  // Applies to TensorWrapper, BatchedTensorImpl and FunctionalTensorWrapper.
   void release_resources() override {
     TensorImpl::release_resources();
     value_ = Tensor();

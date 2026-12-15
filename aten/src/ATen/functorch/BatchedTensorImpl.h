@@ -79,6 +79,7 @@ struct TORCH_API BatchedTensorImpl : public c10::TensorImpl {
       c10::VariableVersion&& version_counter,
       bool allow_tensor_metadata_change) const override;
   void shallow_copy_from(const c10::intrusive_ptr<TensorImpl>& impl) override;
+  // See Note [release_resources in tensor wrappers]
   void release_resources() override {
     TensorImpl::release_resources();
     value_ = Tensor();

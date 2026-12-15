@@ -238,12 +238,13 @@ struct TORCH_API FunctionalTensorWrapper : public c10::TensorImpl {
 
   ~FunctionalTensorWrapper() override = default;
 
-  // Called when the strong refcount hits zero while weak refs remain (e.g. the
-  // profiler with record_shapes=True). Drop value_ so the wrapped tensor and
-  // its storage are freed then, not when the last weak ref goes away.
+  // See Note [release_resources in tensor wrappers] in
+  // ATen/functorch/TensorWrapper.h. view_metas_ is cleared too, because
+  // ViewMeta subclasses can own tensor arguments.
   void release_resources() override {
     TensorImpl::release_resources();
     value_ = Tensor();
+    view_metas_.clear();
   }
 
   // FunctionalTensorWrapper overrides all custom size/stride function,
