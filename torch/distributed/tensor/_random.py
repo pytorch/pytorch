@@ -222,10 +222,10 @@ class OffsetBasedRNGTracker(_RNGStateTracker):
             self._set_device_state(rng_state)
 
     def _get_device_state(self) -> torch.Tensor:
-        if self._device.type == "hpu":
+        if hasattr(self._device_handle, "set_rng_ctx"):
             self._device_handle.set_rng_ctx("philox")
         rng_state = self._device_handle.get_rng_state().to(self._device)
-        if self._device.type == "hpu":
+        if hasattr(self._device_handle, "set_rng_ctx"):
             self._device_handle.unset_rng_ctx("philox")
         return rng_state
 
@@ -233,10 +233,10 @@ class OffsetBasedRNGTracker(_RNGStateTracker):
         # It seems that the underlying generator wants a cpu tensor but the dtensor code expects `_get_device_state`
         # to convert to a 'device' tensor, probably because we may use it with our backend comms for sync/debug
         # for now, we just convert back to cpu here to make sure it always works.
-        if self._device.type == "hpu":
+        if hasattr(self._device_handle, "set_rng_ctx"):
             self._device_handle.set_rng_ctx("philox")
         self._device_handle.set_rng_state(state.to("cpu"))
-        if self._device.type == "hpu":
+        if hasattr(self._device_handle, "set_rng_ctx"):
             self._device_handle.unset_rng_ctx("philox")
 
     @contextlib.contextmanager
@@ -262,7 +262,7 @@ class OffsetBasedRNGTracker(_RNGStateTracker):
             state = _PhiloxState(self._get_device_state())
 
         if self.distribute_region_enabled:
-            if self._device.type == "hpu":
+            if hasattr(self._device_handle, "set_rng_ctx"):
                 self._device_handle.set_rng_ctx("philox")
             old_offset = state.offset.clone()
             self._set_pre_op_offset(state, spec)
@@ -277,7 +277,7 @@ class OffsetBasedRNGTracker(_RNGStateTracker):
                 finally:
                     # update offset to synchronize among ranks
                     self._set_post_op_offset(state, spec, old_offset)
-            if self._device.type == "hpu":
+            if hasattr(self._device_handle, "set_rng_ctx"):
                 self._device_handle.unset_rng_ctx("philox")
         else:
             yield
