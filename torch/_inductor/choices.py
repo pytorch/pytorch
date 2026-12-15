@@ -814,6 +814,12 @@ class InductorChoices:
             features.reduction_numel, threshold
         )  # type: ignore[arg-types]
 
+    @staticmethod
+    def can_use_welford_reduction(device: torch.device) -> bool:
+        """Allow Welford variance lowering, subject to existing heuristics."""
+        return True
+
+
     def _inner_reduction_no_split_threshold(
         self,
         props: DeviceProperties,
