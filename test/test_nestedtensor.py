@@ -61,6 +61,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     periodic,
     run_tests,
+    runWithoutCompiledAutograd,
     serialTest,
     skipIfCppFakeTensor,
     skipIfSlowGradcheckEnv,
@@ -6333,6 +6334,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                     )  # transpose back each element of result
 
     @parametrize("with_holes", [False, True])
+    @runWithoutCompiledAutograd("Compiled Autograd does not support NestedTensor")
     def test_slice_transposed_jagged_qkv(self, device, with_holes):
         values = torch.randn(7, 2, 6, device=device, requires_grad=True)
         offsets = torch.tensor([0, 3, 7], device=device)
@@ -6353,6 +6355,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                 torch.autograd.grad(expected, values, grad, retain_graph=True)[0],
             )
 
+    @runWithoutCompiledAutograd("Compiled Autograd does not support NestedTensor")
     def test_slice_transposed_jagged_gradcheck(self, device):
         values = torch.randn(
             5, 2, 4, device=device, dtype=torch.float64, requires_grad=True
