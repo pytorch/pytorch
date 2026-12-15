@@ -1,7 +1,7 @@
 #pragma once
 
-#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
 #include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
 #include <torch/headeronly/cpu/vec/vec_base.h>
 #include <torch/headeronly/cpu/vec/vec_mask.h>
 
@@ -86,7 +86,8 @@ struct VecMaskLoad<
     mask_t,
     dst_n,
     std::enable_if_t<
-        std::is_same_v<data_t, torch::headeronly::BFloat16> || std::is_same_v<data_t, torch::headeronly::Half>>> {
+        std::is_same_v<data_t, torch::headeronly::BFloat16> ||
+        std::is_same_v<data_t, torch::headeronly::Half>>> {
   static inline VectorizedN<data_t, dst_n> apply(
       const data_t* ptr,
       const VecMask<mask_t, dst_n>& vec_mask) {
@@ -120,7 +121,8 @@ struct VecMaskLoad<
     mask_n,
     typename std::enable_if_t<
         (mask_n == 2 * dst_n && dst_n >= 1) &&
-        (std::is_same_v<data_t, torch::headeronly::BFloat16> || std::is_same_v<data_t, torch::headeronly::Half>)>> {
+        (std::is_same_v<data_t, torch::headeronly::BFloat16> ||
+         std::is_same_v<data_t, torch::headeronly::Half>)>> {
   static inline VectorizedN<data_t, dst_n> apply(
       const data_t* ptr,
       const VecMask<mask_t, mask_n>& vec_mask) {

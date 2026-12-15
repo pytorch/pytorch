@@ -5,6 +5,7 @@
 #include <torch/headeronly/cpu/vec/vec_base.h>
 
 // Note: header order is important here
+// clang-format off
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_double_vsx.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_float_vsx.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_int16_vsx.h>
@@ -18,6 +19,7 @@
 
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h>
+// clang-format off
 
 namespace at {
 namespace vec {

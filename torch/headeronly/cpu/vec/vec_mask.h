@@ -131,7 +131,8 @@ class VecMask {
       return static_cast<bool>(b);
     } else {
       using int_t = int_same_size_t<T>;
-      return b ? torch::headeronly::bit_cast<T>(static_cast<int_t>(-1)) : static_cast<T>(0);
+      return b ? torch::headeronly::bit_cast<T>(static_cast<int_t>(-1))
+               : static_cast<T>(0);
     }
   }
 

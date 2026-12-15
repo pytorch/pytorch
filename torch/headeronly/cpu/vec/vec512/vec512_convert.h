@@ -1,8 +1,8 @@
 #pragma once
 
 #include <torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h>
-#include <torch/headeronly/cpu/vec/vec512/vec512_float8.h>
 #include <torch/headeronly/cpu/vec/vec512/vec512_double.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_float8.h>
 #include <torch/headeronly/cpu/vec/vec512/vec512_int.h>
 #include <torch/headeronly/cpu/vec/vec_convert.h>
 
@@ -159,7 +159,8 @@ struct VecConvert<float, 1, torch::headeronly::BFloat16, 1> {
 
 template <>
 struct VecConvert<float, 1, torch::headeronly::Half, 1> {
-  static inline VectorizedN<float, 1> apply(const VectorizedN<torch::headeronly::Half, 1>& src) {
+  static inline VectorizedN<float, 1> apply(
+      const VectorizedN<torch::headeronly::Half, 1>& src) {
     VectorizedN<float, 1> result;
     __m512 value;
     cvtfp16_fp32(_mm512_castsi512_si256(src[0]), value);
@@ -200,7 +201,8 @@ struct VecConvert<float, 2, torch::headeronly::BFloat16, 1> {
 
 template <>
 struct VecConvert<torch::headeronly::Half, 1, float, 1> {
-  static inline VectorizedN<torch::headeronly::Half, 1> apply(const VectorizedN<float, 1>& src) {
+  static inline VectorizedN<torch::headeronly::Half, 1> apply(
+      const VectorizedN<float, 1>& src) {
     VectorizedN<torch::headeronly::Half, 1> result;
     result[0] = _mm512_castsi256_si512(cvtfp32_fp16(src[0]));
     return result;
@@ -209,7 +211,8 @@ struct VecConvert<torch::headeronly::Half, 1, float, 1> {
 
 template <>
 struct VecConvert<torch::headeronly::Half, 1, float, 2> {
-  static inline VectorizedN<torch::headeronly::Half, 1> apply(const VectorizedN<float, 2>& src) {
+  static inline VectorizedN<torch::headeronly::Half, 1> apply(
+      const VectorizedN<float, 2>& src) {
     VectorizedN<torch::headeronly::Half, 1> result;
     result[0] = convert_float_half(src[0], src[1]);
     return result;
@@ -218,7 +221,8 @@ struct VecConvert<torch::headeronly::Half, 1, float, 2> {
 
 template <>
 struct VecConvert<float, 2, torch::headeronly::Half, 1> {
-  static inline VectorizedN<float, 2> apply(const VectorizedN<torch::headeronly::Half, 1>& src) {
+  static inline VectorizedN<float, 2> apply(
+      const VectorizedN<torch::headeronly::Half, 1>& src) {
     VectorizedN<float, 2> result;
     std::tie(result[0], result[1]) = convert_half_float(src[0]);
     return result;
@@ -461,7 +465,8 @@ struct VecConvert<torch::headeronly::Float8_e4m3fn, 1, float, 1> {
       const VectorizedN<float, 1>& src_n) {
     at::vec::Vectorized<float> src = src_n[0];
     __m128i res128 = cvtfp32_fp8e4m3(src);
-    return at::vec::Vectorized<torch::headeronly::Float8_e4m3fn>(_mm512_castsi128_si512(res128));
+    return at::vec::Vectorized<torch::headeronly::Float8_e4m3fn>(
+        _mm512_castsi128_si512(res128));
   }
 };
 
@@ -483,7 +488,8 @@ struct VecConvert<torch::headeronly::Float8_e5m2, 1, float, 1> {
       const VectorizedN<float, 1>& src_n) {
     at::vec::Vectorized<float> src = src_n[0];
     __m128i res128 = cvtfp32_fp8e5m2(src);
-    return at::vec::Vectorized<torch::headeronly::Float8_e5m2>(_mm512_castsi128_si512(res128));
+    return at::vec::Vectorized<torch::headeronly::Float8_e5m2>(
+        _mm512_castsi128_si512(res128));
   }
 };
 

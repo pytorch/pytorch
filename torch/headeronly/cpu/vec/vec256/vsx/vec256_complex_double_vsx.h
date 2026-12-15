@@ -479,7 +479,8 @@ class Vectorized<ComplexDbl> {
     this->store(tmp1);
     b.store(tmp2);
 
-    for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<double>>::size())) {
+    for (const auto i : torch::headeronly::irange(
+             Vectorized<torch::headeronly::complex<double>>::size())) {
       out[i] = tmp1[i] / tmp2[i];
     }
     return loadu(out);
@@ -665,7 +666,8 @@ operator/(const Vectorized<ComplexDbl>& a, const Vectorized<ComplexDbl>& b) {
       out[Vectorized<torch::headeronly::complex<double>>::size()];
   a.store(tmp1);
   b.store(tmp2);
-  for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<double>>::size())) {
+  for (const auto i : torch::headeronly::irange(
+           Vectorized<torch::headeronly::complex<double>>::size())) {
     out[i] = tmp1[i] / tmp2[i];
   }
   return Vectorized<ComplexDbl>::loadu(out);

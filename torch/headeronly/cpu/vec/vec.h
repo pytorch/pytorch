@@ -74,12 +74,16 @@ inline Vectorized<T> clamp_min(const Vectorized<T>& a, const Vectorized<T>& b) {
   return at::vec::clamp_min(a, b);
 }
 
-template <detail::HeaderOnlyVectorScalar To, detail::HeaderOnlyVectorScalar From>
+template <
+    detail::HeaderOnlyVectorScalar To,
+    detail::HeaderOnlyVectorScalar From>
 inline void convert(const From* src, To* dst, int64_t count) {
   at::vec::convert(src, dst, count);
 }
 
-template <detail::HeaderOnlyVectorScalar To, detail::HeaderOnlyVectorScalar From>
+template <
+    detail::HeaderOnlyVectorScalar To,
+    detail::HeaderOnlyVectorScalar From>
 inline Vectorized<To> cast(const Vectorized<From>& src) {
   return at::vec::cast<To>(src);
 }

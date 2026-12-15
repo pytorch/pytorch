@@ -189,7 +189,9 @@ std::pair<Vectorized<float>, Vectorized<float>> inline interleave2<float>(
 template <>
 std::pair<
     Vectorized<torch::headeronly::BFloat16>,
-    Vectorized<torch::headeronly::BFloat16>> inline interleave2<torch::headeronly::BFloat16>(
+    Vectorized<
+        torch::headeronly::BFloat16>> inline interleave2<torch::headeronly::
+                                                             BFloat16>(
     const Vectorized<torch::headeronly::BFloat16>& a,
     const Vectorized<torch::headeronly::BFloat16>& b) {
   // inputs:
@@ -239,7 +241,9 @@ std::pair<Vectorized<float>, Vectorized<float>> inline deinterleave2<float>(
 template <>
 std::pair<
     Vectorized<torch::headeronly::BFloat16>,
-    Vectorized<torch::headeronly::BFloat16>> inline deinterleave2<torch::headeronly::BFloat16>(
+    Vectorized<
+        torch::headeronly::BFloat16>> inline deinterleave2<torch::headeronly::
+                                                               BFloat16>(
     const Vectorized<torch::headeronly::BFloat16>& a,
     const Vectorized<torch::headeronly::BFloat16>& b) {
   // inputs:
@@ -249,8 +253,10 @@ std::pair<
   //   return {a0, a1, a2, a3, a4, a5, a6, a7}
   //          {b0, b1, b2, b3, b4, b5, b6, b7}
   return std::make_pair(
-      Vectorized<torch::headeronly::BFloat16>(svuzp1_bf16((svbfloat16_t)a, (svbfloat16_t)b)),
-      Vectorized<torch::headeronly::BFloat16>(svuzp2_bf16((svbfloat16_t)a, (svbfloat16_t)b)));
+      Vectorized<torch::headeronly::BFloat16>(
+          svuzp1_bf16((svbfloat16_t)a, (svbfloat16_t)b)),
+      Vectorized<torch::headeronly::BFloat16>(
+          svuzp2_bf16((svbfloat16_t)a, (svbfloat16_t)b)));
 }
 #endif // __ARM_FEATURE_BF16
 

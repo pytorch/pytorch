@@ -27,25 +27,28 @@ using vec_scalar_t = typename VecScalarType<scalar_t>::type;
 // Vector conversion between float and bfloat16/half
 template <>
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<
-    torch::headeronly::BFloat16>(const Vectorized<torch::headeronly::BFloat16>& a) {
+    torch::headeronly::BFloat16>(
+    const Vectorized<torch::headeronly::BFloat16>& a) {
   return convert_bfloat16_float(a);
 }
 
 template <>
-inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<torch::headeronly::Half>(
-    const Vectorized<torch::headeronly::Half>& a) {
+inline std::tuple<Vectorized<float>, Vectorized<float>> convert_to_float<
+    torch::headeronly::Half>(const Vectorized<torch::headeronly::Half>& a) {
   return convert_half_float(a);
 }
 
 template <>
-inline Vectorized<torch::headeronly::BFloat16> convert_from_float<torch::headeronly::BFloat16>(
+inline Vectorized<torch::headeronly::BFloat16> convert_from_float<
+    torch::headeronly::BFloat16>(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
   return convert_float_bfloat16(a, b);
 }
 
 template <>
-inline Vectorized<torch::headeronly::Half> convert_from_float<torch::headeronly::Half>(
+inline Vectorized<torch::headeronly::Half> convert_from_float<
+    torch::headeronly::Half>(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
   return convert_float_half(a, b);
@@ -88,7 +91,9 @@ inline void load_to_float<torch::headeronly::BFloat16>(
 }
 
 template <>
-inline void load_to_float<torch::headeronly::Half>(const torch::headeronly::Half* data, Vectorized<float>& out) {
+inline void load_to_float<torch::headeronly::Half>(
+    const torch::headeronly::Half* data,
+    Vectorized<float>& out) {
   load_fp32_from_fp16(data, out);
 }
 
@@ -650,10 +655,7 @@ HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
 template <detail::HeaderOnlyVectorScalar T, typename Op>
-inline auto reduce_all(
-    const Op& reduce_fun,
-    const T* data,
-    int64_t size) {
+inline auto reduce_all(const Op& reduce_fun, const T* data, int64_t size) {
   return at::vec::reduce_all<T>(reduce_fun, data, size);
 }
 
@@ -693,15 +695,15 @@ inline auto map3_reduce_all(
     const T* data2,
     const T* data3,
     int64_t size) {
-  return at::vec::map3_reduce_all<T>(map_fun, reduce_fun, data, data2, data3, size);
+  return at::vec::map3_reduce_all<T>(
+      map_fun, reduce_fun, data, data2, data3, size);
 }
 
-template <detail::HeaderOnlyVectorScalar T, typename Op, detail::HeaderOnlyVectorScalar Src>
-inline void map(
-    const Op& vec_fun,
-    T* output,
-    const Src* input,
-    int64_t size) {
+template <
+    detail::HeaderOnlyVectorScalar T,
+    typename Op,
+    detail::HeaderOnlyVectorScalar Src>
+inline void map(const Op& vec_fun, T* output, const Src* input, int64_t size) {
   at::vec::map<T>(vec_fun, output, input, size);
 }
 
