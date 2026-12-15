@@ -445,12 +445,8 @@ class IterationRangesEntry(IterationRanges):
 
 
 def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
-    """Whether the per-tile partials of reduction node, which a template stores
-    at the index of node's output, land in that output's row-major order, so
-    codegen_reduced_buffer can rebind the output to the finished partials: the
-    output must own a contiguous layout at offset 0. For the first stage of a
-    split reduction, the output is its second stage's, whose layout the whole
-    reduction stores with."""
+    """Whether node's per-tile partials land in its output's row-major order:
+    the output (a split's second stage) must be contiguous at offset 0."""
     buffer = node.node
     if isinstance(buffer, ir.ComputedBuffer) and buffer._split_size is not None:
         users = node.get_outputs()[0].users
@@ -471,9 +467,7 @@ def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
 
 
 def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
-    """Rebind buffer_name, whose kernel left it unwritten, to the wrapper
-    expression reduced: the finished fp32 partials, in row-major order. See
-    finishes_in_place."""
+    """Rebind buffer_name, left unwritten by its kernel, to the finished partials."""
     buffer = V.graph.get_buffer(buffer_name)
     if not isinstance(buffer, ir.Buffer):
         raise AssertionError(type(buffer))
@@ -484,9 +478,7 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
         and layout.is_contiguous()
         and V.graph.sizevars.statically_known_equals(layout.offset, 0)
     ):
-        # The partials are in the order of the output's index, so any other
-        # layout would read them in the wrong order. Fail loudly rather than
-        # producing wrong results.
+        # Partials follow the output's index order; any other layout is wrong.
         raise AssertionError(
             f"reduction partials can't finish into {type(layout).__name__} "
             f"{layout} of {buffer_name}"
@@ -507,18 +499,16 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
     V.graph.wrapper_code.allocated.add(buffer_name)
 
 
-# Reductions that don't fit an output tile finish in the wrapper by reducing
-# per-tile partials with these torch ops.
+# Torch ops that finish per-tile reduction partials in the wrapper.
 PARTIAL_REDUCTION_OPS = {"sum": "sum", "max": "amax", "min": "amin"}
 
 
 def finishes_from_partials(
     node: scheduler.BaseSchedulerNode, m: sympy.Expr, n: sympy.Expr
 ) -> bool:
-    """Whether reduction node over an (m, n) template output can store fp32
-    per-tile partials. Python wrapper code finishes them, which
-    SizeHintMultiKernel never emits. M may be dynamic, if backed; a static N
-    keeps the column tiles fixed."""
+    """Whether reduction node can store fp32 per-tile partials, finished by the
+    wrapper (never by SizeHintMultiKernel). M may be dynamic if backed; N is
+    static to fix the column tiles."""
     return (
         not V.graph.cpp_wrapper
         and not config.multi_kernel_hints
@@ -556,12 +546,9 @@ def linear_loop_body(
 
 
 def epilogue_writes_in_place(node: scheduler.BaseSchedulerNode, name: str) -> bool:
-    """Whether the epilogue node that writes buffer name, which reduction node
-    reads, stores each element at its own index. A reduction in the epilogue
-    gets the value from registers, as computed at the tile element in flight,
-    whatever index it loads, so a writer storing elsewhere (e.g. transposed,
-    which normalized dependencies can't tell apart when M == N) would hand it
-    the wrong element."""
+    """Whether the epilogue writer of buffer name stores each element at its
+    own index. Epilogue reductions read the tile element in flight from
+    registers, so e.g. a transposed writer would hand them the wrong element."""
     buf = node.scheduler.name_to_buf.get(name)
     writer = buf.defining_op if buf is not None else None
     if not isinstance(writer, scheduler.SchedulerNode) or writer.is_template():
@@ -580,9 +567,7 @@ def template_reduction_axis(
     produced: OrderedSet[str],
 ) -> int | None:
     """The dim of the row-major (M, N) template output that reduction node
-    keeps: 0 for a row reduction, 1 for a column reduction (possibly split), or
-    None. produced are the template and epilogue buffers, which node must read
-    in place. See TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+    keeps (0 row, 1 column, else None); node must read produced in place."""
     m, n = template.get_size()
 
     # The template writes its output in place; see epilogue_writes_in_place.
@@ -629,10 +614,9 @@ def finished_after_kernel(
     template: ir.Buffer,
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
 ) -> tuple[list[scheduler.BaseSchedulerNode], list[scheduler.BaseSchedulerNode]]:
-    """The epilogue reductions that store per-tile partials, which the wrapper
-    finishes after the kernel: column reductions, and row reductions when tile
-    doesn't span the output's columns. Also the epilogue nodes that read their
-    results, which run after that as separate kernels."""
+    """The epilogue reductions that store per-tile partials (column reductions,
+    and row reductions when tile is narrower than the output), plus the
+    epilogue nodes reading their results, which run after the kernel."""
     m, n = template.get_size()
     produced = OrderedSet([template.get_name()]).union(
         *(node.get_buffer_names() for node in epilogue_nodes)
@@ -660,9 +644,8 @@ def tile_fits_reduction_epilogue(
     template: ir.Buffer,
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
 ) -> bool:
-    """Whether epilogue_nodes, including row or column reductions, can be
-    generated over template output tiles of shape tile (rows, cols, subtiles).
-    See TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+    """Whether epilogue_nodes, including reductions, can be generated over
+    template output tiles of shape tile (rows, cols, subtiles)."""
     if tile is None:
         return False
     m, n = template.get_size()
@@ -4240,9 +4223,8 @@ class SIMDScheduling(BaseScheduling):
     def _mix_order_kernel_features(
         self, node1, node2_reductions, numel, rnumel, rename, row_groups: int = 1
     ):
-        """Convert node2's reductions in place for the mix-order kernel. Returns
-        the converted nodes, the layouts of their partials and the kernel
-        features."""
+        """Convert node2's reductions for the mix-order kernel; returns the nodes,
+        their partials' layouts and the kernel features."""
         converted_nodes = []
         partial_layouts = {}
         for subnode in node2_reductions:
@@ -4313,9 +4295,8 @@ class SIMDScheduling(BaseScheduling):
         return kernel
 
     def benchmark_mix_order_reduction(self, node) -> tuple[float, str] | None:
-        """Time the kernel codegen_mix_order_reduction would emit for node, at
-        the split size it would pick, leaving node's loops unchanged. None if
-        node2 has epilogue nodes."""
+        """Time the kernel codegen_mix_order_reduction would emit for node, leaving
+        node's loops unchanged; None if node2 has epilogue nodes."""
         node1, node2, row_groups = node.node1, node.node2, node.row_groups
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
         node2_reductions, node2_epilogue = self._split_mix_order_reduction_epilogue(

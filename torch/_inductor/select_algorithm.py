@@ -586,10 +586,8 @@ RecordedEventsType = list[tuple[str, list[Any], dict[str, Any]]]
 
 
 class _PartialReduction(NamedTuple):
-    """A reduction fused into a template epilogue as per-tile partials. Each
-    tile along the reduced dim stores size fp32 partials to the workspace at
-    byte offset; the wrapper reduces them with the torch op after the kernel
-    and writes buffer."""
+    """A reduction fused into a template epilogue as per-tile fp32 partials at
+    workspace offset, finished by the wrapper into buffer."""
 
     node: Any
     buffer: str
@@ -721,9 +719,8 @@ class TritonTemplateKernel(TritonKernel):
         # With a reduction epilogue, the epilogue outputs that keep their TMA
         # store when tma_store is set; the rest use tl.store. See store.
         self.tma_store_epilogue_outputs: OrderedSet[str] | None = None
-        # Which of a reduction epilogue's full-tile extra outputs use TMA:
-        # "budget" (those that fit in shared memory), "plain" (none) or "all".
-        # See TritonTemplateCaller.with_epilogue_tma_plan.
+        # Which full-tile extra outputs of a reduction epilogue use TMA: "budget"
+        # (those that fit in shared memory), "plain" (none) or "all".
         self.epilogue_tma_plan = "budget"
         self.tma_load_for_template_epilogue = tma_load_for_template_epilogue
         self.transpose_discontiguous_tensor_descriptors_override = (
@@ -802,12 +799,10 @@ class TritonTemplateKernel(TritonKernel):
         self.output_tiles: dict[
             int, tuple[list[sympy.Symbol], tuple[int, int, int], str | None]
         ] = {}
-        # Reductions fused into the epilogue as per-tile partials, which the
-        # wrapper reduces after the kernel.
+        # Reductions whose per-tile partials the wrapper finishes after the kernel.
         self.partial_reductions: list[_PartialReduction] = []
-        # In a row reduction pass over a whole tile, with tma_store set: the
-        # tile's index symbols, origin and shape, so full-tile outputs keep
-        # their TMA store. See _tile_tma_store.
+        # Row reduction pass with tma_store: the tile's index symbols, origin and
+        # shape, so full-tile outputs keep their TMA store (see _tile_tma_store).
         self._tile_tma_store_ctx: (
             tuple[list[sympy.Symbol], list[sympy.Expr], tuple[int, int]] | None
         ) = None
@@ -2566,9 +2561,8 @@ class TritonTemplateKernel(TritonKernel):
         return bm * (bn // self.meta.get("EPILOGUE_SUBTILE", 1))
 
     def _epilogue_tma_store_budget(self, template_stored: bool) -> int:
-        """Shared memory left for staging the TMA stores of epilogue outputs,
-        after the operand ring and, if it's stored, the template output's own
-        staging."""
+        """Shared memory left for epilogue-output TMA staging after the operand
+        ring and the template output's own staging, if stored."""
         device = self.output_node.get_device()
         tile = [self.meta.get(k) for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K")]
         staged = self._staged_tile_elems()
@@ -2599,10 +2593,9 @@ class TritonTemplateKernel(TritonKernel):
         return limit - ring - template_out - margin
 
     def _plain_store_scratch(self, itemsizes: Sequence[int]) -> int:
-        """Shared memory the full-tile tensors an epilogue reads or plain-stores
-        take to convert the subtile's layout, shared by all of them: measured at
-        BLOCK_M x BLOCK_N / EPILOGUE_SUBTILE x itemsize / 4 bytes for the widest
-        dtype, and 8 KB at small subtiles."""
+        """Layout-conversion scratch shared by the full-tile tensors an epilogue
+        reads or plain-stores: measured at BLOCK_M x BLOCK_N / EPILOGUE_SUBTILE x
+        itemsize / 4 bytes for the widest dtype, at least 8 KB."""
         if not itemsizes:
             return 0
         return max((self._staged_tile_elems() or 0) * max(itemsizes) // 4, 8 * 1024)
@@ -2610,11 +2603,9 @@ class TritonTemplateKernel(TritonKernel):
     def _full_tile_epilogue_outputs(
         self, template_node, epilogue_nodes
     ) -> tuple[list[tuple[str, int]], list[int]]:
-        """The epilogue outputs a TMA store can write whole, with the bytes of
-        their staged (sub)tile: materialized, the template output's shape or
-        a row-major view of it, and 16-byte aligned. Also the itemsizes of the
-        other materialized outputs with the template output's elements, which
-        use tl.store. epilogue_nodes are the ones this kernel computes."""
+        """The epilogue outputs a TMA store can write whole (materialized, [M, N]
+        or a row-major view, 16-byte aligned) with their staged bytes, plus the
+        itemsizes of the other full-tile outputs, which use tl.store."""
         staged = self._staged_tile_elems()
         scheduler = V.graph.scheduler
         if staged is None or scheduler is None:
@@ -2918,16 +2909,13 @@ class TritonTemplateKernel(TritonKernel):
         """Codegen row reductions of the output, and the nodes after them, as a
         reduction over the output tile: x spans the tile's rows and r0_ its
         columns, so loads of the output buffer resolve to the in-register tile.
-        A tile split into subtiles by an unrolled loop is a looped reduction whose
-        loop is the template's: accumulators start at the first subtile and the
-        reduction finishes at the last.
+        Subtiles of an unrolled loop make it a looped reduction: accumulators start
+        at the first subtile and the reduction finishes at the last.
 
-        Column reductions swap the roles (x spans columns, r0_ rows), are
-        persistent over each (sub)tile, and store fp32 partials per row tile to
-        the workspace, which the wrapper reduces after the kernel (see
-        _emit_post_kernel_code). Split column reductions are generated whole.
-        Row reductions do the same, per column (sub)tile, when the tile doesn't
-        span the output's columns.
+        Column reductions swap x and r0_, are persistent per (sub)tile, and store
+        fp32 partials per row tile, which the wrapper finishes (see
+        _emit_post_kernel_code). Row reductions store partials per column (sub)tile
+        when the tile is narrower than the output.
 
         A row pass returns its loads keyed by buffer and tile position; the
         column pass takes them as row_loads and reuses them transposed."""
@@ -2996,10 +2984,8 @@ class TritonTemplateKernel(TritonKernel):
                 (w for w in self.args.workspace_args if w.inner_name == "ws_ptr"), None
             )
             # Partials share ws_ptr with the template's workspace (e.g. TMA
-            # descriptors): align them to 16 bytes, and rebind workspace_arg to
-            # the joined arg so the wrapper allocates both. Regions are padded
-            # to 16 bytes, so only the template's own (static) workspace needs
-            # a leading pad, even when M is dynamic.
+            # descriptors); rebind workspace_arg to the joined arg. Regions are 16-byte
+            # padded, so only the template's static workspace needs a leading pad.
             count = ws.count if ws is not None else sympy.S.Zero
             if V.graph.sizevars.statically_known_multiple_of(count, 16):
                 pad = 0
@@ -3028,9 +3014,7 @@ class TritonTemplateKernel(TritonKernel):
             indexing = self.indexing(index, block_ptr=False)
             mask = indexing.mask_str
             if columns:
-                # A column partial's slot is its row tile. A 2-CTA cluster
-                # rounds the row tile count up to even, so a phantom tile past
-                # the last row must not store into the next region's first slot.
+                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
                 in_rows = f"({origin[0]} < {self.index_to_str(m)})"
                 mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             if not columns and subtiles > 1:
@@ -4664,9 +4648,8 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         return self.make_kernel_render
 
     def with_epilogue_tma_plan(self, plan: str) -> "TritonTemplateCaller":
-        """This choice with its reduction epilogue's full-tile extra outputs all
-        off TMA (plan "plain") or all on it ("all"), for when keeping only those
-        that fit in shared memory spills registers."""
+        """This choice with all its reduction epilogue's full-tile extra outputs
+        off TMA ("plain") or on it ("all"), for when the budget plan spills."""
         make_kernel_render = self.make_kernel_render
 
         def make_plan_kernel_render(out_node, hint_override: int | None = None):

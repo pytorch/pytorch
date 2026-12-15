@@ -9760,9 +9760,8 @@ def template_reduction_epilogue_supported(
     ):
         return False
     m, n = template.get_size()
-    # N sets whether a tile spans the rows, so it must be static. A dynamic M
-    # must be backed, so autotuning and the fusion benchmark have a hint.
-    # SizeHintMultiKernel's per-hint kernels are untested with these epilogues.
+    # N sets whether a tile spans the rows, so it must be static; a dynamic M
+    # must be backed for hints. SizeHintMultiKernel is untested here.
     if not isinstance(n, sympy.Integer) or (
         not isinstance(m, sympy.Integer)
         and (free_unbacked_symbols(m) or config.multi_kernel_hints)
