@@ -13,7 +13,9 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <ctime>
 #include <iterator>
 #include <map>
 #include <set>
@@ -152,11 +154,100 @@ void emitJsonExtraData(
         parsed.is_discarded() ? std::string(data, len) : parsed.dump());
   }
 }
+// Packet sequence ids: admin preamble packets (ClockSnapshot, trace metadata)
+// live on the service sequence, while event packets and their
+// TracePacketDefaults / InternedData live on the producer sequence, matching
+// Kineto's PerfettoTraceLogger.
+constexpr uint32_t kServicePacketSequenceId = 1;
+constexpr uint32_t kProducerPacketSequenceId = 2;
+constexpr uint32_t kTimestampClockId = pbz::BUILTIN_CLOCK_REALTIME;
+
+uint64_t sampleMonotonicBootTimeNs() {
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+  timespec ts{};
+  if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0 && ts.tv_sec >= 0 &&
+      ts.tv_nsec >= 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+        static_cast<uint64_t>(ts.tv_nsec);
+  }
+#endif
+  const auto count = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  return count > 0 ? static_cast<uint64_t>(count) : uint64_t{0};
+}
+
+uint64_t emitClockSnapshotPacket(pbz::Trace& trace) {
+  auto* pkt = trace.add_packet();
+  pkt->set_trusted_packet_sequence_id(kServicePacketSequenceId);
+  pkt->set_timestamp_clock_id(pbz::BUILTIN_CLOCK_BOOTTIME);
+
+  auto* snapshot = pkt->set_clock_snapshot();
+  snapshot->set_primary_trace_clock(pbz::BUILTIN_CLOCK_BOOTTIME);
+  const auto addClock = [&](pbz::BuiltinClock clockId, uint64_t timestampNs) {
+    auto* clk = snapshot->add_clocks();
+    clk->set_clock_id(clockId);
+    clk->set_timestamp(timestampNs);
+  };
+
+  uint64_t realtimeSampleNs = 0;
+  bool emittedPosixSnapshot = false;
+#if defined(__linux__)
+  struct ClockSpec {
+    clockid_t posixId{};
+    pbz::BuiltinClock protoId{};
+    timespec ts{};
+    bool ok{false};
+  };
+  std::array<ClockSpec, 6> clocks = {{
+      {CLOCK_BOOTTIME, pbz::BUILTIN_CLOCK_BOOTTIME},
+      {CLOCK_REALTIME_COARSE, pbz::BUILTIN_CLOCK_REALTIME_COARSE},
+      {CLOCK_MONOTONIC_COARSE, pbz::BUILTIN_CLOCK_MONOTONIC_COARSE},
+      {CLOCK_REALTIME, pbz::BUILTIN_CLOCK_REALTIME},
+      {CLOCK_MONOTONIC, pbz::BUILTIN_CLOCK_MONOTONIC},
+      {CLOCK_MONOTONIC_RAW, pbz::BUILTIN_CLOCK_MONOTONIC_RAW},
+  }};
+  for (auto& clock : clocks) {
+    clock.ok = (::clock_gettime(clock.posixId, &clock.ts) == 0) &&
+        clock.ts.tv_sec >= 0 && clock.ts.tv_nsec >= 0;
+  }
+  if (clocks[0].ok && clocks[3].ok) {
+    for (const auto& clock : clocks) {
+      if (!clock.ok) {
+        continue;
+      }
+      const uint64_t ns =
+          static_cast<uint64_t>(clock.ts.tv_sec) * 1'000'000'000ULL +
+          static_cast<uint64_t>(clock.ts.tv_nsec);
+      if (clock.protoId == pbz::BUILTIN_CLOCK_REALTIME) {
+        realtimeSampleNs = ns;
+      }
+      addClock(clock.protoId, ns);
+    }
+    emittedPosixSnapshot = true;
+  }
+#endif
+  if (!emittedPosixSnapshot) {
+    const uint64_t boot0 = sampleMonotonicBootTimeNs();
+    const auto wall = std::chrono::system_clock::now();
+    const uint64_t boot1 = sampleMonotonicBootTimeNs();
+    const uint64_t bootNs = boot0 + ((boot1 - boot0) / 2);
+    const auto wallCount = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               wall.time_since_epoch())
+                               .count();
+    realtimeSampleNs =
+        wallCount > 0 ? static_cast<uint64_t>(wallCount) : uint64_t{0};
+    addClock(pbz::BUILTIN_CLOCK_BOOTTIME, bootNs);
+    addClock(pbz::BUILTIN_CLOCK_REALTIME, realtimeSampleNs);
+  }
+  return realtimeSampleNs;
+}
+
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): called from cuspy_python.cpp.
 std::string cuspyEncodePftrace(
-    int64_t base_ns,
+    int64_t /*base_ns*/,
     const std::vector<PftraceTrack>& tracks,
     const std::vector<std::string>& name_table,
     const std::vector<std::string>& category_table,
@@ -169,28 +260,16 @@ std::string cuspyEncodePftrace(
     const std::vector<std::pair<std::string, std::string>>& metadata) {
   protozero::HeapBuffered<pbz::Trace> trace;
 
-  // Time base: the packet timestamps are absolute (base_ns + offset,
-  // epoch-frame ns, as base_ns is epoch-derived). Emit a ClockSnapshot tying
-  // the default trace clock (BOOTTIME) to REALTIME at base_ns so
-  // trace_processor can recover wall-clock time -- the native counterpart of
-  // the JSON's baseTimeNanoseconds, which likewise anchors its relative
-  // timestamps to an absolute base.
-  {
-    auto* pkt = trace->add_packet();
-    pkt->set_timestamp(static_cast<uint64_t>(base_ns));
-    pkt->set_trusted_packet_sequence_id(1);
-    auto* cs = pkt->set_clock_snapshot();
-    auto* boot = cs->add_clocks();
-    boot->set_clock_id(pbz::BUILTIN_CLOCK_BOOTTIME);
-    boot->set_timestamp(static_cast<uint64_t>(base_ns));
-    auto* real = cs->add_clocks();
-    real->set_clock_id(pbz::BUILTIN_CLOCK_REALTIME);
-    real->set_timestamp(static_cast<uint64_t>(base_ns));
-  }
+  // Preamble: real POSIX ClockSnapshot (primary clock = BOOTTIME), matching
+  // Kineto's PerfettoTraceLogger. Event packets on the producer sequence
+  // inherit BUILTIN_CLOCK_REALTIME via TracePacketDefaults below so
+  // trace_processor converts Cuspy's Unix-epoch timestamps to BOOTTIME
+  // accurately.
+  (void)emitClockSnapshotPacket(*trace.get());
 
   if (!metadata.empty()) {
     auto* pkt = trace->add_packet();
-    pkt->set_trusted_packet_sequence_id(1);
+    pkt->set_trusted_packet_sequence_id(kServicePacketSequenceId);
     auto* bundle = pkt->set_chrome_events();
     for (const auto& [name, json] : metadata) {
       auto* md = bundle->add_metadata();
@@ -211,7 +290,9 @@ std::string cuspyEncodePftrace(
   }
 
   for (const auto& tr : tracks) {
-    auto* td = trace->add_packet()->set_track_descriptor();
+    auto* pkt = trace->add_packet();
+    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
+    auto* td = pkt->set_track_descriptor();
     td->set_uuid(tr.uuid);
     if (tr.parent) {
       td->set_parent_uuid(tr.parent);
@@ -228,85 +309,93 @@ std::string cuspyEncodePftrace(
     }
   }
 
-  if (!name_table.empty() || !category_table.empty() || !gpu_specs.empty() ||
-      !gfx_contexts.empty() || !stages.compute_kernels.empty() ||
-      !stages.compute_arg_names.empty() || !gpu_counter_iid.empty()) {
+  // Always establish incremental state and TracePacketDefaults on the producer
+  // sequence so every subsequent event packet inherits BUILTIN_CLOCK_REALTIME.
+  {
     auto* pkt = trace->add_packet();
-    pkt->set_trusted_packet_sequence_id(1);
+    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_INCREMENTAL_STATE_CLEARED);
-    auto* interned = pkt->set_interned_data();
-    // InternedGpuCounterDescriptor per gpu (iid + gpu_id + counter_descriptor
-    // specs); the gpu_counter_events reference it by counter_descriptor_iid.
-    for (const auto& [gpu, diid] : gpu_counter_iid) {
-      auto* desc = interned->add_gpu_counter_descriptors();
-      desc->set_iid(diid);
-      desc->set_gpu_id(gpu);
-      auto* cd = desc->set_counter_descriptor();
-      for (const auto& spec : counters.specs) {
-        auto* sp = cd->add_specs();
-        sp->set_counter_id(spec.first);
-        sp->set_name(spec.second);
-      }
-      // COMPUTE group: the GPU Compute panel joins only group_id=6 counters to
-      // kernels (Cycles / SM Frequency from gpc__cycles_elapsed).
-      if (!counters.compute_group.empty()) {
-        auto* grp = cd->add_counter_groups();
-        grp->set_group_id(pbz::GpuCounterDescriptor::COMPUTE);
-        for (uint32_t cid : counters.compute_group) {
-          grp->add_counter_ids(cid);
+    auto* defaults = pkt->set_trace_packet_defaults();
+    defaults->set_timestamp_clock_id(kTimestampClockId);
+    if (!name_table.empty() || !category_table.empty() || !gpu_specs.empty() ||
+        !gfx_contexts.empty() || !stages.compute_kernels.empty() ||
+        !stages.compute_arg_names.empty() || !gpu_counter_iid.empty()) {
+      auto* interned = pkt->set_interned_data();
+      // InternedGpuCounterDescriptor per gpu (iid + gpu_id + counter_descriptor
+      // specs); the gpu_counter_events reference it by counter_descriptor_iid.
+      for (const auto& [gpu, diid] : gpu_counter_iid) {
+        auto* desc = interned->add_gpu_counter_descriptors();
+        desc->set_iid(diid);
+        desc->set_gpu_id(gpu);
+        auto* cd = desc->set_counter_descriptor();
+        for (const auto& spec : counters.specs) {
+          auto* sp = cd->add_specs();
+          sp->set_counter_id(spec.first);
+          sp->set_name(spec.second);
+        }
+        // COMPUTE group: the GPU Compute panel joins only group_id=6 counters
+        // to kernels (Cycles / SM Frequency from gpc__cycles_elapsed).
+        if (!counters.compute_group.empty()) {
+          auto* grp = cd->add_counter_groups();
+          grp->set_group_id(pbz::GpuCounterDescriptor::COMPUTE);
+          for (uint32_t cid : counters.compute_group) {
+            grp->add_counter_ids(cid);
+          }
         }
       }
-    }
-    uint64_t iid = 1;
-    for (const auto& nm : name_table) {
-      auto* en = interned->add_event_names();
-      en->set_iid(iid++);
-      en->set_name(nm);
-    }
-    // EventCategory table (iid == index + 1): TrackEvent.category_iids
-    // references these to tag each CPU slice's kind (cpu_op / cuda_runtime /
-    // ...).
-    uint64_t cat_iid = 1;
-    for (const auto& ct : category_table) {
-      auto* ec = interned->add_event_categories();
-      ec->set_iid(cat_iid++);
-      ec->set_name(ct);
-    }
-    for (const auto& s : gpu_specs) {
-      auto* sp = interned->add_gpu_specifications();
-      sp->set_iid(s.iid);
-      sp->set_name(s.name);
-      sp->set_category(
-          static_cast<
-              pbz::InternedGpuRenderStageSpecification::RenderStageCategory>(
-              s.category));
-    }
-    for (const auto& c : gfx_contexts) {
-      auto* gc = interned->add_graphics_contexts();
-      gc->set_iid(c.iid);
-      gc->set_pid(c.pid);
-    }
-    // InternedComputeKernel (field 1000) + InternedComputeArgName (field 1001):
-    // the amalgamation defines the message types but not the InternedData
-    // accessors (they belong to the GpuInternedData view), so write them by
-    // field id via protozero. The viewer joins GpuRenderStageEvent.kernel_iid
-    // and ExtraComputeArg.name_iid against these.
-    for (const auto& k : stages.compute_kernels) {
-      auto* ck = interned->BeginNestedMessage<pbz::InternedComputeKernel>(1000);
-      ck->set_iid(k.iid);
-      // CUPTI gives an already-demangled name, and the viewer labels the lane
-      // slice (and groups Launch Statistics) from demangled_name (kernel_iid ->
-      // InternedComputeKernel.demangled_name); without it the slice falls back
-      // to the stage name ("Kernel"). The reference traces set only
-      // demangled_name (no separate mangled `name`), so we match -- emitting
-      // both would just duplicate the same string as a redundant kernel_name.
-      ck->set_demangled_name(k.name);
-    }
-    for (const auto& a : stages.compute_arg_names) {
-      auto* an =
-          interned->BeginNestedMessage<pbz::InternedComputeArgName>(1001);
-      an->set_iid(a.iid);
-      an->set_name(a.name);
+      uint64_t iid = 1;
+      for (const auto& nm : name_table) {
+        auto* en = interned->add_event_names();
+        en->set_iid(iid++);
+        en->set_name(nm);
+      }
+      // EventCategory table (iid == index + 1): TrackEvent.category_iids
+      // references these to tag each CPU slice's kind (cpu_op / cuda_runtime /
+      // ...).
+      uint64_t cat_iid = 1;
+      for (const auto& ct : category_table) {
+        auto* ec = interned->add_event_categories();
+        ec->set_iid(cat_iid++);
+        ec->set_name(ct);
+      }
+      for (const auto& s : gpu_specs) {
+        auto* sp = interned->add_gpu_specifications();
+        sp->set_iid(s.iid);
+        sp->set_name(s.name);
+        sp->set_category(
+            static_cast<
+                pbz::InternedGpuRenderStageSpecification::RenderStageCategory>(
+                s.category));
+      }
+      for (const auto& c : gfx_contexts) {
+        auto* gc = interned->add_graphics_contexts();
+        gc->set_iid(c.iid);
+        gc->set_pid(c.pid);
+      }
+      // InternedComputeKernel (field 1000) + InternedComputeArgName (field
+      // 1001): the amalgamation defines the message types but not the
+      // InternedData accessors (they belong to the GpuInternedData view), so
+      // write them by field id via protozero. The viewer joins
+      // GpuRenderStageEvent.kernel_iid and ExtraComputeArg.name_iid against
+      // these.
+      for (const auto& k : stages.compute_kernels) {
+        auto* ck =
+            interned->BeginNestedMessage<pbz::InternedComputeKernel>(1000);
+        ck->set_iid(k.iid);
+        // CUPTI gives an already-demangled name, and the viewer labels the lane
+        // slice (and groups Launch Statistics) from demangled_name (kernel_iid
+        // -> InternedComputeKernel.demangled_name); without it the slice falls
+        // back to the stage name ("Kernel"). The reference traces set only
+        // demangled_name (no separate mangled `name`), so we match -- emitting
+        // both would just duplicate the same string as a redundant kernel_name.
+        ck->set_demangled_name(k.name);
+      }
+      for (const auto& a : stages.compute_arg_names) {
+        auto* an =
+            interned->BeginNestedMessage<pbz::InternedComputeArgName>(1001);
+        an->set_iid(a.iid);
+        an->set_name(a.name);
+      }
     }
   }
 
@@ -314,7 +403,7 @@ std::string cuspyEncodePftrace(
     for (size_t i = 0; i < g.n; ++i) {
       auto* pkt = trace->add_packet();
       pkt->set_timestamp(static_cast<uint64_t>(g.ts[i]));
-      pkt->set_trusted_packet_sequence_id(1);
+      pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
       pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
       auto* te = pkt->set_track_event();
       te->set_type(pbz::TrackEvent::TYPE_SLICE_BEGIN);
@@ -378,7 +467,8 @@ std::string cuspyEncodePftrace(
     for (size_t i = 0; i < g.n; ++i) {
       auto* pkt = trace->add_packet();
       pkt->set_timestamp(static_cast<uint64_t>(g.end[i]));
-      pkt->set_trusted_packet_sequence_id(1);
+      pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
+      pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
       auto* te = pkt->set_track_event();
       te->set_type(pbz::TrackEvent::TYPE_SLICE_END);
       te->set_track_uuid(g.track_uuid[i]);
@@ -399,7 +489,7 @@ std::string cuspyEncodePftrace(
   for (size_t i = 0; i < stages.n; ++i) {
     auto* pkt = trace->add_packet();
     pkt->set_timestamp(static_cast<uint64_t>(stages.ts[i]));
-    pkt->set_trusted_packet_sequence_id(1);
+    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
     auto* gse = pkt->set_gpu_render_stage_event();
     gse->set_event_id(stages.event_id[i]);
@@ -528,7 +618,7 @@ std::string cuspyEncodePftrace(
   for (size_t i = 0; i < counters.n; ++i) {
     auto* pkt = trace->add_packet();
     pkt->set_timestamp(static_cast<uint64_t>(counters.ts[i]));
-    pkt->set_trusted_packet_sequence_id(1);
+    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
     // Reference the interned descriptor (incremental state) emitted on the
     // SEQ_INCREMENTAL_STATE_CLEARED packet above.
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);

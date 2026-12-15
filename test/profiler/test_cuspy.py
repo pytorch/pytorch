@@ -2319,6 +2319,76 @@ class TestCuspyRecordsCUDA(TestCase):
         # The export's traceName (as chrome sets it), not the CPU input's own.
         self.assertEqual(json.loads(chrome_md["traceName"]), "my_trace")
 
+    def test_pftrace_clock_snapshot_and_defaults(self):
+        # Verify the .pftrace clock preamble matches Kineto's PerfettoTraceLogger:
+        # real POSIX ClockSnapshot (primary clock BOOTTIME) on service sequence 1
+        # and TracePacketDefaults (timestamp_clock_id=REALTIME) on producer
+        # sequence 2 even when interning tables are empty. Runs the real native
+        # encoder. Field numbers: TracePacket.clock_snapshot=6,
+        # trusted_packet_sequence_id=10, sequence_flags=13, timestamp_clock_id=58,
+        # trace_packet_defaults=59; ClockSnapshot.clocks=1, primary_trace_clock=2;
+        # Clock.clock_id=1, timestamp=2; TracePacketDefaults.timestamp_clock_id=58.
+        import sys
+        import tempfile
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        window = {"columns": {}, "user_annotations": {}}
+        cpu = {"baseTimeNanoseconds": 0, "traceEvents": []}
+        with tempfile.TemporaryDirectory() as d:
+            cpu_path = os.path.join(d, "cpu.json")
+            with open(cpu_path, "wb") as f:
+                f.write(json.dumps(cpu).encode())
+            out_path = os.path.join(d, "out.pftrace")
+            merge_trace_window_into_chrome_trace(cpu_path, out_path, window)
+            packets = _pftrace_packets(out_path)
+
+        clock_snapshot = None
+        clock_pkt_seq = None
+        clock_pkt_clock_id = None
+        defaults_clock_id = None
+        defaults_seq = None
+        defaults_flags = None
+
+        for pkt in packets:
+            fields = _pb_fields(pkt)
+            seq = next((v for fn, wt, v in fields if fn == 10 and wt == 0), None)
+            flags = next((v for fn, wt, v in fields if fn == 13 and wt == 0), None)
+            pkt_clk = next((v for fn, wt, v in fields if fn == 58 and wt == 0), None)
+            for fn, wt, v in fields:
+                if fn == 6 and wt == 2:
+                    clock_snapshot = v
+                    clock_pkt_seq = seq
+                    clock_pkt_clock_id = pkt_clk
+                elif fn == 59 and wt == 2:
+                    defaults_seq = seq
+                    defaults_flags = flags
+                    for dfn, dwt, dv in _pb_fields(v):
+                        if dfn == 58 and dwt == 0:
+                            defaults_clock_id = dv
+
+        self.assertIsNotNone(clock_snapshot)
+        self.assertEqual(clock_pkt_seq, 1)
+        self.assertEqual(clock_pkt_clock_id, 6)
+        primary_clock = None
+        clocks: dict[int, int] = {}
+        for fn, wt, v in _pb_fields(clock_snapshot):
+            if fn == 2 and wt == 0:
+                primary_clock = v
+            elif fn == 1 and wt == 2:
+                clk = {cfn: cv for cfn, cwt, cv in _pb_fields(v) if cwt == 0}
+                clocks[clk[1]] = clk[2]
+        self.assertEqual(primary_clock, 6)  # BUILTIN_CLOCK_BOOTTIME
+        self.assertIn(6, clocks)  # BUILTIN_CLOCK_BOOTTIME
+        self.assertIn(1, clocks)  # BUILTIN_CLOCK_REALTIME
+        self.assertGreater(clocks[1], 0)
+        if sys.platform.startswith("linux"):
+            self.assertGreater(clocks[1], clocks[6])
+
+        self.assertEqual(defaults_seq, 2)
+        self.assertEqual(defaults_flags, 1)  # SEQ_INCREMENTAL_STATE_CLEARED
+        self.assertEqual(defaults_clock_id, 1)  # BUILTIN_CLOCK_REALTIME
+
     def test_pftrace_render_stage_spreads_graph_annotation(self):
         # A graph-node annotation (mark_kernels region -- e.g. a collective's process-group
         # name recorded at capture via annotate_barrier) is spread onto the GPU render stage as
