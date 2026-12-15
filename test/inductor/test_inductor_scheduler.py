@@ -1,7 +1,6 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
-import functools
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import skipIf
@@ -15,17 +14,16 @@ import torch._inductor.ir as ir
 import torch._inductor.memory as inductor_memory
 import torch._inductor.metrics as metrics
 import torch.utils.flop_counter
+from torch._dynamo.source import LocalSource
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.simd import (
     _GroupedReductionLayout,
     _PointwiseRemapHandler,
     _SubParentValueResolver,
-    BATCH_COLUMN_AXIS,
-    BATCH_MATRIX_AXIS,
-    finished_after_kernel,
+    CandidateTiling,
+    SIMDKernel,
     SIMDScheduling,
-    template_reduction_axis,
     tile_fits_reduction_epilogue,
 )
 from torch._inductor.codegen.simd_kernel_features import (
@@ -59,8 +57,6 @@ from torch._inductor.scheduler import (
     WhyNoFuse,
 )
 from torch._inductor.select_algorithm import (
-    row_tile_element,
-    same_template_element,
     tma_store_outputs_within_budget,
     TritonTemplateKernel,
 )
@@ -71,7 +67,8 @@ from torch._inductor.utils import (
     snode_args_kwargs,
 )
 from torch._inductor.virtualized import V
-from torch.testing._internal.common_cuda import SM70OrLater
+from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_TRITON
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -81,6 +78,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfMPS,
@@ -90,7 +88,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
@@ -142,6 +140,672 @@ def _test_cases(device, dtype):
         (composite_relu, [T(5, 4), T(4, 3)], {}),
     ]
     return test_cases
+
+
+@instantiate_parametrized_tests
+class TestUnbackedTiling(TestCase):
+    def _shape_env(self, unbacked, minimum=2, hint=1843):
+        env = ShapeEnv()
+        if unbacked:
+            rows_symint = env.create_unbacked_symint()
+            rows = rows_symint.node.expr
+            env._set_unbacked_var_to_hint_override(rows_symint, hint)
+        else:
+            rows = env.create_symbol(hint, LocalSource("rows"), DimDynamic.DYNAMIC)
+        env.constrain_symbol_range(rows, minimum, 2046)
+        return env, rows
+
+    def _select_3d_tiling(self, numel, first, second, /, *, reverse):
+        node = Mock(spec=SchedulerNode)
+        node.node = Mock()
+        node.get_ranges.return_value = ([numel], [])
+        if reverse:
+            first, second = second, first
+        candidates = [
+            CandidateTiling(first, 2, "first"),
+            CandidateTiling(second, 1, "second"),
+        ]
+        with (
+            inductor_config.patch(
+                {
+                    "triton.max_tiles": 3,
+                    "triton.coalesce_tiling_analysis": False,
+                    "triton.prefer_nd_tiling": False,
+                }
+            ),
+            patch.object(SIMDScheduling, "candidate_tilings", return_value=candidates),
+        ):
+            return SIMDScheduling.select_tiling_with_memory([node], numel)
+
+    @parametrize("pointwise,reduction", (([8], []), ([], [8]), ([8], [16])))
+    def test_trivial_tiling_does_not_require_graph_context(self, pointwise, reduction):
+        from torch._inductor.virtualized import NullHandler
+
+        node = Mock()
+        node.get_ranges.return_value = (pointwise, reduction)
+        node.pointwise_or_reduction_read_writes.side_effect = AssertionError(
+            "unexpected tiling analysis"
+        )
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        with V.set_graph_handler(NullHandler()):
+            self.assertEqual(
+                SIMDScheduling.candidate_tilings(
+                    node, sympy.prod(pointwise), sympy.prod(reduction)
+                ),
+                [],
+            )
+
+    def test_candidate_tilings_match_without_guards(self):
+        import torch.fx.experimental._config as fx_config
+
+        # Match the size-oblivious, guardless contract used by the model replay.
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        results = []
+        for unbacked in (False, True):
+            env, rows = self._shape_env(unbacked)
+            p0, p1, p2 = sympy.symbols("p0 p1 p2", integer=True)
+            ranges = (rows, sympy.Integer(128), sympy.Integer(609))
+            variables = (p0, p1, p2)
+            rw = ReadWrites(
+                OrderedSet(
+                    [MemoryDep("input", 77952 * p0 + p1 + 128 * p2, variables, ranges)]
+                ),
+                OrderedSet(
+                    [MemoryDep("output", 77952 * p0 + 609 * p1 + p2, variables, ranges)]
+                ),
+                OrderedSet(),
+                list(variables),
+                dict(zip(variables, ranges)),
+            )
+            node = Mock()
+            node.get_ranges.return_value = (list(ranges), [])
+            node.pointwise_or_reduction_read_writes.return_value = rw
+            graph = Mock(sizevars=SizeVarAllocator(env), removed_buffers=OrderedSet())
+            assertions = sum(len(v) for v in env.deferred_runtime_asserts.values())
+            guards = len(env.guards)
+            with (
+                fx_config.patch(backed_size_oblivious=True),
+                V.set_graph_handler(graph),
+            ):
+                SIMDScheduling.candidate_tilings.cache_clear()
+                candidates = SIMDScheduling.candidate_tilings(
+                    node, 77952 * rows, sympy.S.One
+                )
+            canonical = sympy.Symbol("rows")
+            results.append(
+                [
+                    (
+                        {
+                            k: sympy.sympify(v).xreplace({rows: canonical})
+                            for k, v in c.tiling.items()
+                        },
+                        c.score,
+                    )
+                    for c in candidates
+                ]
+            )
+            self.assertEqual(len(env.guards), guards)
+            self.assertEqual(
+                sum(len(v) for v in env.deferred_runtime_asserts.values()), assertions
+            )
+            SIMDScheduling.candidate_tilings.cache_clear()
+        self.assertEqual(results[0], results[1])
+        self.assertIn(
+            {"y": 128 * canonical, "x": 609, "r0_": 1}, [t for t, _ in results[1]]
+        )
+
+    @parametrize("factor", (8, 128, -128))
+    def test_multiple_of_accepts_signed_gcd_associates(self, factor):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_hint_override[start] = 1843
+        heavy = 2048 - start
+        numerator = sympy.expand(factor * heavy)
+        sizevars = SizeVarAllocator(env)
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, heavy))
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, -heavy))
+            self.assertFalse(
+                sizevars.statically_known_multiple_of(numerator + 1, heavy)
+            )
+            self.assertTrue(
+                SIMDKernel.is_compatible([128 * heavy, 593, 1], [[heavy, 128, 593], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("factor", (sympy.Rational(1, 2), sympy.Rational(-1, 2)))
+    def test_rational_factor_is_not_an_integer_multiple(self, factor):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        heavy = 2048 - start
+        sizevars = SizeVarAllocator(env)
+        self.assertFalse(sizevars.statically_known_multiple_of(factor * heavy, heavy))
+        self.assertFalse(sizevars.statically_known_multiple_of(factor * heavy, -heavy))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_wide_structural_quotient_avoids_polynomial_cancellation(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        value = env.create_unbacked_symint().node.expr
+        env.var_to_range[value] = ValueRanges(2, 2046)
+        denominator = sum(value**degree for degree in range(25))
+        sizevars = SizeVarAllocator(env)
+        numerator = sympy.Mul(sympy.Integer(128), denominator, evaluate=False)
+        with patch(
+            "torch._inductor.sizevars.sympy.cancel",
+            side_effect=AssertionError("unnecessary polynomial cancellation"),
+        ):
+            self.assertTrue(
+                sizevars.statically_known_multiple_of(numerator, denominator)
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_signed_gcd_does_not_equate_independent_hints(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        other = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_range[other] = ValueRanges(2, 2046)
+        env.var_to_hint_override[start] = 1843
+        env.var_to_hint_override[other] = 205
+        heavy = 2048 - start
+        sizevars = SizeVarAllocator(env)
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            self.assertFalse(sizevars.statically_known_multiple_of(128 * heavy, other))
+            self.assertFalse(
+                SIMDKernel.is_compatible([128 * heavy, 593, 1], [[other, 128, 593], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_equal_hints_do_not_establish_compatibility(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        env, rows = self._shape_env(True)
+        other = env.create_unbacked_symint().node.expr
+        env.var_to_hint_override[other] = 1843
+        env.var_to_range[other] = ValueRanges(2, 2046)
+        graph = Mock(sizevars=SizeVarAllocator(env))
+        with V.set_graph_handler(graph):
+            self.assertFalse(
+                SIMDKernel.is_compatible([128 * rows, 609, 1], [[128 * other, 609], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("hint", (0, 1))
+    def test_zero_one_hints_do_not_prefer_good_size(self, hint):
+        from torch._inductor.codegen.simd import CandidateTiling
+
+        env, rows = self._shape_env(True, minimum=0, hint=hint)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            self.assertFalse(CandidateTiling.is_good_size(rows))
+        self.assertEqual(env.guards, [])
+
+    @parametrize("unbacked", (False, True))
+    def test_unbacked_floor_division_is_precomputed_without_guards(self, unbacked):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.utils._sympy.functions import FloorDiv
+
+        env, rows = self._shape_env(unbacked)
+        graph = self._graph_for_inputs(env, {"rows": rows})
+        sizevars = graph.sizevars
+        kernel = Mock(spec=SIMDKernel)
+        kernel.simplify_indexing = Mock(side_effect=lambda expr: expr)
+        kernel.codegen_indexing.side_effect = lambda expr: expr
+        kernel.active_range_trees.return_value = []
+        kernel._should_precompute_size_expr = SIMDKernel._should_precompute_size_expr
+        expr = FloorDiv(128 * rows + 28, 29)
+        with V.set_graph_handler(graph):
+            result = SIMDKernel.prepare_indexing(kernel, expr)
+        self.assertIn(result, sizevars.inv_precomputed_replacements)
+        self.assertEqual(sizevars.inv_precomputed_replacements[result], expr)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_late_unbacked_floor_division_is_not_newly_hoisted(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+        from torch.utils._sympy.functions import FloorDiv
+
+        env, rows = self._shape_env(True)
+        kernel = Mock(spec=SIMDKernel)
+        kernel.simplify_indexing = Mock(side_effect=lambda expr: expr)
+        kernel.codegen_indexing.side_effect = lambda expr: expr
+        kernel.active_range_trees.return_value = []
+        kernel._should_precompute_size_expr = SIMDKernel._should_precompute_size_expr
+        expr = FloorDiv(128 * rows + 28, 29)
+        graph = self._graph_for_inputs(env, {})
+        sizevars = graph.sizevars
+        with V.set_graph_handler(graph):
+            result = SIMDKernel.prepare_indexing(kernel, expr)
+        self.assertEqual(result, expr)
+        self.assertEqual(sizevars.precomputed_replacements, {})
+        self.assertEqual(env.guards, [])
+
+    @parametrize("binding", ("symbol", "tensor", "stride", "late", "composite"))
+    def test_iteration_range_precomputes_only_input_bound_unbacked(self, binding):
+        from torch._inductor.codegen.simd import IterationRangesEntry
+
+        env, rows = self._shape_env(True)
+        tensor = ir.TensorBox.create(
+            ir.Buffer(
+                name="input",
+                layout=ir.FixedLayout(
+                    torch.device("cuda"), torch.float32, [rows, 64], [64, 1]
+                ),
+            )
+        )
+        inputs = {
+            "symbol": {"rows": rows},
+            "tensor": {"input": tensor},
+            "stride": {
+                "input": ir.TensorBox.create(
+                    ir.Buffer(
+                        name="stride_input",
+                        layout=ir.FixedLayout(
+                            torch.device("cpu"), torch.float32, [64, 64], [rows, 1]
+                        ),
+                    )
+                )
+            },
+            "late": {},
+            "composite": {"size": 2 * rows},
+        }[binding]
+        entry = Mock(spec=IterationRangesEntry)
+        entry.expr = FloorDiv(sympy.Symbol("i", integer=True), 2 * rows + 1)
+        with V.set_graph_handler(self._graph_for_inputs(env, inputs)):
+            result = IterationRangesEntry.precomputed_args(entry)
+        self.assertEqual(
+            result, [2 * rows + 1] if binding in ("symbol", "tensor", "stride") else []
+        )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("output_kind", ("scalar", "unit", "proven", "hinted"))
+    def test_reduction_reuse_requires_unit_output_ranges(self, output_kind):
+        from torch._inductor.runtime.hints import ReductionHint
+
+        env, rows = self._shape_env(True)
+        output_symint = env.create_unbacked_symint()
+        output_rows = output_symint.node.expr
+        if output_kind == "proven":
+            env.constrain_symbol_range(output_rows, 1, 1)
+        else:
+            env.constrain_symbol_range(output_rows, 0, 4)
+        env._set_unbacked_var_to_hint_override(output_symint, 1)
+        output_ranges = {
+            "scalar": [],
+            "unit": [sympy.S.One],
+            "proven": [output_rows],
+            "hinted": [output_rows],
+        }[output_kind]
+        graph = Mock(sizevars=SizeVarAllocator(env))
+        if output_kind in ("proven", "hinted"):
+            self.assertIsInstance(output_rows, sympy.Symbol)
+            self.assertFalse(output_rows == 1)
+            self.assertEqual(
+                graph.sizevars.statically_known_equals(output_rows, 1),
+                output_kind == "proven",
+            )
+        graph.has_feature.return_value = False
+        choices = Mock()
+        choices.reduction_split_factor.return_value = 2
+        device = torch.device("cuda")
+        producer = ir.TensorBox.create(
+            ir.Buffer(
+                name="producer",
+                layout=ir.FixedLayout(device, torch.float32, [rows, 64], [64, 1]),
+            )
+        )
+        with (
+            V.set_graph_handler(graph),
+            V.set_choices_handler(choices),
+            inductor_config.patch(split_reductions=True),
+            patch(
+                "torch._inductor.ir.DeviceProperties.create",
+                return_value=Mock(multi_processor_count=108),
+            ),
+            patch(
+                "torch._inductor.ir.extract_input_node_reduction_ranges",
+                return_value=([rows], [sympy.Integer(64)]),
+            ),
+        ):
+            result = ir.Reduction.num_splits(
+                device,
+                torch.float32,
+                torch.float32,
+                lambda index, rindex: 0,
+                output_ranges,
+                [64 * rows],
+                "sum",
+                64 * rows,
+                producer,
+            )
+        expected_split = 2 if output_kind == "hinted" else -1
+        self.assertEqual(result, (ReductionHint.INNER, expected_split))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("output_kind", ("unit", "proven", "hinted"))
+    def test_reuse_loader_requires_proven_unit_output_ranges(self, output_kind):
+        env = ShapeEnv()
+        output_symint = env.create_unbacked_symint()
+        output_rows = output_symint.node.expr
+        lower, upper = (1, 1) if output_kind == "proven" else (0, 4)
+        env.constrain_symbol_range(output_rows, lower, upper)
+        env._set_unbacked_var_to_hint_override(output_symint, 1)
+        original_ranges = [sympy.S.One if output_kind == "unit" else output_rows]
+        sizevars = SizeVarAllocator(env)
+        loader = Mock(return_value="loaded")
+        args = (
+            loader,
+            original_ranges,
+            [sympy.Integer(6)],
+            [sympy.Integer(2)],
+            [sympy.Integer(3)],
+        )
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            if output_kind == "hinted":
+                with self.assertRaisesRegex(
+                    AssertionError, "statically unit output ranges"
+                ):
+                    ir.Reduction._multilayer_wrap_loader_existing_ranges(*args)
+                loader.assert_not_called()
+            else:
+                if output_kind == "proven":
+                    self.assertFalse(output_rows == 1)
+                    self.assertTrue(sizevars.statically_known_equals(output_rows, 1))
+                wrapped = ir.Reduction._multilayer_wrap_loader_existing_ranges(*args)
+                self.assertEqual(
+                    wrapped([sympy.S.Zero, sympy.S.One], [sympy.Integer(2)]), "loaded"
+                )
+                loader.assert_called_once_with([sympy.S.Zero], (sympy.Integer(5),))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_reduction_reuses_only_proven_producer_ranges(self):
+        from torch._dynamo.source import LocalSource
+        from torch._inductor.runtime.hints import ReductionHint
+        from torch.fx.experimental.symbolic_shapes import DimDynamic
+
+        for unbacked in (False, True):
+            env, rows = self._shape_env(unbacked)
+            if unbacked:
+                other = env.create_unbacked_symint().node.expr
+                env.var_to_hint_override[other] = 1843
+            else:
+                other = env.create_symbol(
+                    1843, LocalSource("other"), DimDynamic.DYNAMIC
+                )
+            env.var_to_range[other] = ValueRanges(2, 2046)
+            graph = Mock(sizevars=SizeVarAllocator(env))
+            graph.has_feature.return_value = False
+            choices = Mock()
+            choices.reduction_split_factor.return_value = 2
+            device = torch.device("cuda")
+            producer = ir.TensorBox.create(
+                ir.Buffer(
+                    name="producer",
+                    layout=ir.FixedLayout(device, torch.float32, [rows, 64], [64, 1]),
+                )
+            )
+            for extent, expected_split in ((rows, -1), (other, 2)):
+                with (
+                    V.set_graph_handler(graph),
+                    V.set_choices_handler(choices),
+                    inductor_config.patch(split_reductions=True),
+                    patch(
+                        "torch._inductor.ir.DeviceProperties.create",
+                        return_value=Mock(multi_processor_count=108),
+                    ),
+                    patch(
+                        "torch._inductor.ir.extract_input_node_reduction_ranges",
+                        return_value=([extent], [sympy.Integer(64)]),
+                    ),
+                ):
+                    result = ir.Reduction.num_splits(
+                        device,
+                        torch.float32,
+                        torch.float32,
+                        lambda index, rindex: 0,
+                        [],
+                        [64 * rows],
+                        "sum",
+                        64 * rows,
+                        producer,
+                    )
+                self.assertEqual(result, (ReductionHint.INNER, expected_split))
+            self.assertEqual(env.guards, [])
+            self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("reverse", (False, True))
+    @parametrize("minimum", (-1, 0))
+    @parametrize("extra_hint", (0, 2))
+    def test_three_dimensional_orientation_does_not_require_static_order(
+        self, reverse, minimum, extra_hint
+    ):
+        env, rows = self._shape_env(True)
+        extra_symint = env.create_unbacked_symint()
+        extra = extra_symint.node.expr
+        env.constrain_symbol_range(extra, minimum, 4)
+        env._set_unbacked_var_to_hint_override(extra_symint, extra_hint)
+        factor = extra + 1
+        sizevars = SizeVarAllocator(env)
+        graph = Mock(sizevars=sizevars)
+        numel = 609 * rows * factor
+        first = SIMDScheduling.create_tiling([rows * factor, 609], [sympy.S.One])
+        second = SIMDScheduling.create_tiling([rows, 609 * factor], [sympy.S.One])
+        with V.set_graph_handler(graph):
+            self.assertFalse(sizevars.statically_known_gt(rows * factor, rows))
+            self.assertFalse(sizevars.statically_known_lt(rows * factor, rows))
+            self.assertTrue(sizevars.statically_known_multiple_of(rows * factor, rows))
+            selection = self._select_3d_tiling(numel, first, second, reverse=reverse)
+            if minimum == 0 and extra_hint != 0:
+                self.assertEqual(
+                    selection.tiling, {"z0_": 609, "y": factor, "x": rows, "r0_": 1}
+                )
+                _, getters = SIMDKernel._split_iteration_ranges(
+                    list(selection.tiling.values()), [[numel], []]
+                )
+                z, y, x = sympy.symbols("z y x", integer=True)
+                flattened = getters[0][0]([z, y, x])
+                self.assertEqual(
+                    sympy.expand(flattened), sympy.expand((z * factor + y) * rows + x)
+                )
+                self.assertEqual(
+                    sympy.expand(flattened.xreplace({extra: 0, y: 0})), z * rows + x
+                )
+            else:
+                self.assertNotIn("z0_", selection.tiling)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("unbacked", (False, True))
+    @parametrize("reverse", (False, True))
+    @parametrize(
+        "case",
+        (
+            "related",
+            "equal",
+            "nondivisible",
+            "independent_equal_hint",
+            "independent_distinct_hint",
+            "independent_unhinted",
+        ),
+    )
+    def test_three_dimensional_combination_requires_proof(
+        self, unbacked, reverse, case
+    ):
+        env, rows = self._shape_env(unbacked)
+        other_symint = env.create_unbacked_symint()
+        other = other_symint.node.expr
+        if case != "independent_unhinted":
+            env._set_unbacked_var_to_hint_override(
+                other_symint, 1000 if case == "independent_distinct_hint" else 1843
+            )
+        env.constrain_symbol_range(other, 2, 2046)
+        sizevars = SizeVarAllocator(env)
+        graph = Mock(sizevars=sizevars)
+        second_y = {
+            "related": rows,
+            "equal": 128 * rows,
+            "nondivisible": 3 * rows,
+            "independent_equal_hint": 128 * other,
+            "independent_distinct_hint": 128 * other,
+            "independent_unhinted": 128 * other,
+        }[case]
+        first = SIMDScheduling.create_tiling([128 * rows, 609], [sympy.S.One])
+        second = SIMDScheduling.create_tiling(
+            [second_y, 77952 * rows / second_y], [sympy.S.One]
+        )
+        with V.set_graph_handler(graph):
+            if case.startswith("independent"):
+                self.assertFalse(
+                    sizevars.statically_known_multiple_of(128 * rows, second_y)
+                )
+                self.assertFalse(
+                    sizevars.statically_known_multiple_of(second_y, 128 * rows)
+                )
+                if case == "independent_distinct_hint":
+                    self.assertNotEqual(
+                        sizevars.optimization_hint(128 * rows - second_y), 0
+                    )
+            selection = self._select_3d_tiling(
+                77952 * rows, first, second, reverse=reverse
+            )
+        if case == "related":
+            self.assertEqual(
+                selection.tiling, {"z0_": 609, "y": 128, "x": rows, "r0_": 1}
+            )
+        else:
+            self.assertNotIn("z0_", selection.tiling)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_unhinted_unbacked_tiling_keeps_previous_behavior(self):
+        env = ShapeEnv()
+        rows_symint = env.create_unbacked_symint()
+        rows = rows_symint.node.expr
+        env.constrain_symbol_range(rows, 2, 2046)
+        node = Mock()
+        node.get_ranges.return_value = (
+            [rows, sympy.Integer(128), sympy.Integer(609)],
+            [],
+        )
+        node.pointwise_or_reduction_read_writes.side_effect = AssertionError(
+            "unhinted tiling analysis"
+        )
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            self.assertFalse(V.graph.sizevars.all_unbacked_explicitly_hinted([rows]))
+            self.assertEqual(
+                SIMDScheduling.candidate_tilings(node, 77952 * rows, sympy.S.One), []
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def _graph_for_inputs(self, env, inputs):
+        from torch._inductor.graph import GraphLowering
+
+        graph = GraphLowering.__new__(GraphLowering)
+        graph.graph_inputs = inputs
+        graph.graph_inputs_original = {
+            name: value.data.data
+            for name, value in inputs.items()
+            if isinstance(value, ir.TensorBox)
+        }
+        graph.sizevars = SizeVarAllocator(env)
+        return graph
+
+    @parametrize("unbacked", (False, True))
+    def test_symbolic_block_quotient_is_integer_index_expression(self, unbacked):
+        from torch._inductor.codegen.block_analysis import BlockPatternMatcher
+        from torch.utils._sympy.functions import ModularIndexing
+        from torch.utils._sympy.printers import PythonPrinter
+
+        kind = SymT.UNBACKED_INT if unbacked else SymT.SIZE
+        source = make_symbol(kind, 900, integer=True, nonpositive=True)
+        leading = make_symbol(kind, 901, integer=True, positive=True)
+        index = sympy.Symbol("xindex", integer=True, nonnegative=True)
+        divisor = 4096 * (1 - source)
+        numel = sympy.expand(leading * divisor)
+        indexing = divisor * FloorDiv(index, divisor) + ModularIndexing(
+            index, 1, divisor
+        )
+        env, _ = self._shape_env(unbacked)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            result = BlockPatternMatcher.match_mod_div_block_expr(
+                indexing, {index: numel}
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.dims[index], [leading, divisor])
+        self.assertEqual(result.strides[index], [divisor, 1])
+        self.assertEqual(result.offset, 0)
+        self.assertEqual(PythonPrinter().doprint(result.dims[index][0]), str(leading))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("minimum", (0, 1))
+    @parametrize("derived", (False, True))
+    def test_stride_multiple_requires_positive_multiplier(self, minimum, derived):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        env = ShapeEnv()
+        start = env.create_unbacked_symint().node.expr
+        multiplier = env.create_unbacked_symint().node.expr
+        env.var_to_range[start] = ValueRanges(2, 2046)
+        env.var_to_range[multiplier] = ValueRanges(minimum, 4)
+        env.var_to_hint_override[start] = 1843
+        env.var_to_hint_override[multiplier] = 2
+        right = 2048 - start if derived else start
+        left = sympy.expand(multiplier * right)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            result = ir.Layout._stride_expr_ge_or_false(left, right)
+            layout = ir.FixedLayout(
+                torch.device("cpu"), torch.float32, [2, 2], [right, left]
+            )
+            self.assertEqual(layout.is_stride_ordered([0, 1]), minimum == 1)
+        self.assertEqual(result, minimum == 1)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_wide_expanded_integer_multiple_preserves_proof(self):
+        env = ShapeEnv()
+        x = env.create_unbacked_symint().node.expr
+        y = env.create_unbacked_symint().node.expr
+        env.constrain_symbol_range(x, 2, 2046)
+        env.constrain_symbol_range(y, 2, 2046)
+        numerator = sum(x * y**degree for degree in range(25))
+        sizevars = SizeVarAllocator(env)
+        self.assertIsNone((numerator / x).is_integer)
+        with patch(
+            "torch._inductor.sizevars.sympy.cancel",
+            side_effect=AssertionError("wide polynomial cancellation"),
+        ):
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, x))
+            self.assertTrue(sizevars.statically_known_multiple_of(numerator, -x))
+            self.assertTrue(sizevars.statically_known_multiple_of(4 * numerator, 4 * x))
+            self.assertFalse(
+                sizevars.statically_known_multiple_of(4 * numerator, 8 * x)
+            )
+            self.assertFalse(sizevars.statically_known_multiple_of(numerator / 2, x))
+            self.assertFalse(sizevars.statically_known_multiple_of(numerator + 1, x))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
 
 
 class TestScheduler(TestCase):
@@ -483,25 +1147,6 @@ class TestScheduler(TestCase):
             ),
         ):
             self.assertEqual(NestedReduction.is_candidate(node1, node2), expected)
-
-    @parametrize("outer_is_template", (False, True))
-    def test_nested_reduction_not_enabled_for_template(self, outer_is_template):
-        """A template's epilogue reductions are generated over its output tiles,
-        so a template can't be a nested reduction's outer node."""
-        outer = Mock(spec=BaseSchedulerNode)
-        grouped = Mock(spec=BaseSchedulerNode)
-        outer.is_template.return_value = outer_is_template
-        for node in (outer, grouped):
-            node.has_strict_reduction.return_value = False
-        with (
-            inductor_config.patch({"triton.nested_reduction": True}),
-            patch(
-                "torch._inductor.scheduler._is_gpu_triton_backend", return_value=True
-            ),
-        ):
-            self.assertEqual(
-                NestedReduction._is_enabled_for(outer, grouped), not outer_is_template
-            )
 
     @parametrize(
         "outer_group,grouped_group,group_size,expected",
@@ -1143,64 +1788,6 @@ class TestScheduler(TestCase):
         self.assertEqual(possible, [(template, pointwise), (reduction, pointwise)])
         self.assertTrue(scheduler._template_reductions_deferred_this_round)
 
-    def test_order_reduction_epilogue_candidates_two_ctas(self):
-        """The choice fusion-benchmarked first for a reduction epilogue: one
-        whose tile spans N and so finishes row reductions in the tile, when it
-        ties the fastest; else, when the fastest is 2-CTA, the fastest 1-CTA."""
-
-        def choice(name, cols, two_ctas):
-            c = ir.TritonTemplateCallerBase(name, [], Mock(), "")
-            c.output_tile = (128, cols, 1)
-            c.output_two_ctas = two_ctas
-            return c
-
-        n = sympy.Integer(256)
-        narrow_2cta = choice("narrow_2cta", 128, True)
-        wide_2cta = choice("wide_2cta", 256, True)
-        narrow_1cta = choice("narrow_1cta", 128, False)
-        extern = ir.ChoiceCaller("extern", [], Mock(), "")
-
-        def order(timings, hosts=lambda c: True):
-            with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
-                ordered, first = _order_reduction_epilogue_candidates(timings, n, hosts)
-            names = [c.name for c, _ in ordered]
-            # The choice moved first is reported, so it bypasses the early-out.
-            self.assertIs(first is None, names == [c.name for c, _ in timings])
-            return names
-
-        # A spanning choice within the tie goes first, past a faster choice
-        # that can't host the epilogue.
-        def triton_only(c):
-            return isinstance(c, ir.TritonTemplateCallerBase)
-
-        self.assertEqual(
-            order([(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)], triton_only)[
-                :2
-            ],
-            ["wide_2cta", "extern"],
-        )
-        # Another backend's fastest host (e.g. NVGEMM) keeps its place.
-        timings = [(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)]
-        self.assertEqual(order(timings), ["extern", "narrow_2cta", "wide_2cta"])
-        # Past the tie, a 2-CTA fastest gives way to the fastest 1-CTA.
-        self.assertEqual(
-            order([(narrow_2cta, 1.0), (wide_2cta, 1.2), (narrow_1cta, 1.1)])[0],
-            "narrow_1cta",
-        )
-        # A spanning fastest, or a 1-CTA fastest, keeps the timing order.
-        timings = [(wide_2cta, 1.0), (narrow_1cta, 1.1)]
-        self.assertEqual(order(timings), ["wide_2cta", "narrow_1cta"])
-        timings = [(narrow_1cta, 1.0), (narrow_2cta, 1.2)]
-        self.assertEqual(order(timings), ["narrow_1cta", "narrow_2cta"])
-        # Choices that can't host the epilogue are never moved first.
-        self.assertEqual(
-            order(
-                [(narrow_2cta, 1.0), (wide_2cta, 1.01)],
-                hosts=lambda c: c is not wide_2cta,
-            )[0],
-            "narrow_2cta",
-        )
-
     def test_choice_supports_reduction_epilogue(self):
         template = self._mock_base_snode("template")
         template.is_template.return_value = True
@@ -1224,7 +1811,7 @@ class TestScheduler(TestCase):
             ) as supported,
             patch(
                 "torch._inductor.codegen.simd.tile_fits_reduction_epilogue",
-                side_effect=lambda tile, template, nodes, two_ctas: tile[1] >= 256,
+                side_effect=lambda tile, template, nodes: tile[1] >= 256,
             ) as fits,
         ):
             self.assertEqual(
@@ -3716,7 +4303,7 @@ class TestScheduler(TestCase):
         self.assertFalse(cleaned.skip_cudagraph)
 
     @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @xfailIfNoAcceleratorTriton
     def test_disable_get_estimated_runtime_logging(self, device, dtype):
         if device == "cpu":
@@ -3738,7 +4325,7 @@ class TestScheduler(TestCase):
 
     @xfailIfNoAcceleratorTriton
     @dtypes(torch.float, torch.float16)
-    @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @parametrize(
         "options",
         [
@@ -4379,307 +4966,6 @@ class TestExtractPointwiseFromReduction(TestCase):
         self.assertIn("partial_accumulate", targets(converted))
         self.assertNotIn("reduction", targets(converted))
         self.assertEqual((converted.iter_vars, converted.reduce_vars), ([x, r], []))
-
-
-class TestBMMMatrixReductionEpilogue(TestCase):
-    """Gates of reductions over each batch's (M, N) matrix of a (B, M, N)
-    template output, fused as per-tile partials."""
-
-    B, M, N = 6, 176, 64
-
-    def setUp(self):
-        super().setUp()
-        self.template = Mock()
-        self.set_shape(self.M, self.N)
-        self.template.get_name.return_value = "buf0"
-        graph = Mock(sizevars=SizeVarAllocator(), cpp_wrapper=False)
-        self.enterContext(V.set_graph_handler(graph))
-        # The mock epilogue nodes have no loop bodies; they write in place.
-        self.enterContext(
-            patch(
-                "torch._inductor.codegen.simd.epilogue_writes_in_place",
-                return_value=True,
-            )
-        )
-
-    def set_shape(self, M, N):
-        self.M, self.N = M, N
-        self.template.get_size.return_value = [
-            sympy.Integer(s) for s in (self.B, self.M, self.N)
-        ]
-
-    def snode(self, name, group, reads, sizes=None, reduction_type=None):
-        node = Mock(spec=SchedulerNode)
-        node.get_name.return_value = name
-        node.get_buffer_names.return_value = OrderedSet([name])
-        node.used_buffer_names.return_value = OrderedSet(dep.name for dep in reads)
-        node.group = ("cuda", group)
-        node.read_writes = Mock(reads=OrderedSet(reads))
-        node.is_reduction.return_value = reduction_type is not None
-        node.unsplit_reduction.return_value = node
-        node.get_nodes.return_value = [node]
-        node.get_ranges.return_value = sizes
-        node.node = Mock(spec=ir.ComputedBuffer)
-        node.node.get_reduction_type.return_value = reduction_type
-        node.node.get_dtype.return_value = torch.float32
-        node.node._split_size = None
-        node.node.get_output_spec.return_value = ir.FixedLayout(
-            torch.device("cuda"), torch.float32, [8], [1]
-        )
-        return node
-
-    def matrix(self, name="buf1", reduction_type="sum", flat=True, reads="buf0"):
-        """A reduction over each batch's (M, N) matrix of reads, read row-major."""
-        B, M, N = self.B, self.M, self.N
-        x, r0, r1 = sympy.symbols("x r0 r1", integer=True, nonnegative=True)
-        if flat:
-            dep = MemoryDep(reads, M * N * x + r0, (x, r0), (B, M * N))
-            sizes = ([B], [M * N])
-        else:
-            dep = MemoryDep(reads, M * N * x + N * r0 + r1, (x, r0, r1), (B, M, N))
-            sizes = ([B], [M, N])
-        return self.snode(name, (B, M * N), [dep], sizes, reduction_type)
-
-    def axis(self, node, produced=("buf0",)):
-        return template_reduction_axis(node, self.template, OrderedSet(produced))
-
-    def test_axis(self):
-        self.assertEqual(self.axis(self.matrix()), BATCH_MATRIX_AXIS)
-        self.assertEqual(self.axis(self.matrix(flat=False)), BATCH_MATRIX_AXIS)
-        self.assertEqual(
-            self.axis(self.matrix(reduction_type="max")), BATCH_MATRIX_AXIS
-        )
-        # The wrapper can't finish other reductions from partials.
-        self.assertIsNone(self.axis(self.matrix(reduction_type="prod")))
-        self.assertIsNone(self.axis(self.matrix(reduction_type="argmax")))
-
-    def test_axis_rejects_non_row_major_reads(self):
-        B, M, N = self.B, self.M, self.N
-        x, r0, r1 = sympy.symbols("x r0 r1", integer=True, nonnegative=True)
-        # Each batch's matrix read transposed: same ranges, wrong elements.
-        transposed = self.snode(
-            "buf1",
-            (B, M * N),
-            [MemoryDep("buf0", M * N * x + r0 + M * r1, (x, r0, r1), (B, M, N))],
-            ([B], [M, N]),
-            "sum",
-        )
-        self.assertIsNone(self.axis(transposed))
-        # Batches innermost: a sum over the batch dim, not over each matrix.
-        self.assertIsNone(
-            self.axis(
-                self.snode(
-                    "buf1",
-                    (B, M * N),
-                    [MemoryDep("buf0", x + B * r0, (x, r0), (B, M * N))],
-                    ([B], [M * N]),
-                    "sum",
-                )
-            )
-        )
-        # A per-batch column sum keeps its own axis.
-        y = sympy.Symbol("y", integer=True, nonnegative=True)
-        column = self.snode(
-            "buf1",
-            (B * N, M),
-            [MemoryDep("buf0", M * N * x + y + N * r0, (x, y, r0), (B, N, M))],
-            ([B, N], [M]),
-            "sum",
-        )
-        self.assertEqual(self.axis(column), BATCH_COLUMN_AXIS)
-
-    def test_tile_fits(self):
-        node = self.matrix()
-        for tile in ((128, 64, 1), (128, 128, 1), (64, 32, 1)):
-            self.assertTrue(
-                tile_fits_reduction_epilogue(tile, self.template, [node]), tile
-            )
-        # Partials are per subtile.
-        self.assertTrue(
-            tile_fits_reduction_epilogue((128, 32, 2), self.template, [node])
-        )
-
-    def normalize(self, name="buf2", stat="buf1"):
-        """A node over the whole output reading it and a per-batch result."""
-        B, M, N = self.B, self.M, self.N
-        x, y = sympy.symbols("x y", integer=True, nonnegative=True)
-        return self.snode(
-            name,
-            (B * M * N, sympy.S.One),
-            [
-                MemoryDep("buf0", M * N * x + y, (x, y), (B, M * N)),
-                MemoryDep(stat, x, (x, y), (B, M * N)),
-            ],
-            ([B, M * N], []),
-        )
-
-    def test_one_tile_per_batch_finishes_in_kernel(self):
-        """When a tile holds a batch's whole matrix, RMSNorm's normalize reads
-        the finished statistic in the same kernel."""
-        B, M, N = self.B, 128, 64
-        self.set_shape(M, N)
-        x, r = sympy.symbols("x r", integer=True, nonnegative=True)
-        stat, normalize = self.matrix(), self.normalize()
-        tile = (128, 64, 1)
-        self.assertEqual(
-            finished_after_kernel(tile, self.template, [stat, normalize]), ([], [])
-        )
-        fits = functools.partial(tile_fits_reduction_epilogue, tile, self.template)
-        self.assertTrue(fits([stat]))
-        self.assertTrue(fits([stat, normalize]))
-        # A row reduction of the normalized output runs after it.
-        row = self.snode(
-            "buf3",
-            (B * M, N),
-            [MemoryDep("buf2", N * x + r, (x, r), (B * M, N))],
-            ([B * M], [N]),
-            "sum",
-        )
-        self.assertTrue(fits([stat, normalize, row]))
-        # Matrix and per-batch column reductions run before it.
-        self.assertFalse(fits([stat, normalize, self.matrix("buf3", reads="buf2")]))
-        y = sympy.Symbol("y", integer=True, nonnegative=True)
-        column = self.snode(
-            "buf3",
-            (B * N, M),
-            [MemoryDep("buf2", M * N * x + y + N * r, (x, y, r), (B, N, M))],
-            ([B, N], [M]),
-            "sum",
-        )
-        self.assertFalse(fits([stat, normalize, column]))
-        # Readers over the batches only aren't generated over the tile, so the
-        # matrix reduces from partials and they run after the kernel.
-        per_batch = self.snode(
-            "buf3", (B, sympy.S.One), [MemoryDep("buf1", x, (x,), (B,))], ([B], [])
-        )
-        self.assertTrue(fits([stat, per_batch]))
-        self.assertEqual(
-            finished_after_kernel(tile, self.template, [stat, per_batch]),
-            ([stat], [per_batch]),
-        )
-        # Across subtiles, only the first holds the matrix.
-        self.assertFalse(
-            tile_fits_reduction_epilogue((128, 64, 2), self.template, [stat, normalize])
-        )
-
-    def test_two_pass_runs_after_kernel(self):
-        """RMSNorm's normalize reads the finished per-batch statistic, so it
-        runs after the kernel; a second reduction over it can't."""
-        B, M, N = self.B, self.M, self.N
-        x, y = sympy.symbols("x y", integer=True, nonnegative=True)
-        stat = self.matrix()
-        normalize = self.snode(
-            "buf2",
-            (B * M * N, sympy.S.One),
-            [
-                MemoryDep("buf0", y, (y,), (B * M * N,)),
-                MemoryDep("buf1", x, (x, y), (B, M * N)),
-            ],
-        )
-        tile = (128, 64, 1)
-        partials, after = finished_after_kernel(tile, self.template, [stat, normalize])
-        self.assertEqual(partials, [stat])
-        self.assertEqual(after, [normalize])
-        self.assertTrue(
-            tile_fits_reduction_epilogue(tile, self.template, [stat, normalize])
-        )
-        # The second reduction reads the normalized output, so it can't store
-        # partials during the kernel either.
-        second = self.matrix(name="buf3", reads="buf2")
-        self.assertEqual(
-            finished_after_kernel(tile, self.template, [stat, normalize, second]),
-            ([stat], [normalize, second]),
-        )
-        self.assertFalse(
-            tile_fits_reduction_epilogue(tile, self.template, [stat, normalize, second])
-        )
-
-
-class TestBMMRowPassLoadReuse(TestCase):
-    """The row pass of a batched template output reuses loads that epilogue
-    nodes before it made over the template's own indices, rather than reload
-    them. Index forms are those of an RMSNorm backward epilogue on a
-    (5247, 64, 128) output with 64x64 tiles."""
-
-    B, M, N = 5247, 64, 128
-
-    def setUp(self):
-        super().setUp()
-        graph = Mock(sizevars=SizeVarAllocator(), cpp_wrapper=False)
-        self.enterContext(V.set_graph_handler(graph))
-        self.X, self.R = sympy.symbols("tile_xindex tile_r0_index", integer=True)
-        self.sizes = [sympy.Integer(s) for s in (self.B, self.M, self.N)]
-
-    def kernel(self, out_syms, range_tree_nodes, root):
-        output_node = Mock()
-        output_node.get_size.return_value = self.sizes
-        return SimpleNamespace(
-            output_index_symbols={0: out_syms},
-            range_tree_nodes=range_tree_nodes,
-            range_trees=[Mock(index_sym=Mock(return_value=root))],
-            output_node=output_node,
-        )
-
-    def matches(self, kernel, template_index, row_index):
-        recorded = TritonTemplateKernel._template_element_index(
-            kernel, template_index, 0
-        )
-        element = row_tile_element(row_index, (self.X, self.R), self.M)
-        self.assertIsNotNone(recorded)
-        self.assertIsNotNone(element)
-        return same_template_element(element, recorded, self.sizes)
-
-    def test_tma_store_indices(self):
-        M, N = self.M, self.N
-        x, y, z = sympy.symbols("xindex yindex zindex", integer=True)
-        kernel = self.kernel([x, y, z], {}, x)
-        X, R = self.X, self.R
-        out = z + N * y + M * N * x
-        weight = z + N * y  # broadcast over batches
-        stat = y + M * x  # one per row
-        self.assertTrue(self.matches(kernel, out, R + N * X))
-        self.assertTrue(self.matches(kernel, weight, R + N * ModularIndexing(X, 1, M)))
-        self.assertTrue(self.matches(kernel, stat, X))
-        self.assertFalse(self.matches(kernel, out, R + N * ModularIndexing(X, 1, M)))
-        self.assertFalse(self.matches(kernel, weight, R + N * X))
-        self.assertFalse(self.matches(kernel, stat, R))
-
-    def test_contiguous_indices(self):
-        """The masked tl.store path: one range tree over the contiguous output,
-        with the template's batch, row and col indices derived from it."""
-        M, N = self.M, self.N
-        root = sympy.Symbol("xindex", integer=True)
-        batch, rm, rn = sympy.symbols("batch rm rn", integer=True)
-        nodes = {
-            batch: Mock(expr=FloorDiv(root, M * N)),
-            rm: Mock(expr=ModularIndexing(root, N, M)),
-            rn: Mock(expr=ModularIndexing(root, 1, N)),
-        }
-        kernel = self.kernel([batch, rm, rn], nodes, root)
-        X, R = self.X, self.R
-        self.assertTrue(self.matches(kernel, rn + N * rm + M * N * batch, R + N * X))
-        self.assertTrue(
-            self.matches(kernel, rn + N * rm, R + N * ModularIndexing(X, 1, M))
-        )
-        self.assertFalse(self.matches(kernel, rn + N * rm, R + N * X))
-
-    def test_masked_store_indices(self):
-        """The masked tl.store path as generated: the template's batch, row and
-        col indices are its own variables, and loads index xindex."""
-        M, N = self.M, self.N
-        root = sympy.Symbol("xindex", integer=True)
-        batch, rm, rn = sympy.symbols("batch rm rn", integer=True)
-        kernel = self.kernel([batch, rm, rn], {}, root)
-        X, R = self.X, self.R
-        self.assertTrue(self.matches(kernel, root, R + N * X))
-        self.assertTrue(
-            self.matches(
-                kernel,
-                ModularIndexing(root, 1, M * N),
-                R + N * ModularIndexing(X, 1, M),
-            )
-        )
-        self.assertFalse(self.matches(kernel, root, R + N * ModularIndexing(X, 1, M)))
 
 
 instantiate_device_type_tests(TestScheduler, globals(), allow_xpu=True)
