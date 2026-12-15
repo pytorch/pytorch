@@ -86,7 +86,7 @@ case ${image} in
             ROCM_VERSION=$(tr -d '[:space:]' < "${TOPDIR}/.ci/docker/ci_commit_pins/rocm-preview.txt")
         elif [[ "${ROCM_VERSION}" == "10.3" ]]; then
             # Release candidate; drop this branch once 10.3 is on the stable index.
-            ROCM_VERSION="10.3.0rc0"
+            ROCM_VERSION="10.3.0rc1"
             # The rc aggregated whl-next alias is missing gfx1170/gfx1171; use core/ for this rc.
             THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/core/whl-next/"
         else
