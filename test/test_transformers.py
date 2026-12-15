@@ -5510,13 +5510,14 @@ class TestSDPAAccelerator(NNTestCase):
         name_fn=lambda backend: "default" if backend is None else backend.name.lower(),
     )
     @parametrize("dtype", [torch.float16, torch.bfloat16])
-    @parametrize("head_dim", [288, 320, 384, 512])
+    @parametrize("head_dim", [256, 257, 288, 320, 384, 512])
     def test_sdpa_large_head_dim(self, device, head_dim, dtype, backend):
         # gfx11 has no working fused attention kernels above head_dim 256. Builds that
         # still sent these inputs to AOTriton returned wrong output (saturated values,
         # NaN or zeros) or raised (#189849, ROCm/TheRock#6561). Whatever backend the
         # dispatcher picks must be correct, and a fused backend is forced only where
         # can_use_* accepts the inputs, so no per-arch head_dim limit is hard-coded.
+        # 256 and 257 sit on either side of the gfx11 cap.
         if dtype is torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bfloat16 is not supported on this system")
         shape = (1, 1, 256, head_dim)
