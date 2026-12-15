@@ -8147,6 +8147,7 @@ def var_mean_helper_(x, *, axis, correction, keepdim, return_mean):
         var_mean_sum_(**kwargs)
         if (
             config.mtia.disable_welford_reduction
+            or not V.choices.should_use_welford_reduction(x.get_device())
             or use_two_step_variance(
                 x, axis=axis, keepdim=keepdim, input_dtype=out_dtype
             )
