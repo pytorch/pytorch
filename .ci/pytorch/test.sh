@@ -2649,7 +2649,7 @@ test_vec_all_types() {
   do
     # Only run the capabilities that dispatch can pick on this CPU: the others
     # would hit illegal instructions, or for SVE, assume another vector length.
-    capability=${vec_all_exec#./vec_test_all_types_}
+    capability=${vec_all_exec##*_}
     if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
           ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
       echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
