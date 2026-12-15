@@ -1502,7 +1502,7 @@ class Tensor(torch._C.TensorBase):
             """
             Returns True if there're multiple legal dim orders for given tensor, False otherwise.
 
-            The tensor is considered to have multiple legal dim orders if either of the following conditions is met:
+            The tensor is considered to have multiple legal dim orders if any of the following conditions is met:
 
             * Singleton Dimensions: There's at least one singleton dimension in the tensor.
               Since their size is 1, they don't affect the memory offset (stride * index
@@ -1511,6 +1511,8 @@ class Tensor(torch._C.TensorBase):
             * Same strides: Strides reflect how the tensor is stored in memory.
               If any two dimensions have the same stride, swapping these dimensions won't
               change how data is accessed, leading to multiple correct dimension orders.
+            * Zero-size Dimensions: There's at least one dimension of size 0, so the tensor
+              has no elements and every dimension order describes the same (empty) data.
             """
             from torch.fx.experimental.symbolic_shapes import guard_or_false
 
@@ -1526,7 +1528,10 @@ class Tensor(torch._C.TensorBase):
             # Check if there are any singleton dimensions
             has_singleton_dims = any(guard_or_false(size == 1) for size in sizes)
 
-            return has_duplicate_strides or has_singleton_dims
+            # Check if there are any zero-size dimensions
+            has_zero_size_dims = any(guard_or_false(size == 0) for size in sizes)
+
+            return has_duplicate_strides or has_singleton_dims or has_zero_size_dims
 
         valid_memory_formats = (
             ambiguity_check if isinstance(ambiguity_check, list) else []
