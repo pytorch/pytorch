@@ -215,7 +215,9 @@ if torch._C._cuda_hasPrimaryContext(0):
             try:
                 with context:
                     self.assertEqual(torch.cuda.current_device(), 1)
-                    self.assertEqual(torch.accelerator.current_stream().stream_id, stream.stream_id)
+                    self.assertEqual(
+                        torch.accelerator.current_stream().stream_id, stream.stream_id
+                    )
                     if raise_error:
                         raise RuntimeError("staging failed")
             finally:
