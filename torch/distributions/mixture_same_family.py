@@ -80,6 +80,12 @@ class MixtureSameFamily(Distribution):
         # Check that batch size matches
         mdbs = self._mixture_distribution.batch_shape
         cdbs = self._component_distribution.batch_shape[:-1]
+        if len(mdbs) > len(cdbs):
+            raise ValueError(
+                f"`mixture_distribution.batch_shape` ({mdbs}) must have at most "
+                "as many dimensions as `component_distribution.batch_shape[:-1]` "
+                f"({cdbs})"
+            )
         for size1, size2 in zip(reversed(mdbs), reversed(cdbs)):
             if size1 != 1 and size2 != 1 and size1 != size2:
                 raise ValueError(
