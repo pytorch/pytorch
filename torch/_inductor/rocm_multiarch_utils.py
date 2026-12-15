@@ -155,7 +155,8 @@ def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
     sanitized = re.sub(r"\bnocreateundeforpoison\b\s*", "", sanitized)
     sanitized = re.sub(r",\s*dwarfAddressSpace:\s*\d+", "", sanitized)
     domain = re.compile(
-        r'^(!\d+ = (?:distinct )?!\{[^,]+), i1 false(?=, !")', re.MULTILINE
+        r'^(!\d+ = (?:distinct )?!\{(?:!"[^"\n]*"|!\d+)), i1 false(?=, !")',
+        re.MULTILINE,
     )
     if domain.search(sanitized) and not _rocm_clang_reads_disjoint_flag():
         sanitized = domain.sub(r"\1", sanitized)
