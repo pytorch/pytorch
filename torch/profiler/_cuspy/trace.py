@@ -7,11 +7,13 @@ import math
 import os
 import sys
 import time as _time
+from itertools import chain
 from typing import Any, cast
 
 import numpy as np
 
 import torch
+from torch.profiler._trace_compression import _get_trace_file_opener
 
 
 # orjson serializes ~3-8x faster than stdlib json on large traces and emits bytes; not a
@@ -42,6 +44,7 @@ _MEMCPY_KIND_NAMES = {
     6: "AtoD",
     7: "DtoA",
     8: "DtoD",
+    9: "HtoH",
     10: "PtoP",
 }
 
@@ -55,6 +58,70 @@ _MEMORY_KIND_NAMES = {
     6: "device_static",
     7: "managed_static",
 }
+
+_MEMCPY_EXTRA = (
+    ("copy kind", "copy_kind", _MEMCPY_KIND_NAMES),
+    ("src kind", "src_kind", _MEMORY_KIND_NAMES),
+    ("dst kind", "dst_kind", _MEMORY_KIND_NAMES),
+)
+
+
+def _memcpy_name(copy_kind: int, src_kind: int, dst_kind: int) -> str:
+    direction = _MEMCPY_KIND_NAMES.get(copy_kind, "<unknown>")
+    src = _MEMORY_KIND_NAMES.get(src_kind, "unrecognized").replace("_", " ").title()
+    dst = _MEMORY_KIND_NAMES.get(dst_kind, "unrecognized").replace("_", " ").title()
+    return f"Memcpy {direction} ({src} -> {dst})"
+
+
+def _memory_bandwidth_args(num_bytes: int, duration_ns: int) -> dict[str, float]:
+    if duration_ns <= 0:
+        return {}
+    # Bytes per nanosecond is equivalent to decimal GB/s.
+    return {"memory bandwidth (GB/s)": num_bytes / duration_ns}
+
+
+def _intern_memcpy_names(columns: list[np.ndarray], iid_of: dict, name_table: list):
+    name_columns = columns
+    first = inverse = None
+    kind_info = np.iinfo(np.uint8)
+    if len(columns[0]) and all(
+        c.min() >= 0 and c.max() <= kind_info.max for c in columns
+    ):
+        # CUPTI kind fields are bytes; group their combinations before Python interning.
+        keys = columns[0].astype(np.uint32)
+        for column in columns[1:]:
+            keys <<= kind_info.bits
+            keys |= column.astype(np.uint32)
+        unique, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        name_columns = [
+            (unique >> (kind_info.bits * shift)) & kind_info.max
+            for shift in reversed(range(len(columns)))
+        ]
+    ids = np.empty(len(name_columns[0]), dtype=np.uint64)
+    kind_columns = list(map(memoryview, name_columns))
+    # Preserve first-seen name IDs even though np.unique sorts the combinations.
+    rows = (
+        enumerate(zip(*kind_columns))
+        if first is None
+        else (
+            (int(i), (kind_columns[0][i], kind_columns[1][i], kind_columns[2][i]))
+            for i in np.argsort(first)
+        )
+    )
+    copy_name_iids: dict[tuple[int, int, int], int] = {}
+    for i, kinds in rows:
+        name_id = copy_name_iids.get(kinds)
+        if name_id is not None:
+            ids[i] = name_id
+            continue
+        name = _memcpy_name(*kinds)
+        j = iid_of.get(name)
+        if j is None:
+            j = iid_of[name] = len(name_table)
+            name_table.append(name)
+        ids[i] = copy_name_iids[kinds] = j + 1
+    return ids if inverse is None else ids[inverse]
+
 
 _FLOW_CATEGORY = "ac2g"
 _OVERHEAD_PID = -1
@@ -151,28 +218,11 @@ def _metadata_event(
     }
 
 
-def _graphed_record_function(annotation: object) -> str | None:
-    """The ``record_function`` scope baked into a graphed op's node annotation.
-
-    A graphed op's ``record_function`` runs at capture, not at replay, so on a profiled
-    replay step the live active-id chain sees only the outer scopes still entered each
-    step (``forward_backward``, ``optimizer_step``). The scope the op actually ran under
-    survives in the node annotation recorded at capture, which is the only place a
-    graphed collective's own name (``FSDP::all_gather (layers.N)``) can be read from.
-    """
-    if annotation is None:
-        return None
-    try:
-        decoded = json.loads(annotation) if isinstance(annotation, str) else annotation
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(decoded, dict):
-        return None
-    value = decoded.get("record_function")
-    return value if isinstance(value, str) and value else None
-
-
-def _annotation_to_args(args: dict[str, object], annotation: object) -> None:
+def _annotation_to_args(
+    args: dict[str, object],
+    annotation: object,
+    excluded: tuple[str, ...] = (),
+) -> None:
     if annotation is None:
         return
     try:
@@ -184,7 +234,9 @@ def _annotation_to_args(args: dict[str, object], annotation: object) -> None:
         args["annotation"] = json.dumps(decoded)
     elif isinstance(decoded, dict):
         for key, value in decoded.items():
-            args[str(key)] = value
+            name = str(key)
+            if name not in excluded:
+                args[name] = value
     else:
         args["annotation"] = decoded
 
@@ -502,7 +554,7 @@ def _trace_window_entries(
                 {
                     "ph": "X",
                     "cat": "gpu_memcpy",
-                    "name": "Memcpy",
+                    "name": _memcpy_name(ck_l[i], sk_l[i], dk_l[i]),
                     "pid": dev_l[i],
                     "tid": tid_l[i],
                     "ts": ts_l[i],
@@ -513,6 +565,7 @@ def _trace_window_entries(
                         "stream": str_l[i],
                         "correlation": corr_l[i],
                         "bytes": bytes_l[i],
+                        **_memory_bandwidth_args(bytes_l[i], end_l[i] - start_l[i]),
                         "copy kind": _MEMCPY_KIND_NAMES.get(ck_l[i], ck_l[i]),
                         "src kind": _MEMORY_KIND_NAMES.get(sk_l[i], sk_l[i]),
                         "dst kind": _MEMORY_KIND_NAMES.get(dk_l[i], dk_l[i]),
@@ -647,6 +700,12 @@ def _trace_window_entries(
             gid_l = gid.tolist()
             gnid_l = gnid.tolist()
             display_tid_l = list(tid_l)
+            excluded_keys = (
+                tuple(key for key, _col, _names in _MEMCPY_EXTRA)
+                + ("memory bandwidth (GB/s)",)
+                if ks == "gpu_memcpy"
+                else ()
+            )
             for i, ev in enumerate(events):
                 a = ev["args"]
                 if gid_l[i]:
@@ -655,9 +714,9 @@ def _trace_window_entries(
                     # Upper 32 bits are the graph id (emitted separately above); keep only the
                     # lower 32-bit node id here rather than the full 9-digit packed value.
                     a["graph node id"] = gnid_l[i] & 0xFFFFFFFF
-                _annotation_to_args(a, ann_l[i])
+                _annotation_to_args(a, ann_l[i], excluded_keys)
                 if meta_l is not None and meta_l[i] is not None:
-                    _annotation_to_args(a, meta_l[i])
+                    _annotation_to_args(a, meta_l[i], excluded_keys)
                 if ev_events is not None and gnid_l[i] in ev_events:
                     a["cuda event"] = hex(ev_events[gnid_l[i]])
                 if fn_l is not None and fn_l[i]:
@@ -940,31 +999,30 @@ def _gpu_user_annotation_events(
     base_ns: int,
 ) -> list[dict[str, object]]:
     user_annotations = trace_window.get("user_annotations", {})
-    if not isinstance(user_annotations, dict):
-        user_annotations = {}
+    if not isinstance(user_annotations, dict) or not user_annotations:
+        return []
     columns = cast("dict[str, dict[str, Any]]", trace_window.get("columns", {}))
     ext = columns.get("external_correlation")
+    if not ext or not len(ext["correlation_id"]):
+        return []
 
     # `user_external_id` is the innermost ENCLOSING named-region id (resolved at decode via
-    # Cuspy's active-id chain), falling back to the raw external_id. Empty is not fatal:
-    # graphed ops are named from their own baked annotation instead (see below).
-    correlation_to_user_external = {}
-    if user_annotations and ext and len(ext["correlation_id"]):
-        correlation_to_user_external = {
-            corr: uext
-            for corr, uext in zip(
-                ext["correlation_id"].tolist(), ext["user_external_id"].tolist()
-            )
-            if corr != 0 and uext in user_annotations
-        }
+    # Cuspy's active-id chain), falling back to the raw external_id.
+    correlation_to_user_external = {
+        corr: uext
+        for corr, uext in zip(
+            ext["correlation_id"].tolist(), ext["user_external_id"].tolist()
+        )
+        if corr != 0 and uext in user_annotations
+    }
+    if not correlation_to_user_external:
+        return []
 
-    # The key's first element is a captured scope name for a graphed op and an external id
-    # otherwise, so it is deliberately heterogeneous.
-    span_map: dict[tuple[object, int, int], dict[str, Any]] = {}
-    # (device, lane) pairs that render real GPU work, where lane is the one the op actually
-    # displays on: its logical lane when the resolver moved it, else its capture stream
-    # (mirrors the display rule in _trace_window_entries). A span on a lane absent here has
-    # no kernels to sit over and is dropped below.
+    span_map: dict[tuple[int, int, int], dict[str, int]] = {}
+    # (device, stream) lanes that still render real GPU work after lane reassignment. A graphed
+    # op the resolver moved to a logical lane no longer displays on its capture stream (mirrors
+    # the display rule in _trace_window_entries); a span stranded on such a stream is dropped
+    # below.
     streams_with_display: set[tuple[int, int]] = set()
     for ks in ("kernel", "gpu_memcpy", "gpu_memset"):
         c = columns.get(ks)
@@ -972,6 +1030,8 @@ def _gpu_user_annotation_events(
             continue
         corr_l = c["correlation_id"].tolist()
         dev_l = c["device_id"].tolist()
+        # Keep the annotation on the kernel's real capture stream; do not follow graphed
+        # ops onto the synthetic logical lanes assigned by the lane resolver.
         str_l = c["stream_id"].tolist()
         start_l = c["start_ns"].tolist()
         end_l = c["end_ns"].tolist()
@@ -979,81 +1039,49 @@ def _gpu_user_annotation_events(
         gnid_col = c.get("graph_node_id")
         lane_l = lane_col.tolist() if lane_col is not None else None
         gnid_l = gnid_col.tolist() if gnid_col is not None else None
-        ann_col = c.get("annotation")
-        ann_l = ann_col.tolist() if ann_col is not None else None
         for i in range(len(corr_l)):
-            graphed = gnid_l is not None and gnid_l[i]
-            # Follow the op to the lane it renders on. Keying on the capture stream instead
-            # strands every graphed collective's annotation: its kernels draw on the logical
-            # lane the resolver assigned, so the span lands on a lane holding none of them
-            # and the orphan check below then drops it -- leaving those lanes with no
-            # grouping. A lane equal to the capture stream is not a reassignment, and this
-            # picks the same value either way.
-            lane = lane_l[i] if lane_l is not None and graphed else str_l[i]
-            streams_with_display.add((dev_l[i], lane))
-            # Prefer the scope baked in at capture; the live chain cannot see it on a
-            # replay step and would label every graphed op with the enclosing
-            # fwd/bwd range instead of its own.
-            baked = (
-                _graphed_record_function(ann_l[i])
-                if graphed and ann_l is not None
-                else None
+            reassigned = (
+                lane_l is not None
+                and gnid_l is not None
+                and gnid_l[i]
+                and lane_l[i] != str_l[i]
             )
-            if baked is not None:
-                key: tuple[object, int, int] = (baked, dev_l[i], lane)
-                name: str | None = baked
-                external_id = None
-            elif graphed:
-                # A graphed op with no captured scope has only the live chain to name it,
-                # and that resolves to an outer range the loop re-enters every step. Every
-                # such op on the lane shares that one name, so they merge into a single
-                # span covering the lane end to end while describing none of them.
+            if not reassigned:
+                streams_with_display.add((dev_l[i], str_l[i]))
+            external_id = correlation_to_user_external.get(corr_l[i])
+            if external_id is None:
                 continue
-            else:
-                external_id = correlation_to_user_external.get(corr_l[i])
-                if external_id is None:
-                    continue
-                key = (external_id, dev_l[i], lane)
-                name = user_annotations.get(external_id)
-                if not isinstance(name, str):
-                    continue
+            key = (external_id, dev_l[i], str_l[i])
             start_ns = start_l[i]
             end_ns = end_l[i]
             span = span_map.get(key)
             if span is None:
-                span_map[key] = {
-                    "start_ns": start_ns,
-                    "end_ns": end_ns,
-                    "name": name,
-                    "external_id": external_id,
-                }
+                span_map[key] = {"start_ns": start_ns, "end_ns": end_ns}
             else:
                 span["start_ns"] = min(span["start_ns"], start_ns)
                 span["end_ns"] = max(span["end_ns"], end_ns)
 
     gpu_user_events: list[dict[str, object]] = []
-    for (_label, device_id, stream_id), span in sorted(
-        span_map.items(), key=lambda kv: (str(kv[0][0]), kv[0][1], kv[0][2])
-    ):
-        # Orphaned span: no op renders on this lane, so it would sit alone divorced from its
-        # kernels -- drop it instead.
+    for (external_id, device_id, stream_id), span in sorted(span_map.items()):
+        name = user_annotations.get(external_id)
+        if not isinstance(name, str):
+            continue
+        # Orphaned span: the capture stream's ops all moved to logical lanes, so it would sit
+        # alone on an empty lane divorced from its kernels -- drop it instead.
         if (device_id, stream_id) not in streams_with_display:
             continue
         start_us = max((span["start_ns"] - base_ns) / 1000.0 - 0.001, 0.0)
         dur_us = max((span["end_ns"] - span["start_ns"]) / 1000.0 + 0.002, 0.0)
-        args: dict[str, object] = {}
-        if span["external_id"] is not None:
-            args["External id"] = span["external_id"]
         gpu_user_events.append(
             {
                 "ph": "X",
                 "cat": "gpu_user_annotation",
-                "name": span["name"],
+                "name": name,
                 "pid": device_id,
                 "tid": _export_tid(stream_id),
                 "ts": start_us,
                 "dur": dur_us,
-                "args": args,
+                "args": {"External id": external_id},
             }
         )
 
@@ -1133,12 +1161,12 @@ _RENDER_STAGES = (
     ("gpu_memcpy", 2, "Memcpy", 0),
     ("gpu_memset", 3, "Memset", 0),
     # GPU-side user annotations (collective/phase ranges) on the stream lane; not a kernel
-    # (no launch), so they render as a range nesting over the kernels they span.
+    # (no launch), so they render as a range on the row above the kernels they span.
     ("gpu_annotation", 4, "Annotation", 0),
     # CUDA-graph event-record / host-callback nodes on their stream lane. Rendered as render
     # stages (not kernels: no launch) so they carry graph id/node/annotation and become
     # dependency-arrow endpoints, matching the JSON export. Point-ish spans from their device
-    # timestamps. Both are empty unless the CUDA_EVENT bridge / host-node collection is enabled.
+    # timestamps. Both are empty unless event-node spans / host-node collection is enabled.
     ("graph_event_node", 5, "EventRecord", 0),
     ("graph_host_node", 6, "HostNode", 0),
 )
@@ -1245,7 +1273,10 @@ def _gpu_panel_const_extra(gpu: np.ndarray) -> list[tuple[str, str]]:
 
 
 def _merge_annotation_metadata(
-    annotation: Any, metadata: Any, extra: dict[str, Any] | None = None
+    annotation: Any,
+    metadata: Any,
+    extra: dict[str, Any] | None = None,
+    excluded: tuple[str, ...] = (),
 ) -> str | None:
     """Merge a row's graph annotation(s) and collective-metadata blob into one JSON object whose
     top-level fields the native encoder spreads onto the render stage as extra_data -- the
@@ -1279,15 +1310,23 @@ def _merge_annotation_metadata(
                 merged[str(k)] = v
     if extra:
         merged.update(extra)
+    for key in excluded:
+        merged.pop(key, None)
     return json.dumps(merged) if merged else None
 
 
+def _csr_offsets(rows: list, /) -> np.ndarray:
+    offsets = np.fromiter(
+        chain((0,), map(len, rows)), dtype=np.int64, count=len(rows) + 1
+    )
+    np.cumsum(offsets, out=offsets)
+    return offsets
+
+
 def _lists_to_csr(lists: list, dtype) -> tuple:
-    """Flatten a list-of-lists into a CSR: an int32 offsets array (length n + 1) and a flat
+    """Flatten a list-of-lists into a CSR: an int64 offsets array (length n + 1) and a flat
     values array of ``dtype``; slice i is values[offsets[i]:offsets[i + 1]]."""
-    lengths = np.fromiter((len(x) for x in lists), dtype=np.int32, count=len(lists))
-    offsets = np.zeros(len(lists) + 1, dtype=np.int32)
-    np.cumsum(lengths, out=offsets[1:])
+    offsets = _csr_offsets(lists)
     flat = np.fromiter(
         (v for x in lists for v in x), dtype=dtype, count=int(offsets[-1])
     )
@@ -1375,7 +1414,7 @@ def _assign_render_event_ids(render_columns: dict, graph_deps: dict) -> tuple | 
             )
         wait_offsets, wait_ids = _lists_to_csr(wait_lists, np.uint64)
     else:
-        wait_offsets = np.zeros(n + 1, dtype=np.int32)
+        wait_offsets = np.zeros(n + 1, dtype=np.int64)
         wait_ids = np.empty(0, dtype=np.uint64)
     return event_id, corr_to_event_ids, wait_offsets, wait_ids
 
@@ -1400,6 +1439,10 @@ def _build_render_stages(
     (device/stream/correlation/channel/...) ride along as extra_data. Each event has its own
     duration -- no stack pairing -- so durations are exact (no nesting)."""
     ts_p, dur_p, gpu_p, stage_p, kname_p = [], [], [], [], []
+    copy_names: list = []
+    copy_extra: list = []
+    memcpy_rows: tuple[int, int] | None = None
+    row_offset = 0
     dim_p: dict[str, list] = {k: [] for k in _LAUNCH_DIMS}
     arg_p: dict[int, list] = {iid: [] for iid, _n, _g in _COMPUTE_ARGS}
     extra_p: dict[str, list] = {k: [] for k, _g, _s in _RENDER_EXTRA}
@@ -1443,6 +1486,32 @@ def _build_render_stages(
         # Per-event kernel name (only kernels have one) -> InternedComputeKernel + kernel_iid.
         nm = c.get("name")
         kname_p.append(nm if nm is not None else np.full(n, "", dtype=object))
+        copy_keys: tuple[str, ...] = ()
+        if _ks == "gpu_memcpy":
+            kind_cols = [
+                np.ascontiguousarray(
+                    z if c.get(column) is None else c[column], dtype=np.int64
+                )
+                for _key, column, _names in _MEMCPY_EXTRA
+            ]
+            if any(v.ndim != 1 or len(v) != n for v in kind_cols):
+                raise ValueError(
+                    "memory-copy kind columns must have one value per event"
+                )
+            copy_names.append(
+                (row_offset, _intern_memcpy_names(kind_cols, iid_of, name_table))
+            )
+            copy_keys = tuple(
+                key
+                for key, column, _names in _MEMCPY_EXTRA
+                if c.get(column) is not None
+            )
+            if c.get("bytes") is not None:
+                memcpy_rows = (row_offset, n)
+                copy_keys += ("memory bandwidth (GB/s)",)
+            for (key, column, value_names), values in zip(_MEMCPY_EXTRA, kind_cols):
+                if c.get(column) is not None:
+                    copy_extra.append((key, row_offset, values, value_names))
         for k in _LAUNCH_DIMS:
             dim_p[k].append(np.ascontiguousarray(c.get(k, z), dtype=np.int64))
         for iid, _n, getter in _COMPUTE_ARGS:
@@ -1471,49 +1540,37 @@ def _build_render_stages(
             addr_l = addr_c.tolist() if addr_c is not None else [None] * n
             blobs = []
             for a, m, f, ad in zip(al, ml, fl, addr_l):
-                host_extra: dict[str, str] = {}
+                event_extra: dict[str, str] = {}
                 if f:
-                    host_extra["host fn"] = f
+                    event_extra["host fn"] = f
                 if ad:
-                    host_extra["host fn addr"] = hex(ad)
-                blobs.append(_merge_annotation_metadata(a, m, host_extra or None))
+                    event_extra["host fn addr"] = hex(ad)
+                blobs.append(
+                    _merge_annotation_metadata(a, m, event_extra or None, copy_keys)
+                )
             meta_p.append(blobs)
+        row_offset += n
     if not ts_p:
         return None
     ts, dur, gpu = np.concatenate(ts_p), np.concatenate(dur_p), np.concatenate(gpu_p)
     stream, stage = np.concatenate(stream_p), np.concatenate(stage_p)
-    # Serialize overlapping kernel/memcpy/memset render stages per lane. A CUDA stream is
-    # serial, but CUPTI graph-replay timestamps overlap ~13%, which renders as messy multi-depth
-    # kernels instead of a clean depth-1 row beneath the spanning Annotation (which is the depth-0
-    # parent and must keep its full extent -- so it is excluded). Clamp each op's end to the next
-    # op's start on the same (gpu, stream) lane.
-    ann_iid = next(i for ks, i, _n, _c in _RENDER_STAGES if ks == "gpu_annotation")
-    end = ts + dur
-    sub = np.nonzero(stage != ann_iid)[0]
     # A lane is (gpu, stream), never a bare stream: the same stream id on two devices is two
-    # lanes. Shared by the clamp below and the stream-lane interning further down.
+    # lanes.
     lane = (gpu.astype(np.int64) << np.int64(32)) | (stream & 0xFFFFFFFF)
-    if len(sub):
-        order = sub[np.lexsort((ts[sub], lane[sub]))]
-        nxt_ts = np.empty(len(order), dtype=np.int64)
-        nxt_ts[:-1] = ts[order][1:]
-        nxt_ts[-1] = np.iinfo(np.int64).max
-        same = np.zeros(len(order), dtype=bool)
-        same[:-1] = lane[order][1:] == lane[order][:-1]
-        cap = np.where(same, nxt_ts, np.iinfo(np.int64).max)
-        end[order] = np.maximum(ts[order], np.minimum(end[order], cap))
-        dur = end - ts
     # One lane per (gpu, stream); lanes are split per gpu_id by Perfetto from
     # (gpu_id, stream_iid). Interning on the same (gpu, stream) key keeps each device's names
     # its own -- the iid table is global, so interning on the bare stream would let one device's
-    # resolver name ("DP") relabel another device's identically-numbered CUDA stream. The
-    # spanning annotation and its kernels share the lane and the viewer depth-nests them
-    # (annotation at depth 0, kernels at depth 1) once the kernels are clamped to not overlap
-    # each other. Perfetto sorts lanes lexicographically by name, so prefix every lane
-    # (resolver-named or "stream N") with a bracketed zero-padded lane id -> the lane order
-    # matches the chrome path's numeric lane-id order (otherwise "stream 7" sorts after
-    # "stream 26674", and resolver-named lanes like "DP" interleave alphabetically). The "["
-    # is a constant leading char, so the padded digits still decide the order.
+    # resolver name ("DP") relabel another device's identically-numbered CUDA stream.
+    # Durations are CUPTI's, unclamped. trace_processor puts a stage that overlaps another on
+    # its lane (the spanning annotation, PDL, graph-replay timestamps) on a spill track of the
+    # same track group, and the UI draws the group as one lane: the annotation on the top row,
+    # its kernels below, and each further level of overlap on one more row. No stage is dropped
+    # or cut short. Perfetto sorts lanes lexicographically by name, so
+    # prefix every lane (resolver-named or "stream N") with a bracketed zero-padded lane id ->
+    # the lane order matches the chrome path's numeric lane-id order (otherwise "stream 7"
+    # sorts after "stream 26674", and resolver-named lanes like "DP" interleave
+    # alphabetically). The "[" is a constant leading char, so the padded digits still decide
+    # the order.
     uniq, inv = np.unique(lane, return_inverse=True)
     uniq_dev, uniq_lane = (uniq >> 32).tolist(), (uniq & 0xFFFFFFFF).tolist()
     width = len(str(max(uniq_lane))) if len(uniq) else 1
@@ -1538,9 +1595,8 @@ def _build_render_stages(
     # native "GPU / Hardware Queues" view alone is wanted.
     context = np.ones(len(ts), dtype=np.uint64)
     # Per kernel: kernel_iid -> InternedComputeKernel (launch panel) and name_iid ->
-    # EventName (the timeline slice label). Both 0 for memcpy/memset (they fall back to
-    # the stage name). name_iid reuses the global interning so kernel names are shared
-    # with the track_event slices.
+    # EventName (the timeline slice label). Copies have an EventName without a
+    # compute kernel record. Memsets fall back to the stage name.
     kernel_iid = np.zeros(len(ts), dtype=np.uint64)
     name_iid = np.zeros(len(ts), dtype=np.uint64)
     name_to_iid: dict[str, int] = {}
@@ -1558,6 +1614,8 @@ def _build_render_stages(
             j = iid_of[name] = len(name_table)
             name_table.append(name)
         name_iid[i] = j + 1
+    for offset, ids in copy_names:
+        name_iid[offset : offset + len(ids)] = ids
     stage_cols = (
         ts,
         dur,
@@ -1576,7 +1634,7 @@ def _build_render_stages(
     ]
     launch = (*dims, kernel_iid, launch_args)
     arg_names = [(iid, name) for iid, name, _g in _COMPUTE_ARGS]
-    # CSR of the per-row spread blobs (offsets int32 length n+1 + concatenated bytes;
+    # CSR of the per-row spread blobs (offsets int64 length n+1 + concatenated bytes;
     # empty slice = nothing to spread), mirroring the CPU json_anno column. The native encoder
     # spreads each blob's top-level fields onto the render stage as extra_data.
     meta_l = [b for sub in meta_p for b in sub]
@@ -1584,11 +1642,7 @@ def _build_render_stages(
         b"" if b is None else (b if isinstance(b, bytes) else b.encode())
         for b in meta_l
     ]
-    meta_offsets = np.zeros(len(meta_enc) + 1, dtype=np.int32)
-    np.cumsum(
-        np.fromiter((len(b) for b in meta_enc), dtype=np.int32, count=len(meta_enc)),
-        out=meta_offsets[1:],
-    )
+    meta_offsets = _csr_offsets(meta_enc)
     return (
         specs,
         [
@@ -1600,6 +1654,8 @@ def _build_render_stages(
         (compute_kernels, arg_names),
         _gpu_panel_const_extra(gpu),
         (meta_offsets, b"".join(meta_enc)),
+        copy_extra,
+        memcpy_rows,
     )
 
 
@@ -1886,8 +1942,7 @@ def _gpu_annotation_render_column(
 ) -> dict[str, Any] | None:
     """Synthetic ``gpu_annotation`` render-stage column for the pftrace GPU stream lanes,
     built from the columnar window via the same synthesizer as the chrome gpu_user_annotation
-    events -- so it lands on the lane the kernels render on, the logical lane for a reassigned
-    graphed op and the capture stream otherwise.
+    events -- so it lands on the kernels' capture stream, never a reassigned logical lane.
     None when there are no GPU annotations. Kineto emits no gpu_user_annotation in
     cuspy mode, so cpu_data cannot be the source (the chrome path synthesizes them too)."""
     gua = _gpu_user_annotation_events(trace_window, base_ns=base_ns)
@@ -1912,6 +1967,7 @@ def _window_to_pftrace(
     base_ns: int,
     output_path: str,
     compression_level: int = 1,
+    trace_name: str | None = None,
 ) -> None:
     """Encode Cuspy's columnar window straight to a Perfetto-native trace (.pftrace),
     concatenated with the Kineto CPU events -- NO chrome-dict materialization. Full parity with
@@ -2002,9 +2058,7 @@ def _window_to_pftrace(
             b"" if b is None else (b if isinstance(b, bytes) else b.encode())
             for b in blobs
         ]
-        lengths = np.fromiter((len(b) for b in enc), dtype=np.int32, count=len(enc))
-        offsets = np.zeros(len(enc) + 1, dtype=np.int32)
-        np.cumsum(lengths, out=offsets[1:])
+        offsets = _csr_offsets(enc)
         return (offsets, b"".join(enc))
 
     def add_group(
@@ -2138,11 +2192,10 @@ def _window_to_pftrace(
     # called later with these.
     graph_deps = {int(k): v for k, v in (trace_window.get("graph_deps") or {}).items()}
     # GPU-side user annotations (gpu_user_annotation): a synthetic "Annotation" render stage on
-    # the lane the kernels render on -- the logical lane for a reassigned graphed op, else the
-    # capture stream (matching the chrome path). Added to render_columns before event-id
-    # assignment so the annotation rows share the render-stage row order. Synthesized from the
-    # columnar window (kineto emits no gpu_user_annotation in Cuspy mode; the chrome path
-    # builds them the same way).
+    # the kernels' capture-stream lane -- never a reassigned logical lane (matching the chrome
+    # path). Added to render_columns before event-id assignment so the annotation rows share the
+    # render-stage row order. Synthesized from the columnar window (kineto emits no
+    # gpu_user_annotation in Cuspy mode; the chrome path builds them the same way).
     render_columns = columns
     ann_col = _gpu_annotation_render_column(trace_window, base_ns)
     if ann_col is not None:
@@ -2392,6 +2445,14 @@ def _window_to_pftrace(
         render,
         counters,
         compression_level,
+        # The chrome export's top-level fields (distributedInfo, deviceProperties, ...). The
+        # input's own traceName is its file path; the export's traceName is set as chrome does.
+        [
+            (key, json.dumps(value))
+            for key, value in cpu_data.items()
+            if key not in ("traceEvents", "traceName")
+        ]
+        + [("traceName", json.dumps(trace_name or output_path))],
     )
     with open(output_path, "wb") as f:
         f.write(out)
@@ -2417,7 +2478,12 @@ def merge_trace_window_into_chrome_trace(
     # chrome event dicts entirely -- that build dominates the JSON path).
     if ".pftrace" in output_path:
         _window_to_pftrace(
-            data, trace_window, base_ns, output_path, pftrace_compression_level
+            data,
+            trace_window,
+            base_ns,
+            output_path,
+            pftrace_compression_level,
+            trace_name,
         )
         return
     original_events = list(data.get("traceEvents", []))
@@ -2541,11 +2607,7 @@ def merge_trace_window_into_chrome_trace(
         payload = _orjson.dumps(data)
     else:
         payload = json.dumps(data, separators=(",", ":")).encode()
-    # Encode once and write the whole buffer, gzipped when the path ends .gz (compresslevel=1
-    # favors throughput over size).
-    if output_path.endswith(".gz"):
-        with gzip.open(output_path, "wb", compresslevel=1) as f:
-            f.write(payload)
-    else:
-        with open(output_path, "wb") as f:
-            f.write(payload)
+    # Compression level 1 favors throughput over file size.
+    trace_file_opener = _get_trace_file_opener(output_path, compresslevel=1)
+    with trace_file_opener(output_path, "wb") as f:
+        f.write(payload)

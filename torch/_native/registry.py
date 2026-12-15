@@ -2,7 +2,8 @@ import logging
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import ParamSpec, TypeVar
+from functools import cache
+from typing import Any, ParamSpec, TypeVar
 
 import torch.library
 
@@ -24,6 +25,7 @@ R = TypeVar("R")
 
 _OpCondFn = Callable[P, bool]
 _OpImplFn = Callable[P, R]
+_OpRuntimeInitFn = Callable[[], bool]
 
 
 def _unconditional_is_masked() -> bool:
@@ -70,6 +72,7 @@ class _OverrideNode:
     node_id: str
     unconditional_override: bool = False
     active: bool = True
+    try_initialize_runtime: _OpRuntimeInitFn | None = None
 
 
 # (op_symbol, dispatch_key, graph) -> graph. The namespace is deliberately not
@@ -183,7 +186,7 @@ _filter_state: _FilterState = _FilterState()
 _libs: dict[tuple[str, str], torch.library.Library] = {}
 
 # Decomposition-style routers for the compile / export path, keyed by the
-# overridden op's OpOverload. Built in `_register_overrides_from_graph`
+# overridden op's OpOverload and dispatch key. Built in `_register_overrides_from_graph`
 # alongside the eager `Library.impl` routers.
 #
 # This dict is *not* written into any global compile/export decomp table (in
@@ -203,7 +206,52 @@ _libs: dict[tuple[str, str], torch.library.Library] = {}
 #
 # Keeping the table registry-local means `import torch._native` stays cheap
 # and consumers control exactly when and where overrides take effect.
-_native_decomp_overrides: dict[object, Callable] = {}
+_native_decomp_overrides: dict[tuple[object, str], Callable] = {}
+
+
+class _DispatchKeyRouter:
+    """Select a compile router without losing another backend's registration."""
+
+    def __init__(self, routers: dict[str, Callable]) -> None:
+        self.routers: dict[torch._C.DispatchKey, Callable] = {
+            getattr(torch._C.DispatchKey, key): router
+            for key, router in routers.items()
+        }
+        self.keys: torch._C.DispatchKeySet = torch._C._dispatch_keyset_full_after(
+            torch._C.DispatchKey.BackendSelect
+        ).remove(torch._C.DispatchKey.PythonDispatcher)
+        for key in self.routers:
+            self.keys = self.keys.add(key)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        keys = torch._C.DispatchKeySet(torch._C.DispatchKey.Undefined)
+        has_tensors = False
+
+        def include(value: Any) -> None:
+            nonlocal keys, has_tensors
+            if isinstance(value, torch.Tensor):
+                keys = keys | torch._C._dispatch_keys(value)
+                has_tensors = True
+            elif isinstance(value, (tuple, list)):
+                for item in value:
+                    include(item)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    include(item)
+
+        include(args)
+        include(kwargs)
+        if has_tensors:
+            keys = keys | torch._C._dispatch_tls_local_include_set()
+            keys = keys - torch._C._dispatch_tls_local_exclude_set()
+            key = (keys & self.keys).highestPriorityTypeId()
+            router = self.routers.get(key)
+            return NotImplemented if router is None else router(*args, **kwargs)
+        for key in sorted(self.routers, key=lambda key: key.value, reverse=True):
+            result = self.routers[key](*args, **kwargs)
+            if result is not NotImplemented:
+                return result
+        return NotImplemented
 
 
 # Re-entrancy guard for the Dynamo shortcut in `eager_router` (see the
@@ -212,8 +260,8 @@ _native_decomp_overrides: dict[object, Callable] = {}
 _router_active = threading.local()
 
 
-def _has_cow_tensor(*args, **kwargs) -> bool:
-    def is_cow_tensor(arg) -> bool:
+def _has_cow_tensor(*args: Any, **kwargs: Any) -> bool:
+    def is_cow_tensor(arg: Any) -> bool:
         if isinstance(arg, torch.Tensor):
             return torch._C._is_cow_tensor(arg)  # pyrefly: ignore[missing-attribute]
         if isinstance(arg, (list, tuple)):
@@ -425,6 +473,176 @@ def _schema_tail(lib_symbol: str, op_symbol: str) -> str:
     _, rest = s.split("::", 1)
     _, args = rest.split("(", 1)
     return f"({args}"
+
+
+def _same_dtype_kind(a: torch.dtype, b: torch.dtype) -> bool:
+    def kind(d: torch.dtype) -> int:
+        if d == torch.bool:
+            return 0
+        if d.is_complex:
+            return 3
+        return 2 if d.is_floating_point else 1
+
+    return kind(a) == kind(b)
+
+
+_ScalarResult = TypeVar("_ScalarResult")
+
+
+def _cast_to_weak_dtype(
+    out: _ScalarResult, cast_dtype: torch.dtype | None
+) -> _ScalarResult | torch.Tensor:
+    r"""Restore weak promotion without changing the output's numeric kind."""
+    if (
+        cast_dtype is not None
+        and isinstance(out, torch.Tensor)
+        and out.dtype != cast_dtype
+        and _same_dtype_kind(out.dtype, cast_dtype)
+    ):
+        return out.to(cast_dtype)
+    return out
+
+
+# Cache dtype compatibility to avoid repeated tensor allocations.
+@cache
+def _promotes_with(a: torch.dtype, b: torch.dtype) -> bool:
+    try:
+        torch.result_type(torch.empty((), dtype=a), torch.empty((), dtype=b))
+    except RuntimeError:
+        return False
+    return True
+
+
+_NATURAL_SCALAR_DTYPE: dict[type, torch.dtype] = {
+    bool: torch.bool,
+    int: torch.int64,
+    float: torch.float64,
+    complex: torch.complex128,
+}
+
+
+def _weak_wrap(
+    num: bool | int | float | complex,
+    tensor_dtypes: list[torch.dtype],
+    cast_dtype: torch.dtype,
+    compute_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    r"""Preserve scalar values, using an explicit floating computation dtype when needed."""
+    dtype = _NATURAL_SCALAR_DTYPE[type(num)]
+    if isinstance(num, int) and num > 2**63 - 1:
+        dtype = torch.uint64
+    if compute_dtype is not None and isinstance(num, (float, complex)):
+        if _same_dtype_kind(dtype, compute_dtype):
+            dtype = compute_dtype
+    nat = torch.as_tensor(num, dtype=dtype, device="cpu")
+    if all(_promotes_with(nat.dtype, dt) for dt in tensor_dtypes):
+        return nat
+    narrowed = nat.to(cast_dtype)
+    return narrowed if narrowed.to(nat.dtype).equal(nat) else nat
+
+
+_WEAK_SCALAR_OPS: frozenset[str] = frozenset(
+    f"aten::{name}"
+    for name in [
+        "add",
+        "sub",
+        "rsub",
+        "mul",
+        "div",
+        "remainder",
+        "fmod",
+        "pow",
+        "maximum",
+        "minimum",
+        "fmax",
+        "fmin",
+        "clamp_min",
+        "clamp_max",
+        "atan2",
+        "copysign",
+        "hypot",
+        "logaddexp",
+        "xlogy",
+        "eq",
+        "ne",
+        "gt",
+        "ge",
+        "lt",
+        "le",
+        "bitwise_and",
+        "bitwise_or",
+        "bitwise_xor",
+        "bitwise_left_shift",
+        "bitwise_right_shift",
+        "logical_and",
+        "logical_or",
+        "logical_xor",
+    ]
+)
+_CoercedScalars = tuple[tuple[Any, ...], torch.dtype | None] | None
+
+
+def _scalar_arg_coercer(
+    overload: "torch._ops.OpOverload | None",
+) -> Callable[[tuple[Any, ...]], _CoercedScalars] | None:
+    r"""Wrap known pointwise scalars; unknown promotion policies require native dispatch."""
+    if overload is None:
+        return None
+    tensor_slots = [
+        i
+        for i, a in enumerate(overload._schema.arguments)
+        if str(a.type) in ("Tensor", "Tensor?")
+    ]
+    if not tensor_slots:
+        return None
+    weak_scalars = overload._schema.name.removesuffix("_") in _WEAK_SCALAR_OPS
+    is_division = overload._schema.name in ("aten::div", "aten::div_")
+    from torch._prims_common import (
+        elementwise_dtypes,
+        ELEMENTWISE_TYPE_PROMOTION_KIND,
+        get_computation_dtype,
+    )
+
+    def coerce(args: tuple[Any, ...]) -> _CoercedScalars:
+        scalar_slots = [
+            i
+            for i in tensor_slots
+            if i < len(args) and isinstance(args[i], (bool, int, float, complex))
+        ]
+        if not scalar_slots:
+            return args, None
+        if not weak_scalars or all(
+            not isinstance(arg, torch.Tensor) or arg.dim() == 0 for arg in args
+        ):
+            return None
+        operands = [
+            a for a in args if isinstance(a, (torch.Tensor, bool, int, float, complex))
+        ]
+        _, cast_dtype = elementwise_dtypes(
+            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        tensor_dtypes = [a.dtype for a in operands if isinstance(a, torch.Tensor)]
+        compute_dtype = None if is_division else get_computation_dtype(cast_dtype)
+        if compute_dtype is not None and compute_dtype != cast_dtype:
+            if cast_dtype not in tensor_dtypes:
+                return None
+        out = list(args)
+        for i in scalar_slots:
+            out[i] = _weak_wrap(args[i], tensor_dtypes, cast_dtype, compute_dtype)
+        if compute_dtype is None:
+            _, wrapped_dtype = elementwise_dtypes(
+                *(
+                    a
+                    for a in out
+                    if isinstance(a, (torch.Tensor, bool, int, float, complex))
+                ),
+                type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+            )
+            if wrapped_dtype != cast_dtype:
+                return None
+        return tuple(out), cast_dtype
+
+    return coerce
 
 
 def _define_native_op_once(name: str, lib_symbol: str, op_symbol: str) -> None:
@@ -682,6 +900,7 @@ def register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
+    try_initialize_runtime: _OpRuntimeInitFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None:
@@ -702,6 +921,9 @@ def register_op_override(
         cond: Predicate choosing whether `impl` applies to a given call. May
             be None if `unconditional_override=True`.
         impl: Implementation function for the override
+        try_initialize_runtime: Optional initialization hook run after `cond`
+            matches and immediately before `impl`. A false result continues
+            routing; the hook is not run during compile/export routing.
         allow_multiple_override: Allow overriding an existing override
         unconditional_override: This impl IS the op's implementation, not a
             faster route to the same answer. It doesn't have a fallback and
@@ -716,7 +938,8 @@ def register_op_override(
         ValueError: If lib_symbol is not in _ALLOWED_LIB_SYMBOLS, if
             dispatch_key is in _DISALLOWED_DISPATCH_KEYS (Meta /
             CompositeImplicitAutograd / CompositeExplicitAutograd), or if cond
-            is None without unconditional_override=True.
+            is None without unconditional_override=True, or if
+            try_initialize_runtime is provided with unconditional_override=True.
     """
     if lib_symbol not in _ALLOWED_LIB_SYMBOLS:
         raise ValueError(
@@ -731,6 +954,11 @@ def register_op_override(
             f"installed at a backend key (e.g. CPU, CUDA, XPU); the router's fake "
             f"kernel redispatches to the overridden op and would recurse "
             f"otherwise."
+        )
+
+    if unconditional_override and try_initialize_runtime is not None:
+        raise ValueError(
+            "try_initialize_runtime cannot be provided with unconditional_override=True"
         )
 
     if cond is None:
@@ -759,6 +987,7 @@ def register_op_override(
             dispatch_key=dispatch_key,
             cond_fn=cond,
             impl_fn=impl,
+            try_initialize_runtime=try_initialize_runtime,
             unconditional_override=unconditional_override,
             node_id=node_id,
         )
@@ -954,7 +1183,12 @@ def native_decomp_table(
 
         table = dict(default_decompositions())
     # Merge overrides last so they win on conflicts.
-    table.update(_native_decomp_overrides)
+    routers: dict[object, dict[str, Callable]] = {}
+    for (overload, key), router in _native_decomp_overrides.items():
+        routers.setdefault(overload, {})[key] = router
+    table.update(
+        {overload: _DispatchKeyRouter(routes) for overload, routes in routers.items()}
+    )
     return table
 
 
@@ -966,19 +1200,10 @@ def _register_overrides_from_graph(
     *,
     filter_state: _FilterState | None = None,
 ) -> None:
-    """
-    Register all overrides in a single graph.
-
-    Args:
-        lib_symbol: The namespace of the overridden op
-        op_symbol: The operation symbol
-        dispatch_key: The dispatch key
-        graph: List of override nodes to register
-        filter_state: Optional filter state for conditional registration
-    """
+    r"""Install enabled override nodes for one namespace, operator and backend graph."""
     lib = _get_or_create_library(dispatch_key)
 
-    cond_impl: list[tuple[_OpCondFn, str]] = []
+    cond_impl: list[tuple[_OpCondFn, str, _OpRuntimeInitFn | None]] = []
 
     # node.node_id is minted once at `register_op_override` time and is
     # stable across reorder / deregister / reenable -- never regenerate it
@@ -990,67 +1215,50 @@ def _register_overrides_from_graph(
 
         if enable:
             _register_node_impl(lib, node, dispatch_key)
-            cond_impl.append((node.cond_fn, node.node_id))
+            cond_impl.append((node.cond_fn, node.node_id, node.try_initialize_runtime))
             node.active = True
         else:
             node.active = False
 
     overload = _resolve_overload(lib_symbol, op_symbol)
 
-    # Tear down any existing override so either (a) the op cleanly reverts to
-    # its original kernel (empty cond_impl), or (b) the subsequent `get_kernel`
-    # call returns that kernel rather than a stale previously-installed
-    # router.
+    # Remove stale routers before capturing the original backend kernel.
     _destroy_override(lib_symbol, op_symbol, dispatch_key)
 
     # If no active conds remain for this (op, key), leave the native op
     # behavior intact and drop any decomp table entry.
     if not cond_impl:
         if overload is not None:
-            _native_decomp_overrides.pop(overload, None)
+            _native_decomp_overrides.pop((overload, dispatch_key), None)
         return
 
-    # Capture the prior kernel at this (op, dispatch_key) *before* we install
-    # our override. The fallback path calls it via `call_boxed`, which
-    # re-enters the dispatcher with the original kernel handle -- bypassing
-    # our just-registered router and avoiding the recursion that would
-    # otherwise appear in aten's backward formulas (e.g. bmm's backward
-    # calls bmm, which would route back to us).
-    #
-    # An op missing from the dispatcher has already failed by this point:
-    # `_register_node_impl` above needs its schema. That is what a namespace
-    # whose defining module was never imported trips on.
+    # Capture the backend handle so fallback calls bypass this router.
     fallback_kernel = torch.library.get_kernel(
         f"{lib_symbol}::{op_symbol}", dispatch_key
     )
+    # Candidate overrides receive ordinary CPU tensors for Python scalar inputs.
+    _coerce_scalars = _scalar_arg_coercer(overload)
 
-    # Build the router closures. Both share a first-match-wins loop over
-    # `cond_impl`; they differ only in
-    #   (a) whether cond exceptions fail loudly or silently, and
-    #   (b) what to do when no cond matches.
-    #
-    # Eager routers run on real tensors where cond exceptions indicate a
-    # genuine bug; missing a match falls back to the captured native kernel.
-    #
-    # Compile/export routers run under FakeTensor where some predicates are
-    # undefined (e.g. _is_cow_tensor), so we swallow cond exceptions and
-    # treat them as non-matches. On no-match we return NotImplemented so
-    # Inductor reuses the default lowering rather than recursing.
-    _NO_MATCH = object()  # sentinel; impl return values of None would be valid outputs
+    # Eager routing propagates predicate errors and initializes matching runtimes.
+    # Compile routing skips predicate errors and eager runtime initialization.
+    _NO_MATCH = object()  # None can be a valid kernel result.
 
-    # Calls served by an AOT kernel embedded in the aten implementation must decline
-    # the JIT route, because the router's no-match fallback lands in that kernel.
-    # Checked here, once per call, rather than per cond; applies to unconditional
-    # overrides too. None when the op has no AOT declaration, so those pay nothing.
+    # Decline JIT when the captured backend kernel can serve native AOT.
     from . import aot_manifest
 
     coverage = aot_manifest.get_coverage(op_symbol, dispatch_key)
 
-    def _dispatch(args, kwargs, swallow_cond_exceptions: bool):
+    def _dispatch(
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        swallow_cond_exceptions: bool,
+        initialize_runtime: bool,
+    ) -> Any:
         # covers() degrades exceptions to "uncovered", so this is safe on FakeTensors.
-        if coverage is not None and coverage.covers(args, kwargs):
+        if coverage is not None and coverage.covers(args, kwargs, op_symbol=op_symbol):
             return _NO_MATCH
-        for cond, impl_name in cond_impl:
+        for cond, impl_name, try_initialize_runtime in cond_impl:
             try:
                 matched = cond(*args, **kwargs)
             except Exception:
@@ -1058,42 +1266,25 @@ def _register_overrides_from_graph(
                     raise
                 continue
             if matched:
-                return getattr(torch.ops._native, impl_name)(*args, **kwargs)
+                if (
+                    initialize_runtime
+                    and try_initialize_runtime is not None
+                    and not try_initialize_runtime()
+                ):
+                    continue
+                native_impl = getattr(torch.ops._native, impl_name)
+                return native_impl(*args, **kwargs)
         return _NO_MATCH
 
     def eager_router(
-        keyset, *args, _fallback=fallback_kernel, _orig_overload=overload, **kwargs
-    ):
-        """Boxed eager kernel: divert to the original op while Dynamo traces,
-        else dispatch.
-
-        The shortcut is only safe while Dynamo is actively tracing this
-        Python router. The broader compile-session flag can be true when this
-        router executes eagerly; redispatching to the original op there would
-        re-enter us.
-
-        `is_dynamo_compiling()` cannot tell those apart on its own: it is not a
-        runtime flag but `return False`, which Dynamo folds to a True constant
-        at trace time (tracing_state_functions in _dynamo/variables/torch.py).
-        A frame carrying that folded constant can still execute eagerly -- then
-        `_orig_overload(...)` re-enters the dispatcher from the top, lands back
-        in this router, and recurses until RecursionError. Reproduced by OpInfo
-        test_out_warning_scatter_add under PYTORCH_TEST_WITH_INDUCTOR once a
-        native override is installed for the op.
-
-        `_router_active` breaks that cycle: the outer call takes the shortcut
-        (so real tracing still records the plain original op and avoids the
-        graph breaks of #186354), and a re-entrant call falls through to normal
-        eager dispatch below. Deliberately narrow -- the trace-time behavior the
-        flag exists for is unchanged, since under tracing the overload call does
-        not come back here.
-
-        COW state is guarded by Dynamo's _is_cow_tensor handler but is not
-        modeled in the compiled graph. If a COW input reaches this router, keep
-        the existing eager path so COW-preserving fallback semantics are
-        maintained instead of compiling through the original op and
-        materializing it.
-        """
+        keyset: "torch._C.DispatchKeySet",
+        *args: Any,
+        _fallback: "torch._C._SafeKernelFunction" = fallback_kernel,
+        _orig_overload: "torch._ops.OpOverload | None" = overload,
+        **kwargs: Any,
+    ) -> Any:
+        r"""Redispatch to ATen while Dynamo traces; otherwise select an eager override.
+        Preserve COW inputs and bypass the shortcut on re-entrant calls."""
         if (
             torch.compiler.is_dynamo_compiling()
             and _orig_overload is not None
@@ -1106,26 +1297,55 @@ def _register_overrides_from_graph(
             finally:
                 _router_active.on = False
 
-        result = _dispatch(args, kwargs, swallow_cond_exceptions=False)
+        # Box Tensor-slot numbers while retaining weak result promotion.
+        original_args = args
+        cast_dtype = None
+        if _coerce_scalars is not None:
+            coerced = _coerce_scalars(args)
+            if coerced is None:
+                return _fallback._call_boxed_from_python_kernel(
+                    keyset, *original_args, **kwargs
+                )
+            args, cast_dtype = coerced
+        result = _dispatch(
+            args,
+            kwargs,
+            swallow_cond_exceptions=False,
+            initialize_runtime=True,
+        )
         if result is _NO_MATCH:
-            return _fallback.call_boxed(keyset, *args, **kwargs)
-        return result
+            return _fallback._call_boxed_from_python_kernel(
+                keyset, *original_args, **kwargs
+            )
+        if _orig_overload is not None and _orig_overload._schema.is_mutable:
+            return result
+        return _cast_to_weak_dtype(result, cast_dtype)
 
-    def compile_router(*args, **kwargs):
-        result = _dispatch(args, kwargs, swallow_cond_exceptions=True)
+    def compile_router(*args: Any, **kwargs: Any) -> Any:
+        cast_dtype = None
+        if _coerce_scalars is not None:
+            coerced = _coerce_scalars(args)
+            if coerced is None:
+                return NotImplemented
+            args, cast_dtype = coerced
+        result = _dispatch(
+            args,
+            kwargs,
+            swallow_cond_exceptions=True,
+            initialize_runtime=False,
+        )
         if result is _NO_MATCH:
             return NotImplemented
-        return result
+        if overload is not None and overload._schema.is_mutable:
+            return result
+        return _cast_to_weak_dtype(result, cast_dtype)
 
     # Eager path: install a fresh override for this (lib, op, key).
     _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
 
-    # Compile / export path: record the router in our own decomp table.
-    # Callers opt in via `native_decomp_table()` -- we deliberately do NOT
-    # write into torch._inductor.decomposition.decompositions (see the
-    # comment on `_native_decomp_overrides` for why).
+    # Only callers using native_decomp_table() opt into this compile router.
     if overload is not None:
-        _native_decomp_overrides[overload] = compile_router
+        _native_decomp_overrides[(overload, dispatch_key)] = compile_router
 
 
 def _register_all_overrides() -> None:

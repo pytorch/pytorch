@@ -13,7 +13,12 @@ from torch.utils._ordered_set import OrderedSet
 
 from . import config
 from .ir import MultiOutputLayout, NoneLayout
-from .utils import get_dtype_size, is_nonfreeable_buffers
+from .utils import (
+    contains_collective,
+    contains_wait,
+    get_dtype_size,
+    is_nonfreeable_buffers,
+)
 from .virtualized import V
 
 
@@ -93,6 +98,13 @@ def get_freeable_input_buf(
     """
     Create and keep track of all input buffers that can be freed during the program
 
+    This is a naming-based ownership estimate.
+    Assumptions:
+    Inputs that ``is_nonfreeable_buffers`` are treated as persistent
+    Inputs read only through fake WeakDeps are never freed by Inductor, so they are
+    treated as persistent too.
+    All other graph inputs are assumed freeable after their last use.
+
     Returns:
         A dictionary containing all freeable input buffers, keyed by their names.
     """
@@ -117,13 +129,13 @@ def get_freeable_input_buf(
                     # All deps contribute to ordering, but fake weak deps do not contribute to
                     # memory liveness
                     dep_name_to_succ_nodes_for_ordering[dep.name].add(node)
-                    dep_name_to_size[dep.name] = _dep_size_hint(dep)
                     if not (isinstance(dep, WeakDep) and dep.is_fake):
                         dep_name_to_succ_nodes[dep.name].add(node)
+                        dep_name_to_size[dep.name] = _dep_size_hint(dep)
 
     # create FreeableInputBuffer objects and add them to the returned dictionary
     name_to_freeable_input_buf: dict[str, FreeableInputBuffer] = dict()
-    for dep_name in dep_name_to_succ_nodes_for_ordering:
+    for dep_name in dep_name_to_succ_nodes:
         name_to_freeable_input_buf[dep_name] = FreeableInputBuffer(
             dep_name,
             MemoryPlanningInfoForBuffer(
@@ -521,6 +533,27 @@ def estimate_region_peak_memory(
     `cur_memory` (live bytes at the window boundary) and returns
     the maximum live bytes.
     """
+    peak, _, _ = estimate_region_memory(
+        nodes_in_window,
+        region_start=region_start,
+        region_end=region_end,
+        step_of=step_of,
+        graph_outputs=graph_outputs,
+        cur_memory=cur_memory,
+    )
+    return peak
+
+
+def estimate_region_memory(
+    nodes_in_window: Iterable[BaseSchedulerNode],
+    *,
+    region_start: int,
+    region_end: int,
+    step_of: Callable[[BaseSchedulerNode], int],
+    graph_outputs: OrderedSet[str],
+    cur_memory: int = 0,
+) -> tuple[int, list[int], list[int]]:
+    """Estimate the peak and live memory around each step in a schedule region."""
     R = region_end - region_start + 1
     region = [SNodeMemory(0, 0) for _ in range(R)]
 
@@ -552,12 +585,16 @@ def estimate_region_peak_memory(
 
     cur = cur_memory
     peak = cur
-    for af in region:
+    live_before = [0] * (R + 1)
+    live_after = [0] * R
+    for i, af in enumerate(region):
+        live_before[i] = cur
         cur += af.size_alloc
-        if cur > peak:
-            peak = cur
+        live_after[i] = cur
+        peak = max(peak, cur)
         cur -= af.size_free
-    return peak
+    live_before[R] = cur
+    return peak, live_before, live_after
 
 
 @dataclasses.dataclass
@@ -1013,6 +1050,10 @@ def prepare_planning_info(
     return estimated_peak_memory, name_to_freeable_input_buf
 
 
+def comm_order(nodes: list[BaseSchedulerNode]) -> list[str]:
+    return [n.get_name() for n in nodes if contains_collective(n) or contains_wait(n)]
+
+
 def reorder_for_peak_memory(
     nodes: list[BaseSchedulerNode],
     name_to_buf: dict[str, SchedulerBuffer],
@@ -1079,6 +1120,11 @@ def reorder_for_peak_memory(
                 raise AssertionError(
                     f"expected order length {len(nodes)}, got {len(order)}"
                 )
+            if config.reorder_for_peak_memory_preserve_collective_order and comm_order(
+                order
+            ) != comm_order(nodes):
+                torch_log.info("%s rejected: changes collective order", method.__name__)
+                continue
             peak_memory, _ = estimate_peak_memory(
                 order, name_to_freeable_input_buf, graph_outputs
             )

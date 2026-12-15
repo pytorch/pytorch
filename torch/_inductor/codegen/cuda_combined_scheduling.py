@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 
     from torch.utils._ordered_set import OrderedSet
 
-    from .common import BackendFeature
+    from .common import BackendFeature, Kernel
+    from .multi_kernel import MultiKernelBase
 
     _IntLike: TypeAlias = int | Expr
 
@@ -181,6 +182,13 @@ class CUDACombinedScheduling(BaseScheduling):
             )
         return False
 
+    def can_fuse_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        return self._triton_scheduling.can_fuse_template_reduction_epilogue(
+            node1, node2
+        )
+
     def get_fusion_pair_priority(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> int:
@@ -258,7 +266,9 @@ class CUDACombinedScheduling(BaseScheduling):
     def codegen_staged_reduction(self, node):
         return self._triton_scheduling.codegen_staged_reduction(node)
 
-    def codegen_node(self, node: FusedSchedulerNode | SchedulerNode) -> None:
+    def codegen_node(
+        self, node: FusedSchedulerNode | SchedulerNode
+    ) -> Kernel[Any] | MultiKernelBase | None:
         return self._triton_scheduling.codegen_node(node)
 
     def codegen_sync(self) -> None:
@@ -292,10 +302,9 @@ class CUDACombinedScheduling(BaseScheduling):
             preserve_rng_state(),
             device_interface.device(V.graph.get_current_device_or_throw()),
         ):
-            args = module.get_args()
-            call = module.call
-
             try:
+                args = module.get_args()
+                call = module.call
                 call(args)
             except Exception as e:
                 fusion_log.warning(

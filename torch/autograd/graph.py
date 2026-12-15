@@ -359,6 +359,15 @@ class saved_tensors_hooks:
         To avoid reference cycle, the return value of ``pack_hook`` cannot hold a
         reference to the input tensor. For example, use `lambda x: x.detach()`
         instead of `lambda x: x` as the pack hook.
+
+    .. note ::
+        The order in which ``unpack_hook`` calls are made during the backward
+        pass is not specified. It follows the autograd engine's execution
+        order, which is not, in general, the reverse of the order in which
+        ``pack_hook`` was called during the forward pass, and it can differ
+        between graphs, workloads, and releases. Hooks that reconstruct
+        tensors from shared state must therefore not rely on being invoked in
+        reverse packing order.
     """
 
     def __init__(
@@ -581,7 +590,8 @@ def region_activation_memory_budget(
     activations to save versus recompute in the backward pass to stay under a
     memory budget. ``budget`` is a ratio in ``[0, 1]``: ``0.0`` corresponds to
     the activation memory from applying activation checkpointing to the full
-    region, and ``1.0`` corresponds to the activation memory from the default
+    region, except that reads of inputs the forward mutates are still saved,
+    and ``1.0`` corresponds to the activation memory from the default
     runtime-optimized strategy. So ``0.4`` would result in a strategy that saves
     40% of the activations compared to the default strategy. It solves a 0-1
     knapsack to find the minimum recompute necessary to stay below the budget.

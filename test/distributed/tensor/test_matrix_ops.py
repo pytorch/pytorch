@@ -30,7 +30,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_cuda import (
     _get_torch_cuda_version,
     PLATFORM_SUPPORTS_FP8,
-    SM90OrLater,
+    PLATFORM_SUPPORTS_GROUPED_GEMM,
 )
 from torch.testing._internal.common_device_type import E4M3_MAX_POS, e4m3_type
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -39,11 +39,12 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfRocm,
-    TEST_WITH_ROCM,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
-    DTensorTestBase,
+    DTensorContinuousTestBase,
+    LocalDTensorContinuousTestBase,
+    NUM_DEVICES,
     skip_unless_torch_gpu,
     with_comms,
 )
@@ -66,7 +67,9 @@ def scale_for_fp8(
     return t_fp8.flatten(end_dim=1).flatten(start_dim=-2), scale.view(scale_shape)
 
 
-class DistMatrixOpsTest(DTensorTestBase):
+class DistMatrixOpsTest(DTensorContinuousTestBase):
+    world_size = NUM_DEVICES
+
     @with_comms
     def test_addmm(self):
         """
@@ -215,6 +218,73 @@ class DistMatrixOpsTest(DTensorTestBase):
         dist_res = torch.addmm(inp, mat1, mat2)
         local_res = torch.addmm(input_tensor, tensor_to_shard, tensor_to_replicate)
         self.assertEqual(dist_res.full_tensor(), local_res)
+
+    @with_comms
+    def test_addmv_addr_zero_beta(self):
+        # With beta=0 the decompositions never read `self`, but the kernels still
+        # require it to broadcast to the local result.
+        mesh = self.build_device_mesh()
+        inp, mat, vec = torch.randn(4), torch.randn(4, 12), torch.randn(12)
+        result = torch.addmv(
+            distribute_tensor(inp, mesh, [Replicate()]),
+            distribute_tensor(mat, mesh, [Shard(0)]),
+            distribute_tensor(vec, mesh, [Replicate()]),
+            beta=0.0,
+        )
+        self.assertEqual(result.full_tensor(), torch.addmv(inp, mat, vec, beta=0.0))
+        self.assertEqual(result.placements, (Shard(0),))
+
+        M, vec1, vec2 = torch.randn(4, 12), torch.randn(4), torch.randn(12)
+        result = torch.addr(
+            distribute_tensor(M, mesh, [Replicate()]),
+            distribute_tensor(vec1, mesh, [Replicate()]),
+            distribute_tensor(vec2, mesh, [Shard(0)]),
+            beta=0.0,
+        )
+        self.assertEqual(result.full_tensor(), torch.addr(M, vec1, vec2, beta=0.0))
+        self.assertEqual(result.placements, (Shard(1),))
+
+    @with_comms
+    def test_addmv_empty_result_beta(self):
+        # beta changes the shape of an empty addmv, so it must be part of the
+        # sharding cache key. Going 1 -> 0 hits a stale entry whatever is
+        # already cached.
+        mesh = self.build_device_mesh()
+        inp, mat, vec = torch.ones(1), torch.empty(0, 3), torch.randn(3)
+        for beta in (1.0, 0.0):
+            result = torch.addmv(
+                *(distribute_tensor(t, mesh, [Replicate()]) for t in (inp, mat, vec)),
+                beta=beta,
+            )
+            expected = torch.addmv(inp, mat, vec, beta=beta)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    def test_addr_integer_and_bool(self):
+        # No Partial on integer or bool inputs: Replicate -> Partial(sum) would
+        # divide them into float, and a bool Partial(sum) reduces as logical or.
+        mesh = self.build_device_mesh()
+        M = torch.randint(-5, 5, (8, 12))
+        vec1, vec2 = torch.randint(-5, 5, (8,)), torch.randint(-5, 5, (12,))
+        result = torch.addr(
+            DTensor.from_local(M, mesh, [Partial()]),
+            distribute_tensor(vec1, mesh, [Replicate()]),
+            distribute_tensor(vec2, mesh, [Replicate()]),
+            beta=0,
+        )
+        self.assertEqual(result.full_tensor(), torch.addr(M, vec1, vec2, beta=0))
+
+        # A bool Partial input is not allowed even when the result is float.
+        M_bool = DTensor.from_local(torch.rand(8, 12) > 0.5, mesh, [Partial()])
+        vec1_f, vec2_f = vec1.float(), vec2.float()
+        result = torch.addr(
+            M_bool,
+            distribute_tensor(vec1_f, mesh, [Replicate()]),
+            distribute_tensor(vec2_f, mesh, [Replicate()]),
+        )
+        expected = torch.addr(M_bool.full_tensor().cpu(), vec1_f, vec2_f)
+        self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
     def test_addmm_auto_redistribute(self):
@@ -464,10 +534,6 @@ class DistMatrixOpsTest(DTensorTestBase):
         not PLATFORM_SUPPORTS_FP8,
         "FP8 is only supported on H100+, SM 8.9 and MI300+ devices",
     )
-    @unittest.skip(
-        "Disabled due to CI failures on B200; see "
-        "https://github.com/pytorch/pytorch/issues/190086"
-    )
     def test_scaled_mm(self):
         device_mesh = self.build_device_mesh()
         shrd0 = Shard(0)
@@ -504,8 +570,8 @@ class DistMatrixOpsTest(DTensorTestBase):
             (repl, repl, repl, (m, 1), (n, 1), repl, repl),
             # Column-parallel
             (shrd1, repl, shrd0, (m, 1), (n, 1), repl, shrd0),
-            # Row-parallel (which actually ends up doing sub-row-wise scaling)
-            (part, shrd1, shrd1, (m, ws), (n, ws), shrd1, shrd1),
+            # Row-parallel
+            (part, shrd1, shrd1, (m, 1), (n, 1), repl, repl),
         ]:
             full_ref_res = t1 @ t2.t()
 
@@ -560,6 +626,22 @@ class DistMatrixOpsTest(DTensorTestBase):
             Shard(0), torch.Size([16, 1]), contracting_dim=1
         )
         self.assertEqual(result, Shard(0))
+
+        # --- 2D scale, shard on a size-1 (broadcast) dim -> Replicate ---
+        result = _scaled_mm_scale_placement(
+            Shard(1), torch.Size([16, 1]), contracting_dim=1
+        )
+        self.assertEqual(result, Replicate())
+        result = _scaled_mm_scale_placement(
+            Shard(0), torch.Size([1, 64]), contracting_dim=0
+        )
+        self.assertEqual(result, Replicate())
+
+        # --- 2D scale + Partial -> Replicate ---
+        result = _scaled_mm_scale_placement(
+            Partial(), torch.Size([16, 1]), contracting_dim=1
+        )
+        self.assertEqual(result, Replicate())
 
         # --- 1D blockwise + non-contracting shard -> Shard(0) ---
         # A (mk): dim 0 = m (non-contracting), dim 1 = k (contracting)
@@ -1014,8 +1096,9 @@ class DistMatrixOpsTest(DTensorTestBase):
             dist_result_full = dist_result.full_tensor()
             self.assertEqual(local_result, dist_result_full)
 
-    @unittest.skipIf(TEST_WITH_ROCM, "ROCm doesn't support CUTLASS")
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm supported on SM90")
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_GROUPED_GEMM, "Grouped gemm supported on SM90"
+    )
     @with_comms
     @skip_unless_torch_gpu
     @parametrize("backend", ["cublaslt", "cutlass"])
@@ -1163,7 +1246,7 @@ class DistMatrixOpsTest(DTensorTestBase):
 instantiate_parametrized_tests(DistMatrixOpsTest)
 
 DistMatrixOpsTestWithLocalTensor = create_local_tensor_test_class(
-    DistMatrixOpsTest,
+    DistMatrixOpsTest, base_class=LocalDTensorContinuousTestBase
 )
 
 if __name__ == "__main__":

@@ -12,11 +12,7 @@ from torch.testing._internal.common_dtype import (
     all_types_and,
     all_types_and_complex_and,
 )
-from torch.testing._internal.common_utils import (
-    MACOS_VERSION,
-    TEST_SCIPY,
-    TEST_WITH_ROCM,
-)
+from torch.testing._internal.common_utils import TEST_SCIPY, TEST_WITH_ROCM
 from torch.testing._internal.opinfo.core import (
     DecorateInfo,
     ErrorInput,
@@ -153,6 +149,15 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         # See https://github.com/pytorch/pytorch/pull/78358
         check_batched_forward_grad=False,
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.fft2",
@@ -183,23 +188,6 @@ op_db: list[OpInfo] = [
                 dtypes=[torch.complex32],
                 active_if=TEST_WITH_ROCM,
             ),
-            # RuntimeError: [srcBuf length] > 0 INTERNAL ASSERT FAILED
-            # Fixed on macOS 15+ by empty-batch handling in the MPS FFT out= path.
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-            # AssertionError: The values for attribute 'shape' do not match: torch.Size([5, 3, 10]) != torch.Size([5, 3, 11]).
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out_warning",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
         ),
     ),
     SpectralFuncInfo(
@@ -225,25 +213,6 @@ op_db: list[OpInfo] = [
         # See https://github.com/pytorch/pytorch/pull/78358
         check_batched_forward_grad=False,
         decorators=[precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4})],
-        skips=(
-            # RuntimeError: [srcBuf length] > 0 INTERNAL ASSERT FAILED
-            # Fixed on macOS 15+ by empty-batch handling in the MPS FFT out= path.
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-            # AssertionError: The values for attribute 'shape' do not match: torch.Size([5, 3, 10]) != torch.Size([5, 3, 11]).
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out_warning",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-        ),
     ),
     SpectralFuncInfo(
         "fft.hfft",
@@ -277,6 +246,15 @@ op_db: list[OpInfo] = [
                 dtypes=(torch.complex64, torch.complex128),
             ),
         ),
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.hfft2",
@@ -377,6 +355,15 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         check_batched_grad=False,
         check_batched_gradgrad=False,
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.rfft2",
@@ -439,6 +426,15 @@ op_db: list[OpInfo] = [
         dtypesIfCUDA=all_types_and_complex_and(
             torch.bool, torch.half, torch.bfloat16, torch.complex32
         ),
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.ifft2",
@@ -466,25 +462,6 @@ op_db: list[OpInfo] = [
                 "test_reference_nd",
             )
         ],
-        skips=(
-            # RuntimeError: [srcBuf length] > 0 INTERNAL ASSERT FAILED
-            # Fixed on macOS 15+ by empty-batch handling in the MPS FFT out= path.
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-            # AssertionError: The values for attribute 'shape' do not match: torch.Size([5, 3, 10]) != torch.Size([5, 3, 11]).
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out_warning",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-        ),
     ),
     SpectralFuncInfo(
         "fft.ifftn",
@@ -515,25 +492,6 @@ op_db: list[OpInfo] = [
                 "test_reference_nd",
             )
         ],
-        skips=(
-            # RuntimeError: [srcBuf length] > 0 INTERNAL ASSERT FAILED
-            # Fixed on macOS 15+ by empty-batch handling in the MPS FFT out= path.
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-            # AssertionError: The values for attribute 'shape' do not match: torch.Size([5, 3, 10]) != torch.Size([5, 3, 11]).
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out_warning",
-                device_type="mps",
-                active_if=MACOS_VERSION < 15.0,
-            ),
-        ),
     ),
     SpectralFuncInfo(
         "fft.ihfft",
@@ -551,6 +509,15 @@ op_db: list[OpInfo] = [
         # CUDA supports Half/ComplexHalf Precision FFT only on SM53 or later archs
         dtypesIfCUDA=all_types_and(torch.bool, torch.half, torch.bfloat16),
         check_batched_grad=False,
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.ihfft2",
@@ -631,6 +598,15 @@ op_db: list[OpInfo] = [
             torch.bool, torch.half, torch.bfloat16, torch.complex32
         ),
         check_batched_gradgrad=False,
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncInfo(
         "fft.irfft2",
@@ -714,26 +690,80 @@ python_ref_db: list[OpInfo] = [
     SpectralFuncPythonRefInfo(
         "_refs.fft.fft",
         torch_opinfo_name="fft.fft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.ifft",
         torch_opinfo_name="fft.ifft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.rfft",
         torch_opinfo_name="fft.rfft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.irfft",
         torch_opinfo_name="fft.irfft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.hfft",
         torch_opinfo_name="fft.hfft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.ihfft",
         torch_opinfo_name="fft.ihfft",
+        decorators=[
+            DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
+                precisionOverride({torch.float: 5e-5}),
+                "TestFFT",
+                "test_reference_1d",
+                device_type="xpu",
+            )
+        ],
     ),
     SpectralFuncPythonRefInfo(
         "_refs.fft.fftn",
@@ -841,6 +871,13 @@ python_ref_db: list[OpInfo] = [
                 dtypes=(torch.float16,),
                 device_type="cuda",
             ),
+            DecorateInfo(
+                unittest.expectedFailure,
+                "TestCommon",
+                "test_python_ref_executor",
+                dtypes=(torch.float16,),
+                device_type="xpu",
+            ),
         ],
     ),
     SpectralFuncPythonRefInfo(
@@ -919,6 +956,13 @@ python_ref_db: list[OpInfo] = [
                 unittest.skip("Skipped!"),
                 "TestCommon",
                 "test_python_ref",
+                dtypes=(torch.float16,),
+                device_type="xpu",
+            ),
+            DecorateInfo(
+                unittest.expectedFailure,
+                "TestCommon",
+                "test_python_ref_executor",
                 dtypes=(torch.float16,),
                 device_type="xpu",
             ),

@@ -23,7 +23,6 @@ while enabling optimizations where safe.
 
 import collections
 import contextlib
-import dataclasses
 import enum
 import inspect
 import logging
@@ -31,18 +30,23 @@ import sys
 import textwrap
 import traceback
 import weakref
-from collections.abc import Callable, Generator, MutableMapping
+from collections.abc import Callable, Generator
 from types import CellType, SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.nn
 from torch._dynamo.variables.misc import AutogradFunctionContextVariable
-from torch._library.utils import RegistrationHandle
+from torch._logging._internal import trace_log
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import is_structseq_class
 
 from . import config, graph_break_hints, utils, variables
+from ._side_effect_replay_registry import (
+    _side_effect_replay_registry,
+    register_side_effect_replay_handler,
+    SideEffectReplayContext,
+)
 from .bytecode_transformation import (
     bytecode_from_template,
     create_call_function,
@@ -66,9 +70,6 @@ from .variables.base import (
     AttributeMutationNew,
     AttrMutationKind,
     is_side_effect_safe,
-    MutationType,
-    ValueAndAttributeMutationExisting,
-    ValueAndAttributeMutationNew,
     ValueMutationExisting,
     ValueMutationNew,
     VariableTracker,
@@ -85,115 +86,33 @@ if TYPE_CHECKING:
 side_effects_log = torch._logging.getArtifactLogger(__name__, "side_effects")
 
 
-@dataclasses.dataclass(frozen=True)
-class SideEffectReplayContext:
-    side_effects: "SideEffects"
-    codegen: PyCodegen
-    var: VariableTracker
-    suffixes: list[list[Instruction]]
-    log: Callable[[VariableTracker], None]
-
-
-SideEffectReplayMatcher = Callable[[SideEffectReplayContext], bool]
-SideEffectReplayCodegen = Callable[[SideEffectReplayContext], None]
-SideEffectReplayHandlerDecorator = Callable[
-    [SideEffectReplayCodegen], SideEffectReplayCodegen
-]
-
-
-@dataclasses.dataclass(frozen=True)
-class SideEffectReplayHandler:
-    name: str
-    matcher: SideEffectReplayMatcher
-    codegen: SideEffectReplayCodegen
-    priority: int = 0
-
-
-class _SideEffectReplayRegistry:
-    def __init__(self) -> None:
-        self.handlers: list[SideEffectReplayHandler] = []
-
-    def register_handler(self, handler: SideEffectReplayHandler) -> RegistrationHandle:
-        self.handlers.append(handler)
-
-        def deregister() -> None:
-            self.handlers.remove(handler)
-
-        return RegistrationHandle(deregister)
-
-    def lookup_handler(
-        self, ctx: SideEffectReplayContext
-    ) -> SideEffectReplayHandler | None:
-        matches = [handler for handler in self.handlers if handler.matcher(ctx)]
-        if not matches:
-            return None
-        matches.sort(key=lambda handler: handler.priority, reverse=True)
-        top = matches[0]
-        if len(matches) > 1 and matches[1].priority == top.priority:
-            names = [
-                handler.name for handler in matches if handler.priority == top.priority
-            ]
-            raise RuntimeError(
-                f"Ambiguous side effect replay handler for "
-                f"{type(ctx.var).__name__}: {names}"
-            )
-        return top
-
-
-_side_effect_replay_registry = _SideEffectReplayRegistry()
-
-
-def _register_side_effect_replay_handler(
-    handler: SideEffectReplayHandler,
-) -> RegistrationHandle:
-    return _side_effect_replay_registry.register_handler(handler)
-
-
-def register_side_effect_replay_handler(
-    *,
-    name: str,
-    matcher: SideEffectReplayMatcher,
-    priority: int = 0,
-) -> SideEffectReplayHandlerDecorator:
-    def decorator(
-        codegen: SideEffectReplayCodegen,
-    ) -> SideEffectReplayCodegen:
-        _register_side_effect_replay_handler(
-            SideEffectReplayHandler(
-                name=name,
-                matcher=matcher,
-                codegen=codegen,
-                priority=priority,
-            )
-        )
-        return codegen
-
-    return decorator
-
-
+# Templates for replaying the contents of a user-defined container subclass;
+# see _codegen_manual_container_update. They call the builtin base class
+# methods directly so that the subclass's overrides do not run.
 def _manual_dict_setitem(
-    dict_from: dict[Any, Any], dict_to: dict[Any, Any], mro_index: int
+    src: dict[Any, Any], dst: dict[Any, Any], mro_index: int
 ) -> None:
-    # Carefully calls the dict or OrderedDict `clear` or `__setitem__`. We have
-    # to be careful because we don't want to trigger the user defined object
-    # setitem or clear. The mro_index is used to find the dict/OrderedDict from
-    # the class mro.
-    dict_class = type(dict_to).__mro__[mro_index]
-    dict_class.clear(dict_to)  # type: ignore[attr-defined]
-    for k, v in dict_from.items():
-        dict_class.__setitem__(dict_to, k, v)  # type: ignore[index]
+    # mro_index locates dict or OrderedDict in type(dst).__mro__.
+    dict_class = type(dst).__mro__[mro_index]
+    dict_class.clear(dst)  # type: ignore[attr-defined]
+    for k, v in src.items():
+        dict_class.__setitem__(dst, k, v)  # type: ignore[index]
 
 
-def _manual_list_update(list_from: list[Any], list_to: list[Any]) -> None:
-    list.clear(list_to)
-    list.extend(list_to, list_from)
+def _manual_list_update(src: list[Any], dst: list[Any]) -> None:
+    list.clear(dst)
+    list.extend(dst, src)
 
 
-def _manual_deque_update(deque_from: Any, deque_to: Any) -> None:
-    # Call the deque methods directly, not any overridden subclass methods.
-    # deque_to keeps its (read-only) maxlen, so extend re-applies eviction.
-    collections.deque.clear(deque_to)
-    collections.deque.extend(deque_to, deque_from)
+def _manual_set_update(src: Any, dst: Any) -> None:
+    set.clear(dst)
+    set.update(dst, src)
+
+
+def _manual_deque_update(src: Any, dst: Any) -> None:
+    # dst keeps its (read-only) maxlen, so extend re-applies eviction.
+    collections.deque.clear(dst)
+    collections.deque.extend(dst, src)
 
 
 _MUTABLE_GETATTRIBUTES: tuple[Any, ...] = (
@@ -202,9 +121,12 @@ _MUTABLE_GETATTRIBUTES: tuple[Any, ...] = (
     set.__getattribute__,
     frozenset.__getattribute__,
     int.__getattribute__,
+    float.__getattribute__,
+    complex.__getattribute__,
     str.__getattribute__,
     list.__getattribute__,
     tuple.__getattribute__,
+    collections.defaultdict.__getattribute__,
     collections.deque.__getattribute__,
     BaseException.__getattribute__,
 )
@@ -239,8 +161,12 @@ class SideEffects:
     store_attr_mutations: dict[VariableTracker, dict[str, VariableTracker]]
     attr_mutation_kinds: dict[VariableTracker, dict[str, AttrMutationKind]]
     keepalive: list[object]
+    # Keyed by id() of the globals dict; the value holds the dict alive so its
+    # id cannot be reused. See OutputGraph.check_deleted_global_access.
+    deleted_globals_by_dict: dict[int, tuple[Any, set[str]]]
     # Maps variable tracker to list of user stacks (StackSummary objects, formatted lazily)
     mutation_user_stacks: dict[VariableTracker, list[traceback.StackSummary]]
+    _capture_user_stacks: bool
 
     def __init__(
         self,
@@ -252,6 +178,7 @@ class SideEffects:
         | None = None,
         mutation_user_stacks: dict[VariableTracker, list[traceback.StackSummary]]
         | None = None,
+        deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] | None = None,
         keepalive: list[object] | None = None,
         save_for_backward: list[
             tuple[AutogradFunctionContextVariable, list[VariableTracker]]
@@ -274,12 +201,16 @@ class SideEffects:
         self.store_attr_mutations = store_attr_mutations or {}
         self.attr_mutation_kinds = attr_mutation_kinds or {}
         self.mutation_user_stacks = mutation_user_stacks or {}
+        self.deleted_globals_by_dict = deleted_globals_by_dict or {}
+        # Snapshot per compile (policy must not change mid-compilation): stacks
+        # are only read when formatting messages for the side_effects log or
+        # the dynamo_side_effects structured-trace artifact.
+        self._capture_user_stacks = config.side_effect_replay_policy != "silent" and (
+            side_effects_log.isEnabledFor(logging.DEBUG) or bool(trace_log.handlers)
+        )
         self.keepalive = keepalive or []
         self.save_for_backward = save_for_backward or []
         self.tensor_hooks = tensor_hooks or {}
-        # Used by MappingProxyVariable to graph break in case of any mutated
-        # dict
-        self._has_existing_dict_mutation = False
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
         self.ca_final_callbacks_var: ListVariable | None = None
@@ -384,7 +315,7 @@ class SideEffects:
 
     def _capture_user_stack(self, key: VariableTracker) -> None:
         """Capture the current user stack from the instruction translator."""
-        if config.side_effect_replay_policy == "silent":
+        if not self._capture_user_stacks:
             return
         if key not in self.mutation_user_stacks:
             self.mutation_user_stacks[key] = []
@@ -433,7 +364,7 @@ class SideEffects:
         ref = self.output_graph_weakref()
         if ref is None:
             raise AssertionError("output_graph weakref is dead during clone")
-        return self.__class__(
+        result = self.__class__(
             output_graph=ref,
             id_to_variable=dict(self.id_to_variable),
             store_attr_mutations={
@@ -443,10 +374,15 @@ class SideEffects:
                 k: dict(v) for k, v in self.attr_mutation_kinds.items()
             },
             mutation_user_stacks=self.mutation_user_stacks,
+            deleted_globals_by_dict={
+                key: (globals_dict, set(names))
+                for key, (globals_dict, names) in self.deleted_globals_by_dict.items()
+            },
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
         )
+        return result
 
     def __contains__(self, item: object) -> bool:
         return id(item) in self.id_to_variable
@@ -542,6 +478,18 @@ class SideEffects:
         mutation_kind: AttrMutationKind = AttrMutationKind.GENERIC_SETATTR,
         mutated_source: Source | None = None,
     ) -> None:
+        if (
+            self.deleted_globals_by_dict
+            and not isinstance(value, variables.DeletedVariable)
+            and isinstance(item, variables.PythonModuleVariable)
+            and not self.has_pending_mutation_of_attr(item, name)
+        ):
+            # No pending on the module VT: the replayed delete races this
+            # write. With one (e.g. an inlined delete), the setattr chain
+            # orders them.
+            output_graph = self.output_graph_weakref()
+            if output_graph is not None:
+                output_graph.check_deleted_global_access(item.value.__dict__, name)
         if not self.is_attribute_mutation(item):
             raise AssertionError(
                 f"Expected attribute mutation for {item} in store_attr"
@@ -610,6 +558,7 @@ class SideEffects:
         name: str,
         deleted_ok: bool = False,
         check: bool = False,
+        traced_source: Source | None = None,
     ) -> VariableTracker:
         if check:
             if not self.is_attribute_mutation(item):
@@ -617,6 +566,14 @@ class SideEffects:
                     f"Expected attribute mutation for {item} in load_attr"
                 )
         result = self.store_attr_mutations[item][name]
+        # Mirrors the mutated_source bookkeeping in store_attr, including its
+        # AttrSource(item.source, name) default.
+        if traced_source is None:
+            item_source = getattr(item, "source", None)
+            if item_source is not None:
+                traced_source = AttrSource(item_source, name)
+        if traced_source is not None:
+            self._record_traced_source(traced_source)
         if not deleted_ok and isinstance(result, variables.DeletedVariable):
             unimplemented(
                 gb_type="Attempted to read a deleted variable",
@@ -625,6 +582,16 @@ class SideEffects:
                 hints=[*graph_break_hints.USER_ERROR],
             )
         return result
+
+    def _record_traced_source(self, source: Source) -> None:
+        # Reads served from the side effects table bypass VariableBuilder, which
+        # is what normally records a traced source. Without this, a subgraph
+        # that reads a mutated attribute has no traced source to intersect with
+        # mutated_sources and is wrongly reused after a later mutation (see
+        # has_mutated_vars in variables/invoke_subgraph.py).
+        output_graph = self.output_graph_weakref()
+        if output_graph:
+            output_graph.current_tracer.traced_sources.add(source)
 
     def store_cell(self, cellvar: VariableTracker, value: VariableTracker) -> None:
         if cellvar.is_immutable():
@@ -649,18 +616,13 @@ class SideEffects:
             raise AssertionError(
                 f"Expected CellVariable, got {type(cellvar)} in load_cell"
             )
-        # Track the cell_contents source during subgraph tracing so that
-        # mutations (e.g. nonlocal counter = 3) are detected by the reuse
-        # mechanism via set intersection with mutated_sources.
-        output_graph = self.output_graph_weakref()
-        if output_graph:
-            cell_source = getattr(cellvar, "source", None)
-            if cell_source is not None:
-                output_graph.current_tx.output.current_tracer.traced_sources.add(
-                    AttrSource(cell_source, "cell_contents")
-                )
         if self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
             return self.load_attr(cellvar, "cell_contents", check=False)
+        # A cell read is recorded even when served from the pre-existing
+        # contents, so that a later `nonlocal x; x = ...` invalidates reuse.
+        cell_source = getattr(cellvar, "source", None)
+        if cell_source is not None:
+            self._record_traced_source(AttrSource(cell_source, "cell_contents"))
         if cellvar.pre_existing_contents:
             return cellvar.pre_existing_contents
         unimplemented(
@@ -675,16 +637,8 @@ class SideEffects:
             raise AssertionError(
                 f"Expected VariableTracker, got {type(gvar)} in load_global"
             )
-        # This path serves the read out of side effects, bypassing
-        # VariableBuilder, so record the source here the way load_cell does --
-        # otherwise a subgraph reading a rebound global has no traced source to
-        # intersect with mutated_sources and is wrongly considered reusable.
-        output_graph = self.output_graph_weakref()
-        if output_graph:
-            output_graph.current_tx.output.current_tracer.traced_sources.add(
-                GlobalSource(name)
-            )
-        return self.load_attr(gvar, name)
+        # Same source as store_global records.
+        return self.load_attr(gvar, name, traced_source=GlobalSource(name))
 
     def store_global(
         self, gvar: VariableTracker, name: str, value: VariableTracker
@@ -741,9 +695,7 @@ class SideEffects:
             return True
 
         # Either axis counts: a value-axis content mutation (is_modified on
-        # ValueMutation[AndAttribute]Existing) or an attribute-axis store.
-        # Subclasses of builtin containers carry the composite mutation type,
-        # so both checks apply to the same object.
+        # ValueMutationExisting) or an attribute-axis store.
         modified = False
         if isinstance(item.mutation_type, ValueMutationExisting):
             modified = item.mutation_type.is_modified
@@ -767,49 +719,25 @@ class SideEffects:
                 f"Source of previously tracked object: {self.id_to_variable[id(item)].source}."
             )
 
-        variable.mutation_type = self._maybe_composite_mutation(
-            variable, mutation_type_cls()
-        )
+        variable.mutation_type = mutation_type_cls()
         self.id_to_variable[id(item)] = variable
         self.keepalive.append(item)
         return variable
 
     track_mutable = _track_obj
 
-    @staticmethod
-    def _maybe_composite_mutation(
-        variable: VariableTracker, mutation_type: MutationType
-    ) -> MutationType:
-        """Subclasses of builtin containers have two mutable compartments: the
-        builtin layout storage and the instance __dict__. Give them the
-        composite mutation type and share the instance with the backing
-        container VT, so a content mutation recorded through the base VT and
-        an attribute mutation recorded on the object report through the same
-        mutation_type."""
-        base_vt = getattr(variable, "_base_vt", None)
-        if base_vt is None:
-            return mutation_type
-        composite: MutationType
-        if isinstance(mutation_type, AttributeMutationNew):
-            composite = ValueAndAttributeMutationNew(mutation_type.cls_source)
-        elif isinstance(mutation_type, AttributeMutationExisting):
-            composite = ValueAndAttributeMutationExisting()
-        else:
-            return mutation_type
-        base_vt.mutation_type = composite
-        return composite
-
     def track_object_existing(
         self,
         item: object,
         variable: VariableTracker,
+        mutation_type_cls: type = AttributeMutationExisting,
     ) -> VariableTracker:
         # TODO: Modify this API so that we preserve type info of
         # variable
         return self._track_obj(
             item,
             variable,
-            mutation_type_cls=AttributeMutationExisting,
+            mutation_type_cls=mutation_type_cls,
         )
 
     def track_attribute_mutation_new(self, variable: VariableTracker) -> None:
@@ -835,9 +763,6 @@ class SideEffects:
             mutation_type=AttributeMutationNew(cls_source),
             **options,
         )
-        variable.mutation_type = self._maybe_composite_mutation(
-            variable, variable.mutation_type
-        )
         self.id_to_variable[id(obj)] = variable
         self.keepalive.append(obj)
         return variable
@@ -861,12 +786,15 @@ class SideEffects:
         elif issubclass(user_cls, torch.nn.Module):
             variable_cls = variables.UnspecializedNNModuleVariable
         elif issubclass(user_cls, collections.defaultdict):
-            variable_cls = variables.DefaultDictVariable
+            variable_cls = variables.UserDefinedDefaultDictVariable
+        elif issubclass(user_cls, collections.OrderedDict):
+            # OrderedDict-backed store + move_to_end / popitem(last=).
+            variable_cls = variables.UserDefinedOrderedDictVariable
         elif issubclass(user_cls, dict):
-            # Includes collections.OrderedDict and its subclasses; the
-            # UserDefinedDictVariable picks an OrderedDict-backed store.
             variable_cls = variables.UserDefinedDictVariable
-        elif issubclass(user_cls, (set, frozenset)):
+        elif issubclass(user_cls, frozenset):
+            variable_cls = variables.UserDefinedFrozensetVariable
+        elif issubclass(user_cls, set):
             variable_cls = variables.UserDefinedSetVariable
         elif issubclass(user_cls, tuple):
             if is_namedtuple_cls(user_cls):
@@ -877,8 +805,6 @@ class SideEffects:
             variable_cls = variables.UserDefinedListVariable
         elif issubclass(user_cls, collections.deque):
             variable_cls = variables.UserDefinedDequeVariable
-        elif issubclass(user_cls, MutableMapping):
-            variable_cls = variables.MutableMappingVariable
         elif is_frozen_dataclass(user_cls):
             variable_cls = FrozenDataClassVariable
         elif issubclass(user_cls, BaseException):
@@ -887,7 +813,7 @@ class SideEffects:
             user_cls,
             variables.user_defined._CONSTANT_BASE_TYPES,
         ):
-            variable_cls = variables.UserDefinedConstantVariable
+            variable_cls = variables.UserDefinedConstantVariable.cls_for(user_cls)
         elif variables.InspectVariable.is_matching_class(user_cls):
             variable_cls = variables.InspectVariable
         elif variables.SimpleNamespaceVariable.is_matching_cls(user_cls):
@@ -909,12 +835,11 @@ class SideEffects:
             # TODO(anijain2305) - Is it possible to remove this specialization?
             obj = nn_module_new(user_cls)
         else:
+            base_cls: Any
             if isinstance(base_cls_vt, variables.BuiltinVariable):
                 base_cls = base_cls_vt.fn
-            elif isinstance(base_cls_vt, variables.DictBuiltinVariable):
-                base_cls = dict
-            elif isinstance(base_cls_vt, variables.ListBuiltinVariable):
-                base_cls = list
+            elif isinstance(base_cls_vt, variables.TypeVariable):
+                base_cls = base_cls_vt._fn
             elif isinstance(base_cls_vt, variables.UserDefinedClassVariable):
                 base_cls = base_cls_vt.value
             else:
@@ -1023,10 +948,11 @@ class SideEffects:
         return variable
 
     def track_global_existing(self, source: Source, item: object) -> VariableTracker:
-        variable = variables.NewGlobalVariable(
-            mutation_type=AttributeMutationExisting(),
-            source=source,
-        )
+        # Re-tracks are keyed by object identity and return the vt the first
+        # call built; the source of a later call is not honored.
+        if id(item) in self.id_to_variable:
+            return self.id_to_variable[id(item)]
+        variable = variables.NewGlobalVariable.create(source)
         self.id_to_variable[id(item)] = variable
         self.keepalive.append(item)
         return variable
@@ -1172,11 +1098,6 @@ class SideEffects:
             var.mutation_type.is_modified = True
         if var.source is not None:
             self.mutated_sources.add(var.source)
-        if var.source and isinstance(var, variables.ConstDictVariable):
-            self._has_existing_dict_mutation = True
-
-    def has_existing_dict_mutation(self) -> bool:
-        return self._has_existing_dict_mutation
 
     def _get_modified_vars(self) -> list[VariableTracker]:
         return [var for var in self.id_to_variable.values() if self.is_modified(var)]
@@ -1341,7 +1262,7 @@ class SideEffects:
                         cg.load_import_from("builtins", "object")
                         cg.load_method("__setattr__")
                         cg(var.source)
-                        cg(variables.ConstantVariable(name))
+                        cg(variables.ConstantVariable.create(name))
                         cg(value)
                         cg.extend_output(
                             [*create_call_method(3), create_instruction("POP_TOP")]
@@ -1543,7 +1464,7 @@ class SideEffects:
 
         # NOTE: should only be called once per VT - only if a side effect actually gets codegen'd!
         def _maybe_log_side_effect(var: VariableTracker) -> None:
-            if config.side_effect_replay_policy != "silent" and log_side_effects:
+            if log_side_effects and self._capture_user_stacks:
                 msg = self._format_side_effect_message(var)
                 side_effect_messages.append(msg)
 
@@ -1576,7 +1497,7 @@ class SideEffects:
             self._emit_side_effect_messages(side_effect_messages)
 
     def log_side_effects_summary(self) -> None:
-        if config.side_effect_replay_policy == "silent":
+        if not self._capture_user_stacks:
             return
         if not side_effects_log.isEnabledFor(logging.DEBUG):
             return
@@ -1598,14 +1519,20 @@ class SideEffects:
 
 
 @register_side_effect_replay_handler(
+    name="bytearray_mutation",
+    matcher=lambda ctx: isinstance(ctx.var, variables.ByteArrayVariable),
+    priority=85,
+)
+@register_side_effect_replay_handler(
     name="list_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.ListVariable),
+    matcher=lambda ctx: isinstance(ctx.var, variables.ListVariable)
+    and not isinstance(ctx.var, variables.UserDefinedObjectVariable),
     priority=90,
 )
-def _codegen_list_mutation(ctx: SideEffectReplayContext) -> None:
+def _codegen_slice_assign_mutation(ctx: SideEffectReplayContext) -> None:
     cg = ctx.codegen
     var = ctx.var
-    if not isinstance(var, variables.ListVariable):
+    if not isinstance(var, (variables.ListVariable, variables.ByteArrayVariable)):
         raise AssertionError(type(var))
     # old[:] = new
     cg(var, allow_cache=False)  # Don't codegen via source
@@ -1623,7 +1550,8 @@ def _codegen_list_mutation(ctx: SideEffectReplayContext) -> None:
 
 @register_side_effect_replay_handler(
     name="deque_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.lists.DequeVariable),
+    matcher=lambda ctx: isinstance(ctx.var, variables.lists.DequeVariable)
+    and not isinstance(ctx.var, variables.UserDefinedObjectVariable),
     priority=80,
 )
 def _codegen_deque_mutation(ctx: SideEffectReplayContext) -> None:
@@ -1631,35 +1559,14 @@ def _codegen_deque_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.lists.DequeVariable):
         raise AssertionError(type(var))
-    # For limited maxlen, the order of operations matter for side effect, but we
-    # currently don't track the order, so no support.
-    if not var.maxlen.is_constant_none():
-        unimplemented(
-            gb_type="Side effect on existing deque with limited maxlen",
-            context="",
-            explanation="This is not supported.",
-            hints=[
-                "Don't use a deque with `maxlen` specified.",
-            ],
-        )
-
-    # old.extend(new), this runs last
+    # Replay the final contents and maxlen, including changes from `deque.__init__`.
     cg(var.source)
-    cg.load_method("extend")
+    cg.load_method("__init__")
     cg(var, allow_cache=False)  # Don't codegen via source
+    cg(var.maxlen)
     ctx.suffixes.append(
         [
-            *create_call_method(1),
-            create_instruction("POP_TOP"),
-        ]
-    )
-
-    # old.clear(), this runs first
-    cg(var.source)
-    cg.load_method("clear")
-    ctx.suffixes.append(
-        [
-            *create_call_method(0),
+            *create_call_method(2),
             create_instruction("POP_TOP"),
         ]
     )
@@ -1674,6 +1581,19 @@ def _codegen_deque_mutation(ctx: SideEffectReplayContext) -> None:
             variables.ConstDictVariable,
             variables.SetVariable,
             variables.OrderedSetVariable,
+        ),
+    )
+    # A UserDefined dict/set (is-a ConstDictVariable/SetVariable under MI) has
+    # both a content and an attribute compartment; it is replayed by the
+    # composite attribute handler instead.
+    and not isinstance(
+        ctx.var,
+        (
+            variables.UserDefinedDictVariable,
+            variables.UserDefinedSetVariable,
+            # defaultdict has a settable member (default_factory) alongside its
+            # contents, so it needs the composite handler.
+            variables.DefaultDictVariable,
         ),
     ),
     priority=70,
@@ -1695,14 +1615,16 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
     # (2) codegen(...) each pair of key/value
     # (3) create a new dictionary with the pairs of key/values above
     # (4) clear the original dictionary
-    #   + only if a key was removed from the input dict
+    #   + only if should_clear_before_replay(): a key was removed, or (for
+    #     OrderedSet) the order changed
     # (5) update the original dictionary with the dict created in (2)
     if var.has_new_items():
+        should_clear = var.should_clear_before_replay()
         cg(var.source)  # type: ignore[attr-defined]
         cg.load_method("update")
         cg(var, allow_cache=False)  # Don't codegen via source
 
-        if var.should_reconstruct_all:
+        if should_clear:
             cg(var.source)  # type: ignore[attr-defined]
             cg.load_method("clear")
 
@@ -1713,7 +1635,7 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
             ]
         )
 
-        if var.should_reconstruct_all:
+        if should_clear:
             # clear will appear before "update" as the suffixes are applied in
             # reverse order.
             ctx.suffixes.append(
@@ -1785,139 +1707,51 @@ def _codegen_cell_mutation(ctx: SideEffectReplayContext) -> None:
         ctx.log(var)
 
 
-def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
+def _codegen_manual_container_update(
+    ctx: SideEffectReplayContext,
+    update_fn: Callable[..., None],
+    **const_args: int,
+) -> None:
+    """Replay a user-defined container's contents by inlining the bytecode of
+    update_fn(src=<traced contents>, dst=<the real object>, **const_args).
+    The attribute mutations are applied afterwards by the caller."""
     cg = ctx.codegen
+    var = ctx.var
+    varname_map = {
+        name: cg.tx.output.new_var() for name in update_fn.__code__.co_varnames
+    }
+    for name, value in const_args.items():
+        cg.extend_output(
+            [
+                create_instruction("LOAD_CONST", argval=value),
+                create_instruction("STORE_FAST", argval=varname_map[name]),
+            ]
+        )
+    cg(var.source)  # type: ignore[attr-defined]
+    cg.extend_output([create_instruction("STORE_FAST", argval=varname_map["dst"])])
+    cg(var, allow_cache=False)  # Don't codegen via source
+    cg.extend_output([create_instruction("STORE_FAST", argval=varname_map["src"])])
+    ctx.suffixes.append(
+        [
+            *bytecode_from_template(update_fn, varname_map=varname_map),
+            create_instruction("POP_TOP"),
+        ]
+    )
+    ctx.log(var)
+
+
+def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.UserDefinedDictVariable):
         raise AssertionError(type(var))
-    # Do dict related update manually here. The store_attr mutations will be
-    # applied later.
-    varname_map = {}
-    for name in _manual_dict_setitem.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
     try:
         mro_index = type(var.value).__mro__.index(collections.OrderedDict)
     except ValueError:
         mro_index = type(var.value).__mro__.index(dict)
-
-    cg.extend_output(
-        [
-            create_instruction("LOAD_CONST", argval=mro_index),
-            create_instruction("STORE_FAST", argval=varname_map["mro_index"]),
-        ]
-    )
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["dict_to"]),
-        ]
-    )
-
-    # Reconstruct all items - _manual_dict_setitem clears dict_to first, so we
-    # need every key/value, not just the ones that differ from original_items.
-    var._base_vt.should_reconstruct_all = True  # type: ignore[union-attr]
-    cg(var._base_vt, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["dict_from"]),
-        ]
-    )
-
-    dict_update_insts = bytecode_from_template(
-        _manual_dict_setitem, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *dict_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(
-        var._base_vt  # pyrefly: ignore[bad-argument-type]
-    )
-
-
-def _codegen_user_defined_list_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.UserDefinedListVariable):
-        raise AssertionError(type(var))
-    # Update the list to the updated items. Be careful in calling the list
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_list_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["list_to"]),
-        ]
-    )
-
-    cg(var._base_vt, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["list_from"]),
-        ]
-    )
-
-    list_update_insts = bytecode_from_template(
-        _manual_list_update, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *list_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(
-        var._base_vt  # pyrefly: ignore[bad-argument-type]
-    )
-
-
-def _codegen_user_defined_deque_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.UserDefinedDequeVariable):
-        raise AssertionError(type(var))
-    # Update the deque to the updated items. Be careful in calling the deque
-    # methods and not the overridden methods.
-    varname_map = {}
-    for name in _manual_deque_update.__code__.co_varnames:
-        varname_map[name] = cg.tx.output.new_var()
-
-    cg(var.source)  # type: ignore[attr-defined]
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_to"]),
-        ]
-    )
-
-    cg(var._base_vt, allow_cache=False)  # Don't codegen via source
-    cg.extend_output(
-        [
-            create_instruction("STORE_FAST", argval=varname_map["deque_from"]),
-        ]
-    )
-
-    deque_update_insts = bytecode_from_template(
-        _manual_deque_update, varname_map=varname_map
-    )
-
-    ctx.suffixes.append(
-        [
-            *deque_update_insts,
-            create_instruction("POP_TOP"),
-        ]
-    )
-    ctx.log(
-        var._base_vt  # pyrefly: ignore[bad-argument-type]
-    )
+    # _manual_dict_setitem clears the dict first, so reconstruct every item,
+    # not just the ones that differ from original_items.
+    var.should_reconstruct_all = True
+    _codegen_manual_container_update(ctx, _manual_dict_setitem, mro_index=mro_index)
 
 
 def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
@@ -1960,28 +1794,26 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     if _skip_attribute_mutation_replay(var):
         return
 
-    # The composite mutation type is shared with var._base_vt, so a content
-    # mutation recorded through the base VT is visible here directly. New
-    # objects always count: their contents must be materialized by the replay.
-    mt = var.mutation_type
-    if isinstance(mt, (ValueMutationNew, ValueMutationExisting)):
-        contents_modified = isinstance(mt, ValueMutationNew) or mt.is_modified
-    else:
-        # TODO: remove once every UD container is registered through
-        # SideEffects tracking and carries the composite mutation type.
-        contents_modified = getattr(var, "_base_vt", None) is not None and (
-            side_effects.is_modified(var._base_vt)
-        )
-    if (
-        isinstance(var, variables.UserDefinedDictVariable)
-        and contents_modified
-        and var._base_vt.has_new_items()  # type: ignore[union-attr]
-    ):
+    # Dict content-modification is self-contained (items vs. original_items),
+    # so it doesn't need the mutation_type dance that list/deque still do.
+    if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
         _codegen_user_defined_dict_mutation(ctx)
-    elif isinstance(var, variables.UserDefinedListVariable) and contents_modified:
-        _codegen_user_defined_list_mutation(ctx)
-    elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
-        _codegen_user_defined_deque_mutation(ctx)
+    elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
+        _codegen_manual_container_update(ctx, _manual_set_update)
+    elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
+        _codegen_const_dict_or_set_mutation(ctx)
+    else:
+        mt = var.mutation_type
+        if isinstance(mt, AttributeMutationNew):
+            contents_modified = True
+        elif isinstance(mt, ValueMutationExisting):
+            contents_modified = mt.is_modified
+        else:
+            contents_modified = False
+        if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_list_update)
+        elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_deque_update)
 
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.
@@ -2000,15 +1832,28 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
         if isinstance(var, variables.NewGlobalVariable):
-            cg.tx.output.update_co_names(name)
-            cg(value)
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(
                     f"Expected GlobalSource for NewGlobalVariable, "
                     f"got {type(var.source)}"  # type: ignore[attr-defined]
                 )
-            ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
-            side_effect_occurred = True
+            if isinstance(value, variables.DeletedVariable):
+                # TODO(3.16): CPython 3.16 compiles `del name` to PUSH_NULL;
+                # STORE_GLOBAL, so emit that pair once 3.16 is supported.
+                # Through 3.15, STORE_GLOBAL would write the null as an
+                # ordinary value into the dict, so DELETE_GLOBAL must be
+                # emitted.
+                if name in cg.tx.output.global_scope:
+                    cg.tx.output.update_co_names(name)
+                    ctx.suffixes.append(
+                        [create_instruction("DELETE_GLOBAL", argval=name)]
+                    )
+                    side_effect_occurred = True
+            else:
+                cg.tx.output.update_co_names(name)
+                cg(value)
+                ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
+                side_effect_occurred = True
         elif isinstance(value, variables.DeletedVariable):
             if isinstance(var, variables.CellVariable):
                 # Cells created during inlining (no local_name) are rebuilt via
@@ -2038,7 +1883,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                         )
                     )
                     cg(var.source)  # type: ignore[attr-defined]
-                    cg(variables.ConstantVariable(name))
+                    cg(variables.ConstantVariable.create(name))
                     ctx.suffixes.append(
                         [
                             *create_call_function(2, False),
@@ -2050,7 +1895,10 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             # DELETE_ATTR path below so descriptor semantics are preserved
             # during replay.
             elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
-                getattr(var, "value", None), name
+                var.value
+                if hasattr(var, "value")
+                else var.get_real_python_backed_value(),
+                name,
             ):
                 cg.tx.output.update_co_names(name)
                 cg(var.source)
@@ -2066,7 +1914,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                 )
             )
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable(name))
+            cg(variables.ConstantVariable.create(name))
             cg(value)
             ctx.suffixes.append(
                 [
@@ -2084,7 +1932,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "object")
             cg.load_method("__setattr__")
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable(name))
+            cg(variables.ConstantVariable.create(name))
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
             side_effect_occurred = True
@@ -2103,7 +1951,12 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     name="list_iterator_mutation",
     # Lazy: builder imports side_effects while variables/ is still initializing.
     matcher=lambda ctx: isinstance(
-        ctx.var, (variables.ListIteratorVariable, variables.TupleIteratorVariable)
+        ctx.var,
+        (
+            variables.ListIteratorVariable,
+            variables.TupleIteratorVariable,
+            variables.ListReverseIteratorVariable,
+        ),
     ),
     priority=30,
 )
@@ -2111,7 +1964,12 @@ def _codegen_list_iterator_mutation(ctx: SideEffectReplayContext) -> None:
     cg = ctx.codegen
     var = ctx.var
     if not isinstance(
-        var, (variables.ListIteratorVariable, variables.TupleIteratorVariable)
+        var,
+        (
+            variables.ListIteratorVariable,
+            variables.TupleIteratorVariable,
+            variables.ListReverseIteratorVariable,
+        ),
     ):
         raise AssertionError(type(var))
     for _ in range(var.index):

@@ -313,7 +313,7 @@ std::optional<at::Tensor> runTorchBackendForOnnx(
       }
       auto axes_a = inputTensorValues[1].accessor<int64_t, 1>();
       std::vector<int64_t> axes;
-      for (int64_t i = 0; i < inputTensorValues[1].sizes()[0]; ++i) {
+      for (const auto i : c10::irange(inputTensorValues[1].sizes()[0])) {
         // ONNX unsqueeze accepts negative axes
         // From https://pytorch.org/docs/stable/generated/torch.unsqueeze.html
         // Negative dim will correspond to unsqueeze() applied at dim = dim +
@@ -324,7 +324,7 @@ std::optional<at::Tensor> runTorchBackendForOnnx(
       }
       std::sort(axes.begin(), axes.end());
       updated_val = inputTensorValues[0];
-      for (int64_t i = 0; i < inputTensorValues[1].sizes()[0]; ++i) {
+      for (const auto i : c10::irange(inputTensorValues[1].sizes()[0])) {
         updated_val = at::unsqueeze(updated_val, axes[i]);
       }
       return std::optional<at::Tensor>(updated_val);
@@ -362,13 +362,13 @@ std::optional<at::Tensor> runTorchBackendForOnnx(
         }
         auto axes_a = inputTensorValues[1].accessor<int64_t, 1>();
         std::vector<int64_t> axes;
-        for (int64_t i = 0; i < inputTensorValues[1].sizes()[0]; ++i) {
+        for (const auto i : c10::irange(inputTensorValues[1].sizes()[0])) {
           // ONNX Squeeze accepts negative axes
           axes_a[i] += axes_a[i] < 0 ? inputTensorValues[0].sizes().size() : 0;
           axes.push_back(axes_a[i]);
         }
         std::sort(axes.begin(), axes.end());
-        for (int64_t i = 0; i < inputTensorValues[1].sizes()[0]; ++i) {
+        for (const auto i : c10::irange(inputTensorValues[1].sizes()[0])) {
           updated_val = at::squeeze(updated_val, axes[i]);
         }
       }
@@ -416,17 +416,17 @@ std::optional<at::Tensor> runTorchBackendForOnnx(
     if (node->hasAttributeS("allowzero")) {
       allowzero = node->i(attr::allowzero);
     }
-    for (size_t i = 0; i < (size_t)(inputTensorValues[1].sizes()[0]); ++i) {
+    for (const auto i :
+         c10::irange((size_t)(inputTensorValues[1].sizes()[0]))) {
       // All shape dim values should be >= -1
       // onnx::Reshape supports a shape dim value to be zero, in
       // which case the actual dim value remains unchanged. However,
       // at::reshape does not support shape dim value to be zero
       assert(shape_a[i] >= -1);
       if (shape_a[i] == 0 && !allowzero) {
-        if (i >= inputTensorValues[0].sizes().size()) {
-          throw std::runtime_error(
-              "Dimension with value 0 exceeds the input size dimensions.");
-        }
+        TORCH_CHECK(
+            i < inputTensorValues[0].sizes().size(),
+            "Dimension with value 0 exceeds the input size dimensions.");
         shape[i] = inputTensorValues[0].sizes()[i];
       } else {
         shape[i] = shape_a[i];
@@ -570,16 +570,14 @@ static std::vector<at::Tensor> getValues(
   for (auto val : node->inputs()) {
     if (val->node()->kind() == prim::Param) {
       auto itr = valsToParamsMap.find(val);
-      if (itr == valsToParamsMap.end()) {
-        throw std::runtime_error(
-            "getValues: Input value not found amongst constant parameters.");
-      }
+      TORCH_CHECK(
+          itr != valsToParamsMap.end(),
+          "getValues: Input value not found amongst constant parameters.");
       inputTensorValues.push_back(itr->second.second.toTensor());
     } else if (val->node()->kind() == onnx::Constant) {
       inputTensorValues.push_back(val->node()->t(attr::value));
     } else {
-      throw std::runtime_error(
-          "getValues: Unsupported kind of constant node found.");
+      TORCH_CHECK(false, "getValues: Unsupported kind of constant node found.");
     }
   }
   TORCH_INTERNAL_ASSERT(inputTensorValues.size() == numInputs);
