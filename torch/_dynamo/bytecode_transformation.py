@@ -1725,6 +1725,9 @@ def clean_and_assemble_instructions(
         # this pass might change offsets, if so we need to try again
         dirty = bool(fix_extended_args(instructions))
 
+    # The last pass can replace EXTENDED_ARG instructions without changing the layout.
+    update_offsets(instructions)
+
     remove_extra_line_nums(instructions)
     bytecode, lnotab = assemble(instructions, code_options["co_firstlineno"])
 
