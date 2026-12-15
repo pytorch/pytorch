@@ -13,6 +13,7 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.variables.optimizer import OptimizerVariable
 from torch.nn import Parameter
+from torch.optim.optimizer import _use_grad_for_differentiable
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -68,6 +69,32 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
         for _ in range(2):
             opt_training_iter_fn(batch, net, optimizer)
         self.assertEqual(cnts.frame_count, 2)
+
+    def test_clip_grad_norm_and_step_in_one_graph(self):
+        param = Parameter(torch.ones(4))
+        param.grad = torch.ones_like(param)
+        optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+
+        @torch.compile(backend="aot_eager", fullgraph=True)
+        def clip_and_step():
+            with torch.no_grad():
+                torch.nn.utils.clip_grad_norm_([param], 1.0)
+                optimizer.step()
+
+        clip_and_step()
+
+    def test_step_restores_grad_mode_after_exception(self):
+        optimizer = torch.optim.SGD([Parameter(torch.ones(1))], lr=0.1)
+
+        @_use_grad_for_differentiable
+        def step(_optimizer):
+            torch.set_grad_enabled(True)
+            raise RuntimeError("step failed")
+
+        with torch.no_grad():
+            with self.assertRaisesRegex(RuntimeError, "step failed"):
+                step(optimizer)
+            self.assertFalse(torch.is_grad_enabled())
 
     def test_state_dict(self):
         @torch.compile(backend="eager")
