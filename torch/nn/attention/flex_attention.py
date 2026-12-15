@@ -2378,9 +2378,13 @@ def _check_traced_kv_batch(
 ) -> None:
     """flex_attention's batch-size checks under torch.compile / torch.export.
 
-    Defers what cannot be decided for unbacked sizes instead of guarding. The
-    Triton templates index value with key's batch, so value must match key
-    unless static or backed sizes already decide the comparison.
+    Batch sizes that can be decided (static, or backed) get eager's checks. For
+    unbacked sizes that can't be decided nothing is guarded on; runtime asserts
+    are deferred instead, following the usual unbacked broadcasting policy (as
+    infer_size does): key's batch broadcasts against query's only when it is
+    statically 1, and then the block_mask's batch must match query's;
+    otherwise query's and key's batches must be equal, which is also what the
+    backward assumes.
     """
 
     def _bm_mismatch_msg() -> str:
@@ -2410,19 +2414,17 @@ def _check_traced_kv_batch(
             torch._check_value(bm_b == bq, _bm_mismatch_msg)
             return
 
-        if bm_b is None or statically_known_true(bm_b == 1):
+        if (
+            bm_b is not None
+            and statically_known_true(bkv == 1)
+            and not statically_known_true(bm_b == 1)
+        ):
+            torch._check_value(bm_b == bq, _bm_mismatch_msg)
+        else:
             torch._check_value(
                 bq == bkv,
                 lambda: "Expect query and key to have the same batch size.",
             )
-        elif statically_known_true(bkv == 1):
-            torch._check_value(bm_b == bq, _bm_mismatch_msg)
-        else:
-            # Split (bq == bkv) | ((bkv == 1) & (bm_b == bq)) into CNF clauses so
-            # ShapeEnv records Eq(bq, bkv) | Eq(bkv, 1) directly for downstream
-            # Inductor flex_attention / flex_decoding lowering checks.
-            torch._check_value((bq == bkv) | (bkv == 1), _bm_mismatch_msg)
-            torch._check_value((bq == bkv) | (bm_b == bq), _bm_mismatch_msg)
 
     # Read before _check_kv_batch, whose asserts can replace an unbacked bq or bk with
     # a constant.
@@ -2621,8 +2623,9 @@ def flex_attention(
             )
     bq, bk, bv = query.size(0), key.size(0), value.size(0)
     bm_b = block_mask.kv_num_blocks.size(0) if block_mask is not None else None
-    # isinstance(size, torch.SymInt) is False for sizes Dynamo traces, so gate on
-    # compiling instead.
+    # Only while compiling: these checks would also work in eager, but they would
+    # change which inputs error and how. isinstance(size, torch.SymInt) is False
+    # for sizes Dynamo traces, so the gate is is_compiling().
     if torch.compiler.is_compiling():
         _check_traced_kv_batch(bq, bk, bv, bm_b)
     elif query.size(0) != key.size(0):
