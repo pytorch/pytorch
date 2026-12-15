@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -391,6 +392,240 @@ uint64_t emitClockSnapshotPacket(pbz::Trace& trace, uint32_t machineId) {
   return realtimeSampleNs;
 }
 
+// Map NVIDIA (computeMajor, computeMinor) to marketing architecture name,
+// matching Kineto's PerfettoTraceLogger.
+const char* nvidiaArchitectureForComputeCapability(int major, int minor) {
+  switch (major) {
+    case 5:
+      return "Maxwell";
+    case 6:
+      return "Pascal";
+    case 7:
+      return minor >= 5 ? "Turing" : "Volta";
+    case 8:
+      return minor >= 9 ? "Ada Lovelace" : "Ampere";
+    case 9:
+      return "Hopper";
+    case 10:
+      return "Blackwell";
+    default:
+      return "";
+  }
+}
+
+struct GpuIdentity {
+  std::string name;
+  std::string vendor;
+  std::string architecture;
+};
+
+GpuIdentity resolveGpuIdentity(const nlohmann::json& dev) {
+  const auto getStringValue = [&dev](const char* key) -> std::string {
+    const auto it = dev.find(key);
+    if (it == dev.end() || !it->is_string()) {
+      return {};
+    }
+    return it->get<std::string>();
+  };
+
+  GpuIdentity id{
+      getStringValue("name"),
+      getStringValue("vendor"),
+      getStringValue("architecture"),
+  };
+  const auto major = dev.find("computeMajor");
+  const auto minor = dev.find("computeMinor");
+  const bool isNvidia =
+      (!id.vendor.empty() && id.vendor.find("NVIDIA") != std::string::npos) ||
+      (id.vendor.empty() &&
+       (id.name.find("NVIDIA") != std::string::npos ||
+        (major != dev.end() && major->is_number_integer())));
+  if (isNvidia) {
+    id.vendor = "NVIDIA";
+    if (id.architecture.empty() && major != dev.end() &&
+        major->is_number_integer() && minor != dev.end() &&
+        minor->is_number_integer()) {
+      id.architecture = nvidiaArchitectureForComputeCapability(
+          major->get<int>(), minor->get<int>());
+    }
+  }
+  return id;
+}
+
+std::optional<int64_t> deviceIntField(
+    const nlohmann::json& dev,
+    const char* key) {
+  const auto it = dev.find(key);
+  if (it == dev.end() || !it->is_number_integer()) {
+    return std::nullopt;
+  }
+  return it->get<int64_t>();
+}
+
+// Position top-level deviceProperties entries by their `id` (with nullptr for
+// unclaimed slots) because Perfetto indexes GpuInfo.gpus by position == gpu_id.
+// Entries with `parentId` describe sub-devices and are skipped.
+std::vector<const nlohmann::json*> gpuInfoEntriesById(
+    const nlohmann::json& deviceProps) {
+  constexpr int64_t kMaxGpuId = 1024;
+  std::vector<const nlohmann::json*> entries;
+  std::vector<const nlohmann::json*> entriesWithoutId;
+  for (const auto& dev : deviceProps) {
+    if (!dev.is_object() || deviceIntField(dev, "parentId")) {
+      continue;
+    }
+    const std::optional<int64_t> id = deviceIntField(dev, "id");
+    if (!id) {
+      entriesWithoutId.push_back(&dev);
+      continue;
+    }
+    if (*id < 0 || *id > kMaxGpuId) {
+      continue;
+    }
+    const auto index = static_cast<size_t>(*id);
+    if (entries.size() <= index) {
+      entries.resize(index + 1, nullptr);
+    }
+    if (entries[index] == nullptr) {
+      entries[index] = &dev;
+    }
+  }
+  size_t nextFree = 0;
+  for (const nlohmann::json* dev : entriesWithoutId) {
+    while (nextFree < entries.size() && entries[nextFree] != nullptr) {
+      ++nextFree;
+    }
+    if (nextFree == entries.size()) {
+      entries.push_back(dev);
+    } else {
+      entries[nextFree] = dev;
+    }
+    ++nextFree;
+  }
+  return entries;
+}
+
+void emitTraceAttributesAndGpuInfo(
+    pbz::Trace& trace,
+    uint32_t machineId,
+    const std::vector<std::pair<std::string, std::string>>& metadata,
+    uint64_t realtimeSampleNs) {
+  nlohmann::json devicePropsJson;
+  bool hasDeviceProps = false;
+  bool hasOtherAttrs = false;
+  for (const auto& [name, raw] : metadata) {
+    if (name == "deviceProperties") {
+      auto parsed = nlohmann::json::parse(raw, nullptr, false);
+      if (parsed.is_string()) {
+        parsed =
+            nlohmann::json::parse(parsed.get<std::string>(), nullptr, false);
+      }
+      if (parsed.is_array()) {
+        devicePropsJson = std::move(parsed);
+        hasDeviceProps = true;
+        continue;
+      }
+    }
+    hasOtherAttrs = true;
+  }
+
+  // Emit native TraceAttributes (matching Kineto) for every metadata entry
+  // except `deviceProperties` (emitted as structured GpuInfo below).
+  if (hasOtherAttrs) {
+    auto* pkt = addPacket(trace, kServicePacketSequenceId, machineId);
+    auto* attrs = pkt->set_trace_attributes();
+    for (const auto& [key, raw] : metadata) {
+      if (key == "deviceProperties" && hasDeviceProps) {
+        continue;
+      }
+      std::string text = raw;
+      auto parsed = nlohmann::json::parse(raw, nullptr, false);
+      if (parsed.is_string()) {
+        text = parsed.get<std::string>();
+      }
+      auto* attr = attrs->add_attribute();
+      attr->set_key(key);
+      int64_t intVal = 0;
+      const auto [ptr, ec] =
+          std::from_chars(text.data(), text.data() + text.size(), intVal);
+      if (ec == std::errc{} && ptr == text.data() + text.size()) {
+        attr->set_long_value(intVal);
+      } else {
+        attr->set_string_value(text);
+      }
+    }
+  }
+
+  if (hasDeviceProps) {
+    const std::vector<const nlohmann::json*> gpuEntries =
+        gpuInfoEntriesById(devicePropsJson);
+    if (!gpuEntries.empty()) {
+      auto* pkt = addPacket(trace, kServicePacketSequenceId, machineId);
+      pkt->set_timestamp(realtimeSampleNs);
+      pkt->set_timestamp_clock_id(kTimestampClockId);
+      auto* gpuInfo = pkt->set_gpu_info();
+      for (const nlohmann::json* entry : gpuEntries) {
+        auto* gpu = gpuInfo->add_gpus();
+        if (entry == nullptr) {
+          continue;
+        }
+        const nlohmann::json& dev = *entry;
+        const GpuIdentity identity = resolveGpuIdentity(dev);
+        if (!identity.name.empty()) {
+          gpu->set_name(identity.name);
+        }
+        if (!identity.vendor.empty()) {
+          gpu->set_vendor(identity.vendor);
+        }
+        if (!identity.architecture.empty()) {
+          gpu->set_architecture(identity.architecture);
+        }
+        if (const auto bdf = dev.find("pciBdf"); bdf != dev.end() &&
+            bdf->is_string() && !bdf->get_ref<const std::string&>().empty()) {
+          gpu->set_pci_bdf(bdf->get<std::string>());
+        }
+
+        static constexpr std::pair<const char*, const char*> kExtraKeys[] = {
+            {"totalGlobalMem", "total_global_mem"},
+            {"computeMajor", "compute_major"},
+            {"computeMinor", "compute_minor"},
+            {"maxThreadsPerBlock", "max_threads_per_block"},
+            {"maxThreadsPerMultiprocessor", "max_threads_per_multiprocessor"},
+            {"regsPerBlock", "regs_per_block"},
+            {"regsPerMultiprocessor", "regs_per_multiprocessor"},
+            {"warpSize", "warp_size"},
+            {"sharedMemPerBlock", "shared_mem_per_block"},
+            {"sharedMemPerBlockOptin", "shared_mem_per_block_optin"},
+            {"sharedMemPerMultiprocessor", "shared_mem_per_multiprocessor"},
+            {"numSms", "num_sms"},
+            {"peClockMhz", "pe_clock_mhz"},
+        };
+        for (const auto& [jsonKey, extraKey] : kExtraKeys) {
+          auto it = dev.find(jsonKey);
+          if (it == dev.end() || it->is_null()) {
+            continue;
+          }
+          std::string value;
+          if (it->is_number_unsigned()) {
+            value = std::to_string(it->get<uint64_t>());
+          } else if (it->is_number_integer()) {
+            value = std::to_string(it->get<int64_t>());
+          } else if (it->is_number_float()) {
+            value = std::to_string(it->get<double>());
+          } else if (it->is_string()) {
+            value = it->get<std::string>();
+          } else {
+            value = it->dump();
+          }
+          auto* kv = gpu->add_extra_info();
+          kv->set_key(extraKey);
+          kv->set_value(value);
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): called from cuspy_python.cpp.
@@ -410,21 +645,17 @@ std::string cuspyEncodePftrace(
   const uint32_t machineId = perfettoMachineId();
   const DistributedIdentity distId = resolveDistributedIdentity(metadata);
 
-  // Preamble: real POSIX ClockSnapshot (primary clock = BOOTTIME), matching
-  // Kineto's PerfettoTraceLogger. Event packets on the producer sequence
-  // inherit BUILTIN_CLOCK_REALTIME via TracePacketDefaults below so
-  // trace_processor converts Cuspy's Unix-epoch timestamps to BOOTTIME
-  // accurately.
-  (void)emitClockSnapshotPacket(*trace.get(), machineId);
+  // Preamble: real POSIX ClockSnapshot (primary clock = BOOTTIME),
+  // TraceAttributes, and GpuInfo, matching Kineto's PerfettoTraceLogger.
+  // Event packets on the producer sequence inherit BUILTIN_CLOCK_REALTIME via
+  // TracePacketDefaults below so trace_processor converts Cuspy's Unix-epoch
+  // timestamps to BOOTTIME accurately.
+  const uint64_t realtimeSampleNs =
+      emitClockSnapshotPacket(*trace.get(), machineId);
 
   if (!metadata.empty()) {
-    auto* pkt = addPacket(*trace.get(), kServicePacketSequenceId, machineId);
-    auto* bundle = pkt->set_chrome_events();
-    for (const auto& [name, json] : metadata) {
-      auto* md = bundle->add_metadata();
-      md->set_name(name);
-      md->set_json_value(json);
-    }
+    emitTraceAttributesAndGpuInfo(
+        *trace.get(), machineId, metadata, realtimeSampleNs);
   }
 
   // Per-gpu InternedGpuCounterDescriptor iid (its own interned-id space). The

@@ -2227,13 +2227,14 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertEqual(extra["In msg nelems"], "1024")
 
     def test_pftrace_keeps_overlap_and_chrome_metadata(self):
-        # The .pftrace export keeps what the chrome export of the same window carries: GPU
-        # render stages that overlap on a lane keep their exact CUPTI durations (not cut at the
-        # next op's start), and the chrome JSON's top-level fields are written as
-        # ChromeMetadata (name + json_value). Runs the REAL native encoder, gunzips, decodes
-        # the protobuf. No CUDA. Field numbers (perfetto.h): TracePacket.chrome_events=5,
-        # gpu_render_stage_event=53; ChromeEventBundle.metadata=2; ChromeMetadata.name=1,
-        # json_value=5; GpuRenderStageEvent.event_id=1, duration=2.
+        # The .pftrace export keeps what the chrome export of the same window carries:
+        # GPU render stages that overlap on a lane keep their exact CUPTI durations
+        # (not cut at the next op's start), and the chrome JSON's top-level fields are
+        # written as native TraceAttributes (matching Kineto). Runs the REAL native
+        # encoder, gunzips, decodes the protobuf. No CUDA. Field numbers (perfetto.h):
+        # TracePacket.chrome_events=5, gpu_render_stage_event=53, trace_attributes=126;
+        # TraceAttributes.attribute=1; Attribute.key=1, long_value=2, string_value=3;
+        # GpuRenderStageEvent.event_id=1, duration=2.
         import tempfile
 
         import numpy as np
@@ -2297,30 +2298,47 @@ class TestCuspyRecordsCUDA(TestCase):
             packets = _pftrace_packets(out_path)
 
         dur_by_event: dict[int, int] = {}
-        chrome_md: dict[str, str] = {}
+        trace_attrs: dict[str, int | str] = {}
+        chrome_event_pkts = 0
         for pkt in packets:
-            for fn, _wt, v in _pb_fields(pkt):
-                if fn == 53:
+            for fn, wt, v in _pb_fields(pkt):
+                if fn == 53 and wt == 2:
                     stage = {sfn: sv for sfn, swt, sv in _pb_fields(v) if swt == 0}
                     dur_by_event[stage[1]] = stage[2]
                 elif fn == 5:
-                    for bfn, _bwt, bv in _pb_fields(v):
-                        if bfn == 2:
-                            md = {
-                                mfn: bytes(mv).decode()
-                                for mfn, _mwt, mv in _pb_fields(bv)
-                            }
-                            chrome_md[md[1]] = md[5]
+                    chrome_event_pkts += 1
+                elif fn == 126 and wt == 2:
+                    for afn, awt, av in _pb_fields(v):
+                        if afn == 1 and awt == 2:
+                            af = _pb_fields(av)
+                            key = next(
+                                (
+                                    bytes(kv).decode()
+                                    for kfn, kwt, kv in af
+                                    if kfn == 1 and kwt == 2
+                                ),
+                                "",
+                            )
+                            val = next(
+                                (
+                                    kv if kwt == 0 else bytes(kv).decode()
+                                    for kfn, kwt, kv in af
+                                    if kfn in (2, 3)
+                                ),
+                                None,
+                            )
+                            trace_attrs[key] = val
 
         # Row order is stable; with world_size=8, rank=3 (rankBits=3, localRank=3),
         # event_ids are rank-namespaced as (raw_id << 3) | 3: row 0 -> 11, row 1 -> 19.
         self.assertEqual(dur_by_event, {(1 << 3) | 3: 2000, (2 << 3) | 3: 500})
 
-        self.assertEqual(json.loads(chrome_md["distributedInfo"]), distributed_info)
-        self.assertEqual(json.loads(chrome_md["baseTimeNanoseconds"]), 0)
-        self.assertNotIn("traceEvents", chrome_md)
+        self.assertEqual(chrome_event_pkts, 0)
+        self.assertEqual(json.loads(trace_attrs["distributedInfo"]), distributed_info)
+        self.assertEqual(trace_attrs["baseTimeNanoseconds"], 0)
+        self.assertNotIn("traceEvents", trace_attrs)
         # The export's traceName (as chrome sets it), not the CPU input's own.
-        self.assertEqual(json.loads(chrome_md["traceName"]), "my_trace")
+        self.assertEqual(trace_attrs["traceName"], "my_trace")
 
     def test_pftrace_clock_snapshot_and_defaults(self):
         # Verify the .pftrace clock preamble matches Kineto's PerfettoTraceLogger:
@@ -2565,6 +2583,123 @@ class TestCuspyRecordsCUDA(TestCase):
             self.assertEqual(dims.get("rank"), 5)
         self.assertEqual(rs5, [(5, []), (9, [5])])
         self.assertEqual(cs5, [{5}])
+
+    def test_pftrace_trace_attributes_and_gpu_info(self):
+        # Verify native TraceAttributes (field 126) and structured GpuInfo (field
+        # 128) replace legacy chrome_events.metadata, matching Kineto:
+        # - deviceProperties -> GpuInfo indexed by device `id` (sparse slots padded
+        #   with empty entries; `parentId` sub-devices skipped), with inferred
+        #   NVIDIA vendor/architecture and snake_case extra_info.
+        # - Remaining metadata -> typed TraceAttributes (long_value / string_value).
+        import tempfile
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        device_props = [
+            {
+                "id": 2,
+                "name": "NVIDIA H100 80GB HBM3",
+                "totalGlobalMem": 85899345920,
+                "computeMajor": 9,
+                "computeMinor": 0,
+                "numSms": 132,
+                "warpSize": 32,
+                "pciBdf": "0000:1b:00.0",
+            },
+            {
+                "id": 99,
+                "parentId": 2,
+                "name": "Subdevice",
+            },
+        ]
+        cpu = {
+            "baseTimeNanoseconds": 123456,
+            "schemaVersion": "1",
+            "displayTimeUnit": "ms",
+            "deviceProperties": device_props,
+            "traceEvents": [],
+        }
+        window = {"columns": {}, "user_annotations": {}}
+        with tempfile.TemporaryDirectory() as d:
+            cpu_path = os.path.join(d, "cpu.json")
+            with open(cpu_path, "wb") as f:
+                f.write(json.dumps(cpu).encode())
+            out_path = os.path.join(d, "out.pftrace")
+            merge_trace_window_into_chrome_trace(
+                cpu_path, out_path, window, trace_name="gpu_info_test"
+            )
+            packets = _pftrace_packets(out_path)
+
+        chrome_pkts = 0
+        attrs: dict[str, tuple[int, int | str]] = {}
+        gpus: list[dict[str, object]] = []
+        for pkt in packets:
+            for fn, wt, v in _pb_fields(pkt):
+                if fn == 5:
+                    chrome_pkts += 1
+                elif fn == 126 and wt == 2:
+                    for afn, awt, av in _pb_fields(v):
+                        if afn == 1 and awt == 2:
+                            af = _pb_fields(av)
+                            key = next(
+                                bytes(kv).decode()
+                                for kfn, kwt, kv in af
+                                if kfn == 1 and kwt == 2
+                            )
+                            for kfn, kwt, kv in af:
+                                if kfn == 2 and kwt == 0:
+                                    attrs[key] = (2, kv)
+                                elif kfn == 3 and kwt == 2:
+                                    attrs[key] = (3, bytes(kv).decode())
+                elif fn == 128 and wt == 2:
+                    for gfn, gwt, gv in _pb_fields(v):
+                        if gfn != 1 or gwt != 2:
+                            continue
+                        info: dict[str, object] = {}
+                        extra: dict[str, str] = {}
+                        for fnum, fwt, fv in _pb_fields(gv):
+                            if fnum == 1 and fwt == 2:
+                                info["name"] = bytes(fv).decode()
+                            elif fnum == 2 and fwt == 2:
+                                info["vendor"] = bytes(fv).decode()
+                            elif fnum == 4 and fwt == 2:
+                                info["architecture"] = bytes(fv).decode()
+                            elif fnum == 7 and fwt == 2:
+                                info["pci_bdf"] = bytes(fv).decode()
+                            elif fnum == 6 and fwt == 2:
+                                kv = {
+                                    kfn: bytes(kvv).decode()
+                                    for kfn, kwt, kvv in _pb_fields(fv)
+                                    if kwt == 2
+                                }
+                                extra[kv[1]] = kv[2]
+                        info["extra"] = extra
+                        gpus.append(info)
+
+        self.assertEqual(chrome_pkts, 0)
+        self.assertNotIn("deviceProperties", attrs)
+        self.assertEqual(attrs["baseTimeNanoseconds"], (2, 123456))
+        self.assertEqual(attrs["schemaVersion"], (2, 1))
+        self.assertEqual(attrs["displayTimeUnit"], (3, "ms"))
+        self.assertEqual(attrs["traceName"], (3, "gpu_info_test"))
+
+        self.assertEqual(len(gpus), 3)
+        self.assertEqual(gpus[0], {"extra": {}})
+        self.assertEqual(gpus[1], {"extra": {}})
+        self.assertEqual(gpus[2]["name"], "NVIDIA H100 80GB HBM3")
+        self.assertEqual(gpus[2]["vendor"], "NVIDIA")
+        self.assertEqual(gpus[2]["architecture"], "Hopper")
+        self.assertEqual(gpus[2]["pci_bdf"], "0000:1b:00.0")
+        self.assertEqual(
+            gpus[2]["extra"],
+            {
+                "total_global_mem": "85899345920",
+                "compute_major": "9",
+                "compute_minor": "0",
+                "num_sms": "132",
+                "warp_size": "32",
+            },
+        )
 
     def test_pftrace_render_stage_spreads_graph_annotation(self):
         # A graph-node annotation (mark_kernels region -- e.g. a collective's process-group
