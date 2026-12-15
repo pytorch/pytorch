@@ -34,7 +34,8 @@ inline bool use_fp32_for_bf16_gemm() {
   return false;
 #elif defined(BLAS_HAS_OPENBLAS_GET_CORENAME)
   // OpenBLAS can select its N1 fallback even on a BF16-capable host.
-  return std::string_view(openblas_get_corename()) == "neoversen1";
+  const char* core = openblas_get_corename();
+  return core != nullptr && std::string_view(core) == "neoversen1";
 #elif defined(BLAS_HAS_SBGEMM) || AT_MKLDNN_ACL_ENABLED()
   return false;
 #else
