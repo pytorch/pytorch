@@ -150,6 +150,7 @@ from torch.fx.experimental.symbolic_shapes import (
     _CppShapeGuardsHelper,
     _get_placeholder_expr,
     _ShapeGuardsHelper,
+    ConstraintViolationError,
     EqualityConstraint,
     has_free_unbacked_symbols,
     is_symbolic,
@@ -935,6 +936,7 @@ class GuardBuilder(GuardBuilderBase):
         # shape env guards get run after tensor match guards (since the
         # tensor match guards make sure we actually have tensors)
         self.shape_env_code: list[GuardCodeList] = []
+        self.shape_env_verbose_code_parts: list[str] = []
 
         # Collect the guard managers and debug info to insert no tensor aliasing
         # guards.
@@ -3435,6 +3437,7 @@ class GuardBuilder(GuardBuilderBase):
                 # No valid C++ compiler to compile the shape guard
                 pass
             else:
+                self.shape_env_verbose_code_parts = verbose_code_parts.exprs
                 install_symbolic_shape_guard(
                     guard_managers,
                     len(int_source_to_symbol),
@@ -3450,6 +3453,7 @@ class GuardBuilder(GuardBuilderBase):
         # at the very end of the RootGuardManager via epilogue guards.
         # TODO(anijain2305,williamwen42) - Consider moving this to C++.
         if python_code_parts.exprs:
+            self.shape_env_verbose_code_parts = verbose_code_parts.exprs
             self.add_python_lambda_leaf_guard_to_root(
                 python_code_parts.exprs,
                 verbose_code_parts.exprs,
@@ -5209,6 +5213,34 @@ class CheckFunctionManager:
                     CompileContext.current_compile_id(),
                     backend=None,  # no need to set this because we are trying to find the offending guard entry
                 )
+                # Constraints on unbacked inputs (e.g. ShapesSpec bounds,
+                # derived/dedup equalities, or mark_unbacked min/max/shape_id)
+                # are enforced via SHAPE_ENV guards rather than eagerly at
+                # symbol creation time, so an input that violates them fails
+                # the SHAPE_ENV guard on the very frame it was created.
+                shape_env = output_graph.shape_env
+                shape_guards = builder.shape_env_verbose_code_parts
+                if shape_env is not None and shape_env.unbacked_inputs and shape_guards:
+                    debug_info = self.guard_manager.check_verbose(
+                        output_graph.local_scope
+                    )
+                    # C++ SymbolicShapeGuard appends a trailing
+                    # '"Shape guard failed with values: ..."' diagnostic to
+                    # verbose_code_parts (torch/csrc/dynamo/guards.cpp).
+                    is_shape_env_guard = not debug_info.result and (
+                        debug_info.verbose_code_parts == shape_guards
+                        or (
+                            len(debug_info.verbose_code_parts) == len(shape_guards) + 1
+                            and debug_info.verbose_code_parts[:-1] == shape_guards
+                            and debug_info.verbose_code_parts[-1].startswith(
+                                '"Shape guard failed with values:'
+                            )
+                        )
+                    )
+                    if is_shape_env_guard:
+                        raise ConstraintViolationError(
+                            f"Input violates a constraint on its dynamic shapes: {reasons}"
+                        )
                 raise AssertionError(
                     "Guard failed on the same frame it was created. This is a bug - please create an issue."
                     f"Guard fail reason: {reasons}"
