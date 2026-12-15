@@ -409,22 +409,18 @@ LINEAR_REDUCTION_OP_MAP = {
     aten.any.default: "sum",
     aten.any.dim: "sum",
     aten.any.dims: "sum",
-    aten.any.out: "sum",
     aten.sum.default: "sum",
     aten.sum.dim_IntList: "sum",
     prims.sum.default: "sum",
     # These are only valid when there is no padding
     aten.prod.default: "product",
     aten.prod.dim_int: "product",
-    aten.prod.int_out: "product",
     prims.prod.default: "product",
     aten.max.default: "max",
     aten.min.default: "min",
     aten.amax.default: "max",
-    aten.amax.out: "max",
     prims.amax.default: "max",
     aten.amin.default: "min",
-    aten.amin.out: "min",
     prims.amin.default: "min",
     aten.nansum.default: "sum",
 }
@@ -445,13 +441,11 @@ NON_LINEAR_BOOL_REDUCTION_OPS = [
     aten.any.default,
     aten.any.dim,
     aten.any.dims,
-    aten.any.out,
 ]
 
 MEAN_REDUCTION_OPS = [
     aten.mean.default,
     aten.mean.dim,
-    aten.mean.out,
 ]
 
 ARGMAX_ARGMIN_OPS = {
@@ -1050,11 +1044,41 @@ def _dim_keepdim_from_schema(
     return dim, keepdim
 
 
+def _vector_norm_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject norm strategies without an identity that leave a reduced dim's shard empty.
+
+    The vector_norm kernel raises on an empty reduced dim for ord = inf and for
+    every negative ord (-inf, and finite ones like -1 or -2.5): these norms have
+    no identity, so the rank holding an empty shard raises while the other
+    ranks wait in the all-reduce. Shard splits like torch.chunk, so 6 rows on 4
+    ranks are split 2, 2, 2, 0. The other norms (ord >= 0 finite) reduce an
+    empty shard to 0, which the Partial reduction ignores. Foreach ops reach
+    this with the per-tensor op, whose ord is also the second argument.
+    """
+    args = op_schema.args_schema
+    norm_type = args[1] if len(args) > 1 else 2
+    if not isinstance(norm_type, (int, float, str)):
+        raise AssertionError(f"Expected int, float, or str, got {type(norm_type)}")
+    norm_type = float(norm_type)
+    if not (norm_type < 0 or norm_type == math.inf):
+        return True
+    input_spec = input_specs[0]
+    dim, _ = _dim_keepdim_from_schema(op_schema.op, args, op_schema.kwargs_schema)
+    dims = _infer_reduction_dims(dim, input_spec.ndim, op_schema.op)
+    return not has_empty_shard(input_spec, dims)
+
+
 @register_single_dim_strategy(
     [aten.linalg_vector_norm.default, aten.norm.Scalar],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_vector_norm_full_mesh_strategy_filter,
 )
 def vector_norm_single_dim_strategy(
     op: torch._ops.OpOverload,
@@ -1093,6 +1117,7 @@ register_single_dim_strategy(
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_vector_norm_full_mesh_strategy_filter,
 )(vector_norm_single_dim_strategy)
 
 

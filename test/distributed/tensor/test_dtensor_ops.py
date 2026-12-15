@@ -751,8 +751,6 @@ ops_unbacked_dtensor_dde = {
     xfail("_segment_reduce", "offsets"),
     xfail("_native_batch_norm_legit"),
     xfail("_unsafe_masked_index"),
-    xfail("addmm"),
-    xfail("addmm", "decomposed"),
     xfail("argsort"),
     xfail("argwhere"),
     xfail("as_strided"),
