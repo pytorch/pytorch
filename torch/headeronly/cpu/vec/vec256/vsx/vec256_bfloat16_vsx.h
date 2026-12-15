@@ -53,7 +53,9 @@ inline void load_fp32_from_bf16(
   load_fp32_from_bf16(data, out2);
 }
 
-inline void load_fp32_from_fp16(const torch::headeronly::Half* data, Vectorized<float>& out) {
+inline void load_fp32_from_fp16(
+    const torch::headeronly::Half* data,
+    Vectorized<float>& out) {
   __at_align__ float values[Vectorized<float>::size()];
   for (const auto k : torch::headeronly::irange(Vectorized<float>::size())) {
     values[k] = data[k];

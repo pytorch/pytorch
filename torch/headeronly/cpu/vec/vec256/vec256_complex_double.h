@@ -20,8 +20,8 @@ inline namespace CPU_CAPABILITY {
 #if defined(CPU_CAPABILITY_AVX2)
 
 template <>
-struct is_vec_specialized_for<torch::headeronly::complex<double>> : std::bool_constant<true> {
-};
+struct is_vec_specialized_for<torch::headeronly::complex<double>>
+    : std::bool_constant<true> {};
 
 template <>
 class Vectorized<torch::headeronly::complex<double>> {
@@ -44,7 +44,9 @@ class Vectorized<torch::headeronly::complex<double>> {
     double imag_value = val.imag();
     values = _mm256_setr_pd(real_value, imag_value, real_value, imag_value);
   }
-  Vectorized(torch::headeronly::complex<double> val1, torch::headeronly::complex<double> val2) {
+  Vectorized(
+      torch::headeronly::complex<double> val1,
+      torch::headeronly::complex<double> val2) {
     values = _mm256_setr_pd(val1.real(), val1.imag(), val2.real(), val2.imag());
   }
   operator __m256d() const {
@@ -118,7 +120,8 @@ class Vectorized<torch::headeronly::complex<double>> {
   const torch::headeronly::complex<double>& operator[](int idx) const = delete;
   torch::headeronly::complex<double>& operator[](int idx) = delete;
   Vectorized<torch::headeronly::complex<double>> map(
-      torch::headeronly::complex<double> (*const f)(const torch::headeronly::complex<double>&)) const {
+      torch::headeronly::complex<double> (*const f)(
+          const torch::headeronly::complex<double>&)) const {
     __at_align__ torch::headeronly::complex<double> tmp[size()];
     store(tmp);
     for (const auto i : torch::headeronly::irange(size())) {
@@ -412,7 +415,8 @@ Vectorized<torch::headeronly::complex<double>> inline operator/(
       out[Vectorized<torch::headeronly::complex<double>>::size()];
   a.store(tmp1);
   b.store(tmp2);
-  for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<double>>::size())) {
+  for (const auto i : torch::headeronly::irange(
+           Vectorized<torch::headeronly::complex<double>>::size())) {
     out[i] = tmp1[i] / tmp2[i];
   }
   return _mm256_loadu_pd(reinterpret_cast<const double*>(out));
@@ -437,8 +441,8 @@ inline Vectorized<torch::headeronly::complex<double>> Vectorized<
   return loadu(tmp);
 }
 
-inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::atan()
-    const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<
+    torch::headeronly::complex<double>>::atan() const {
   // TODO: The vectorized implementation requires special handling for the case
   // where real number/imag number is 0/Inf/NaN.
   // // atan(x) = i/2 * ln((i + z)/(i - z))
@@ -499,8 +503,9 @@ Vectorized<torch::headeronly::complex<double>> inline operator^(
   return _mm256_xor_pd(a, b);
 }
 
-inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::eq(
-    const Vectorized<torch::headeronly::complex<double>>& other) const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<
+    torch::headeronly::complex<double>>::
+    eq(const Vectorized<torch::headeronly::complex<double>>& other) const {
   auto eq = (*this == other); // compares real and imag individually
   // If both real numbers and imag numbers are equal, then the complex numbers
   // are equal
@@ -508,8 +513,9 @@ inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeron
       Vectorized<torch::headeronly::complex<double>>(_mm256_set1_pd(1.0));
 }
 
-inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::ne(
-    const Vectorized<torch::headeronly::complex<double>>& other) const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<
+    torch::headeronly::complex<double>>::
+    ne(const Vectorized<torch::headeronly::complex<double>>& other) const {
   auto ne = (*this != other); // compares real and imag individually
   // If either real numbers or imag numbers are not equal, then the complex
   // numbers are not equal

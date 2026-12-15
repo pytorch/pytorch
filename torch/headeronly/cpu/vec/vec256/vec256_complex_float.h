@@ -19,8 +19,8 @@ inline namespace CPU_CAPABILITY {
 #if defined(CPU_CAPABILITY_AVX2)
 
 template <>
-struct is_vec_specialized_for<torch::headeronly::complex<float>> : std::bool_constant<true> {
-};
+struct is_vec_specialized_for<torch::headeronly::complex<float>>
+    : std::bool_constant<true> {};
 
 template <>
 class Vectorized<torch::headeronly::complex<float>> {
@@ -185,7 +185,8 @@ class Vectorized<torch::headeronly::complex<float>> {
   const torch::headeronly::complex<float>& operator[](int idx) const = delete;
   torch::headeronly::complex<float>& operator[](int idx) = delete;
   Vectorized<torch::headeronly::complex<float>> map(
-      torch::headeronly::complex<float> (*const f)(const torch::headeronly::complex<float>&)) const {
+      torch::headeronly::complex<float> (*const f)(
+          const torch::headeronly::complex<float>&)) const {
     __at_align__ torch::headeronly::complex<float> tmp[size()];
     store(tmp);
     for (const auto i : torch::headeronly::irange(size())) {
@@ -345,7 +346,8 @@ class Vectorized<torch::headeronly::complex<float>> {
   Vectorized<torch::headeronly::complex<float>> exp2() const {
     // Use identity 2**x = exp(log(2) * x)
     const __m256 ln_2 = _mm256_set1_ps(torch::headeronly::ln_2<float>);
-    Vectorized<torch::headeronly::complex<float>> scaled_values = _mm256_mul_ps(values, ln_2);
+    Vectorized<torch::headeronly::complex<float>> scaled_values =
+        _mm256_mul_ps(values, ln_2);
     return scaled_values.exp();
   }
   Vectorized<torch::headeronly::complex<float>> expm1() const {
@@ -492,10 +494,12 @@ Vectorized<torch::headeronly::complex<float>> inline operator/(
       tmp1[Vectorized<torch::headeronly::complex<float>>::size()];
   __at_align__ torch::headeronly::complex<float>
       tmp2[Vectorized<torch::headeronly::complex<float>>::size()];
-  __at_align__ torch::headeronly::complex<float> out[Vectorized<torch::headeronly::complex<float>>::size()];
+  __at_align__ torch::headeronly::complex<float>
+      out[Vectorized<torch::headeronly::complex<float>>::size()];
   a.store(tmp1);
   b.store(tmp2);
-  for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<float>>::size())) {
+  for (const auto i : torch::headeronly::irange(
+           Vectorized<torch::headeronly::complex<float>>::size())) {
     out[i] = tmp1[i] / tmp2[i];
   }
   return _mm256_loadu_ps(reinterpret_cast<const float*>(out));
@@ -520,8 +524,8 @@ inline Vectorized<torch::headeronly::complex<float>> Vectorized<
   return loadu(tmp);
 }
 
-inline Vectorized<torch::headeronly::complex<float>> Vectorized<torch::headeronly::complex<float>>::atan()
-    const {
+inline Vectorized<torch::headeronly::complex<float>> Vectorized<
+    torch::headeronly::complex<float>>::atan() const {
   // TODO: The vectorized implementation requires special handling for the case
   // where real number/imag number is 0/Inf/NaN.
   // // atan(x) = i/2 * ln((i + z)/(i - z))
@@ -583,8 +587,9 @@ Vectorized<torch::headeronly::complex<float>> inline operator^(
   return _mm256_xor_ps(a, b);
 }
 
-inline Vectorized<torch::headeronly::complex<float>> Vectorized<torch::headeronly::complex<float>>::eq(
-    const Vectorized<torch::headeronly::complex<float>>& other) const {
+inline Vectorized<torch::headeronly::complex<float>> Vectorized<
+    torch::headeronly::complex<float>>::
+    eq(const Vectorized<torch::headeronly::complex<float>>& other) const {
   auto eq = (*this == other); // compares real and imag individually
   // If both real numbers and imag numbers are equal, then the complex numbers
   // are equal
@@ -592,8 +597,9 @@ inline Vectorized<torch::headeronly::complex<float>> Vectorized<torch::headeronl
       Vectorized<torch::headeronly::complex<float>>(_mm256_set1_ps(1.0f));
 }
 
-inline Vectorized<torch::headeronly::complex<float>> Vectorized<torch::headeronly::complex<float>>::ne(
-    const Vectorized<torch::headeronly::complex<float>>& other) const {
+inline Vectorized<torch::headeronly::complex<float>> Vectorized<
+    torch::headeronly::complex<float>>::
+    ne(const Vectorized<torch::headeronly::complex<float>>& other) const {
   auto ne = (*this != other); // compares real and imag individually
   // If either real numbers or imag numbers are not equal, then the complex
   // numbers are not equal

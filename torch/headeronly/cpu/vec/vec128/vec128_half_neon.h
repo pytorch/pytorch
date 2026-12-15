@@ -58,16 +58,18 @@ struct BlendHalfRegs<index, false> {
 };
 
 template <>
-struct is_vec_specialized_for<torch::headeronly::Half> : std::bool_constant<true> {};
+struct is_vec_specialized_for<torch::headeronly::Half>
+    : std::bool_constant<true> {};
 
 // On ARM, Half type supports float16_t->Half constructor and Half->float16_t
 // conversion
 template <>
-class Vectorized<torch::headeronly::Half> : public Vectorized16<
-                                  float16x8_t,
-                                  torch::headeronly::Half,
-                                  BlendHalfRegs,
-                                  Vectorized<torch::headeronly::Half>> {
+class Vectorized<torch::headeronly::Half>
+    : public Vectorized16<
+          float16x8_t,
+          torch::headeronly::Half,
+          BlendHalfRegs,
+          Vectorized<torch::headeronly::Half>> {
   using Base = Vectorized16<
       float16x8_t,
       torch::headeronly::Half,
@@ -196,7 +198,9 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 
     return vec;
   }
-  static Vectorized<torch::headeronly::Half> loadu(const void* ptr, int64_t count = size()) {
+  static Vectorized<torch::headeronly::Half> loadu(
+      const void* ptr,
+      int64_t count = size()) {
     if (count == size()) {
       return vld1q_f16(reinterpret_cast<const float16_t*>(ptr));
     }
@@ -258,9 +262,11 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
     store(tmp);
     for (const auto i : torch::headeronly::irange(size())) {
       if (torch::headeronly::_isnan(tmp[i])) {
-        std::memset(static_cast<void*>(&res[i]), 0xFF, sizeof(torch::headeronly::Half));
+        std::memset(
+            static_cast<void*>(&res[i]), 0xFF, sizeof(torch::headeronly::Half));
       } else {
-        std::memset(static_cast<void*>(&res[i]), 0, sizeof(torch::headeronly::Half));
+        std::memset(
+            static_cast<void*>(&res[i]), 0, sizeof(torch::headeronly::Half));
       }
     }
     return loadu(res);
@@ -270,7 +276,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
     __at_align__ torch::headeronly::Half tmp[size()];
     store(tmp);
     for (const auto i : torch::headeronly::irange(size())) {
-      if (torch::headeronly::_isnan(tmp[i]) || torch::headeronly::_isinf(tmp[i])) {
+      if (torch::headeronly::_isnan(tmp[i]) ||
+          torch::headeronly::_isinf(tmp[i])) {
         return true;
       }
     }
@@ -313,7 +320,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
     return map_with_vec_float_method(&Vectorized<float>::reciprocal);
 #endif
   }
-  Vectorized<torch::headeronly::Half> operator==(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator==(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vceqq_f16(values, other.values)));
@@ -323,7 +331,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> operator!=(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator!=(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vmvnq_u16(vceqq_f16(values, other.values))));
@@ -333,7 +342,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> operator<(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator<(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcltq_f16(values, other.values)));
@@ -343,7 +353,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> operator<=(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator<=(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcleq_f16(values, other.values)));
@@ -353,7 +364,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> operator>(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator>(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcgtq_f16(values, other.values)));
@@ -363,7 +375,8 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> operator>=(const Vectorized<torch::headeronly::Half>& other) const {
+  Vectorized<torch::headeronly::Half> operator>=(
+      const Vectorized<torch::headeronly::Half>& other) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     return Vectorized<torch::headeronly::Half>(
         vreinterpretq_f16_u16(vcgeq_f16(values, other.values)));
@@ -373,17 +386,25 @@ class Vectorized<torch::headeronly::Half> : public Vectorized16<
 #endif
   }
 
-  Vectorized<torch::headeronly::Half> eq(const Vectorized<torch::headeronly::Half>& other) const;
-  Vectorized<torch::headeronly::Half> ne(const Vectorized<torch::headeronly::Half>& other) const;
-  Vectorized<torch::headeronly::Half> gt(const Vectorized<torch::headeronly::Half>& other) const;
-  Vectorized<torch::headeronly::Half> ge(const Vectorized<torch::headeronly::Half>& other) const;
-  Vectorized<torch::headeronly::Half> lt(const Vectorized<torch::headeronly::Half>& other) const;
-  Vectorized<torch::headeronly::Half> le(const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> eq(
+      const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ne(
+      const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> gt(
+      const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> ge(
+      const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> lt(
+      const Vectorized<torch::headeronly::Half>& other) const;
+  Vectorized<torch::headeronly::Half> le(
+      const Vectorized<torch::headeronly::Half>& other) const;
 }; // Vectorized<Half>
 
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_half_float(
     const Vectorized<torch::headeronly::Half>& a) {
-  static_assert(Vectorized<torch::headeronly::Half>::size() == 2 * Vectorized<float>::size());
+  static_assert(
+      Vectorized<torch::headeronly::Half>::size() ==
+      2 * Vectorized<float>::size());
   float16x8_t x = a;
   float32x4_t x1 = vcvt_f32_f16(vget_low_f16(x));
   float32x4_t x2 = vcvt_f32_f16(vget_high_f16(x));
@@ -392,7 +413,9 @@ inline std::tuple<Vectorized<float>, Vectorized<float>> convert_half_float(
 inline Vectorized<torch::headeronly::Half> convert_float_half(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
-  static_assert(Vectorized<torch::headeronly::Half>::size() == 2 * Vectorized<float>::size());
+  static_assert(
+      Vectorized<torch::headeronly::Half>::size() ==
+      2 * Vectorized<float>::size());
   float32x4_t x = a;
   float32x4_t y = b;
   float16x4_t x1 = vcvt_f16_f32(x);
@@ -456,7 +479,8 @@ Vectorized<torch::headeronly::Half> inline operator/(
 }
 
 // frac. Implement this here so we can use subtraction
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::frac() const {
+inline Vectorized<torch::headeronly::Half> Vectorized<
+    torch::headeronly::Half>::frac() const {
   return *this - this->trunc();
 }
 
@@ -540,33 +564,33 @@ Vectorized<torch::headeronly::Half> inline operator^(
       veorq_u16(vreinterpretq_u16_f16(a), vreinterpretq_u16_f16(b))));
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::eq(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    eq(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this == other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ne(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    ne(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this != other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::gt(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    gt(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this > other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::ge(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    ge(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this >= other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::lt(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    lt(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this < other) & Vectorized<torch::headeronly::Half>(1);
 }
 
-inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::le(
-    const Vectorized<torch::headeronly::Half>& other) const {
+inline Vectorized<torch::headeronly::Half> Vectorized<torch::headeronly::Half>::
+    le(const Vectorized<torch::headeronly::Half>& other) const {
   return (*this <= other) & Vectorized<torch::headeronly::Half>(1);
 }
 

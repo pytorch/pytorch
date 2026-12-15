@@ -28,12 +28,18 @@ inline void convert(const float* src, uint8_t* dst, int64_t n) {
 }
 
 template <>
-inline void convert(const torch::headeronly::Half* src, uint8_t* dst, int64_t n) {
+inline void convert(
+    const torch::headeronly::Half* src,
+    uint8_t* dst,
+    int64_t n) {
   convertToUint8(src, dst, n);
 }
 
 template <>
-inline void convert(const torch::headeronly::BFloat16* src, uint8_t* dst, int64_t n) {
+inline void convert(
+    const torch::headeronly::BFloat16* src,
+    uint8_t* dst,
+    int64_t n) {
   convertToUint8(src, dst, n);
 }
 
@@ -160,16 +166,18 @@ CONVERT_FROM_BOOL_TEMPLATE(double)
 
 #define CONVERT_FROM_FP16_TEMPLATE(to_type)                            \
   template <>                                                          \
-  inline void convert(const torch::headeronly::Half* src, to_type* dst, int64_t n) {  \
+  inline void convert(                                                 \
+      const torch::headeronly::Half* src, to_type* dst, int64_t n) {   \
     const float16_t* srcPtr = reinterpret_cast<const float16_t*>(src); \
     return convertImpl<float16_t, to_type>(srcPtr, dst, n);            \
   }
 
-#define CONVERT_TO_FP16_TEMPLATE(from_type)                             \
-  template <>                                                           \
-  inline void convert(const from_type* src, torch::headeronly::Half* dst, int64_t n) { \
-    float16_t* dstPtr = reinterpret_cast<float16_t*>(dst);              \
-    return convertImpl<from_type, float16_t>(src, dstPtr, n);           \
+#define CONVERT_TO_FP16_TEMPLATE(from_type)                            \
+  template <>                                                          \
+  inline void convert(                                                 \
+      const from_type* src, torch::headeronly::Half* dst, int64_t n) { \
+    float16_t* dstPtr = reinterpret_cast<float16_t*>(dst);             \
+    return convertImpl<from_type, float16_t>(src, dstPtr, n);          \
   }
 
 CONVERT_FROM_FP16_TEMPLATE(int8_t)
@@ -235,10 +243,11 @@ inline void convertFromBf16Impl(
     dst[i] = static_cast<to_type>(torch::headeronly::bit_cast<float>(tmp));
   }
 }
-#define CONVERT_FROM_BF16_TEMPLATE(to_type)                                \
-  template <>                                                              \
-  inline void convert(const torch::headeronly::BFloat16* src, to_type* dst, int64_t n) { \
-    return convertFromBf16Impl<to_type>(src, dst, n);                      \
+#define CONVERT_FROM_BF16_TEMPLATE(to_type)                              \
+  template <>                                                            \
+  inline void convert(                                                   \
+      const torch::headeronly::BFloat16* src, to_type* dst, int64_t n) { \
+    return convertFromBf16Impl<to_type>(src, dst, n);                    \
   }
 
 CONVERT_FROM_BF16_TEMPLATE(int8_t)
@@ -294,10 +303,11 @@ inline void convertToBf16Impl(
   }
 }
 
-#define CONVERT_TO_BF16_TEMPLATE(from_type)                                  \
-  template <>                                                                \
-  inline void convert(const from_type* src, torch::headeronly::BFloat16* dst, int64_t n) { \
-    return convertToBf16Impl<from_type>(src, dst, n);                        \
+#define CONVERT_TO_BF16_TEMPLATE(from_type)                                \
+  template <>                                                              \
+  inline void convert(                                                     \
+      const from_type* src, torch::headeronly::BFloat16* dst, int64_t n) { \
+    return convertToBf16Impl<from_type>(src, dst, n);                      \
   }
 
 CONVERT_TO_BF16_TEMPLATE(uint8_t)
@@ -321,7 +331,10 @@ inline void convertBoolToBfloat16Impl(
 }
 
 template <>
-inline void convert(const bool* src, torch::headeronly::BFloat16* dst, int64_t n) {
+inline void convert(
+    const bool* src,
+    torch::headeronly::BFloat16* dst,
+    int64_t n) {
   return convertBoolToBfloat16Impl(src, dst, n);
 }
 
@@ -340,7 +353,10 @@ inline void convertBfloat16ToBoolImpl(
 }
 
 template <>
-inline void convert(const torch::headeronly::BFloat16* src, bool* dst, int64_t n) {
+inline void convert(
+    const torch::headeronly::BFloat16* src,
+    bool* dst,
+    int64_t n) {
   return convertBfloat16ToBoolImpl(src, dst, n);
 }
 
@@ -524,7 +540,8 @@ struct VecConvert<torch::headeronly::BFloat16, 1, float, 2> {
 
 template <>
 struct VecConvert<torch::headeronly::Half, 1, float, 2> {
-  static inline VectorizedN<torch::headeronly::Half, 1> apply(const VectorizedN<float, 2>& src) {
+  static inline VectorizedN<torch::headeronly::Half, 1> apply(
+      const VectorizedN<float, 2>& src) {
     VectorizedN<torch::headeronly::Half, 1> result;
     result[0] = convert_float_half(src[0], src[1]);
     return result;

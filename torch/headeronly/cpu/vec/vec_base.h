@@ -105,7 +105,8 @@ template <typename T>
 struct is_floating_point
     : std::integral_constant<
           bool,
-          std::is_floating_point_v<T> || std::is_same_v<T, torch::headeronly::Half> ||
+          std::is_floating_point_v<T> ||
+              std::is_same_v<T, torch::headeronly::Half> ||
               std::is_same_v<T, torch::headeronly::BFloat16>> {};
 
 template <typename T>
@@ -118,7 +119,8 @@ template <typename T>
 struct is_reduced_floating_point
     : std::integral_constant<
           bool,
-          std::is_same_v<T, torch::headeronly::Half> || std::is_same_v<T, torch::headeronly::BFloat16>> {};
+          std::is_same_v<T, torch::headeronly::Half> ||
+              std::is_same_v<T, torch::headeronly::BFloat16>> {};
 
 template <typename T>
 constexpr bool is_reduced_floating_point_v =
@@ -348,7 +350,8 @@ struct Vectorized {
   }
   bool has_inf_nan() const {
     for (int64_t i = 0; i != size(); i++) {
-      if (torch::headeronly::_isnan(values[i]) || torch::headeronly::_isinf(values[i])) {
+      if (torch::headeronly::_isnan(values[i]) ||
+          torch::headeronly::_isinf(values[i])) {
         return true;
       }
     }
@@ -432,7 +435,9 @@ struct Vectorized {
   }
   template <
       typename complex_t_abs = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_abs>::value, int> = 0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_abs>::value,
+          int> = 0>
   Vectorized<T> abs() const {
     // complex_t_abs is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<complex_t_abs, T>, "complex_t_abs must be T");
@@ -442,25 +447,31 @@ struct Vectorized {
 
   template <
       typename other_t_sgn = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<other_t_sgn>::value, int> = 0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<other_t_sgn>::value,
+          int> = 0>
   Vectorized<T> sgn() const {
     return map(torch::headeronly::native::sgn_impl);
   }
 
   template <
       typename other_t_angle = T,
-      typename std::enable_if_t<!torch::headeronly::is_complex<other_t_angle>::value, int> =
-          0>
+      typename std::enable_if_t<
+          !torch::headeronly::is_complex<other_t_angle>::value,
+          int> = 0>
   Vectorized<T> angle() const {
     // other_t_angle is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<other_t_angle, T>, "other_t_angle must be T");
-    return map(torch::headeronly::native::angle_impl<T>); // compiler is unable to resolve the
-                                           // overload without <T>
+    return map(
+        torch::headeronly::native::angle_impl<T>); // compiler is unable to
+                                                   // resolve the overload
+                                                   // without <T>
   }
   template <
       typename complex_t_angle = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_angle>::value, int> =
-          0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_angle>::value,
+          int> = 0>
   Vectorized<T> angle() const {
     // complex_t_angle is for SFINAE and clarity. Make sure it is not changed.
     static_assert(
@@ -469,7 +480,9 @@ struct Vectorized {
   }
   template <
       typename other_t_real = T,
-      typename std::enable_if_t<!torch::headeronly::is_complex<other_t_real>::value, int> = 0>
+      typename std::enable_if_t<
+          !torch::headeronly::is_complex<other_t_real>::value,
+          int> = 0>
   Vectorized<T> real() const {
     // other_t_real is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<other_t_real, T>, "other_t_real must be T");
@@ -477,8 +490,9 @@ struct Vectorized {
   }
   template <
       typename complex_t_real = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_real>::value, int> =
-          0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_real>::value,
+          int> = 0>
   Vectorized<T> real() const {
     // complex_t_real is for SFINAE and clarity. Make sure it is not changed.
     static_assert(
@@ -487,7 +501,9 @@ struct Vectorized {
   }
   template <
       typename other_t_imag = T,
-      typename std::enable_if_t<!torch::headeronly::is_complex<other_t_imag>::value, int> = 0>
+      typename std::enable_if_t<
+          !torch::headeronly::is_complex<other_t_imag>::value,
+          int> = 0>
   Vectorized<T> imag() const {
     // other_t_imag is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<other_t_imag, T>, "other_t_imag must be T");
@@ -495,8 +511,9 @@ struct Vectorized {
   }
   template <
       typename complex_t_imag = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_imag>::value, int> =
-          0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_imag>::value,
+          int> = 0>
   Vectorized<T> imag() const {
     // complex_t_imag is for SFINAE and clarity. Make sure it is not changed.
     static_assert(
@@ -505,7 +522,9 @@ struct Vectorized {
   }
   template <
       typename other_t_conj = T,
-      typename std::enable_if_t<!torch::headeronly::is_complex<other_t_conj>::value, int> = 0>
+      typename std::enable_if_t<
+          !torch::headeronly::is_complex<other_t_conj>::value,
+          int> = 0>
   Vectorized<T> conj() const {
     // other_t_conj is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<other_t_conj, T>, "other_t_conj must be T");
@@ -513,8 +532,9 @@ struct Vectorized {
   }
   template <
       typename complex_t_conj = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_conj>::value, int> =
-          0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_conj>::value,
+          int> = 0>
   Vectorized<T> conj() const {
     // complex_t_conj is for SFINAE and clarity. Make sure it is not changed.
     static_assert(
@@ -606,7 +626,9 @@ struct Vectorized {
   }
   template <
       typename other_t_log2 = T,
-      typename std::enable_if_t<!torch::headeronly::is_complex<other_t_log2>::value, int> = 0>
+      typename std::enable_if_t<
+          !torch::headeronly::is_complex<other_t_log2>::value,
+          int> = 0>
   Vectorized<T> log2() const {
     // other_t_log2 is for SFINAE and clarity. Make sure it is not changed.
     static_assert(std::is_same_v<other_t_log2, T>, "other_t_log2 must be T");
@@ -614,8 +636,9 @@ struct Vectorized {
   }
   template <
       typename complex_t_log2 = T,
-      typename std::enable_if_t<torch::headeronly::is_complex<complex_t_log2>::value, int> =
-          0>
+      typename std::enable_if_t<
+          torch::headeronly::is_complex<complex_t_log2>::value,
+          int> = 0>
   Vectorized<T> log2() const {
     // complex_t_log2 is for SFINAE and clarity. Make sure it is not changed.
     static_assert(
@@ -724,7 +747,9 @@ struct Vectorized {
   // be carried explicitly: every comparison against it is false, so the naive
   // ternary would let the next lane displace it.
   T reduce_max() const {
-    return reduce([](T x, T y) -> T { return (torch::headeronly::_isnan(x) || x > y) ? x : y; });
+    return reduce([](T x, T y) -> T {
+      return (torch::headeronly::_isnan(x) || x > y) ? x : y;
+    });
   }
 
  private:
@@ -892,7 +917,8 @@ VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_OP(||)
 // either input is a NaN.
 template <
     class T,
-    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> = 0>
+    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> =
+        0>
 Vectorized<T> inline maximum(const Vectorized<T>& a, const Vectorized<T>& b) {
   Vectorized<T> c;
   for (int i = 0; i != Vectorized<T>::size(); i++) {
@@ -930,7 +956,8 @@ VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(maximum)
 // either input is a NaN.
 template <
     class T,
-    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> = 0>
+    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> =
+        0>
 Vectorized<T> inline minimum(const Vectorized<T>& a, const Vectorized<T>& b) {
   Vectorized<T> c;
   for (int i = 0; i != Vectorized<T>::size(); i++) {
@@ -966,7 +993,8 @@ VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(minimum)
 
 template <
     class T,
-    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> = 0>
+    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> =
+        0>
 Vectorized<T> inline clamp(
     const Vectorized<T>& a,
     const Vectorized<T>& min_vec,
@@ -1016,7 +1044,8 @@ VECTORIZED_SUPPORT_SCALARS_FOR_TERNARY_FUNC(clamp)
 
 template <
     class T,
-    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> = 0>
+    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> =
+        0>
 Vectorized<T> inline clamp_max(
     const Vectorized<T>& a,
     const Vectorized<T>& max_vec) {
@@ -1031,7 +1060,8 @@ VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(clamp_max)
 
 template <
     class T,
-    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> = 0>
+    typename std::enable_if_t<!torch::headeronly::is_complex<T>::value, int> =
+        0>
 Vectorized<T> inline clamp_min(
     const Vectorized<T>& a,
     const Vectorized<T>& min_vec) {
@@ -1194,7 +1224,8 @@ template <
         enable_if_t<!std::is_base_of_v<Vectorizedi, Vectorized<T>>, int> = 0>
 inline Vectorized<T> operator~(const Vectorized<T>& a) {
   using int_t = int_same_size_t<T>;
-  Vectorized<T> ones(torch::headeronly::bit_cast<T>((int_t)(~(int_t)0))); // All bits are 1
+  Vectorized<T> ones(
+      torch::headeronly::bit_cast<T>((int_t)(~(int_t)0))); // All bits are 1
   return a ^ ones;
 }
 
@@ -1592,15 +1623,21 @@ inline void transpose_mxn(
   transpose_mxn<T>(src, ld_src, dst, ld_dst, M, N);
 }
 
-inline std::ostream& operator<<(std::ostream& stream, const torch::headeronly::qint32& val) {
+inline std::ostream& operator<<(
+    std::ostream& stream,
+    const torch::headeronly::qint32& val) {
   stream << val.val_;
   return stream;
 }
-inline std::ostream& operator<<(std::ostream& stream, const torch::headeronly::qint8& val) {
+inline std::ostream& operator<<(
+    std::ostream& stream,
+    const torch::headeronly::qint8& val) {
   stream << static_cast<int>(val.val_);
   return stream;
 }
-inline std::ostream& operator<<(std::ostream& stream, const torch::headeronly::quint8& val) {
+inline std::ostream& operator<<(
+    std::ostream& stream,
+    const torch::headeronly::quint8& val) {
   stream << static_cast<unsigned int>(val.val_);
   return stream;
 }
