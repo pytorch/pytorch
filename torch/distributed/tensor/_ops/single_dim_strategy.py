@@ -84,6 +84,9 @@ class _SingleDimStrategyInfo:
     func: _SingleDimStrategyFunc
     allow_unbacked_sharding: bool | None = field(default=None)
     allow_uneven_sharding: bool = field(default=False)
+    # With allow_uneven_sharding, also accept an uneven layout that another
+    # same-shaped input already has. See expand_to_full_mesh_op_strategy.
+    allow_uneven_peer_layouts: bool = field(default=False)
     full_mesh_strategy_filter: _FullMeshStrategyFilter | None = field(default=None)
     # Positions (in args_schema) of args that may live on a different mesh
     # than the op's compute mesh.  These args must be Replicate.
@@ -314,6 +317,7 @@ class _PreparedSingleDimStrategy:
     # with uneven sharding at
     # https://github.com/pytorch/pytorch/pull/174874#issuecomment-3995152777
     allow_uneven_sharding: bool
+    allow_uneven_peer_layouts: bool
 
     def __init__(
         self,
@@ -332,12 +336,14 @@ class _PreparedSingleDimStrategy:
         if isinstance(strategy_fn, _SingleDimStrategyInfo):
             self.allow_unbacked_sharding = strategy_fn.allow_unbacked_sharding
             self.allow_uneven_sharding = strategy_fn.allow_uneven_sharding
+            self.allow_uneven_peer_layouts = strategy_fn.allow_uneven_peer_layouts
             self.full_mesh_strategy_filter = strategy_fn.full_mesh_strategy_filter
             different_mesh_args = strategy_fn.different_mesh_args
             func = strategy_fn.func
         else:
             self.allow_unbacked_sharding = None
             self.allow_uneven_sharding = False
+            self.allow_uneven_peer_layouts = False
             self.full_mesh_strategy_filter = None
             different_mesh_args = None
             func = strategy_fn
@@ -731,6 +737,7 @@ def _expand_single_dim_strategy_to_mesh(
                 input_index=prepared_strategy.num_outputs,
                 allow_unbacked_sharding=prepared_strategy.allow_unbacked_sharding,
                 allow_uneven_sharding=prepared_strategy.allow_uneven_sharding,
+                allow_uneven_peer_layouts=prepared_strategy.allow_uneven_peer_layouts,
                 full_mesh_strategy_filter=full_mesh_strategy_filter,
                 different_mesh_args=prepared_strategy.remapped_different_mesh_args,
             )
@@ -841,6 +848,7 @@ def register_single_dim_strategy(
     allow_uneven_sharding: bool = False,
     full_mesh_strategy_filter: _FullMeshStrategyFilter | None = None,
     different_mesh_args: list[int] | None = None,
+    allow_uneven_peer_layouts: bool = False,
 ) -> Callable[[_SingleDimStrategyFunc], _SingleDimStrategyFunc]:
     """
     Registers a single_dim_strategy function for the given op.
@@ -897,6 +905,7 @@ def register_single_dim_strategy(
             func=impl,
             allow_unbacked_sharding=allow_unbacked_sharding,
             allow_uneven_sharding=allow_uneven_sharding,
+            allow_uneven_peer_layouts=allow_uneven_peer_layouts,
             full_mesh_strategy_filter=full_mesh_strategy_filter,
             different_mesh_args=different_mesh_args,
         )
