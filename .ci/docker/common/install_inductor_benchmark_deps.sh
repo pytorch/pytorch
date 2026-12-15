@@ -67,12 +67,9 @@ install_timm
 # Especially if cudnn/nccl version are different between nightly and last release
 # Same for nvshmem, where a stale wheel breaks `import torch` outright
 env_run pip uninstall -y torch torchvision torchaudio triton torchao
-if [[ "${DESIRED_CUDA}" == 13.* ]]; then
-  env_run pip uninstall -y nvidia-nccl-cu13
-  env_run pip uninstall -y nvidia-cudnn-cu13
-  env_run pip uninstall -y nvidia-nvshmem-cu13
-else
-  env_run pip uninstall -y nvidia-nccl-cu12
-  env_run pip uninstall -y nvidia-cudnn-cu12
-  env_run pip uninstall -y nvidia-nvshmem-cu12
-fi
+# Remove both CUDA majors' variants: images without DESIRED_CUDA (CPU, aarch64,
+# ROCm, XPU) install from the cu132 fallback above, so which variants are present
+# does not follow DESIRED_CUDA. pip only warns about a package that is not installed.
+for cuda_major in cu12 cu13; do
+  env_run pip uninstall -y "nvidia-nccl-${cuda_major}" "nvidia-cudnn-${cuda_major}" "nvidia-nvshmem-${cuda_major}"
+done
