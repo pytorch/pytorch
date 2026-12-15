@@ -842,7 +842,9 @@ void TensorIteratorBase::narrow(int dim, int64_t start, int64_t size) {
   view_offsets_[dim] += start;
   if (!is_meta_) {
     for (auto& op : operands_) {
-      op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+      if (op.data != nullptr) {
+        op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+      }
     }
   }
   if (size == 1 && !is_reduction_ && !is_meta_) {
@@ -1319,7 +1321,7 @@ int TensorIteratorBase::get_dim_to_split() const {
   int dim_to_split = -1;
   for (int dim = ndim() - 1; dim >= 0; dim--) {
     const int64_t size = shape_[dim];
-    if (size == 0) {
+    if (size <= 1) {
       continue;
     }
     for (auto& op : operands_) {
@@ -1508,10 +1510,11 @@ void TensorIteratorBase::build(TensorIteratorConfig& config) {
     // allocate the output tensor if it's not provided
     allocate_or_resize_outputs();
     // coalesce adjacent dimensions when possible
+    // Meta splitting retains view_offsets_, which coalescing does not remap.
     if (!is_meta_) coalesce_dimensions();
   }
 
-  // Splitting also needs offsets for metadata-only iterators.
+  // Splitting needs offsets for meta iterators; reductions also index scalar outputs.
   view_offsets_.assign(ndim() ? ndim() : 1, 0);
 
   if (is_meta_) return;
