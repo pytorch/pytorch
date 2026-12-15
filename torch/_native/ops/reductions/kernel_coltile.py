@@ -308,9 +308,9 @@ class ColConfig(NamedTuple):
     threads_per_block: int
     npar: int
     vec: int
-    partial_layout: str
-    combine_columns: int = 0
-    unroll: int = tile._ROLL_UNROLL
+    partial_layout: str  # stage-one partials, "partition"- or "column"-major
+    combine_columns: int = 0  # PartialColumns tile width (8, 16 or 32); 0 is off
+    unroll: int = tile._ROLL_UNROLL  # stage one only
     kernel_order: Literal["linear", "inner_tree"] = "linear"
     col_group: int = 1
 
