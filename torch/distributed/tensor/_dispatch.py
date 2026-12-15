@@ -220,7 +220,7 @@ def _partially_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     b_end = b_begin + b.numel() * b.element_size()
     if a_begin == b_begin and a_end == b_end:
         return a.stride() != b.stride()
-    return a_begin < b_end and b_begin < a_end
+    return bool(a_begin < b_end and b_begin < a_end)
 
 
 @maybe_run_for_local_tensor
