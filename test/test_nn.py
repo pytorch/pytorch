@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7808,7 +7808,6 @@ class TestNNDeviceType(NNTestCase):
             for dtype in [torch.half, torch.bfloat16]:
                 self._test_LayerNorm_cpu_mixed_dtype(device, dtype=dtype)
 
-    @onlyNativeDeviceTypes
     def test_LayerNorm_numeric(self, device):
         def layer_norm_ref(X, gamma, beta, normalized_shape, eps):
             feature_size = np.prod(normalized_shape)
@@ -7834,7 +7833,8 @@ class TestNNDeviceType(NNTestCase):
             Y_cpu = layer_norm(X.cpu())
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
@@ -7851,7 +7851,6 @@ class TestNNDeviceType(NNTestCase):
         Y_affine = F.layer_norm(X, (width,), gamma, beta, 1e-5)
         self.assertEqual(Y_affine, torch.zeros_like(Y_affine), rtol=0, atol=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16)
     def test_rmsnorm_numeric(self, device, dtype):
         def rms_norm_reference_fn(i, normalized_shape, weight, eps=None):
@@ -7916,7 +7915,6 @@ class TestNNDeviceType(NNTestCase):
         for actual, expected in zip(grads(device, torch.half), grads("cpu", torch.float)):
             self.assertEqual(actual.cpu().float(), expected, atol=2e-3 * expected.abs().max().item(), rtol=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     def test_rmsnorm_epsilon(self, device, dtype):
         def rms_norm_reference_fn(i, normalized_shape):
@@ -8306,7 +8304,6 @@ class TestNNDeviceType(NNTestCase):
             x = torch.randn(shape, device=device)
             test_dtype(func(device), x, torch.bfloat16)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_general(self, device):
         self._test_GroupNorm_general(device)
 
@@ -8349,7 +8346,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(output, ref_output, atol=5e-4, rtol=8e-3)
         self.assertEqual(input.grad, ref_input.grad, atol=5e-4, rtol=8e-3)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_memory_format(self, device):
         # Tests for regression reported in https://github.com/pytorch/pytorch/issues/92166
 
@@ -8375,7 +8371,6 @@ class TestNNDeviceType(NNTestCase):
             for grad_format in [torch.contiguous_format, torch.channels_last]:
                 helper(input_format, grad_format)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_numeric(self, device):
         def group_norm_ref(X, gamma, beta, groups, channels, eps):
             batch_size = X.size()[0]
@@ -8448,7 +8443,6 @@ class TestNNDeviceType(NNTestCase):
                     msg=lambda msg: f"{msg}\ndbeta mismatch: N={N} C={C} G={G} dtype={dtype}",
                 )
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float64, torch.complex128)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_pad(self, device, dtype):
@@ -8480,7 +8474,6 @@ class TestNNDeviceType(NNTestCase):
             out.fill_(4)
             self.assertTrue(torch.all(torch.abs(inputs) < 2))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float64, torch.complex128)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_ReplicationPad_empty(self, device, dtype):
@@ -8544,7 +8537,6 @@ class TestNNDeviceType(NNTestCase):
                 torch.zeros(1, 1, 1, 4, 4, device='meta', dtype=dtype),
                 padding=[0, 0, 0, 0, -2, -2])
 
-    @onlyNativeDeviceTypes
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5508")
     def test_Pad_backward_channel_mismatch(self, device):
         # regression test for https://github.com/pytorch/pytorch/issues/142834: a
@@ -8649,7 +8641,6 @@ class TestNNDeviceType(NNTestCase):
             out.backward(g)
             self.assertEqual(x.grad[:, :, 1:-1, 1:-1, 1:-1], g[:, :, pf + 1 : -pbk - 1, pt + 1 : -pbt - 1, pl + 1 : -pr - 1])
 
-    @onlyNativeDeviceTypes
     def test_Bilinear_empty(self, device):
         mod = torch.nn.Bilinear(20, 30, 40).to(device)
         inp1 = torch.randn(0, 10, 20, requires_grad=True, device=device)
@@ -8666,7 +8657,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMPS  # Double not supported
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
-    @onlyNativeDeviceTypes
     # expectedFailureMeta already skips Dynamo; expose that skip before sharding.
     @decorateIf(
         unittest.skip("test doesn't currently work with dynamo"),
@@ -8705,7 +8695,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerEncoder_empty(self, device):
         for batch_first, input_shape in [(True, (0, 10, 512)),
                                          (False, (10, 0, 512))]:
@@ -8716,7 +8705,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerDecoderLayer_empty(self, device):
         for batch_first, memory_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                      (False, (10, 0, 512), (20, 0, 512))]:
@@ -8727,7 +8715,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerDecoder_empty(self, device):
         for batch_first, memory_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                      (False, (10, 0, 512), (20, 0, 512))]:
@@ -8739,7 +8726,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_Transformer_empty(self, device):
         for batch_first, src_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                   (False, (10, 0, 512), (20, 0, 512))]:
@@ -8749,7 +8735,6 @@ class TestNNDeviceType(NNTestCase):
             tgt = torch.rand(*tgt_shape, requires_grad=True, device=device, dtype=torch.double)
             self._test_module_empty_inputs(transformer_model, [src, tgt])
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.complex64)
     def test_ReflectionPad_empty(self, device, dtype):
         if torch.device(device).type == "xpu" and dtype == torch.complex64:
@@ -8775,7 +8760,6 @@ class TestNNDeviceType(NNTestCase):
             inp = torch.randn(3, 0, 10, 10, 10, device=device, dtype=dtype)
             mod(inp)
 
-    @onlyNativeDeviceTypes
     def test_ReflectionPad_fails(self, device):
         with self.assertRaisesRegex(RuntimeError, r'Padding size 2 is not supported for 4D input tensor'):
             mod = torch.nn.ReflectionPad1d(2)
@@ -8888,7 +8872,6 @@ class TestNNDeviceType(NNTestCase):
             # avoid this state leaking outside of this test
             torch.use_deterministic_algorithms(original_deterministic)
 
-    @onlyNativeDeviceTypes
     def test_LocalResponseNorm_empty(self, device):
         mod = torch.nn.LocalResponseNorm(2).to(device)
         inp = torch.ones(0, 5, 24, 24, device=device)
@@ -8916,7 +8899,6 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(x.grad, ref_x.grad)
 
     @expectedFailureMPS  # Unimplemented margin_loss
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     def test_MarginLoss_empty(self, device, dtype):
         for mod, x, y in [
@@ -8977,7 +8959,6 @@ class TestNNDeviceType(NNTestCase):
             l.backward()
         self.assertTrue(len(f.getvalue()) == 0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", ["mean", "sum"])
@@ -8993,7 +8974,6 @@ class TestNNDeviceType(NNTestCase):
         # https://github.com/pytorch/pytorch/issues/198951
         self.assertEqual(loss.untyped_storage().nbytes(), loss.element_size())
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9017,7 +8997,6 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, 'Expected all tensors to be on the same device'):
             F.mse_loss(i, t)
 
-    @onlyNativeDeviceTypes
     def test_Unfold_empty(self, device):
         inp = torch.randn(0, 3, 3, 4, device=device)
         unfold = torch.nn.Unfold(kernel_size=(2, 3)).to(device)
@@ -9160,7 +9139,6 @@ class TestNNDeviceType(NNTestCase):
         _test_module_empty_input(self, mod, inp)
 
     @skipMeta
-    @onlyNativeDeviceTypes
     @skipMPS
     @parametrize_test('shape', [
         subtest((6, 8), name='2d'),
@@ -9208,7 +9186,6 @@ class TestNNDeviceType(NNTestCase):
 
     @skipIfTorchDynamo("compiled autograd hits an IndexError in pgo.is_stride_dynamic wrapping the sparse weight")
     @skipMeta
-    @onlyNativeDeviceTypes
     @skipMPS
     @skipCUDAIfNoSparseGeneric
     @parametrize_test('weight_layout', [
@@ -9353,7 +9330,6 @@ class TestNNDeviceType(NNTestCase):
                     verify_reduction_scalars(input, reduction, output)
 
     # verify that bogus reduction strings are errors
-    @onlyNativeDeviceTypes
     def test_invalid_reduction_strings(self, device):
         input = torch.randn(3, 5, requires_grad=True, device=device)
         cinput = torch.randn(3, 5, requires_grad=True, device=device, dtype=torch.cfloat)
@@ -9399,7 +9375,6 @@ class TestNNDeviceType(NNTestCase):
             # FIXME: should we allow derivatives on these?
             v(lambda: F.soft_margin_loss(input, input.sign().detach(), reduction=reduction))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", ["mean", "sum"])
@@ -9414,7 +9389,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(loss.dtype, dtype)
         self.assertEqual(loss.untyped_storage().nbytes(), loss.element_size())
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9431,7 +9405,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out, expected.mean() if reduction == 1 else expected.sum())
         self.assertEqual(out.untyped_storage().nbytes(), out.element_size())
 
-    @onlyNativeDeviceTypes
     @skipMPS  # MPS reshapes both inputs using the input shape.
     @dtypes(torch.float32, torch.float64)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9450,7 +9423,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.shape, (0,))
         self.assertEqual(out.untyped_storage().nbytes(), 0)
 
-    @onlyNativeDeviceTypes
     def test_smooth_l1_loss_vs_huber_loss(self, device):
         def _make_test_tensor(shape, contiguous=True):
             if contiguous:
@@ -9693,7 +9665,8 @@ class TestNNDeviceType(NNTestCase):
         out_cpu.backward(grad_cpu)
         self.assertEqual(x.grad.cpu(), x_cpu.grad)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
     # Below double, the device computes source coordinates in float and the
     # reference in double. The fp32 error is the coordinate rounding (up to ~3e-5 at large_plane)
@@ -9748,10 +9721,12 @@ class TestNNDeviceType(NNTestCase):
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("8GB", "cuda")
+    @largeTensorTest("8GB")
     def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
         # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
         # a 32x32 plane is far below the plane-kernel cut on these archs, so the
@@ -9771,7 +9746,8 @@ class TestNNDeviceType(NNTestCase):
         for i in (0, x.size(0) - 1):
             self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
         torch.float: tol(atol=1e-5, rtol=1e-5),
@@ -9833,7 +9809,9 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.half)
@@ -9868,7 +9846,9 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
@@ -9907,10 +9887,12 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("3GB", "cuda")
+    @largeTensorTest("3GB")
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
         # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
@@ -9935,8 +9917,9 @@ class TestNNDeviceType(NNTestCase):
         self.assertTrue(ran_gather)
         self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
-    @onlyCUDA
-    @largeTensorTest("3GB", "cuda")
+    @skipMPS
+    @onlyAccelerator
+    @largeTensorTest("3GB")
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
@@ -10019,7 +10002,9 @@ class TestNNDeviceType(NNTestCase):
 
                 self.assertEqual(a_cuda.grad, a_cpu.grad)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @largeTensorTest("12GB")
     def test_upsamplingNearest2d_backward_hip_grid_limit(self, device):
@@ -10194,7 +10179,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("mode", ["bilinear", "bicubic", "lanczos"])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @expectedFailureMPS  # double device type
-    @onlyNativeDeviceTypes
     @decorateIf(
         unittest.skip('Lanczos mode is only supported on CPU'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type == 'cuda',
@@ -10248,7 +10232,8 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertTrue(out.is_contiguous())
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @skipIfRocm
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
@@ -10416,7 +10401,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos", "inter-area"])
     @parametrize_test("dtype", integral_types() + floating_types())
     @skipIfMPS  # Error message is wrong for some dtypes
-    @onlyNativeDeviceTypes
     def test_upsamplingBiMode2d_nonsupported_dtypes(self, device, antialias, num_channels, mode, dtype):
         x = torch.ones(1, num_channels, 32, 32, dtype=dtype, device=device)
 
@@ -10894,7 +10878,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("antialias", [True, False])
     @parametrize_test("num_channels", [1, 3, 5])
     @dtypes(torch.float32, torch.uint8)
-    @onlyNativeDeviceTypes
     @decorateIf(
         unittest.skip('Lanczos mode is only supported on CPU'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type != 'cpu',
@@ -11750,7 +11733,8 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11776,7 +11760,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11830,7 +11815,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -11855,7 +11841,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -11896,7 +11883,8 @@ class TestNNDeviceType(NNTestCase):
             _, grad_grid = backward(nonfinite, inp, outside, mode, padding_mode, True, [input_requires_grad, True])
             self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),
@@ -11921,7 +11909,9 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     def test_grid_sample_2d_backward_rocm_masked_taps(self, device, dtype):
@@ -12165,7 +12155,9 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out_ref, out)
 
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @skipIfRocmVersionLessThan((10, 0))
     @dtypes(torch.float16, torch.float32)
@@ -12428,7 +12420,6 @@ class TestNNDeviceType(NNTestCase):
             rev_over_fwd = torch.autograd.grad(tangent, leaf)[0]
             self.assertEqual(rev_over_fwd, expected, msg=f"rev-over-fwd at t={t_val}")
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     @parametrize_test("normalized_shape", [(5,), (3, 5)])
     @parametrize_test("affine", [True, False])
@@ -12460,7 +12451,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
 
     @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
-    @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16, torch.half)
     def test_layernorm_forward_ad_low_precision(self, device, dtype):
         def fn(x):
@@ -12509,7 +12499,6 @@ class TestNNDeviceType(NNTestCase):
 
     # currently fails on XLA
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     def test_hardswish_grad(self, device):
         inputs = (torch.randn(4, 16, 16, device=device, dtype=torch.double) - 0.5) * 10
         inputs.requires_grad = True
@@ -12526,7 +12515,6 @@ class TestNNDeviceType(NNTestCase):
         ref = ref_fn(shape, device=device, dtype=dtype)
         self.assertEqual(inputs.grad, ref)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.half, torch.bfloat16, torch.float)
     def test_hardswish_grad_corner(self, device, dtype):
         self._test_hardswish_grad_corner(device, dtype, 3, torch.ones)
@@ -12730,7 +12718,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @parametrize_test("align_corners", [True, False])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double, torch.float)
     def test_grid_sample_3d_bicubic_matches_2d(self, device, dtype, padding_mode, align_corners):
         # A volume constant along z samples as the image: the four z weights sum to one.
@@ -12749,7 +12736,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("dual_inputs", ["grid", "input_and_grid"])
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_forward_ad(self, device, dtype, dual_inputs):
         input = torch.randn(1, 1, 3, 3, 3, device=device, dtype=dtype)
@@ -12774,7 +12760,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("dim", [2, 3])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_nearest_grid_forward_ad(self, device, dtype, dim):
         input_shape = (1, 2, 4, 5) if dim == 2 else (1, 2, 3, 4, 5)
@@ -12839,7 +12824,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_far_coordinates(self, device, dtype, padding_mode):
         # Odd fold counts past INT_MAX, off the image centre, where the two parities read
@@ -12866,7 +12850,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(grad_3d.squeeze(1)[..., :2], grad_2d)
 
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16)
     def test_grid_sample_3d_bicubic_double_backward_low_precision(self, device, dtype):
         # On a 512-wide axis a half grid unnormalized in its own dtype lands on a
@@ -12889,7 +12872,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("size", [2 ** 24 + 1, 2 ** 53 + 1])
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     def test_grid_sample_3d_bicubic_last_voxel_of_a_wide_axis(self, device, size):
         # Neither extent is exact in float32, and the second is not exact in double.
         # The view stores a single element.
@@ -12903,7 +12885,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @parametrize_test("wrt", ["input", "grid"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_one_sided_grad(self, device, dtype, wrt, padding_mode):
         # One output at a time: the double backward builds each output's terms only when
@@ -12924,7 +12905,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_non_finite(self, device, dtype, padding_mode):
         # A non-finite coordinate or voxel gives the same answer at both ranks: a dropped
@@ -12945,7 +12925,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("mode", ["bilinear", "bicubic"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_double_backward_drops_masked_taps(self, device, dtype, mode):
         # A dropped tap is gathered from, and its cotangent scattered to, the voxel it clamps
@@ -12987,7 +12966,8 @@ class TestNNDeviceType(NNTestCase):
                 self.assertTrue(bool(d_input.isfinite().all()))
                 self.assertEqual(d_input, reference[0])
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float, torch.double)
     def test_grid_sample_expanded_axis_beyond_int_range(self, device, dtype):
         # A size-1 input expanded along one spatial axis to 2**31 + 1 elements
@@ -13023,9 +13003,10 @@ class TestNNDeviceType(NNTestCase):
                     actual_grid = bw(grad_output_cpu.to(device), inp, grid_cpu.to(device), *tail)[1]
                     self.assertEqual(actual_grid.cpu(), expected_grid)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad", [(0, False), (0, True), (1, True)])
@@ -13070,9 +13051,10 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 2] *= (depth - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad",
@@ -13121,7 +13103,6 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 1] *= (height - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     @dtypesIfMPS(torch.float, torch.half, torch.bfloat16)
     def test_grid_sample_nan_inf(self, device, dtype):
@@ -13132,7 +13113,9 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     def test_bfloat16_ops_with_packed_constants(self, device):
         # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
@@ -13413,7 +13396,6 @@ class TestNNDeviceType(NNTestCase):
         _test_bfloat16_ops(self, torch.nn.Softshrink(), device, inp_dims=(5), prec=1e-2)
         _test_bfloat16_ops(self, torch.nn.LeakyReLU(), device, inp_dims=(5), prec=1e-2)
 
-    @onlyNativeDeviceTypes
     def test_softmax_bfloat16(self, device):
         for dim in [0, 1, 2, 3]:
             _test_bfloat16_ops(self, torch.nn.Softmax(dim=dim), device, inp_dims=(16, 33, 15, 16), prec=1e-2)
@@ -13907,7 +13889,8 @@ class TestNNDeviceType(NNTestCase):
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16)
     def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
@@ -14245,7 +14228,6 @@ class TestNNDeviceType(NNTestCase):
             F.elu_(x)
 
     # Merge into OpInfo?
-    @onlyNativeDeviceTypes
     def test_elu_inplace_with_neg_alpha(self, device):
         a = torch.tensor([-1., 1.], device=device, requires_grad=True)
         b = torch.nn.functional.elu_(a.clone(), alpha=-2)
@@ -14276,7 +14258,6 @@ class TestNNDeviceType(NNTestCase):
         F.silu(x).backward()
         self.assertEqual(x.grad, torch.ones_like(x), atol=0, rtol=0)
 
-    @onlyNativeDeviceTypes
     def test_mish_inplace_overlap(self, device):
         x = torch.randn((1, 6), device=device).expand((6, 6))
         with self.assertRaisesRegex(RuntimeError, 'unsupported operation'):
@@ -14403,7 +14384,8 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, "Lower bound should be less than or equal to the upper bound"):
             F.rrelu(x, lower=0.5, upper=0.3)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
         # A non-contiguous noise used to be copied into a temporary that
         # the kernel wrote into and never copied back. It materializes now.
@@ -14446,7 +14428,6 @@ class TestNNDeviceType(NNTestCase):
         F.threshold_(x, 0.5, 0.5)
 
     @expectedFailureMPS  # Double is unsupported
-    @onlyNativeDeviceTypes
     def test_triplet_margin_with_distance_loss_default_parity(self, device):
         # Test for `nn.TripletMarginWithDistanceLoss` and
         # `F.triplet_margin_with_distance_loss`.  Checks
@@ -14481,7 +14462,6 @@ class TestNNDeviceType(NNTestCase):
                             (anchor, positive, negative)))
 
     @expectedFailureMPS  # Double is unsupported
-    @onlyNativeDeviceTypes
     def test_triplet_margin_with_distance_loss(self, device):
         # Test for parity between `nn.TripletMarginWithDistanceLoss` and
         # `F.triplet_margin_with_distance_loss`.
