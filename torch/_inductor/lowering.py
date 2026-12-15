@@ -9647,9 +9647,9 @@ def sym_constrain_range(a, min=None, max=None):
 
 def _record_symbolic_input_source(
     tensor: Any,
-    dim: int,
+    dim: int | None,
     expr: sympy.Expr,
-    kind: Literal["size", "stride"],
+    kind: Literal["size", "stride", "storage_offset"],
 ) -> None:
     if not isinstance(expr, sympy.Symbol) or not isinstance(tensor, TensorBox):
         return
@@ -9663,7 +9663,15 @@ def _record_symbolic_input_source(
     if name not in V.graph.graph_inputs:
         return
 
-    V.graph.symbolic_input_sources.setdefault(expr, (name, kind, int(dim)))
+    if (
+        kind == "storage_offset"
+        and V.graph.graph_input_storage_offsets.get(name) != expr
+    ):
+        return
+
+    V.graph.symbolic_input_sources.setdefault(
+        expr, (name, kind, int(dim) if dim is not None else None)
+    )
 
 
 @register_lowering(aten.sym_size.int)
@@ -9686,6 +9694,16 @@ def sym_stride(a, dim):
         return expr
     else:
         return int(val)
+
+
+@register_lowering(aten.sym_storage_offset.default)
+def sym_storage_offset(a):
+    val = V.graph.current_node.meta["val"]
+    if isinstance(val, torch.SymInt):
+        expr = val.node.expr
+        _record_symbolic_input_source(a, None, expr, "storage_offset")
+        return expr
+    return int(val)
 
 
 @register_lowering(aten.sym_numel)
