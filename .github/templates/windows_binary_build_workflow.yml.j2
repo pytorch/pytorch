@@ -74,23 +74,14 @@ jobs:
 {%- if build_configs %}
 {%- set first = build_configs[0] %}
 
-{#- Each lane is one build -> test -> upload chain. On x64 there is a lane per
-    desired_cuda (cpu, cu132, ..., xpu) whose build job loops over every
-    CPython version on a single runner, reusing build/ across iterations, like
-    the Linux and macOS builds; only libtorch_python and _C are rebuilt per
-    interpreter. Separate lanes rather than one test/upload job over every
-    config, because `needs` is evaluated per job, not per matrix leg: each
-    group publishes as soon as its own build and tests are done. arm64 keeps
-    its per-Python build matrix. -#}
+{#- Each lane is one build -> test -> upload chain. There is a lane per
+    desired_cuda (cpu, cu132, ..., xpu; arm64 has only cpu) whose build job
+    loops over every CPython version on a single runner, reusing build/ across
+    iterations, like the Linux and macOS builds; only libtorch_python and _C are
+    rebuilt per interpreter. Separate lanes rather than one test/upload job over
+    every config, because `needs` is evaluated per job, not per matrix leg: each
+    group publishes as soon as its own build and tests are done. -#}
 {%- set lanes = [] %}
-{%- if os == "windows-arm64" %}
-  {%- set _ = lanes.append({
-        'build_job': 'wheel-build',
-        'test_job': 'wheel-test',
-        'upload_job': 'wheel-upload',
-        'configs': build_configs,
-        'unified': False}) %}
-{%- else %}
   {%- for cfg in build_configs %}
     {%- set existing = lanes | selectattr('desired_cuda', 'equalto', cfg['desired_cuda']) | list %}
     {%- if existing %}
@@ -107,11 +98,9 @@ jobs:
             'build_job': job_prefix ~ '-build',
             'test_job': job_prefix ~ '-test',
             'upload_job': job_prefix ~ '-upload',
-            'configs': [cfg],
-            'unified': True}) %}
+            'configs': [cfg]}) %}
     {%- endif %}
   {%- endfor %}
-{%- endif %}
 {#- desired_cuda -> the build job that produces its wheels, for the libtorch
     extraction jobs below. -#}
 {%- set build_job_for = {} %}
@@ -124,11 +113,7 @@ jobs:
 {%- set lane_first = lane['configs'][0] %}
 
   !{{ lane['build_job'] }}:
-{%- if lane['unified'] %}
     name: !{{ lane['build_job'] }}
-{%- else %}
-    name: ${{ matrix.build_name }}-build
-{%- endif %}
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     {%- if os == "windows-arm64" %}
@@ -140,8 +125,13 @@ jobs:
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge.nonephemeral"
     {%- endif %}
     {%- endif %}
-{%- if lane['unified'] %}
+{#- A GitHub-hosted runner (arm64) stops a job after 6 hours, whatever the
+    timeout. #}
+{%- if os == "windows-arm64" %}
+    timeout-minutes: !{{ common.timeout_minutes_windows_binary }}
+{%- else %}
     timeout-minutes: !{{ common.timeout_minutes_windows_binary_unified }}
+{%- endif %}
     {#- BUILD_NAME_SUFFIX = the part of build_name after "wheel-py{X_Y}",
         e.g. "wheel-py3_11-cuda13_2" -> "-cuda13_2". -#}
     {%- set py_dotless = lane_first['python_version'] | replace('.', '_') %}
@@ -157,42 +147,6 @@ jobs:
       BUILD_NAME_PREFIX: "wheel-py"
       BUILD_NAME_SUFFIX: "!{{ build_name_suffix }}"
       PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "!{{ lane_first['pytorch_extra_install_requirements'] | d('') }}"
-{%- else %}
-    timeout-minutes: !{{ common.timeout_minutes_windows_binary }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        {%- for config in lane['configs'] %}
-          - desired_python: "!{{ config['python_version'] | default('3.11') }}"
-            desired_cuda: "!{{ config['desired_cuda'] }}"
-            gpu_arch_version: "!{{ config['gpu_arch_version'] | default('') }}"
-            gpu_arch_type: "!{{ config['gpu_arch_type'] }}"
-            build_name: "!{{ config['build_name'] }}"
-            {%- if config.pytorch_extra_install_requirements is defined and config.pytorch_extra_install_requirements|d('')|length > 0 %}
-            pytorch_extra_install_requirements: "!{{ config['pytorch_extra_install_requirements'] }}"
-            {%- else %}
-            pytorch_extra_install_requirements: ""
-            {%- endif %}
-            {%- if config['libtorch_variant'] is defined %}
-            libtorch_config: "!{{ config['libtorch_config'] }}"
-            libtorch_variant: "!{{ config['libtorch_variant'] }}"
-            {%- endif %}
-        {%- endfor %}
-    env:
-      PYTORCH_ROOT: ${{ github.workspace }}
-      PACKAGE_TYPE: !{{ first['package_type'] }}
-      DESIRED_CUDA: ${{ matrix.desired_cuda }}
-      GPU_ARCH_VERSION: ${{ matrix.gpu_arch_version }}
-      GPU_ARCH_TYPE: ${{ matrix.gpu_arch_type }}
-      SKIP_ALL_TESTS: 1
-      DESIRED_PYTHON: ${{ matrix.desired_python }}
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ${{ matrix.pytorch_extra_install_requirements }}
-      {%- if first['package_type'] == 'libtorch' %}
-      LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
-      LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
-      {%- endif %}
-{%- endif %}
     steps:
 {%- if os == "windows-arm64" %}
       - name: Populate binary env
@@ -215,12 +169,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
-      - name: Bootstrap Python
-        shell: bash
-        env:
-          PYTHON_ARCH: arm64
-        run: |
-          source .ci/wheel/windows/set_desired_python.sh
+      {#- No Bootstrap Python: build_all.sh installs each Python it builds. #}
       - name: Bootstrap APL
         shell: cmd
         run: |
@@ -250,7 +199,6 @@ jobs:
         shell: bash
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_build.sh"
-{%- if lane['unified'] %}
       # One artifact per built Python; names must match what the test and
       # upload matrices below download.
   {%- for config in lane['configs'] %}
@@ -261,15 +209,6 @@ jobs:
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/!{{ config['build_name'] }}"
   {%- endfor %}
-{%- else %}
-      - uses: !{{ common.upload_artifact_action }}
-        if: always()
-        with:
-          name: ${{ matrix.build_name }}
-          retention-days: 14
-          if-no-files-found: error
-          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}"
-{%- endif %}
 {%- if os != "windows-arm64" %}
       !{{ common.wait_and_kill_ssh_windows() }}
 {% endif %}
