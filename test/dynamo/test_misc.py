@@ -11,6 +11,8 @@ import enum
 import functools
 import gc
 import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import itertools
 import json
@@ -21604,6 +21606,31 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_split(t), torch.tensor(13))
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
+
+    @parametrize("op", ["spec", "relative", "package", "escape", "version", "compile"])
+    def test_constant_folded_stdlib_call_exception_is_catchable(self, op):
+        call = {
+            "spec": lambda: importlib.util.find_spec("os.path.nope"),
+            "relative": lambda: importlib.util.find_spec(".x"),
+            "package": lambda: importlib.util.find_spec(".nope", package="json"),
+            "escape": lambda: re.escape(1),
+            "version": lambda: importlib.metadata.version("no_such_dist"),
+            "compile": lambda: re.compile("("),
+        }[op]
+        # PackageNotFoundError and re.error are defined in modules Dynamo skips,
+        # so those graph break and run eagerly rather than raise in the graph.
+        fullgraph = op not in ("version", "compile")
+
+        def fn(x):
+            try:
+                call()
+            except Exception as e:
+                return x + 1, type(e).__name__, str(e)
+            return x, None, None
+
+        x = torch.zeros(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+        self.assertEqual(opt_fn(x), fn(x))
 
     @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
     def test_constant_fold_skips_unspecialized_float(self, op):
