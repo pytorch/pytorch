@@ -5505,6 +5505,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @tf32_off()
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_mask_only_requires_grad(self, device):
         torch.manual_seed(0)
         query, key, value = (torch.randn((1, 1, 64, 16), device=device) for _ in range(3))
@@ -6174,6 +6175,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         unittest.skip('XPU determinism warning behavior differs; tracked in torch-xpu-ops'),
         lambda p: torch.device(p['device']).type == 'xpu' and (not (p['fused_kernel'] == SDPBackend.EFFICIENT_ATTENTION and (not p['warn_only']))),
     )
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_fused_backwards_throws_determinism_warning(self, device, warn_only, fused_kernel):
         if torch.device(device).type == "xpu" and not (fused_kernel == SDPBackend.EFFICIENT_ATTENTION and not warn_only):
             self.skipTest("XPU determinism warning behavior differs; tracked in torch-xpu-ops")
