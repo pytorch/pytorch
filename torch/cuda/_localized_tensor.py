@@ -56,68 +56,22 @@ def _warn_once(message: str, stacklevel: int = 1) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Per-device handle for the shared green contexts / streams / mempools.
+# Per-device execution resources and per-localize memory pools.
 # ---------------------------------------------------------------------------
 
 
-class _StreamSet:
-    """One localized tensor's streams plus its fork/join sync events.
-
-    Each tensor, including one produced by ``detach``, owns its events.
-    Stream handles come from shared green-context stream pools.
-    """
-
-    def __init__(
-        self,
-        streams: Sequence[torch.cuda.Stream],
-        default_event: torch.cuda.Event,
-        branch_events: Sequence[torch.cuda.Event],
-    ) -> None:
-        self.streams = tuple(streams)
-        self.default_event = default_event
-        self.branch_events = tuple(branch_events)
-
-
 class _LocalizationContext:
-    """Per-device green contexts and locality-domain mempools shared by every
-    ``_LocalizedTensor`` on the device.
+    """Process-lived green contexts and one fixed stream per device domain."""
 
-    Green contexts and pools are heavyweight, so ``for_device`` caches one
-    instance per device for the life of the process.  Each
-    ``_LocalizedTensor`` owns its fork/join events; stream handles come from
-    each green context's round-robin pool, so different tensors may share a
-    CUDA stream.
-    """
-
-    def __init__(
-        self,
-        green_contexts: Sequence[Any],
-        mempools: list[Any],
-        weight_pools: list[Any],
-        device: int,
-    ) -> None:
-        n = len(green_contexts)
-        if len(mempools) != n or len(weight_pools) != n:
-            raise ValueError("partition counts must match across all lists")
+    def __init__(self, green_contexts: Sequence[Any], device: int) -> None:
         self.green_contexts = green_contexts
-        self.mempools = mempools
-        self.weight_pools = weight_pools
         self.device = device
+        # The caching allocator reuses blocks on their allocation stream.
+        self.streams = tuple(gc.Stream() for gc in green_contexts)
 
     @property
     def num_partitions(self) -> int:
         return len(self.green_contexts)
-
-    def _make_stream_set(self) -> _StreamSet:
-        """Create a fresh stream set: one stream per green context plus the
-        fork/join sync events.  torch.cuda.Event is created lazily on first
-        record, so recording a branch event inside ``torch.cuda.stream(green
-        stream)`` associates it with the right context -- no context push
-        needed (same pattern as ``execute_on_streams``)."""
-        streams = tuple(gc.Stream() for gc in self.green_contexts)
-        default_event = torch.cuda.Event()
-        branch_events = [torch.cuda.Event() for _ in self.green_contexts]
-        return _StreamSet(streams, default_event, branch_events)
 
     @staticmethod
     def for_device(device: int | None = None) -> _LocalizationContext:
@@ -147,24 +101,29 @@ class _LocalizationContext:
         gcs = green_contexts.GreenContext.split(
             locality_domain_ids=tuple(range(num_domains)), device_id=device
         )
-        # Native pools belong to the current device, independently of allocator.device_id.
-        with torch.cuda.device(device):
-            pools = [
-                MemPool(LocalizedAllocator(i, device=device).allocator())
-                for i in range(num_domains)
-            ]
-            # Keep long-lived parameters separate from temporary branch outputs.
-            weight_pools = [
-                MemPool(LocalizedAllocator(i, device=device).allocator())
-                for i in range(num_domains)
-            ]
-
-        ctx = _LocalizationContext(gcs, pools, weight_pools, device)
+        ctx = _LocalizationContext(gcs, device)
         _LOCALIZATION_CONTEXT_CACHE[device] = ctx
         return ctx
 
 
 _LOCALIZATION_CONTEXT_CACHE: dict[int, _LocalizationContext] = {}
+
+
+class _LocalizationPools:
+    """Pools shared by parameters localized together on one device."""
+
+    def __init__(self, ctx: _LocalizationContext) -> None:
+        self.ctx = ctx
+        # Native pools bind to the current device, independently of the allocator.
+        with torch.cuda.device(ctx.device):
+            self.mempools = tuple(
+                MemPool(LocalizedAllocator(i, device=ctx.device).allocator())
+                for i in range(ctx.num_partitions)
+            )
+            self.weight_pools = tuple(
+                MemPool(LocalizedAllocator(i, device=ctx.device).allocator())
+                for i in range(ctx.num_partitions)
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +229,9 @@ class _LocalizedTensor(torch.Tensor):
     def __new__(  # noqa: PYI034
         cls,
         halves: Sequence[torch.Tensor],
-        ctx: _LocalizationContext,
+        pools: _LocalizationPools,
     ) -> _LocalizedTensor:
+        ctx = pools.ctx
         if len(halves) != ctx.num_partitions:
             raise ValueError(
                 f"halves length ({len(halves)}) must match ctx.num_partitions "
@@ -304,15 +264,14 @@ class _LocalizedTensor(torch.Tensor):
     def __init__(
         self,
         halves: Sequence[torch.Tensor],
-        ctx: _LocalizationContext,
+        pools: _LocalizationPools,
     ) -> None:
         self._half0 = halves[0]
         self._half1 = halves[1]
-        self._ctx = ctx
-
-        # This tensor's own streams and fork/join sync events -- one fresh set
-        # per tensor; independent sites never record/wait on the same events.
-        self._sset = ctx._make_stream_set()
+        self._pools = pools
+        self._ctx = pools.ctx
+        self._default_event = torch.cuda.Event()
+        self._branch_events = tuple(torch.cuda.Event() for _ in self._ctx.streams)
 
     @property
     def _halves(self) -> tuple[torch.Tensor, ...]:
@@ -323,15 +282,7 @@ class _LocalizedTensor(torch.Tensor):
 
     @property
     def _streams(self) -> tuple[torch.cuda.Stream, ...]:
-        return self._sset.streams
-
-    @property
-    def _default_event(self) -> torch.cuda.Event:
-        return self._sset.default_event
-
-    @property
-    def _branch_events(self) -> tuple[torch.cuda.Event, ...]:
-        return self._sset.branch_events
+        return self._ctx.streams
 
     # ``__torch_function__`` runs before aten decomposition, which is where
     # we want to intercept ``linear``: ``aten.linear`` is decomposed to
@@ -380,11 +331,11 @@ class _LocalizedTensor(torch.Tensor):
         # detach must return the same subclass type so nn.Parameter() can
         # wrap a _LocalizedTensor without triggering its "detach() returned
         # the wrong type" check.  Like any fresh localized tensor, the result
-        # gets its own stream set.
+        # gets its own events.
         if op is torch.ops.aten.detach.default:
             (inp,) = args
             halves = tuple(h.detach() for h in inp._halves)
-            return _LocalizedTensor(halves, inp._ctx)
+            return _LocalizedTensor(halves, inp._pools)
 
         for i, schema_arg in enumerate(op._schema.arguments):
             alias_info = schema_arg.alias_info
@@ -530,7 +481,7 @@ class _LocalizedTensor(torch.Tensor):
                     stream.wait_event(primary._default_event)
                     try:
                         with torch.cuda.use_mem_pool(
-                            primary._ctx.mempools[b], device=primary._ctx.device
+                            primary._pools.mempools[b], device=primary._ctx.device
                         ):
                             h = func(*per_branch_args, **per_branch_kwargs)
                     finally:
@@ -572,28 +523,29 @@ def _localization_supported_or_warn(device: int) -> bool:
     return False
 
 
-def _localize_tensor(tensor: torch.Tensor) -> _LocalizedTensor:
+def _localize_tensor(
+    tensor: torch.Tensor, pools: _LocalizationPools
+) -> _LocalizedTensor:
     """Split ``tensor`` along ``dim 0`` into one half per locality domain of
     its own device, each copied into that domain's weight pool.
 
     :func:`localize` has already checked that ``tensor.shape[0]`` is
     divisible by the domain count.
     """
-    device = tensor.device.index
-    ctx = _LocalizationContext.for_device(device)
+    ctx = pools.ctx
 
     # Slice the source and copy each piece into the matching mempool so
     # the half lives in the locality-domain-local HBM the matmul will
     # read from.
     slices = list(torch.tensor_split(tensor, ctx.num_partitions, dim=0))
     halves: list[torch.Tensor] = []
-    for slice_, pool in zip(slices, ctx.weight_pools):
-        with torch.cuda.use_mem_pool(pool, device=device):
+    for slice_, pool in zip(slices, pools.weight_pools):
+        with torch.cuda.use_mem_pool(pool, device=ctx.device):
             half = torch.empty_like(slice_)
         half.copy_(slice_)
         halves.append(half)
 
-    return _LocalizedTensor(halves, ctx)
+    return _LocalizedTensor(halves, pools)
 
 
 def _register_default_localizable_ops() -> None:
@@ -672,8 +624,8 @@ def localize(module: nn.Module) -> nn.Module:
           not set up to backprop through the split, so localized modules
           should not be trained.
         * **Single-threaded.** Localize and run modules on a given CUDA
-          device from one host thread. Localized modules on the same device
-          share memory pools that do not support concurrent allocator activity.
+          device from one host thread. Calls from different CUDA streams share
+          one branch stream per domain, so a slow call can delay later calls.
         * **Eager only.** Localizing CUDA parameters or running a localized
           forward during CUDA graph capture raises a :class:`RuntimeError`.
         * **Read-only parameters.** Finish all weight changes (loading
@@ -736,8 +688,8 @@ def localize(module: nn.Module) -> nn.Module:
 
     _register_default_localizable_ops()
 
-    def _swap_to_localized(p: torch.Tensor) -> None:
-        new = nn.Parameter(_localize_tensor(p), requires_grad=p.requires_grad)
+    def _swap_to_localized(p: torch.Tensor, pools: _LocalizationPools) -> None:
+        new = nn.Parameter(_localize_tensor(p, pools), requires_grad=p.requires_grad)
         # swap_tensors poisons the AccumulateGrad node attached to the
         # original parameter (see torch.utils.swap_tensors); clearing
         # ``p.grad`` first avoids that diagnostic.  Localization is
@@ -844,6 +796,10 @@ def localize(module: nn.Module) -> nn.Module:
             )
         to_swap.append(p)
 
+    pools_by_device: dict[int, _LocalizationPools] = {}
     for p in to_swap:
-        _swap_to_localized(p)
+        ctx = _LocalizationContext.for_device(p.device.index)
+        if ctx.device not in pools_by_device:
+            pools_by_device[ctx.device] = _LocalizationPools(ctx)
+        _swap_to_localized(p, pools_by_device[ctx.device])
     return module

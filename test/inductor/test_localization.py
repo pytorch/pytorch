@@ -14,6 +14,7 @@ Pointwise tails (relu, bias-add, gelu, ...) consume the concatenated output.
 
 import contextlib
 import functools
+import gc
 import unittest
 import warnings
 from typing import NamedTuple
@@ -397,6 +398,35 @@ class TestLocalizeContract(TestCase):
         for index, value in enumerate(observed):
             expected = torch.ones_like(x) if index <= fail_at else torch.zeros_like(x)
             self.assertEqual(value, expected)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    def test_localization_pool_lifetime(self):
+        a = torch.cuda.localize(
+            nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 64)).cuda()
+        )
+        b = torch.cuda.localize(nn.Linear(64, 64, device="cuda"))
+        x = torch.randn(8, 64, device="cuda")
+        a(x)
+        alias = a[0].weight.detach()
+        self.assertIs(alias._pools, a[1].bias._pools)
+        self.assertIsNot(alias._pools, b.weight._pools)
+        self.assertIs(alias._streams, a[1].weight._streams)
+        self.assertIs(alias._streams, b.weight._streams)
+        pools = alias._pools
+        pool_ids = [p.id for p in (*pools.weight_pools, *pools.mempools)]
+        for pool_id in pool_ids:
+            self.assertTrue(torch.cuda.memory_snapshot(pool_id, include_traces=False))
+        del pools, a
+        F.linear(x, alias, b.bias)
+        del alias
+        gc.collect()
+        torch.cuda.empty_cache()
+        for pool_id in pool_ids:
+            self.assertEqual(
+                torch.cuda.memory_snapshot(pool_id, include_traces=False), []
+            )
+        b(x)
 
     @_requires_green_contexts
     def test_localize_replaces_linear_weight_with_subclass(self):

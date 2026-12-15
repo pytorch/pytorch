@@ -683,8 +683,13 @@ change kernel selection and floating-point rounding, so results may differ
 numerically.
 
 **Single-threaded use.** Localize and run modules on a given CUDA device from
-one host thread. Localized modules on the same device share memory pools
-that do not support concurrent allocator activity.
+one host thread. All localized modules on a device share one CUDA stream per
+locality domain. Work from different caller streams can queue behind earlier
+work on the same domain stream.
+
+Each call to `torch.cuda.localize` creates separate weight and temporary
+memory pools per device for the parameters it localizes. Those parameters
+and their detached aliases keep the pools alive.
 
 ```{eval-rst}
 .. currentmodule:: torch.cuda
