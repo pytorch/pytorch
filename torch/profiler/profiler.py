@@ -174,8 +174,7 @@ class PerformanceMetricsConfig(_ProfilerExtensionConfig):
 
     .. versionchanged:: 2.17
         Metrics are sampled on the traced device backend instead of always on
-        CUDA, and giving the config to more than one activity group raises
-        ``ValueError``.
+        CUDA.
 
     Args:
         metric_names (list[str]): Backend-specific hardware metric names to collect.
@@ -189,10 +188,11 @@ class PerformanceMetricsConfig(_ProfilerExtensionConfig):
     Metrics are sampled on the current device of the device backend the trace
     profiles, which is the first of CUDA, XPU, MTIA, HPU and PrivateUse1 among
     the activities. Attach the config to that backend's group or to the CPU
-    group; only one group can carry it. The in-tree sampler is CUPTI's, on
-    CUDA; for another backend the config is passed on to Kineto. A warning is
-    issued when:
+    group. The in-tree sampler is CUPTI's, on CUDA; for another backend the
+    config is passed on to Kineto. A warning is issued when:
 
+    * the config is in more than one group; their entries are merged, the
+      last group's values winning,
     * no in-tree sampler serves the backend,
     * only CPU activity is profiled,
     * the backend is not available, or
@@ -331,10 +331,10 @@ def _parse_activities(
         if config._get_profiler_config(PerformanceMetricsConfig) is not None
     ]
     if len(with_metrics) > 1:
-        raise ValueError(
+        _warn_once(
             "PerformanceMetricsConfig given for more than one activity "
-            f"({', '.join(sorted(str(a) for a in with_metrics))}); metrics are "
-            "sampled on one device, so attach it to one group"
+            f"({', '.join(str(a) for a in with_metrics)}); their entries are "
+            "merged and the last group's values win, so attach it to one group"
         )
     return parsed_activities, activity_configs
 

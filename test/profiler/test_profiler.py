@@ -2548,18 +2548,42 @@ torch.ones(10) * 2
             get_device_module.assert_not_called()
             self.assertEqual(len(cpu_only), 1)
 
-    def test_performance_metrics_config_in_one_group_only(self):
-        """Metrics are sampled on one device, so two groups cannot both carry a
-        config."""
-        config = ProfilerActivityConfig(
-            profiler_configs=[PerformanceMetricsConfig(metric_names=["metric_a"])]
+    def test_performance_metrics_config_in_several_groups_warns(self):
+        """Configs in several groups are merged as before, with a warning."""
+        activities = [
+            {
+                ProfilerActivity.CPU: ProfilerActivityConfig(
+                    profiler_configs=[
+                        PerformanceMetricsConfig(
+                            metric_names=["metric_a"], sampling_interval_ms=2.0
+                        )
+                    ]
+                ),
+                ProfilerActivity.CUDA: ProfilerActivityConfig(
+                    profiler_configs=[
+                        PerformanceMetricsConfig(metric_names=["metric_b"])
+                    ]
+                ),
+            }
+        ]
+        with (
+            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            p = profile(activities=activities)
+        self.assertTrue(any("more than one activity" in str(w.message) for w in caught))
+        device_module = MagicMock()
+        device_module.current_device.return_value = 0
+        _, extensions, _ = self._prepare_with_metrics(p, device_module)
+        self.assertEqual(
+            extensions,
+            {
+                "PERFORMANCE_METRICS": "metric_b",
+                "PERFORMANCE_METRICS_SAMPLING_INTERVAL_MS": "2.0",
+                "PERFORMANCE_METRICS_DEVICE_ID": "0",
+            },
         )
-        with self.assertRaisesRegex(ValueError, "more than one activity"):
-            profile(
-                activities=[
-                    {ProfilerActivity.CUDA: config, ProfilerActivity.XPU: config}
-                ]
-            )
 
     def test_cuspy_reads_performance_metrics_from_cuda_group_only(self):
         """Cuspy does not pass the config to Kineto, so it may sit in a trace of
