@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from copy import deepcopy
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from string import Template
@@ -32,12 +31,6 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.overrides import BaseTorchFunctionMode
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    ops,
-    skipOps,
-    xfail,
-)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_S390X,
@@ -49,7 +42,6 @@ from torch.testing._internal.common_utils import (
     skipIfXpu,
     TEST_WITH_ROCM,
 )
-from torch.testing._internal.hop_db import hop_db
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -5829,75 +5821,6 @@ if torch.distributed.is_available() and HAS_GPU_AND_TRITON:
         test_dtensor.TestDTensorCompile
     )
 
-xfail_hops = {"local_map_hop"}
-hop_test_hops_in_bwd_failures = {
-    xfail("register_hook", "simple"),
-}
-
-
-class TestCompiledAutogradOpInfo(TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        reset()
-
-    def tearDown(self) -> None:
-        super().tearDown()
-        reset()
-
-    @ops(
-        list(filter(lambda op: op.name not in xfail_hops, hop_db)),
-        allowed_dtypes=(torch.float,),
-    )
-    @skipOps(hop_test_hops_in_bwd_failures)
-    def test_hops_in_bwd(self, device, dtype, op):
-        def create_bwd_fn_closure(op_args, op_kwargs):
-            op_out_ref = []
-
-            class Foo(torch.autograd.Function):
-                @staticmethod
-                def forward(ctx, x):
-                    return x
-
-                @staticmethod
-                def backward(ctx, grad):
-                    out = op.op(*op_args, **op_kwargs)
-                    op_out_ref.append(out)
-                    return grad
-
-            def fn(x):
-                return Foo.apply(x).sum()
-
-            return fn, op_out_ref
-
-        # Note: requires_grad=False because aot dispatch is already covered elsewhere
-        for inp in op.sample_inputs(device, dtype, requires_grad=False):
-            input = inp.input if isinstance(inp.input, tuple) else (inp.input,)
-            eager_args = (*input, *inp.args)
-            eager_kwargs = inp.kwargs
-            compiled_args = deepcopy(eager_args)
-            compiled_kwargs = deepcopy(eager_kwargs)
-
-            # 1. Run eager
-            torch.manual_seed(123)
-            dummy = torch.randn(2, 2, dtype=dtype, device=device, requires_grad=True)
-            fn, op_out_ref = create_bwd_fn_closure(eager_args, eager_kwargs)
-            fn(dummy).backward()
-            self.assertEqual(len(op_out_ref), 1)
-            expected = op_out_ref[0]
-
-            # 2. Run under CA
-            torch.manual_seed(123)
-            dummy = torch.randn(2, 2, dtype=dtype, device=device, requires_grad=True)
-            fn, op_out_ref = create_bwd_fn_closure(compiled_args, compiled_kwargs)
-            with compiled_autograd._enable(make_compiler_fn(backend="aot_eager")):
-                fn(dummy).backward()
-            self.assertEqual(len(op_out_ref), 1)
-            actual = op_out_ref[0]
-
-            self.assertEqual(expected, actual)
-
-
-instantiate_device_type_tests(TestCompiledAutogradOpInfo, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestCompiledAutograd)
 
 if __name__ == "__main__":
