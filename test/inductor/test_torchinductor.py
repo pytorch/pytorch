@@ -4704,6 +4704,9 @@ for dtype in (torch.int32, torch.int64):
 
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_div_floor_float_nonfinite(self, dtype):
+        if not self.is_dtype_supported(dtype):
+            raise unittest.SkipTest(f"{self.device} does not support {dtype}")
+
         def fn(a, b):
             return torch.div(a, b, rounding_mode="floor")
 
@@ -15147,8 +15150,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("triton_helpers.randn4x"), 1)
         self.assertEqual(code.count("tl.randn"), 0)
 
-    @skip_if_cpu
-    @xfail_if_mps  # Only works for Triton on CUDA
+    @skip_if_device(lambda device: device != "cuda", "rand4x requires CUDA")
     @config.patch(use_rand4x=True)
     def test_rand4x_falls_back_in_reduction(self):
         @torch.compile
@@ -15181,8 +15183,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("triton_helpers.rand_eager_kernel"), 1)
         self.assertEqual(code.count("tl.rand("), 0)
 
-    @skip_if_cpu
-    @xfail_if_mps  # Only works for Triton on CUDA
+    @skip_if_device(lambda device: device != "cuda", "align_random_eager requires CUDA")
     @config.patch(align_random_eager=True)
     def test_align_random_eager_randn(self):
         @torch.compile
@@ -15333,8 +15334,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # Regression test for https://github.com/pytorch/pytorch/issues/174069
         # and https://github.com/pytorch/pytorch/issues/184893
         # max/min on boolean tensors returned incorrect indices on Triton and CPU.
-        if self.device not in ("cuda", "xpu") and not is_cpp_backend(self.device):
-            raise unittest.SkipTest("requires CUDA, XPU or the C++ CPU backend")
+        if not is_cpp_backend(self.device) and (
+            self.device != GPU_TYPE or is_mps_backend(self.device)
+        ):
+            raise unittest.SkipTest("requires a Triton GPU or the C++ CPU backend")
 
         def fn(x):
             return (
@@ -22290,6 +22293,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             self.assertEqual(eg, cg)
 
     @skip_if_cpu
+    @skip_if_mps
     def test_efficient_zero_tensor_avoids_oom(self):
         element_size = torch.empty((), dtype=torch.float32).element_size()
         device_module = torch.get_device_module(self.device)
@@ -22917,7 +22921,7 @@ if RUN_GPU or HAS_MPS:
                         self.assertTrue(torch.isnan(compiled[:3]).all())
 
         @requires_gpu_and_triton
-        def test_signbit_negative_zero_cuda(self):
+        def test_signbit_negative_zero(self):
             def fn(x):
                 return torch.signbit(x)
 
@@ -22957,7 +22961,7 @@ if RUN_GPU or HAS_MPS:
 
         @requires_gpu_and_triton
         @functorch_config.patch(view_replay_for_aliased_outputs=True)
-        def test_complex_view_as_complex_exact_stride_copy_cuda(self):
+        def test_complex_view_as_complex_exact_stride_copy(self):
             def fn(x):
                 y = x.transpose(1, 2)
                 z = y.reshape(2, 8, 4, -1, 2)
@@ -22970,7 +22974,7 @@ if RUN_GPU or HAS_MPS:
             self.assertEqual(actual, expected, exact_stride=True)
 
         @requires_gpu_and_triton
-        def test_complex_view_as_complex_expanded_exact_stride_copy_cuda(self):
+        def test_complex_view_as_complex_expanded_exact_stride_copy(self):
             def fn(x):
                 y = torch.view_as_complex(x)
                 return y.expand(2, 3, 4)
@@ -22982,7 +22986,7 @@ if RUN_GPU or HAS_MPS:
             self.assertEqual(actual, expected, exact_stride=True)
 
         @requires_gpu_and_triton
-        def test_complex_copy_strided_stride_order_copy_cuda(self):
+        def test_complex_copy_strided_stride_order_copy(self):
             def fn(x):
                 y = torch.view_as_complex(x)
                 return torch.ops.prims.copy_strided.default(y, [1, 2])

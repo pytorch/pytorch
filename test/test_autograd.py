@@ -67,6 +67,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_dtype import floating_types_and
 from torch.testing._internal.common_methods_invocations import mask_not_all_zeros
 from torch.testing._internal.common_utils import (
+    device_sleep,
     disable_gc,
     get_cycles_per_ms,
     gradcheck,
@@ -13381,6 +13382,10 @@ class TestAutogradDeviceType(TestCase):
 
     @onlyAccelerator
     def test_forward_traceback_preserves_exception_with_checkpoint(self, device):
+        memory = getattr(torch.get_device_module(device), "memory", None)
+        if not hasattr(memory, "_record_memory_history"):
+            self.skipTest(f"{device} does not support memory history recording")
+
         # Regression test: gatherForwardTraceback() must not clear a pending
         # Python exception.  See combined_traceback.cpp for the fix.
         #
@@ -13422,14 +13427,13 @@ class TestAutogradDeviceType(TestCase):
             def fn(x):
                 return torch.ops._test_autograd.sin_op(x)
 
-            device_module = torch.get_device_module(device)
             try:
-                device_module.memory._record_memory_history("all", stacks="python")
+                memory._record_memory_history("all", stacks="python")
                 x = torch.randn(4, device=device, requires_grad=True)
                 y = checkpoint(fn, x, use_reentrant=False)
                 y.sum().backward()
             finally:
-                device_module.memory._record_memory_history(None)
+                memory._record_memory_history(None)
 
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
@@ -15830,12 +15834,8 @@ def _set_device_index(target_device):
 
 
 def _sleep_if_device(cycles):
-    device_type = torch.accelerator.current_accelerator().type
-    if hasattr(torch.get_device_module(device_type), "_sleep"):
-        return torch.get_device_module(device_type)._sleep(cycles)
-    else:
-        # The device does not provide _sleep.
-        return
+    if cycles:
+        device_sleep(torch.accelerator.current_accelerator().type, cycles)
 
 
 # Calibration synchronizes the device, so run it before building the graph.
@@ -15853,11 +15853,15 @@ def _get_device_name(idx):
 
 class _TestAutogradStreamSynchronizationBase(TestCase):
     def get_default_streams(self, num_devices=1):
+        acc = torch.accelerator.current_accelerator()
+        device_module = torch.get_device_module(acc)
+        if not hasattr(device_module, "default_stream"):
+            self.skipTest(f"{acc.type} does not support default_stream")
+
         out = []
         for i in range(num_devices):
             with _set_device_index(i):
-                acc = torch.accelerator.current_accelerator()
-                out.append(torch.get_device_module(acc).default_stream())
+                out.append(device_module.default_stream())
         return tuple(out)
 
     def synchronize_all_devices(self, num_devices=1):
@@ -15882,8 +15886,6 @@ class _TestAutogradStreamSynchronizationBase(TestCase):
 class TestAutogradStreamSynchronization(_TestAutogradStreamSynchronizationBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    # AttributeError: module 'torch.mps' has no attribute 'default_stream'
-    @skipXPUIf(True, "torch.xpu.default_stream is not available")
     @onlyAccelerator
     @expectedFailureMPS
     @skipCUDANonDefaultStreamIf(True)
@@ -17886,7 +17888,7 @@ class TestSelectiveActivationCheckpoint(TestCase):
             self.assertEqual(my_count[0], 9)
 
 
-class TestSelectiveActivationCheckpointDevice(TestCase):
+class TestSelectiveActivationCheckpointDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_flops_and_mem(self, device):
@@ -19581,7 +19583,7 @@ instantiate_device_type_tests(
     TestAutogradStreamSynchronizationCudaOnly, globals(), only_for="cuda"
 )
 instantiate_device_type_tests(
-    TestSelectiveActivationCheckpointDevice,
+    TestSelectiveActivationCheckpointDeviceType,
     globals(),
     except_for="cpu",
     allow_xpu=True,
