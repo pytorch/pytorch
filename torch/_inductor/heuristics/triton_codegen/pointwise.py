@@ -102,10 +102,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             or inductor_meta.get("max_autotune_pointwise")
         ):
             return [triton_config_fn(size_hints, bs)]
+        # The hinted configs lead: a kernel that keeps its first config instead
+        # of being autotuned then gets the config its codegen asked for.
         return [
+            *hinted_configs,
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
-            *hinted_configs,
         ]
 
     def _configs_2d(
