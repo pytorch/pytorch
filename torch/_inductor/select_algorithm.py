@@ -1187,13 +1187,25 @@ class TritonTemplateKernel(TritonKernel):
                 continue
 
             arg_name = self.args.input_buffers[input_node.get_name()]
+            # A view that reinterprets its storage's dtype shares the storage's
+            # kernel arg, which is typed with the storage dtype, so cast the
+            # pointer for loads to see the view dtype.
+            ptr = arg_name
+            view_dtype = input_node.get_dtype()
+            storage_dtype = V.graph.get_dtype(input_node.get_name())
+            if (
+                view_dtype != storage_dtype
+                and view_dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and view_dtype.itemsize == storage_dtype.itemsize
+            ):
+                ptr = f"{arg_name}.to(tl.pointer_type({triton_type(view_dtype)}))"
             offset = input_node.get_layout().offset
             if not self._has_storage_offset(input_node):
-                renames.writeline(f"{name} = {arg_name}")
+                renames.writeline(f"{name} = {ptr}")
             else:
                 self._record_negative_offset(input_node.get_name(), offset)
                 offset_expr = texpr(self.rename_indexing(offset))
-                renames.writeline(f"{name} = {arg_name} + {offset_expr}")
+                renames.writeline(f"{name} = {ptr} + {offset_expr}")
 
         for input_node in self.input_nodes[len(self.input_nodes) - self.suffix_args :]:
             # get args in correct order
