@@ -1493,6 +1493,22 @@ class RegionContractTest(TestCase):
         region = self._capture_two_calls((x,), (changed,))
         self._assert_falls_back(region, pattern)
 
+    def test_size_one_dim_stride_change_is_rejected(self):
+        # Both are contiguous, but forward can read the stride of the size-1 dim.
+        region = self._capture_two_calls(
+            (torch.ones(1, 4),), (torch.ones(1, 8)[:, :4],)
+        )
+        self._assert_falls_back(region, r"strides \(8, 1\) do not match")
+
+    def test_memory_format_with_different_sizes_is_accepted(self):
+        def channels_last(*shape):
+            return torch.ones(shape).to(memory_format=torch.channels_last)
+
+        region = self._capture_two_calls(
+            (channels_last(2, 3, 4, 5),), (channels_last(1, 3, 6, 5),)
+        )
+        self.assertIsNone(region.error)
+
     def test_repeated_tensor_in_every_call_is_accepted(self):
         x, y = torch.ones(2), torch.zeros(2)
         region = self._capture_two_calls((x, x), (y, y))
@@ -1551,7 +1567,7 @@ class RegionContractTest(TestCase):
                 regional_aoti.mark_region(shared)
 
             def forward(self, x, y):
-                return self.left(x=x, y=y, a=x, b=y) + self.right(b=y, a=x, y=y, x=x)
+                return self.left(x=x, y=y, a=x, b=y) + self.right(y=y, x=x, a=x, b=y)
 
         model = Model()
         (region,) = regional_aoti._find_marked_regions(model)
@@ -1560,6 +1576,43 @@ class RegionContractTest(TestCase):
         )
 
         self.assertIsNone(region.error)
+
+    def test_variadic_keywords_keep_call_order(self):
+        class Block(nn.Module):
+            def forward(self, x, *, k=1, **extra):
+                return x
+
+        args, kwargs = regional_aoti._call_inputs(Block(), (), {"b": 2, "x": 0, "a": 1})
+
+        self.assertEqual(args, (0,))
+        self.assertEqual(list(kwargs.items()), [("k", 1), ("b", 2), ("a", 1)])
+
+    def test_variadic_keyword_order_change_is_rejected(self):
+        class Block(nn.Module):
+            def forward(self, **extra):
+                return torch.zeros(())
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x):
+                self.left(a=x, b=x)
+                return self.right(b=x, a=x)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, [region], (torch.ones(2),))
+
+        self._assert_falls_back(
+            region,
+            r"call 2 passes \*\*kwargs in the order \['b', 'a'\], "
+            r"but call 1 passes \['a', 'b'\]",
+        )
 
 
 class RegionCaptureCUDATest(TestCase):
