@@ -1506,6 +1506,15 @@ class FSDPTestMixin:
             )
 
 
+def _fsdp_device_count(device) -> int:
+    device_module = torch.get_device_module(device)
+    # A non-indexed accelerator can serve at most one rank.
+    if not hasattr(device_module, "device_count"):
+        return int(device_module.is_available())
+    count = device_module.device_count()
+    return count if hasattr(device_module, "set_device") else min(count, 1)
+
+
 class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
     def setUp(self):
         super().setUp()
@@ -1520,7 +1529,7 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
         if self.device_type == "cpu":
             return 1
         else:
-            return torch.get_device_module(self.device_type).device_count()
+            return _fsdp_device_count(self.device_type)
 
     @property
     def process_group(self):
@@ -1548,13 +1557,13 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
         device_count = (
             torch.accelerator.device_count()
             if device_type == "cpu"
-            else device_module.device_count()
+            else _fsdp_device_count(device_type)
         )
         if device_count < self.world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
 
         device_id = self.rank % self.world_size
-        if device_type != "cpu":
+        if device_type != "cpu" and hasattr(device_module, "set_device"):
             device_module.set_device(device_id)
 
         # Specify gloo backend to make 'init_process_group()' succeed,

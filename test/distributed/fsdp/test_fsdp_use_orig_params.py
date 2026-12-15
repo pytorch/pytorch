@@ -31,6 +31,7 @@ from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_fsdp import (
+    _fsdp_device_count,
     DEVICEInitMode,
     FSDPInitMode,
     FSDPTest,
@@ -64,7 +65,7 @@ def _requires_two_devices(test):
     test._min_gpus_required = 2  # Used by the distributed CI test selector.
     return decorateIf(
         unittest.skip("requires two devices of the selected type"),
-        lambda params: torch.get_device_module(params["device"]).device_count() < 2,
+        lambda params: _fsdp_device_count(params["device"]) < 2,
     )(test)
 
 
@@ -630,7 +631,7 @@ class _OrigParamsContinuousTest(FSDPTestContinuous):
             cls.pg.bound_device_id = torch.device(cls.device_type, rank)
 
     def setUp(self):
-        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+        if _fsdp_device_count(self.device_type) < self.world_size:
             self.skipTest(f"requires {self.world_size} {self.device_type} devices")
         super().setUp()
 
