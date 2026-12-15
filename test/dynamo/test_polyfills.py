@@ -1,9 +1,17 @@
 # Owner(s): ["module: dynamo"]
 
+import _string
+import re
+import string
+
 import torch
 import torch._dynamo.testing
 from torch._dynamo.test_case import run_tests, TestCase
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 class TestGroupTensorsByDeviceAndDtype(TestCase):
@@ -238,6 +246,150 @@ class TestGroupTensorsByDeviceAndDtype(TestCase):
 
         # Verify there was tensor compute (op_count > 0 means tensor ops were traced)
         self.assertGreater(cnts.op_count, 0, "Expected tensor operations to be traced")
+
+
+def _drain(fn, s):
+    out = []
+    try:
+        result = fn(s)
+        if isinstance(result, tuple):
+            out.append(result[0])
+            result = result[1]
+        # A loop, not extend(): keep the items yielded before an error.
+        for item in result:
+            out.append(item)  # noqa: PERF402
+    except (TypeError, ValueError) as e:
+        out.append((type(e), str(e)))
+    return out
+
+
+@instantiate_parametrized_tests
+class TestStringPolyfills(TestCase):
+    """Tests for the _string polyfills: compiled results, including errors
+    raised during iteration, must match the C implementation."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "s",
+        [
+            "",
+            "abc",
+            "a{{b}}c",
+            "{0}{1.x}{a[2]}",
+            "{0!r:>{1}}x",
+            "{0[}]}",
+            "ok{0}then{",
+            "{0!}",
+            "{0!rx}",
+            "}",
+            "{a{",
+            "{0:{",
+        ],
+    )
+    def test_formatter_parser(self, s):
+        def fn(x, s):
+            return x + 1, _drain(_string.formatter_parser, s)
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, s), fn(x, s)
+        )
+
+    @parametrize(
+        "s",
+        [
+            "",
+            "0",
+            "abc",
+            "0.x[1][key]",
+            "\u0661.a",
+            "a.",
+            "a[]",
+            "a[1",
+            "a[1]b",
+            "9" * 30,
+        ],
+    )
+    def test_formatter_field_name_split(self, s):
+        def fn(x, s):
+            return x + 1, _drain(_string.formatter_field_name_split, s)
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, s), fn(x, s)
+        )
+
+    def test_non_str_raises_type_error(self):
+        def fn(x):
+            return x + 1, [
+                _drain(_string.formatter_parser, 1),
+                _drain(_string.formatter_field_name_split, b"x"),
+            ]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+
+@instantiate_parametrized_tests
+class TestRePatternPolyfills(TestCase):
+    """Tests for re.Pattern.finditer and for sub/subn with a callable repl."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("pattern", ["a", "x*", "a|(x*)", "^", r"\b", "(?=a)"])
+    @parametrize("count", [0, 1, -1])
+    def test_sub_callable_repl(self, pattern, count):
+        p = re.compile(pattern)
+
+        def fn(x):
+            def repl(m):
+                return None if m.start() == 1 else f"<{m.group()}>"
+
+            out = [p.sub(repl, "xabxa", count), p.subn(repl, "xabxa", count=count)]
+            try:
+                p.sub(lambda m: 1, "zaba")
+            except TypeError as e:
+                out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_sub_callable_repl_bytes(self):
+        p = re.compile(b"a")
+
+        def fn(x):
+            return x + 1, p.sub(lambda m: m.group().upper(), bytearray(b"bab"))
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_finditer(self):
+        p = re.compile(r"a|(x*)")
+
+        def fn(x):
+            return x + 1, [(m.span(), m.group(1)) for m in p.finditer("xab")]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_string_template(self):
+        def fn(x):
+            t = string.Template("$who likes ${what} $$")
+            return x + 1, [
+                t.substitute(who="tim", what="ham"),
+                t.safe_substitute(who="tim"),
+                t.get_identifiers(),
+                t.is_valid(),
+            ]
+
+        x = torch.ones(1)
+        # Run eagerly first: on 3.14 the first use of Template compiles and
+        # caches Template.pattern on the class, which Dynamo cannot replay.
+        expected = fn(x)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), expected)
 
 
 if __name__ == "__main__":
