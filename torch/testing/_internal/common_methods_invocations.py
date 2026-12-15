@@ -3018,8 +3018,8 @@ def error_inputs_multinomial(op_info, device, **kwargs):
     yield ErrorInput(SampleInput(x, args=(3, False,)),
                      error_regex="cannot sample n_sample > prob_dist")
 
-    # CPU, CUDA, and MTIA sample with replacement from a double CDF past 2^24 categories
-    if torch.device(device).type not in ('cpu', 'cuda', 'mtia'):
+    # CPU, CUDA, MTIA, and XPU sample with replacement from a double CDF past 2^24 categories
+    if torch.device(device).type not in ('cpu', 'cuda', 'mtia', 'xpu'):
         x = torch.empty(16777217, dtype=dtype, device=device)
         yield ErrorInput(SampleInput(x, args=(3, True)),
                          error_regex="number of categories cannot exceed")
@@ -5665,6 +5665,28 @@ def sample_inputs_to(op_info, device, dtype, requires_grad, **kwargs):
         yield SampleInput(make_arg((S, S, S, S)), args=(other, nb, cp), kwargs=kwargs)
 
 
+def sample_inputs__to_dtype_rounded(op_info, device, dtype, requires_grad, **kwargs):
+    make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
+    # The narrower destinations of each source; float8 destinations are left out,
+    # as these tests do not support them.
+    targets = {
+        torch.float64: (torch.float32, torch.float16, torch.bfloat16),
+        torch.float32: (torch.float16, torch.bfloat16),
+        torch.float16: (torch.bfloat16,),
+        torch.bfloat16: (torch.float16,),
+    }[dtype]
+    modes = ("to_nearest_even", "toward_zero", "toward_positive", "toward_negative")
+    for target, mode in product(targets, modes):
+        yield SampleInput(make_arg((S, S)), args=(target, mode))
+    # channels_last is left out, as vmap cannot batch it.
+    transposed = make_tensor((S, M), device=device, dtype=dtype).mT
+    yield SampleInput(
+        transposed.requires_grad_(requires_grad),
+        args=(targets[0], "toward_zero"),
+        kwargs={"memory_format": torch.contiguous_format},
+    )
+
+
 def sample_inputs_topk(op_info, device, dtype, requires_grad, **kwargs):
     def get_tensor_input(size):
         return make_tensor(size, dtype=dtype, device=device, requires_grad=requires_grad)
@@ -7069,6 +7091,16 @@ def sample_inputs_clamp(op_info, device, dtype, requires_grad, **kwargs):
 def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sample_inputs_func, supports_scalars=False, **kwargs):
     yield from sample_inputs_func(op, device, dtype, requires_grad, **kwargs)
 
+    def make_sample(input, arg0, arg1):
+        # Set broadcasts_input when the first input would need to expand.
+        arg_shapes = [arg.shape for arg in (arg0, arg1) if isinstance(arg, torch.Tensor)]
+        output_shape = torch.broadcast_shapes(input.shape, *arg_shapes)
+        return SampleInput(
+            input,
+            args=(arg0, arg1),
+            broadcasts_input=input.shape != output_shape,
+        )
+
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     make_scalar_tensor = partial(make_tensor, (), device='cpu', dtype=dtype, requires_grad=requires_grad)
     supported_dtypes = op.supported_dtypes(device)
@@ -7086,9 +7118,9 @@ def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sa
     )
 
     for a, b, c in cases:
-        yield SampleInput(make_arg(a), args=(make_arg(b), make_arg(c)))
-        yield SampleInput(make_arg(a, noncontiguous=True),
-                          args=(make_arg(b).transpose(0, -1), make_arg(c, noncontiguous=True).transpose(0, -1)))
+        yield make_sample(make_arg(a), make_arg(b), make_arg(c))
+        yield make_sample(make_arg(a, noncontiguous=True),
+                          make_arg(b).transpose(0, -1), make_arg(c, noncontiguous=True).transpose(0, -1))
 
     # scalar cases
     if supports_scalars:
@@ -7105,7 +7137,7 @@ def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sa
             ])
 
         for a, b, c in cases:
-            yield SampleInput(make_arg(a), args=(b, c))
+            yield make_sample(make_arg(a), b, c)
 
     # type promotion cases
     # int x float
@@ -7120,7 +7152,7 @@ def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sa
         )
 
         for a, b, c in cases:
-            yield SampleInput(a, args=(b, c))
+            yield make_sample(a, b, c)
 
     # NaN propagation
     if dtype.is_floating_point or dtype.is_complex:
@@ -7135,8 +7167,7 @@ def reference_inputs_elementwise_ternary(op, device, dtype, requires_grad, *, sa
         c = make_arg((12,))
         c[9] = nan
 
-        yield SampleInput(a, args=(b, c))
-
+        yield make_sample(a, b, c)
 
 def _clamp_min_numpy(a, min=None):
     return np.maximum(a, min)
@@ -15652,7 +15683,7 @@ op_db: list[OpInfo] = [
                     "for multi-dimensional weight inputs"
                 ),
                 'TestDecomp', 'test_comprehensive',
-                device_type="cuda"),
+                device_type=("cuda", "xpu")),
             # RuntimeError: input->type()->kind() ==
             # TypeKind::OptionalType INTERNAL ASSERT FAILED at
             # "torch/csrc/jit/passes/utils/check_alias_annotation.cpp":267
@@ -18139,6 +18170,24 @@ op_db: list[OpInfo] = [
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out', device_type='mps'),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning', device_type='mps'),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_variant_consistency_eager', device_type='mps'),
+        ),
+    ),
+    OpInfo(
+        "_to_dtype_rounded",
+        op=torch._to_dtype_rounded,
+        dtypes=floating_types_and(torch.float16, torch.bfloat16),
+        # Only CPU and CUDA have kernels.
+        dtypesIfMPS=empty_types(),
+        dtypesIfXPU=empty_types(),
+        backward_dtypesIfXPU=empty_types(),
+        supports_out=True,
+        supports_forward_ad=True,
+        supports_fwgrad_bwgrad=True,
+        sample_inputs_func=sample_inputs__to_dtype_rounded,
+        skips=(
+            # AssertionError: expected inferred_arg_type.success(), as TorchScript
+            # cannot infer the type of the memory_format kwarg (like for "to").
+            DecorateInfo(unittest.expectedFailure, 'TestNormalizeOperators', 'test_normalize_operator_exhaustive'),
         ),
     ),
     OpInfo('topk',
