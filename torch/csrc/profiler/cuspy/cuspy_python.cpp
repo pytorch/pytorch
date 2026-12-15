@@ -452,6 +452,8 @@ void initCuspyBindings(py::module& m) {
         //   const_extra  = [(key, value), ...] (r[6], trace-wide string args)
         //   metadata     = (int64_offsets, blob_bytes) CSR (r[7], collective
         //                   descriptor spread as extra_data)
+        //   enum_extra   = [(key, row_offset, int64_col, value_names), ...]
+        //                   (r[8], mapped values with raw integer fallback)
         std::vector<PftraceGpuSpec> spec_vec;
         std::vector<PftraceGfxContext> ctx_vec;
         PftraceRenderStages stages{};
@@ -550,6 +552,48 @@ void initCuspyBindings(py::module& m) {
                   "render metadata");
               keepalive.push_back(blob);
               stages.meta_buffer = PyBytes_AS_STRING(blob.ptr());
+            }
+            if (py::len(r) > 8 && !r[8].is_none()) {
+              for (const auto& e : r[8].cast<py::list>()) {
+                auto t = e.cast<py::tuple>();
+                TORCH_CHECK_VALUE(
+                    py::len(t) == 4,
+                    "render enum extra must be a 4-tuple of "
+                    "(key, offset, values, names)");
+                const auto first_row = t[1].cast<int64_t>();
+                TORCH_CHECK_VALUE(
+                    first_row >= 0, "render enum offset must be nonnegative");
+                const auto offset = static_cast<size_t>(first_row);
+                A64 vals = py::cast<A64>(t[2]);
+                TORCH_CHECK_VALUE(
+                    vals.ndim() == 1,
+                    "render enum values must be one-dimensional");
+                const auto n = static_cast<size_t>(vals.size());
+                TORCH_CHECK_VALUE(
+                    offset <= stages.n && n <= stages.n - offset,
+                    "render enum values exceed the render-stage rows");
+                PftraceRenderEnumExtra extra{};
+                extra.key = t[0].cast<std::string>();
+                extra.offset = offset;
+                extra.vals = vals.data();
+                extra.count = n;
+                constexpr int64_t kMaxDenseEnumKey = 255;
+                for (const auto& kv : t[3].cast<py::dict>()) {
+                  const auto k = kv.first.cast<int64_t>();
+                  auto v = kv.second.cast<std::string>();
+                  if (k >= 0 && k <= kMaxDenseEnumKey && !v.empty()) {
+                    const auto idx = static_cast<size_t>(k);
+                    if (idx >= extra.dense_names.size()) {
+                      extra.dense_names.resize(idx + 1);
+                    }
+                    extra.dense_names[idx] = std::move(v);
+                  } else {
+                    extra.sparse_names.emplace(k, std::move(v));
+                  }
+                }
+                keepalive.push_back(std::move(vals));
+                stages.enum_extra.push_back(std::move(extra));
+              }
             }
           }
         }
