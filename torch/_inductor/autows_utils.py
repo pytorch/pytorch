@@ -32,17 +32,3 @@ def has_two_ctas() -> bool:
     except ImportError:
         return False
     return "two_ctas" in inspect.signature(tl.dot).parameters
-
-
-@functools.cache
-def has_autows_ses() -> bool:
-    """Whether Meta Triton makes separate_epilogue_store (SES) safe and not
-    slower by default: a register value feeding several partitions falls back
-    to non-WS instead of computing a wrong result, and under a CLC tile loop the
-    SES epilogue no longer spills (triton.language.clc.AUTOWS_SES_REVISION >= 1).
-    """
-    try:
-        from triton.language import clc
-    except ImportError:
-        return False
-    return getattr(clc, "AUTOWS_SES_REVISION", 0) >= 1
