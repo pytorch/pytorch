@@ -26,10 +26,7 @@ from torch._dynamo.graph_bytecode_inputs import (
 from torch._dynamo.testing import extract_graph, remove_trailing_space
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 from torch._dynamo.variables.user_defined import UserDefinedClassVariable
-from torch.testing._internal.common_device_type import (
-    expectedFailureXPU,
-    instantiate_device_type_tests,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -3855,7 +3852,6 @@ class <lambda>(torch.nn.Module):
 
         graph.lint()
 
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6639
     def test_synchronize_indexless_device_resolves_current_device(self, device) -> None:
         # Single-GPU counterpart to the 2-GPU test in test_compile_on_one_rank.py,
         # since the dynamo shards are single-GPU. Patching current_device_index
@@ -3864,7 +3860,7 @@ class <lambda>(torch.nn.Module):
         device_type = torch.device(device).type
 
         def f():
-            torch.accelerator.synchronize()
+            torch.get_device_module(device_type).synchronize(torch.device(device_type))
             return 1
 
         def emitted():
@@ -3880,7 +3876,7 @@ class <lambda>(torch.nn.Module):
         compiled = torch.compile(f, backend=backend, fullgraph=True)
         # Devices 3 and 5 needn't exist, so keep Dynamo's current-stream setup and the
         # synchronize itself off the hardware.
-        stream = torch.accelerator.current_stream()
+        stream = torch.accelerator.current_stream(device)
         synced = []
         for index in (3, 5):
             with (
@@ -3899,19 +3895,18 @@ class <lambda>(torch.nn.Module):
             synced, [torch.device(device_type, 3), torch.device(device_type, 5)]
         )
 
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6639
     @torch.compiler.config.patch(compile_on_one_rank=True)
     def test_synchronize_preserves_indexless_device_under_coor(self, device) -> None:
         device_type = torch.device(device).type
 
         def f(x):
-            torch.accelerator.synchronize()
+            torch.get_device_module(device_type).synchronize(torch.device(device_type))
             return x + 1
 
         torch._dynamo.reset()
         backend = torch._dynamo.testing.EagerAndRecordGraphs()
         compiled = torch.compile(f, backend=backend, fullgraph=True)
-        x = torch.zeros(1, device=f"{device_type}:0")
+        x = torch.zeros(1, device=device)
         # Cycling the current device must not recompile: a guard pinning the index
         # is what would stop one artifact from serving every rank. Asserting only
         # one graph under a single current device cannot tell "no guard" from
@@ -3919,7 +3914,7 @@ class <lambda>(torch.nn.Module):
         for index in range(torch.accelerator.device_count()):
             with torch.accelerator.device_index(index):
                 # CooR requires an input to be on the current accelerator, so build
-                # one per iteration instead of reusing a device 0 tensor throughout.
+                # one per iteration instead of reusing x throughout.
                 compiled(torch.zeros(1, device=device_type))
 
         self.assertEqual(len(backend.graphs), 1)
@@ -3932,7 +3927,7 @@ class <lambda>(torch.nn.Module):
             [(device_type, None)],
         )
 
-        with torch.accelerator.device_index(0):
+        with torch.accelerator.device_index(x.device.index):
             with patch.object(torch.accelerator, "synchronize") as synchronize:
                 compiled(x)
         self.assertEqual(synchronize.call_args.args, (torch.device(device_type),))
@@ -3945,10 +3940,10 @@ class <lambda>(torch.nn.Module):
         """
 
         def fn(x) -> torch.Tensor:
-            default = torch.accelerator.current_stream()
-            side = torch.Stream()
-            ready = torch.Event()
-            e = torch.Event()
+            default = torch.accelerator.current_stream(device)
+            side = torch.Stream(device=device)
+            ready = torch.Event(device=device)
+            e = torch.Event(device=device)
             a = x @ x
             ready.record(default)
             with side:
@@ -3992,10 +3987,10 @@ class <lambda>(torch.nn.Module):
 
     def test_cross_stream_event_rerecord_without_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            s1 = torch.Stream()
-            s2 = torch.Stream()
-            s3 = torch.Stream()
-            e = torch.Event()
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            s3 = torch.Stream(device=device)
+            e = torch.Event(device=device)
             with s1:
                 y = x + 1
                 e.record()
@@ -4025,11 +4020,11 @@ class <lambda>(torch.nn.Module):
 
     def test_wait_stream_preserves_waited_on_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            default = torch.accelerator.current_stream()
-            side = torch.Stream()
+            default = torch.accelerator.current_stream(device)
+            side = torch.Stream(device=device)
             a = x @ x
             side.wait_stream(default)
-            torch.Event().record(default)
+            torch.Event(device=device).record(default)
             return a
 
         inp = (torch.ones(4, 4, device=device),)
@@ -4047,7 +4042,7 @@ class <lambda>(torch.nn.Module):
 
     def test_leading_synchronize_stream_orders_following_work(self, device) -> None:
         def fn(x) -> torch.Tensor:
-            torch.accelerator.current_stream().synchronize()
+            torch.accelerator.current_stream(device).synchronize()
             return x + 1
 
         inp = (torch.ones(4, 4, device=device),)
@@ -4068,8 +4063,8 @@ class <lambda>(torch.nn.Module):
         graph.lint()
 
     def test_captured_external_wait_event_orders_following_work(self, device) -> None:
-        event = torch.Event()
-        stream = torch.Stream()
+        event = torch.Event(device=device)
+        stream = torch.Stream(device=device)
         event.record()
 
         def fn(x: torch.Tensor) -> torch.Tensor:
