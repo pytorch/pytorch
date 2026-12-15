@@ -28,9 +28,9 @@ else
 fi
 
 curl --retry 3 -OLs https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/linux-${arch_path}/${CUSPARSELT_NAME}.tar.xz
-tar xf ${CUSPARSELT_NAME}.tar.xz
-cp -a ${CUSPARSELT_NAME}/include/* /usr/local/cuda/include/
-cp -a ${CUSPARSELT_NAME}/lib/* /usr/local/cuda/lib64/
+tar --no-same-owner -xf ${CUSPARSELT_NAME}.tar.xz
+cp -a --no-preserve=ownership ${CUSPARSELT_NAME}/include/* /usr/local/cuda/include/
+cp -a --no-preserve=ownership ${CUSPARSELT_NAME}/lib/* /usr/local/cuda/lib64/
 cd ..
 rm -rf tmp_cusparselt
 ldconfig

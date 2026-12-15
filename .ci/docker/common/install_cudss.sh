@@ -15,9 +15,9 @@ if [[ ${CUDA_VERSION:0:4} =~ ^12\.[1-4]$ ]]; then
     curl --retry 3 -OLs https://developer.download.nvidia.com/compute/cudss/redist/libcudss/linux-${arch_path}/${CUDSS_NAME}.tar.xz
 
     # only for cuda 12
-    tar xf ${CUDSS_NAME}.tar.xz
-    cp -a ${CUDSS_NAME}/include/* /usr/local/cuda/include/
-    cp -a ${CUDSS_NAME}/lib/* /usr/local/cuda/lib64/
+    tar --no-same-owner -xf ${CUDSS_NAME}.tar.xz
+    cp -a --no-preserve=ownership ${CUDSS_NAME}/include/* /usr/local/cuda/include/
+    cp -a --no-preserve=ownership ${CUDSS_NAME}/lib/* /usr/local/cuda/lib64/
 fi
 
 cd ..
