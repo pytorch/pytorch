@@ -85,6 +85,12 @@ class LazyBackend : public Backend {
       std::vector<at::Tensor>& tensors,
       int dstRank,
       int tag) override {
+    // A pair communicator doesn't know the primary is simulating, and NCCL's
+    // group is thread-global, so this would issue point-to-point into the
+    // simulation. Coalesced traffic reaches the primary, which checks too.
+    TORCH_CHECK(
+        !time_estimate_active_,
+        "NCCL cannot estimate point-to-point operations");
     if (coalescing_active_) {
       return primary_->send(tensors, dstRank, tag);
     }
@@ -94,6 +100,9 @@ class LazyBackend : public Backend {
       std::vector<at::Tensor>& tensors,
       int srcRank,
       int tag) override {
+    TORCH_CHECK(
+        !time_estimate_active_,
+        "NCCL cannot estimate point-to-point operations");
     if (coalescing_active_) {
       return primary_->recv(tensors, srcRank, tag);
     }
@@ -112,6 +121,10 @@ class LazyBackend : public Backend {
     coalescing_active_ = false;
     return primary_->endCoalescing();
   }
+  void cancelCoalescing() noexcept override {
+    coalescing_active_ = false;
+    primary_->cancelCoalescing();
+  }
 
   bool collectivesTimingEnabled() const override {
     return primary_->collectivesTimingEnabled();
@@ -122,8 +135,12 @@ class LazyBackend : public Backend {
   }
   void startTimeEstimate() override {
     primary_->startTimeEstimate();
+    time_estimate_active_ = true;
   }
   float endTimeEstimate() override {
+    time_estimate_active_ = false;
+    // The primary discards a window the estimate left open.
+    coalescing_active_ = false;
     return primary_->endTimeEstimate();
   }
 
@@ -482,6 +499,7 @@ class LazyBackend : public Backend {
   std::unordered_map<int, c10::intrusive_ptr<T>> pair_comms_;
 
   bool coalescing_active_{false};
+  bool time_estimate_active_{false};
   std::unordered_map<int64_t, AbortHook> abort_hooks_;
 };
 

@@ -215,6 +215,10 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
     return true;
   }
   void startCoalescing() override;
+  void cancelCoalescing() noexcept override {
+    coalescing_batch_.reset();
+    coalesced_work_.reset();
+  }
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
 
   void setTimeout(std::chrono::milliseconds timeout) override;

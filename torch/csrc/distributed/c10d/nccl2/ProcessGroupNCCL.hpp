@@ -13,9 +13,12 @@
 
 #ifdef USE_C10D_NCCL
 
+#include <c10/util/FunctionRef.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -44,7 +47,6 @@
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
-#include <torch/csrc/distributed/c10d/nccl2/Batch.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
@@ -83,9 +85,6 @@ TORCH_API void waitForNcclChildComm(
     bool expect_child,
     std::chrono::milliseconds timeout,
     std::string_view operation);
-
-// A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
-struct CoalescedBatchResult;
 
 // Custom exception class for better error handling
 class NCCLException : public std::exception {
@@ -269,6 +268,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
+  // Discard a window whose body raised: nothing it queued is launched.
+  void cancelCoalescing() noexcept override {
+    closeCoalescing();
+  }
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -460,6 +463,35 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
+  // Coalescing, in CoalescingNCCL.cpp. A window holds its operations' NCCL
+  // calls in one BatchWork, so none of its data calls reach NCCL while its
+  // body runs. endCoalescedGroup() makes the calls in one native group and
+  // returns the work standing for the window, or nullptr if the window held
+  // no operations. closeCoalescing() discards the batch and fails its ops.
+  std::shared_ptr<NcclApi> makeNcclApi();
+  void beginCoalescingBatch();
+  c10::intrusive_ptr<WorkNCCL> createCoalescedOpWork(
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      const std::vector<at::Tensor>& inputs);
+  // Commits the operation being issued to the batch. False if none is open.
+  bool queueCoalescedOpWork(const c10::intrusive_ptr<WorkNCCL>& work);
+  c10::intrusive_ptr<WorkNCCL> endCoalescedGroup();
+  void closeCoalescing() noexcept;
+  c10::intrusive_ptr<WorkNCCL> joinBatchStreams(
+      BatchWork& batch,
+      const std::vector<c10::intrusive_ptr<WorkNCCL>>& streams);
+  // Retains a tensor PREMUL_SUM factor for the operation being issued.
+  void holdPreMulFactor(at::Tensor factor);
+  // Teardown calls this before freeing the communicator.
+  void releaseCoalescingHolder();
+  void setEstimating(bool estimating);
+  bool coalescingHasOps();
+  bool hasCallHolder();
+  // Runs a *_coalesced operation, in a group of its own if it is standalone.
+  c10::intrusive_ptr<::c10d::Work> runCoalesced(
+      c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue);
+
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
   struct RedOpRAII {
@@ -532,10 +564,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   c10::intrusive_ptr<WorkNCCL> recvImpl(
       at::Tensor& tensor,
       int src,
-      bool async_op,
-      std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> batch_op_issue(
-      const std::vector<BatchSendRecv::P2POp>& ops,
       bool async_op,
       std::chrono::milliseconds timeout);
   MaterializedCollectiveConfig materializeConfig(
@@ -642,7 +670,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void enqueueWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
       cudaStream_t stream);
-  // Folds a *_coalesced op's per-tensor works into the last one.
+  // Folds a *_coalesced call's per-tensor ops into one, in CoalescingNCCL.cpp.
   c10::intrusive_ptr<WorkNCCL> coalesceWorks(
       std::vector<c10::intrusive_ptr<WorkNCCL>> works,
       std::vector<at::Tensor> outputs);
@@ -767,14 +795,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
-  // Active coalescing batch (port of BackendWrapper). Engaged between
-  // startCoalescing() and endCoalescing(); send()/recv() append into it.
-  std::optional<BatchSendRecv> coalescing_batch_;
-  // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
-  // returns a work covering all of them.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> coalescing_works_;
-  // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
-  std::shared_ptr<CoalescedBatchResult> coalescing_result_;
+  // A coalescing window lasts from startCoalescing() to endCoalescing(), or
+  // for one standalone *_coalesced operation. Its BatchWork holds every NCCL
+  // call of the window. Callers serialize issuance, as for the legacy backend.
+  std::shared_ptr<BatchWork> coalescing_batch_;
 
   // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;

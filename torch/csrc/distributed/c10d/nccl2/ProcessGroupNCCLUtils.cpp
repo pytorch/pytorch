@@ -296,6 +296,12 @@ ProcessGroupNCCL::RedOpRAII ProcessGroupNCCL::getNcclReduceOp(
     case ::c10d::ReduceOp::BXOR:
       C10_THROW_ERROR(ValueError, "Cannot use ReduceOp.BXOR with NCCL");
     case ::c10d::ReduceOp::PREMUL_SUM:
+      if (coalescing_batch_) {
+        if (auto factor = getPreMulSumFactor(op);
+            std::holds_alternative<at::Tensor>(factor)) {
+          holdPreMulFactor(std::get<at::Tensor>(factor));
+        }
+      }
       return RedOpRAII(op, comm, getNcclDataType(tensor), nccl_api_);
     case ::c10d::ReduceOp::AVG:
       return ncclAvg;
@@ -434,6 +440,13 @@ void ProcessGroupNCCL::checkInitialized() {
 }
 
 void ProcessGroupNCCL::checkAndAbortIfTimedOutOrError() {
+  // A window checks once, at its first operation. Nothing it holds has
+  // launched, so there's no new work to poll, and closing it checks the
+  // communicator again. Batch point-to-point would otherwise pay a queue
+  // lock and an event query per send.
+  if (coalescingHasOps()) {
+    return;
+  }
   // Nothing to check in graph capture mode
   if (getGraphCaptureMode()) {
     return;
@@ -490,8 +503,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     const std::vector<at::Tensor>& inputTensors) {
   // Only create the work object without enqueuing it
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
+  auto work = coalescing_batch_
+      ? createCoalescedOpWork(stream, workTimeout, inputTensors)
+      : c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
   return work;
@@ -503,8 +517,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     const at::Tensor& inputTensor) {
   // Single-tensor overload to avoid vector allocation
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
+  auto work = coalescing_batch_
+      ? createCoalescedOpWork(stream, workTimeout, {inputTensor})
+      : c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
   return work;
@@ -535,8 +550,10 @@ void ProcessGroupNCCL::addEphemeralTimeout(
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
-  if (coalescing_batch_) {
-    coalescing_works_.push_back(work);
+  if (queueCoalescedOpWork(work)) {
+    // Nothing launches before the window closes. endCoalescedGroup() then
+    // enqueues the work again.
+    return;
   }
 
   // In graph capture mode, keep the completion state and events alive until
@@ -1012,6 +1029,10 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
 }
 
 void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
+  // A held put would replay through a window this tears down.
+  TORCH_CHECK(
+      !coalescing_batch_,
+      "Cannot deregister a memory pool inside a coalescing window");
   if (nccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }

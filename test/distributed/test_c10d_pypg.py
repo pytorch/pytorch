@@ -436,6 +436,52 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(pg.end_coalescing_count, 1)
         self.assertEqual(len(cm.works), 1)
 
+    def test_coalescing_manager_error(self):
+        # Without a cancel_coalescing override, cancelling ends the window.
+        pg = CoalescingProcessGroup(0, 1)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                raise ValueError("body failed")
+        self.assertEqual(pg.end_coalescing_count, 1)
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                dist.all_reduce(torch.ones(2), group=pg)
+                dist.all_reduce(torch.ones(2), group=pg, config={"value": 1})
+        self.assertEqual(pg.end_coalescing_count, 2)
+        # No window is open, so there is nothing to end.
+        pg._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(pg.end_coalescing_count, 2)
+
+    def test_coalescing_manager_start_error(self):
+        class PG(CoalescingProcessGroup):
+            def start_coalescing(self, device):
+                raise RuntimeError("no start")
+
+        pg = PG(0, 1)
+        with self.assertRaisesRegex(RuntimeError, "no start"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                pass
+        # No op list is left behind to swallow later collectives.
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+
+    def test_coalescing_cancel_hook(self):
+        class PG(CoalescingProcessGroup):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.cancelled = []
+
+            def cancel_coalescing(self, device):
+                self.cancelled.append(device.type)
+
+        pg = PG(0, 1)
+        # Windows are per device: ending one doesn't lose track of the other.
+        pg._start_coalescing(torch.device("cpu"))
+        pg._start_coalescing(torch.device("cuda"))
+        pg._end_coalescing(torch.device("cuda"))
+        pg._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(pg.cancelled, ["cpu"])
+        self.assertEqual(pg.end_coalescing_count, 1)
+
     def test_abort_shutdown(self) -> None:
         # verify this are noops
         pg = DummyAttrProcessGroup(0, 1)

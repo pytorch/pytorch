@@ -26,6 +26,7 @@
 namespace c10d::nccl2 {
 
 class ProcessGroupNCCL;
+struct BatchWork;
 
 // Kept separate from ProcessGroupNCCL so a Work can safely drop its events
 // after the process group is destroyed without extending the group's lifetime.
@@ -117,7 +118,6 @@ class WorkNCCL : public c10d::Work {
     TORCH_INTERNAL_ASSERT(!future_, "setOutputsStream() after getFuture()");
     outputsStream_ = stream;
   }
-  void setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children);
   // Makes getDuration() measure from where first's duration starts.
   void setDurationStart(const WorkNCCL& first);
   // Keeps the works' input tensors alive until this work is waited on, without
@@ -133,22 +133,40 @@ class WorkNCCL : public c10d::Work {
   void setHostBlocking(bool host_blocking);
 
  protected:
+  struct Events;
+  // Shares completion (events, status, result future, retained inputs) with
+  // another work: one operation of a coalescing batch, whose outputs, future
+  // and sequence number stay its own.
+  explicit WorkNCCL(const c10::intrusive_ptr<WorkNCCL>& completion);
+  // Records only the shared start event, for the first op of a batch stream.
+  void recordStartEvent();
+  // A start event of this op's own, if timing is enabled, else nullptr. A
+  // batch op's duration runs from it to the batch stream's end event.
+  std::shared_ptr<Events> recordTimingStart();
+  float getDurationFrom(const std::shared_ptr<Events>& start) const;
+  // Orders the current stream after this work without releasing its inputs,
+  // which a batch's shared shelf can't afford at close.
+  void orderCurrentStreamAfterEnd();
   // Records the start event and opens a "nccl:<coll_name>" profiler event.
   // `inputs` supply its shapes; empty falls back to the retained inputs.
-  void recordStart(
+  virtual void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
-  void recordEnd();
+  virtual void recordEnd();
+  // Copies a result into the caller's tensor after the collective.
+  virtual void copyOutput(const at::Tensor& dst, const at::Tensor& src);
+  // Completes the future that getFuture() has created.
+  virtual void completeFuture();
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
   friend class WindowNCCL;
+  friend class CoalescedOpWork;
+  friend struct BatchWork;
 
  private:
-  struct Events;
   struct InputTensorShelf {
     explicit InputTensorShelf(std::vector<at::Tensor> tensors);
-    void append(InputTensorShelf& other);
     void appendCopy(InputTensorShelf& other);
     void clear();
 
@@ -185,7 +203,6 @@ class WorkNCCL : public c10d::Work {
     std::chrono::milliseconds ownedEphemeralTimeout{0};
     std::atomic<bool> ephemeralTimeoutReleased{false};
     bool timingEnabled;
-    uint64_t seq{0};
     std::shared_ptr<Events> events;
     std::mutex durationMutex;
     std::shared_ptr<Events> durationStartEvents;
@@ -205,15 +222,20 @@ class WorkNCCL : public c10d::Work {
   // Poll the CUDA events, advance status and publish the result once terminal.
   WorkStatus checkStatus(
       std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+  // retained_fallback supplies shapes from the shelf when inputs is empty,
+  // which a batch operation must not do: its shelf holds the whole window.
   void recordFunctionStart(
       std::string_view coll_name,
-      at::ArrayRef<at::Tensor> inputs);
+      at::ArrayRef<at::Tensor> inputs,
+      bool retained_fallback = false);
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
+  // Not in State: ops sharing a batch completion keep their own.
+  uint64_t seq_{0};
   std::vector<at::Tensor> outputs_;
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;

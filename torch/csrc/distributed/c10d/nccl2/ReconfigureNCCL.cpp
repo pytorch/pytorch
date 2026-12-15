@@ -408,7 +408,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   auto prefixedStore = c10::make_intrusive<::c10d::PrefixStore>(
       c10::str("nccl2_reconfigure/", opts.uuid), store_);
   if (!nccl_api_) {
-    nccl_api_ = std::make_shared<DefaultNcclApi>();
+    nccl_api_ = makeNcclApi();
   }
 
   // The uuid namespaces this reconfigure's rendezvous keys. Rank 0 claims it
@@ -456,6 +456,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // avoid a concurrent second commRevoke on the same communicator. Done even
   // if a previous initialization failed after starting the watchdog.
   stopWatchdog();
+  closeCoalescing();
   // If teardown or comm creation throws, still publish the cancelled work's
   // results. On success the queue is drained below instead.
   auto finalizeOnError = c10::make_scope_exit([this] {

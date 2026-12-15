@@ -45,6 +45,12 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::shrink(
       shrink_flags);
 
   checkInitialized();
+  // Excluded ranks can't shrink, so they'd launch the held collective while
+  // surviving ranks shrank first. The batch also isn't in the work queue yet,
+  // which is what the pending-work check below looks at.
+  TORCH_CHECK(
+      !coalescing_batch_,
+      "NCCL communicator cannot shrink inside a coalescing window");
   checkAndAbortIfTimedOutOrError();
 
   std::unordered_set<int> seen;

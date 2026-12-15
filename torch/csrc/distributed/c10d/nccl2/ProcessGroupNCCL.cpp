@@ -214,6 +214,7 @@ ncclResult_t NCCLException::getResult() const noexcept {
 }
 
 ProcessGroupNCCL::~ProcessGroupNCCL() {
+  closeCoalescing();
   if (init_state_ == InitializationState::INITIALIZED) {
     TC_LOG(WARNING, this)
         << "ProcessGroupNCCL " << name_
@@ -250,7 +251,7 @@ void ProcessGroupNCCL::init(at::Device device) {
       "ProcessGroupNCCL already finalized");
 
   if (!nccl_api_) {
-    nccl_api_ = std::make_unique<DefaultNcclApi>();
+    nccl_api_ = makeNcclApi();
   }
 
   // If deterministic mode is enabled, disable the NVLS algorithm in NCCL
@@ -543,6 +544,9 @@ void ProcessGroupNCCL::abort() {
 
 void ProcessGroupNCCL::suspend() {
   checkInitialized();
+  TORCH_CHECK(
+      !coalescing_batch_,
+      "Cannot suspend a communicator inside a coalescing window");
   c10::cuda::CUDAGuard gpuGuard(device_);
   NCCL_CHECK(
       nccl_api_,
@@ -605,6 +609,7 @@ void ProcessGroupNCCL::finalize() {
   // timeout, which is a teardown result to report to the caller, not a reason
   // to terminate the process.
   stopWatchdog();
+  closeCoalescing();
   drainRetiredGraphWork();
 
   // Wait for all pending work objects to complete and get final status
@@ -798,6 +803,9 @@ void ProcessGroupNCCL::publishComm() {
 }
 
 void ProcessGroupNCCL::retireComm() {
+  // Split, revoke and shrink all retire before freeing, and a window may
+  // still be open on this communicator.
+  releaseCoalescingHolder();
   ::c10d::retireNCCLComm(
       getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
 }
@@ -809,6 +817,11 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
     bool async_op,
     std::chrono::milliseconds timeout) {
   checkInitialized();
+  // NCCL's simulator doesn't support point-to-point (it returns -1), and
+  // simulating one before its channels exist breaks channel setup for the
+  // real operation that follows.
+  TORCH_CHECK(
+      !time_estimate_active_, "NCCL cannot estimate point-to-point operations");
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
@@ -828,10 +841,16 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   // we record the end event. Without the group wrapper, a non-blocking NCCL
   // comm may defer the kernel launch past the end-event record, so the event
   // can fire before the transfer completes and work.wait() returns with
-  // stale/partial data. Matches batch_op_issue and stock
-  // ProcessGroupNCCL::pointToPoint. (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  // stale/partial data. Matches stock ProcessGroupNCCL::pointToPoint.
+  // (TorchComms fix D109625550.) A held call gets the batch's group instead,
+  // so a window of sends doesn't pay for an empty native group each.
+  if (!coalescing_batch_) {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->groupStart(),
+        "NCCL GroupStart failed");
+  }
   try {
     NCCL_CHECK_NONBLOCKING(
         nccl_api_,
@@ -848,10 +867,16 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
     // Close the group even on failure so the comm is not left mid-group for
     // subsequent operations on this thread. groupEnd's own error is only logged
     // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    if (!coalescing_batch_) {
+      NCCL_CHECK_IGNORE(
+          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    }
     throw;
   }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  if (!coalescing_batch_) {
+    waitForNcclOperation(
+        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  }
 
   // Record end event after NCCL operation
   work->recordEnd();
@@ -868,6 +893,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
     bool async_op,
     std::chrono::milliseconds timeout) {
   checkInitialized();
+  TORCH_CHECK(
+      !time_estimate_active_, "NCCL cannot estimate point-to-point operations");
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
@@ -884,8 +911,13 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
 
   // Wrap in ncclGroupStart/End -- see sendImpl comment for rationale.
   // (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  if (!coalescing_batch_) {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->groupStart(),
+        "NCCL GroupStart failed");
+  }
   try {
     NCCL_CHECK_NONBLOCKING(
         nccl_api_,
@@ -902,106 +934,18 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
     // Close the group even on failure so the comm is not left mid-group for
     // subsequent operations on this thread. groupEnd's own error is only logged
     // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    if (!coalescing_batch_) {
+      NCCL_CHECK_IGNORE(
+          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+    }
     throw;
   }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  if (!coalescing_batch_) {
+    waitForNcclOperation(
+        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  }
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
-
-  return work;
-}
-
-// Batch P2P Operations
-c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
-    const std::vector<BatchSendRecv::P2POp>& ops,
-    bool async_op,
-    std::chrono::milliseconds timeout) {
-  checkInitialized();
-  checkAndAbortIfTimedOutOrError();
-  TORCH_CHECK(!ops.empty(), "Cannot issue empty batch operation");
-
-  // Collect input and output tensors for work tracking
-  std::vector<at::Tensor> input_tensors;
-  std::vector<at::Tensor> output_tensors;
-
-  for (const auto& op : ops) {
-    checkTensorDevice(op.tensor);
-    if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      input_tensors.push_back(tensor);
-    } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      output_tensors.push_back(tensor);
-    } else {
-      TORCH_CHECK(false, "Unknown op type");
-    }
-  }
-
-  TracingGuard tracingGuard(
-      name_,
-      comm_size_,
-      "batch_op_issue",
-      rank_,
-      sequence_number_,
-      input_tensors,
-      output_tensors);
-
-  c10::cuda::CUDAGuard device_guard(device_);
-  cudaStream_t stream = getOperationStream(async_op);
-  auto work = createWork(stream, timeout, input_tensors);
-
-  // Record start event before NCCL operations
-  work->recordStart("batch_op_issue");
-
-  // Start NCCL group for batched operations
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    // Issue each operation individually
-    for (const auto& op : ops) {
-      if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->send(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Send failed in batch operation");
-      } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->recv(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Recv failed in batch operation");
-      }
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-
-  // End NCCL group
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-
-  // Record end event after NCCL operations
   work->recordEnd();
 
   // Enqueue the work after events have been recorded
@@ -1246,7 +1190,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_gather(
     at::cuda::CUDAStreamGuard stream_guard(operation_stream);
     for (size_t i = 0; i < tensor_list.size(); ++i) {
       if (local_outputs[i].device() != tensor_list[i].device()) {
-        tensor_list[i].copy_(local_outputs[i], true);
+        work->copyOutput(tensor_list[i], local_outputs[i]);
       }
     }
   }
@@ -1879,7 +1823,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
   std::vector<at::Tensor> input_tensors;
-  if (async_op && rank_ == root) {
+  if ((async_op || coalescing_batch_) && rank_ == root) {
     input_tensors = input_tensor_list;
   }
   auto work = createWork(stream, timeout, input_tensors);
@@ -1922,7 +1866,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
 
     at::cuda::CUDAStreamGuard stream_guard(
         at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor.copy_(input_tensor_list[root], true);
+    work->copyOutput(output_tensor, input_tensor_list[root]);
   } else {
     // Non-root ranks receive from root
     NCCL_CHECK(
@@ -2067,7 +2011,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
 
     at::cuda::CUDAStreamGuard stream_guard(
         at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor_list[root].copy_(input_tensor, true);
+    work->copyOutput(output_tensor_list[root], input_tensor);
   } else {
     // Non-root ranks send to root
     NCCL_CHECK(

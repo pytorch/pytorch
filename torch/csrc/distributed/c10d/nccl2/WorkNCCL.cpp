@@ -96,15 +96,6 @@ struct WorkNCCL::Events {
 WorkNCCL::InputTensorShelf::InputTensorShelf(std::vector<at::Tensor> tensors)
     : tensors(std::move(tensors)) {}
 
-void WorkNCCL::InputTensorShelf::append(InputTensorShelf& other) {
-  std::scoped_lock lock(mutex, other.mutex);
-  tensors.insert(
-      tensors.end(),
-      std::make_move_iterator(other.tensors.begin()),
-      std::make_move_iterator(other.tensors.end()));
-  other.tensors.clear();
-}
-
 void WorkNCCL::InputTensorShelf::appendCopy(InputTensorShelf& other) {
   std::scoped_lock lock(mutex, other.mutex);
   tensors.insert(tensors.end(), other.tensors.begin(), other.tensors.end());
@@ -149,37 +140,67 @@ WorkNCCL::WorkNCCL(
       inputTensors_(std::make_shared<InputTensorShelf>(
           std::vector<at::Tensor>{std::move(inputTensor)})) {}
 
+WorkNCCL::WorkNCCL(const c10::intrusive_ptr<WorkNCCL>& completion)
+    : state_(completion->state_), inputTensors_(completion->inputTensors_) {}
+
 WorkNCCL::~WorkNCCL() = default;
 
 void WorkNCCL::recordFunctionStart(
     std::string_view coll_name,
-    at::ArrayRef<at::Tensor> inputs) {
+    at::ArrayRef<at::Tensor> inputs,
+    bool retained_fallback) {
   recordFunction_.emplace(at::RecordScope::USER_SCOPE);
   if (!recordFunction_->isActive()) {
     return;
+  }
+  std::vector<at::Tensor> retained;
+  if (inputs.empty() && retained_fallback) {
+    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
+    retained = inputTensors_->tensors;
+    inputs = retained;
   }
   // Matches the legacy ProcessGroupNCCL / c10d::Work events: "nccl:<op>"
   // names, async flag and input shapes. The event spans enqueue only.
   recordFunction_->_setAsync();
   const std::string name = c10::str("nccl:", coll_name);
 
-  std::vector<c10::IValue> ivalues;
-  if (!inputs.empty()) {
-    ivalues.assign(inputs.begin(), inputs.end());
-  } else {
-    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
-    ivalues.assign(
-        inputTensors_->tensors.begin(), inputTensors_->tensors.end());
-  }
+  std::vector<c10::IValue> ivalues(inputs.begin(), inputs.end());
   recordFunction_->before(
       name, c10::ArrayRef<const c10::IValue>(ivalues.data(), ivalues.size()));
+}
+
+void WorkNCCL::recordStartEvent() {
+  state_->events->start->record(state_->stream);
+}
+
+std::shared_ptr<WorkNCCL::Events> WorkNCCL::recordTimingStart() {
+  if (!state_->timingEnabled) {
+    return nullptr;
+  }
+  auto events = std::make_shared<Events>(state_->comm->getEventPool(), true);
+  events->start->record(state_->stream);
+  return events;
+}
+
+float WorkNCCL::getDurationFrom(const std::shared_ptr<Events>& start) const {
+  if (!start) {
+    return state_->getDuration();
+  }
+  TORCH_CHECK(
+      state_->events->end->isCreated() && state_->events->end->query(),
+      "getDuration only works after the work has completed");
+  return start->start->elapsed_time(*state_->events->end);
 }
 
 void WorkNCCL::recordStart(
     std::string_view coll_name,
     at::ArrayRef<at::Tensor> inputs) {
-  recordFunctionStart(coll_name, inputs);
-  state_->events->start->record(state_->stream);
+  recordFunctionStart(coll_name, inputs, /*retained_fallback=*/true);
+  recordStartEvent();
+}
+
+void WorkNCCL::copyOutput(const at::Tensor& dst, const at::Tensor& src) {
+  dst.copy_(src, /*non_blocking=*/true);
 }
 
 void WorkNCCL::recordEnd() {
@@ -275,15 +296,6 @@ void WorkNCCL::setDurationStart(const WorkNCCL& first) {
   state_->durationStartEvents = first.state_->durationStartEvents;
 }
 
-void WorkNCCL::setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children) {
-  if (!children.empty()) {
-    setDurationStart(*children.front());
-  }
-  for (const auto& child : children) {
-    inputTensors_->append(*child->inputTensors_);
-  }
-}
-
 void WorkNCCL::retainInputs(
     const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
   for (const auto& work : works) {
@@ -301,15 +313,17 @@ void WorkNCCL::waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
 }
 
 void WorkNCCL::setSequenceNumber(uint64_t seq) {
-  state_->seq = seq;
+  seq_ = seq;
 }
 
 void WorkNCCL::setOwnedEphemeralTimeout(std::chrono::milliseconds timeout) {
-  state_->ownedEphemeralTimeout = timeout;
+  // Added: the tensors of a *_coalesced call may share the work.
+  state_->ownedEphemeralTimeout += timeout;
 }
 
 void WorkNCCL::setHostBlocking(bool host_blocking) {
-  state_->hostBlocking = host_blocking;
+  // OR'd: ops sharing a batch completion may disagree.
+  state_->hostBlocking |= host_blocking;
 }
 
 WorkNCCL::WorkStatus WorkNCCL::checkStatus(
@@ -409,7 +423,7 @@ void WorkNCCL::synchronizeInternal() {
       state_->comm->getSize(),
       "wait",
       state_->comm->getRank(),
-      state_->seq);
+      seq_);
 
   // Make the current stream wait for the end event recorded on the work's
   // stream, ordering subsequent current-stream ops after this collective.
@@ -517,7 +531,7 @@ float WorkNCCL::State::getDuration() {
 }
 
 uint64_t WorkNCCL::getSequencenumber() const {
-  return state_->seq;
+  return seq_;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
@@ -534,13 +548,23 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   }
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
+  completeFuture();
+  return future_;
+}
 
+void WorkNCCL::orderCurrentStreamAfterEnd() {
+  auto current_stream =
+      at::cuda::getCurrentCUDAStream(state_->comm->getDevice().index());
+  state_->events->end->block(current_stream);
+}
+
+void WorkNCCL::completeFuture() {
   // Without a device the future records no CUDA event, so order the current
   // stream here instead (this includes barriers, which have no outputs).
-  if (devices.empty()) {
+  if (future_->devices().empty()) {
     synchronize();
     future_->markCompleted(c10::IValue(outputs_));
-    return future_;
+    return;
   }
 
   // Complete on the stream that last wrote the outputs (the collective's
@@ -550,7 +574,6 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   // getFuture() right after launching each bucket's allreduce).
   at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
   future_->markCompleted(c10::IValue(outputs_));
-  return future_;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {

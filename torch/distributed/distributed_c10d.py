@@ -3526,24 +3526,64 @@ def _coalescing_manager(
         >>>         dist.all_reduce(tensors[i])
         >>> cm.wait()
 
+    Operations issued in a device window may only launch when it closes.
+    Don't read, write or synchronize on the tensors they touch until then,
+    even after a synchronous call returns: a kernel you enqueue in the body
+    can run before the collective that's meant to fill its input. Wait on the
+    work the window returns rather than on theirs, and on their futures only
+    after the window has closed, because a future wait inside it hangs. An
+    operation doesn't keep its own timeout either, since operations on one
+    stream launch together and the strictest deadline wins.
+
+    If the body raises or the collectives cannot be coalesced, the window is
+    cancelled: a backend that implements cancellation launches none of the
+    operations the window queued, and any other backend's window is ended.
+
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
        all-reduces with different reduce operators, e.g.  `ReduceOp.SUM` mixed
        with `ReduceOp.PRODUCT`.
     """
     group = group or _get_default_group()
-    op_list = _world.pg_coalesce_state.setdefault(group, [])
-    if op_list:
+    if _world.pg_coalesce_state.get(group):
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
     if device:
         group._start_coalescing(device)
+    # After the start, which may raise: collectives are collected from here on.
+    _world.pg_coalesce_state.setdefault(group, [])
     cm = _CoalescingManager()
-    yield cm
+    closed = False
+    try:
+        try:
+            yield cm
+        finally:
+            op_list = _world.pg_coalesce_state.pop(group, [])
 
+        def close() -> None:
+            nonlocal closed
+            # Set before ending: a backend written before cancellation existed
+            # needn't survive a second end, and a timed-out wait isn't a reason
+            # to cancel a window that already launched.
+            closed = True
+
+        _finish_coalescing(group, device, async_ops, cm, op_list, close)
+    except BaseException:
+        if device and not closed:
+            group._cancel_coalescing(device)
+        raise
+
+
+def _finish_coalescing(
+    group: ProcessGroup,
+    device: torch.device | None,
+    async_ops: bool,
+    cm: _CoalescingManager,
+    op_list: list[_CollOp],
+    on_close: Callable[[], None],
+) -> None:
     work = None
-    op_list = _world.pg_coalesce_state.pop(group)
     if op_list:
         # Collectives supporting "Fast Path" coalescing are captured.
         # See implementation in corresponding collective APIs.
@@ -3559,8 +3599,6 @@ def _coalescing_manager(
             )
         config = op_list[0].config
         if any(op.config != config for op in op_list):
-            if device:
-                group._end_coalescing(device)
             raise RuntimeError(
                 "Coalescing manager requires all collectives to use the same config"
             )
@@ -3600,6 +3638,7 @@ def _coalescing_manager(
             )
 
     if device:
+        on_close()
         # Old style of letting each coll inside the context manager to call into C++ counterpart via python binding
         work = group._end_coalescing(device)
 
@@ -3628,6 +3667,10 @@ def _time_estimator(
 
     A supported backend simulates collectives issued inside the context. After the
     context exits, ``estimated_time`` contains their total duration in microseconds.
+    NCCL can't simulate point-to-point, so sends and receives raise ``RuntimeError``,
+    as do the collectives nccl2 builds from them. A coalescing window can run inside
+    an estimate, but an estimate can't start inside a window, and a window still open
+    when the context exits is discarded.
 
     .. warning::
         This API is experimental and subject to change. It currently supports only
@@ -3663,7 +3706,14 @@ def _time_estimator(
         )
     backend._start_time_estimate()
     cm = _TimeEstimator()
-    yield cm
+    try:
+        yield cm
+    except BaseException:
+        # The body's error explains the problem; simulating a group that
+        # holds an invalid call would only replace it.
+        with contextlib.suppress(Exception):
+            backend._end_time_estimate()
+        raise
     cm.estimated_time = backend._end_time_estimate()
 
 

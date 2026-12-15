@@ -2,6 +2,8 @@
 
 #include <c10/util/ScopeExit.h>
 
+#include <unordered_set>
+
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/pybind.h>
@@ -581,6 +583,7 @@ class PyProcessGroup : public ProcessGroup {
         static_cast<const ProcessGroup*>(this), "start_coalescing");
     if (override) {
       override(c10::Device(deviceType));
+      open_windows_.insert(deviceType);
       return;
     }
     return ProcessGroup::startCoalescing(deviceType);
@@ -592,10 +595,34 @@ class PyProcessGroup : public ProcessGroup {
         static_cast<const ProcessGroup*>(this), "end_coalescing");
     if (override) {
       auto o = override(c10::Device(deviceType));
+      open_windows_.erase(deviceType);
       return c10::make_intrusive<PyWorkHolder>(o);
     }
     return ProcessGroup::endCoalescing(deviceType);
   }
+
+  void cancelCoalescing(c10::DeviceType deviceType) noexcept override {
+    if (!open_windows_.contains(deviceType)) {
+      return ProcessGroup::cancelCoalescing(deviceType);
+    }
+    try {
+      pybind11::gil_scoped_acquire gil;
+      pybind11::function override = pybind11::get_override(
+          static_cast<const ProcessGroup*>(this), "cancel_coalescing");
+      if (override) {
+        override(c10::Device(deviceType));
+        open_windows_.erase(deviceType);
+        return;
+      }
+      endCoalescing(deviceType);
+    } catch (const std::exception& e) {
+      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+    }
+  }
+
+ private:
+  // Windows are per device type, as the backends they route to are.
+  std::unordered_set<c10::DeviceType> open_windows_;
 };
 
 class TORCH_PYTHON_API PythonOnCompletionHook {

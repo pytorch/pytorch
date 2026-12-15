@@ -338,6 +338,19 @@ class TORCH_API Backend : public torch::CustomClassHolder {
             "Backend ", getBackendName(), " does not implement endCoalescing"));
   }
 
+  // Discard a coalescing window whose body failed; it may be called with none
+  // open. A backend that can drop a window without launching it should
+  // override this. The default ends the window instead, because a backend
+  // written before this hook existed would otherwise be left with a native
+  // group open that later collectives silently join.
+  virtual void cancelCoalescing() noexcept {
+    try {
+      endCoalescing();
+    } catch (const std::exception&) {
+      // No window was open, or the backend has no coalescing at all.
+    }
+  }
+
   // Subclasses must override this method to return the backend name
   virtual const std::string getBackendName() const {
     TORCH_INTERNAL_ASSERT(false, "getBackendName is not implemented.");

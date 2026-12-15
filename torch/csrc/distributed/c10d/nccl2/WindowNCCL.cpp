@@ -86,6 +86,10 @@ void WindowNCCL::tensor_register(const at::Tensor& tensor, bool owning) {
   checkDeviceAndThrow(tensor);
   TORCH_CHECK(win_ == nullptr, "WindowNCCL: double registration");
   TORCH_CHECK(tensor.is_contiguous(), "WindowNCCL: contiguous tensor required");
+  // Registration waits for a collective, which a window would not launch.
+  TORCH_CHECK(
+      !pg_->coalescing_batch_,
+      "WindowNCCL: cannot register inside a coalescing window");
   c10::cuda::CUDAGuard device_guard(pg_->getDevice());
 
   // Each segment from the NCCL mempool is tracked by the allocator hook.
@@ -118,6 +122,11 @@ void WindowNCCL::tensor_register(const at::Tensor& tensor, bool owning) {
 }
 
 void WindowNCCL::tensor_deregister() {
+  // The barriers below would be held while the window is dropped at once, so
+  // they'd order nothing.
+  TORCH_CHECK(
+      !pg_->coalescing_batch_,
+      "WindowNCCL: cannot deregister inside a coalescing window");
   // Segment-level deregistration happens automatically when the mempool frees
   // the segment (via NCCLCachingAllocatorHook). Here we just forget the
   // tensor; the barriers keep ranks aligned around the collective contract.

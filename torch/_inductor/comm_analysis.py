@@ -492,6 +492,14 @@ def estimate_nccl_collective_runtime_nccl_estimator(snode) -> float | None:  # t
     if kernel is None:
         raise AssertionError("snode.node must not be None")
     py_kernel_name = getattr(kernel, "python_kernel_name", "")
+    if get_collective_type_from_kernel_name(py_kernel_name) in (
+        NCCL_COLL.P2P,
+        NCCL_COLL.ALL_TO_ALL,
+    ):
+        # NCCL's simulator doesn't support point-to-point, which nccl2 also
+        # builds all-to-all from, and trying it before the channels exist
+        # breaks setup for the real operation.
+        return None
     pg_name = _get_collective_group_name(kernel)  # type: ignore[arg-type]
     from torch.distributed.distributed_c10d import _resolve_process_group
 
@@ -508,9 +516,18 @@ def estimate_nccl_collective_runtime_nccl_estimator(snode) -> float | None:  # t
     if "all_gather_into_tensor_out" in py_kernel_name:
         args = args[1:] + args[0]
 
-    with torch.distributed._time_estimator(group=pg, device=device) as time_estimator:
-        w = fn(*args, **kwargs)
-        torch.ops._c10d_functional.wait_tensor.default(w)
+    try:
+        with torch.distributed._time_estimator(
+            group=pg, device=device
+        ) as time_estimator:
+            w = fn(*args, **kwargs)
+            torch.ops._c10d_functional.wait_tensor.default(w)
+    except RuntimeError as e:
+        # Scatter, gather and anything else nccl2 builds from sends and
+        # receives can't be simulated either.
+        if "cannot estimate point-to-point" not in str(e):
+            raise
+        return None
 
     est_time_us = time_estimator.estimated_time
     if est_time_us is None:
@@ -912,6 +929,9 @@ def estimate_nccl_collective_runtime_from_fx_node(
             f"expected fx_node.target to be an OpOverload, got {type(fx_node.target)}"
         )
     coll = get_collective_type_from_kernel_name(fx_node.target.name())
+    if coll is NCCL_COLL.P2P:
+        # See estimate_nccl_collective_runtime_nccl_estimator.
+        use_nccl_estimator = False
 
     def _nccl_estimate() -> float | None:
         # TODO: Refactor with estimate_nccl_collective_runtime_nccl_estimator
@@ -954,16 +974,21 @@ def estimate_nccl_collective_runtime_from_fx_node(
             raise AssertionError(
                 f"expected fx_node.target to be an OpOverload, got {type(fn)}"
             )
-        with torch.distributed._time_estimator(
-            group=pg, device=device
-        ) as time_estimator:
-            w = fn(*real_args, **real_kwargs)
-            # Coalesced collectives return a list of tensors
-            if isinstance(w, (list, tuple)):
-                for t in w:
-                    torch.ops._c10d_functional.wait_tensor.default(t)
-            else:
-                torch.ops._c10d_functional.wait_tensor.default(w)
+        try:
+            with torch.distributed._time_estimator(
+                group=pg, device=device
+            ) as time_estimator:
+                w = fn(*real_args, **real_kwargs)
+                # Coalesced collectives return a list of tensors
+                if isinstance(w, (list, tuple)):
+                    for t in w:
+                        torch.ops._c10d_functional.wait_tensor.default(t)
+                else:
+                    torch.ops._c10d_functional.wait_tensor.default(w)
+        except RuntimeError as e:
+            if "cannot estimate point-to-point" not in str(e):
+                raise
+            return None
         est_time_us = time_estimator.estimated_time
         if est_time_us is None:
             raise AssertionError("NCCL time estimator did not produce a result")
