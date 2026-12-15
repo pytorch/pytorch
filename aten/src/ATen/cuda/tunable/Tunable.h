@@ -70,6 +70,33 @@ struct TORCH_CUDA_CPP_API TuningResults {
   ResultsMap results;
 };
 
+// A read-only results table owned by one serving engine.
+class TORCH_CUDA_CPP_API ServingTunableOpResults {
+ public:
+  explicit ServingTunableOpResults(ResultsMap results) : results_(std::move(results)) {}
+  ResultEntry Lookup(const std::string& op, const std::string& params) const;
+  size_t GetSize() const;
+
+ private:
+  const ResultsMap results_;
+};
+
+// Reads and validates a results file against this process's environment.
+// Requires managed TunableOp. Validation uses the current device.
+// Returns null if the file is missing, fails validation or has no usable
+// results. Wildcard rows from dynamic-dims tuning are dropped because managed
+// lookups match exact shapes only. A file that fails validation logs a
+// TORCH_WARN for each mismatch on every call. On ROCm, a failure to query the
+// current device or create its BLAS handle throws instead of returning null.
+TORCH_CUDA_CPP_API std::shared_ptr<const ServingTunableOpResults>
+LoadServingTunableOpResults(const std::string& filename);
+
+// Looks up the current call's bound results table. Null when the binding has
+// no table, is not enabled, or the table has no entry. Callers check
+// TuningContext::IsTunableOpEnabled() first; that check covers the device.
+TORCH_CUDA_CPP_API ResultEntry LookupServingTunableOpResult(
+    const std::string& op, const std::string& params);
+
 class TORCH_CUDA_CPP_API TuningResultsManager {
   public:
     TuningResultsManager() = default;
@@ -104,8 +131,8 @@ class TORCH_CUDA_CPP_API TuningResultsManager {
     // Borrow the tuned solution of a neighbouring shape: identical except in one
     // free dim (M, N or batch count), rounded up. Separate from Lookup so a caller
     // can tell a measured hit from a borrow, which is expected to be validated.
-    // Unconditional: TunableOp dispatch never calls this, so calling it is the
-    // opt-in and there is no flag to consult. Nor is there a check for an
+    // No flag gate: calling it is the opt-in, and dispatch reaches it only
+    // from ResolveWithoutExactHit. Nor is there a check for an
     // existing exact entry -- a candidate equal to the query differs in no dim,
     // so it never matches. Call Lookup first and only come here on a miss.
     //
@@ -271,11 +298,11 @@ class TORCH_CUDA_CPP_API TuningContext {
     void EnableWildcardFallback(bool value);
     bool IsWildcardFallbackEnabled() const;
 
-    // Policy for the compile-time reuse pass: set from Python, read back by
-    // the pass through these C++ accessors (the Python query helpers exist
-    // only for tests). Not consulted by TuningResultsManager or TunableOp
-    // dispatch. Runtime-settable because the pass and the execution that
-    // follows it share a process and need opposite values.
+    // Policy for the compile-time reuse pass: set from Python, read by
+    // dispatch in ResolveWithoutExactHit, which is the only reader (the Python
+    // query helpers exist only for tests). Runtime-settable because the pass
+    // and the measured call that follows it share a process and need opposite
+    // values.
     void EnableNearestMatch(bool value);
     bool IsNearestMatchEnabled() const;
 
@@ -322,7 +349,7 @@ class TORCH_CUDA_CPP_API TuningContext {
     bool ReadFile(const std::string& filename={});
 
     template<class... Types>
-    void Log(int level, Types... args) {
+    void Log(int level, const Types&... args) {
       if (GetLogOkay() && GetLogLevel() >= level) {
         GetLog() << c10::str(args...) << std::endl;
       }
