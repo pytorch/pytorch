@@ -287,6 +287,10 @@ struct TORCH_API TensorIteratorBase : public impl::MetaBase {
     return view_offsets_;
   }
 
+  bool is_meta() const {
+    return is_meta_;
+  }
+
   /// number of elements in the output operand. this is the same as numel() for
   /// operations that are not reductions.
   int64_t num_output_elements() const;
