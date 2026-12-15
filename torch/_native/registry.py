@@ -1,11 +1,17 @@
 import logging
-import threading
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import update_wrapper
+from functools import partial, update_wrapper
 from typing import Any, ParamSpec, TypeVar
 
 import torch.library
+from torch._C._dynamo.eval_frame import (
+    _FrameAction,
+    _FrameExecStrategy,
+    get_eval_frame_callback as _get_eval_frame_callback,
+    set_code_exec_strategy as _set_code_exec_strategy,
+)
 
 
 __all__ = [
@@ -26,6 +32,21 @@ R = TypeVar("R")
 _OpCondFn = Callable[P, bool]
 _OpImplFn = Callable[P, R]
 _OpRuntimeInitFn = Callable[[], bool]
+
+
+def _call_eager_router(
+    core: Callable[P, R], disabled: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    if "torch._dynamo" not in sys.modules and _get_eval_frame_callback() is None:
+        return core(*args, **kwargs)
+    return disabled(*args, **kwargs)
+
+
+# Preserve the callback that the wrapper inspects and the disabled call restores.
+_set_code_exec_strategy(
+    _call_eager_router.__code__,
+    _FrameExecStrategy(_FrameAction.SKIP, _FrameAction.DEFAULT),
+)
 
 
 def _unconditional_is_masked() -> bool:
@@ -252,27 +273,6 @@ class _DispatchKeyRouter:
             if result is not NotImplemented:
                 return result
         return NotImplemented
-
-
-# Re-entrancy guard for the Dynamo shortcut in `eager_router` (see the
-# comment at its use site). Thread-local because compile sessions on one
-# thread must not mask the shortcut on another.
-_router_active = threading.local()
-
-
-def _has_cow_tensor(*args: Any, **kwargs: Any) -> bool:
-    def is_cow_tensor(arg: Any) -> bool:
-        if isinstance(arg, torch.Tensor):
-            return torch._C._is_cow_tensor(arg)  # pyrefly: ignore[missing-attribute]
-        if isinstance(arg, (list, tuple)):
-            return any(is_cow_tensor(item) for item in arg)
-        if isinstance(arg, dict):
-            return any(is_cow_tensor(item) for item in arg.values())
-        return False
-
-    return any(is_cow_tensor(arg) for arg in args) or any(
-        is_cow_tensor(arg) for arg in kwargs.values()
-    )
 
 
 # store graph structures, keyed on (lib_symbol, op_symbol, dispatch_key). The
@@ -546,6 +546,8 @@ _CoercedScalars = tuple[tuple[Any, ...], torch.dtype | None] | None
 
 def _scalar_arg_coercer(
     overload: "torch._ops.OpOverload | None",
+    *,
+    compute_dtype: bool = True,
 ) -> Callable[[tuple[Any, ...]], _CoercedScalars] | None:
     r"""Wrap known pointwise scalars; unknown promotion policies require native dispatch."""
     if overload is None:
@@ -570,12 +572,16 @@ def _scalar_arg_coercer(
             return args, None
         if not weak_scalars:
             return None
-        operands = [
-            a for a in args if isinstance(a, (torch.Tensor, bool, int, float, complex))
-        ]
-        _, cast_dtype = elementwise_dtypes(
-            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
-        )
+        cast_dtype: torch.dtype | None = None
+        if compute_dtype:
+            operands = [
+                a
+                for a in args
+                if isinstance(a, (torch.Tensor, bool, int, float, complex))
+            ]
+            _, cast_dtype = elementwise_dtypes(
+                *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+            )
         out = list(args)
         for i in scalar_slots:
             out[i] = torch._C._wrapped_scalar_tensor(args[i])
@@ -597,6 +603,15 @@ def _define_native_op_once(name: str, lib_symbol: str, op_symbol: str) -> None:
     # through the opaque _native op. Reusing the overridden op's meta is safe
     # because the schema (and therefore shape rules) is cloned from it.
     orig_overload = _resolve_overload(lib_symbol, op_symbol)
+    # Preserve the original operator's handling of lazy tensor metadata.
+    for key in ("Negative", "Conjugate", "ZeroTensor"):
+        original = f"{lib_symbol}::{op_symbol}"
+        if torch._C._dispatch_has_kernel_for_dispatch_key(
+            original, key
+        ) and torch._C._dispatch_kernel_for_dispatch_key_is_fallthrough(original, key):
+            _get_def_library("_native").impl(
+                name, torch.library.fallthrough_kernel, key
+            )
     torch.library.register_fake(f"_native::{name}")(
         lambda *args, _orig_overload=orig_overload, **kwargs: _orig_overload(
             *args, **kwargs
@@ -629,7 +644,9 @@ def _register_node_impl(
             f"(dsl_name={node.dsl_name!r}, op_symbol={node.op_symbol!r})"
         )
     _define_native_op_once(node.node_id, node.lib_symbol, node.op_symbol)
-    coerce = _scalar_arg_coercer(_resolve_overload(node.lib_symbol, node.op_symbol))
+    coerce = _scalar_arg_coercer(
+        _resolve_overload(node.lib_symbol, node.op_symbol), compute_dtype=False
+    )
 
     def tensor_impl(*args: Any, **kwargs: Any) -> Any:
         # Dispatcher callbacks unwrap CPU wrapped numbers; restore Tensor-slot operands.
@@ -638,7 +655,9 @@ def _register_node_impl(
 
     lib.impl(
         node.node_id,
-        update_wrapper(tensor_impl, node.impl_fn),
+        update_wrapper(tensor_impl, node.impl_fn)
+        if coerce is not None
+        else node.impl_fn,
         dispatch_key,
         with_keyset=False,
         allow_override=True,
@@ -675,10 +694,8 @@ def reenable_op_overrides(
 
     Args:
         enable_dsl_names: DSL names to re-enable
-        enable_op_symbols: Operation symbols to re-enable. Matched as bare op
-            symbols against every namespace, so ``"scatter_add"`` re-enables
-            it wherever it is registered; a qualified ``"ns::op"`` string
-            matches nothing.
+        enable_op_symbols: Exact registered symbols without namespace prefixes,
+            such as ``"add.Tensor"``.
         enable_dispatch_keys: Dispatch keys to re-enable
 
     Note:
@@ -735,10 +752,8 @@ def deregister_op_overrides(
 
     Args:
         disable_dsl_names: DSL names to disable
-        disable_op_symbols: Operation symbols to disable. Matched as bare op
-            symbols against every namespace, so ``"scatter_add"`` disables it
-            wherever it is registered; a qualified ``"ns::op"`` string matches
-            nothing.
+        disable_op_symbols: Exact registered symbols without namespace prefixes,
+            such as ``"add.Tensor"``.
         disable_dispatch_keys: Dispatch keys to disable
 
     Note:
@@ -1182,7 +1197,7 @@ def _register_overrides_from_graph(
     fallback_kernel = torch.library.get_kernel(
         f"{lib_symbol}::{op_symbol}", dispatch_key
     )
-    # Candidate overrides receive ordinary CPU tensors for Python scalar inputs.
+    # Candidate overrides receive CPU wrapped-number tensors for Python scalars.
     _coerce_scalars = _scalar_arg_coercer(overload)
 
     # Eager routing propagates predicate errors and initializes matching runtimes.
@@ -1229,19 +1244,7 @@ def _register_overrides_from_graph(
         _orig_overload: "torch._ops.OpOverload | None" = overload,
         **kwargs: Any,
     ) -> Any:
-        r"""Redispatch to ATen while Dynamo traces; otherwise select an eager override.
-        Preserve COW inputs and bypass the shortcut on re-entrant calls."""
-        if (
-            torch.compiler.is_dynamo_compiling()
-            and _orig_overload is not None
-            and not getattr(_router_active, "on", False)
-            and not _has_cow_tensor(*args, **kwargs)
-        ):
-            _router_active.on = True
-            try:
-                return _orig_overload(*args, **kwargs)
-            finally:
-                _router_active.on = False
+        r"""Select an eager override without tracing dispatcher callbacks."""
 
         # Box Tensor-slot numbers while retaining weak result promotion.
         original_args = args
@@ -1267,6 +1270,11 @@ def _register_overrides_from_graph(
             return result
         return _cast_to_weak_dtype(result, cast_dtype)
 
+    lazy_eager_router = update_wrapper(
+        partial(_call_eager_router, eager_router, torch._disable_dynamo(eager_router)),
+        eager_router,
+    )
+
     def compile_router(*args: Any, **kwargs: Any) -> Any:
         cast_dtype = None
         if _coerce_scalars is not None:
@@ -1287,7 +1295,7 @@ def _register_overrides_from_graph(
         return _cast_to_weak_dtype(result, cast_dtype)
 
     # Eager path: install a fresh override for this (lib, op, key).
-    _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
+    _install_override(lib_symbol, op_symbol, dispatch_key, lazy_eager_router)
 
     # Only callers using native_decomp_table() opt into this compile router.
     if overload is not None:

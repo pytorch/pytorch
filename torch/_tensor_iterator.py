@@ -214,9 +214,11 @@ class TensorIterator:
 
     @property
     def can_use_32bit_indexing(self) -> bool:
+        """Whether every operand's element count and byte offsets fit in signed 32 bits."""
         return self._impl.can_use_32bit_indexing
 
     def with_32bit_indexing(self) -> list[TensorIterator]:
+        """Return owning subiterators whose counts and offsets fit in signed 32 bits."""
         chunks = []
         for impl in self._impl.with_32bit_indexing():
             chunk = object.__new__(TensorIterator)
@@ -225,6 +227,7 @@ class TensorIterator:
         return chunks
 
     def data_offset(self, index: int) -> int:
+        """Return the operand's element displacement from its original storage offset."""
         return self._impl.data_offset(index)
 
     def tensor(self, index: int) -> torch.Tensor:
@@ -243,7 +246,7 @@ class TensorIterator:
         return self._impl.input(index)
 
     def operand_view(self, index: int) -> torch.Tensor:
-        """View an operand with the iterator's geometry and data offset."""
+        """View an operand with iterator geometry; return CPU scalar operands unchanged."""
         tensor = self.tensor(index)
         if tensor.device.type == "cpu" and tensor.dim() == 0:
             return tensor
@@ -282,18 +285,6 @@ class TensorIterator:
 
     def __repr__(self) -> str:
         return repr(self._impl)
-
-
-def iteration_view(
-    tensor: torch.Tensor, shape: Sequence[int], strides: Sequence[int], dimensions: int
-) -> torch.Tensor:
-    """Create a padded fastest-dimension-first view for a kernel descriptor."""
-    padding = dimensions - len(shape)
-    if padding < 0:
-        raise ValueError(f"iterator has {len(shape)} dimensions, limit is {dimensions}")
-    return tensor.as_strided(
-        tuple(shape) + (1,) * padding, tuple(strides) + (0,) * padding
-    )
 
 
 # --- Factory shortcuts. These mirror the C++ named constructors at

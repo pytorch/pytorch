@@ -1,5 +1,6 @@
 r"""Philox distributions with ATen counter order and generator advancement."""
 
+from contextlib import nullcontext
 from typing import Any, TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
@@ -10,12 +11,12 @@ from cutlass import Float32, Int32, Int64, Uint32, Uint64
 
 import torch
 from torch._native.instrumentation import instrumented_cutedsl_cache
-from torch._tensor_iterator import iteration_view, nullary_op
+from torch._tensor_iterator import nullary_op
 
 from ...cutedsl import hw_caps as _hw, launch as _L
 from ...cutedsl.aot import export_args
 from ...cutedsl.dtypes import torch2cute
-from ...cutedsl.iteration import ITERATION_DIMS, iteration_offsets
+from ...cutedsl.iteration import ITERATION_DIMS, iteration_offsets, iteration_view
 from ...cutedsl.types import Index, NumericType
 from ._common import _BLOCK
 
@@ -229,8 +230,9 @@ class _Distribution:
         for slot in cutlass.range_constexpr(4):
             index = base + slot * tpg
             if index < n:
-                value = -values[slot] if negative else values[slot]
+                value = values[slot]
                 if cutlass.const_expr(self.strided):
+                    value = -value if negative else value
                     offsets = iteration_offsets(
                         [mOut], divisors, rank, Int32(index), [Int32(0)]
                     )
@@ -312,29 +314,46 @@ def fill_random(
     """Match native TI split order and Philox reservations for arbitrary strides."""
     from ._common import launch_plan, philox_args, state_dummy
 
-    if out.numel() == 0:
+    count = out.numel()
+    if count == 0:
         return out
-    with torch.cuda.device(out.device):
-        dev = torch.cuda.current_device()
-        iterator = nullary_op(out)
+    dev = out.device.index
+    context = (
+        torch.cuda.device(dev) if dev != torch.cuda.current_device() else nullcontext()
+    )
+    with context:
         arch = _hw.caps(out.device).cc
         capture = torch.cuda.is_current_stream_capturing()
-        plans = []
-        for sub in iterator.with_32bit_indexing():
-            target = sub.operand_view(0)
-            strided = not target.is_contiguous()
-            if strided:
-                target = iteration_view(
-                    target, sub.shape, sub.element_strides(0), ITERATION_DIMS
+        negative = out.is_neg()
+        iterator = None
+        if (
+            out.is_contiguous()
+            and not negative
+            and count <= 2**31 - 1
+            and (count - 1) * out.element_size() <= 2**31 - 1
+        ):
+            views = [(out.view(-1), count, 1, False)]
+        else:
+            iterator = nullary_op(out)
+            views = []
+            for sub in iterator.with_32bit_indexing():
+                target = sub.operand_view(0)
+                strided = negative or not target.is_contiguous()
+                if strided:
+                    target = iteration_view(
+                        target, sub.shape, sub.element_strides(0), ITERATION_DIMS
+                    )
+                else:
+                    target = target.as_strided((sub.numel,), (1,))
+                target = torch.empty(0, dtype=out.dtype, device=out.device).set_(
+                    out.untyped_storage(),
+                    target.storage_offset(),
+                    target.shape,
+                    target.stride(),
                 )
-            else:
-                target = target.as_strided((sub.numel,), (1,))
-            target = torch.empty(0, dtype=out.dtype, device=out.device).set_(
-                out.untyped_storage(),
-                target.storage_offset(),
-                target.shape,
-                target.stride(),
-            )
+                views.append((target, sub.numel, sub.ndim, strided))
+        plans = []
+        for target, count, rank, strided in views:
             compiled = _compile_philox(
                 kind,
                 torch2cute[out.dtype],
@@ -344,10 +363,10 @@ def fill_random(
                 arch,
                 strided,
             )
-            plans.append((target, sub.numel, sub.ndim, compiled))
+            plans.append((target, count, rank, compiled))
         dummy = None if capture else state_dummy(dev)
         # Native reserves the parent iterator's state before splitting it.
-        if not iterator.can_use_32bit_indexing:
+        if iterator is not None and not iterator.can_use_32bit_indexing:
             philox_args(dev, launch_plan(iterator.numel, dev)[1], generator)
         for target, count, rank, compiled in plans:
             grid, counter_offset, num_iters = launch_plan(count, dev)
@@ -370,7 +389,7 @@ def fill_random(
                 num_iters,
                 grid,
                 rank,
-                int(out.is_neg()),
+                int(negative),
             )
     return out
 
