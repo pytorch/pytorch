@@ -255,6 +255,36 @@ def _tensor_debug_repr(value: torch.Tensor, type_name: str = "Tensor") -> str:
     return f"{type_name}(shape={tuple(value.shape)}, dtype={value.dtype})"
 
 
+def _sourced_tensor_vars(
+    tx: "InstructionTranslatorBase",
+) -> list[tuple["TensorVariable", torch.Tensor]]:
+    """Each sourced TensorVariable read from the frame, with its fake tensor.
+
+    Example:
+
+        # forward(self, x) under freezing: x is a graph input, the buffer
+        # self.v is installed as a get_attr node instead.
+        _sourced_tensor_vars(tx)
+        # -> [(TensorVariable(L['x']), fake_x), (TensorVariable(L['self'].v), fake_v)]
+    """
+    # Graph inputs are in input_source_to_var. get_attr tensors (frozen module
+    # tensors, install_free_tensors) are only tracked in side effects.
+    seen: set[int] = set()
+    sourced: list[tuple[TensorVariable, torch.Tensor]] = []
+    for vt in (
+        *tx.output.input_source_to_var.values(),
+        *tx.output.side_effects.id_to_variable.values(),
+    ):
+        if id(vt) in seen or not isinstance(vt, TensorVariable) or vt.source is None:
+            continue
+
+        seen.add(id(vt))
+        fake = vt.as_proxy().node.meta.get("example_value")
+        if isinstance(fake, torch.Tensor):
+            sourced.append((vt, fake))
+    return sourced
+
+
 class TensorSpecializedProps(TypedDict):
     """Static tensor metadata produced by TensorVariable.specialize; the keys
     map 1:1 to the corresponding TensorVariable.__init__ kwargs. The size,
@@ -869,11 +899,9 @@ class TensorVariable(VariableTracker):
         if self.source is not None:
             return None
         fake = get_fake_value(self.as_proxy().node, tx)
-        for tf in tx.output.tracked_fakes:
-            if tf.fake is fake:
-                alias = tx.output.input_source_to_var.get(tf.source)
-                if isinstance(alias, TensorVariable):
-                    return alias
+        for alias, alias_fake in _sourced_tensor_vars(tx):
+            if alias_fake is fake:
+                return alias
         return None
 
     def method_attr_grad(
@@ -910,6 +938,99 @@ class TensorVariable(VariableTracker):
             )
         else:
             return variables.ConstantVariable.create(None)
+
+    def method_attr__base(
+        self, tx: "InstructionTranslatorBase"
+    ) -> VariableTracker | None:
+        """Return `._base` for a TensorVariable, lifting the real base for view inputs.
+
+        AOTAutograd strips `._base` on graph-input views, so tracing `getattr(t, "_base")`
+        breaks view inputs and derived views. Cases for a plain `TensorVariable`:
+
+            direct or aliased view input   -> lift `owner._base` via `dynamic_getattr`
+            direct or aliased leaf input   -> `owner._base` (None, guarded)
+            in-graph view of a view input  -> realize `._base` on every view owner, return first
+            in-graph view of a leaf input  -> guard `leaf._base is None`, return None (generic getattr)
+            export or unguardable view     -> raise Unsupported (GB9051)
+        """
+        if type(self) is not TensorVariable:
+            return None
+
+        def _raise_unsupported_view_base() -> NoReturn:
+            unimplemented(
+                gb_type="Unsupported Tensor._base access on view graph input",
+                context=f"tp_getattro_impl {owner or self} _base",
+                explanation=(
+                    "Reading `._base` on a view graph input (or a view derived from one) "
+                    "needs guards on which tensor the input is a view of. Dynamo "
+                    "cannot keep them under torch.export, or when the owning input "
+                    "is ambiguous or lacks subguards."
+                ),
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+
+        owner: TensorVariable | None = None
+        if self.source is not None:
+            owner = self
+        else:
+            alias = self._sourced_alias(tx)
+            if (
+                alias is not None
+                and type(alias) is TensorVariable
+                and alias.source is not None
+            ):
+                owner = alias
+
+        fake_val = get_fake_value(self.as_proxy().node, tx)
+        is_view = isinstance(fake_val, torch.Tensor) and fake_val._is_view()
+
+        if owner is not None and owner.source is not None:
+            if owner.source.subguards_allowed() and not (tx.export and is_view):
+                # TODO: `w._base is None` realizes the base and guards its shape, so
+                # 3 base shapes compile 2 frames (3 with dynamic=False) where 1 would
+                # do. Keeping it lazy needs `tp_getattro_impl` (`is_python_constant`)
+                # and `is None` to skip realizing lazy trackers.
+                return owner.dynamic_getattr(tx, "_base")
+
+            if not is_view:
+                return None
+
+            _raise_unsupported_view_base()
+
+        if is_view and fake_val._base is not None:
+            # In-graph view derived from graph inputs: guard leaf bases as None
+            # and collect view inputs sharing the same fake base.
+            view_owners: list[TensorVariable] = []
+            for candidate, candidate_fake in _sourced_tensor_vars(tx):
+                if type(candidate) is not TensorVariable or candidate.source is None:
+                    continue
+
+                if (
+                    candidate_fake is fake_val._base
+                    and candidate.source.subguards_allowed()
+                ):
+                    # Install NONE_MATCH so a later same-shape view recompiles.
+                    candidate.dynamic_getattr(tx, "_base").realize()
+                elif candidate_fake._base is fake_val._base:
+                    view_owners.append(candidate)
+
+            if view_owners:
+                # torch.export cannot keep the guards that pick the base.
+                if tx.export or not all(
+                    view_owner.source is not None
+                    and view_owner.source.subguards_allowed()
+                    for view_owner in view_owners
+                ):
+                    _raise_unsupported_view_base()
+
+                # Realize every owner so their bases get dupe guards; all share the same tensor.
+                lifted = [
+                    view_owner.dynamic_getattr(tx, "_base").realize()
+                    for view_owner in view_owners
+                ]
+                return lifted[0]
+
+        return None
 
     def method_attr__version(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from ..tensor_version_op import _tensor_version

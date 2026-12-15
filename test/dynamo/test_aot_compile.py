@@ -1051,8 +1051,7 @@ AOT_DYN_ROWS = torch.randn(4, 3)
 torch._dynamo.mark_dynamic(AOT_DYN_ROWS, 0)
 AOT_SUMMED = torch.randn(4, 3)
 
-# Two globals bound to the SAME tensor: make_dupe_guard refuses to relate a local
-# source to a global one, so reading both is what gets a DUPLICATE_INPUT guard
+# Two globals bound to the SAME tensor: reading both gets a DUPLICATE_INPUT guard
 # whose source_b is a GlobalSource.
 AOT_DUPE_A = torch.randn(4, 4)
 AOT_DUPE_B = AOT_DUPE_A
