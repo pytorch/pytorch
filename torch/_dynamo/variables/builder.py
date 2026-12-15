@@ -271,7 +271,6 @@ from .higher_order_ops import (
     LocalMapWrappedHigherOrderVariable,
     TorchHigherOrderOperatorVariable,
 )
-from .iter import CountIteratorVariable, ItertoolsVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
     BaseListVariable,
@@ -639,16 +638,6 @@ class BackwardStateGraphArg(GraphArg):
         codegen.dup_top()
         codegen.store(codegen.tx.output.backward_state_var)
 
-
-# All class-based iterators in itertools
-# NOTE: use id() because some objects are not hashable, it will raise error during lookup
-ITERTOOLS_TYPE_IDS: frozenset[int] = frozenset(
-    id(member)
-    for name, member in vars(itertools).items()
-    if not name.startswith("_") and inspect.isclass(member)
-)
-# Will be updated later in substitute_in_graph in torch/_dynamo/polyfills/itertools.py
-ITERTOOLS_POLYFILLED_TYPE_IDS: set[int] = set()
 
 # Capture fn pointer at import time
 # This is to guard against trying to mark the iterated tensors
@@ -1819,12 +1808,6 @@ class VariableBuilder:
         elif value is OrderedSet:
             self.install_guards(GuardBuilder.ID_MATCH)
             return OrderedSetClassVariable()
-        elif (
-            id(value) in ITERTOOLS_TYPE_IDS
-            and id(value) not in ITERTOOLS_POLYFILLED_TYPE_IDS
-        ):
-            self.install_guards(GuardBuilder.CLASS_MATCH)
-            return ItertoolsVariable(value, source=self.source)
         elif isinstance(value, _DynamicScalar):
             is_int = isinstance(value, DynamicInt)
             source = DynamicScalarSource(self.source, is_int)
@@ -2827,11 +2810,14 @@ class VariableBuilder:
         ):
             return self.wrap_user_defined(value)
 
+        from ..dsa import DSA, DSAGeneratorVariable
+        from ..dsa.itertools import count
+
         self.install_guards(GuardBuilder.COUNT_ITERATOR_MATCH)
-        result = CountIteratorVariable(
-            ConstantVariable.create(current_item),
-            ConstantVariable.create(step),
-            source=self.source,
+        args = [ConstantVariable.create(current_item), ConstantVariable.create(step)]
+        gen_fn = count.__torch_dynamo_polyfill__  # type: ignore[attr-defined]
+        result = DSAGeneratorVariable.start(
+            DSA(self.tx), gen_fn, itertools.count, None, args, {}, source=self.source
         )
         return self.tx.output.side_effects.track_mutable(value, result)
 
@@ -5566,10 +5552,6 @@ class SourcelessBuilder:
     @staticmethod
     def create_internal_frame_summary(value: Any) -> FrameSummaryVariable:
         return FrameSummaryVariable(value)
-
-    @staticmethod
-    def create_internal_itertools(value: Any) -> ItertoolsVariable:
-        return ItertoolsVariable(value)
 
     @staticmethod
     def create_internal_torch_ctx_manager(

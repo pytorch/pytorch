@@ -130,17 +130,7 @@ from .higher_order_ops import (
     ReparametrizeModuleCallVariable,
     TorchHigherOrderOperatorVariable,
 )
-from .iter import (
-    ChainVariable,
-    CountIteratorVariable,
-    FilterVariable,
-    IteratorVariable,
-    ItertoolsVariable,
-    MapVariable,
-    RepeatIteratorVariable,
-    ZipLongestVariable,
-    ZipVariable,
-)
+from .iter import FilterVariable, IteratorVariable, MapVariable, ZipVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
     BaseListVariable,
@@ -264,8 +254,6 @@ __all__ = [
     "ConstDictVariable",
     "ContextVarVariable",
     "ContextWrappingVariable",
-    "ChainVariable",
-    "CountIteratorVariable",
     "CreateTMADescriptorExperimentalVariable",
     "CreateTMADescriptorStableVariable",
     "CUDADeviceVariable",
@@ -289,7 +277,6 @@ __all__ = [
     "InspectVariable",
     "IterBuiltinVariable",
     "IteratorVariable",
-    "ItertoolsVariable",
     "LambdaVariable",
     "LazyConstantVariable",
     "LazyVariableTracker",
@@ -312,7 +299,6 @@ __all__ = [
     "RangeVariable",
     "register_device_context_manager",
     "RemovableHandleVariable",
-    "RepeatIteratorVariable",
     "SDPAParamsVariable",
     "SetAttrBuiltinVariable",
     "SimpleNamespaceVariable",
@@ -342,5 +328,4 @@ __all__ = [
     "WithEnterFunctionVariable",
     "WithExitFunctionVariable",
     "XPUDeviceVariable",
-    "ZipLongestVariable",
 ]

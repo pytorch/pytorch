@@ -1576,7 +1576,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)([1, 2])
 
     # =====================================================================
-    # itertools module comparison (ItertoolsVariable)
+    # itertools module comparison
     # =====================================================================
 
     def test_itertools_eq(self):
