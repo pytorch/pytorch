@@ -1111,12 +1111,13 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     #     c. Exit the workers.
     #          i.   Set `workers_done_event`.
     #          ii.  Put `None` in each worker's `index_queue`.
-    #          iii. Join the workers, all within one shared timeout.
+    #          iii. Join the workers.
     #          iv.  Call `.cancel_join_thread()` on each worker's `index_queue`.
     #          v.   Terminate any worker that is still alive, and kill it if it
     #               survives `terminate()` (e.g., `worker_init_fn` replaced its
-    #               SIGTERM handler). Each step signals all workers and then
-    #               waits once, so shutdown time does not grow with their number.
+    #               SIGTERM handler). Each of these two steps signals every live
+    #               worker first, then waits for all of them within one shared
+    #               timeout.
     #
     #        NOTE: (c) is better placed after (b) because it may leave corrupted
     #              data in `worker_result_queue`, which `pin_memory_thread`
@@ -1685,10 +1686,11 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                     # we have to shut it down because the worker is paused
                     if self._persistent_workers or self._workers_status[worker_id]:
                         self._mark_worker_as_unavailable(worker_id, shutdown=True)
-                # We should be able to join here, but in case anything went
-                # wrong, we set a timeout and if the workers fail to join,
-                # they are killed in the `finally` block.
-                _join_all(self._workers, _utils.MP_STATUS_CHECK_INTERVAL)
+                for w in self._workers:
+                    # We should be able to join here, but in case anything went
+                    # wrong, we set a timeout and if the workers fail to join,
+                    # they are killed in the `finally` block.
+                    w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
                 for q in self._index_queues:
                     q.cancel_join_thread()
                     q.close()

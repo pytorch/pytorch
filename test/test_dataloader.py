@@ -3784,9 +3784,9 @@ class TestDataLoaderMultiProcessing(TestCase):
         self.assertFalse(stuck.is_alive() or failing.is_alive())
 
     @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
-    def test_shutdown_stuck_workers_waits_once(self):
-        # Stuck workers that ignore SIGTERM are joined, terminated and killed
-        # together, so shutdown does not wait once per worker.
+    def test_shutdown_stuck_workers_escalate_together(self):
+        # Stuck workers that ignore SIGTERM are terminated together and then
+        # killed together, so the escalation does not wait once per worker.
         num_workers, interval = 6, 1.0
         stuck_events = [mp.Event() for _ in range(num_workers)]
         loader = DataLoader(
@@ -3806,9 +3806,10 @@ class TestDataLoaderMultiProcessing(TestCase):
             for w in workers:
                 w.join(JOIN_TIMEOUT)
                 self.assertEqual(w.exitcode, -signal.SIGKILL)
-            # About two shared waits (the graceful join and the join after
-            # terminate()), instead of two per worker.
-            self.assertLess(elapsed, num_workers * interval)
+            # The graceful joins still wait one interval per stuck worker, but
+            # the SIGTERM step waits one shared interval for all of them.
+            # Serial escalation took about 2 * num_workers * interval in total.
+            self.assertLess(elapsed, 1.5 * num_workers * interval)
         finally:
             with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
                 it._shutdown_workers()
