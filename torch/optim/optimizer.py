@@ -63,8 +63,7 @@ def _use_grad_for_differentiable(func: Callable[_P, _T]) -> Callable[_P, _T]:
         self = cast(Optimizer, args[0])  # assume first positional arg is `self`
         prev_grad = torch.is_grad_enabled()
         needed_grad = self.defaults["differentiable"]
-        if needed_grad == prev_grad:
-            return func(*args, **kwargs)
+        grad_changed = needed_grad != prev_grad
 
         try:
             # Note on graph break below:
@@ -80,10 +79,12 @@ def _use_grad_for_differentiable(func: Callable[_P, _T]) -> Callable[_P, _T]:
             # graph break to allow the fully fused fwd-bwd-optimizer graph to be compiled.
             # see https://github.com/pytorch/pytorch/issues/104053
             torch.set_grad_enabled(needed_grad)
-            torch._dynamo.graph_break()
+            if grad_changed:
+                torch._dynamo.graph_break()
             ret = func(*args, **kwargs)
         finally:
-            torch._dynamo.graph_break()
+            if grad_changed:
+                torch._dynamo.graph_break()
             torch.set_grad_enabled(prev_grad)
         return ret
 
