@@ -84,6 +84,18 @@ struct ReduceScatterOffsetsInfo {
   int n_owned;
 };
 
+#if defined(__CUDACC__) && !defined(USE_ROCM)
+#define RS_GRID_CONSTANT __grid_constant__
+#else
+#define RS_GRID_CONSTANT
+#endif
+
+enum class ReduceScatterMode {
+  PerRowCta,
+  ContiguousCta,
+  PerRowWarp,
+};
+
 // Grid: 1D, total_ctas = sum of per-slot CTA counts (info.ctas_offset[n_owned]).
 // Each CTA belongs to one slot; blockIdx.x is the flat CTA index used as the
 // LSA barrier index, ensuring all ranks assign the same index to each logical
@@ -96,14 +108,14 @@ struct ReduceScatterOffsetsInfo {
 // UseMultimem=true: uses ncclMultimemReduceSum for hardware reduction via
 // NVLink multicast; requires devcomm created with lsaMultimem=true.
 // UseMultimem=false: uses ncclLsaReduceSum (software reduce via LSA reads).
-template <typename T, bool UseMultimem>
+template <typename T, bool UseMultimem, ReduceScatterMode Mode>
 __global__ void reduce_scatter_offset_kernel(
     ncclWindow_t window,
-    ReduceScatterOffsetsInfo info,
+    const RS_GRID_CONSTANT ReduceScatterOffsetsInfo info,
     int fixed_dim_size,   // input.size(1-dim): constant across all slots
     bool col_sharded,     // true when dim==1
     int64_t outer_stride, // row stride of the input buffer (in elements)
-    ncclDevComm devComm) {
+    const RS_GRID_CONSTANT ncclDevComm devComm) {
   // cta_slot maps the flat CTA index to its owned slot.
   const int slot = info.cta_slot[blockIdx.x];
   // ctas_offset is an inclusive prefix sum, so slot_start is the flat index
@@ -131,23 +143,106 @@ __global__ void reduce_scatter_offset_kernel(
   const int rows = col_sharded ? fixed_dim_size : block_size;
   const int cols = col_sharded ? block_size : fixed_dim_size;
 
-  // Each CTA handles a strided subset of rows; the reduce reads from all peers
-  // and writes cols elements starting at dst_row.
-  for (int row = local_block; row < rows; row += ctas_for_slot) {
-    const size_t row_offset =
-        base_byte_offset +
-        static_cast<size_t>(row * outer_stride) * sizeof(T);
-    T* dst_row = dst_base + row * cols;
-    if constexpr (UseMultimem) {
-      ncclMultimemReduceSum(
-          coop, window, row_offset, dst_row, cols, devComm.lsaMultimem);
-    } else {
-      ncclLsaReduceSum(coop, window, row_offset, dst_row, cols, devComm);
+  if constexpr (Mode == ReduceScatterMode::ContiguousCta) {
+    // Contiguous row-sharded slot (dim==0, outer_stride==cols): split rows into
+    // contiguous per-CTA chunks so each CTA issues one vectorized reduce.
+    const int rows_per_cta = (rows + ctas_for_slot - 1) / ctas_for_slot;
+    const int row_begin = local_block * rows_per_cta;
+    const int row_end =
+        row_begin + rows_per_cta < rows ? row_begin + rows_per_cta : rows;
+    if (row_begin < row_end) {
+      const size_t elem_off = static_cast<size_t>(row_begin) * cols;
+      const size_t chunk_elems =
+          static_cast<size_t>(row_end - row_begin) * cols;
+      const size_t byte_off = base_byte_offset + elem_off * sizeof(T);
+      T* dst_ptr = dst_base + elem_off;
+      if constexpr (UseMultimem) {
+        ncclMultimemReduceSum(
+            coop, window, byte_off, dst_ptr, chunk_elems, devComm.lsaMultimem);
+      } else {
+        ncclLsaReduceSum(
+            coop, window, byte_off, dst_ptr, chunk_elems, devComm);
+      }
+    }
+  } else if constexpr (Mode == ReduceScatterMode::PerRowWarp) {
+    // Narrow column-sharded rows underutilize a full CTA; assign one warp per
+    // row so all warps in the CTA work concurrently on distinct rows.
+    const ncclCoopWarp warp{};
+    const int warps_per_cta = RS_THREADS_PER_CTA / warpSize;
+    const int warp_id = threadIdx.x / warpSize;
+    const int row_stride = ctas_for_slot * warps_per_cta;
+    for (int row = local_block * warps_per_cta + warp_id; row < rows;
+         row += row_stride) {
+      const size_t row_offset =
+          base_byte_offset +
+          static_cast<size_t>(row * outer_stride) * sizeof(T);
+      T* dst_row = dst_base + static_cast<size_t>(row) * cols;
+      if constexpr (UseMultimem) {
+        ncclMultimemReduceSum(
+            warp, window, row_offset, dst_row, cols, devComm.lsaMultimem);
+      } else {
+        ncclLsaReduceSum(warp, window, row_offset, dst_row, cols, devComm);
+      }
+    }
+  } else {
+    // Each CTA handles a strided subset of rows; the reduce reads from all peers
+    // and writes cols elements starting at dst_row.
+    for (int row = local_block; row < rows; row += ctas_for_slot) {
+      const size_t row_offset =
+          base_byte_offset +
+          static_cast<size_t>(row * outer_stride) * sizeof(T);
+      T* dst_row = dst_base + static_cast<size_t>(row) * cols;
+      if constexpr (UseMultimem) {
+        ncclMultimemReduceSum(
+            coop, window, row_offset, dst_row, cols, devComm.lsaMultimem);
+      } else {
+        ncclLsaReduceSum(coop, window, row_offset, dst_row, cols, devComm);
+      }
     }
   }
 
   // Release: signal peers that we are done reading window memory.
   bar.sync(coop, cuda::memory_order_release);
+}
+
+template <typename T, bool UseMultimem>
+void launch_reduce_scatter_offset_kernel(
+    int num_ctas,
+    c10::cuda::CUDAStream stream,
+    ncclWindow_t window,
+    const ReduceScatterOffsetsInfo& info,
+    int fixed_dim_size,
+    bool col_sharded,
+    int64_t outer_stride,
+    ncclDevComm devcomm,
+    ReduceScatterMode mode) {
+  switch (mode) {
+    case ReduceScatterMode::ContiguousCta:
+      reduce_scatter_offset_kernel<
+          T,
+          UseMultimem,
+          ReduceScatterMode::ContiguousCta>
+          <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
+              window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      break;
+    case ReduceScatterMode::PerRowWarp:
+      reduce_scatter_offset_kernel<
+          T,
+          UseMultimem,
+          ReduceScatterMode::PerRowWarp>
+          <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
+              window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      break;
+    case ReduceScatterMode::PerRowCta:
+      reduce_scatter_offset_kernel<
+          T,
+          UseMultimem,
+          ReduceScatterMode::PerRowCta>
+          <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
+              window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      break;
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #endif // NCCL_DEVICE_HAS_REDUCE_COPY
@@ -383,6 +478,21 @@ void nccl_reduce_scatter_offset(
       info.cta_slot[k] = static_cast<uint8_t>(j);
     }
   }
+  size_t max_owned_bytes = 0;
+  for (int j = 0; j < n_owned; j++) {
+    const size_t slot_bytes =
+        static_cast<size_t>(owned_sizes[j]) * input.element_size();
+    if (slot_bytes > max_owned_bytes) {
+      max_owned_bytes = slot_bytes;
+    }
+  }
+  const ReduceScatterMode launch_mode =
+      (!col_sharded && outer_stride == fixed_dim_size)
+      ? ReduceScatterMode::ContiguousCta
+      : (col_sharded && fixed_dim_size >= (RS_THREADS_PER_CTA / 32) &&
+         max_owned_bytes < static_cast<size_t>(RS_THREADS_PER_CTA) * 16 * 2)
+      ? ReduceScatterMode::PerRowWarp
+      : ReduceScatterMode::PerRowCta;
 #ifndef USE_ROCM
   const int total_ctas = info.ctas_offset[n_owned - 1];
 
@@ -403,15 +513,27 @@ void nccl_reduce_scatter_offset(
         // group's ordering alone.
         GroupStreamGuard stream_guard(group_name);
         if (use_multimem) {
-          reduce_scatter_offset_kernel<scalar_t, true>
-              <<<total_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
-                  window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
-          C10_CUDA_KERNEL_LAUNCH_CHECK();
+          launch_reduce_scatter_offset_kernel<scalar_t, true>(
+              total_ctas,
+              stream,
+              window,
+              info,
+              fixed_dim_size,
+              col_sharded,
+              outer_stride,
+              devcomm,
+              launch_mode);
         } else {
-          reduce_scatter_offset_kernel<scalar_t, false>
-              <<<total_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
-                  window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
-          C10_CUDA_KERNEL_LAUNCH_CHECK();
+          launch_reduce_scatter_offset_kernel<scalar_t, false>(
+              total_ctas,
+              stream,
+              window,
+              info,
+              fixed_dim_size,
+              col_sharded,
+              outer_stride,
+              devcomm,
+              launch_mode);
         }
       });
 #else
@@ -453,25 +575,27 @@ void nccl_reduce_scatter_offset(
           }
 
           if (use_multimem) {
-            reduce_scatter_offset_kernel<scalar_t, true>
-                <<<ctas_j, RS_THREADS_PER_CTA, 0, stream>>>(
-                    window,
-                    slot,
-                    fixed_dim_size,
-                    col_sharded,
-                    outer_stride,
-                    devcomm);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            launch_reduce_scatter_offset_kernel<scalar_t, true>(
+                ctas_j,
+                stream,
+                window,
+                slot,
+                fixed_dim_size,
+                col_sharded,
+                outer_stride,
+                devcomm,
+                launch_mode);
           } else {
-            reduce_scatter_offset_kernel<scalar_t, false>
-                <<<ctas_j, RS_THREADS_PER_CTA, 0, stream>>>(
-                    window,
-                    slot,
-                    fixed_dim_size,
-                    col_sharded,
-                    outer_stride,
-                    devcomm);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            launch_reduce_scatter_offset_kernel<scalar_t, false>(
+                ctas_j,
+                stream,
+                window,
+                slot,
+                fixed_dim_size,
+                col_sharded,
+                outer_stride,
+                devcomm,
+                launch_mode);
           }
         }
       });
