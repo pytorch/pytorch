@@ -3010,10 +3010,10 @@ class TestMaxAutotune(TestCase):
             )
 
             out, code = run_and_get_code(compiled_func, a, b)
-            FileCheck().check("extern_kernels.bmm_dtype").check_regex(
+            FileCheck().check("decompose_k").check_regex(
+                r"s[0-9]+ = s[0-9]+"
+            ).check_regex(r"2\*s[0-9]+").check("extern_kernels.bmm_dtype").check_regex(
                 "triton_.*_fused_.*.run"
-            ).check("decompose_k").check_regex(r"s[0-9]+ = s[0-9]+").check_regex(
-                r"2\*s[0-9]+"
             ).check_regex("s[0-9]+ = 32").run(code[0])
             torch.testing.assert_close(
                 out,
@@ -3080,11 +3080,11 @@ class TestMaxAutotune(TestCase):
             with fresh_cache():
                 out, code = run_and_get_code(fwd_bwd)
 
-            FileCheck().check("extern_kernels.bmm_dtype").check_regex(
-                "triton_.*_fused_.*.run"
-            ).check("decompose_k").check_regex(r"s[0-9]+ = s[0-9]+").check_regex(
-                r"256\*s[0-9]+"
-            ).check_regex("s[0-9]+ = 8").run(
+            FileCheck().check("decompose_k").check_regex(
+                r"s[0-9]+ = s[0-9]+"
+            ).check_regex(r"256\*s[0-9]+").check(
+                "extern_kernels.bmm_dtype"
+            ).check_regex("triton_.*_fused_.*.run").check_regex("s[0-9]+ = 8").run(
                 # code[1] in this case given backwards
                 code[1]
             )
@@ -4072,26 +4072,22 @@ class TestMaxAutotune(TestCase):
         a = torch.randn(M, K, dtype=torch.float16, device=GPU_TYPE, requires_grad=True)
         b = torch.randn(K, N, dtype=torch.float16, device=GPU_TYPE, requires_grad=True)
 
-        with mock.patch(
-            "torch._inductor.heuristics.registry.get_template_heuristic"
-        ) as config_mock:
-            # Create heuristic instance and modify it before setting as mock return value
-            # On ROCm, use ROCmMMTemplateConfigHeuristic; on XPU use XPUMMTemplateConfigHeuristic;
-            # otherwise use CUDAMMTemplateConfigHeuristic
-            if GPU_TYPE == "xpu":
-                config_heuristics = XPUMMTemplateConfigHeuristic()
-            elif torch.version.hip:
-                config_heuristics = ROCmMMTemplateConfigHeuristic()
-            else:
-                config_heuristics = CUDAMMTemplateConfigHeuristic()
+        # On ROCm, use ROCmMMTemplateConfigHeuristic; on XPU use XPUMMTemplateConfigHeuristic;
+        # otherwise use CUDAMMTemplateConfigHeuristic
+        if GPU_TYPE == "xpu":
+            config_heuristics = XPUMMTemplateConfigHeuristic()
+        elif torch.version.hip:
+            config_heuristics = ROCmMMTemplateConfigHeuristic()
+        else:
+            config_heuristics = CUDAMMTemplateConfigHeuristic()
 
-            # Traditionally, this would be set of all possible configs
-            # We mock out the code path for the sake of the unit test
-            config_heuristics.exhaustive_configs = [
-                GemmConfig(32, 32, 32, 1, 8, group_m=8)
-            ]
-            config_mock.return_value = config_heuristics
-
+        # Traditionally, this would be set of all possible configs. The heuristic
+        # is a process-wide singleton, so this reaches lowering; restore it after.
+        with mock.patch.object(
+            config_heuristics,
+            "exhaustive_configs",
+            [GemmConfig(32, 32, 32, 1, 8, group_m=8)],
+        ):
             from torch._dynamo.utils import counters
 
             compiled_func = torch.compile(f)

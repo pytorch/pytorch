@@ -56,8 +56,9 @@ if TYPE_CHECKING:
     # capture's cudagraph_trees. A backend other than Inductor has no entry:
     # its subgraphs have none.
     CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
-    # The capture's normalized mode/options, which a serve-time compile uses;
-    # None when they have no literal form.
+    # The capture's normalized mode/options and the CUDA graph settings it
+    # resolved at capture(), which a serve-time compile uses; None when the
+    # options have no literal form.
     INDUCTOR_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""
