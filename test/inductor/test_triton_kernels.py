@@ -2592,6 +2592,19 @@ def forward(self, x_1, output_1):
             )
 
     @requires_gpu
+    def test_triton_kernel_autotuned_grid_is_callable(self):
+        def fn(x, y):
+            output = torch.zeros_like(x)
+            launch = functools.partial(add_kernel_autotuned[(4,)], x, y)
+            launch(output, output.numel())
+            return output, callable(add_kernel_autotuned[(4,)])
+
+        x = torch.randn(64, device=GPU_TYPE)
+        y = torch.randn(64, device=GPU_TYPE)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, y), fn(x, y))
+
+    @requires_gpu
     def test_triton_kernel_caching(self):
         from torch._inductor.utils import run_and_get_code
 
