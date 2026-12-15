@@ -376,9 +376,7 @@ class ConstantVariable(VariableTracker):
                         tree_map_kwargs,
                     )
             else:
-                tree_map_module = getattr(
-                    getattr(tree_map_fn, "fn", None), "__module__", ""
-                )
+                tree_map_module = tree_map_fn.fn.__module__
                 # torch.utils._pytree and torch.utils._cxx_pytree treat None as a leaf
                 # by default, while optree keeps it as an internal node unless
                 # none_is_leaf=True is provided.
@@ -586,12 +584,7 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # str.format with non-constant arguments (e.g. a tensor) builds a
-        # StringFormatVariable through the str.format builtin.
-        from .builder import SourcelessBuilder
-
-        fmt = SourcelessBuilder.create_internal_builtin(str.format)
-        return fmt.call_function(tx, [self, *args], kwargs)
+        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
 
     tp_methods = {
         **_tp_methods,
