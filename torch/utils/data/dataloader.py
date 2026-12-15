@@ -186,10 +186,10 @@ class DataLoader(Generic[_T_co]):
             from workers. Should always be non-negative. (default: ``0``)
         worker_init_fn (Callable, optional): If not ``None``, this will be called on each
             worker subprocess with the worker id (an int in ``[0, num_workers - 1]``) as
-            input, after seeding and before data loading. If it installs a ``SIGTERM``
-            handler, that handler should make the worker exit quickly: at shutdown, a
-            worker that is still alive about 5 seconds after ``SIGTERM`` is killed.
-            (default: ``None``)
+            input, after seeding and before data loading. On Unix, when the iterator
+            shuts down its workers, a worker that has not exited gets ``SIGTERM``, and
+            gets ``SIGKILL`` if it is still alive a few seconds later. A ``SIGTERM``
+            handler installed here should therefore exit quickly. (default: ``None``)
         multiprocessing_context (str or multiprocessing.context.BaseContext, optional): If
             ``None``, the default
             `multiprocessing context <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>`_ # noqa: D401

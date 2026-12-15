@@ -3683,11 +3683,15 @@ class TestDataLoaderMultiProcessing(TestCase):
         )
         it = iter(loader)
         (worker,) = it._workers
+        # Shorten the shutdown joins only when the worker ignores SIGTERM. A
+        # worker that obeys it can take over a second to exit on a busy machine,
+        # and would then be killed.
+        interval = 1.0 if ignore_sigterm else _utils.MP_STATUS_CHECK_INTERVAL
         try:
             self.assertTrue(stuck_event.wait(JOIN_TIMEOUT))
             # Shut down explicitly; the test should not depend on when the
             # iterator's last reference is released.
-            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
                 it._shutdown_workers()
             worker.join(JOIN_TIMEOUT)
             self.assertFalse(worker.is_alive())
@@ -3700,7 +3704,7 @@ class TestDataLoaderMultiProcessing(TestCase):
         finally:
             # Stop SIGCHLD tracking first, so a fallback kill is not reported
             # as a worker failure.
-            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
                 it._shutdown_workers()
             if worker.is_alive():
                 worker.kill()
