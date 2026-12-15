@@ -582,9 +582,8 @@ RecordedEventsType = list[tuple[str, list[Any], dict[str, Any]]]
 
 
 class _ColumnReduction(NamedTuple):
-    """A column reduction fused into a template epilogue. Each row tile stores
-    fp32 partials to the workspace at byte offset; the wrapper reduces them
-    with the torch op after the kernel and writes buffer."""
+    """A column reduction fused into a template epilogue: per-row-tile fp32
+    partials at workspace offset, finished by the wrapper into buffer."""
 
     node: Any
     buffer: str
@@ -773,8 +772,7 @@ class TritonTemplateKernel(TritonKernel):
         self.output_tiles: dict[
             int, tuple[list[sympy.Symbol], tuple[int, int, int]]
         ] = {}
-        # Column reductions fused into the epilogue, whose partials the wrapper
-        # reduces after the kernel.
+        # Column reductions whose partials the wrapper finishes after the kernel.
         self.column_reductions: list[_ColumnReduction] = []
 
         # When caching is enabled, the generated code is not dependent on the input nodes names, or
@@ -2585,10 +2583,8 @@ class TritonTemplateKernel(TritonKernel):
         r0_ its columns, so loads of the output buffer resolve to the
         in-register tile.
 
-        Column reductions swap the roles (x spans columns, r0_ rows) and store
-        fp32 partials per row tile to the workspace, which the wrapper reduces
-        after the kernel (see _emit_post_kernel_code). Split column reductions
-        are generated whole.
+        Column reductions swap x and r0_ and store fp32 partials per row tile,
+        which the wrapper finishes (see _emit_post_kernel_code).
 
         A row pass returns its loads keyed by buffer and tile position; the
         column pass takes them as row_loads and reuses them transposed."""
@@ -2667,9 +2663,7 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
-            # A partial's slot is its row tile. A 2-CTA cluster rounds the row
-            # tile count up to even, so a phantom tile past the last row must
-            # not store into the next region's first slot.
+            # Mask the 2-CTA phantom row tile so it skips the next region's slot.
             in_rows = f"({origin[0]} < {m})"
             mask = (
                 in_rows

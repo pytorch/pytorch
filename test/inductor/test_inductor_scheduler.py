@@ -4461,9 +4461,8 @@ class TestScoreFusionMemory(TestCase):
 
 class TestExtractPointwiseFromReduction(TestCase):
     def test_leaves_original_body(self):
-        """Mix-order benchmarking converts a reduction's body to a partial
-        accumulate and restores the old body from a snapshot afterwards, so
-        the conversion must not mutate it."""
+        """Mix-order benchmarking must not mutate the body it converts to a
+        partial accumulate."""
         x, r = sympy.symbols("x r", integer=True, nonnegative=True)
 
         def fn(index, rindex):
