@@ -13,12 +13,22 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <set>
+#include <string_view>
+#include <unordered_map>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 // miniz is included last: its zlib-compatible macros (deflate, compress, ...)
 // must not shadow identifiers in the perfetto/nlohmann/std headers above. We
@@ -162,6 +172,145 @@ constexpr uint32_t kServicePacketSequenceId = 1;
 constexpr uint32_t kProducerPacketSequenceId = 2;
 constexpr uint32_t kTimestampClockId = pbz::BUILTIN_CLOCK_REALTIME;
 
+uint64_t fnv1a64(std::string_view input) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char c : input) {
+    hash ^= static_cast<uint64_t>(c);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+struct DistributedIdentity {
+  bool isDistributed{false};
+  int64_t rank{0};
+  uint64_t localRank{0};
+  uint32_t rankBits{0};
+};
+
+// Extract `rank` and `world_size` from the `distributedInfo` metadata entry.
+// Tolerates a double-encoded JSON string wrapping the object, matching Kineto.
+bool parseDistributedInfo(
+    const std::vector<std::pair<std::string, std::string>>& metadata,
+    int64_t& rank,
+    int64_t& worldSize) {
+  for (const auto& [name, raw] : metadata) {
+    if (name != "distributedInfo") {
+      continue;
+    }
+    auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    if (parsed.is_string()) {
+      parsed = nlohmann::json::parse(parsed.get<std::string>(), nullptr, false);
+    }
+    if (!parsed.is_object()) {
+      return false;
+    }
+    auto rankIt = parsed.find("rank");
+    auto wsIt = parsed.find("world_size");
+    if (rankIt == parsed.end() || !rankIt->is_number_integer() ||
+        wsIt == parsed.end() || !wsIt->is_number_integer()) {
+      return false;
+    }
+    rank = rankIt->get<int64_t>();
+    worldSize = wsIt->get<int64_t>();
+    return rank >= 0;
+  }
+  return false;
+}
+
+// Resolve distributed identity from `distributedInfo` + optional
+// `LOCAL_WORLD_SIZE` env var, matching Kineto's PerfettoTraceLogger.
+DistributedIdentity resolveDistributedIdentity(
+    const std::vector<std::pair<std::string, std::string>>& metadata) {
+  DistributedIdentity id;
+  int64_t rank = 0;
+  int64_t worldSize = 0;
+  if (!parseDistributedInfo(metadata, rank, worldSize) || worldSize <= 1) {
+    return id;
+  }
+  int64_t localWorldSize = worldSize;
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  if (const char* env = std::getenv("LOCAL_WORLD_SIZE"); env != nullptr) {
+    int64_t parsed = 0;
+    const char* last = env + std::strlen(env);
+    const auto [ptr, ec] = std::from_chars(env, last, parsed);
+    if (ec == std::errc{} && ptr == last && parsed > 0) {
+      localWorldSize = parsed;
+    }
+  }
+  id.isDistributed = true;
+  id.rank = rank;
+  id.localRank = static_cast<uint64_t>(rank % localWorldSize);
+  while ((uint64_t{1} << id.rankBits) < static_cast<uint64_t>(localWorldSize)) {
+    ++id.rankBits;
+  }
+  return id;
+}
+
+// Tag event / correlation / flow ids with the rank's local rank bits when
+// world_size > 1 so co-located ranks on the same host never collide in
+// trace_processor, matching Kineto's PerfettoTraceLogger::encodeRankEventId.
+uint64_t encodeRankEventId(uint64_t id, const DistributedIdentity& dist) {
+  if (!dist.isDistributed || id == 0) {
+    return id;
+  }
+  return (id << dist.rankBits) | dist.localRank;
+}
+
+std::string readKernelBootId() {
+#if defined(__linux__)
+  std::ifstream bootFile("/proc/sys/kernel/random/boot_id");
+  std::string bootId;
+  if (bootFile && std::getline(bootFile, bootId)) {
+    while (!bootId.empty() &&
+           (bootId.back() == '\n' || bootId.back() == '\r')) {
+      bootId.pop_back();
+    }
+    return bootId;
+  }
+#elif defined(__APPLE__)
+  char buf[64]{};
+  size_t len = sizeof(buf);
+  if (::sysctlbyname("kern.bootsessionuuid", buf, &len, nullptr, 0) == 0 &&
+      len > 1) {
+    std::string bootId(buf);
+    while (!bootId.empty() &&
+           (bootId.back() == '\n' || bootId.back() == '\r')) {
+      bootId.pop_back();
+    }
+    return bootId;
+  }
+#endif
+  return {};
+}
+
+// Stable per-host 32-bit Perfetto machine id derived from the kernel boot id,
+// matching Kineto's perfettoMachineId(). Returns 0 when unavailable (host
+// machine, machine_id omitted).
+uint32_t perfettoMachineId() {
+  static const uint32_t kMachineId = [] {
+    const std::string bootId = readKernelBootId();
+    if (bootId.empty()) {
+      return uint32_t{0};
+    }
+    const auto digest = static_cast<uint32_t>(fnv1a64(bootId));
+    return digest == 0 ? uint32_t{1} : digest;
+  }();
+  return kMachineId;
+}
+
+pbz::TracePacket* addPacket(
+    pbz::Trace& trace,
+    uint32_t sequenceId,
+    uint32_t machineId) {
+  auto* pkt = trace.add_packet();
+  pkt->set_trusted_packet_sequence_id(sequenceId);
+  if (machineId != 0) {
+    pkt->set_machine_id(machineId);
+  }
+  return pkt;
+}
+
 uint64_t sampleMonotonicBootTimeNs() {
 #if defined(__linux__) && defined(CLOCK_BOOTTIME)
   timespec ts{};
@@ -177,9 +326,8 @@ uint64_t sampleMonotonicBootTimeNs() {
   return count > 0 ? static_cast<uint64_t>(count) : uint64_t{0};
 }
 
-uint64_t emitClockSnapshotPacket(pbz::Trace& trace) {
-  auto* pkt = trace.add_packet();
-  pkt->set_trusted_packet_sequence_id(kServicePacketSequenceId);
+uint64_t emitClockSnapshotPacket(pbz::Trace& trace, uint32_t machineId) {
+  auto* pkt = addPacket(trace, kServicePacketSequenceId, machineId);
   pkt->set_timestamp_clock_id(pbz::BUILTIN_CLOCK_BOOTTIME);
 
   auto* snapshot = pkt->set_clock_snapshot();
@@ -259,17 +407,18 @@ std::string cuspyEncodePftrace(
     int compression_level,
     const std::vector<std::pair<std::string, std::string>>& metadata) {
   protozero::HeapBuffered<pbz::Trace> trace;
+  const uint32_t machineId = perfettoMachineId();
+  const DistributedIdentity distId = resolveDistributedIdentity(metadata);
 
   // Preamble: real POSIX ClockSnapshot (primary clock = BOOTTIME), matching
   // Kineto's PerfettoTraceLogger. Event packets on the producer sequence
   // inherit BUILTIN_CLOCK_REALTIME via TracePacketDefaults below so
   // trace_processor converts Cuspy's Unix-epoch timestamps to BOOTTIME
   // accurately.
-  (void)emitClockSnapshotPacket(*trace.get());
+  (void)emitClockSnapshotPacket(*trace.get(), machineId);
 
   if (!metadata.empty()) {
-    auto* pkt = trace->add_packet();
-    pkt->set_trusted_packet_sequence_id(kServicePacketSequenceId);
+    auto* pkt = addPacket(*trace.get(), kServicePacketSequenceId, machineId);
     auto* bundle = pkt->set_chrome_events();
     for (const auto& [name, json] : metadata) {
       auto* md = bundle->add_metadata();
@@ -289,18 +438,53 @@ std::string cuspyEncodePftrace(
     }
   }
 
+  // Remap sequential per-trace track UUIDs (1, 2, ...) to collision-free
+  // 64-bit UUIDs scoped by machineId, pid/tid, and distributed rank so
+  // co-located ranks loaded into one Perfetto trace_processor never merge
+  // tracks.
+  std::unordered_map<uint64_t, uint64_t> trackUuidMap;
+  trackUuidMap.reserve(tracks.size());
+  const int64_t rankKey = distId.isDistributed ? distId.rank : -1;
   for (const auto& tr : tracks) {
-    auto* pkt = trace->add_packet();
-    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
+    if (tr.is_process) {
+      trackUuidMap[tr.uuid] = (1ULL << 63) |
+          fnv1a64(fmt::format(
+              "cuspy.proc:{}:{}:{}:{}", machineId, tr.pid, rankKey, tr.uuid));
+    }
+  }
+  const auto mapTrackUuid = [&](uint64_t rawUuid) -> uint64_t {
+    auto it = trackUuidMap.find(rawUuid);
+    return it != trackUuidMap.end() ? it->second : rawUuid;
+  };
+  for (const auto& tr : tracks) {
+    if (!tr.is_process) {
+      const uint64_t parentUuid = tr.parent ? mapTrackUuid(tr.parent) : 0;
+      trackUuidMap[tr.uuid] = (1ULL << 63) |
+          fnv1a64(fmt::format(
+              "cuspy.thread:{}:{}:{}:{}",
+              parentUuid,
+              tr.tid,
+              rankKey,
+              tr.uuid));
+    }
+  }
+
+  for (const auto& tr : tracks) {
+    auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
     auto* td = pkt->set_track_descriptor();
-    td->set_uuid(tr.uuid);
+    td->set_uuid(mapTrackUuid(tr.uuid));
     if (tr.parent) {
-      td->set_parent_uuid(tr.parent);
+      td->set_parent_uuid(mapTrackUuid(tr.parent));
     }
     if (tr.is_process) {
       auto* p = td->set_process();
       p->set_pid(tr.pid);
       p->set_process_name(tr.name);
+      if (distId.isDistributed) {
+        auto* dim = td->add_dimensions();
+        dim->set_name("rank");
+        dim->set_int_value(distId.rank);
+      }
     } else {
       auto* th = td->set_thread();
       th->set_pid(tr.pid);
@@ -312,8 +496,7 @@ std::string cuspyEncodePftrace(
   // Always establish incremental state and TracePacketDefaults on the producer
   // sequence so every subsequent event packet inherits BUILTIN_CLOCK_REALTIME.
   {
-    auto* pkt = trace->add_packet();
-    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
+    auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_INCREMENTAL_STATE_CLEARED);
     auto* defaults = pkt->set_trace_packet_defaults();
     defaults->set_timestamp_clock_id(kTimestampClockId);
@@ -401,19 +584,19 @@ std::string cuspyEncodePftrace(
 
   for (const auto& g : groups) {
     for (size_t i = 0; i < g.n; ++i) {
-      auto* pkt = trace->add_packet();
+      auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
       pkt->set_timestamp(static_cast<uint64_t>(g.ts[i]));
-      pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
       pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
       auto* te = pkt->set_track_event();
       te->set_type(pbz::TrackEvent::TYPE_SLICE_BEGIN);
-      te->set_track_uuid(g.track_uuid[i]);
+      te->set_track_uuid(mapTrackUuid(g.track_uuid[i]));
       te->set_name_iid(g.name_iid[i]);
       if (g.cat_iid && g.cat_iid[i]) {
         te->add_category_iids(g.cat_iid[i]);
       }
       if (g.flow && g.flow[i]) {
-        te->add_flow_ids(static_cast<uint64_t>(g.flow[i]));
+        te->add_flow_ids(
+            encodeRankEventId(static_cast<uint64_t>(g.flow[i]), distId));
       }
       // GpuTrackEvent.gpu_correlation (field 3000): a GpuCorrelation message
       // whose render_stage_submission_event_ids (field 1) lists the
@@ -426,7 +609,10 @@ std::string cuspyEncodePftrace(
         if (end > off) {
           auto* gc = te->BeginNestedMessage<protozero::Message>(3000);
           for (int64_t j = off; j < end; ++j) {
-            gc->AppendVarInt(1, static_cast<uint64_t>(g.gpu_corr_ids[j]));
+            gc->AppendVarInt(
+                1,
+                encodeRankEventId(
+                    static_cast<uint64_t>(g.gpu_corr_ids[j]), distId));
           }
         }
       }
@@ -465,13 +651,12 @@ std::string cuspyEncodePftrace(
       }
     }
     for (size_t i = 0; i < g.n; ++i) {
-      auto* pkt = trace->add_packet();
+      auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
       pkt->set_timestamp(static_cast<uint64_t>(g.end[i]));
-      pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
       pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
       auto* te = pkt->set_track_event();
       te->set_type(pbz::TrackEvent::TYPE_SLICE_END);
-      te->set_track_uuid(g.track_uuid[i]);
+      te->set_track_uuid(mapTrackUuid(g.track_uuid[i]));
     }
   }
 
@@ -487,12 +672,11 @@ std::string cuspyEncodePftrace(
   }
   fmt::memory_buffer bw_buf;
   for (size_t i = 0; i < stages.n; ++i) {
-    auto* pkt = trace->add_packet();
+    auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
     pkt->set_timestamp(static_cast<uint64_t>(stages.ts[i]));
-    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
     auto* gse = pkt->set_gpu_render_stage_event();
-    gse->set_event_id(stages.event_id[i]);
+    gse->set_event_id(encodeRankEventId(stages.event_id[i], distId));
     gse->set_duration(static_cast<uint64_t>(stages.dur[i]));
     gse->set_gpu_id(static_cast<int32_t>(stages.gpu_id[i]));
     gse->set_hw_queue_iid(stages.hw_queue_iid[i]);
@@ -510,7 +694,8 @@ std::string cuspyEncodePftrace(
       const int64_t off = stages.event_wait_offsets[i];
       const int64_t end = stages.event_wait_offsets[i + 1];
       for (int64_t j = off; j < end; ++j) {
-        gse->add_event_wait_ids(stages.event_wait_ids[j]);
+        gse->add_event_wait_ids(
+            encodeRankEventId(stages.event_wait_ids[j], distId));
       }
     }
     // Compute kernels: kernel_iid -> InternedComputeKernel (names the slice)
@@ -616,9 +801,8 @@ std::string cuspyEncodePftrace(
   const std::set<uint32_t> int_ids(
       counters.int_value_ids.begin(), counters.int_value_ids.end());
   for (size_t i = 0; i < counters.n; ++i) {
-    auto* pkt = trace->add_packet();
+    auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
     pkt->set_timestamp(static_cast<uint64_t>(counters.ts[i]));
-    pkt->set_trusted_packet_sequence_id(kProducerPacketSequenceId);
     // Reference the interned descriptor (incremental state) emitted on the
     // SEQ_INCREMENTAL_STATE_CLEARED packet above.
     pkt->set_sequence_flags(pbz::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
