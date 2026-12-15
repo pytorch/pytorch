@@ -672,6 +672,7 @@ from torch.utils.collect_env import (
     _decode_output,
     get_intel_gpu_onboard,
     get_pretty_env_info,
+    get_windows_version,
     run,
 )
 
@@ -694,6 +695,10 @@ class TestCollectEnv(TestCase):
 
     def test_decode_output_replaces_undecodable_bytes(self):
         self.assertEqual(_decode_output(b"\x81\xff name", "cp936"), "�� name")
+
+    def test_get_windows_version_when_powershell_fails(self):
+        run_lambda = mock.Mock(return_value=(1, "", "PowerShell failed"))
+        self.assertIsNone(get_windows_version(run_lambda))
 
     # Issue 203948: powershell.exe can write UTF-8 while the OEM code page is a
     # multi-byte one, which used to raise UnicodeDecodeError.

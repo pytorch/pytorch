@@ -592,6 +592,8 @@ def get_windows_version(run_lambda):
         'powershell.exe "gwmi -Class Win32_OperatingSystem | Select-Object -Property Caption,\
         OSArchitecture,Version | ConvertTo-Json"',
     )
+    if ret is None:
+        return None
     try:
         obj = json.loads(ret)
         ret = f'{obj["Caption"]} ({obj["Version"]} {obj["OSArchitecture"]})'
