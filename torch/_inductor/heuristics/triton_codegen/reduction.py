@@ -955,6 +955,37 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         """Max warps limit for RSPLIT_SIZE processing."""
         return 32
 
+    def get_mix_order_chunked_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        inductor_meta: dict[str, Any],
+    ) -> list[Config]:
+        """Configs of a column-chunked mix-order kernel (see Note [Column-chunked
+        mix-order kernels] in codegen/simd.py). R0_BLOCK covers 256 columns per warp,
+        so the XBLOCK rows of a tile stay in one thread and the column sums of a tile
+        need no reduction across warps."""
+        from torch._inductor.runtime.triton_heuristics import (
+            triton_config_reduction,
+            unique_configs,
+        )
+
+        rsplit_size = inductor_meta["RSPLIT_SIZE"]
+        max_r0_block = inductor_meta.get("strict_reduction_rblock") or next_power_of_2(
+            size_hints["r0_"]
+        )
+        configs = []
+        for x_block, r0_block, num_warps in ((2, 1024, 4), (4, 1024, 4), (2, 2048, 8)):
+            while rsplit_size % x_block:
+                x_block //= 2
+            c = triton_config_reduction(
+                size_hints, x_block, min(r0_block, max_r0_block), num_warps=num_warps
+            )
+            c.kwargs["RSPLIT_SIZE"] = rsplit_size  # type: ignore[union-attr]
+            c.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
+            configs.append(c)
+        return unique_configs(configs)
+
     def get_split_scan_configs(
         self,
         *,

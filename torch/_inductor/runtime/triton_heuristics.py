@@ -5673,12 +5673,21 @@ def reduction(
         if "ks" in k:
             num_dynamic += 1
 
-    configs = _reduction_configs(
-        size_hints=size_hints,
-        inductor_meta=inductor_meta,
-        triton_meta=triton_meta,
-        num_dynamic=num_dynamic,
-    )
+    if inductor_meta.get("RSPLIT_SIZE"):
+        from torch._inductor.heuristics.registry import get_codegen_heuristic
+
+        configs = get_codegen_heuristic(
+            "reduction", triton_meta["device"].type
+        ).get_mix_order_chunked_configs(
+            size_hints=size_hints, inductor_meta=inductor_meta
+        )
+    else:
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
+        )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     configs = filter_reduction_configs_for_determinism(inductor_meta, configs)

@@ -3890,6 +3890,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # rebased to a negative offset below its data pointer, which AMD buffer
         # ops cannot address.
         self.negative_offset_found = False
+        # Body lines past the mark belong to the next loop nest of a column-chunked
+        # mix-order kernel (see _codegen_mix_order_chunked_loop_nest).
+        self._mix_order_body_mark = len(self.body.get_lines_ref())
+        self._mix_order_loop_nests = 0
 
     @property
     def uses_tma(self) -> bool:
@@ -4547,8 +4551,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 have_dense = False
             dense_mask_vars.add(tree.mask_name())
 
-        # Rows of a mix-order row group are G apart, so they do not form blocks.
-        contiguous_x = self.mix_order_row_groups == 1
+        # Rows of a mix-order row group are G apart, so they do not form blocks. A
+        # column-chunked mix-order kernel visits its rows in several loop nests,
+        # which block pointers and tensor descriptors do not follow.
+        contiguous_x = self.mix_order_row_groups == 1 and not self.mix_order_chunked
         can_use_block_ptr = (
             block_ptr
             and contiguous_x
@@ -5605,8 +5611,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return
         if result_var.use_count > 1:  # we already went through this
             return
-        # hoist after the loop
-        if self.inside_reduction and self.range_trees[-1].is_loop:
+        # hoist after the loop. A column-chunked mix-order kernel keeps it with the
+        # load, as the persistent one does: its last loop has no reduction suffix.
+        if (
+            self.inside_reduction
+            and self.range_trees[-1].is_loop
+            and not self.mix_order_chunked
+        ):
             launch_buffer = self.post_loop_combine
 
         # the issue is that we need to (a) make sure this happens
@@ -6011,9 +6022,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Read-after-write companion to the #1615 guard in store(). If we read
         # back a buffer we stored in a reduction loop, coalescing can put the
         # store and load on different warps, so a warp may read before another
-        # warp's write is visible. Barrier first to make the writes visible.
+        # warp's write is visible. Barrier first to make the writes visible. A
+        # column-chunked mix-order kernel has a barrier between its loop nests instead.
         if (
             name in self.cse.invalidated_stores
+            and not self.mix_order_chunked
             and V.graph.get_current_device_or_throw().type != "cpu"
         ):
             load_buffer.writeline(DeferredLine(name, "tl.debug_barrier()"))
@@ -8015,38 +8028,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return
 
         loop_trees = [tree for tree in self.range_trees if tree.is_loop]
-        if self.mix_order_reduction:
-            if not self.persistent_reduction:
-                raise AssertionError(
-                    "Mix order reduction requires persistent reduction"
-                )
+        if self.mix_order_chunked:
+            self._codegen_mix_order_chunked_loop_nest()
+        elif self.mix_order_reduction:
             # Each program visits the rows of one row group, which are G apart.
             row_groups = self.mix_order_row_groups
             step, split_rows = "XBLOCK", "RSPLIT_SIZE"
             if row_groups > 1:
                 step += f" * {row_groups}"
                 split_rows += f" * {row_groups}"
-            accumulators = []
-            for idx, partial_accum in enumerate(self.saved_partial_accumulate):
-                reduction_type = partial_accum.reduction_type
-                if reduction_type not in ("sum", "prod"):
-                    raise AssertionError(
-                        f"unsupported mix-order reduction type: {reduction_type}"
-                    )
-                default = ir.Reduction.default_accumulator(reduction_type, torch.float)
-                default = self._map_tuple_or_scalar(constant_repr, default)
-                name = f"accum{idx}"
-                self.body.writeline(
-                    f"{name} = tl.full([R0_BLOCK], {default}, tl.float32)[None, :]"
-                )
-                accumulators.append(
-                    (
-                        self.cse.namedvar(
-                            name, dtype=torch.float, shape=("1", "R0_BLOCK")
-                        ),
-                        default,
-                    )
-                )
+            accumulators = self._codegen_mix_order_accumulators()
             has_constant_xmask = self._has_constant_xmask()
             self.body.writeline(f"split_size = min({split_rows}, xnumel - xoffset)")
             self.body.writeline(
@@ -8067,52 +8058,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if self.uses_tma:
                     self.body.writeline("xoffset += XBLOCK")
 
-                # no need to sum if XBLOCK == 1, or does that matter?
-                for idx, partial_accum in enumerate(self.saved_partial_accumulate):
-                    var = partial_accum.value
-                    name = f"accum{idx}"
-                    accumulator, default = accumulators[idx]
-                    if not has_constant_xmask:
-                        # TODO: Peel the final partial tile so full tiles skip this mask.
-                        # Pointwise compute can transform masked load values.
-                        var = self.cse.generate(
-                            self.body,
-                            TritonKernelOverrides.where("xmask", var, default),
-                            dtype=var.dtype,
-                            shape=var.shape,
-                        )
-                    combine_fn = ir.get_reduction_combine_fn(
-                        partial_accum.reduction_type, torch.float
-                    )
-                    triton_reduction_function = get_triton_reduction_function(
-                        partial_accum.reduction_type,
-                    )
-                    newval = self.cse.generate(
-                        self.body,
-                        f"{triton_reduction_function}({var}, 0)",
-                        dtype=var.dtype,
-                        shape=("R0_BLOCK",),
-                    )
-                    import unittest
-
-                    with unittest.mock.patch.object(self, "compute", self.body):
-                        updated = combine_fn(
-                            accumulator,
-                            newval,
-                        )
-                    self.body.writeline(f"{name} = {updated}")
-
-            for idx, partial_accum in enumerate(self.saved_partial_accumulate):
-                if self.mix_order_partials_in_buffers:
-                    # One [nsplit, r0_numel] graph buffer per accumulator.
-                    ptr = self.args.output(partial_accum.buffer_name)
-                    self.body.writeline(
-                        f"tl.store({ptr} + tl.program_id(0) * r0_numel + r0_index, accum{idx}, r0_mask)"
-                    )
-                    continue
-                self.body.writeline(
-                    f"tl.store(ws_ptr + (tl.program_id(0) + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
+                self._codegen_mix_order_partial_accumulate(
+                    accumulators, has_constant_xmask
                 )
+            self._codegen_mix_order_partial_stores()
 
         elif self.inside_reduction and len(loop_trees) > 0:
             # Write the loop headers.
@@ -8213,6 +8162,173 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.stores.clear()
         self.post_loop_combine.clear()
         self.post_loop_store.clear()
+
+    def _codegen_mix_order_accumulators(self) -> list[tuple[TritonCSEVariable, Any]]:
+        """Write one [1, R0_BLOCK] accumulator for each column sum of a mix-order kernel."""
+        accumulators = []
+        for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+            reduction_type = partial_accum.reduction_type
+            if reduction_type not in ("sum", "prod"):
+                raise AssertionError(
+                    f"unsupported mix-order reduction type: {reduction_type}"
+                )
+            default = ir.Reduction.default_accumulator(reduction_type, torch.float)
+            default = self._map_tuple_or_scalar(constant_repr, default)
+            name = f"accum{idx}"
+            self.body.writeline(
+                f"{name} = tl.full([R0_BLOCK], {default}, tl.float32)[None, :]"
+            )
+            accumulators.append(
+                (
+                    self.cse.namedvar(name, dtype=torch.float, shape=("1", "R0_BLOCK")),
+                    default,
+                )
+            )
+        return accumulators
+
+    def _codegen_mix_order_partial_accumulate(
+        self,
+        accumulators: Sequence[tuple[TritonCSEVariable, Any]],
+        has_constant_xmask: bool,
+    ) -> None:
+        """Add the column sums of the current row tile to the accumulators."""
+        # no need to sum if XBLOCK == 1, or does that matter?
+        for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+            var = partial_accum.value
+            name = f"accum{idx}"
+            accumulator, default = accumulators[idx]
+            if not has_constant_xmask:
+                # TODO: Peel the final partial tile so full tiles skip this mask.
+                # Pointwise compute can transform masked load values.
+                var = self.cse.generate(
+                    self.body,
+                    TritonKernelOverrides.where("xmask", var, default),
+                    dtype=var.dtype,
+                    shape=var.shape,
+                )
+            combine_fn = ir.get_reduction_combine_fn(
+                partial_accum.reduction_type, torch.float
+            )
+            triton_reduction_function = get_triton_reduction_function(
+                partial_accum.reduction_type,
+            )
+            newval = self.cse.generate(
+                self.body,
+                f"{triton_reduction_function}({var}, 0)",
+                dtype=var.dtype,
+                shape=("R0_BLOCK",),
+            )
+            import unittest
+
+            with unittest.mock.patch.object(self, "compute", self.body):
+                updated = combine_fn(
+                    accumulator,
+                    newval,
+                )
+            self.body.writeline(f"{name} = {updated}")
+
+    def _codegen_mix_order_partial_stores(self) -> None:
+        """Store the accumulators as the partial column sums of this program's split."""
+        for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+            if self.mix_order_partials_in_buffers:
+                # One [nsplit, r0_numel] graph buffer per accumulator.
+                ptr = self.args.output(partial_accum.buffer_name)
+                self.body.writeline(
+                    f"tl.store({ptr} + tl.program_id(0) * r0_numel + r0_index, accum{idx}, r0_mask)"
+                )
+                continue
+            self.body.writeline(
+                f"tl.store(ws_ptr + (tl.program_id(0) + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
+            )
+
+    def _codegen_mix_order_chunked_loop_nest(self) -> None:
+        """Write the code gathered since the previous loop nest as the next loop nest
+        of a column-chunked mix-order kernel.
+
+        Each loop nest visits the rows of the program's split, XBLOCK rows at a time.
+        The loop nest of the column sums comes last: its outer loop visits the columns
+        R0_BLOCK at a time, so each column sum keeps only R0_BLOCK accumulators live.
+        Each earlier loop nest is a looped row reduction, or row code outside the
+        reduction. Values pass from one loop nest to the next through memory: the CSE
+        cache is cleared after each loop nest, so a later load of a buffer written here
+        reads the buffer, and the buffer is kept (see CSEProxy.load).
+        """
+        body = self.body
+        lines = body.get_lines_ref()
+        # Lines written to the body since the previous loop nest, such as the
+        # accumulators of row reductions, belong to each row tile.
+        tile_prefix = lines[self._mix_order_body_mark :]
+        del lines[self._mix_order_body_mark :]
+        if self._mix_order_loop_nests == 0:
+            body.writeline("split_size = min(RSPLIT_SIZE, xnumel - xoffset)")
+        else:
+            # Threads read what other threads of the program wrote in earlier loop nests.
+            body.writeline("tl.debug_barrier()")
+        self._mix_order_loop_nests += 1
+
+        x_tree, r_tree = self.range_trees[0], self.range_trees[-1]
+        has_constant_xmask = self._has_constant_xmask()
+        column_sums = bool(self.saved_partial_accumulate)
+        if column_sums and (self.post_loop_combine or self.post_loop_store):
+            raise AssertionError(
+                "the column sums of a column-chunked mix-order kernel cannot share "
+                "a loop nest with a row reduction"
+            )
+
+        def open_column_loop(num_stages: str) -> None:
+            body.writeline(
+                f"for r0_offset in tl.range(0, r0_numel, R0_BLOCK{num_stages}):"
+            )
+            body.do_indent()
+            self.iteration_ranges_codegen_header(r_tree, body)
+            self.codegen_reduction_indices(body)
+
+        def open_row_loop(num_stages: str) -> None:
+            body.writeline(
+                f"xindex = xoffset + {self.iteration_ranges_ranges_code(x_tree)}"
+            )
+            body.writeline(f"for _ in tl.range(0, split_size, XBLOCK{num_stages}):")
+            body.do_indent()
+            if not has_constant_xmask:
+                body.writeline(f"xmask = {x_tree.name} < xnumel")
+            body.writelines(tile_prefix)
+
+        def write_tile() -> None:
+            body.splice(self.indexing_code)
+            body.splice(self.loads)
+            body.splice(self.compute)
+            body.splice(self.stores)
+
+        pipelined = ", num_stages=NUM_STAGES"
+        if column_sums:
+            open_column_loop("")
+            accumulators = self._codegen_mix_order_accumulators()
+            open_row_loop(pipelined)
+            write_tile()
+            self._codegen_mix_order_partial_accumulate(accumulators, has_constant_xmask)
+            body.writeline("xindex += XBLOCK")
+            body.do_unindent()
+            self._codegen_mix_order_partial_stores()
+            body.do_unindent()
+        else:
+            open_row_loop("")
+            if self.inside_reduction:
+                open_column_loop(pipelined)
+                write_tile()
+                body.do_unindent()
+            else:
+                write_tile()
+            body.splice(self.post_loop_combine)
+            body.splice(self.post_loop_store)
+            body.writeline("xindex += XBLOCK")
+            body.do_unindent()
+
+        self.post_loop_combine.clear()
+        self.post_loop_store.clear()
+        self.cse.invalidate(OrderedSet())
+        for tree in self.range_trees:
+            tree.cache_clear()
+        self._mix_order_body_mark = len(lines)
 
     def kernel_benchmark_extra_args(self) -> list[str]:
         args = []
@@ -9267,8 +9383,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         line = f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
 
         # mix order reduction introduces an extra loop across the x
-        # dimension
-        if entry.root.is_loop or (self.mix_order_reduction and entry.prefix == "x"):
+        # dimension. A column-chunked one writes the body inside that loop.
+        if entry.root.is_loop or (
+            self.mix_order_reduction
+            and not self.mix_order_chunked
+            and entry.prefix == "x"
+        ):
             self.indexing_code.writeline(line)
         else:
             # lift non-reduction stores outside loop
