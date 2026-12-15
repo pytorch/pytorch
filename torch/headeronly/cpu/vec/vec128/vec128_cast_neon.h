@@ -67,17 +67,17 @@ CAST_TEMPLATE_BIDIRECTIONAL(torch::headeronly::Half, f16, double, f64)
 // bfloat16x8_t only exists on a target with BF16 support; at_bfloat16x8_t is
 // uint16x8_t otherwise. Routing through u16 lets the existing shim collapse
 // the second hop to nothing on whichever of the two the target provides.
-#define CAST_BF16_TEMPLATE(other_t, other_prefix)                            \
-  template <>                                                                \
-  inline Vectorized<torch::headeronly::BFloat16> cast<torch::headeronly::BFloat16, other_t>(             \
-      const Vectorized<other_t>& src) {                                      \
-    return at_vreinterpretq_bf16_u16(vreinterpretq_u16_##other_prefix(src)); \
-  }                                                                          \
-  template <>                                                                \
-  inline Vectorized<other_t> cast<other_t, torch::headeronly::BFloat16>(                   \
-      const Vectorized<torch::headeronly::BFloat16>& src) {                                \
-    return vreinterpretq_##other_prefix##_u16(                               \
-        at_vreinterpretq_u16_bf16(static_cast<at_bfloat16x8_t>(src)));       \
+#define CAST_BF16_TEMPLATE(other_t, other_prefix)                              \
+  template <>                                                                  \
+  inline Vectorized<torch::headeronly::BFloat16>                               \
+  cast<torch::headeronly::BFloat16, other_t>(const Vectorized<other_t>& src) { \
+    return at_vreinterpretq_bf16_u16(vreinterpretq_u16_##other_prefix(src));   \
+  }                                                                            \
+  template <>                                                                  \
+  inline Vectorized<other_t> cast<other_t, torch::headeronly::BFloat16>(       \
+      const Vectorized<torch::headeronly::BFloat16>& src) {                    \
+    return vreinterpretq_##other_prefix##_u16(                                 \
+        at_vreinterpretq_u16_bf16(static_cast<at_bfloat16x8_t>(src)));         \
   }
 
 CAST_BF16_TEMPLATE(int8_t, s8)

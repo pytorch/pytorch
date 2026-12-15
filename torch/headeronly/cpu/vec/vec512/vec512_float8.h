@@ -456,19 +456,26 @@ class Vectorizedf8 {
 };
 
 template <>
-class Vectorized<torch::headeronly::Float8_e4m3fn> : public Vectorizedf8<torch::headeronly::Float8_e4m3fn> {
+class Vectorized<torch::headeronly::Float8_e4m3fn>
+    : public Vectorizedf8<torch::headeronly::Float8_e4m3fn> {
  public:
   using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
   using value_type = torch::headeronly::Float8_e4m3fn;
 
-  Vectorized<torch::headeronly::Float8_e4m3fn> eq(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
-  Vectorized<torch::headeronly::Float8_e4m3fn> ne(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
-  Vectorized<torch::headeronly::Float8_e4m3fn> gt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
-  Vectorized<torch::headeronly::Float8_e4m3fn> ge(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
-  Vectorized<torch::headeronly::Float8_e4m3fn> lt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
-  Vectorized<torch::headeronly::Float8_e4m3fn> le(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> eq(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> ne(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> gt(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> ge(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> lt(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
+  Vectorized<torch::headeronly::Float8_e4m3fn> le(
+      const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const;
 };
 
 template <
@@ -573,50 +580,63 @@ Vectorized<torch::headeronly::Float8_e4m3fn> inline operator&(
   return _mm512_and_si512(a, b);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::eq(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    eq(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this == other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::ne(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    ne(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this == other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::gt(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    gt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this > other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::ge(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    ge(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this >= other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::lt(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    lt(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this < other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<torch::headeronly::Float8_e4m3fn>::le(
-    const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
+inline Vectorized<torch::headeronly::Float8_e4m3fn> Vectorized<
+    torch::headeronly::Float8_e4m3fn>::
+    le(const Vectorized<torch::headeronly::Float8_e4m3fn>& other) const {
   return (*this <= other) & Vectorized<torch::headeronly::Float8_e4m3fn>(1.0f);
 }
 
 template <>
-class Vectorized<torch::headeronly::Float8_e5m2> : public Vectorizedf8<torch::headeronly::Float8_e5m2> {
+class Vectorized<torch::headeronly::Float8_e5m2>
+    : public Vectorizedf8<torch::headeronly::Float8_e5m2> {
  public:
   using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
   using value_type = torch::headeronly::Float8_e5m2;
 
-  Vectorized<torch::headeronly::Float8_e5m2> eq(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
-  Vectorized<torch::headeronly::Float8_e5m2> ne(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
-  Vectorized<torch::headeronly::Float8_e5m2> gt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
-  Vectorized<torch::headeronly::Float8_e5m2> ge(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
-  Vectorized<torch::headeronly::Float8_e5m2> lt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
-  Vectorized<torch::headeronly::Float8_e5m2> le(const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> eq(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> ne(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> gt(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> ge(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> lt(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
+  Vectorized<torch::headeronly::Float8_e5m2> le(
+      const Vectorized<torch::headeronly::Float8_e5m2>& other) const;
 };
 
 // Refer to
@@ -661,33 +681,39 @@ Vectorized<torch::headeronly::Float8_e5m2> inline operator&(
   return _mm512_and_si512(a, b);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::eq(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    eq(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this == other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::ne(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    ne(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this == other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::gt(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    gt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this > other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::ge(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    ge(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this >= other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::lt(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    lt(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this < other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 
-inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<torch::headeronly::Float8_e5m2>::le(
-    const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
+inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
+    torch::headeronly::Float8_e5m2>::
+    le(const Vectorized<torch::headeronly::Float8_e5m2>& other) const {
   return (*this <= other) & Vectorized<torch::headeronly::Float8_e5m2>(1.0f);
 }
 

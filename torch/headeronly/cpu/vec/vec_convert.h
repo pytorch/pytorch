@@ -22,9 +22,10 @@ struct VecConvert {
     src.store(src_buf);
     __at_align__ dst_t dst_buf[VectorizedN<dst_t, dst_n>::size()];
     // Keep the `i < count` exit test. With an equality exit test, including
-    // `for (const auto i : torch::headeronly::irange(count))`, clang 21 crashes building for
-    // aarch64 ("Don't know how to widen the operands for INSERT_SUBVECTOR"),
-    // first seen in the BFloat16/double instantiation of cpu_flash_attention.
+    // `for (const auto i : torch::headeronly::irange(count))`, clang 21 crashes
+    // building for aarch64 ("Don't know how to widen the operands for
+    // INSERT_SUBVECTOR"), first seen in the BFloat16/double instantiation of
+    // cpu_flash_attention.
     for (int i = 0; i < count; i++) {
       dst_buf[i] = torch::headeronly::convert<dst_t>(src_buf[i]);
     }
@@ -164,7 +165,9 @@ inline Vectorized<scalar_t> convert_from_float(
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
-template <detail::HeaderOnlyVectorScalar To, detail::HeaderOnlyVectorScalar From>
+template <
+    detail::HeaderOnlyVectorScalar To,
+    detail::HeaderOnlyVectorScalar From>
 inline Vectorized<To> convert(const Vectorized<From>& src) {
   return at::vec::convert<To>(src);
 }

@@ -265,7 +265,8 @@ class Vectorized<float> {
     __at_align__ float tmp[size()];
     store(tmp);
     for (const auto i : torch::headeronly::irange(size())) {
-      if (torch::headeronly::_isnan(tmp[i]) || torch::headeronly::_isinf(tmp[i])) {
+      if (torch::headeronly::_isnan(tmp[i]) ||
+          torch::headeronly::_isinf(tmp[i])) {
         return true;
       }
     }

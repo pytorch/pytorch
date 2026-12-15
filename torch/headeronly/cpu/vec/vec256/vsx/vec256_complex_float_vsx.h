@@ -1,6 +1,5 @@
 #pragma once
 
-
 #pragma once
 #include <torch/headeronly/cpu/vec/intrinsics.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
@@ -523,7 +522,8 @@ class Vectorized<ComplexFlt> {
     this->store(tmp1);
     b.store(tmp2);
 
-    for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<float>>::size())) {
+    for (const auto i : torch::headeronly::irange(
+             Vectorized<torch::headeronly::complex<float>>::size())) {
       out[i] = tmp1[i] / tmp2[i];
     }
     return loadu(out);
@@ -753,13 +753,15 @@ operator/(const Vectorized<ComplexFlt>& a, const Vectorized<ComplexFlt>& b) {
       tmp1[Vectorized<torch::headeronly::complex<float>>::size()];
   __at_align__ torch::headeronly::complex<float>
       tmp2[Vectorized<torch::headeronly::complex<float>>::size()];
-  __at_align__ torch::headeronly::complex<float> out[Vectorized<torch::headeronly::complex<float>>::size()];
+  __at_align__ torch::headeronly::complex<float>
+      out[Vectorized<torch::headeronly::complex<float>>::size()];
   a.store(tmp1);
   b.store(tmp2);
-  for (const auto i :
-       torch::headeronly::irange(Vectorized<torch::headeronly::complex<float>>::
-                       size())) { //{Vectorized<torch::headeronly::complex<float>>::size()))
-                                  //{
+  for (
+      const auto i : torch::headeronly::irange(
+          Vectorized<torch::headeronly::complex<float>>::
+              size())) { //{Vectorized<torch::headeronly::complex<float>>::size()))
+                         //{
     out[i] = tmp1[i] / tmp2[i];
   }
   return Vectorized<ComplexFlt>::loadu(out);

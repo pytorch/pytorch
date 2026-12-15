@@ -5,8 +5,8 @@
 
 #include <ATen/cpu/vec/intrinsics.h>
 #include <ATen/cpu/vec/vec_base.h>
-#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
 #include <ATen/native/quantized/AffineQuantizerBase.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
 
 #include <c10/util/irange.h>
 #include <c10/util/qint32.h>

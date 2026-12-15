@@ -414,12 +414,14 @@ class Vectorized<double> {
   }
   bool has_inf_nan() const {
     for (const auto i : torch::headeronly::irange(size() / 2)) {
-      if (torch::headeronly::_isnan(_vec0[i]) || torch::headeronly::_isinf(_vec0[i])) {
+      if (torch::headeronly::_isnan(_vec0[i]) ||
+          torch::headeronly::_isinf(_vec0[i])) {
         return true;
       }
     }
     for (const auto i : torch::headeronly::irange(size() / 2)) {
-      if (torch::headeronly::_isnan(_vec1[i]) || torch::headeronly::_isinf(_vec1[i])) {
+      if (torch::headeronly::_isnan(_vec1[i]) ||
+          torch::headeronly::_isinf(_vec1[i])) {
         return true;
       }
     }
