@@ -4411,124 +4411,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(dst.cpu().contiguous().view(torch.uint8),
                          src.cpu().t().contiguous().view(torch.uint8))
 
-    @onlyCUDA
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @dtypes(torch.uint8, torch.float16, torch.bfloat16, torch.float32)
-    @parametrize("case", ("below", "at", "offset", "pitch"))
-    def test_copy_transpose_tiled_small(self, device, dtype, case):
-        es = torch.empty((), dtype=dtype).element_size()
-        h, w = 512 // es, 496 if case == "below" else 512
-        offset = int(case == "offset")
-        pad = 1 if case == "pitch" else 16
-        src = make_tensor((h, w + pad), device=device, dtype=dtype)[:, offset:offset + w]
-        dst = torch.empty((w, h), device=device, dtype=dtype)
-        tiled = _copy_uses_tiled_transpose(dst, src.t())
-        self.assertEqual(tiled, case == "at" and es < 4)
-        self.assertEqual(dst.cpu().view(torch.uint8), src.cpu().t().contiguous().view(torch.uint8))
-
-    # Permuted copies whose contiguous dim moves ([B, C, L] <- [B, L, C] and
-    # higher-rank permutes) must take the tiled path and match the generic copy
-    # bit-for-bit. TensorIterator merges adjacent dims whose strides line up in
-    # both operands, so the layouts are chosen to stay distinct after that:
-    #   batch_first    [B, L, C] -> [B, C, L]; one outer dim after the pair
-    #   permute_4d     [B0, L, B1, C] -> [B0, C, B1, L]; two outer dims, one of
-    #                  them between the two transposed dims in the iterator
-    #   permute_5d     [B0, B1, L, B2, C] -> [B1, C, B0, B2, L]; three outer dims
-    #   odd            odd extents (partial tiles) into a row-padded dst whose
-    #                  padding must stay untouched
-    #   padded_*_batch a src or dst outer stride that is word- but not 16-byte
-    #                  aligned: vectorized tile rejected, scalar tile still used
-    #   broadcast      zero src outer stride
-    #   big_batch      more (slice, tile row) pairs than gridDim.y, so slices
-    #                  are decoded from blockIdx.z as well
-    #   small_slices   slices individually below the size gate whose aggregate
-    #                  is above it
-    @onlyCUDA
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @dtypes(torch.uint8, torch.bfloat16, torch.float32, torch.float64)
-    @parametrize("layout", ("batch_first", "permute_4d", "permute_5d", "odd", "padded_src_batch",
-                            "padded_dst_batch", "broadcast", "big_batch", "small_slices"))
-    def test_copy_transpose_tiled_batched(self, device, dtype, layout):
-        es = torch.empty((), dtype=dtype).element_size()
-        word = max(1, 4 // es)  # elements per 32-bit word
-        if layout == "big_batch":
-            b, c, l = 66000, 32, 64
-        elif layout == "small_slices":
-            # each [c, l] slice is 8 KB, far below the 4 MB gate; 2048 of them are not
-            b, c, l = 2048, 32, 256 // es
-        elif layout == "odd":
-            b, c, l = 9, 1001, 1027
-        elif layout in ("permute_4d", "permute_5d"):
-            b, c, l = 24, 192, 256
-        else:
-            b, c, l = 24, 736, 1536 // es
-
-        def padded_batch(shape, fill=None):
-            # pad each slice by one word: word-aligned but not 16-byte aligned
-            n = shape[1] * shape[2]
-            base = make_tensor((shape[0], n + word), dtype=dtype, device=device) if fill is None \
-                else torch.full((shape[0], n + word), fill, dtype=dtype, device=device)
-            return base, base[:, :n].view(shape)
-
-        dst_shape = (b, c, l)
-        dst_base = None
-        if layout == "permute_4d":
-            b0, b1 = 6, b // 6
-            src = make_tensor((b0, l, b1, c), dtype=dtype, device=device).permute(0, 3, 2, 1)
-            dst_shape = (b0, c, b1, l)
-        elif layout == "permute_5d":
-            b0, b1, b2 = 2, 3, b // 6
-            src = make_tensor((b0, b1, l, b2, c), dtype=dtype, device=device).permute(1, 4, 0, 3, 2)
-            dst_shape = (b1, c, b0, b2, l)
-        elif layout == "padded_src_batch":
-            _, src = padded_batch((b, l, c))
-            src = src.permute(0, 2, 1)
-        elif layout == "broadcast":
-            src = make_tensor((1, l, c), dtype=dtype, device=device).expand(b, l, c).permute(0, 2, 1)
-        else:
-            src = make_tensor((b, l, c), dtype=dtype, device=device).permute(0, 2, 1)
-        if layout == "padded_dst_batch":
-            dst_base, dst = padded_batch(dst_shape, fill=0)
-            padding = dst_base[:, -word:]
-        elif layout == "odd":
-            dst_base = torch.zeros((b, c, l + 3), dtype=dtype, device=device)
-            dst, padding = dst_base[..., :l], dst_base[..., l:]
-        else:
-            dst = torch.empty(dst_shape, dtype=dtype, device=device)
-
-        self.assertTrue(_copy_uses_tiled_transpose(dst, src), layout)
-        self.assertEqual(dst.cpu().contiguous().view(torch.uint8), src.cpu().contiguous().view(torch.uint8))
-        if dst_base is not None:
-            self.assertEqual(padding.count_nonzero().item(), 0)
-
-    # Batched slices much smaller than a tile, or narrower than 16 elements, must
-    # stay on the generic path (the tiled kernel is slower there); 2D transposes
-    # are not subject to the guard.
-    @onlyCUDA
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @dtypes(torch.uint8, torch.bfloat16, torch.float32, torch.float64)
-    def test_copy_transpose_tiled_small_slices_rejected(self, device, dtype):
-        def tiled(src):
-            dst = torch.empty(src.shape, dtype=dtype, device=device)
-            used = _copy_uses_tiled_transpose(dst, src)
-            self.assertEqual(dst.cpu().view(torch.uint8), src.cpu().contiguous().view(torch.uint8))
-            return used
-
-        total = 16 << 20  # bytes, above the size gate
-        es = torch.empty((), dtype=dtype).element_size()
-        # (16, 32) is 512 elements per block: enough for 4- and 8-byte types, not for narrower
-        # ones. (127, 129) and (255, 257) are scalar tiles at 80% and 89% utilization: narrow
-        # types only win when the tile is nearly full.
-        for (c, l), expect in (((16, 16), False), ((512, 4), False), ((3, 512), False), ((8, 128), False),
-                               ((16, 32), es >= 4), ((127, 129), es >= 4), ((255, 257), True), ((32, 64), True)):
-            b = total // (c * l * es)
-            src = make_tensor((b, l, c), dtype=dtype, device=device).permute(0, 2, 1)
-            self.assertEqual(tiled(src), expect, (c, l))
-        # 2D routing is unchanged by the slice guard: a skinny [N, 33] -> [33, N]
-        # transpose still tiles (it beats the generic kernel despite half-empty tiles)
-        src = make_tensor((total // (33 * es), 33), dtype=dtype, device=device).t()
-        self.assertTrue(tiled(src))
-
     # Shapes that must NOT take the tiled path, to guard the dispatch check.
     @onlyAccelerator
     @dtypes(torch.float32)
@@ -8627,6 +8509,121 @@ class TestTorchCUDA(TestCase):
             g.replay()
             for expect, t in zip(expects, out):
                 self.assertTrue(expect.eq(t).all().item())
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @dtypes(torch.uint8, torch.float16, torch.bfloat16, torch.float32)
+    @parametrize("case", ("below", "at", "offset", "pitch"))
+    def test_copy_transpose_tiled_small(self, device, dtype, case):
+        es = torch.empty((), dtype=dtype).element_size()
+        h, w = 512 // es, 496 if case == "below" else 512
+        offset = int(case == "offset")
+        pad = 1 if case == "pitch" else 16
+        src = make_tensor((h, w + pad), device=device, dtype=dtype)[:, offset:offset + w]
+        dst = torch.empty((w, h), device=device, dtype=dtype)
+        tiled = _copy_uses_tiled_transpose(dst, src.t())
+        self.assertEqual(tiled, case == "at" and es < 4)
+        self.assertEqual(dst.cpu().view(torch.uint8), src.cpu().t().contiguous().view(torch.uint8))
+
+    # Permuted copies whose contiguous dim moves ([B, C, L] <- [B, L, C] and
+    # higher-rank permutes) must take the tiled path and match the generic copy
+    # bit-for-bit. TensorIterator merges adjacent dims whose strides line up in
+    # both operands, so the layouts are chosen to stay distinct after that:
+    #   batch_first    [B, L, C] -> [B, C, L]; one outer dim after the pair
+    #   permute_4d     [B0, L, B1, C] -> [B0, C, B1, L]; two outer dims, one of
+    #                  them between the two transposed dims in the iterator
+    #   permute_5d     [B0, B1, L, B2, C] -> [B1, C, B0, B2, L]; three outer dims
+    #   odd            odd extents (partial tiles) into a row-padded dst whose
+    #                  padding must stay untouched
+    #   padded_*_batch a src or dst outer stride that is word- but not 16-byte
+    #                  aligned: vectorized tile rejected, scalar tile still used
+    #   broadcast      zero src outer stride
+    #   big_batch      more (slice, tile row) pairs than gridDim.y, so slices
+    #                  are decoded from blockIdx.z as well
+    #   small_slices   slices individually below the size gate whose aggregate
+    #                  is above it
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @dtypes(torch.uint8, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("layout", ("batch_first", "permute_4d", "permute_5d", "odd", "padded_src_batch",
+                            "padded_dst_batch", "broadcast", "big_batch", "small_slices"))
+    def test_copy_transpose_tiled_batched(self, device, dtype, layout):
+        es = torch.empty((), dtype=dtype).element_size()
+        word = max(1, 4 // es)  # elements per 32-bit word
+        if layout == "big_batch":
+            b, c, l = 66000, 32, 64
+        elif layout == "small_slices":
+            # each [c, l] slice is 8 KB, far below the 4 MB gate; 2048 of them are not
+            b, c, l = 2048, 32, 256 // es
+        elif layout == "odd":
+            b, c, l = 9, 1001, 1027
+        elif layout in ("permute_4d", "permute_5d"):
+            b, c, l = 24, 192, 256
+        else:
+            b, c, l = 24, 736, 1536 // es
+
+        def padded_batch(shape, fill=None):
+            # pad each slice by one word: word-aligned but not 16-byte aligned
+            n = shape[1] * shape[2]
+            base = make_tensor((shape[0], n + word), dtype=dtype, device=device) if fill is None \
+                else torch.full((shape[0], n + word), fill, dtype=dtype, device=device)
+            return base, base[:, :n].view(shape)
+
+        dst_shape = (b, c, l)
+        dst_base = None
+        if layout == "permute_4d":
+            b0, b1 = 6, b // 6
+            src = make_tensor((b0, l, b1, c), dtype=dtype, device=device).permute(0, 3, 2, 1)
+            dst_shape = (b0, c, b1, l)
+        elif layout == "permute_5d":
+            b0, b1, b2 = 2, 3, b // 6
+            src = make_tensor((b0, b1, l, b2, c), dtype=dtype, device=device).permute(1, 4, 0, 3, 2)
+            dst_shape = (b1, c, b0, b2, l)
+        elif layout == "padded_src_batch":
+            _, src = padded_batch((b, l, c))
+            src = src.permute(0, 2, 1)
+        elif layout == "broadcast":
+            src = make_tensor((1, l, c), dtype=dtype, device=device).expand(b, l, c).permute(0, 2, 1)
+        else:
+            src = make_tensor((b, l, c), dtype=dtype, device=device).permute(0, 2, 1)
+        if layout == "padded_dst_batch":
+            dst_base, dst = padded_batch(dst_shape, fill=0)
+            padding = dst_base[:, -word:]
+        elif layout == "odd":
+            dst_base = torch.zeros((b, c, l + 3), dtype=dtype, device=device)
+            dst, padding = dst_base[..., :l], dst_base[..., l:]
+        else:
+            dst = torch.empty(dst_shape, dtype=dtype, device=device)
+
+        self.assertTrue(_copy_uses_tiled_transpose(dst, src), layout)
+        self.assertEqual(dst.cpu().contiguous().view(torch.uint8), src.cpu().contiguous().view(torch.uint8))
+        if dst_base is not None:
+            self.assertEqual(padding.count_nonzero().item(), 0)
+
+    # Batched slices much smaller than a tile, or narrower than 16 elements, must
+    # stay on the generic path (the tiled kernel is slower there); 2D transposes
+    # are not subject to the guard.
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @dtypes(torch.uint8, torch.bfloat16, torch.float32, torch.float64)
+    def test_copy_transpose_tiled_small_slices_rejected(self, device, dtype):
+        def tiled(src):
+            dst = torch.empty(src.shape, dtype=dtype, device=device)
+            used = _copy_uses_tiled_transpose(dst, src)
+            self.assertEqual(dst.cpu().view(torch.uint8), src.cpu().contiguous().view(torch.uint8))
+            return used
+
+        total = 16 << 20  # bytes, above the size gate
+        es = torch.empty((), dtype=dtype).element_size()
+        # (16, 32) is 512 elements per block: enough for 4- and 8-byte types, not for narrower
+        # ones. (127, 129) and (255, 257) are scalar tiles at 80% and 89% utilization: narrow
+        # types only win when the tile is nearly full.
+        for (c, l), expect in (((16, 16), False), ((512, 4), False), ((3, 512), False), ((8, 128), False),
+                               ((16, 32), es >= 4), ((127, 129), es >= 4), ((255, 257), True), ((32, 64), True)):
+            b = total // (c * l * es)
+            src = make_tensor((b, l, c), dtype=dtype, device=device).permute(0, 2, 1)
+            self.assertEqual(tiled(src), expect, (c, l))
+        # 2D routing is unchanged by the slice guard: a skinny [N, 33] -> [33, N]
+        # transpose still tiles (it beats the generic kernel despite half-empty tiles)
+        src = make_tensor((total // (33 * es), 33), dtype=dtype, device=device).t()
+        self.assertTrue(tiled(src))
 
 # Tests that compare a device's computation with the (gold-standard) CPU's.
 class TestDevicePrecision(TestCase):
