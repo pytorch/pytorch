@@ -18755,8 +18755,8 @@ def forward(self, x):
             state_dict.keys(),
         )
 
-    @testing.expectedFailureSerDer  # T202237665
-    @testing.expectedFailureSerDerNonStrict
+    @testing.expectedFailureCppRuntime  # NativeRT has no kernel for builtins.round
+    @testing.expectedFailureCppRuntimeNonStrict
     def test_dynamic_sym_round(self):
         class ModuleWithSymRound(torch.nn.Module):
             def forward(self, x):
