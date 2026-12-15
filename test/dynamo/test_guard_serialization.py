@@ -38,7 +38,6 @@ from torch._dynamo.exc import PackageError
 from torch._dynamo.guards import (
     _Missing,
     CheckFunctionManager,
-    CompileId,
     GuardsStatePickler,
     is_portable_function_guard,
     is_portable_identity_guard,
@@ -64,7 +63,7 @@ from torch._dynamo.utils import (
     get_type_dict_no_user_code,
     get_type_mro_no_user_code,
 )
-from torch._guards import compile_context, CompileContext, tracing
+from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -5996,6 +5995,51 @@ class TestGuardSerialization(TestGuardSerializationBase):
         finally:
             dist.destroy_process_group()
             tmpfile.close()
+
+    @unittest.skipIf(
+        not torch.distributed.is_available(), "Torch distributed is not available"
+    )
+    @parametrize("saved_with_coor", (False, True))
+    def test_device_mesh_coordinate(self, saved_with_coor):
+        # Without compile_on_one_rank the graph bakes in this rank's mesh
+        # coordinate, so guards saved on rank 0 must reject rank 1's mesh whatever
+        # the loading process's setting (#206141). With it, the coordinate is
+        # computed at runtime and the guards must accept every rank.
+        import torch.distributed as dist
+        from torch._dynamo.package import load_guard_manager, load_guards_state
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def foo(x, mesh):
+            return x + mesh.size()
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        try:
+            mesh = DeviceMesh("cpu", [0, 1])
+            other_rank_mesh = DeviceMesh("cpu", [0, 1], _rank=1)
+            x = torch.randn(2)
+            guard_types = ("TENSOR_MATCH", "OPAQUE_OBJ_GUARD_FN_MATCH", "EQUALS_MATCH")
+            with torch.compiler.config.patch(compile_on_one_rank=saved_with_coor):
+                ref, loaded = self._test_serialization(guard_types, foo, x, mesh)
+            with torch.compiler.config.patch(compile_on_one_rank=not saved_with_coor):
+                state = load_guards_state(self._cached_guards_state)
+                reloaded = load_guard_manager(
+                    state, self._cached_f_code, foo.__globals__
+                )
+
+            same_rank = {"x": x, "mesh": mesh}
+            other_rank = {"x": x, "mesh": other_rank_mesh}
+            self._test_check_fn(ref, loaded, same_rank, True)
+            self.assertTrue(reloaded.check(same_rank))
+            self._test_check_fn(ref, loaded, other_rank, saved_with_coor)
+            self.assertEqual(reloaded.check(other_rank), saved_with_coor)
+            if not saved_with_coor:
+                self.assertIn(
+                    "compile_on_one_rank",
+                    str(reloaded.check_verbose(other_rank)),
+                )
+        finally:
+            dist.destroy_process_group()
 
     def test_unserializable_submodule(self):
         def foo(mod, x):
