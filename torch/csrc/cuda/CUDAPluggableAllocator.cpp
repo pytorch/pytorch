@@ -402,6 +402,11 @@ void changeCurrentAllocator(
   current_custom_allocator = allocator;
 }
 
+c10::cuda::CUDACachingAllocator::CUDAAllocator* swapCurrentAllocator(
+    c10::cuda::CUDACachingAllocator::CUDAAllocator* allocator) {
+  return c10::cuda::CUDACachingAllocator::allocator.exchange(allocator);
+}
+
 void custom_raw_deleter(void* ptr) {
   current_custom_allocator->raw_delete(ptr);
 }
