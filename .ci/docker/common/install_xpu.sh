@@ -160,19 +160,18 @@ function install_ubuntu_omix() {
 
     # Install OMIX (includes GPU driver + oneAPI DLE components)
     apt-get install -y intel-omix-dev
-    # oneCCL needs libnl to read the Xe Link fabric topology
-    apt-get install -y --no-install-recommends libnl-genl-3-200
-
-    # OMIX no longer ships Intel MPI, which provided the libfabric oneCCL needs
-    # to create communicators. Pinned to match generate_binary_build_matrix.py.
-    if [[ -n "${ANACONDA_PYTHON_VERSION}" ]]; then
-        source "$(dirname "${BASH_SOURCE[0]}")/common_utils.sh"
-        pip_install modified-libfabric==2.6.13
-    fi
 
     # Cleanup
     apt-get autoclean && apt-get clean
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+}
+
+function install_ubuntu_xccl_deps() {
+    # oneCCL needs libnl to read the Xe Link fabric topology
+    apt-get update -y
+    apt-get install -y --no-install-recommends libnl-genl-3-200
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
 }
 
 function install_rhel_omix() {
@@ -202,6 +201,7 @@ if [[ -n "$OMIX_VERSION" ]]; then
     case "$ID" in
         ubuntu)
             install_ubuntu_omix
+            install_ubuntu_xccl_deps
         ;;
         rhel|almalinux)
             install_rhel_omix
