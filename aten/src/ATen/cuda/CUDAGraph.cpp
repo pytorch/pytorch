@@ -530,6 +530,23 @@ void CUDAGraph::reset() {
     has_graph_exec_ = false;
   }
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  if (!conditional_node_streams_.empty()) {
+    // An abandoned or failed conditional capture can leave stream guards on
+    // the graph. Unwind them before releasing the owned child streams without
+    // clobbering a stream the caller selected after exiting capture.
+    c10::cuda::CUDAGuard device_guard(capture_dev_);
+    auto caller_stream = c10::cuda::getCurrentCUDAStream(capture_dev_);
+    while (!conditional_node_streams_.empty()) {
+      const auto& guard = conditional_node_streams_.top();
+      // If the caller is still on a child stream being destroyed, fall back
+      // along the guard chain to the nearest surviving parent stream.
+      if (caller_stream == guard.current_stream()) {
+        caller_stream = guard.original_stream();
+      }
+      conditional_node_streams_.pop();
+    }
+    c10::cuda::setCurrentCUDAStream(caller_stream);
+  }
   while (!conditional_node_raw_streams_.empty()) {
     conditional_node_raw_streams_.pop();
   }
@@ -765,6 +782,9 @@ void CUDAGraph::end_capture_to_conditional_node() {
   TORCH_INTERNAL_ASSERT(
       !conditional_graph_capture_ids_.empty(),
       "Missing capture ID for conditional node.");
+  TORCH_CHECK(
+      !conditional_node_streams_.empty(),
+      "No active conditional node stream; the graph may have been reset().");
 
   CaptureId_t child_capture_id = conditional_graph_capture_ids_.top();
   bool rng_or_generators_changed = false;

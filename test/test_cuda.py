@@ -7477,6 +7477,110 @@ torch._C._cuda_setCheckpointPoolState(device, state, [], [])
         or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
         "CUDA >= 12.4 required for conditional graph nodes",
     )
+    @parametrize("reset", [False, True])
+    def test_cuda_graph_abandoned_conditional_capture_preserves_current_stream(
+        self, reset
+    ):
+        # Run in a subprocess because the abandoned parent stream remains capturing.
+        script = """
+import gc
+import sys
+import weakref
+
+import torch
+
+do_reset = sys.argv[1] == "reset"
+
+caller = torch.cuda.current_stream()
+parent = torch.cuda.Stream()
+other = torch.cuda.Stream()
+assert other not in (caller, parent)
+pred = torch.ones((), dtype=torch.bool, device="cuda")
+torch.cuda.synchronize()
+g = torch.cuda.CUDAGraph()
+
+try:
+    with torch.cuda.graph(g, stream=parent):
+        g.begin_capture_to_if_node(pred)
+        child = torch.cuda.current_stream()
+        assert child not in (caller, parent, other)
+        assert torch.cuda.is_current_stream_capturing()
+        raise RuntimeError("abort inside conditional body")
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Expected abandoned conditional capture to raise")
+
+assert torch.cuda.current_stream() == caller
+assert not torch.cuda.is_current_stream_capturing()
+
+if do_reset:
+    with torch.cuda.stream(other):
+        g.reset()
+        assert torch.cuda.current_stream() == other, "reset changed current stream"
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "reset switched onto a capturing stream"
+        )
+
+ref = weakref.ref(g)
+with torch.cuda.stream(other):
+    assert torch.cuda.current_stream() == other
+    assert not torch.cuda.is_current_stream_capturing()
+    del g
+    after_del = torch.cuda.current_stream()
+    gc.collect()
+    assert ref() is None
+    assert after_del == other, "destruction changed current stream"
+    assert torch.cuda.current_stream() == other, "GC changed current stream"
+    assert not torch.cuda.is_current_stream_capturing(), (
+        "destruction switched onto a capturing stream"
+    )
+"""
+        action = "reset" if reset else "destroy"
+        subprocess.run([sys.executable, "-c", script, action], check=True)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    def test_cuda_graph_reset_on_active_child_stream_falls_back_to_parent(self):
+        # Run in a subprocess because the abandoned parent stream remains capturing.
+        script = """
+import torch
+
+parent = torch.cuda.Stream()
+pred = torch.ones((), dtype=torch.bool, device="cuda")
+torch.cuda.synchronize()
+g = torch.cuda.CUDAGraph()
+
+with torch.cuda.stream(parent):
+    g.capture_begin()
+    g.begin_capture_to_if_node(pred)
+    child = torch.cuda.current_stream()
+    assert child != parent
+    # Calling reset() while still on the child stream destroys that child
+    # stream, so the current stream must fall back to the surviving parent.
+    g.reset()
+    assert torch.cuda.current_stream() == parent, (
+        "reset did not fall back to parent stream"
+    )
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
     @unittest.skipIf(
         TEST_CUDAMALLOCASYNC, "user-created pools are ignored with cudaMallocAsync"
     )
