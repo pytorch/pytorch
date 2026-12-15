@@ -268,7 +268,7 @@ const auto digamma_string = jiterator_stringify(
 
     T y = 0;
     if (x < T{1.0e17}) {
-      static constexpr T A[] = {
+      const T A[] = {
         8.33333333333333333333E-2,
         -2.10927960927960927961E-2,
         7.57575757575757575758E-3,
@@ -536,7 +536,7 @@ const auto i0_string = jiterator_stringify(
       *
       * lim(x->inf){ exp(-x) sqrt(x) I0(x) } = 1/sqrt(2pi).
       */
-      static constexpr T B[] = {
+      const T B[] = {
           -7.23318048787475395456E-18, -4.83050448594418207126E-18,
           4.46562142029675999901E-17,  3.46122286769746109310E-17,
           -2.82762398051658348494E-16, -3.42548561967721913462E-16,
@@ -3074,7 +3074,7 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
   using accscalar_t = at::acc_type<scalar_t, /*is_cuda=*/true>;
   static constexpr double PI_f64 = 3.14159265358979323846;
   constexpr accscalar_t PSI_10 = 2.25175258906672110764;
-  static constexpr accscalar_t A[] = {
+  constexpr accscalar_t A[] = {
       8.33333333333333333333E-2,
       -2.10927960927960927961E-2,
       7.57575757575757575758E-3,

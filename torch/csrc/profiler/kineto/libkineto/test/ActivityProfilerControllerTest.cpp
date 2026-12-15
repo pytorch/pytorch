@@ -46,8 +46,7 @@ TEST(ActivityProfilerController, PrepareTraceClearsPendingAsyncRequest) {
   ASSERT_TRUE(success);
 
   // Start an async request via acceptConfig -- populate asyncRequestConfig_
-  ActivityProfilerController controller(
-      ConfigLoader::instance(), /*hasDeviceToTrace=*/false);
+  ActivityProfilerController controller(ConfigLoader::instance(), true);
   controller.asyncStep();
   controller.acceptConfig(asyncCfg);
   EXPECT_FALSE(controller.isActive());
@@ -90,8 +89,7 @@ TEST(ActivityProfilerController, IgnoreAsyncRequestsWhileSyncTraceIsActive) {
       traceFile.path()));
   ASSERT_TRUE(success);
 
-  ActivityProfilerController controller(
-      ConfigLoader::instance(), /*hasDeviceToTrace=*/false);
+  ActivityProfilerController controller(ConfigLoader::instance(), true);
   controller.asyncStep();
 
   Config syncCfg;
@@ -139,8 +137,7 @@ TEST(ActivityProfilerController, PrepareTracePreemptsActiveAsyncRequest) {
       traceFile.path()));
   ASSERT_TRUE(success);
 
-  ActivityProfilerController controller(
-      ConfigLoader::instance(), /*hasDeviceToTrace=*/false);
+  ActivityProfilerController controller(ConfigLoader::instance(), true);
   controller.asyncStep();
 
   // Start an async request, step until it's active
@@ -203,8 +200,7 @@ TEST(ActivityProfilerController, SecondAsyncRequestIgnoredWhileAsyncActive) {
   )CFG",
       secondFile.path())));
 
-  ActivityProfilerController controller(
-      ConfigLoader::instance(), /*hasDeviceToTrace=*/false);
+  ActivityProfilerController controller(ConfigLoader::instance(), true);
   controller.asyncStep();
 
   // Bring the first request to the active state; acceptConfig reports that it
@@ -241,8 +237,7 @@ TEST(ActivityProfilerController, CanAcceptConfigReflectsActiveState) {
   )CFG",
       traceFile.path())));
 
-  ActivityProfilerController controller(
-      ConfigLoader::instance(), /*hasDeviceToTrace=*/false);
+  ActivityProfilerController controller(ConfigLoader::instance(), true);
   EXPECT_TRUE(controller.canAcceptConfig());
 
   controller.asyncStep();

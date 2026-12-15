@@ -17,9 +17,9 @@
 namespace KINETO_NAMESPACE {
 
 ActivityProfilerProxy::ActivityProfilerProxy(
-    bool hasDeviceToTrace,
+    bool cpuOnly,
     ConfigLoader& configLoader)
-    : hasDeviceToTrace_(hasDeviceToTrace), configLoader_(configLoader) {}
+    : cpuOnly_(cpuOnly), configLoader_(configLoader) {}
 
 ActivityProfilerProxy::~ActivityProfilerProxy() {
   delete controller_;
@@ -27,8 +27,7 @@ ActivityProfilerProxy::~ActivityProfilerProxy() {
 
 void ActivityProfilerProxy::init() {
   if (!controller_) {
-    controller_ =
-        new ActivityProfilerController(configLoader_, hasDeviceToTrace_);
+    controller_ = new ActivityProfilerController(configLoader_, cpuOnly_);
   }
 }
 

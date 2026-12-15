@@ -64,7 +64,7 @@ std::vector<std::shared_ptr<LoggerCollector>> ActivityProfilerController::
 
 ActivityProfilerController::ActivityProfilerController(
     ConfigLoader& configLoader,
-    bool hasDeviceToTrace)
+    bool cpuOnly)
     : configLoader_(configLoader) {
   // Initialize ChromeTraceBaseTime first of all.
   ChromeTraceBaseTime::singleton().init();
@@ -82,14 +82,14 @@ ActivityProfilerController::ActivityProfilerController(
 
 #if defined(HAS_CUPTI)
   profiler_ = std::make_unique<CuptiActivityProfiler>(
-      CuptiActivityApi::singleton(), hasDeviceToTrace);
+      CuptiActivityApi::singleton(), cpuOnly);
 #elif defined(HAS_ROCTRACER)
   profiler_ = std::make_unique<RocmActivityProfiler>(
-      RocprofActivityApi::singleton(), hasDeviceToTrace);
+      RocprofActivityApi::singleton(), cpuOnly);
 #else
   // CPU-only profiling without any GPU backends is handled
   // directly by the GenericActivityProfiler.
-  profiler_ = std::make_unique<GenericActivityProfiler>(hasDeviceToTrace);
+  profiler_ = std::make_unique<GenericActivityProfiler>(cpuOnly);
 #endif
 
   syncHandler_ = std::make_unique<SyncActivityProfilerHandler>(*profiler_);

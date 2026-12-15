@@ -1,7 +1,6 @@
 import asyncio
 import os
 import threading
-from typing import Any, cast
 
 import torch
 from torch.distributed._transport import MemoryView, MutableMemoryView, wait_all, Work
@@ -29,12 +28,7 @@ class TransportTestMixin:
             source_memory = first.register_memory(source)
             destination_memory = second.register_memory(destination)
             descriptor = destination_memory.to_remote_buffer()
-            remote = first.deserialize_remote_buffer(descriptor.serialize())
-            self.assertEqual(remote, descriptor)
-            with self.assertRaises(ValueError):
-                first.deserialize_remote_buffer(b"not a descriptor")
-            with self.assertRaises(TypeError):
-                first.deserialize_remote_buffer(cast(Any, "not bytes"))
+            remote = type(descriptor).deserialize(descriptor.serialize())
 
             self.assertIsInstance(source_memory.to_view(), MemoryView)
             self.assertNotIsInstance(source_memory.to_view(), MutableMemoryView)
@@ -96,9 +90,9 @@ class TransportTestMixin:
             source_memory = first.register_memory(source)
             read_memory = first.register_memory(read_target)
             descriptor = second.register_memory(destination).to_remote_buffer()
-            remote = first.deserialize_remote_buffer(descriptor.serialize())
+            remote = type(descriptor).deserialize(descriptor.serialize())
             part = remote.slice(16, 16)
-            part = first.deserialize_remote_buffer(part.serialize())
+            part = type(part).deserialize(part.serialize())
             self.assertEqual(part.serialize(), remote[16:32].serialize())
             self.assertEqual(part.serialize(), remote[-48:-32].serialize())
 

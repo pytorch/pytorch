@@ -9,7 +9,6 @@
 //
 #pragma once
 
-#include <ATen/TunableOpExecution.h>
 #include <ATen/cuda/tunable/Tunable.h>
 #include <ATen/cuda/tunable/StreamTimer.h>
 #include <ATen/cuda/Sleep.h>
@@ -57,9 +56,6 @@ class TunableOp {
       // params->Signature() and manager init for any caller that does not.
       if (!ctx->IsTunableOpEnabled()) {
         result = ResultEntry::Default();
-      }
-      else if (at::IsManagedTunableOp()) {
-        result = LookupServingTunableOpResult(Signature(), params->Signature());
       }
       else {
         auto& mgr = ctx->GetTuningResultsManager();

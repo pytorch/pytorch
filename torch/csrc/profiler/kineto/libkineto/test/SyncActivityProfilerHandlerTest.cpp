@@ -24,7 +24,7 @@ using namespace std::chrono;
 using namespace KINETO_NAMESPACE;
 
 TEST(SyncActivityProfilerHandler, Cancel) {
-  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
+  GenericActivityProfiler profiler(/*cpu only*/ true);
   SyncActivityProfilerHandler handler(profiler);
 
   // Cancel when inactive is a no-op
@@ -44,7 +44,7 @@ TEST(SyncActivityProfilerHandler, Cancel) {
 // A profiler with GPU support that counts the GPU hooks each trace calls.
 class GpuHookCounter : public GenericActivityProfiler {
  public:
-  GpuHookCounter() : GenericActivityProfiler(/*hasDeviceToTrace=*/true) {}
+  GpuHookCounter() : GenericActivityProfiler(/*cpuOnly=*/false) {}
 
   bool toggledOn() const {
     return toggleState_.load();

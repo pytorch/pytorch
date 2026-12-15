@@ -46,7 +46,6 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-sm90-cutlass-backend
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '9.0'
       test-matrix: |
         { include: [

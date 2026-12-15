@@ -88,6 +88,7 @@
   - .ci/docker/manywheel/**
   - .ci/flash-attention/**
   - .ci/libtorch/**
+  - .ci/magma/**
   - .ci/pytorch/binary_*
   - .ci/pytorch/check_binary.sh
   - .ci/pytorch/check_wheel_soabi.py
@@ -107,6 +108,7 @@
   - .github/workflows/_build-triton-wheel-linux.yml
   - .github/workflows/_upload-triton-wheel.yml
   - .github/workflows/build-almalinux-images.yml
+  - .github/workflows/build-magma-*
   - .github/workflows/build-manywheel-images*
   - .github/workflows/build-triton-wheel.yml
   - .github/workflows/create_release.yml
@@ -185,21 +187,6 @@
   - EasyCLA
   - Lint
   - pull
-
-- name: GreenLight config and policy
-  patterns:
-  - .github/greenlight/**
-  approved_by:
-  - jeanschmidt
-  - ezyang
-  - drisspg
-  - albanD
-  mandatory_checks_name:
-  - EasyCLA
-  - Lint
-  - pull
-  - greenlight-config-check / get-label-type
-  - greenlight-config-check / check
 
 - name: OSS CI / Runners
   patterns:
@@ -283,7 +270,6 @@
   - .ci/**
   - scripts/**
   - tools/**
-  - '-.github/greenlight/**'
   approved_by:
   - alband
   - huydhn
@@ -447,32 +433,14 @@
 - name: MPS
   patterns:
   - test/**
-  - torch/mps/**
-  - torch/backends/mps/**
-  - torch/csrc/mps/**
-  - torch/csrc/api/include/torch/mps.h
-  - torch/csrc/api/src/mps.cpp
   - torch/_inductor/codegen/mps.py
-  - torch/_inductor/codegen/mps_device_op_overrides.py
-  - torch/_inductor/codegen/cpp_wrapper_mps.py
-  - torch/_inductor/codegen/metal_flex_attention_template.py
-  - torch/_inductor/kernel/flex/flex_mps.py
   - torch/csrc/inductor/aoti_torch/generated/c_shim_mps.h
-  - torch/csrc/inductor/aoti_torch/shim_mps.*
-  - torch/csrc/inductor/aoti_torch/c/shim_mps.h
-  - torch/csrc/inductor/aoti_runner/model_container_runner_mps.*
-  - torch/csrc/inductor/aoti_include/mps.h
-  - torch/csrc/inductor/cpp_wrapper/mps.h
-  - torch/csrc/inductor/cpp_wrapper/device_internal/mps.h
   - torch/testing/_internal/common_*.py
   - torch/testing/_internal/opinfo/**
   - aten/src/ATen/native/native_functions.yaml
   - aten/src/ATen/mps/**
   - aten/src/ATen/native/mps/**
-  - aten/src/ATen/native/sparse/mps/**
-  - aten/src/ATen/test/mps_test_*
   - c10/metal/**
-  - cmake/Metal.cmake
   approved_by:
   - malfet
   - kurtamohler
@@ -932,7 +900,6 @@
 - name: Metamates
   patterns:
   - '*'
-  - '-.github/greenlight/**'
   approved_by:
   - aditvenk
   - aelavender
@@ -950,6 +917,7 @@
   - digantdesai
   - dolpm
   - drisspg
+  - dshi7
   - egienvalue
   - fegin
   - georgehong
@@ -964,6 +932,7 @@
   - jbschlosser
   - jdonald
   - jeanschmidt
+  - jerryzh168
   - jhou-jpg
   - joshuuuasu
   - kapilsh
@@ -981,6 +950,7 @@
   - nullplay
   - pdesupinski
   - pianpwk
+  - ryanzhang22
   - sanketpurandare
   - sanrise
   - scotts
@@ -1005,7 +975,6 @@
 - name: Greenlight Review Bot
   patterns:
   - '*'
-  - '-.github/greenlight/**'
   approved_by:
   - pytorchgreenlight
   mandatory_checks_name:
@@ -1016,7 +985,6 @@
 - name: Core Reviewers
   patterns:
   - '*'
-  - '-.github/greenlight/**'
   approved_by:
   - mruberry
   - lezcano

@@ -570,7 +570,7 @@ AOTITorchError aoti_torch_create_tensor_from_blob_v2(
           opaque_metadata,
           opaque_metadata_size));
     } else {
-      return aoti_torch_create_tensor_from_blob(
+      aoti_torch_create_tensor_from_blob(
           data,
           ndim,
           sizes_ptr,

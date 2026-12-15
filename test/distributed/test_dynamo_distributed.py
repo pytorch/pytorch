@@ -2931,13 +2931,11 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
         dist.destroy_process_group()
         super().tearDown()
 
-    def _assert_not_supported(self, fn, x, name, *, suggestion=None, note=None):
+    def _assert_not_supported(self, fn, x, name, *, suggestion=None):
         expected = f"torch.distributed.nn.functional.{name} is not supported under torch.compile."
         if suggestion:
-            expected += f" Use {suggestion} instead."
-        if note:
-            expected += f" Note: {note}"
-        with self.assertRaisesRegex(RuntimeError, re.escape(expected)):
+            expected = re.escape(expected + f" Use {suggestion} instead.")
+        with self.assertRaisesRegex(RuntimeError, expected):
             fn(x)
 
     def test_nn_functional_deprecated(self):
@@ -3045,11 +3043,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "reduce",
-            suggestion="torch.distributed.functional_collectives.reduce",
-            note=(
-                "dst is a group-local rank, op is renamed to reduceOp, reduceOp and "
-                "group are required, and non-dst ranks return zeros."
-            ),
+            suggestion="torch.distributed.functional_collectives.all_reduce",
         )
 
     def test_nn_functional_gather_unsupported(self):
@@ -3063,11 +3057,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "gather",
-            suggestion="torch.distributed.functional_collectives.gather_single",
-            note=(
-                "dst is a group-local rank, group is required, and the output is a "
-                "single tensor concatenated along dim 0."
-            ),
+            suggestion="torch.distributed.functional_collectives.all_gather_single",
         )
 
     def test_nn_functional_scatter_unsupported(self):
@@ -3081,11 +3071,7 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "scatter",
-            suggestion="torch.distributed.functional_collectives.scatter_single",
-            note=(
-                "src is a group-local rank, group is required, and every rank passes "
-                "a same-shape tensor split along dim 0."
-            ),
+            suggestion="torch.distributed.functional_collectives.all_to_all_single",
         )
 
     def test_nn_functional_all_to_all_unsupported(self):

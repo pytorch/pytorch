@@ -32,7 +32,7 @@ class ConfigLoader;
 
 class ActivityProfilerProxy : public ActivityProfilerInterface {
  public:
-  ActivityProfilerProxy(bool hasDeviceToTrace, ConfigLoader& configLoader);
+  ActivityProfilerProxy(bool cpuOnly, ConfigLoader& configLoader);
   ~ActivityProfilerProxy() override;
   ActivityProfilerProxy(const ActivityProfilerProxy&) = delete;
   ActivityProfilerProxy& operator=(const ActivityProfilerProxy&) = delete;
@@ -87,7 +87,7 @@ class ActivityProfilerProxy : public ActivityProfilerInterface {
       const std::string& group_profile_id = "") override;
 
  private:
-  bool hasDeviceToTrace_{false};
+  bool cpuOnly_{true};
   ConfigLoader& configLoader_;
   ActivityProfilerController* controller_{nullptr};
 };

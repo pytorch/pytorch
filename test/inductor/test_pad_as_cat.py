@@ -6,9 +6,7 @@ from torch._dynamo.utils import counters
 from torch._inductor import metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import HardwareClassification
-from torch.testing._internal.inductor_utils import requires_triton
+from torch.testing._internal.inductor_utils import GPU_TYPE, requires_gpu
 
 
 # required so that metrics.num_bytes_accessed is populated
@@ -16,11 +14,9 @@ torch._logging.set_logs(inductor_metrics=True)
 
 
 class TestCatMultiConsumer(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
     @torch._inductor.config.patch(fx_graph_cache=False)
-    @requires_triton()
-    def test_other_cat_input_is_not_external_consumer(self, device):
+    @requires_gpu()
+    def test_other_cat_input_is_not_external_consumer(self):
         """A use feeding another input of the same cat is internal."""
 
         def fn(x):
@@ -28,7 +24,7 @@ class TestCatMultiConsumer(TestCase):
             concatenated = torch.cat((rotated, -rotated), dim=-1)
             return torch.argmax(concatenated, dim=-1)
 
-        x = torch.randn(128, 64, device=device)
+        x = torch.randn(128, 64, device=GPU_TYPE)
         compiled = torch.compile(fn)
         result, (code,) = run_and_get_code(compiled, x)
 
@@ -36,8 +32,8 @@ class TestCatMultiConsumer(TestCase):
         self.assertNotIn("reinterpret_tensor(", code)
 
     @torch._inductor.config.patch(fx_graph_cache=False)
-    @requires_triton()
-    def test_external_consumer_still_uses_concat_kernel(self, device):
+    @requires_gpu()
+    def test_external_consumer_still_uses_concat_kernel(self):
         """A consumer outside the cat inputs remains a multi-consumer."""
 
         def fn(x):
@@ -45,7 +41,7 @@ class TestCatMultiConsumer(TestCase):
             concatenated = torch.cat((rotated, -rotated), dim=-1)
             return torch.argmax(concatenated, dim=-1), torch.cos(rotated)
 
-        x = torch.randn(128, 64, device=device)
+        x = torch.randn(128, 64, device=GPU_TYPE)
         compiled = torch.compile(fn)
         result, (code,) = run_and_get_code(compiled, x)
         ref = fn(x)
@@ -55,16 +51,16 @@ class TestCatMultiConsumer(TestCase):
         self.assertIn("reinterpret_tensor(", code)
 
     @torch._inductor.config.patch(fx_graph_cache=False)
-    @requires_triton()
-    def test_cat_to_fp16(self, device):
+    @requires_gpu()
+    def test_cat_to_fp16(self):
         """Multi-consumer cat avoids duplicate computation."""
 
         def fn(x):
-            z = torch.cat([x, torch.zeros([6, 768], device=device)], dim=0)
+            z = torch.cat([x, torch.zeros([6, 768], device=GPU_TYPE)], dim=0)
             y = x.to(torch.float16)
             return z, y
 
-        x = torch.randn(1024, 768, device=device)
+        x = torch.randn(1024, 768, device=GPU_TYPE)
         compiled = torch.compile(fn)
         metrics.reset()
         result = compiled(x)
@@ -89,14 +85,14 @@ class TestCatMultiConsumer(TestCase):
         )
 
     @torch._inductor.config.patch(fx_graph_cache=False)
-    @requires_triton()
-    def test_single_consumer_cat_unchanged(self, device):
+    @requires_gpu()
+    def test_single_consumer_cat_unchanged(self):
         """Single-consumer cat unchanged."""
 
         def fn(x):
-            return torch.cat([x, torch.zeros([6, 768], device=device)], dim=0)
+            return torch.cat([x, torch.zeros([6, 768], device=GPU_TYPE)], dim=0)
 
-        x = torch.randn(1024, 768, device=device)
+        x = torch.randn(1024, 768, device=GPU_TYPE)
         compiled = torch.compile(fn)
         metrics.reset()
         result = compiled(x)
@@ -117,10 +113,8 @@ class TestCatMultiConsumer(TestCase):
 
 
 class TestPadAsCat(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @requires_triton()
-    def test_mul_pad_addmm(self, device):
+    @requires_gpu()
+    def test_mul_pad_addmm(self):
         """Multi-consumer F.pad uses ConcatKernel zero-copy."""
         counters.clear()
 
@@ -130,10 +124,10 @@ class TestPadAsCat(TestCase):
             mm_result = torch.addmm(bias, mul_result, weight)
             return padded, mm_result
 
-        x = torch.randn(128, 2880, device=device, dtype=torch.bfloat16)
-        scale = torch.randn(128, 2880, device=device, dtype=torch.bfloat16)
-        bias = torch.randn(1024, device=device, dtype=torch.bfloat16)
-        weight = torch.randn(2880, 1024, device=device, dtype=torch.bfloat16)
+        x = torch.randn(128, 2880, device=GPU_TYPE, dtype=torch.bfloat16)
+        scale = torch.randn(128, 2880, device=GPU_TYPE, dtype=torch.bfloat16)
+        bias = torch.randn(1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        weight = torch.randn(2880, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
 
         compiled = torch.compile(fn)
         result, (code,) = run_and_get_code(compiled, x, scale, bias, weight)
@@ -144,16 +138,16 @@ class TestPadAsCat(TestCase):
         self.assertIn("reinterpret_tensor", code)
         self.assertGreater(counters["inductor"]["pad_rewritten_as_cat"], 0)
 
-    @requires_triton()
-    def test_single_consumer_pad(self, device):
+    @requires_gpu()
+    def test_single_consumer_pad(self):
         """Single-consumer F.pad is decomposed into cat, which fuses via pointwise_cat."""
         counters.clear()
 
         def fn(x, scale):
             return torch.nn.functional.pad(x * scale, [0, 192])
 
-        x = torch.randn(128, 2880, device=device)
-        scale = torch.randn(128, 2880, device=device)
+        x = torch.randn(128, 2880, device=GPU_TYPE)
+        scale = torch.randn(128, 2880, device=GPU_TYPE)
 
         compiled = torch.compile(fn)
         result = compiled(x, scale)
@@ -161,22 +155,6 @@ class TestPadAsCat(TestCase):
 
         self.assertEqual(result, ref)
         self.assertGreater(counters["inductor"]["pad_rewritten_as_cat"], 0)
-
-
-instantiate_device_type_tests(
-    TestCatMultiConsumer,
-    globals(),
-    except_for="cpu",
-    allow_mps=True,
-    allow_xpu=True,
-)
-instantiate_device_type_tests(
-    TestPadAsCat,
-    globals(),
-    except_for="cpu",
-    allow_mps=True,
-    allow_xpu=True,
-)
 
 
 if __name__ == "__main__":
