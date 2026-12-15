@@ -59,7 +59,7 @@ def manual_seed(seed) -> torch._C.Generator:
     .. seealso::
         For a stateless, JAX-style PRNG API (explicit ``key``, ``split``,
         ``fold_in``) that does not touch global generator state, see the
-        experimental :mod:`torch.func._random` module.
+        :mod:`torch.func.random` module.
     """
     return _manual_seed_impl(seed)
 
