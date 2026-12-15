@@ -133,6 +133,12 @@ static void set_current_isolate_recompiles_id(int64_t id) {
   set_isolate_recompiles_id_raw(&isolate_recompiles_key, id);
 }
 
+static bool eval_frame_shim_installed(PyThreadState* tstate);
+
+static PyObject* eval_frame_shim_installed_py(PyObject* dummy, PyObject* args) {
+  return PyBool_FromLong(eval_frame_shim_installed(PyThreadState_GET()));
+}
+
 static PyObject* get_eval_frame_isolate_recompiles_id_py(
     PyObject* dummy,
     PyObject* args) {
@@ -304,6 +310,11 @@ static void enable_eval_frame_shim(PyThreadState* tstate) {
     _PyInterpreterState_SetEvalFrameFunc(
         tstate->interp, &dynamo_custom_eval_frame_shim);
   }
+}
+
+static bool eval_frame_shim_installed(PyThreadState* tstate) {
+  return _PyInterpreterState_GetEvalFrameFunc(tstate->interp) ==
+      &dynamo_custom_eval_frame_shim;
 }
 
 static void enable_eval_frame_default(PyThreadState* tstate) {
@@ -553,6 +564,9 @@ static PyObject* dynamo__custom_eval_frame_shim(
 
 static void enable_eval_frame_shim(PyThreadState* tstate) {}
 static void enable_eval_frame_default(PyThreadState* tstate) {}
+static bool eval_frame_shim_installed(PyThreadState* tstate) {
+  return false;
+}
 PyObject* dynamo_eval_custom_code(
     PyThreadState* tstate,
     THP_EVAL_API_FRAME_OBJECT* frame,
@@ -622,9 +636,17 @@ static PyObject* decrement_working_threads(
   if (state != NULL) {
     if (state->active_dynamo_threads > 0) {
       state->active_dynamo_threads = state->active_dynamo_threads - 1;
+#ifdef Py_GIL_DISABLED
+      // Swapping the interpreter's eval frame function stops the world on
+      // free-threaded builds, so every torch._dynamo.disable() on the last
+      // active thread would pause all threads. Keep the shim: it defers to
+      // the default evaluator while a thread's callback is None.
+      (void)tstate;
+#else
       if (state->active_dynamo_threads == 0) {
         enable_eval_frame_default(tstate);
       }
+#endif
     }
   }
 
@@ -838,6 +860,7 @@ static PyMethodDef _methods[] = {
      NULL},
     {"set_eval_frame_isolate_recompiles_id", set_eval_frame_isolate_recompiles_id_py, METH_O, NULL},
     {"get_eval_frame_isolate_recompiles_id", get_eval_frame_isolate_recompiles_id_py, METH_NOARGS, NULL},
+    {"_eval_frame_shim_installed", eval_frame_shim_installed_py, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef _module = {
