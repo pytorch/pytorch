@@ -95,8 +95,18 @@ class MinifierTestBase(torch._dynamo.test_case.TestCase):
                     "compile_threads": 1,
                     # https://github.com/pytorch/pytorch/issues/100378
                     "cpp.vec_isa_ok": False,
+                    # The minifier compares the compiled graph against the
+                    # original, and must always see a freshly compiled graph.
+                    # A graph served from the FX graph cache can't be deep
+                    # copied after its kernels were launched, and the minifier
+                    # then skips it, so results would depend on what ran
+                    # before in the same cache directory.
+                    "fx_graph_cache": False,
                 }
             )
+        )
+        cls._exit_stack.enter_context(  # type: ignore[attr-defined]
+            torch._functorch.config.patch(enable_autograd_cache=False)
         )
 
     @classmethod
