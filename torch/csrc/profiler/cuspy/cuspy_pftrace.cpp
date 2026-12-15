@@ -9,10 +9,12 @@
 
 #include <perfetto.h>
 
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -152,6 +154,7 @@ void emitJsonExtraData(
 }
 } // namespace
 
+// NOLINTNEXTLINE(misc-use-internal-linkage): called from cuspy_python.cpp.
 std::string cuspyEncodePftrace(
     int64_t base_ns,
     const std::vector<PftraceTrack>& tracks,
@@ -383,6 +386,16 @@ std::string cuspyEncodePftrace(
   }
 
   // GPU Render Stages: one packet per GPU op, on its (gpu_id, hw_queue) lane.
+  const int64_t* memcpy_bytes = nullptr;
+  if (stages.memcpy_count) {
+    for (const auto& e : stages.extra) {
+      if (e.key == "bytes") {
+        memcpy_bytes = e.vals;
+        break;
+      }
+    }
+  }
+  fmt::memory_buffer bw_buf;
   for (size_t i = 0; i < stages.n; ++i) {
     auto* pkt = trace->add_packet();
     pkt->set_timestamp(static_cast<uint64_t>(stages.ts[i]));
@@ -480,6 +493,27 @@ std::string cuspyEncodePftrace(
         }
       } else {
         ed->set_value(std::to_string(value));
+      }
+    }
+    if (memcpy_bytes && i >= stages.memcpy_offset &&
+        i - stages.memcpy_offset < stages.memcpy_count) {
+      if (memcpy_bytes[i] == 0) {
+        auto* ed = gse->add_extra_data();
+        ed->set_name("bytes");
+        ed->set_value("0");
+      }
+      if (stages.dur[i] > 0) {
+        auto* ed = gse->add_extra_data();
+        ed->set_name("memory bandwidth (GB/s)");
+        if (memcpy_bytes[i] == 0) {
+          ed->set_value("0.0");
+        } else {
+          const auto bandwidth = static_cast<double>(memcpy_bytes[i]) /
+              static_cast<double>(stages.dur[i]);
+          bw_buf.clear();
+          fmt::format_to(std::back_inserter(bw_buf), "{}", bandwidth);
+          ed->set_value(bw_buf.data(), bw_buf.size());
+        }
       }
     }
   }

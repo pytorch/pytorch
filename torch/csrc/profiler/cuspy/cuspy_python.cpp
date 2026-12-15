@@ -454,6 +454,7 @@ void initCuspyBindings(py::module& m) {
         //                   descriptor spread as extra_data)
         //   enum_extra   = [(key, row_offset, int64_col, value_names), ...]
         //                   (r[8], mapped values with raw integer fallback)
+        //   memcpy_rows  = (row_offset, count) (r[9], rows with recorded bytes)
         std::vector<PftraceGpuSpec> spec_vec;
         std::vector<PftraceGfxContext> ctx_vec;
         PftraceRenderStages stages{};
@@ -594,6 +595,24 @@ void initCuspyBindings(py::module& m) {
                 keepalive.push_back(std::move(vals));
                 stages.enum_extra.push_back(std::move(extra));
               }
+            }
+            if (py::len(r) > 9 && !r[9].is_none()) {
+              auto rows = r[9].cast<py::tuple>();
+              TORCH_CHECK_VALUE(
+                  py::len(rows) == 2,
+                  "memory-copy row range must be a 2-tuple of (offset, count)");
+              const auto offset = rows[0].cast<int64_t>();
+              const auto n = rows[1].cast<int64_t>();
+              TORCH_CHECK_VALUE(
+                  offset >= 0 && n >= 0,
+                  "memory-copy row range must be nonnegative");
+              const auto first = static_cast<size_t>(offset);
+              const auto count = static_cast<size_t>(n);
+              TORCH_CHECK_VALUE(
+                  first <= stages.n && count <= stages.n - first,
+                  "memory-copy row range exceeds the render-stage rows");
+              stages.memcpy_offset = first;
+              stages.memcpy_count = count;
             }
           }
         }
