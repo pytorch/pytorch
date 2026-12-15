@@ -67,6 +67,11 @@ def set_printoptions(
         tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
 
     """
+    if precision is not None and precision < 0:
+        raise ValueError("precision must be non-negative")
+    if edgeitems is not None and edgeitems < 0:
+        raise ValueError("edgeitems must be non-negative")
+
     if profile is not None:
         if profile == "default":
             PRINT_OPTS.precision = 4

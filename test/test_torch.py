@@ -10400,6 +10400,26 @@ class TestTorch(TestCase):
                 with open(fname, "rb") as f:
                     self.assertEqual(list(f.read()), expected)
 
+    @parametrize("option", ("precision", "edgeitems"))
+    @parametrize("profile", (None, "default", "short", "full"))
+    def test_printoptions_negative(self, option, profile):
+        with torch._tensor_str.printoptions(precision=2, edgeitems=1, threshold=5, sci_mode=True):
+            before = torch._tensor_str.get_printoptions()
+            kwargs = dict(profile=profile, threshold=10, linewidth=40, **{option: -1})
+            with self.assertRaisesRegex(ValueError, f"{option} must be non-negative"):
+                torch.set_printoptions(**kwargs)
+            self.assertEqual(torch._tensor_str.get_printoptions(), before)
+            with self.assertRaisesRegex(ValueError, f"{option} must be non-negative"):
+                with torch._tensor_str.printoptions(**kwargs):
+                    self.fail("Invalid print options should fail on entry")
+            self.assertEqual(torch._tensor_str.get_printoptions(), before)
+
+    def test_printoptions_zero(self):
+        with torch._tensor_str.printoptions(precision=0, edgeitems=0, threshold=5, sci_mode=False):
+            self.assertEqual(repr(torch.tensor([1.5])), "tensor([2], size=(1,))")
+            self.assertEqual(repr(torch.arange(10)), "tensor([...], size=(10,))")
+            self.assertIn("...", repr(torch.zeros(2, 10)))
+
     def test_print(self):
         default_type = torch.tensor([]).type()
         for t in torch._tensor_classes:
