@@ -5558,6 +5558,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertEqual(actual_grad, expected_grad)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_efficient_attention_vmap_attn_mask_only(self, device):
         """Exercise vmap when only the SDPA attention mask is batched."""
         vmap_batch, batch, num_heads, seq_len, head_dim = 8, 2, 2, 4, 32
