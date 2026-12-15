@@ -363,7 +363,8 @@ class TestProfilerAccelerator(TestCase):
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/78457")
     @skipXPUIf(
         True,
-        "Profiling XPU activities grows host RSS by ~0.5 MB per session. Refer TODO(issue)",
+        "Profiling XPU activities grows host RSS per session. "
+        "See https://github.com/intel/torch-xpu-ops/issues/5992",
     )
     def test_mem_leak(self, device):
         """Checks that there's no memory leak when using profiler with a device"""
