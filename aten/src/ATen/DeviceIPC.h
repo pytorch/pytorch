@@ -1,13 +1,13 @@
 #pragma once
 #include <c10/core/Allocator.h>
 #include <c10/core/Event.h>
+#include <c10/macros/Export.h>
 #include <c10/util/Logging.h>
-#include <torch/csrc/Export.h>
 #include <cstddef>
 
-namespace torch {
+namespace at {
 
-TORCH_PYTHON_API bool IPCCollect();
+TORCH_API bool IPCCollect();
 
 struct IPCReceivedData final {
   IPCReceivedData() = default;
@@ -44,9 +44,7 @@ struct IPCSentData final {
   }
 };
 
-TORCH_PYTHON_API at::DataPtr GetNewRefCountedSentData(
-    void* data,
-    at::Device device);
+TORCH_API at::DataPtr GetNewRefCountedSentData(void* data, at::Device device);
 
 namespace {
 
@@ -121,4 +119,4 @@ struct IPCRefCountersFile final {
 };
 
 } // namespace
-} // namespace torch
+} // namespace at
