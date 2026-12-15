@@ -144,7 +144,7 @@ def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
 
 
 def compile_llvm_ir_to_code_object(
-    llvm_ir_path: str, output_path: str, target_arch: str, check: bool = False
+    llvm_ir_path: str, output_path: str, target_arch: str
 ) -> bool:
     """
     Compile unbundled LLVM IR to a single-arch code object.
@@ -153,11 +153,12 @@ def compile_llvm_ir_to_code_object(
         llvm_ir_path: Path to .ll file
         output_path: Where to write .hsaco file
         target_arch: Target architecture (e.g., 'gfx90a')
-        check: Raise subprocess.CalledProcessError if clang fails, instead of
-            returning False
 
     Returns:
         True if successful
+
+    Raises:
+        subprocess.CalledProcessError: If clang fails
     """
     if not os.path.exists(llvm_ir_path):
         return False
@@ -185,18 +186,12 @@ def compile_llvm_ir_to_code_object(
         output_path,
     ]
 
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
 
-        if not os.path.exists(output_path):
-            return False
-
-        return True
-
-    except subprocess.CalledProcessError:
-        if check:
-            raise
+    if not os.path.exists(output_path):
         return False
+
+    return True
 
 
 def create_multiarch_bundle(code_objects: dict, output_bundle_path: str) -> bool:
@@ -300,7 +295,7 @@ def compile_multiarch_bundle_from_llvm_ir(
 
         # Compile with clang backend: LLVM IR → GPU machine code
         try:
-            if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch, check=True):
+            if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch):
                 code_objects[arch] = co_path
         except subprocess.CalledProcessError as e:
             # The IR verifier repeats its message for every use: keep each line once.
@@ -310,14 +305,18 @@ def compile_multiarch_bundle_from_llvm_ir(
 
     if not code_objects:
         if clang_errors:
-            log.error(
-                "Kernel %s could not be compiled for any target. %s",
-                kernel_name,
-                clang_errors[0],
+            raise RuntimeError(
+                f"Kernel {kernel_name} could not be compiled for any target. "
+                f"{clang_errors[0]}"
             )
         return False
 
-    if left_out := [arch for arch in target_archs if arch not in code_objects]:
+    # Step 2: Bundle all code objects together
+    # Uses clang-offload-bundler to create fat binary
+    success = create_multiarch_bundle(code_objects, output_bundle_path)
+
+    left_out = [arch for arch in target_archs if arch not in code_objects]
+    if success and left_out:
         log.debug("Kernel %s was not compiled for %s", kernel_name, ", ".join(left_out))
         torch._logging.warning_once(
             log,
@@ -327,10 +326,6 @@ def compile_multiarch_bundle_from_llvm_ir(
             "TORCH_LOGS=+torch._inductor.rocm_multiarch_utils for details.",
             ", ".join(left_out),
         )
-
-    # Step 2: Bundle all code objects together
-    # Uses clang-offload-bundler to create fat binary
-    success = create_multiarch_bundle(code_objects, output_bundle_path)
 
     # Step 3: Clean up temporary single-arch code objects
     # The bundle contains all the code, so intermediates are no longer needed
