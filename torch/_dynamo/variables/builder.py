@@ -746,7 +746,14 @@ def _dict_items_and_order(
                 apply_to_code=False,
             )
         if not is_constant_source(source):
-            install_guard(source.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
+            install_guard(
+                source.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH),
+                recompile_hint=(
+                    f"Dynamo captured the iteration order of `{source.name}`. Changing "
+                    "that order with `move_to_end()` or by adding/removing keys would "
+                    "make the compiled graph read values in a different sequence."
+                ),
+            )
     return snapshot, reordered
 
 
@@ -988,7 +995,17 @@ class VariableBuilder:
         if self.source != result.source:
             dup_guard = make_dupe_guard(self.source, result.source)
             if dup_guard is not None:
-                self.install_guards(dup_guard)
+                self.install_guards(
+                    dup_guard,
+                    recompile_hint=(
+                        f"Dynamo saw {self.source.name!r} and "
+                        f"{(result.source.name if result.source else 'another source')!r} "
+                        "resolve to the same object and used one tracked value for both. It "
+                        "guarded that those sources still resolve to the same object (`is`); "
+                        "otherwise a cached graph could use one object where both were expected, "
+                        "or replay a mutation on the wrong object."
+                    ),
+                )
             elif (
                 is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
@@ -1009,6 +1026,18 @@ class VariableBuilder:
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        f"Dynamo reused one tracked value for {self.source.name!r} and "
+                        f"{result.source.name!r} because both sources resolved to the same "
+                        "object while tracing. Dynamo cannot relate a local and a global "
+                        "source with one alias guard, so it pins each source to its "
+                        "compile-time object with ID_MATCH. If possible, keep both source "
+                        "expressions in the same scope (two locals or two globals) so "
+                        "Dynamo can use one relational alias guard instead. Rebinding or "
+                        "replacing either source with a different object forces a "
+                        "recompile; otherwise the cached graph could read or mutate the "
+                        "wrong object."
+                    ),
                 )
 
         if (
@@ -1044,13 +1073,17 @@ class VariableBuilder:
     def get_source(self) -> Source:
         return self.source
 
-    def install_guards(self, *guards: Callable[..., Any]) -> dict[str, Any] | None:
+    def install_guards(
+        self,
+        *guards: Callable[..., Any],
+        recompile_hint: str | None = None,
+    ) -> dict[str, Any] | None:
         source = self.get_source()
         try:
             tmp = [source.make_guard(guard) for guard in guards]
         except NotImplementedError:
             return None
-        install_guard(*tmp, skip=1)
+        install_guard(*tmp, skip=1, recompile_hint=recompile_hint)
         return {}
 
     @classmethod
@@ -1147,10 +1180,26 @@ class VariableBuilder:
         )
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
-        self.install_guards(GuardBuilder.TYPE_MATCH)
+        self.install_guards(
+            GuardBuilder.TYPE_MATCH,
+            recompile_hint=(
+                f"Dynamo traced {self.source.name!r} as a `mappingproxy` and "
+                "specialized its read-only mapping behavior. Replacing it with a "
+                "different type forces a recompile."
+            ),
+        )
         # This might be suboptimal compared to dict guards. But mappingproxy is
         # not very common, so its ok to guard on all keys.
-        self.install_guards(GuardBuilder.MAPPING_KEYS_CHECK)
+        self.install_guards(
+            GuardBuilder.MAPPING_KEYS_CHECK,
+            recompile_hint=(
+                f"Dynamo snapshots every MappingProxyType key and its order in "
+                f"{self.source.name!r}. This full-key guard may be overconservative "
+                "when the compiled code uses only some keys. Adding, removing, or "
+                "reordering any key forces a recompile. If this is too restrictive "
+                "for a real workload, please open a PyTorch issue."
+            ),
+        )
         all_const = all(ConstantVariable.is_literal(k) for k in value)
 
         if not all_const:
@@ -1289,7 +1338,15 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.ID_MATCH)
             return RecordFunctionVariable(value)
         if is_namedtuple(value):
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo unrolled {self.source.name!r} as the exact namedtuple "
+                    f"type/layout with {len(value)} fields. Passing a different "
+                    "namedtuple class or a different-length sequence forces a "
+                    "recompile."
+                ),
+            )
             output: list[VariableTracker] = [
                 LazyVariableTracker.create(
                     getattr(value, name),
@@ -1306,7 +1363,13 @@ class VariableBuilder:
             )
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different mapping type would change lookup and mutation behavior."
+                ),
+            )
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
             all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
 
@@ -1403,15 +1466,33 @@ class VariableBuilder:
                     ],
                 )
 
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo treats `{self.source.name}` as a `{type(value).__name__}`. "
+                    "Passing a different set type would change how items are ordered "
+                    "and looked up."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo captured `{self.source.name}` with {len(value)} items. A "
+                    "different number of items would map positions to different values."
+                ),
+            )
             set_var_cls = SetVariable
 
             if istype(value, OrderedSet):
                 # Guard on the internal dict of OrderedSet
                 internal_dict_source = AttrSource(self.source, "_dict")
                 install_guard(
-                    internal_dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH)
+                    internal_dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
+                    recompile_hint=(
+                        f"Dynamo captured the internal key order of `{self.source.name}`. "
+                        "Adding, removing, or reordering keys would change which items "
+                        "the compiled code sees."
+                    ),
                 )
                 self.tx.output.guard_on_key_order.add(internal_dict_source)
                 set_var_cls = OrderedSetVariable
@@ -2393,8 +2474,22 @@ class VariableBuilder:
                 tx=self.tx,
             )
         elif isinstance(value, dict):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different mapping type would change lookup and mutation behavior."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo snapshotted the full mapping layout of "
+                    f"{self.source.name!r} with {len(value)} keys. Adding or removing "
+                    "a key changes that snapshot and forces a recompile, even when "
+                    "this call only uses unrelated attributes."
+                ),
+            )
 
             # Guard on the key order
             self.tx.output.guard_on_key_order.add(self.source)
@@ -2437,8 +2532,22 @@ class VariableBuilder:
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
         elif isinstance(value, tuple):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different sequence type would change how items are indexed."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    "is part of the result shape; otherwise the full-layout guard "
+                    "may be overconservative. Changing the length forces a recompile."
+                ),
+            )
 
             # NB - Be careful in not triggering user code. Guards also work on
             # the underlying tuple data structure.
@@ -2458,8 +2567,22 @@ class VariableBuilder:
             )
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, list):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different sequence type would change how items are indexed."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    "is part of the result shape; otherwise the full-layout guard "
+                    "may be overconservative. Changing the length forces a recompile."
+                ),
+            )
 
             # NB - Be careful in not triggering user code. Guards also work on
             # the underlying list data structure.
@@ -2480,13 +2603,32 @@ class VariableBuilder:
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
         elif isinstance(value, collections.deque):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different sequence type would change how items are indexed."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"its {len(value)}-item layout. Changing the length forces a "
+                    "recompile, even when the compiled code uses only part of the "
+                    "deque."
+                ),
+            )
             # maxlen is baked into the DequeVariable as a constant, so guard on
             # it to recompile if a same-typed deque with a different maxlen
             # appears.
             install_guard(
-                AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH)
+                AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH),
+                recompile_hint=(
+                    f"Dynamo baked the maximum length of `{self.source.name}` into the "
+                    "compiled graph. A deque with a different `maxlen` would drop or "
+                    "admit different elements."
+                ),
             )
 
             output = [
@@ -2507,8 +2649,22 @@ class VariableBuilder:
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
         elif isinstance(value, (set, frozenset)):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different set type would change how items are ordered and looked up."
+                ),
+            )
+            self.install_guards(
+                GuardBuilder.SEQUENCE_LENGTH,
+                recompile_hint=(
+                    f"Dynamo snapshotted {self.source.name!r} as a {len(value)}-item "
+                    "set. Adding or removing any item changes that snapshot and "
+                    "forces a recompile, even when the compiled code uses only part "
+                    "of the set."
+                ),
+            )
 
             L = list(set_base_iter(value))
             output = [
@@ -2531,7 +2687,13 @@ class VariableBuilder:
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
         elif is_frozen_dataclass(value):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    "a different dataclass type would change which fields are read."
+                ),
+            )
             result = FrozenDataClassVariable(value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, dict_keys):
@@ -2544,7 +2706,14 @@ class VariableBuilder:
                 if not isinstance(dict_vt, ConstDictVariable):
                     raise AssertionError(f"Expected a dict, got {dict_vt}")
                 # Same key guards as ConstDictVariable.dict_keys installs.
-                install_guard(dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
+                install_guard(
+                    dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
+                    recompile_hint=(
+                        f"Dynamo captured the exact keys and their order in "
+                        f"`{self.source.name}`. Adding, removing, or reordering keys "
+                        "would change which values the compiled code reads."
+                    ),
+                )
                 self.tx.output.guard_on_key_order.add(dict_source)
                 return DictKeysVariable(dict_vt, source=self.source)
             else:
@@ -2645,7 +2814,16 @@ class VariableBuilder:
 
         # One can index a tensor with a list/tuple. Therefore, we need to
         # have a stricter match.
-        self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
+        self.install_guards(
+            GuardBuilder.SEQUENCE_LENGTH,
+            recompile_hint=(
+                f"Dynamo unrolled {self.source.name!r} positionally and captured its "
+                f"{len(value)}-item layout. For list/tuple tensor indexing, this "
+                "length is part of the result shape; for other uses, the "
+                "full-layout guard may be overconservative. Changing the length "
+                "forces a recompile."
+            ),
+        )
 
         # Tuples are immutable objects, so we should mark its items static. This
         # avoids wrapping of tuple items as symints. This helps for nn module
@@ -2769,7 +2947,12 @@ class VariableBuilder:
                 vt.realize()
         if isinstance(value, collections.deque):
             install_guard(
-                AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH)
+                AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH),
+                recompile_hint=(
+                    f"Dynamo baked the maximum length of `{self.source.name}` into the "
+                    "compiled graph. A deque with a different `maxlen` would drop or "
+                    "admit different elements."
+                ),
             )
             result = DequeVariable(
                 output,
@@ -2797,7 +2980,14 @@ class VariableBuilder:
         return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_list_reverseiterator(self, value: Any) -> VariableTracker:
-        self.install_guards(GuardBuilder.LIST_REVERSEITERATOR_LEN)
+        self.install_guards(
+            GuardBuilder.LIST_REVERSEITERATOR_LEN,
+            recompile_hint=(
+                f"Dynamo captured how many items `{self.source.name}` had left. Calling "
+                "`next()` or passing an iterator with a different remaining count would "
+                "change which items the compiled code sees."
+            ),
+        )
         length = list_reverseiterator_len(value)
         backing_list = list_reverseiterator_backing_list(value)
         backing_source = ListReverseIteratorBackingListSource(self.get_source())
@@ -2810,7 +3000,13 @@ class VariableBuilder:
         return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_range_iterator(self, value: range_iterator) -> VariableTracker:
-        self.install_guards(GuardBuilder.RANGE_ITERATOR_MATCH)
+        self.install_guards(
+            GuardBuilder.RANGE_ITERATOR_MATCH,
+            recompile_hint=(
+                f"Dynamo captured the exact `{self.source.name}` range iterator. A "
+                "different range would produce different items."
+            ),
+        )
         # Get all the values from the range iterator; no need to install guards
         # on items since `RANGE_ITERATOR_MATCH` guarantees the same items.
         items: list[VariableTracker] = [
@@ -2827,7 +3023,13 @@ class VariableBuilder:
         ):
             return self.wrap_user_defined(value)
 
-        self.install_guards(GuardBuilder.COUNT_ITERATOR_MATCH)
+        self.install_guards(
+            GuardBuilder.COUNT_ITERATOR_MATCH,
+            recompile_hint=(
+                f"Dynamo captured the starting value and step of `{self.source.name}`. "
+                "A different count iterator would produce different values."
+            ),
+        )
         result = CountIteratorVariable(
             ConstantVariable.create(current_item),
             ConstantVariable.create(step),
@@ -2842,7 +3044,14 @@ class VariableBuilder:
             )
             for k in ("start", "stop", "step")
         ]
-        self.install_guards(GuardBuilder.TYPE_MATCH)
+        self.install_guards(
+            GuardBuilder.TYPE_MATCH,
+            recompile_hint=(
+                f"Dynamo traced {self.source.name!r} as a "
+                f"{type(value).__name__!r}. Replacing it with a different type forces "
+                "a recompile."
+            ),
+        )
         if isinstance(value, slice):
             return SliceVariable(items, self.tx, source=self.source)
         else:
