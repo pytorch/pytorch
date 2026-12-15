@@ -116,7 +116,11 @@ void initModule(PyObject* module) {
     using c10::CachingAllocator::StatType;
     using c10::CachingDeviceAllocator::DeviceStats;
 
-    const auto stats = at::accelerator::getDeviceStats(device_index);
+    const auto stats = [&] {
+      // empty_cache() may hold the allocator lock while waiting for the device.
+      py::gil_scoped_release no_gil;
+      return at::accelerator::getDeviceStats(device_index);
+    }();
     const auto stat_to_dict = [](const Stat& stat) -> py::dict {
       py::dict dict;
       dict["current"] = stat.current;
@@ -159,13 +163,18 @@ void initModule(PyObject* module) {
   });
 
   m.def(
-      "_accelerator_resetAccumulatedStats", [](c10::DeviceIndex device_index) {
+      "_accelerator_resetAccumulatedStats",
+      [](c10::DeviceIndex device_index) {
         at::accelerator::resetAccumulatedStats(device_index);
-      });
+      },
+      py::call_guard<py::gil_scoped_release>());
 
-  m.def("_accelerator_resetPeakStats", [](c10::DeviceIndex device_index) {
-    at::accelerator::resetPeakStats(device_index);
-  });
+  m.def(
+      "_accelerator_resetPeakStats",
+      [](c10::DeviceIndex device_index) {
+        at::accelerator::resetPeakStats(device_index);
+      },
+      py::call_guard<py::gil_scoped_release>());
 
   m.def("_accelerator_getMemoryInfo", [](c10::DeviceIndex device_index) {
     const auto device_type = at::accelerator::getAccelerator(true).value();

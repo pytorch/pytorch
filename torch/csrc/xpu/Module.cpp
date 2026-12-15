@@ -224,8 +224,11 @@ static PyObject* THXPModule_memoryStats(PyObject* self, PyObject* arg) {
     return dict;
   };
 
-  const DeviceStats stats =
-      c10::xpu::XPUCachingAllocator::getDeviceStats(device_index);
+  const DeviceStats stats = [&] {
+    // empty_cache() may hold the allocator lock while waiting for the device.
+    pybind11::gil_scoped_release no_gil;
+    return c10::xpu::XPUCachingAllocator::getDeviceStats(device_index);
+  }();
 
   py::dict result;
   result["num_ooms"] = stats.num_ooms;
@@ -250,7 +253,10 @@ static PyObject* THXPModule_resetPeakMemoryStats(
   TORCH_CHECK(
       THPUtils_checkLong(arg), "invalid argument to reset_peak_memory_stats");
   const auto device_index = THPUtils_unpackDeviceIndex(arg);
-  c10::xpu::XPUCachingAllocator::resetPeakStats(device_index);
+  {
+    pybind11::gil_scoped_release no_gil;
+    c10::xpu::XPUCachingAllocator::resetPeakStats(device_index);
+  }
   END_HANDLE_TH_ERRORS
   Py_RETURN_NONE;
 }
@@ -263,7 +269,10 @@ static PyObject* THXPModule_resetAccumulatedMemoryStats(
       THPUtils_checkLong(arg),
       "invalid argument to reset_accumulated_memory_stats");
   const auto device_index = THPUtils_unpackDeviceIndex(arg);
-  c10::xpu::XPUCachingAllocator::resetAccumulatedStats(device_index);
+  {
+    pybind11::gil_scoped_release no_gil;
+    c10::xpu::XPUCachingAllocator::resetAccumulatedStats(device_index);
+  }
   END_HANDLE_TH_ERRORS
   Py_RETURN_NONE;
 }
