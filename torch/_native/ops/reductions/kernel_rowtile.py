@@ -116,7 +116,7 @@ _MULTIROW_MAX_DEPTH = 6
 
 class _ItreeArch(NamedTuple):
     split_stage_rows: int  # independent stage-1 batches staged per block
-    combine_rpb: int  # rows per block for the stage-2 combine
+    combine_rpb: int  # rows per block for the cp.async-staged stage-2 combine
     combine_group_bytes: int  # per iteration of its chain; 0 folds one link at a time
     stage_rows: bool  # stage the one-thread-per-row shape's block through smem
     # Most cp.async per lane and row; 0 disables combine staging.
