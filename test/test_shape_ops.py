@@ -858,53 +858,6 @@ class TestShapeOps(TestCase):
         with self.assertRaisesRegex(RuntimeError, "size is -1 but must be >= 0"):
             torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, -1, 1)
 
-    def test_repeat_negative_dims(self, device):
-        x = torch.ones(4, device=device)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "Trying to create tensor with negative dimension",
-        ):
-            x.repeat(-1)
-
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "Trying to create tensor with negative dimension",
-        ):
-            x.repeat(2**62, -1)
-
-    @expectedFailureMPS  # overflow check has not been implemented for MPS
-    def test_repeat_overflow_dims(self, device):
-        x = torch.ones(4, device=device)
-        with self.assertRaisesRegex(RuntimeError, "overflows for input size"):
-            x.repeat(2**62)
-        with self.assertRaisesRegex(RuntimeError, "has too many elements"):
-            torch.ones(1, device=device).repeat(2**32, 2**32)
-
-        # original issue #106124 reported code snippet
-        erb_indices = [2] * 13 + [
-            5,
-            5,
-            7,
-            7,
-            8,
-            10,
-            12,
-            13,
-            15,
-            18,
-            20,
-            24,
-            28,
-            31,
-            37,
-            42,
-            50,
-            56,
-            67,
-        ]
-        with self.assertRaisesRegex(RuntimeError, "has too many elements"):
-            torch.tensor(erb_indices, device=device).reciprocal().repeat(erb_indices)
-
 
 class TestShapeOpsCPUOnly(TestCase):
     hw_classification = HardwareClassification.CPU

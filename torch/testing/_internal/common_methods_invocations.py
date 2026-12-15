@@ -6248,6 +6248,49 @@ def sample_repeat_tile(op_info, device, dtype, requires_grad, **kwargs):
     for arg in (make_arg((3, 4)).t(), make_arg((7, 9))[1::2, 2::2], make_arg((1, 4)).as_strided((1, 4), (2**32, 1))):
         yield SampleInput(arg.detach().requires_grad_(requires_grad), (2, 3))
 
+def sample_repeat_error(op_info, device, **kwargs):
+    make_arg = partial(make_tensor, device=device, dtype=torch.int)
+
+    for rep_dim, exc_regex in (
+        ((2**62, ), "overflows for input size"),
+        ((2**32, 2**32), "has too many elements"),
+        ((-1, ), "Trying to create tensor with negative dimension"),
+        ((2**62, -1), "Trying to create tensor with negative dimension"),
+    ):
+        yield ErrorInput(
+            SampleInput(make_arg((4,)), rep_dim),
+            error_regex=exc_regex,
+            error_type=RuntimeError,
+        )
+
+    erb_indices = [2] * 13 + [
+        5,
+        5,
+        7,
+        7,
+        8,
+        10,
+        12,
+        13,
+        15,
+        18,
+        20,
+        24,
+        28,
+        31,
+        37,
+        42,
+        50,
+        56,
+        67,
+    ]
+    yield ErrorInput(
+        SampleInput(
+            torch.tensor(erb_indices, device=device, dtype=torch.int).reciprocal(),
+            error_regex="has too many elements",
+            error_type=RuntimeError,
+        )
+    )
 
 def sample_inputs_narrow_narrow_copy(op_info, device, dtype, requires_grad, *, is_narrow, **kwargs):
     shapes_and_args = (
@@ -21150,8 +21193,10 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                   supports_forward_ad=True,
                   supports_fwgrad_bwgrad=True,
                   sample_inputs_func=sample_repeat_tile,
+                  error_inputs_func=sample_repeat_error,
                   skips=(
                       DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
+                      DecorateInfo(unittest.expectedFailure, "TestCommon", "test_errors", device_type="mps"),   # overflow check has not been implemented
                   )),
     OpInfo('squeeze',
            ref=_squeeze_ref,
@@ -26474,6 +26519,7 @@ python_ref_db = [
         "_refs.repeat",
         torch_opinfo_name="repeat",
         validate_view_consistency=False,
+        error_inputs_func=None,
     ),
     PythonRefInfo(
         "_refs.reshape",

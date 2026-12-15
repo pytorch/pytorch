@@ -1886,13 +1886,10 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
       padded_size.end(), self.sizes().begin(), self.sizes().end());
   DimVector target_size(repeats.size());
   bool zero_tensor = false;
-  bool has_negative_repeat = false;
+  at::check_size_nonnegative(repeats);
   for (const auto idx : c10::irange(repeats.size())) {
     if (repeats[idx] == 0) {
       zero_tensor = true;
-    }
-    if (repeats[idx] < 0) {
-      has_negative_repeat = true;
     }
 
     int64_t dim_size;
@@ -1908,16 +1905,14 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     target_size[idx] = dim_size;
   }
 
-  if (!has_negative_repeat) {
-    uint64_t numel;
-    bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
-    TORCH_CHECK(
-        !overflowed &&
-            numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-        "repeat: the resulting output tensor (",
-        target_size,
-        ") has too many elements.");
-  }
+  uint64_t numel;
+  bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
+  TORCH_CHECK(
+      !overflowed &&
+          numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      "repeat: the resulting output tensor (",
+      target_size,
+      ") has too many elements.");
 
   Tensor xtensor = self.expand(padded_size);
 
