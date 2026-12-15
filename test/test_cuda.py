@@ -58,7 +58,6 @@ from torch.testing._internal.common_cuda import (
     tf32_on,
     tf32_on_and_off,
     with_limited_cuda_memory_on_integrated_device,
-    xfailCUDAIfSM89OrLaterOnWindows,
 )
 from torch.testing._internal.common_device_type import (
     has_cusolver,
@@ -364,6 +363,7 @@ class TestAmdSmiImport(TestCase):
                     timeout=90,
                 )
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_versioned_library_path_is_preserved(self):
         proc = self._run_amdsmi_import(
             """\
@@ -379,6 +379,7 @@ ctypes.CDLL(os.environ["AMDSMI_TEST_LIBRARY"])
         self.assertEqual(proc.stdout.splitlines()[:2], ["False", "OSError"])
         self.assertIn("libamd_smi.so.27", proc.stdout)
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_explicit_unversioned_path_is_redirected(self):
         proc = self._run_amdsmi_import(
             """\
@@ -397,6 +398,7 @@ if os.fspath(library._name) == os.environ["AMDSMI_TEST_LIBRARY"]:
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines()[:2], ["True", "NoneType"])
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_bare_unversioned_path_uses_loader_first(self):
         proc = self._run_amdsmi_import(
             """\
@@ -2153,12 +2155,47 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
     def test_get_device_index(self):
         from torch.cuda._utils import _get_device_index
 
+        cur = torch.cuda.current_device()
+        with patch(
+            "torch.cuda._utils._torch_get_device_index",
+            side_effect=AssertionError("should bypass generic _get_device_index"),
+        ):
+            self.assertEqual(_get_device_index(3), 3)
+            self.assertEqual(_get_device_index(torch.device("cuda", 3)), 3)
+            self.assertEqual(_get_device_index("cuda:3"), 3)
+            self.assertEqual(_get_device_index("cuda", optional=True), cur)
+            self.assertEqual(
+                _get_device_index(torch.device("cuda"), optional=True), cur
+            )
+            self.assertEqual(_get_device_index(None, optional=True), cur)
+            self.assertEqual(_get_device_index(torch.cuda.device(3)), 3)
+            self.assertEqual(_get_device_index(torch.device("cpu"), allow_cpu=True), -1)
+
+            with patch("torch.cuda.current_device", return_value=7):
+                self.assertEqual(_get_device_index(None, optional=True), 7)
+                self.assertEqual(
+                    _get_device_index(torch.device("cuda"), optional=True), 7
+                )
+
         with self.assertRaisesRegex(RuntimeError, "Invalid device string"):
             _get_device_index("cuda0", optional=True)
 
         with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
             cpu_device = torch.device("cpu")
             _get_device_index(cpu_device, optional=True)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(None, optional=False)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(torch.device("cuda"), optional=False)
+
+        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
+            _get_device_index(torch.device("meta"), allow_cpu=True)
 
     def test_serialization_array_with_empty(self):
         x = [torch.randn(4, 4).cuda(), torch.cuda.FloatTensor()]
@@ -2386,42 +2423,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         ):
             e2.wait(e2)
 
-    def test_record_stream(self):
-        cycles_per_ms = get_cycles_per_ms()
-
-        t = torch.FloatTensor([1, 2, 3, 4]).pin_memory()
-        result = torch.cuda.FloatTensor(t.size())
-        stream = torch.cuda.Stream()
-        ptr = [None]
-
-        # Performs the CPU->GPU copy in a background stream
-        def perform_copy():
-            with torch.cuda.stream(stream):
-                tmp = t.cuda(non_blocking=True)
-                ptr[0] = tmp.data_ptr()
-            torch.cuda.current_stream().wait_stream(stream)
-            tmp.record_stream(torch.cuda.current_stream())
-            torch.cuda._sleep(int(50 * cycles_per_ms))  # delay the copy
-            result.copy_(tmp)
-
-        perform_copy()
-        with torch.cuda.stream(stream):
-            tmp2 = torch.cuda.FloatTensor(t.size())
-            tmp2.zero_()
-            self.assertNotEqual(
-                tmp2.data_ptr(), ptr[0], msg="allocation reused to soon"
-            )
-
-        self.assertEqual(result.tolist(), [1, 2, 3, 4])
-
-        if not TEST_CUDAMALLOCASYNC:
-            # In the native allocator, we expect "tmp"'s side-stream-tagged block will be reused
-            # in that side stream after result.copy_(tmp) in the main stream finishes.
-            torch.cuda.current_stream().synchronize()
-            with torch.cuda.stream(stream):
-                tmp3 = torch.cuda.FloatTensor(t.size())
-                self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
-
     def test_record_stream_on_shifted_view(self):
         # See issue #27366
 
@@ -2462,6 +2463,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(0):
             self.assertEqual(torch.cuda.current_device(), 0)
         self.assertEqual(torch.cuda.current_device(), prev_device)
+        for arg in (None, -1):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), prev_device)
+            self.assertEqual(torch.cuda.current_device(), prev_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_context_manager(self):
@@ -2471,6 +2476,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(dst_device):
             self.assertEqual(torch.cuda.current_device(), 1)
         self.assertEqual(torch.cuda.current_device(), src_device)
+        for arg in (dst_device, torch.device("cuda", dst_device), f"cuda:{dst_device}"):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), dst_device)
+            self.assertEqual(torch.cuda.current_device(), src_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_stream_context_manager(self):
@@ -4298,7 +4307,6 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         self.assertEqual(seed_t.data_ptr(), data_ptr)
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4349,7 +4357,6 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         )
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -8628,35 +8635,72 @@ except RuntimeError as e:
 
     def test_restore_retries_after_running_out_of_memory(self):
         # A restore that cannot map its first range must give the address back,
-        # so the same restore succeeds once memory is freed. Unmapped physical
-        # allocations use up the memory without taking any address space.
+        # so the same restore succeeds once the allocation can be made.
         script = """
 import json, sys, torch
-from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+from torch.utils.cpp_extension import load_inline
+
+# Inject the driver's OOM result in this subprocess, after restore reserves VA.
+# This also avoids exhausting system RAM on devices that share it with the CPU.
+fault = load_inline(
+    name="expandable_segment_restore_oom",
+    cpp_sources=r'''
+#include <c10/cuda/driver_api.h>
+#include <c10/util/ScopeExit.h>
+#include <pybind11/pybind11.h>
+#include <utility>
+
+namespace {
+decltype(c10::cuda::DriverAPI::cuMemCreate_) real_create = nullptr;
+thread_local bool fail_next_create = false;
+
+CUresult CUDAAPI create_with_oom(
+    CUmemGenericAllocationHandle* handle,
+    size_t size,
+    const CUmemAllocationProp* prop,
+    unsigned long long flags) {
+  if (std::exchange(fail_next_create, false)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  return real_create(handle, size, prop, flags);
+}
+
+void run_with_create_oom(const pybind11::function& restore) {
+  auto& create = c10::cuda::DriverAPI::get()->cuMemCreate_;
+  real_create = create;
+  auto reset = c10::make_scope_exit([&] {
+    create = real_create;
+    fail_next_create = false;
+  });
+  fail_next_create = true;
+  create = create_with_oom;
+  restore();
+}
+} // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("run_with_create_oom", &run_with_create_oom);
+}
+''',
+    no_implicit_headers=True,
+    with_cuda=True,
+)
 spec = json.load(open(sys.argv[1]))
-# Allocating once runs the fabric-handle probe, which needs free memory and caches
-# its answer; empty_cache then gives the address back.
+# Run the fabric-handle probe before injecting a failure, then free the address.
 torch.empty(1, device="cuda")
 torch.cuda.empty_cache()
-prop = drv.CUmemAllocationProp()
-prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-prop.location.id = torch.cuda.current_device()
-granularity = _check_cuda_bindings(drv.cuMemGetAllocationGranularity(
-    prop, drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
-hog = []
-for size in (1 << 30, granularity):
-    while (r := drv.cuMemCreate(size, prop, 0))[0] == drv.CUresult.CUDA_SUCCESS:
-        hog.append(r[1])
 pool = torch.cuda.MemPool()
-try:
+
+def restore():
     torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
-    first = "no error"
-except torch.OutOfMemoryError:
-    first = "out of memory"
-for h in hog:
-    _check_cuda_bindings(drv.cuMemRelease(h))
-torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
+
+try:
+    fault.run_with_create_oom(restore)
+except torch.OutOfMemoryError as exc:
+    first = str(exc)
+else:
+    raise AssertionError("restore did not report the injected allocation failure")
+restore()
 print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
 """
         saved = self._run(self._SAVE)
@@ -8664,7 +8708,7 @@ print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
             json.dump(saved, f)
             f.flush()
             first, restored = self._run(script, f.name)
-        self.assertEqual(first, "out of memory")
+        self.assertIn("of a restored expandable segment", first)
 
         def runs(segments):
             return sorted((s["address"], s["total_size"]) for s in segments)

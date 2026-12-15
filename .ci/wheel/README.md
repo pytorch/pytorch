@@ -159,7 +159,7 @@ by their chosen tag.
   `windows/build_all.sh` when `DESIRED_PYTHONS` is set, `windows/build.sh`
   otherwise) and treats
   `.ci/pytorch/windows/` as its runtime workspace (`WIN_CI_DIR`): the Python
-  installs (`Python<minor>`), `tmp_bin/`, magma, libuv, and the shared `internal/*.bat`
+  installs (`Python<minor>`), `tmp_bin/`, libuv, and the shared `internal/*.bat`
   installers (`cuda_install`, `xpu_install`, `vc_install_helper`,
   `install_python`, ...) live there, as does the separate `arm64/` build
   path. These stay outside this tree because non-CD Windows CI shares them.
