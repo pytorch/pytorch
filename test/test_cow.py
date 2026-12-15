@@ -13,6 +13,7 @@ from torch.testing._internal.common_device_type import (
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    device_sleep,
     HardwareClassification,
     parametrize,
     requires_cuda_python_bindings,
@@ -39,14 +40,6 @@ def _has_graph_support(device):
     if dev_type == "xpu":
         return TEST_XPU
     return False
-
-
-def _device_sleep(device, cycles=10_000_000):
-    mod = torch.get_device_module(device)
-    if hasattr(mod, "_sleep"):
-        mod._sleep(cycles)
-    elif hasattr(mod, "sleep"):
-        mod.sleep(cycles)
 
 
 @contextlib.contextmanager
@@ -157,7 +150,7 @@ class TestCOWDevice(TestCase):
                 y = x._lazy_clone()
                 b.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 10_000_000)
+                    device_sleep(device, 10_000_000)
                     if pointer:
                         y.data_ptr()
                     else:
@@ -215,7 +208,7 @@ class TestCOWDevice(TestCase):
                 b.wait_stream(a)
                 c.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 10_000_000)
+                    device_sleep(device, 10_000_000)
                     out = x._lazy_clone() if lazy_read else x * 2
                 a.wait_stream(b)
                 del x
@@ -247,7 +240,7 @@ class TestCOWDevice(TestCase):
                     y = x._lazy_clone()
                 b.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 10_000_000)
+                    device_sleep(device, 10_000_000)
                     out = x * 2
                 if read_before_clone:
                     y = x._lazy_clone()
@@ -285,7 +278,7 @@ class TestCOWDevice(TestCase):
                 b.wait_stream(a)
                 c.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 10_000_000)
+                    device_sleep(device, 10_000_000)
                     if pointer:
                         x.data_ptr()
                     else:
@@ -322,7 +315,7 @@ class TestCOWDevice(TestCase):
                 for stream in [b, c, d]:
                     stream.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 20_000_000)
+                    device_sleep(device, 20_000_000)
                     first = x * 2
                     torch._C._cow_record_done(x)
                     torch._C._cow_record_done(alias)
@@ -392,9 +385,9 @@ class TestCOWDevice(TestCase):
                 y = x._lazy_clone()
                 b.wait_stream(a)
                 with mod.stream(b):
-                    _device_sleep(device, 10_000_000)
+                    device_sleep(device, 10_000_000)
                     ptr = y.data_ptr()
-                _device_sleep(device, 10_000_000)
+                device_sleep(device, 10_000_000)
                 out = y * 2
                 del y
                 with mod.stream(a if reuse_on_a else b):
