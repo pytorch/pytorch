@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import uuid
@@ -1103,6 +1104,93 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             }
         ):
             self.check_model(Model(self.device), example_inputs)
+
+    def test_cpp_gemm_template_runtime_folded_weight(self):
+        # The CPP GEMM template packs a constant weight at compile time, which
+        # must not happen to a weight that runtime constant folding computes.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPP GEMM template is CPU only")
+        from torch._inductor import select_algorithm
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
+            timings = benchmark(choices) if benchmark is not None else {}
+            return {
+                choice: timing * 1e6
+                if isinstance(choice, select_algorithm.ExternKernelCaller)
+                else timing
+                for choice, timing in timings.items()
+            }
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CPP,ATEN",
+                    "aot_inductor.use_runtime_constant_folding": True,
+                }
+            ),
+            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
+        ):
+            self.check_model(Model(self.device), example_inputs)
+
+    def test_const_graph_autotune_opt_in(self):
+        # The constant-folding graph runs once at model load, so by default
+        # it must not inherit the slow global tuning passes (max-autotune,
+        # combo-kernel benchmarking), while the main graph keeps them and
+        # default autotuning stays on for both. Setting
+        # `aot_inductor.autotune_const_graph` opts back into tuning it.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        tuning_seen = {}
+        orig_codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def spy(graph, *args, **kwargs):
+            tuning_seen["const" if graph.is_const_graph else "main"] = (
+                config.max_autotune,
+                config.combo_kernels_autotune,
+            )
+            return orig_codegen(graph, *args, **kwargs)
+
+        autotune_patch = {
+            "max_autotune": True,
+            "coordinate_descent_tuning": True,
+            "aot_inductor.use_runtime_constant_folding": True,
+        }
+        with patch.object(GraphLowering, "codegen_with_cpp_wrapper", spy):
+            with config.patch(autotune_patch):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (False, 0))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
+            tuning_seen.clear()
+            with config.patch(
+                {**autotune_patch, "aot_inductor.autotune_const_graph": True}
+            ):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (True, 1))
+            self.assertEqual(tuning_seen["main"], (True, 1))
 
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
@@ -6404,6 +6492,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         ):
             self.check_model(Model(), example_inputs)
 
+    def test_conv_channels_last_input_layout(self):
+        # torch.export disables cuDNN while tracing. The conv output layout
+        # Inductor plans must still match the channels_last output cuDNN
+        # returns at runtime, or batch_norm reads it as NCHW (#208994).
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires cuDNN")
+
+        class Model(torch.nn.Module):
+            def forward(self, x, w, bn_w, bn_b):
+                h = torch.nn.functional.conv2d(
+                    x.contiguous(memory_format=torch.channels_last), w
+                )
+                return torch.nn.functional.batch_norm(
+                    h, None, None, bn_w, bn_b, training=True
+                )
+
+        example_inputs = (
+            torch.randn(2, 2, 2, 2, device=self.device),
+            torch.randn(2, 2, 1, 1, device=self.device),
+            torch.randn(2, device=self.device),
+            torch.randn(2, device=self.device),
+        )
+        self.check_model(Model(), example_inputs)
+
     def test_zero_size_weight(self):
         class Model(torch.nn.Module):
             def __init__(self, channel, r=8):
@@ -11048,6 +11160,29 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 dynamic_shapes=dynamic_shapes,
             )
 
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
+
     def test__int_mm(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -11444,6 +11579,81 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         ):
             self.check_model(Model(), (x,))
         self.assertGreater(observed_calls, 0)
+
+    @skip_if_device(
+        lambda device: device != GPU_TYPE or device == "mps", "requires GPU"
+    )
+    @requires_gpu
+    @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
+    def test_triton_data_dependent_gather_autotune(self):
+        # A user-defined Triton kernel that uses tensor data as indices, with
+        # TRITON_DEBUG=1 turning an out-of-range offset into a device assert. On
+        # the generated inputs of compile-time autotuning, the stacked counts (more
+        # than max_pointwise_cat_inputs) share backing storage and the second
+        # cumsum reuses the first scan kernel, so the offsets can go negative.
+        # Until compile-time autotuning stops launching the kernel on them, run
+        # only with autotuning on the example inputs.
+        if config.triton.autotune_at_compile_time is not False:
+            raise unittest.SkipTest(
+                "compile-time autotuning launches the kernel on generated offsets"
+            )
+
+        @triton.jit
+        def gather_by_offset_kernel(
+            in_ptr,
+            offsets_ptr,
+            out_ptr,
+            n_elems,
+            in_numel,
+            BLOCK: "tl.constexpr",
+        ):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elems
+            off = tl.load(offsets_ptr + idx, mask=mask, other=0)
+            tl.device_assert((~mask) | ((off >= 0) & (off < in_numel)))
+            val = tl.load(in_ptr + off, mask=mask, other=0.0)
+            tl.store(out_ptr + idx, val, mask=mask)
+
+        n_groups = 9
+
+        class Model(torch.nn.Module):
+            def forward(self, dummy, base, *parts):
+                extra = torch.cumsum(dummy, 0)
+                counts = torch.stack(
+                    [t.new_zeros((), dtype=torch.int64) + t.numel() for t in parts]
+                )
+                starts = torch.cumsum(counts, 0) - counts
+                offsets = (base + extra[:, None] + starts[:, None]).reshape(-1)
+                flat = torch.cat(parts)
+                out = torch.empty(
+                    (offsets.numel(),), dtype=flat.dtype, device=flat.device
+                )
+                gather_by_offset_kernel[(1,)](
+                    flat, offsets, out, offsets.numel(), flat.numel(), BLOCK=32
+                )
+                return out
+
+        dummy = torch.zeros(n_groups, dtype=torch.int64, device=self.device)
+        base_a = torch.zeros((n_groups, 2), dtype=torch.int64, device=self.device)
+        base_b = torch.zeros((n_groups, 3), dtype=torch.int64, device=self.device)
+        parts_a = tuple(
+            torch.randn(3 + (i % 3), device=self.device) for i in range(n_groups)
+        )
+        parts_b = tuple(
+            torch.randn(5 + (i % 4), device=self.device) for i in range(n_groups)
+        )
+        part_dims = tuple({0: Dim(f"len_{i}", min=2, max=64)} for i in range(n_groups))
+        dynamic_shapes = {
+            "dummy": None,
+            "base": {1: Dim("cols", min=2, max=16)},
+            "parts": part_dims,
+        }
+        with config.patch({"max_autotune": True, "force_disable_caches": True}):
+            self.check_model_with_multiple_inputs(
+                Model(),
+                [(dummy, base_a, *parts_a), (dummy, base_b, *parts_b)],
+                dynamic_shapes=dynamic_shapes,
+            )
 
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
@@ -13571,6 +13781,75 @@ class AOTInductorTestABICompatibleCpu(TestCase):
     code_check_count = code_check_count
     allow_stack_allocation = False
     use_minimal_arrayref_interface = False
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows OpenMP DLL lifetime")
+    def test_windows_openmp_runtime_unload(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1,)
+
+        size = 65536
+        inputs = (torch.randn(size),)
+        exported = torch.export.export(Model(), inputs)
+        model_path = torch._inductor.aot_compile(
+            exported.module(),
+            inputs,
+            options={"cpp.threads": 2, "cpp.min_chunk_size": 4096},
+        )
+        source = textwrap.dedent(
+            """
+            import ctypes, gc, os, shutil, sys, tempfile
+            import torch
+
+            model_path, size = sys.argv[1], int(sys.argv[2])
+            torch.set_num_threads(2)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            results = []
+            for index in range(8):
+                x = torch.full((size,), float(index))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "model.dll")
+                    shutil.copyfile(model_path, path)
+                    assert kernel32.GetModuleHandleW(path) is None
+                    runner = torch._C._aoti.AOTIModelContainerRunnerCpu(path, 1)
+                    assert kernel32.GetModuleHandleW(path) is not None
+                    output = runner.run([x])[0]
+                    del runner
+                    gc.collect()
+                    assert kernel32.GetModuleHandleW(path) is None
+                    os.remove(path)
+                    results.append((output, x + 1))
+            for output, expected in results:
+                assert torch.equal(output, expected)
+            """
+        )
+        env = {**os.environ, "OMP_NUM_THREADS": "2", "OMP_DYNAMIC": "FALSE"}
+        env.pop("OMP_WAIT_POLICY", None)
+        env.pop("KMP_BLOCKTIME", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Child return code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
 
 
 copy_tests(
