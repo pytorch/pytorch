@@ -6437,11 +6437,14 @@ class GraphModule(torch.nn.Module):
         runtime_states = []
 
         def backend(gm, inputs):
+            from torch._guards import tracing, TracingContext
             from torch._subclasses.fake_tensor import FakeTensorMode
 
             depth = torch._C._functorch.get_dynamic_layer_stack_depth
             before = depth()
-            fake = FakeTensorMode().from_tensor(inputs[0])
+            mode = FakeTensorMode()
+            with tracing(TracingContext(mode)):
+                fake = mode.from_tensor(inputs[0])
             compile_states.append(
                 (
                     before,
@@ -6467,6 +6470,8 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(runtime_states, [True, False, True])
 
     def test_backend_can_enter_its_own_functionalize(self):
+        constants = []
+
         def backend(gm, inputs):
             def make_constant(t):
                 t.add_(1)
@@ -6474,12 +6479,13 @@ class GraphModule(torch.nn.Module):
 
             # A backend-local transform should receive an ordinary tensor.
             constant = torch.func.functionalize(make_constant)(torch.zeros(2))
-            self.assertEqual(constant, torch.ones(2))
+            constants.append(constant)
             return gm.forward
 
         compiled = torch.compile(torch.cos, backend=backend, fullgraph=True)
         x = torch.randn(4)
         self.assertEqual(torch.func.functionalize(compiled)(x), x.cos())
+        self.assertEqual(constants, [torch.ones(2)])
 
     def test_functionalize_backend_error_restores_layer(self):
         seen = []
@@ -6502,6 +6508,28 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(torch.func.functionalize(outer)(x), x + 1)
         self.assertEqual(seen, [0])
         self.assertFalse(torch._is_functional_tensor(torch.ones(())))
+
+    def test_backend_fake_input_preserves_nested_levels(self):
+        from torch._C._functorch import get_unwrapped, maybe_get_level
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch._subclasses.meta_utils import suspend_functorch_for_backend
+
+        def compile_input(x):
+            def backend(y):
+                # This transform reuses level 1 while x belongs to level 2.
+                fake = FakeTensorMode().from_tensor(x)
+                self.assertEqual(maybe_get_level(fake), maybe_get_level(x))
+                self.assertEqual(maybe_get_level(get_unwrapped(fake)), 1)
+                return y.cos()
+
+            with suspend_functorch_for_backend([x]):
+                y = torch.randn(4)
+                self.assertEqual(torch.func.functionalize(backend)(y), y.cos())
+            return x.sin()
+
+        x = torch.randn(3, 4)
+        transformed = torch.vmap(torch.func.functionalize(compile_input))
+        self.assertEqual(transformed(x), x.sin())
 
     def test_vmap_call_torch_compile_fn(self):
         def wrapped_fn(x):

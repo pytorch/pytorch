@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 
     import sympy
 
-    from torch._C._functorch import DynamicLayer
     from torch._dynamo._guard_check_specs import GuardCheckSpec
     from torch._dynamo.backends.distributed import DDPOptimizerContext
     from torch._dynamo.codegen import PyCodegen
@@ -1239,7 +1238,6 @@ class TracingContext:
         self.force_unspec_int_unbacked_size_like = False
         # See note [Tensor Fakification and Symbol Caching]
         self.tensor_to_context = WeakTensorKeyDictionary()
-        self.backend_functorch_layers: list[DynamicLayer] | None = None
 
         # If this true, Aot Autograd will return output Fake Tensors with appropriate
         # meta on the first invocation
