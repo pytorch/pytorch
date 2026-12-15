@@ -1591,10 +1591,6 @@ class TestUnbackedSymints(InductorTestCase):
         _ = djvp.decomposition_table
         for mod, inp in [
             (
-                torch.nn.BatchNorm2d(8, device=device),
-                (torch.randn(2, 8, 4, 4, device=device),),
-            ),
-            (
                 torch.nn.L1Loss(),
                 (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
             ),
@@ -1710,14 +1706,25 @@ class TestUnbackedSymints(InductorTestCase):
         for bn in (f_bn, aten_bn):
             torch._dynamo.reset()
             xb = torch.randn(2, 16, 4, 4, device=device) + 1.0
-            rm = torch.zeros(16, device=device)
-            rv = torch.ones(16, device=device)
-            w = torch.ones(16, device=device)
-            bi = torch.zeros(16, device=device)
+            rm = torch.randn(16, device=device)
+            rv = torch.rand(16, device=device) + 0.5
+            w = torch.randn(16, device=device)
+            bi = torch.randn(16, device=device)
+            ref_rm, ref_rv = rm.clone(), rv.clone()
+            expected = bn(xb, ref_rm, ref_rv, w, bi)
             for t in (rm, rv, w, bi):
                 torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
-            out_bn = torch.compile(bn, fullgraph=True)(xb, rm, rv, w, bi)
-            self.assertEqual(out_bn.shape, (2, 16, 4, 4))
+            compiled_bn = torch.compile(bn, fullgraph=True)
+            self.assertEqual(compiled_bn(xb, rm, rv, w, bi), expected)
+            self.assertEqual(rm, ref_rm)
+            self.assertEqual(rv, ref_rv)
+
+            # Params whose size does not match the channel count fail at run time.
+            bad = [torch.ones(8, device=device) for _ in range(4)]
+            for t in bad:
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            with self.assertRaisesRegex(RuntimeError, r"u\d+ [<>]= 16|Eq\(u\d+, 16\)"):
+                compiled_bn(xb, *bad)
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
