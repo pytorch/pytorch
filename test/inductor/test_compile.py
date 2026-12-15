@@ -664,6 +664,49 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(asm, "current ptx")
         self.assertEqual(asm_type, "ptx")
 
+    def test_save_gpu_kernel_static_lds_zeroes_cached_shared_mem(self):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        shared = 135040
+        for device_type, asm, version, expected in [
+            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 10), 0),
+            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 9), shared),
+            ("cuda", {"cubin": b"cubin", "ptx": "ptx"}, (3, 10), shared),
+        ]:
+            with (
+                self.subTest(device_type=device_type, version=version),
+                mock.patch(
+                    "torch._inductor.runtime.triton_heuristics.get_triton_version",
+                    return_value=version,
+                ),
+                mock.patch(
+                    "torch._inductor.codecache.CudaKernelParamCache.set"
+                ) as cache_set,
+            ):
+                autotuner = object.__new__(CachingAutotuner)
+                autotuner.inductor_meta = {"kernel_name": "triton_kernel"}
+                autotuner.triton_meta = {}
+                autotuner.device_props = types.SimpleNamespace(
+                    type=device_type, cc="gfx90a" if device_type == "hip" else 100
+                )
+                binary = types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(
+                        name="kernel", num_warps=1, shared=shared
+                    ),
+                    asm=asm,
+                )
+                launcher = types.SimpleNamespace(
+                    bin=binary,
+                    config=types.SimpleNamespace(kwargs={}, num_warps=1, num_stages=1),
+                    def_args=[],
+                    call_args=[],
+                    global_scratch=None,
+                    profile_scratch=None,
+                )
+                autotuner.save_gpu_kernel("stream", launcher)
+                _, params, _, _, _, _ = cache_set.call_args.args
+                self.assertEqual(params["shared_mem"], expected)
+
     @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
     def test_cpp_compiler_search_splits_compiler_command(self):
         cpp_builder.cpp_compiler_search.cache_clear()
