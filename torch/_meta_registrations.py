@@ -43,7 +43,7 @@ from torch._prims_common.wrappers import (
     _safe_copy_out,
     out_wrapper,
 )
-from torch._refs import _broadcast_shapes, _maybe_broadcast
+from torch._refs import _broadcast_shapes, _check_to_dtype_rounded, _maybe_broadcast
 from torch.fx.experimental import _config as exp_config
 from torch.utils import _pytree as pytree
 from torch.utils._quantize_tensor_validation import (
@@ -201,6 +201,30 @@ def meta_take(self, index):
 @out_wrapper()
 def meta__standard_gamma(self, generator=None):
     return torch.empty_like(self)
+
+
+# The C++ meta kernel uses TensorIterator, which does not support symbolic
+# shapes.
+@register_meta(aten._to_dtype_rounded.default)
+def meta__to_dtype_rounded(self, dtype, round, *, memory_format=None):
+    _check_to_dtype_rounded(self, dtype, round)
+    return torch.empty_like(
+        self, dtype=dtype, memory_format=memory_format or torch.preserve_format
+    )
+
+
+@register_meta(aten._to_dtype_rounded.out)
+def meta__to_dtype_rounded_out(self, dtype, round, *, memory_format=None, out):
+    _check_to_dtype_rounded(self, dtype, round)
+    torch._check(
+        out.dtype == dtype,
+        lambda: f"_to_dtype_rounded: expected out to have dtype {dtype}, but got {out.dtype}",
+    )
+    # Like TensorIterator, give a resized out the stride order of self.
+    if _resize_output_check(out, self.shape):
+        out.resize_(self.shape)
+        out.as_strided_(self.shape, utils.compute_elementwise_output_strides(self))
+    return out
 
 
 @register_meta(
@@ -7726,6 +7750,7 @@ def meta_quantize_tensor(
         swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
         False,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -7758,7 +7783,13 @@ def meta_quantize_tensor_dual(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
     return infer_blockscaled_tma_outputs(
-        input, axes, False, True, True, quant_block_size=quant_block_size
+        input,
+        axes,
+        scaling_type_use_square_block_size,
+        True,
+        True,
+        quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -8944,6 +8975,21 @@ def meta_embedding_bag_dense_backward(
         torch._check(maximum_indices is not None)
     index_grad_weight = grad.new_empty((num_weights, grad.size(1)))
     return index_grad_weight
+
+
+@register_meta([aten._ctc_loss_backward.default, aten._ctc_loss_backward.Tensor])
+def meta_ctc_loss_backward(
+    grad,
+    log_probs,
+    targets,
+    input_lengths,
+    target_lengths,
+    neg_log_likelihood,
+    log_alpha,
+    blank,
+    zero_infinity=False,
+):
+    return torch.empty_like(log_probs, memory_format=torch.contiguous_format)
 
 
 @register_meta(aten._embedding_bag_per_sample_weights_backward)
