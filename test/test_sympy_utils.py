@@ -1021,11 +1021,15 @@ class TestSympySolve(TestCase):
     @parametrize_relational_types(sympy.Eq, sympy.Ne)
     def test_multiplication_division(self, op):
         a, b, c = self._create_integer_symbols()
+        pos = sympy.Symbol("pos", integer=True, positive=True)
 
         cases = [
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
-            (op(a * b, c), c / b),
+            (op(a * pos, c), c / pos),
+            # 'b' and 'c' may both be zero, and then any 'a' satisfies it.
+            (op(a * b, c), None),
+            (op(a * b + b, 0), None),
         ]
 
         self._test_cases(cases, a, op)

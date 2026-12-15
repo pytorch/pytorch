@@ -1217,6 +1217,15 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 self.assertTrue(statically_known_true(i0 >= 4))
                 self.assertTrue(statically_known_true(i0 > 3))
 
+    def test_guard_zero_product_does_not_refine_range(self):
+        shape_env = ShapeEnv()
+        s0 = create_symint(shape_env, 3, duck=False)
+        s1 = create_symint(shape_env, 4, duck=False)
+        a = (s0 - 3) // 2
+        # True because 'a' is zero, whatever 's1' is.
+        self.assertTrue(bool(a * ((s1 - 3) // 2) + a == 0))
+        self.assertFalse(statically_known_true(s1 < 3))
+
     def test_mul_int_oo_nan(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 5, duck=False)

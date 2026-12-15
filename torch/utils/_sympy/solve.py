@@ -120,8 +120,11 @@ def _try_isolate_lhs(
         # If we can't tell whether 'other' is negative or positive, we do nothing.
         # That is because we don't know whether we have mirror the operation or not.
         # We also divide only when we know 'rhs' is not zero.
+        # For Eq and Ne, 'other' must be non-zero too, or 'thing' wouldn't affect
+        # the relation. For Eq, a non-zero 'rhs' implies a non-zero 'other'.
         if not (isinstance(e, INEQUALITY_TYPES) and other.is_negative is None) and not (
-            not isinstance(e, INEQUALITY_TYPES) and rhs.is_zero
+            not isinstance(e, INEQUALITY_TYPES)
+            and (rhs.is_zero or (rhs.is_zero is None and other.is_zero is not False))
         ):
             # Divide both sides by 'other'.
             lhs = lhs / other
