@@ -2037,6 +2037,9 @@ def parse_args():
     if "--" in extra:
         extra.remove("--")
     args.additional_args = extra
+    # Overrides an explicit --upload-artifacts-while-running for the whole runner
+    if os.environ.get("PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING") == "1":
+        args.upload_artifacts_while_running = False
     return args
 
 
@@ -2294,9 +2297,7 @@ def get_selected_tests(options) -> list[str]:
                     "test_ops",
                     # Output mismatch errors and long running tests
                     "test_linalg",
-                    "test_matmul_cuda",
                     "functorch/test_ops",
-                    "test_scaled_matmul_cuda",
                 ]
             )
 
