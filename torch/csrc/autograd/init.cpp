@@ -419,6 +419,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("experimental_event_tree", &ProfilerResult::event_tree)
 #ifdef USE_KINETO
       .def("save", &ProfilerResult::save)
+      .def("save_perfetto", &ProfilerResult::savePerfetto)
       .def(
           "trace_activities",
           [](py::object self) {
@@ -452,20 +453,21 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       "_disable_profiler",
       disableProfiler,
       py::call_guard<py::gil_scoped_release>());
+  // Wrapped so that TORCH_WARN from preparing the trace reaches Python.
   m.def(
       "_prepare_profiler",
-      [](const ProfilerConfig& config,
-         const std::set<ActivityType>& activities,
-         const ActivityFilter& activity_filter,
-         const ProfilerExtensionMap& profiler_extensions) {
-        prepareProfiler(
-            config, activities, activity_filter, profiler_extensions);
-      },
+      torch::wrap_pybind_function_no_gil(
+          [](const ProfilerConfig& config,
+             const std::set<ActivityType>& activities,
+             const ActivityFilter& activity_filter,
+             const ProfilerExtensionMap& profiler_extensions) {
+            prepareProfiler(
+                config, activities, activity_filter, profiler_extensions);
+          }),
       py::arg("config"),
       py::arg("activities"),
       py::arg("activity_filter") = ActivityFilter{},
-      py::arg("profiler_extensions") = ProfilerExtensionMap{},
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("profiler_extensions") = ProfilerExtensionMap{});
   m.def(
       "_toggle_collection_dynamic",
       toggleCollectionDynamic,
@@ -482,6 +484,9 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
   m.def("_add_metadata_json", addMetadataJson); // Only if `USE_KINETO` is set
   m.def("_kineto_step", profilerStep); // Only if `USE_KINETO` is set
   m.def("kineto_available", []() { return torch::profiler::kKinetoAvailable; });
+  m.def(
+      "_kineto_perfetto_available",
+      torch::profiler::impl::kineto::isKinetoPerfettoAvailable);
 
   // NOTICE: These record functions are not torch operators and may not show up
   // in TorchScript tracing, FX transforms, or operator serialization. For these
