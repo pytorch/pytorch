@@ -267,7 +267,8 @@ struct PftraceGpuCounter {
 // 1 = fast, the default). Invalid levels fall back to uncompressed bytes.
 //
 // metadata holds the JSON export's top-level fields as (name, JSON value)
-// pairs, emitted as ChromeMetadata entries.
+// pairs, emitted as native TraceAttributes (with deviceProperties emitted as
+// structured GpuInfo).
 TORCH_API std::string cuspyEncodePftrace(
     int64_t base_ns,
     const std::vector<PftraceTrack>& tracks,
