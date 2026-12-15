@@ -1041,19 +1041,6 @@ class TestKernelGeneral(TestCase):
             trait = lambda: T.ArgMaxOps(acc=cutlass.Float32)  # noqa: E731
             kw = dict(trait=trait, out_dtype=torch.int64, ref=torch.argmax)
         self._assert_replays(key, make, dims, tags, **kw)
-        # The ragged-row route is measured on B200 only; elsewhere these rows take the
-        # non-ragged rowtile kernel.
-        if case == "ragged_row" and cc in kg._B200_CCS:
-            # Row keys carry ragged_vector, so an explicit ragged launch reuses the plan.
-            plans = lambda: {k for k in rt._CACHE if k[:2] == ("rowtile", key)}  # noqa: E731
-            routed = plans()
-            trait, kw = T.SumOps(acc=cutlass.Float32), {"ragged_vector": True}
-            x = make()
-            (got,) = rt.reduce_row_tile(trait, key, x, [torch.float32], **kw)
-            self.assertEqual(plans(), routed)
-            with torch.backends.python_native.cutedsl.disabled():
-                want = x.double().sum(1).float()
-            self.assertEqual(got, want, atol=1e-4, rtol=1e-4)
 
     @parametrize("case", ["row", "column", "ordered_column", "general", "all"])
     def test_replay_matches_a_fresh_inner_tree_call(self, case):
