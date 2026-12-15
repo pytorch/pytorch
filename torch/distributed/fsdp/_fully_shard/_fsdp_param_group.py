@@ -28,7 +28,6 @@ from ._fsdp_collectives import (
     _hand_over_grad,
     _parameter_major_all_gather,
     _raise_if_grad_free_failed,
-    _stream_key,
     _wait_all_gather,
     AllGather,
     AllGatherResult,
@@ -340,7 +339,7 @@ class FSDPParamGroup:
         self._post_reduce_event: torch.Event | None = None
         # Streams this group's reductions handed the sharded gradients to since
         # the end of the last backward
-        self._grad_consumer_stream_keys: set[tuple[int, int, int]] = set()
+        self._grad_consumer_streams: set[torch.Stream] = set()
         # Holds the reshard-after-forward CUDA event when resharding to a
         # different world size, which should be waited on in the next unshard;
         # also recorded after allocating and releasing a parameter-major output
@@ -702,7 +701,7 @@ class FSDPParamGroup:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
         self._hand_over_grads(current_stream)
-        self._grad_consumer_stream_keys.clear()
+        self._grad_consumer_streams.clear()
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
@@ -871,14 +870,12 @@ class FSDPParamGroup:
                 else:
                     all_reduce_stream = self.comm_ctx.all_reduce_stream
                 current_stream = self.device_handle.current_stream()
-                # CPU gradients have no device free to order. Otherwise check
-                # before anything below allocates on these streams.
-                if self.device.type != "cpu":
-                    _raise_if_grad_free_failed(
-                        current_stream,
-                        self.comm_ctx.reduce_scatter_stream,
-                        all_reduce_stream,
-                    )
+                # Before anything below allocates on these streams
+                _raise_if_grad_free_failed(
+                    current_stream,
+                    self.comm_ctx.reduce_scatter_stream,
+                    all_reduce_stream,
+                )
 
                 reduce_dtype = self._get_reduce_dtype(
                     fsdp_params_with_grad, unsharded_grads
@@ -940,8 +937,7 @@ class FSDPParamGroup:
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
-                if self.device.type != "cpu":
-                    self._grad_consumer_stream_keys.add(_stream_key(current_stream))
+                self._grad_consumer_streams.add(current_stream)
                 self.comm_ctx.reduce_scatter_states.append(
                     ReduceScatterState(
                         reduce_scatter_input,
@@ -997,7 +993,7 @@ class FSDPParamGroup:
 
     def finalize_backward(self):
         self._post_reduce_event = None
-        self._grad_consumer_stream_keys.clear()
+        self._grad_consumer_streams.clear()
         self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
@@ -1165,8 +1161,7 @@ class FSDPParamGroup:
         # ``stream`` waited on this group's reductions, so it may read the
         # gradients they produced, which already wait on the streams the
         # reductions ran on
-        keys = self._grad_consumer_stream_keys
-        if not keys or keys == {_stream_key(stream)}:
+        if self._grad_consumer_streams <= {stream}:
             return
         for fsdp_param in self.fsdp_params:
             if fsdp_param.sharded_param.grad is not None:
