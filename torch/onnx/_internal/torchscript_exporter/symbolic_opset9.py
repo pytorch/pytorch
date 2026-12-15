@@ -1363,9 +1363,16 @@ def softmax(g: jit_utils.GraphContext, input, dim, dtype=None):
 @_onnx_symbolic("aten::softplus")
 def softplus(g: jit_utils.GraphContext, self, beta, threshold):
     beta_const = symbolic_helper._maybe_get_const(beta, "f")
+    dtype = _type_utils.JitScalarType.from_value(self).onnx_type()
+    threshold = g.op("Cast", threshold, to_i=dtype)
     if beta_const != 1:
-        return g.op("Div", g.op("Softplus", g.op("Mul", self, beta)), beta)
-    return g.op("Softplus", self)
+        beta = g.op("Cast", beta, to_i=dtype)
+        scaled = g.op("Mul", self, beta)
+        smooth = g.op("Div", g.op("Softplus", scaled), beta)
+    else:
+        scaled = self
+        smooth = g.op("Softplus", self)
+    return g.op("Where", g.op("Greater", scaled, threshold), self, smooth)
 
 
 @_onnx_symbolic("aten::get_pool_ceil_padding")
