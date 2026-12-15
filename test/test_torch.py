@@ -61,7 +61,7 @@ from torch.testing._internal.common_device_type import (
     onlyCPU,
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
-    skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
+    skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, skipCUDAIfNotRocm,
     get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
 import torch.backends.quantized
 import torch.testing._internal.data
@@ -174,7 +174,6 @@ class TestTorchDeviceType(TestCase):
             shape.append(random.randint(min_size, max_size))
         return tuple(shape)
 
-    @onlyNativeDeviceTypes
     @slowTestIf(IS_WINDOWS)
     @dtypes(torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64,
             torch.bool, torch.float32, torch.complex64, torch.float64,
@@ -193,7 +192,6 @@ class TestTorchDeviceType(TestCase):
             scalar = bytes_to_scalar(bytes_list, dtype, device)
             self.assertEqual(scalar.storage().untyped().tolist(), bytes_list)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.complex64, torch.complex128)
     def test_zero_dense_view_with_storage_offset(self, device, dtype):
         base = make_tensor((64, 96), dtype=dtype, device=device, low=1, high=2)
@@ -203,7 +201,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(base[:16], original[:16])
         self.assertEqual(base[32:], original[32:])
 
-    @onlyNativeDeviceTypes
     def test_zero_transposed_dense_view(self, device):
         base = torch.ones(64, 96, device=device)
         base[16:32].t().zero_()
@@ -211,7 +208,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(base[:16], torch.ones(16, 96, device=device))
         self.assertEqual(base[32:], torch.ones(32, 96, device=device))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.complex64)
     def test_zero_strided_view_with_gaps(self, device, dtype):
         base = make_tensor((64, 96), dtype=dtype, device=device, low=1, high=2)
@@ -220,13 +216,11 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(base[:, ::2].count_nonzero().item(), 0)
         self.assertEqual(base[:, 1::2], original[:, 1::2])
 
-    @onlyNativeDeviceTypes
     def test_zero_empty_view_leaves_storage_intact(self, device):
         base = torch.ones(4, device=device)
         base[2:2].zero_()
         self.assertEqual(base, torch.ones(4, device=device))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.bits1x8, torch.bits2x4, torch.bits4x2, torch.bits8,
             torch.bits16, torch.float4_e2m1fn_x2)
     def test_zero_dtypes_without_fill_kernel(self, device, dtype):
@@ -277,7 +271,6 @@ class TestTorchDeviceType(TestCase):
                 bytes_to_scalar(v_s_byte[start:end], dtype, device),
                 v[dim0][dim1])
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64,
             torch.bool, torch.float32, torch.complex64, torch.float64,
             torch.complex128, torch.quint8, torch.qint8, torch.qint32,
@@ -313,7 +306,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(s, storage_type(l))
 
     @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
-    @onlyNativeDeviceTypes
     @slowTestIf(IS_WINDOWS)
     def test_storage_use_count(self, device):
         a = torch.randn(10, device=device)
@@ -323,7 +315,6 @@ class TestTorchDeviceType(TestCase):
         b = a.view(2, 5)
         self.assertEqual(torch._C._storage_Use_Count(b.untyped_storage()._cdata), prev_cf + 1)
 
-    @onlyNativeDeviceTypes
     def test_storage_throws_on_data_ptr_access(self, device):
         from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.storage import _throws_on_data_ptr_access
@@ -356,7 +347,6 @@ class TestTorchDeviceType(TestCase):
         self.assertFalse(_throws_on_data_ptr_access(s2))
         self.assertFalse(raises_on_data_ptr(s2))
 
-    @onlyNativeDeviceTypes
     # storage_type() returns None on XPU: TypedStorage is a deprecated API, no plan to fix.
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/2508
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -369,7 +359,6 @@ class TestTorchDeviceType(TestCase):
 
         self.assertEqual(a.storage_type(), expected_storage_type)
 
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16, torch.uint16, torch.uint32, torch.uint64))
     @slowTestIf(IS_WINDOWS)
     def test_tensor_from_storage(self, device, dtype):
@@ -387,7 +376,6 @@ class TestTorchDeviceType(TestCase):
                 error_storage = a.to(error_dtype).storage()
                 torch.tensor(error_storage, device=device, dtype=dtype)
 
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @slowTestIf(IS_WINDOWS)
     def test_set_storage(self, device, dtype):
@@ -428,7 +416,6 @@ class TestTorchDeviceType(TestCase):
             self.assertEqual(s.dtype, s_check.dtype)
             self._check_storage_meta(s.untyped(), s_check.untyped())
 
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @slowTestIf(IS_WINDOWS)
     def test_typed_storage_meta(self, device, dtype):
@@ -443,7 +430,6 @@ class TestTorchDeviceType(TestCase):
             s = torch.TypedStorage(*args, dtype=dtype, device='meta')
             self._check_storage_meta(s, s_check)
 
-    @onlyNativeDeviceTypes
     @slowTestIf(IS_WINDOWS)
     def test_untyped_storage_meta(self, device):
         args_list = [
@@ -457,7 +443,6 @@ class TestTorchDeviceType(TestCase):
             s = torch.UntypedStorage(*args, device='meta')
             self._check_storage_meta(s, s_check)
 
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @slowTestIf(IS_WINDOWS)
     def test_storage_meta_from_tensor(self, device, dtype):
@@ -522,7 +507,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(a.size(), deepcopy(a).size())
         self.assertEqual(a, deepcopy(a))
 
-    @onlyNativeDeviceTypes
     def test_has_storage_data(self, device):
         from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -559,7 +543,6 @@ class TestTorchDeviceType(TestCase):
         self.assertTrue(torch._C._is_cow_tensor(cow))
         self.assertTrue(torch._C._is_cow_tensor(t))
 
-    @onlyNativeDeviceTypes
     def test_has_storage_data_ignores_data_access_checks(self, device):
         # _has_storage_data must not raise for storages whose data access is
         # forbidden, e.g. CUDA graph outputs overwritten by a later replay, or
@@ -1028,7 +1011,6 @@ class TestTorchDeviceType(TestCase):
             self.assertEqual(frameinfo.lineno - 8, warning.lineno)
             self.assertEqual(len(w), 1)
 
-    @onlyNativeDeviceTypes
     def test_complex_half_experimental_warning(self, device):
         msg = 'ComplexHalf support is experimental'
         with self.assertWarnsOnceRegex(UserWarning, msg):
@@ -1512,7 +1494,6 @@ class TestTorchDeviceType(TestCase):
             device_type in NONDETERMINISTIC_ALERT_DEVICES)
 
     @dtypes(*floating_types_and(torch.half))
-    @onlyNativeDeviceTypes
     def test_nondeterministic_alert_MaxUnpool1d(self, device, dtype):
         module = torch.nn.MaxUnpool1d(3, 1)
         input = torch.randn(1, 1, 7, dtype=dtype, device=device)
@@ -1523,7 +1504,6 @@ class TestTorchDeviceType(TestCase):
             'max_unpooling2d_forward_out')
 
     @dtypes(*floating_types_and(torch.half))
-    @onlyNativeDeviceTypes
     def test_nondeterministic_alert_MaxUnpool2d(self, device, dtype):
         module = torch.nn.MaxUnpool2d(3, 1)
         input = torch.randn(1, 1, 7, 7, dtype=dtype, device=device)
@@ -1534,7 +1514,6 @@ class TestTorchDeviceType(TestCase):
             'max_unpooling2d_forward_out')
 
     @dtypes(*floating_types_and(torch.half))
-    @onlyNativeDeviceTypes
     def test_nondeterministic_alert_MaxUnpool3d(self, device, dtype):
         module = torch.nn.MaxUnpool3d(3, 1)
         input = torch.randn(1, 1, 7, 7, 7, dtype=dtype, device=device)
@@ -1992,7 +1971,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(cumsum.max().item(), 0., atol=0., rtol=0.)
 
     @expectedFailureMeta  # expected a non-determinitic error, but it was not raised
-    @onlyNativeDeviceTypes
     def test_nondeterministic_alert_put(self, device):
         a = torch.randn(10, device=device)
         indices = torch.tensor([0, 0], device=device)
@@ -2140,12 +2118,10 @@ class TestTorchDeviceType(TestCase):
         run_test(x, y)
 
     # FIXME: move to test_scatter_gather_ops
-    @onlyNativeDeviceTypes
     def test_gather_backward_deterministic_path(self, device) -> None:
         _test_gather_backward_one_dim(self, device, True)
 
     # FIXME: move to test_scatter_gather_ops
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.int)
     def test_scatter_add_one_dim_deterministic(self, device, dtype) -> None:
         with DeterministicGuard(True):
@@ -2173,7 +2149,6 @@ class TestTorchDeviceType(TestCase):
             self.assertEqual(res, expected, atol=1e-4, rtol=1e-5)
 
     # FIXME: move to test_scatter_gather_ops
-    @onlyNativeDeviceTypes
     def test_scatter_zero_size_index(self, device) -> None:
         null_index = torch.zeros((0, 4), dtype=torch.int64)
         null_arr = torch.zeros((0, 4))
@@ -2343,7 +2318,6 @@ class TestTorchDeviceType(TestCase):
             yield torch.tensor([0, -2, nan, 10.2, inf], dtype=dtype, device=device)
 
     @tf32_on_and_off(0.005)
-    @onlyNativeDeviceTypes
     @dtypes(torch.int, torch.float, torch.cfloat)
     def test_corrcoef(self, device, dtype):
         for x in self._generate_correlation_tensors(device, dtype):
@@ -3050,7 +3024,6 @@ class TestTorchDeviceType(TestCase):
                 self.assertEqual(actual, expected.to(t.dtype))
 
     # All tensors appear contiguous on XLA
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool))
     def test_diff_noncontig(self, device, dtype):
         shapes = (
@@ -3125,7 +3098,6 @@ class TestTorchDeviceType(TestCase):
 
         return actual, expected
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.long, torch.float32, torch.complex64)
     def test_gradient_all(self, device, dtype):
         def create_scalar(shape):
@@ -3178,7 +3150,6 @@ class TestTorchDeviceType(TestCase):
             actual, expected = self._inf_nan_preprocess(list(actual), self._wrap_to_list(expected))
             self.assertEqual(actual, expected, equal_nan=True, atol=1e-4, rtol=0, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     @slowTestIf(TEST_WITH_TORCHINDUCTOR)
     @dtypes(torch.long, torch.float32, torch.complex64)
     def test_gradient_extreme_cases(self, device, dtype):
@@ -3201,7 +3172,6 @@ class TestTorchDeviceType(TestCase):
         expected = [np.gradient(t_np, coordinates_np, axis=0, edge_order=2)]
         self.assertEqual(actual, expected, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     def test_gradient_type_promotion(self, device):
         inputs = (
             make_tensor((4, 4), device=device, dtype=torch.float32),
@@ -3246,7 +3216,6 @@ class TestTorchDeviceType(TestCase):
                 actual, expected = self._inf_nan_preprocess(list(actual), list(expected))
                 self.assertEqual(actual, expected, equal_nan=True, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.long, torch.float32, torch.complex64)
     def test_gradient_spacing_list_length_error(self, device, dtype):
         t = make_tensor((2, 2), device=device, dtype=dtype)
@@ -3837,7 +3806,6 @@ class TestTorchDeviceType(TestCase):
         with TemporaryDirectoryName() as directory:
             check_mapping(os.path.join(directory, "copy_out.bin"))
 
-    @onlyNativeDeviceTypes
     @parametrize("layout", ("contiguous", "transpose", "gapped", "expanded", "empty"))
     @parametrize("self_dtype,src_dtype", ((torch.float32, torch.float32), (torch.float32, torch.float64),
                                          (torch.float16, torch.float32), (torch.int64, torch.float32),
@@ -3867,7 +3835,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(base, before)
         self.assertEqual(metadata, (out.data_ptr(), out.untyped_storage().data_ptr(), out.shape, out.stride(), out.storage_offset()))
 
-    @onlyNativeDeviceTypes
     @parametrize("src_shape", ((), (3,), (1, 3), (2, 1)))
     def test_copy_out_broadcast(self, device, src_shape):
         inp = torch.zeros((2, 3), device=device)
@@ -3878,7 +3845,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(out, expected)
         self.assertEqual(inp, torch.zeros_like(inp))
 
-    @onlyNativeDeviceTypes
     @parametrize("out_shape", ((0,), (1,), (3, 2)))
     def test_copy_out_resize(self, device, out_shape):
         inp = torch.zeros((2, 3), device=device)
@@ -3892,7 +3858,6 @@ class TestTorchDeviceType(TestCase):
             self.assertIn("resized", str(caught[0].message))
         self.assertEqual(out, src)
 
-    @onlyNativeDeviceTypes
     def test_copy_out_validation_order(self, device):
         inp = torch.zeros((2, 3), dtype=torch.int64, device=device)
         src = torch.full((2, 3), 1.9, device=device)
@@ -3919,7 +3884,6 @@ class TestTorchDeviceType(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have dtype"):
                     torch.ops.aten.copy.out(inp.float(), complex_src, out=out)
 
-    @onlyNativeDeviceTypes
     @decorateIf(unittest.skip("Inductor returns a new tensor when out partially overlaps an input"),
                 lambda params: TEST_WITH_TORCHINDUCTOR and params["alias"] in ("self_partial", "src_partial"))
     @parametrize("alias", ("self", "self_partial", "src", "src_partial", "self_src", "disjoint"))
@@ -3968,7 +3932,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual((out.q_scale(), out.q_zero_point()), (0.1, 0))
         self.assertEqual(inp.int_repr(), torch.zeros(4, dtype=torch.uint8, device=device))
 
-    @onlyNativeDeviceTypes
     @parametrize("math_view", ("conj", "neg", "conj_neg"))
     @parametrize("arg", ("self", "src", "out"))
     def test_copy_out_math_views(self, device, math_view, arg):
@@ -3990,7 +3953,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(inp, torch.zeros_like(inp))
         self.assertEqual(metadata, (out.data_ptr(), out.stride(), out.storage_offset(), out.is_conj(), out.is_neg()))
 
-    @onlyNativeDeviceTypes
     @skipIfTorchInductor("AOTAutograd raises the missing aten::copy derivative while tracing, not in backward")
     @parametrize("grad_arg", ("self", "src", "out"))
     def test_copy_out_autograd(self, device, grad_arg):
@@ -4007,7 +3969,6 @@ class TestTorchDeviceType(TestCase):
             with self.assertRaisesRegex(RuntimeError, "derivative for aten::copy is not implemented"):
                 result.sum().backward()
 
-    @onlyNativeDeviceTypes
     @parametrize("grad_arg", ("self", "src", "out"))
     def test_copy_out_forward_ad(self, device, grad_arg):
         inp = torch.zeros(3, device=device)
@@ -4023,7 +3984,6 @@ class TestTorchDeviceType(TestCase):
             self.assertEqual(torch.autograd.forward_ad.unpack_dual(out).primal, torch.full_like(inp, -1))
             self.assertEqual(out._version, version)
 
-    @onlyNativeDeviceTypes
     @skipIfTorchInductor("Inductor returns a new wrapper for out= on a wrapper subclass")
     def test_copy_out_wrapper_subclass(self, device):
         # TwoTensor unwraps at the Python key, so the kernel runs on its inner tensors.
@@ -4061,7 +4021,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(out.as_subclass(torch.Tensor), torch.full((n,), 7.0, device=device))
         self.assertEqual(arena, torch.zeros_like(arena))
 
-    @onlyNativeDeviceTypes
     def test_copy_out_functionalization(self, device):
         class RecordOps(torch.utils._python_dispatch.TorchDispatchMode):
             def __init__(self):
@@ -4291,7 +4250,6 @@ class TestTorchDeviceType(TestCase):
         small_dst = torch.empty(6814, dtype=torch.bfloat16, device=device)
         self.assertNotIn(gather, self._copy_kernel_names(small_dst, stride_4_bytes[:6814]))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16, torch.half)
     def test_reduced_type_float_copy(self, device, dtype):
         for shape in [(20, 7), (249, 137), (1029, 917), (1, 7, 19, 17), (3, 77, 1091)]:
@@ -4327,7 +4285,6 @@ class TestTorchDeviceType(TestCase):
             strided.to(torch.float32).view(torch.uint8))
 
     # FIXME: move to data movement test suite
-    @onlyNativeDeviceTypes
     def test_copy_math_view(self, device):
         for dst_dtype, src_dtype in [
                 (torch.float32, torch.float32),
@@ -4387,7 +4344,6 @@ class TestTorchDeviceType(TestCase):
             torch.set_num_threads(num_threads)
 
     # FIXME: move to data movement test suite
-    @onlyNativeDeviceTypes
     @dtypes(torch.int64, torch.float32, torch.complex64)
     def test_copy_transpose_math_view(self, device, dtype):
         src = make_tensor((100, 100), dtype=dtype, device=device).transpose(0, 1)
@@ -5168,7 +5124,6 @@ class TestTorchDeviceType(TestCase):
                                             [True, False, True, False, True]], device=device))
 
     # FIXME: find a test suite for the masked scatter operator
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_masked_scatter(self, device, dtype):
         dt = dtype
@@ -5623,7 +5578,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(actual[-1:], expected)
 
     # FIXME: move to elementwise ternary test suite
-    @onlyNativeDeviceTypes
     @dtypesIfCUDA(*set(get_all_math_dtypes('cuda')))
     @dtypes(*set(get_all_math_dtypes('cpu')))
     def test_addcdiv(self, device, dtype):
@@ -5673,7 +5627,6 @@ class TestTorchDeviceType(TestCase):
             out = torch.addcmul(a, b, c, value=-2)
             self.assertTrue(not (out.isnan() or out.isinf()))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float)
     def test_addcdiv_zero_divisor(self, device, dtype):
         input = torch.ones(17, dtype=dtype, device=device)
@@ -5725,7 +5678,6 @@ class TestTorchDeviceType(TestCase):
 
     @expectedFailureMeta  # RuntimeError not raised
     @dtypes(torch.double)
-    @onlyNativeDeviceTypes
     def test_copy_mem_overlap(self, device, dtype):
         self.check_internal_mem_overlap(
             torch.Tensor.copy_, num_inputs=2, dtype=dtype, device=device)
@@ -5736,7 +5688,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
-    @onlyNativeDeviceTypes
     def test_index_add_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         y = torch.rand((6,), device=device)
@@ -5773,7 +5724,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
-    @onlyNativeDeviceTypes
     def test_index_copy_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         y = torch.rand((6,), device=device)
@@ -5791,7 +5741,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
     @expectedFailureMeta  # Warning not triggered
-    @onlyNativeDeviceTypes
     def test_index_fill_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         ind = torch.tensor([2, 1, 0], device=device)
@@ -5803,7 +5752,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: convert to ErrorInputs
     @expectedFailureMeta  # RuntimeError not raised
-    @onlyNativeDeviceTypes
     def test_shift_mem_overlap(self, device):
         x = torch.rand(3, device=device)
         with self.assertRaisesRegex(RuntimeError, 'unsupported operation'):
@@ -5814,7 +5762,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors)
     @expectedFailureMeta  # RuntimeError not raised
-    @onlyNativeDeviceTypes
     def test_bernoulli_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
 
@@ -5829,7 +5776,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
     @expectedFailureMeta  # RuntimeError not raised
-    @onlyNativeDeviceTypes
     def test_put_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         y = torch.rand((6,), device=device)
@@ -5851,7 +5797,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
     @expectedFailureMeta  # UserWarning not triggered
-    @onlyNativeDeviceTypes
     def test_index_put_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         y = torch.rand((6,), device=device)
@@ -5873,7 +5818,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
     @expectedFailureMeta  # UserWarning not triggered
-    @onlyNativeDeviceTypes
     def test_masked_fill_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         mask = torch.tensor([True, False, True, True, False, False], device=device)
@@ -5890,7 +5834,6 @@ class TestTorchDeviceType(TestCase):
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
     @expectedFailureMeta  # RuntimeError not raised
-    @onlyNativeDeviceTypes
     def test_masked_scatter_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         src = torch.rand((3,), device=device)
@@ -5901,7 +5844,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: convert to ErrorInputs
     # (but have to extend ErrorInputs to handle inplace-only errors!)
-    @onlyNativeDeviceTypes
     def test_scatter_mem_overlap(self, device):
         x = torch.rand((1,), device=device).expand((6,))
         src = torch.rand((3,), device=device)
@@ -6935,7 +6877,6 @@ class TestTorchDeviceType(TestCase):
                 'cpu', get_generator(mf, shape), transformation_cuda_fn, mf, default_is_preserve=True)
 
     # FIXME: move to test_serialization
-    @onlyNativeDeviceTypes
     def test_pickle_gradscaler(self, device):
         # This test should pass in 3 cases for cuda:
         #  1. cuda is not available.
@@ -6991,7 +6932,6 @@ class TestTorchDeviceType(TestCase):
         self._test_multinomial_empty(device, False, 1)
         self._test_multinomial_empty(device, False, 2)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     def test_grad_scaling_unscale(self, device, dtype):
         device = torch.device(device)
@@ -7087,7 +7027,6 @@ class TestTorchDeviceType(TestCase):
                 # inf was injected, ensures inf was found.
                 self.assertTrue(sum(v.item() for v in found_inf_per_device.values()) == 1)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float)
     def test_grad_scaling_update_scale(self, device, dtype):
         growth = 2.0
@@ -7112,7 +7051,6 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(scale, 2.0)
 
     @skipIfTorchDynamo("Failed running call_function for sparse_coo_tensor. See https://github.com/pytorch/pytorch/issues/118856")
-    @onlyNativeDeviceTypes
     @dtypes(torch.float)
     def test_grad_scaling_unscale_sparse(self, device, dtype):
         device = torch.device(device)
@@ -7172,7 +7110,6 @@ class TestTorchDeviceType(TestCase):
         found_inf = scaler._unscale_grads_(opt, inv_scale, found_inf, True)[cur]
         self.assertEqual(found_inf, 1.0)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_state_dict(self, device):
         device = torch.device(device)
         GradScaler = partial(torch.GradScaler, device=device.type)
@@ -7234,7 +7171,6 @@ class TestTorchDeviceType(TestCase):
 
                 self.assertEqual(c, s, atol=atol, rtol=1e-05)
 
-    @onlyNativeDeviceTypes
     @parametrize("foreach, fused", [(None, None), (True, None), (None, True)])
     @optims(
         [optim for optim in optim_db if optim.optim_cls in [torch.optim.AdamW, torch.optim.Adam, torch.optim.SGD]],
@@ -7317,7 +7253,6 @@ class TestTorchDeviceType(TestCase):
 
             self.assertTrue(all((p.isnan().any() or p.isinf().any()) for p in model.parameters()))
 
-    @onlyNativeDeviceTypes
     @optims(
         [optim for optim in optim_db if optim.optim_cls in [torch.optim.AdamW, torch.optim.Adam, torch.optim.SGD]],
         dtypes=[torch.float32]
@@ -7325,7 +7260,6 @@ class TestTorchDeviceType(TestCase):
     def test_params_invalidated_with_grads_invalidated_between_unscale_and_step(self, device, dtype, optim_info):
         self._test_params_invalidated_with_grads_invalidated_between_unscale_and_step(device, dtype, optim_info)
 
-    @onlyNativeDeviceTypes
     @optims(
         [optim for optim in optim_db if optim.optim_cls in [torch.optim.AdamW, torch.optim.Adam, torch.optim.SGD]],
         dtypes=[torch.float32]
@@ -7334,7 +7268,6 @@ class TestTorchDeviceType(TestCase):
     def test_params_invalidated_with_grads_invalidated_and_graph_partition(self, device, dtype, optim_info):
         self._test_params_invalidated_with_grads_invalidated_between_unscale_and_step(device, dtype, optim_info)
 
-    @onlyNativeDeviceTypes
     def test_grad_scale_will_not_overflow(self, device):
         device = torch.device(device)
         model = torch.nn.Linear(5, 1).to(device)
@@ -7350,7 +7283,6 @@ class TestTorchDeviceType(TestCase):
         if scaler._scale == float("inf") or scaler._scale != scaler._scale:
             raise AssertionError(f"scaler._scale should not be inf or nan, got {scaler._scale}")
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_clipping(self, device):
         device = torch.device(device)
 
@@ -7375,7 +7307,6 @@ class TestTorchDeviceType(TestCase):
 
         self._run_scaling_case(device.type, run, unskipped=3, skipped=1, atol=1e-5)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_clipping_separate_unscale(self, device):
         device = torch.device(device)
 
@@ -7401,7 +7332,6 @@ class TestTorchDeviceType(TestCase):
 
         self._run_scaling_case(device.type, run, unskipped=3, skipped=1)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_penalty(self, device):
         device = torch.device(device)
 
@@ -7438,7 +7368,6 @@ class TestTorchDeviceType(TestCase):
 
         self._run_scaling_case(device.type, run, unskipped=3, skipped=1)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_accumulation(self, device):
         device = torch.device(device)
 
@@ -7463,7 +7392,6 @@ class TestTorchDeviceType(TestCase):
 
         self._run_scaling_case(device.type, run, unskipped=2, skipped=0)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaling_multiple(self, device):
         device = torch.device(device)
         # Tests gradient scaling with 2 models and 2 optimizers that both receive gradients from 2 losses.
@@ -7516,7 +7444,6 @@ class TestTorchDeviceType(TestCase):
                             chain(mod_scaling0.parameters(), mod_scaling1.parameters())):
                 self.assertEqual(c, s, rtol=1e-5, atol=1e-7)
 
-    @onlyNativeDeviceTypes
     def test_grad_scaler_pass_itself(self, device):
         device = torch.device(device)
         GradScaler = partial(torch.amp.GradScaler, device=device.type)
@@ -7556,7 +7483,6 @@ class TestTorchDeviceType(TestCase):
         scaler.step(o2)
         scaler.update()
 
-    @onlyNativeDeviceTypes
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5308")
     def test_grad_scaler_deprecated_warning(self, device):
         device = torch.device(device)
@@ -7596,7 +7522,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: move to elementwise ternary test suite
     # As the test fails with Runtime Error not raised on XLA
-    @onlyNativeDeviceTypes
     def test_where_scalar_handcrafted_values(self, device):
         # Tests ScalarxScalar, ScalarxTensor and TensorxScalar
         # variant of `where` against NumPy version with
@@ -7643,7 +7568,6 @@ class TestTorchDeviceType(TestCase):
                         check_equal(torch.tensor(True), x, y)
                         check_equal(torch.tensor(True), y, x)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.uint16, torch.uint32, torch.uint64)
     def test_fill_barebones_unsigned(self, device, dtype):
         # Both FillKernel.cpp and FillKernel.cu dispatch over barebones
@@ -7664,7 +7588,6 @@ class TestTorchDeviceType(TestCase):
         t = torch.empty(8, dtype=dtype, device=device).fill_(max_val)
         self.assertEqual(t.cpu().tolist(), [max_val] * 8)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.uint16, torch.uint32, torch.uint64)
     def test_where_barebones_unsigned(self, device, dtype):
         # The barebones unsigned dtypes are excluded from the broader
@@ -7688,7 +7611,6 @@ class TestTorchDeviceType(TestCase):
         expected = torch.where(cond.cpu(), a.cpu(), b.cpu()).to(device)
         self.assertEqual(out, expected)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.uint16, torch.uint32, torch.uint64)
     def test_eq_ne_barebones_unsigned(self, device, dtype):
         # The eq/ne kernels dispatch over uint16/uint32/uint64 via
@@ -7849,7 +7771,6 @@ class TestTorchDeviceType(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Empty tensor not supported"):
             torch.ops.aten._local_scalar_dense(input)
 
-    @onlyNativeDeviceTypes
     def test_masked_scatter_inplace_noncontiguous(self, device):
         t = torch.zeros(5, 2, dtype=torch.long, device=device)
         t_non_contig = t.transpose(0, 1)
