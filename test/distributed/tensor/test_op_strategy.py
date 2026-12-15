@@ -1037,7 +1037,7 @@ class TestOpSchemaMetaProperties(TestCase):
         bool_meta = TensorMeta(
             shape=torch.Size([8, 4]), stride=(4, 1), dtype=torch.bool
         )
-        # aten reductions read dim=[] as every dim; any/all and prims as no dim.
+        # ATen and prims.sum/var read dim=[] as every dim; any/all keep every dim.
         cases = [
             (
                 linear_reduction_single_dim_strategy,
@@ -1049,7 +1049,13 @@ class TestOpSchemaMetaProperties(TestCase):
                 linear_reduction_single_dim_strategy,
                 torch.ops.prims.sum.default,
                 (meta, []),
-                [[0, 0], [1, 1], [Partial("sum")] * 2],
+                [[Partial("sum"), 0], [Partial("sum"), 1], [Partial("sum")] * 2],
+            ),
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.prims.prod.default,
+                (meta, []),
+                [[0, 0], [1, 1], [Partial("product")] * 2],
             ),
             (
                 std_var_single_dim_strategy,
@@ -1061,7 +1067,7 @@ class TestOpSchemaMetaProperties(TestCase):
                 std_var_single_dim_strategy,
                 torch.ops.prims.var.default,
                 (meta, [], 1.0),
-                [[0, 0], [1, 1]],
+                [],
             ),
             (
                 bool_reduction_single_dim_strategy,

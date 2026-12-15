@@ -4377,6 +4377,23 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsInstance(b, warnings.catch_warnings)
         self.assertIsNot(a, b)
 
+    def test_catch_warnings_explicit_enter_exit(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            cm = warnings.catch_warnings(record=True)
+            log = cm.__enter__()
+            y = x.sin()
+            cm.__exit__(None, None, None)
+            return y, log
+
+        x = torch.randn(8)
+        y, log = fn(x)
+        self.assertEqual(y, x.sin())
+        self.assertEqual(log, [])
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_tensor_build_list_unpack(self):
         def fn(x):
             # seen in fastNLP_Bert
@@ -4413,6 +4430,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
         self.assertEqual(opt_fn(*args), correct)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_numpy_nonnative_dtype_graph_break(self):
+        # Regression for #202920: lowering np.dtype(">f4") via type.__name__
+        # used to drop endianness and silently change .view() results.
+        dtype = np.dtype(">f4" if sys.byteorder == "little" else "<f4")
+        x = np.array([1.0, 2.0], dtype=np.float32)
+
+        def cast_and_view(arr, dt):
+            return arr.astype(dt).view(np.uint32)
+
+        expected = cast_and_view(x, dtype)
+        with self.assertRaisesRegex(
+            Unsupported, "numpy.dtype with non-native byte order"
+        ):
+            torch.compile(cast_and_view, backend="eager", fullgraph=True)(x, dtype)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(cast_and_view, backend=cnts)
+        self.assertEqual(opt_fn(x, dtype), expected)
+        self.assertEqual(cnts.frame_count, 0)
 
     def test_numpy_take_along_axis(self):
         def fn(x, i, a):
@@ -7145,6 +7182,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(same(ref, res))
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_typing_typevar_construct(self):
+        def fn(x):
+            T = typing.TypeVar("T")
+            B = typing.TypeVar("B", bound=int, covariant=True)
+            C = typing.TypeVar("C", int, str)
+            try:
+                typing.TypeVar("E", int)
+            except TypeError:
+                x = x + 1
+            return x + 1, T, B, C, list[T]
+
+        x = torch.randn(3)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref[0], res[0])
+        _, T, B, C, alias = res
+        self.assertEqual(T.__name__, "T")
+        self.assertEqual(T.__module__, __name__)
+        self.assertIs(B.__bound__, int)
+        self.assertTrue(B.__covariant__)
+        self.assertEqual(C.__constraints__, (int, str))
+        self.assertIs(alias.__parameters__[0], T)
+
     def test_typing_union_and_optional(self):
         def fn(x):
             a = torch.jit.annotate(typing.Dict[str, typing.Optional[torch.Tensor]], {})
@@ -7982,6 +8042,61 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(counter.frame_count, 2)
 
+    def test_nested_compile_region_reuse_after_pending_attr_rebind(self):
+        # The first call reads b.x from the side effects table (it was stored
+        # earlier in the trace), so reuse must still see the later store.
+        class Box:
+            pass
+
+        @torch.compiler.nested_compile_region
+        def region(t, b):
+            return t * b.x
+
+        def fn(t, b):
+            b.x = 2
+            first = region(t, b)
+            b.x = 3
+            return first, region(t, b)
+
+        t = torch.ones(2)
+        ref_box, res_box = Box(), Box()
+        ref_box.x = res_box.x = 1
+        ref = fn(t, ref_box)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t, res_box)
+        self.assertEqual(ref, res)
+
+    def test_nested_compile_region_reuse_after_pending_global_rebind(self):
+        # read_x is inlined with another module's globals, which reads a
+        # pending global through the module VT rather than a GlobalSource.
+        mod = types.ModuleType("_test_misc_nested_region_globals")
+        exec(
+            "X = 1\n"
+            "def set_x(v):\n"
+            "    global X\n"
+            "    X = v\n"
+            "def read_x(t):\n"
+            "    return t * X\n",
+            mod.__dict__,
+        )
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__)
+
+        @torch.compiler.nested_compile_region
+        def region(t):
+            return mod.read_x(t)
+
+        def fn(t):
+            mod.set_x(2)
+            first = region(t)
+            mod.set_x(3)
+            return first, region(t)
+
+        t = torch.ones(2)
+        ref = fn(t)
+        mod.X = 1
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t)
+        self.assertEqual(ref, res)
+
     def test_type_mro_method(self):
         class Foo:
             pass
@@ -8015,6 +8130,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return mro, cls.mro()
 
         self.assertEqual(fn(Foo), ([Foo, object, 1], [Foo, object]))
+
+    def test_type_mro_method_metaclass_and_builtin(self):
+        class Meta(type):
+            pass
+
+        class Foo(metaclass=Meta):
+            pass
+
+        class Bar(Foo):
+            pass
+
+        def fn(cls, x):
+            return cls.mro(), int.mro(), bool.mro(), x + 1
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(Bar, x), fn(Bar, x))
+        # The guard on the metaclass sees the new override.
+        Meta.mro = lambda cls: [cls, object]
+        self.assertEqual(torch.compile(fn, backend="eager")(Bar, x), fn(Bar, x))
 
     def test_type_mro_method_not_cached_mro(self):
         class Base:
@@ -8189,6 +8324,73 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn_has_breaks, backend=cnts)
         opt_fn(x)
         self.assertEqual(cnts.frame_count, 2)
+
+    @parametrize("fullgraph", [False, True])
+    @parametrize("capture", [False, True])
+    @parametrize(
+        "ctc_loss",
+        [
+            subtest(F.ctc_loss, name="F"),
+            subtest(torch.ctc_loss, name="torch"),
+            subtest(torch.ops.aten.ctc_loss, name="aten_packet"),
+            subtest(torch.ops.aten.ctc_loss.Tensor, name="aten_tensor"),
+        ],
+    )
+    def test_ctc_loss_output_capture(self, fullgraph, capture, ctc_loss):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            loss = ctc_loss(log_probs * 1.0, targets, input_lengths, target_lengths)
+            return loss + 1
+
+        T, N, C, S = 50, 2, 20, 10
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.full((N,), S),
+        )
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=capture):
+            actual = torch.compile(fn, backend=cnts, fullgraph=fullgraph)(*args)
+
+        self.assertEqual(actual, fn(*args))
+        self.assertEqual(cnts.frame_count, 1 if fullgraph or capture else 2)
+
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    @parametrize("target_shape", [(2, 0), (0,)])
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_ctc_loss_empty_targets(self, backend, target_shape):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        T, N, C = 50, 2, 20
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, target_shape),
+            torch.full((N,), T),
+            torch.zeros(N, dtype=torch.long),
+        )
+        actual = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+        self.assertEqual(actual, fn(*args))
+
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_ctc_loss_allow_in_graph(self):
+        @torch.compiler.allow_in_graph
+        def loss(log_probs, targets, input_lengths, target_lengths):
+            return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        def fn(*args):
+            return loss(*args) + 1
+
+        T, N, C, S = 50, 2, 20, 10
+        args = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.full((N,), S),
+        )
+        actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(*args)
+        self.assertEqual(actual, fn(*args))
 
     def test_inline_func_jump_on_tensor_condition(self):
         def f1(input):
@@ -8564,9 +8766,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(finalizer.atexit)
         self.assertEqual(calls, [(token, token)] if operation == "call" else [])
 
-    @skipIfWindows(
-        msg="TODO(xuhancn): confirm, AssertionError: tensor([0.0290, 0.4019, 0.2598, 0.3666]) is not None"
-    )
     def test_release_input_memory(self):
         x = torch.rand([4])
         x_ref = weakref.ref(x)
@@ -8582,9 +8781,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertIs(x_ref(), None)
 
-    @skipIfWindows(
-        msg="TODO: (xuhancn) conform, AssertionError: Linear(in_features=10, out_features=10, bias=True) is not None"
-    )
     def test_release_module_memory(self):
         mod = torch.nn.Linear(10, 10)
         x = torch.rand([10, 10])
@@ -8616,7 +8812,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsNone(mod_ref(), None)
         self.assertIsNone(mod_weight_ref(), None)
 
-    @skipIfWindows(msg="TODO: (xuhancn) conform, AssertionError: False is not true")
     def test_release_scope_memory(self):
         def inner(y):
             y
@@ -8633,7 +8828,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         del x
         self.assertTrue(p_ref() is None)
 
-    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
     def test_release_input_memory_hop_dunder_dict(self):
         # Accessing a nested function's __dict__ inside a HOP body used to
         # create a reference cycle through the speculated SideEffects table,
@@ -12724,7 +12918,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             a = ("🔥🔥🔥" +
                 + "🔥🔥") + b
 
-        from torch._dynamo.utils import get_instruction_source_311
+        from torch._dynamo._source_range_format import get_instruction_source_311
 
         if sys.version_info >= (3, 12):
             # Offsets changed in 3.12, e.g. due to removal of PRECALL inst
@@ -15010,6 +15204,29 @@ def ___make_guard_fn():
         compiled_out = compiled_fn()
         self.assertEqual(fn_out, compiled_out)
         self.assertFalse(fn_out)
+
+    def test_staticmethod_dict_of_nested_fn(self):
+        def fn(x):
+            def f():
+                pass
+
+            return x + 1, staticmethod(f).__dict__
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_method_wrapper_eq(self):
+        def fn(x):
+            l = []
+            return x + 1, [
+                l.__add__ == l.__add__,
+                l.__add__ != l.__add__,
+                l.__add__ == [].__add__,
+                l.__add__ == l.__mul__,
+            ]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_constant_hasattr_returns_bool(self):
         """Test that hasattr on constant values properly returns boolean ConstantVariable."""
@@ -17499,9 +17716,6 @@ ShapeEnv not equal: field values don't match:
             else:
                 res.backward(grad)
 
-    @skipIfWindows(
-        msg="AssertionError: False is not true : Encountered an unexpected fallback to 'aten pow' in dynamo compiled code"
-    )
     @unittest.skipIf(
         torch._inductor.config.cpu_backend != "cpp",
         "Skip for non cpp backend CPU as comments contain 'aten.pow' ",
@@ -17628,9 +17842,6 @@ ShapeEnv not equal: field values don't match:
             torch.compile(fn4, backend="eager")(x)
             self.assertEqual(3, len(torch._dynamo.utils.get_compilation_metrics()))
 
-    @skipIfWindows(
-        msg="TypeError: sequence item 0: expected str instance, NoneType found"
-    )
     def test_funcname_cache(self):
         src = """\
 import torch
@@ -19958,6 +20169,19 @@ A.last
         self.assertEqual(res, t.sin())
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_metaclass_property(self):
+        def fn(x):
+            @enum.unique
+            class Color(enum.Enum):
+                RED = 1
+                GREEN = 2
+
+            return x + 1, [(k, v.value) for k, v in Color.__members__.items()]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_shared_mutation(self):
         def fn(t, wrap_in_tuple):
             state = ([],) if wrap_in_tuple else []
@@ -20649,6 +20873,32 @@ A.last
         x = torch.tensor(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_type_prepare(self):
+        def fn(x):
+            ns = type.__prepare__("C", ())
+            ns["a"] = 1
+            meta, ns2, kwds = types.prepare_class("D", (int,), {"metaclass": type})
+            return x + 1, ns, meta, ns2, kwds, int.__prepare__("E", (), k=1)
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_type_three_args(self):
+        def fn(x):
+            C = type("C", (), {"a": 1})
+            D = type("D", (C,), {"b": 2})
+            E = types.new_class("E", (D,))
+            try:
+                type("F", (1,), {})
+            except TypeError as e:
+                err = str(e)
+            out = (C.__name__, C.__module__, D.__mro__[1] is C, issubclass(E, C), err)
+            return x + D.a + D().b, out
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_constant_fold_str_conversions(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
@@ -20659,6 +20909,39 @@ A.last
         res = fn(x)
         expected = hex(255) + oct(8) + bin(3) + ascii("hello") + format(42, "x")
         self.assertEqual(res, x + len(expected))
+
+    def test_builtin_format_with_spec(self):
+        def fn(x):
+            out = [format("ab", ">5"), format(3, ">4"), format(1.5, ".3f"), format(10)]
+            for args in ((1, 2), ("s", "d")):
+                try:
+                    format(*args)
+                except (TypeError, ValueError) as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize(
+        "call",
+        [
+            lambda: hasattr(x=2),
+            lambda: staticmethod(func=id),
+            lambda: classmethod(),
+            lambda: itertools.product(0, repeat=1, foo=2),
+            lambda: itertools.product(0, foo=2),
+        ],
+    )
+    def test_builtin_call_error_messages(self, call):
+        def fn(x):
+            try:
+                call()
+            except TypeError as e:
+                return x + 1, str(e)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_builtin_bytes_zero_args(self):
         @torch.compile(backend="eager", fullgraph=True)
@@ -21321,6 +21604,45 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_split(t), torch.tensor(13))
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
+
+    @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
+    def test_constant_fold_skips_unspecialized_float(self, op):
+        # random.random() traces to an UnspecializedPythonVariable, which has no
+        # constant value, so these must be traced rather than constant folded.
+        call = {
+            "cast": lambda: typing.cast(float, random.random()),
+            "add": lambda: operator.add(random.random(), 1.0),
+            "neg": lambda: operator.neg(random.random()),
+            "truth": lambda: operator.truth(random.random()),
+            "sqrt": lambda: math.sqrt(random.random()),
+        }[op]
+
+        def fn(x):
+            return x * call()
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_data_dependent_branch_before_any_graph_node(self):
+        # random.random() becomes a graph input, so the graph break in the
+        # inlined helper bubbles up before the graph has any node to print.
+        def helper(r):
+            if r:
+                return 2
+            return 3
+
+        def fn(x):
+            return x * helper(random.random())
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
 
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_compile_exec_function_no_cache_thrash(self):

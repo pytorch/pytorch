@@ -221,6 +221,7 @@ class DecompShardingStrategy:
         fake_mesh = self._get_fake_mesh(mesh.device_type)
         single_dim_strategies = []
         output_placements: list[Placement | tuple[Placement, ...]] = []
+        skipped_data_dependent = False
         for input_placements in candidate_placements:
             try:
                 output = self._propagate_through_decomp(
@@ -231,7 +232,8 @@ class DecompShardingStrategy:
             except NotImplementedError:
                 return None
             except GuardOnDataDependentSymNode:
-                return None
+                skipped_data_dependent = True
+                continue
             except (RuntimeError, KeyError, IndexError):
                 # TODO(pianpwk): RuntimeError is raised when redistribution is detected; switch to a custom error type
                 # Runtime/KeyError/IndexError can also occur in view ops
@@ -243,6 +245,8 @@ class DecompShardingStrategy:
             single_dim_strategies.append(output_placements + list(input_placements))
 
         if not single_dim_strategies:
+            if skipped_data_dependent:
+                return None
             raise AssertionError(
                 "Sharding propagation should have produced at least Replicate() strategy"
             )
@@ -294,6 +298,7 @@ class DecompShardingStrategy:
             input_index=n_outputs,
             output_tensor_meta=output_tensor_meta,
             full_mesh_strategy_filter=avg_needs_even_inputs,
+            allow_unbacked_sharding=False,
         )
 
     def _propagate_through_decomp(
