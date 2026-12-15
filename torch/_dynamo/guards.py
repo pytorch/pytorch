@@ -937,6 +937,10 @@ class GuardBuilder(GuardBuilderBase):
         # tensor match guards make sure we actually have tensors)
         self.shape_env_code: list[GuardCodeList] = []
         self.shape_env_verbose_code_parts: list[str] = []
+        self.shape_env_unbacked_expr_sources: dict[
+            int, tuple[tuple[str, str | None], ...]
+        ] = {}
+        self.shape_env_is_cpp: bool = False
 
         # Collect the guard managers and debug info to insert no tensor aliasing
         # guards.
@@ -3437,7 +3441,11 @@ class GuardBuilder(GuardBuilderBase):
                 # No valid C++ compiler to compile the shape guard
                 pass
             else:
-                self.shape_env_verbose_code_parts = verbose_code_parts.exprs
+                self.shape_env_verbose_code_parts = list(verbose_code_parts.exprs)
+                self.shape_env_unbacked_expr_sources = dict(
+                    verbose_code_parts.unbacked_expr_sources
+                )
+                self.shape_env_is_cpp = True
                 install_symbolic_shape_guard(
                     guard_managers,
                     len(int_source_to_symbol),
@@ -3453,7 +3461,11 @@ class GuardBuilder(GuardBuilderBase):
         # at the very end of the RootGuardManager via epilogue guards.
         # TODO(anijain2305,williamwen42) - Consider moving this to C++.
         if python_code_parts.exprs:
-            self.shape_env_verbose_code_parts = verbose_code_parts.exprs
+            self.shape_env_verbose_code_parts = list(verbose_code_parts.exprs)
+            self.shape_env_unbacked_expr_sources = dict(
+                verbose_code_parts.unbacked_expr_sources
+            )
+            self.shape_env_is_cpp = False
             self.add_python_lambda_leaf_guard_to_root(
                 python_code_parts.exprs,
                 verbose_code_parts.exprs,
@@ -5207,40 +5219,19 @@ class CheckFunctionManager:
             and not torch.compiler._is_non_strict_tracing()
         ):
             if not self.guard_manager.check(output_graph.local_scope):
+                guard_debug_info = self.guard_manager.check_verbose(
+                    output_graph.local_scope
+                )
+                self._maybe_raise_unbacked_constraint_violation(
+                    output_graph, builder, guard_debug_info
+                )
                 reasons = get_guard_fail_reason_helper(
                     self.guard_manager,
                     output_graph.local_scope,
                     CompileContext.current_compile_id(),
                     backend=None,  # no need to set this because we are trying to find the offending guard entry
+                    guard_debug_info=guard_debug_info,
                 )
-                # Constraints on unbacked inputs (e.g. ShapesSpec bounds,
-                # derived/dedup equalities, or mark_unbacked min/max/shape_id)
-                # are enforced via SHAPE_ENV guards rather than eagerly at
-                # symbol creation time, so an input that violates them fails
-                # the SHAPE_ENV guard on the very frame it was created.
-                shape_env = output_graph.shape_env
-                shape_guards = builder.shape_env_verbose_code_parts
-                if shape_env is not None and shape_env.unbacked_inputs and shape_guards:
-                    debug_info = self.guard_manager.check_verbose(
-                        output_graph.local_scope
-                    )
-                    # C++ SymbolicShapeGuard appends a trailing
-                    # '"Shape guard failed with values: ..."' diagnostic to
-                    # verbose_code_parts (torch/csrc/dynamo/guards.cpp).
-                    is_shape_env_guard = not debug_info.result and (
-                        debug_info.verbose_code_parts == shape_guards
-                        or (
-                            len(debug_info.verbose_code_parts) == len(shape_guards) + 1
-                            and debug_info.verbose_code_parts[:-1] == shape_guards
-                            and debug_info.verbose_code_parts[-1].startswith(
-                                '"Shape guard failed with values:'
-                            )
-                        )
-                    )
-                    if is_shape_env_guard:
-                        raise ConstraintViolationError(
-                            f"Input violates a constraint on its dynamic shapes: {reasons}"
-                        )
                 raise AssertionError(
                     "Guard failed on the same frame it was created. This is a bug - please create an issue."
                     f"Guard fail reason: {reasons}"
@@ -5307,6 +5298,96 @@ class CheckFunctionManager:
         # e.g., not setting output_graph = None can keep hold of nn_modules.
         self._weakrefs.clear()
         self.output_graph = None
+
+    def _maybe_raise_unbacked_constraint_violation(
+        self,
+        output_graph: OutputGraphCommon,
+        builder: GuardBuilder,
+        guard_debug_info: Any,
+    ) -> None:
+        """Raise ConstraintViolationError when a same-frame guard failure is
+        caused solely by SHAPE_ENV guard expression(s) referencing unbacked
+        inputs (e.g. ShapesSpec bounds/equalities or mark_unbacked constraints).
+
+        Non-SHAPE_ENV failures and backed shape-guard failures remain internal
+        Dynamo bugs and return without raising so the caller emits AssertionError.
+        """
+        shape_env = output_graph.shape_env
+        shape_guards = builder.shape_env_verbose_code_parts
+        unbacked_expr_sources = builder.shape_env_unbacked_expr_sources
+        if (
+            guard_debug_info.result
+            or shape_env is None
+            or not shape_env.unbacked_inputs
+            or not shape_guards
+            or not unbacked_expr_sources
+        ):
+            return
+
+        # C++ SymbolicShapeGuard::check_verbose_nopybind appends one trailing
+        # diagnostic entry to verbose_code_parts (torch/csrc/dynamo/guards.cpp);
+        # the Python lambda guard returns verbose_code_parts directly.
+        verbose_parts = guard_debug_info.verbose_code_parts
+        expected_len = len(shape_guards) + (1 if builder.shape_env_is_cpp else 0)
+        if (
+            len(verbose_parts) != expected_len
+            or verbose_parts[: len(shape_guards)] != shape_guards
+        ):
+            return
+
+        global_scope = self.guard_manager.global_scope
+        closure_vars = self.guard_manager.closure_vars
+        if global_scope is None or closure_vars is None:
+            return
+        scope = {"L": output_graph.local_scope, "G": global_scope["G"]}
+        scope.update(closure_vars)
+
+        failing_indices: list[int] = []
+        for i, part in enumerate(shape_guards):
+            eval_globals = dict(global_scope)
+            eval_globals["__compile_source__"] = part
+            try:
+                res = eval(part, eval_globals, scope)
+            except Exception:
+                return
+            if not isinstance(res, bool):
+                return
+            if not res:
+                failing_indices.append(i)
+
+        if not failing_indices or not all(
+            i in unbacked_expr_sources for i in failing_indices
+        ):
+            return
+
+        violated_exprs = [
+            strip_local_scope(shape_guards[i].split("  #", 1)[0])
+            for i in failing_indices
+        ]
+        observed_values: list[str] = []
+        seen_display_sources: set[str] = set()
+        for i in failing_indices:
+            for src_expr, label in unbacked_expr_sources[i]:
+                display_src = strip_local_scope(src_expr)
+                if display_src in seen_display_sources:
+                    continue
+                try:
+                    actual_val = eval(src_expr, dict(global_scope), scope)
+                except Exception:
+                    continue
+                seen_display_sources.add(display_src)
+                if label and label != display_src:
+                    observed_values.append(f"{display_src} ({label}) = {actual_val}")
+                else:
+                    observed_values.append(f"{display_src} = {actual_val}")
+
+        details = "; ".join(violated_exprs)
+        if observed_values:
+            details += f" (got {', '.join(observed_values)})"
+        raise ConstraintViolationError(
+            f"Input violates a constraint on its dynamic shapes: {details}. "
+            'For more information, run with TORCH_LOGS="+dynamic".'
+        )
 
     # serialize_guards still accepts an ID_MATCH, FUNCTION_MATCH, CLASS_MATCH or
     # MODULE_MATCH that is_portable_identity_guard accepts.

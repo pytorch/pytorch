@@ -190,6 +190,7 @@ def get_guard_fail_reason_helper(
     compile_id: CompileId | None,
     backend: Callable[..., object] | None,
     cache_entry_backend: Callable[..., object] | None = None,
+    guard_debug_info: Any = None,
 ) -> str:
     """
     Return the reason why `guard_manager` failed.
@@ -208,7 +209,8 @@ def get_guard_fail_reason_helper(
     no_tensor_aliasing_check_failed = False
 
     verbose_code_parts: list[str] = []
-    guard_debug_info = guard_manager.check_verbose(f_locals)
+    if guard_debug_info is None:
+        guard_debug_info = guard_manager.check_verbose(f_locals)
     user_stack_str = ""
 
     # For test_export_with_map_cond, the check_verbose fail even without the
