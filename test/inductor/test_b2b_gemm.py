@@ -608,6 +608,82 @@ class B2BGEMMTest(TestCase):
         self.assertEqual(shape_env.guards, [])
 
     @parametrize("left_assoc", (False, True))
+    @recover_orig_fp32_precision
+    def test_b2b_gemm_tf32_policy_without_tf32_support(self, left_assoc):
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_tf32_supported", return_value=False),
+        ):
+            self.check_tf32_policy(
+                left_assoc,
+                "cuda",
+                (16, 512, 512, 512),
+                SizeVarAllocator(),
+                (False, False),
+            )
+
+    @parametrize("left_assoc", (False, True))
+    @torch._inductor.config.patch(b2b_gemm_pass=True)
+    def test_b2b_gemm_rejects_float64(self, device, left_assoc):
+        def fn(a, b, c):
+            return (a @ b) @ c if left_assoc else a @ (b @ c)
+
+        torch.manual_seed(0)
+        m, n = (256, 32) if left_assoc else (32, 256)
+        a, b, c = (
+            torch.randn(shape, device=device, dtype=torch.float64)
+            for shape in ((m, n), (n, m), (m, n))
+        )
+        with patch(
+            "torch._inductor.fx_passes.b2b_gemm.autotune_select_algorithm",
+            self.select_fused,
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b, c)
+        code = "\n".join(codes)
+        self.assertNotIn("B2B_GEMM_LEFT_TRITON_ENTRANCE", code)
+        self.assertNotIn("B2B_GEMM_RIGHT_TRITON_ENTRANCE", code)
+        self.assertEqual(counters["inductor"]["b2b_gemm"], 0)
+        self.assertEqual(actual, fn(a, b, c), exact_dtype=True)
+
+    @parametrize("left_assoc", (False, True))
+    @recover_orig_fp32_precision
+    @torch._inductor.config.patch(
+        b2b_gemm_pass=True, compile_threads=1, force_disable_caches=True
+    )
+    @patch.dict(os.environ, {"TRITON_F32_DEFAULT": "tf32"})
+    def test_b2b_gemm_ieee_ignores_triton_f32_default(self, device, left_assoc):
+        try:
+            from triton import knobs
+        except ImportError:
+            self.skipTest("triton.knobs not available")
+        # Kernels compile in this process, so they see the override.
+        self.assertEqual(knobs.language.fp32_default, "tf32")
+
+        def fn(a, b, c):
+            return (a @ b) @ c if left_assoc else a @ (b @ c)
+
+        torch.manual_seed(314159)
+        torch.set_float32_matmul_precision("highest")
+        m, n = (256, 32) if left_assoc else (32, 256)
+        a, b, c = (
+            torch.randn(shape, device=device, dtype=torch.float32)
+            for shape in ((m, n), (n, m), (m, n))
+        )
+        expected = fn(a.double(), b.double(), c.double()).float()
+        with patch(
+            "torch._inductor.fx_passes.b2b_gemm.autotune_select_algorithm",
+            self.select_fused,
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b, c)
+        code = "\n".join(codes)
+        assoc = "LEFT" if left_assoc else "RIGHT"
+        self.assertIn(f"B2B_GEMM_{assoc}_TRITON_ENTRANCE", code)
+        self.assertIn("ALLOW_TF32_INNER : tl.constexpr = False", code)
+        self.assertIn("ALLOW_TF32_OUTER : tl.constexpr = False", code)
+        self.assertEqual(actual, expected, atol=1e-3, rtol=1e-5, exact_dtype=True)
+
+    @parametrize("left_assoc", (False, True))
     @parametrize(
         "inner_dtype,outer_dtype,allow_tf32",
         (

@@ -1138,6 +1138,32 @@ class TestProfiler(TestCase):
                     )
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(
+        not (IS_LINUX or IS_WINDOWS),
+        "Process names are only supported on Linux and Windows",
+    )
+    def test_profiler_process_metadata(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(1)
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                trace = json.load(f)
+
+        pid = os.getpid()
+        metadata = {
+            event["name"]: event["args"]
+            for event in trace["traceEvents"]
+            if event.get("ph") == "M" and event.get("pid") == pid
+        }
+        self.assertEqual(
+            metadata.get("process_name"), {"name": os.path.basename(sys.executable)}
+        )
+        self.assertEqual(metadata.get("process_labels"), {"labels": "CPU"})
+        self.assertEqual(metadata.get("process_sort_index"), {"sort_index": pid})
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_profiler_trace_sanitizes_python_function_names(self):
         def template():
             return None
@@ -1595,6 +1621,15 @@ torch.ones(10) * 2
             [None, None, [6], None, None, None, None, [True, False, False]],
             concrete["aten::native_layer_norm_backward"],
         )
+
+    def test_record_shapes_without_profile_memory(self):
+        x = torch.ones(4)
+        with profile(record_shapes=True) as p:
+            x.mul(2)
+        self.assertTrue(any(e.name == "aten::mul" for e in p.events()))
+
+        # Tensors that were op inputs during profiling can still be swapped.
+        torch.utils.swap_tensors(x, torch.zeros(4))
 
     def test_concrete_inputs_profiling_toggling(self):
         try:

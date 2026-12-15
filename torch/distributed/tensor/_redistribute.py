@@ -28,6 +28,7 @@ from torch.distributed.tensor._utils import assert_no_mixed_partial_types
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -457,6 +458,9 @@ def _optimize_transform_infos(
 
         # Both sources must be partial
         if not (src1.is_partial() and src2.is_partial()):
+            return False
+
+        if isinstance(src1, _MaskPartial) or isinstance(src2, _MaskPartial):
             return False
 
         # Only sum and avg can be merged (both use sum reduction, avg just scales)

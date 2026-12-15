@@ -5,6 +5,7 @@ from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_gather_tensor
 from torch.distributed._local_tensor import (
     local_tensor_mode,
@@ -26,10 +27,12 @@ from torch.distributed.tensor import (
     Shard,
     zeros,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    subtest,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import reduce_local_int
@@ -122,6 +125,56 @@ class LocalTensorWorldTest(LocalTensorTestBase):
             dist.destroy_process_group()
         except AssertionError:
             pass
+
+
+class TestLocalTensorDistribute(LocalTensorWorldTest):
+    world_size = 4
+
+    @parametrize("mesh_shape", [subtest((4,), "flat"), subtest((2, 2), "grid")])
+    @parametrize("op", ["add_", "copy_", "add_out"])
+    def test_replicate_plain_tensor_mutation(self, device, mesh_shape, op):
+        initial = torch.zeros(4, 2, device=device)
+        update = torch.ones_like(initial)
+        with LocalTensorMode(self.world_size) as mode:
+            mesh = init_device_mesh(self.device_type, mesh_shape)
+            repl = [Replicate()] * mesh.ndim
+            acc = distribute_tensor(initial, mesh, repl)
+            sharded = [Shard(0)] + repl[1:]
+            rhs = distribute_tensor(update, mesh, sharded).redistribute(placements=repl)
+            if op == "add_out":
+                result = torch.add(acc, rhs, out=acc)
+            else:
+                result = getattr(acc, op)(rhs)
+            self.assertIs(result, acc)
+            self.assertEqual(acc.to_local(), update)
+
+            local = acc.to_local()
+            self.assertIsInstance(local, LocalTensor)
+            with mode.disable():
+                local._local_tensors[0].add_(1)
+                for rank in range(1, self.world_size):
+                    self.assertEqual(local._local_tensors[rank], update)
+
+    def test_replicate_plain_tensor_batch_norm(self, device):
+        inp = torch.arange(32, device=device, dtype=torch.float32).reshape(4, 2, 2, 2)
+        mean = torch.zeros(2, device=device)
+        var = torch.ones(2, device=device)
+        ref_mean, ref_var = mean.clone(), var.clone()
+        expected = F.batch_norm(inp, ref_mean, ref_var, training=True, momentum=0.1)
+        with LocalTensorMode(self.world_size):
+            mesh = init_device_mesh(self.device_type, (self.world_size,))
+            repl = [Replicate()]
+            # Sharding creates LocalTensor locals so batch_norm runs once per rank.
+            x = distribute_tensor(inp, mesh, [Shard(0)]).redistribute(placements=repl)
+            dt_mean = distribute_tensor(mean, mesh, repl)
+            dt_var = distribute_tensor(var, mesh, repl)
+            result = F.batch_norm(x, dt_mean, dt_var, training=True, momentum=0.1)
+            self.assertEqual(result.to_local(), expected)
+            self.assertEqual(dt_mean.to_local(), ref_mean)
+            self.assertEqual(dt_var.to_local(), ref_var)
+
+
+instantiate_device_type_tests(TestLocalTensorDistribute, globals())
 
 
 class TestLocalTensorWorld2(LocalTensorWorldTest):
