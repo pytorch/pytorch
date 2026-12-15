@@ -2922,9 +2922,20 @@ class triton:
     mix_order_reduction_initial_xblock = 1
 
     mix_order_reduction_split_size: int | None = None
+    # Mix-order reductions whose column sums keep regular second stages (see
+    # mix_order_reduction_finalize_pass) use the heuristic split size: the size of
+    # their partials buffers is fixed before codegen. This autotune covers only the
+    # reductions that keep the ATen finalize.
     mix_order_reduction_autotune_split_size = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_AUTOTUNE_SPLIT_SIZE", "0")
         == "1"
+    )
+    # Finalize the column sums of mix-order reductions with regular Inductor second
+    # stages (Scheduler.finalize_mix_order_reductions). A rollback switch: if False,
+    # every mix-order reduction keeps the ATen finalize of its partial sums from a
+    # workspace.
+    mix_order_reduction_finalize_pass = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_FINALIZE_PASS", "1") == "1"
     )
     # If set to true, will skip some non-critical checks in the mix order reduction
     # this could be helpful to avoid recompilations in some cases

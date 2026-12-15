@@ -7994,6 +7994,25 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.prologue.clear()
         self.prologue_cache.clear()
 
+    def _check_mix_order_partials_layout(self, name: str) -> None:
+        """Check the layout that the partial-sum stores below assume; see Note
+        [Mix-order partials buffers] in scheduler.py."""
+        layout = V.graph.get_buffer(name).get_layout()
+        sizevars = V.graph.sizevars
+        if not (
+            layout.dtype == torch.float32
+            and len(layout.size) == 2
+            and layout.is_contiguous()
+            and sizevars.statically_known_equals(
+                layout.size[0], self.mix_order_splits()
+            )
+            and sizevars.statically_known_equals(layout.size[1], self.numels["r0_"])
+        ):
+            raise AssertionError(
+                f"{name}: expected a contiguous float32 [{self.mix_order_splits()}, "
+                f"{self.numels['r0_']}] partials buffer, got {layout}"
+            )
+
     def codegen_body(self):
         """
         Concat output code from index_code, loads, compute, stores,
@@ -8102,7 +8121,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         )
                     self.body.writeline(f"{name} = {updated}")
 
-            for idx in range(len(self.saved_partial_accumulate)):
+            for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+                if self.mix_order_partials_in_buffers:
+                    self._check_mix_order_partials_layout(partial_accum.buffer_name)
+                    ptr = self.args.output(partial_accum.buffer_name)
+                    self.body.writeline(
+                        f"tl.store({ptr} + tl.program_id(0) * r0_numel + r0_index, accum{idx}, r0_mask)"
+                    )
+                    continue
                 self.body.writeline(
                     f"tl.store(ws_ptr + (tl.program_id(0) + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
                 )

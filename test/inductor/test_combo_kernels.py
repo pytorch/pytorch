@@ -26,6 +26,7 @@ from torch._inductor.codegen.triton_combo_kernel import (
     LARGE_NUMELS,
 )
 from torch._inductor.compile_worker.subproc_pool import SubprocException
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.scheduler import _is_loop_carried_compile_error, Scheduler
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
@@ -925,9 +926,15 @@ class ComboKernelTests(TestCase):
         out_compiled, code = run_and_get_code(fn_c, *inps)
         self.assertEqual(out_eager, out_compiled)
         # [row_sum, col_sum] will became 1 kernel MixOrderReductionGrid
+        # [col_sum] a second-stage kernel finalizes its partial sums if Inductor
+        # splits col_sum, which needs fewer than 64 * num_sm outputs
         # [row_sum_reduced] will become a separate kernel due to the consumer
         # [y_sum, z_sum] will become a combo kernel
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+        num_sm = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
+        split = 1024 < 64 * num_sm
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, 4 if split else 3
+        )
 
     @requires_gpu_and_triton
     def test_combo_kernel_scalar_store_broadcast(self):

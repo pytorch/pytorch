@@ -22137,7 +22137,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         canonicalize_output_graph_node_order=False,
         capture_dynamic_output_shape_ops=True,
     )
-    @config.patch({"triton.enable_pdl": True})
+    # The finalize pass would give b's final reduction a kernel of its own.
+    @config.patch(
+        {"triton.enable_pdl": True, "triton.mix_order_reduction_finalize_pass": False}
+    )
     def test_pdl_kernel_after_folded_reduction_waits(self):
         if not config.triton.mix_order_reduction:
             raise unittest.SkipTest("needs a mix order reduction")
