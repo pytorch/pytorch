@@ -23,55 +23,43 @@ enum class NcclEpLayout : int64_t {
 enum class NcclEpHtFlow : int64_t { Auto = 0, PushPull = 1, PullPush = 2 };
 
 struct NcclEpCommState;
+struct NcclEpHandleState;
 
 struct NcclEpGroup : c10::intrusive_ptr_target {
-  void* group{nullptr}; // ncclEpGroup_t, opaque to avoid including nccl_ep.h
   std::string group_name;
   int64_t num_local_experts{0};
   int64_t max_dispatch_tokens_per_rank{0};
   int64_t max_recv_tokens_per_rank{0};
   int64_t max_token_bytes{0};
-  c10::DeviceIndex device_index{-1};
   std::shared_ptr<NcclEpCommState> comm_state;
 
-  explicit NcclEpGroup(c10::DeviceIndex device);
+  NcclEpGroup(
+      c10::DeviceIndex device,
+      const c10::intrusive_ptr<::c10d::ProcessGroup>& pg);
   ~NcclEpGroup();
   void close();
 };
 
 struct NcclEpHandle : c10::intrusive_ptr_target {
-  // Native handle destruction dereferences the group; release it last.
   c10::intrusive_ptr<NcclEpGroup> group;
-  void* handle{nullptr}; // ncclEpHandle_t, opaque
+  std::shared_ptr<NcclEpHandleState> state;
   NcclEpLayout layout{NcclEpLayout::Unset}; // queried for output shapes
   std::string group_name; // for symm_mem zero-copy rendezvous lookup
-  // The library stashes topk_idx's device pointer on the handle (per nccl_ep.h:
-  // "User-owned (do not free). LL reads directly; HT uses cached
-  // hybridep.topk_idx"). recv_total_counter is allocated by us and read back
-  // by nccl_ep_handle_get_num_recv_tokens. recv_expert_counter is written by
-  // HT FLAT metadata (and may be caller-owned); keep all three alive for the
-  // handle's lifetime so nccl_ep can't read freed memory.
-  at::Tensor topk_idx;
-  at::Tensor recv_total_counter;
-  at::Tensor recv_expert_counter;
-
   NcclEpHandle(
       c10::intrusive_ptr<NcclEpGroup> group,
-      void* handle,
+      std::shared_ptr<NcclEpHandleState> state,
       NcclEpLayout layout,
-      std::string group_name,
-      at::Tensor topk_idx,
-      at::Tensor recv_total_counter,
-      at::Tensor recv_expert_counter)
+      std::string group_name)
       : group(std::move(group)),
-        handle(handle),
+        state(std::move(state)),
         layout(layout),
-        group_name(std::move(group_name)),
-        topk_idx(std::move(topk_idx)),
-        recv_total_counter(std::move(recv_total_counter)),
-        recv_expert_counter(std::move(recv_expert_counter)) {}
+        group_name(std::move(group_name)) {}
   ~NcclEpHandle();
 };
+
+TORCH_API void nccl_ep_release_process_group(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
+    bool abort);
 
 TORCH_API c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
