@@ -1464,8 +1464,29 @@ Keyword args:
 # The public functions above are builtin functions from torch._C, so their
 # __module__ points at the private submodule that defines them. Point it at
 # this public module instead, as required by the public API guidelines.
+#
+# A builtin's __name__ cannot be changed, so e.g. torch.special.erf keeps the C name
+# 'special_erf' and its qualified name becomes 'torch.special.special_erf'. That name
+# must still resolve to the same object, otherwise pickle, FX code generation and
+# torch.package break. Registering the C name in globals() would make it show up in
+# dir() as if it were public API, so resolve it through module __getattr__ (PEP 562)
+# instead: attribute access works, dir() and __all__ stay clean.
+_c_name_to_obj = {}
 for _name in __all__:
     _obj = globals().get(_name)
     if _obj is not None and getattr(_obj, "__module__", "").startswith("torch._C"):
+        if _obj.__name__ != _name:
+            _c_name_to_obj[_obj.__name__] = _obj
         _obj.__module__ = __name__
+
+
+def __getattr__(name: str) -> object:
+    try:
+        return _c_name_to_obj[name]
+    except KeyError:
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}"
+        ) from None
+
+
 del _name, _obj

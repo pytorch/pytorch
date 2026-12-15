@@ -3185,9 +3185,38 @@ Example::
 # The public functions above are builtin functions from torch._C, so their
 # __module__ points at the private submodule that defines them. Point it at
 # this public module instead, as required by the public API guidelines.
+#
+# A builtin's __name__ cannot be changed, so e.g. torch.linalg.cholesky keeps the C name
+# 'linalg_cholesky' and its qualified name becomes 'torch.linalg.linalg_cholesky'. That
+# name must still resolve to the same object, otherwise pickle, FX code generation and
+# torch.package break. Registering the C name in globals() would make it show up in
+# dir() as if it were public API, so resolve it through module __getattr__ (PEP 562)
+# instead: attribute access works, dir() and __all__ stay clean.
+_c_name_to_obj = {}
 for _name, _obj in list(globals().items()):
     if not _name.startswith("_") and getattr(_obj, "__module__", "").startswith(
         "torch._C"
     ):
+        if _obj.__name__ != _name:
+            _c_name_to_obj[_obj.__name__] = _obj
         _obj.__module__ = __name__
+
+# LinAlgError is a class, so unlike the builtins above its __name__ and
+# __qualname__ can be corrected to the public name. Without this its
+# qualified name would be "torch.linalg._LinAlgError", which does not
+# exist, and pickling the class or a raised instance would fail. The
+# torch._C._LinAlgError alias keeps referring to the same class.
+LinAlgError.__name__ = "LinAlgError"
+LinAlgError.__qualname__ = "LinAlgError"
+
+
+def __getattr__(name: str) -> object:
+    try:
+        return _c_name_to_obj[name]
+    except KeyError:
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}"
+        ) from None
+
+
 del _name, _obj
