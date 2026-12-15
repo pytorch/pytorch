@@ -100,8 +100,11 @@ class FakeGitHub(GitHub):
         refuse_inline=False,
         comments=None,
         files=(),
+        poster=AUTHOR,
     ):
         super().__init__("token", "o/r")
+        # The login new reviews are posted as.
+        self.poster = poster
         self.files = list(files)
         self.head = head
         self.labels = [{"name": n} for n in labels]
@@ -154,7 +157,7 @@ class FakeGitHub(GitHub):
                 "id": 999,
                 "node_id": "N999",
                 "html_url": NEW_URL,
-                "user": {"login": AUTHOR},
+                "user": {"login": self.poster},
                 "body": body["body"],
                 "state": {
                     "REQUEST_CHANGES": "CHANGES_REQUESTED",
@@ -164,7 +167,9 @@ class FakeGitHub(GitHub):
             self.reviews.append(new)
             self.comments += [
                 {
-                    **comment(9990 + i, 999, line=c["line"], path=c["path"]),
+                    **comment(
+                        9990 + i, 999, self.poster, line=c["line"], path=c["path"]
+                    ),
                     "body": c["body"],
                 }
                 for i, c in enumerate(body.get("comments") or [])
@@ -2348,6 +2353,126 @@ class TestWorkflowWiring(unittest.TestCase):
         )
         self.assertIn("REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}", step)
         self.assertIn("pull-requests: write", publish.split("steps:", 1)[0])
+
+
+APP = "pytorch-pr-review[bot]"
+
+
+class TestBothLogins(unittest.TestCase):
+    """New reviews come from the PR review App, or from GitHub Actions when
+    its token cannot be minted; reviews by either login are this workflow's."""
+
+    def test_a_new_review_hides_earlier_ones_of_both_logins(self):
+        for order in ((AUTHOR, APP), (APP, AUTHOR)):
+            with self.subTest(order=order):
+                gh = FakeGitHub(
+                    reviews=[
+                        old_review(5, author=order[0]),
+                        old_review(6, author=order[1]),
+                    ],
+                    comments=[
+                        comment(50, 5, author=order[0]),
+                        comment(60, 6, author=order[1]),
+                    ],
+                    poster=APP,
+                )
+                go(gh)
+                self.assertEqual(sorted(folds(gh)), [5, 6])
+                self.assertEqual(sorted(deleted(gh)), [50, 60])
+                self.assertEqual(minimized(gh), ["N6", "N5"])
+
+    def test_a_request_by_the_other_login_is_dismissed_before_it_is_hidden(self):
+        """A newer request replaces only its own login's in the review
+        decision, so the other login's would stand, hidden."""
+        for poster, who, dismissals in (
+            (APP, AUTHOR, ["5"]),
+            (APP, APP, []),
+            (AUTHOR, APP, ["5"]),
+        ):
+            with self.subTest(poster=poster, author=who):
+                gh = FakeGitHub(
+                    reviews=[old_review(5, author=who, state="CHANGES_REQUESTED")],
+                    poster=poster,
+                )
+                go(gh)
+                self.assertEqual(dismissed(gh), dismissals)
+                self.assertEqual(minimized(gh), ["N5"])
+
+    def test_hidden_requests_by_the_other_login_are_dismissed_too(self):
+        """A newer Actions request hides an older one without dismissing it;
+        both are dismissed when an App request replaces them."""
+        hidden = {**old_review(4, state="CHANGES_REQUESTED"), "minimized": True}
+        gh = FakeGitHub(
+            reviews=[hidden, old_review(5, state="CHANGES_REQUESTED")], poster=APP
+        )
+        go(gh)
+        self.assertEqual(dismissed(gh), ["4", "5"])
+        self.assertEqual(minimized(gh), ["N5"])
+
+    def test_a_request_that_cannot_be_dismissed_stays_visible(self):
+        class Refusing(FakeGitHub):
+            def request(self, method, path, body=None, idempotent=None):
+                if path.endswith("/dismissals"):
+                    raise GitHubError(403, "forbidden")
+                return super().request(method, path, body, idempotent)
+
+        gh = Refusing(reviews=[old_review(5, state="CHANGES_REQUESTED")], poster=APP)
+        with redirect_stdout(io.StringIO()) as out:
+            go(gh)
+        self.assertEqual((folds(gh), minimized(gh)), ([], []))
+        self.assertIn("could not dismiss replaced review 5", out.getvalue())
+
+    def test_a_clean_verdict_dismisses_requests_of_both_logins(self):
+        gh = FakeGitHub(
+            reviews=[
+                old_review(5, state="CHANGES_REQUESTED"),
+                old_review(6, author=APP, state="CHANGES_REQUESTED"),
+                old_review(7, author="someone", state="CHANGES_REQUESTED"),
+            ],
+            poster=APP,
+        )
+        self.assertEqual(go(gh, row(verdict="ready_for_human_review", findings=[])), 0)
+        self.assertEqual(dismissed(gh), ["5", "6"])
+
+    def test_mark_and_restore_reviews_of_both_logins(self):
+        for who in (AUTHOR, APP):
+            with self.subTest(author=who):
+                gh = FakeGitHub(
+                    reviews=[old_review(5, author=who, body=MARKER + "\nverdict")]
+                )
+                post_review.mark_pending(gh, 1, SHA, APP, "77", "no automated review")
+                self.assertNotEqual(gh.reviews[0]["body"], MARKER + "\nverdict")
+                post_review.restore_pending(gh, 1, APP, "77")
+                self.assertEqual(gh.reviews[0]["body"], MARKER + "\nverdict")
+
+    def test_opt_out_withdraws_requests_of_both_logins(self):
+        gh = FakeGitHub(
+            reviews=[
+                old_review(5, state="CHANGES_REQUESTED"),
+                old_review(6, author=APP, state="CHANGES_REQUESTED"),
+            ],
+            labels=["no automated review"],
+        )
+        post_review.withdraw_opted_out(gh, 1, APP, "no automated review")
+        self.assertEqual(dismissed(gh), ["5", "6"])
+
+    def test_backfill_tidies_hidden_reviews_of_both_logins(self):
+        hidden = [
+            {**old_review(5), "minimized": True},
+            {**old_review(6, author=APP), "minimized": True},
+        ]
+        gh = FakeGitHub(
+            reviews=hidden, comments=[comment(50, 5), comment(60, 6, author=APP)]
+        )
+        post_review.backfill(gh, 1, APP, 999)
+        self.assertEqual(sorted(folds(gh)), [5, 6])
+        self.assertEqual(gh.comments, [])
+
+    def test_a_human_review_with_the_marker_is_never_ours(self):
+        gh = FakeGitHub(reviews=[old_review(5, author="someone")], poster=APP)
+        go(gh)
+        self.assertEqual(folds(gh), [])
+        self.assertEqual(minimized(gh), [])
 
 
 if __name__ == "__main__":
