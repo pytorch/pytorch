@@ -3396,12 +3396,15 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False, backend="gloo")
     @skip_if_lt_x_gpu(4)
-    def test_init_from_local_shards_invalid_pin_memory(self):
-        # The shards are CPU tensors, but pin_memory=True still uses the active
-        # accelerator's pinned-memory allocator, so this cannot run on a
-        # CPU-only host: it stays on the ACCELERATOR class even though it does
-        # not take the injected device. An explicit backend keeps the case on
-        # Gloo instead of the variant's accelerator backend.
+    def test_init_from_local_shards_invalid_pin_memory(self, device):
+        # The shards are CPU tensors, but pin_memory=True allocates through the
+        # host allocator of the accelerator bound to this rank, so this cannot
+        # run on a CPU-only host: it stays on the ACCELERATOR class. The
+        # injected device names that accelerator; an explicit backend keeps the
+        # process group on Gloo instead of the variant's accelerator backend.
+        device_type = torch.device(device).type
+        self.assertEqual(torch.accelerator.current_accelerator().type, device_type)
+        self.assertTrue(torch.empty(1).pin_memory().is_pinned())
         self.assertEqual(dist.get_backend(), "gloo")
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
