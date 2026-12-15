@@ -26,14 +26,10 @@ def launch_plan(n: int, device_index: int) -> tuple[int, int, int]:
 
 
 def philox_args(
-    device_index: int, counter_offset: int, generator: torch.Generator | None = None
+    device_index: int, counter_offset: int
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     r"""Reserve Philox state; capture returns device-backed seed and offset."""
-    gen = (
-        generator
-        if generator is not None
-        else torch.cuda.default_generators[device_index]
-    )
+    gen = torch.cuda.default_generators[device_index]
     seed_t, offset_t, intra_t = gen.philox_state(counter_offset)
     return seed_t, offset_t, int(intra_t.item())
 
