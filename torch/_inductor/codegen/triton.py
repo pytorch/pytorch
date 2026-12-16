@@ -121,7 +121,6 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
-    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -1603,8 +1602,7 @@ class TritonOverrides(OpOverrides):
             # Triton's conversion then rounds once. The result is exact in
             # dtype, also when it stays in the compute type for fused users.
             if dtype in TRITON_FLOAT8_DTYPES or torch.version.hip is not None:
-                rn = f'{x}.to(tl.float32, fp_downcast_rounding="rtne")'
-                x = f'triton_helpers.round_toward({x}, {rn}, "to_odd", 0.0)'
+                x = f'triton_helpers.round_toward({x}, tl.float32, "to_odd", 0.0)'
             out = f"{x}.to({triton_type(dtype)})"
             if use_compute_types and upcast_compute_type(dtype) != dtype:
                 return f"{out}.to({triton_compute_type(dtype)})"
@@ -1682,20 +1680,13 @@ class TritonOverrides(OpOverrides):
             return TritonOverrides.inline_asm_elementwise(
                 x, asm=asm, constraints=constraints, dtype=dtype, pack=pack
             )
-        # Rounded to nearest by step's instruction, then stepped. round_toward
-        # converts back with Triton's float8 conversions, which convert several
-        # values at once.
+        # Triton's float8 conversions convert several values at once.
         V.kernel.min_elem_per_thread = max(
             V.kernel.min_elem_per_thread,
             _get_min_elements_per_thread(step.src, step.dtype),
         )
-        nearest = dataclasses.replace(step, rounding="to_nearest_even", adjusted=False)
-        expr = TritonOverrides._rounded_step(x, nearest)
-        rounded = V.kernel.cse.generate(
-            V.kernel.compute, expr, dtype=step.dtype, shape=x.shape
-        )
         saturation = ptx_cvt.saturation(step.dtype)
-        return f'triton_helpers.round_toward({x}, {rounded}, "{step.rounding}", {saturation})'
+        return f'triton_helpers.round_toward({x}, {triton_type(step.dtype)}, "{step.rounding}", {saturation})'
 
     @staticmethod
     def _shaped_constant(value, dtype, shape):
@@ -8589,7 +8580,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": triton_fp_fusion_enabled(),
+            "enable_fp_fusion": (
+                config.triton.enable_fp_fusion and not config.emulate_precision_casts
+            ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
