@@ -21,7 +21,7 @@ GITHUB_API_URL = "https://api.github.com"
 
 @dataclass
 class GitHubComment:
-    body_text: str
+    body_text: str | None
     created_at: str
     author_login: str
     author_url: str | None

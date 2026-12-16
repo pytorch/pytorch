@@ -22,6 +22,7 @@ from torch._C import FileCheck
 from torch._dynamo.testing import CompileCounterWithBackend, rand_strided
 from torch._dynamo.utils import same
 from torch._inductor import config, cpu_vec_isa, metrics, test_operators
+from torch._inductor.autotune_process import CppBenchmarkRequest
 from torch._inductor.codegen.cpp import (
     CppKernelProxy,
     CppOverrides,
@@ -707,6 +708,19 @@ class CPUReproTests(TestCase):
         compiled = torch.compile(torch.func.grad(fn), backend="inductor", dynamic=True)
         result = compiled(x)
         torch.testing.assert_close(result, expected)
+
+    def test_compile_dynamic_nested_roll(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209573
+        def fn(x, w):
+            y = F.conv2d(x, w, padding=1)
+            y = F.interpolate(y, scale_factor=0.5, mode="nearest")
+            y = torch.roll(y, shifts=(1, -1), dims=(2, 3))
+            return torch.roll(y, shifts=(1, -1), dims=(2, 3))
+
+        x = torch.randn(1, 128, 2, 4, dtype=torch.bfloat16)
+        w = torch.randn(1, 128, 2, 2, dtype=torch.bfloat16)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        torch.testing.assert_close(compiled(x, w), fn(x, w))
 
     @config.patch(freezing=True)
     @requires_mkl
@@ -1710,6 +1724,24 @@ class CPUReproTests(TestCase):
                 torch._dynamo.reset()
                 actual, code = run_and_get_cpp_code(torch.compile(fn), x)
             self.assertEqual(".exp_u20()" in code, enabled)
+            self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
+
+    @requires_vectorization
+    def test_vec_exp_u20_sigmoid(self):
+        def fn(x):
+            return torch.sigmoid(x)
+
+        x = torch.randn(4, 24) * 10
+        # exp_u20 rounds to 0 below -104 and clamps above 88.7.
+        x[3, :11] = torch.tensor(
+            [-math.inf, -1e30, -200, -104.5, -88.8, 88.8, 104.5, 200, 1e30, math.inf]
+            + [math.nan]
+        )
+        for enabled in (False, True):
+            with config.patch({"cpp.vec_exp_u20": enabled}):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(torch.compile(fn), x)
+            self.assertEqual(".neg().exp_u20()" in code, enabled)
             self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
 
     @requires_vectorization
@@ -7063,6 +7095,25 @@ class CPUReproTests(TestCase):
             fn,
             (torch.randn(1000), torch.rand(1000)),
         )
+
+    @requires_vectorization
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,CPP",
+    )
+    def test_bmm_template_export(self):
+        left = torch.randn(4, 8, 8)
+        right = torch.randn(4, 8, 8)
+        with patch.object(
+            CppBenchmarkRequest,
+            "make_run_fn",
+            autospec=True,
+            side_effect=CppBenchmarkRequest.make_run_fn,
+        ) as make_run_fn:
+            actual = torch.compile(torch.bmm, fullgraph=True)(left, right)
+            self.assertEqual(actual, torch.bmm(left, right), atol=1e-5, rtol=1e-5)
+
+        self.assertGreater(make_run_fn.call_count, 0)
 
     def test_max_autotune_bmm_omp_dynamic(self):
         try:
