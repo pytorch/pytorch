@@ -17161,14 +17161,6 @@ op_db: list[OpInfo] = [
                 "test_variant_consistency_jit",
                 device_type="cuda",
             ),
-            # torch-xpu-ops/issues/5020
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', "test_dispatch_symbolic_meta_outplace",
-                         device_type='xpu'),
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', "test_dispatch_meta_outplace",
-                         device_type='xpu'),
-            DecorateInfo(unittest.expectedFailure, 'TestMetaCudaRef', "test_dispatch_symbolic_meta_outplace_all_strides",
-                         device_type='xpu'),
-
         ),
     ),
     OpInfo('nn.functional.avg_pool2d',
@@ -17871,7 +17863,7 @@ op_db: list[OpInfo] = [
         skip_cow_input_backward=True,
         decorators=[
             skipCUDAIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "This platform doesn't support efficient attention"),
-            skipXPU],
+            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/5809"), device_type='xpu')],
         skips=(
             # Checking the scaler value of the philox seed and offset
             DecorateInfo(unittest.expectedFailure, 'TestCompositeCompliance', 'test_operator', device_type=('cuda', 'xpu')),
@@ -17997,13 +17989,6 @@ op_db: list[OpInfo] = [
             # UserWarning not triggered : Resized a non-empty tensor but did not
             # warn about it
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning', device_type='mps'),
-            # torch-xpu-ops/issues/5020
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_symbolic_meta_outplace',
-                         device_type=('xpu',)),
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_meta_outplace',
-                         device_type=('xpu',)),
-            DecorateInfo(unittest.expectedFailure, 'TestMetaCudaRef', 'test_dispatch_symbolic_meta_outplace_all_strides',
-                         device_type=('xpu',)),
         ),
     ),
     UnaryUfuncInfo(
