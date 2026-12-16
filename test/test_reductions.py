@@ -599,69 +599,6 @@ class TestReductionsDevice(TestCase):
         res = getattr(torch, op)(x, 2, out=out if op.startswith("cumm") else out[0])
         self.assertEqual(res, getattr(torch, op)(x.cpu(), 2))
 
-    @parametrize("op", ["cummax", "cummin"])
-    @dtypes(
-        torch.float32,
-        torch.float64,
-        torch.float16,
-        torch.bfloat16,
-        torch.int64,
-        torch.uint8,
-        torch.bool,
-    )
-    def test_cummax_cummin_innermost_dim_configs(self, device, dtype, op):
-        # Covers every CUDA/ROCm innermost-dim launcher regime
-        # (num_threads_x in {16, 32, 64, 128, 256, 512}, warps_per_row in {1, 2, 4, 8, 16})
-        # with non-power-of-two row_size, multi-tile carry (row_size > 2 * num_threads_x),
-        # NaNs, +-inf, +-0.0, init-boundary values, and dense ties.
-        shapes = [
-            (65, 17),    # tx=16,  ty=32, 1 partial tile
-            (129, 77),   # tx=16,  ty=32, 3 tiles (warps_per_row=1, sub_width=16)
-            (35, 131),   # tx=32,  ty=16, 3 tiles (warps_per_row=1, sub_width=32)
-            (19, 300),   # tx=64,  ty=8,  3 tiles (warps_per_row=2)
-            (9, 600),    # tx=128, ty=4,  3 tiles (warps_per_row=4)
-            (5, 1500),   # tx=256, ty=2,  3 tiles (warps_per_row=8)
-            (3, 2500),   # tx=512, ty=1,  3 tiles (warps_per_row=16)
-        ]
-        gen = torch.Generator(device="cpu").manual_seed(0)
-        fn = getattr(torch, op)
-
-        for rows, cols in shapes:
-            if dtype.is_floating_point:
-                k = torch.randint(0, 12, (rows, cols), generator=gen)
-                x_cpu = (torch.randint(0, 5, (rows, cols), generator=gen) - 2).to(dtype)
-                x_cpu[k == 0] = float("nan")
-                x_cpu[k == 1] = float("-inf")
-                x_cpu[k == 2] = float("inf")
-                x_cpu[k == 3] = -0.0
-                x_cpu[k == 4] = 0.0
-                # Dedicated edge rows: all equal (ties across tiles), all +-inf (init boundary),
-                # and NaN propagation across warp/tile boundaries with a second later NaN.
-                x_cpu[0, :] = 1.0
-                x_cpu[1, :] = float("-inf") if op == "cummax" else float("inf")
-                x_cpu[2, :] = 1.0
-                x_cpu[2, 13] = float("nan")
-                x_cpu[2, cols - 5] = float("nan")
-            elif dtype == torch.bool:
-                x_cpu = torch.randint(0, 8, (rows, cols), generator=gen) == 0
-                x_cpu[0, :] = False
-                x_cpu[1, :] = True
-            else:
-                info = torch.iinfo(dtype)
-                x_cpu = torch.randint(0, 4, (rows, cols), generator=gen, dtype=dtype)
-                mask = torch.randint(0, 6, (rows, cols), generator=gen) == 0
-                x_cpu[mask] = info.min if op == "cummax" else info.max
-                x_cpu[0, :] = 2
-                x_cpu[1, :] = info.min if op == "cummax" else info.max
-
-            ref_vals, ref_idxs = fn(x_cpu, dim=-1)
-            vals, idxs = fn(x_cpu.to(device), dim=-1)
-            self.assertEqual(vals, ref_vals, exact_dtype=True, atol=0, rtol=0)
-            self.assertEqual(idxs, ref_idxs, exact_dtype=True)
-            expected_iota = torch.arange(cols, dtype=torch.int64, device=device)
-            self.assertEqual(idxs[0], expected_iota)
-            self.assertEqual(idxs[1], expected_iota)
-
     @skipIfNoSciPy
     @dtypes(torch.complex64, torch.complex128)
     def test_logcumsumexp_complex(self, device, dtype):
@@ -3927,6 +3864,73 @@ class TestReductionsGeneric(TestCase):
 
 class TestReductionsCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    @parametrize("op", ["cummax", "cummin"])
+    @dtypes(*all_types_and(torch.bool, torch.half, torch.bfloat16))
+    def test_cummax_cummin_innermost_dim_configs(self, device, dtype, op):
+        # Covers every CUDA/ROCm innermost-dim launcher regime
+        # (num_threads_x in {16, 32, 64, 128, 256, 512}, warps_per_row in {1, 2, 4, 8, 16})
+        # with non-power-of-two row_size, multi-tile carry (row_size > 2 * num_threads_x),
+        # NaN-free distinct values, NaN propagation, +-inf, +-0.0, init-boundary values, and dense ties.
+        shapes = [
+            (65, 17),    # tx=16,  ty=32, 1 partial tile
+            (129, 77),   # tx=16,  ty=32, 3 tiles (warps_per_row=1, sub_width=16)
+            (35, 131),   # tx=32,  ty=16, 3 tiles (warps_per_row=1, sub_width=32)
+            (19, 300),   # tx=64,  ty=8,  3 tiles (warps_per_row=2)
+            (9, 600),    # tx=128, ty=4,  3 tiles (warps_per_row=4)
+            (6, 1500),   # tx=256, ty=2,  3 tiles (warps_per_row=8)
+            (6, 2500),   # tx=512, ty=1,  3 tiles (warps_per_row=16)
+        ]
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        fn = getattr(torch, op)
+
+        for rows, cols in shapes:
+            if dtype.is_floating_point:
+                # Keep NaN sparse on random rows so later tiles still carry finite extrema.
+                x_cpu = torch.randn((rows, cols), generator=gen, dtype=torch.float32).to(dtype)
+                k = torch.randint(0, 256, (rows, cols), generator=gen)
+                x_cpu[k == 0] = float("nan")
+                x_cpu[k == 1] = float("-inf")
+                x_cpu[k == 2] = float("inf")
+                x_cpu[k == 3] = -0.0
+                x_cpu[k == 4] = 0.0
+                # Dedicated edge rows:
+                # 0: all equal (dense ties across tiles -> iota indices)
+                # 1: all init-boundary (+-inf -> iota indices)
+                # 2: NaN propagation across warp/tile boundaries with a second strictly later NaN
+                # 3: NaN-free distinct finite progression across warp/tile boundaries
+                # 4: +-0.0 and +-inf carry transitions across warp/tile boundaries
+                x_cpu[0, :] = 1.0
+                x_cpu[1, :] = float("-inf") if op == "cummax" else float("inf")
+                x_cpu[2, :] = 1.0
+                first_nan = min(13, cols // 3)
+                second_nan = max(first_nan + 1, cols - 5)
+                x_cpu[2, first_nan] = float("nan")
+                x_cpu[2, second_nan] = float("nan")
+                ramp = torch.linspace(-10.0, 10.0, cols, dtype=torch.float32)
+                x_cpu[3, :] = (ramp if op == "cummax" else -ramp).to(dtype)
+                x_cpu[4, :] = -0.0
+                x_cpu[4, cols // 3 :] = 0.0
+                x_cpu[4, (2 * cols) // 3 :] = float("inf") if op == "cummax" else float("-inf")
+            elif dtype == torch.bool:
+                x_cpu = torch.randint(0, 8, (rows, cols), generator=gen) == 0
+                x_cpu[0, :] = False
+                x_cpu[1, :] = True
+            else:
+                info = torch.iinfo(dtype)
+                x_cpu = torch.randint(0, 4, (rows, cols), generator=gen, dtype=dtype)
+                mask = torch.randint(0, 6, (rows, cols), generator=gen) == 0
+                x_cpu[mask] = info.min if op == "cummax" else info.max
+                x_cpu[0, :] = 2
+                x_cpu[1, :] = info.min if op == "cummax" else info.max
+
+            ref_vals, ref_idxs = fn(x_cpu, dim=-1)
+            vals, idxs = fn(x_cpu.to(device), dim=-1)
+            self.assertEqual(vals, ref_vals, exact_dtype=True, atol=0, rtol=0)
+            self.assertEqual(idxs, ref_idxs, exact_dtype=True)
+            expected_iota = torch.arange(cols, dtype=torch.int64, device=device)
+            self.assertEqual(idxs[0], expected_iota)
+            self.assertEqual(idxs[1], expected_iota)
 
     @dtypes(torch.bool, torch.uint8, torch.int8, torch.half, torch.bfloat16, torch.int16)
     def test_all_any_contiguous_rows(self, device, dtype):
