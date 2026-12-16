@@ -996,7 +996,19 @@ class CachingAutotuner(KernelInterface):
                 self._fall_back_to_tuning(e)
                 self._precompile_worker()
             return
-        with self.lock:
+        first_launch = self.inductor_meta.get("compile_on_first_launch", False)
+        with (
+            self.lock,
+            dynamo_timed(
+                "CachingAutotuner.compile_on_first_launch",
+                log_pt2_compile_event=True,
+                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                compile_id=self.compile_id,
+                is_backward=self.is_backward,
+            )
+            if first_launch and not self.compile_results
+            else contextlib.nullcontext(),
+        ):
             # Helper function for reloading a kernel generated in a worker
             # in the parent class. Normally we don't need to reload the kernel
             # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
@@ -1056,9 +1068,10 @@ class CachingAutotuner(KernelInterface):
         if self.inductor_meta.get("compile_on_first_launch", False):
             # The int64 version of a dual kernel compiles here, in this process, on
             # its first launch, not in a compile worker: point Triton at the ptxas and
-            # libdevice the workers use. Only once compiling is allowed, since this sets
-            # process-wide environment variables, and under the kernel's lock (taken by
-            # precompile, which is the only caller for such a kernel).
+            # libdevice the workers use. These set process-wide environment variables,
+            # always to the same values, so kernels compiling at once on other threads
+            # see the same ones. Only once compiling is allowed: a forbidden launch
+            # changes nothing.
             from torch.compiler._no_compile import check_compilation_allowed
 
             from .compile_tasks import (
@@ -1066,7 +1079,12 @@ class CachingAutotuner(KernelInterface):
                 _set_triton_ptxas_path,
             )
 
-            check_compilation_allowed("Triton kernel compilation")
+            check_compilation_allowed(
+                "Triton kernel compilation",
+                f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
+                "dual_index_dtype_kernels kernel, which a graph compiled outside an "
+                "artifact compiles on its first launch, once a size passes int32.",
+            )
             _set_triton_ptxas_path()
             _set_triton_libdevice_path(
                 self.inductor_meta.get("first_launch_config", {}).get(

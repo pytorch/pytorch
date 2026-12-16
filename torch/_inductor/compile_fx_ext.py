@@ -220,6 +220,10 @@ class _WireProtocolInput:
     # applied in the child instead of reading the worker's own backend
     # config state
     backend_configs: dict[str, dict[str, object]]
+    # The parent's torch._functorch.config, which codegen also reads: e.g.
+    # bundled_autograd_cache, which says the compile is saved into an artifact
+    # (Kernel.compile_on_first_launch).
+    functorch_config: dict[str, object]
     virtualized: _VirtualizedSerializer
     deterministic_guard_for_testing: (  # type: ignore[name-defined]  # mypy bug
         torch.testing._internal.common_utils.DeterministicGuard | None
@@ -596,6 +600,7 @@ class _SerializedFxCompile(FxCompile):
                     for m in custom_backend_codegen_configs.values()
                     if m is not None
                 },
+                torch._functorch.config.save_config_portable(),
                 _VirtualizedSerializer.serialize(),
                 deterministic_guard_for_testing,
                 (
@@ -652,6 +657,7 @@ class _SerializedFxCompile(FxCompile):
             stack.enter_context(config.patch(input.config))
             for name, values in input.backend_configs.items():
                 stack.enter_context(importlib.import_module(name).patch(values))
+            stack.enter_context(torch._functorch.config.patch(input.functorch_config))
             captured_logs = stack.enter_context(input.logger_state)
             if input.deterministic_guard_for_testing:
                 stack.enter_context(input.deterministic_guard_for_testing)
