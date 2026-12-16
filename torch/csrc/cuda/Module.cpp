@@ -1456,14 +1456,6 @@ static void registerCudaPluggableAllocator(PyObject* module) {
              allocator) {
         torch::cuda::CUDAPluggableAllocator::changeCurrentAllocator(allocator);
       });
-  m.def(
-      "_cuda_beginCaptureRouting",
-      &torch::cuda::CUDAPluggableAllocator::beginCaptureRouting,
-      py::arg("allocator"),
-      py::arg("pool"));
-  m.def(
-      "_cuda_endCaptureRouting",
-      &torch::cuda::CUDAPluggableAllocator::endCaptureRouting);
   py::class_<
       torch::cuda::CUDAPluggableAllocator::CUDAPluggableAllocator,
       c10::cuda::CUDACachingAllocator::CUDAAllocator,
@@ -2799,6 +2791,10 @@ namespace memory_planner {
 void initMemoryPlannerBindings(PyObject* module);
 } // namespace memory_planner
 
+namespace capture_router {
+void initCaptureRouterBindings(PyObject* module);
+} // namespace capture_router
+
 void initModule(PyObject* module) {
   python::initCommMethods(module);
   // As weird as it seems, this file is also compiled for ROCm,
@@ -2815,6 +2811,7 @@ void initModule(PyObject* module) {
   registerCudaDeviceProperties(module);
   registerCudaPluggableAllocator(module);
   memory_planner::initMemoryPlannerBindings(module);
+  capture_router::initCaptureRouterBindings(module);
   initCudaMethodBindings(module);
 }
 
