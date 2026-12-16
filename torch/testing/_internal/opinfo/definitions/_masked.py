@@ -100,14 +100,27 @@ def _generate_masked_op_mask(input_shape, device, **kwargs):
 
 def _with_masks(sample_inputs, device, dtype, requires_grad, **kwargs):
     """Yield each sample with a trailing mask kwarg and some inf/nan-injected variants."""
-    for i, sample_input in enumerate(sample_inputs):
-        # Every sample runs without a mask and with a full mask. The broadcast masks do not
-        # interact with dim or keepdim, so rotate them over the samples.
+    # Every sample runs with a full mask and without one. The broadcast masks do not
+    # interact with dim or keepdim, so rotate one over the samples that have them.
+    per_sample = []
+    num_broadcast = 0
+    for sample_input in sample_inputs:
         none, full, *broadcast = _generate_masked_op_mask(
             sample_input.input.shape, device, **kwargs
         )
-        masks = [none, full] + (broadcast and [broadcast[i % len(broadcast)]])
-        for mask in masks:
+        masks = [full, none]
+        if broadcast:
+            masks.insert(0, broadcast[num_broadcast % len(broadcast)])
+            num_broadcast += 1
+        per_sample.append((sample_input, masks))
+
+    # Round r runs mask r of every sample, so that every dim/keepdim variant is
+    # within the first INDUCTOR_MAX_INPUTS samples.
+    for r in range(max((len(masks) for _, masks in per_sample), default=0)):
+        for i, (sample_input, masks) in enumerate(per_sample):
+            if r >= len(masks):
+                continue
+            mask = masks[r]
             sample_input_args, sample_input_kwargs = (
                 sample_input.args,
                 dict(mask=mask, **sample_input.kwargs),
