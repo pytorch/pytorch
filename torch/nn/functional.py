@@ -7359,6 +7359,11 @@ def quantize_tensor(
     Currently supported formats: ``mxfp8``, ``mxfp4``, and ``nvfp4``. See the code samples
     below for how to configure supported formats.
 
+    For input shape ``(B, M, K)``, ``dim=(1, 2)``, and
+    ``swizzle_type=SwizzleType.SWIZZLE_32_4_4``, the output scale shape is
+    ``(B, 1, L)``. For MXFP, ``L = ceil_div(M, 128) * ceil_div(K, 128) * 32 * 16``.
+    For NVFP4, ``L = ceil_div(M, 128) * ceil_div(K, 64) * 32 * 16``.
+
     Both outputs preserve the axis positions of the input. For both outputs,
     the quantization axes from ``dim`` form contiguous slices when viewed
     in ``dim=(outer, inner)`` order, with the inner dim varying the fastest
