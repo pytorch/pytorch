@@ -5,6 +5,7 @@ import warnings
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from .._core import ComplexTensor, InterleavedComplexTensor
 from .common import (
@@ -1011,7 +1012,7 @@ def logical_not_impl(self: ComplexTensor, *args: Any, **kwargs: Any) -> torch.Te
 def view_as_real_impl(self: ComplexTensor) -> torch.Tensor:
     re, im = self.re, self.im
     out = torch.stack([re, im], dim=-1)
-    if re.is_contiguous():
+    if re.is_contiguous() or not is_non_overlapping_and_dense_or_false(re):
         return out
     # Match the strides of the interleaved view, e.g. of `stft(return_complex=False)`.
     return torch.ops.prims.copy_strided(out, [2 * s for s in re.stride()] + [1])
