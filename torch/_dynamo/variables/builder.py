@@ -1342,7 +1342,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} as the exact namedtuple "
-                    f"type/layout with {len(value)} fields. Passing a different "
+                    f"type/layout. Passing a different "
                     "namedtuple class or a different-length sequence forces a "
                     "recompile."
                 ),
@@ -1477,7 +1477,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo captured `{self.source.name}` with {len(value)} items. A "
+                    f"Dynamo captured `{self.source.name}` with its item layout. A "
                     "different number of items would map positions to different values."
                 ),
             )
@@ -1537,7 +1537,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.EQUALS_MATCH,
                 recompile_hint=(
-                    f"Dynamo captured the exact {len(value)}-item frozenset "
+                    f"Dynamo captured the exact contents of the frozenset "
                     f"`{self.source.name}` used by the traced operation. Replacing it "
                     "with a different frozenset would change which builtins or ops "
                     "the compiled graph uses."
@@ -2549,7 +2549,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo snapshotted the full mapping layout of "
-                    f"{self.source.name!r} with {len(value)} keys. Adding or removing "
+                    f"{self.source.name!r} with its key set. Adding or removing "
                     "a key changes that snapshot and forces a recompile, even when "
                     "this call only uses unrelated attributes."
                 ),
@@ -2607,7 +2607,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
                 ),
@@ -2642,7 +2642,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
                 ),
@@ -2678,7 +2678,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. Changing the length forces a "
+                    f"its positional layout. Changing the length forces a "
                     "recompile, even when the compiled code uses only part of the "
                     "deque."
                 ),
@@ -2723,8 +2723,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo snapshotted {self.source.name!r} as a {len(value)}-item "
-                    "set. Adding or removing any item changes that snapshot and "
+                    f"Dynamo snapshotted {self.source.name!r} as a set. "
+                    "Adding or removing any item changes that snapshot and "
                     "forces a recompile, even when the compiled code uses only part "
                     "of the set."
                 ),
@@ -2847,9 +2847,8 @@ class VariableBuilder:
                 GuardBuilder.CONSTANT_SUBCLASS_MATCH,
                 recompile_hint=(
                     f"Dynamo specialized `{self.source.name}` as a constant-like "
-                    f"{type(value).__name__}. Its underlying primitive value "
-                    f"`{value!r}` is baked into the graph; a different value "
-                    "forces a recompile."
+                    f"{type(value).__name__}. Its underlying primitive value is "
+                    "baked into the graph; a different value forces a recompile."
                 ),
             )
             vt_cls = UserDefinedConstantVariable.cls_for(type(value))
@@ -2908,7 +2907,7 @@ class VariableBuilder:
             GuardBuilder.SEQUENCE_LENGTH,
             recompile_hint=(
                 f"Dynamo unrolled {self.source.name!r} positionally and captured its "
-                f"{len(value)}-item layout. For list/tuple tensor indexing, this "
+                f"positional layout. For list/tuple tensor indexing, this "
                 "length is part of the result shape; for other uses, the "
                 "full-layout guard may be overconservative. Changing the length "
                 "forces a recompile."
@@ -3368,9 +3367,8 @@ class VariableBuilder:
                             "for it. Changing the value changes the traced "
                             "computation. Declare this source with an "
                             "IntVar/SymInt in dynamic_shapes if it should vary; "
-                            "specialize_int=False does not remove this guard. If "
-                            "tensor semantics are acceptable, pass this value as "
-                            "a tensor."
+                            "If tensor semantics are acceptable, pass this value "
+                            "as a tensor."
                         ),
                     )
                     return ConstantVariable.create(value=value, source=self.source)
@@ -3475,14 +3473,37 @@ class VariableBuilder:
 
                 return self._wrap_lazy_constant(value, self._wrap_symint_for_lazy)
 
-            return self._wrap_lazy_constant(value)
+            return self._wrap_lazy_constant(
+                value,
+                recompile_hint=(
+                    f"Dynamo specialized the integer `{self.source.name}` to "
+                    f"`{value!r}` because `specialize_int=True`. Changing it "
+                    "forces a recompile. Mark this source with dynamic_sources "
+                    "or unbacked_sources, or declare an IntVar/SymInt in "
+                    "dynamic_shapes; these make the source symbolic and "
+                    "override specialize_int. If tensor semantics are "
+                    "acceptable, pass the value as a tensor."
+                ),
+            )
         elif type(value) is float:
             if not isinstance(value, float):
                 raise AssertionError(f"Expected float, got {type(value)}")
             if not config.specialize_float:
                 return self._wrap_lazy_constant(value, self._wrap_symfloat_for_lazy)
 
-            return self._wrap_lazy_constant(value)
+            return self._wrap_lazy_constant(
+                value,
+                recompile_hint=(
+                    f"Dynamo specialized the float `{self.source.name}` to "
+                    f"`{value!r}` because `specialize_float=True`. Changing it "
+                    "forces a recompile. Python floats do not support "
+                    "dynamic_sources, unbacked_sources, or SymFloat; use "
+                    "`dynamic=True` or `assume_static_by_default=False` with "
+                    "`specialize_float=False`, or pass a 0-d tensor with "
+                    "`TensorSpec([])` in `dynamic_shapes` if tensor semantics "
+                    "are acceptable."
+                ),
+            )
         elif type(value) in (bool, str):
             if not isinstance(value, (bool, str)):
                 raise AssertionError(f"Expected bool or str, got {type(value)}")
@@ -3512,6 +3533,8 @@ class VariableBuilder:
         self,
         value: int,
         wrap_fn: Callable[[int], VariableTracker],
+        *,
+        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     @overload
@@ -3519,6 +3542,8 @@ class VariableBuilder:
         self,
         value: float,
         wrap_fn: Callable[[float], VariableTracker],
+        *,
+        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     @overload
@@ -3526,12 +3551,16 @@ class VariableBuilder:
         self,
         value: int | float | bool | str,
         wrap_fn: None = None,
+        *,
+        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     def _wrap_lazy_constant(
         self,
         value: int | float | bool | str,
         wrap_fn: Callable[[Any], VariableTracker] | None = None,
+        *,
+        recompile_hint: str | None = None,
     ) -> VariableTracker:
         """Wrap a primitive constant, deferring guard installation if allowed."""
         if not self.allow_lazy_constant:
@@ -3545,9 +3574,13 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the constant `{self.source.name}` to "
-                    f"`{value!r}`. A different value changes the traced "
-                    f"computation.{tensor_hint}"
+                    recompile_hint
+                    if recompile_hint is not None
+                    else (
+                        f"Dynamo specialized the constant `{self.source.name}` to "
+                        f"`{value!r}`. A different value changes the traced "
+                        f"computation.{tensor_hint}"
+                    )
                 ),
             )
             return ConstantVariable.create(value=value, source=self.source)
@@ -4044,18 +4077,7 @@ class VariableBuilder:
                 # a constant (but this should have been handled
                 # in the caller, TBH). But if `dynamism` is set, then actually
                 # turn it into a symint
-                self.install_guards(
-                    GuardBuilder.CONSTANT_MATCH,
-                    recompile_hint=(
-                        f"Dynamo specialized the integer `{self.source.name}` to "
-                        f"`{value!r}` because `specialize_int=True`. Changing it "
-                        "forces a recompile. Mark this source with dynamic_sources "
-                        "or unbacked_sources, or declare an IntVar/SymInt in "
-                        "dynamic_shapes; these make the source symbolic and "
-                        "override specialize_int. If tensor semantics are "
-                        "acceptable, pass the value as a tensor."
-                    ),
-                )
+                self.install_guards(GuardBuilder.CONSTANT_MATCH)
                 return ConstantVariable.create(value=value, source=self.source)
 
             name = self.source.name
@@ -4231,13 +4253,12 @@ class VariableBuilder:
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
                     f"Dynamo specialized the float `{self.source.name}` to "
-                    f"`{value!r}` because it is static by default or deliberately "
-                    "specialized (`specialize_float=True`, NaN/Infinity, or "
-                    "cudagraphs). A finite Python float can be symbolic from the "
-                    "first compile with `dynamic=True` or "
+                    f"`{value!r}` because it is static on this path "
+                    "(constant source, NaN/Infinity, cudagraphs, or "
+                    "static-by-default). A finite Python float can be symbolic "
+                    "from the first compile with `dynamic=True` or "
                     "`assume_static_by_default=False` while `specialize_float=False`; "
                     "automatic dynamic shapes need one initial recompile. "
-                    "`specialize_float=True` overrides `dynamic=True`, and "
                     "`dynamic_sources`/`unbacked_sources` do not apply to Python "
                     "floats. NaN/Infinity and cudagraphs still specialize. If "
                     "tensor semantics are acceptable, pass a 0-d tensor and use "
