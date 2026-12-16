@@ -104,6 +104,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -514,6 +515,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             )
         GraphTransformObserver(gm, "post_grad_custom_post_pass").apply_graph_pass(
             post_grad_custom_post_pass
+        )
+
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
         )
 
     if config.fallback_random:

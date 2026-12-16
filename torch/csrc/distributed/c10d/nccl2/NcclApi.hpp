@@ -130,11 +130,11 @@ materializeCollConfig(const OptionalCollectiveConfig& config);
  *   graphs may deadlock.
  *
  * Version fallbacks: when a feature is unavailable in the NCCL headers at
- * build time (per-method notes; also config collectives below 2.31,
- * setEncryptionPsk on ROCm), the wrapper returns ncclInvalidUsage without
- * calling NCCL. The communicator has not failed, but callers cannot tell
- * this apart from NCCL's ncclInvalidUsage, so check the NCCL version or
- * capability before calling instead of handling the error.
+ * build time (per-method notes; also config collectives below 2.31),
+ * the wrapper returns ncclInvalidUsage without calling NCCL. The
+ * communicator has not failed, but callers cannot tell this apart from
+ * NCCL's ncclInvalidUsage, so check the NCCL version or capability
+ * before calling instead of handling the error.
  * commRegister, commDeregister, memAlloc and memFree throw on NCCL < 2.19.
  */
 class NcclApi {
@@ -493,7 +493,7 @@ class NcclApi {
   // Call before getUniqueId or any other call that may open network
   // connections. All communicating processes must use the same PSK and keep
   // it unchanged for the job. The PSK must be at least 32 bytes. Available on
-  // NCCL 2.32.3+, not on ROCm (older NCCL headers: returns ncclInvalidUsage).
+  // NCCL 2.32.3+ (older NCCL headers: returns ncclInvalidUsage).
   [[nodiscard]] virtual ncclResult_t setEncryptionPsk(const char* psk) = 0;
 
   // Memory offload (suspend/resume) operations.
