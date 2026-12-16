@@ -71,6 +71,8 @@ class ElementwiseTma(_PointwiseOp):
         layout: TmaLayout,
         input_types: tuple[NumericType, ...],
         result_types: tuple[NumericType, ...],
+        *,
+        adaptive_groups: bool = False,
     ) -> None:
         super().__init__(
             fn,
@@ -86,6 +88,7 @@ class ElementwiseTma(_PointwiseOp):
         self.transposed: tuple[bool | None, ...] = layout.transposed
         self.ntma: int = sum(t is not None for t in self.transposed)
         self.rows_first: bool = layout.rows_first
+        self.adaptive_groups: bool = adaptive_groups
 
     def fake_args(
         self,
@@ -126,10 +129,7 @@ class ElementwiseTma(_PointwiseOp):
         batch, rows, cols = outputs[0].shape
         batch, rows, cols = cute.size(batch), cute.size(rows), cute.size(cols)
         group_width = _STAGES
-        if const_expr(
-            getattr(self.fn, "__name__", "") == "_pow"
-            and self.storage is cutlass.BFloat16
-        ):
+        if const_expr(self.adaptive_groups):
             if cute.size(outputs[0]) < 8 * 1024**2:
                 group_width = 1
         row_tiles, groups = rows // _BOX, cute.ceil_div(cols, _BOX * group_width)
