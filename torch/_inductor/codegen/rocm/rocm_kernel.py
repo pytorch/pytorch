@@ -279,8 +279,8 @@ class ROCmTemplateCaller(ChoiceCaller):
                     meta.sizes, meta.strides, meta.offset
                 )
                 storage = torch.empty(numel, dtype=meta.dtype, device=meta.device)
-                arg = storage.as_strided(meta.sizes, meta.strides, meta.offset)
-                arg.copy_(source)
+                arg = storage.as_strided(meta.sizes, meta.strides)
+                arg.as_strided(meta.sizes, meta.strides, meta.offset).copy_(source)
             benchmark_inputs.append(arg)
         if config.profile_bandwidth_with_do_bench_using_profiling:
             algo = self.bmreq.make_run_fn(*benchmark_inputs, out=out)
