@@ -896,6 +896,7 @@ LIKE_OPS_LIST = [
     aten.randn_like,
     aten.new_zeros,
     aten.new_empty,
+    aten.new_empty_strided,
 ]
 
 for like_op in LIKE_OPS_LIST:
