@@ -2704,7 +2704,8 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
   }
 
   /**
-   * Compute the number of elements from the tensor sizes, checking for overflow.
+   * Compute the number of elements from the tensor sizes, checking for
+   * overflow.
    */
   // NB: This is ONLY called when sizes_and_strides_ is used directly; if
   // we are virtualizing, then numel calls are virtualized as well, and this
