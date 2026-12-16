@@ -2737,7 +2737,8 @@ class TritonKernelOverrides(TritonOverrides):
             cast_dtype = dtype
         cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
         derived = (
-            dtype in (torch.int32, torch.int64) and V.kernel.index_dtype_placeholder
+            dtype in (torch.int32, torch.int64)
+            and V.kernel.write_index_dtype_as_placeholder
         )
         if derived:
             # Each version's source writes its own index dtype here.
@@ -2761,7 +2762,7 @@ class TritonKernelOverrides(TritonOverrides):
                 V.kernel.int32_index_strs.add(index_str)
                 both = index_str in V.kernel.placeholder_index_strs
             if both:
-                V.kernel.set_index_dtype_separate_body_reason(
+                V.kernel.mark_body_not_reusable_for_int64(
                     "an index used both as an index and as an explicit int32 value"
                 )
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
@@ -2799,13 +2800,13 @@ class TritonKernelOverrides(TritonOverrides):
         )
         # The requested dtype is written as is, so it is the same in both versions of
         # a shared body.
-        placeholder = V.kernel.index_dtype_placeholder
-        V.kernel.index_dtype_placeholder = False
+        placeholder = V.kernel.write_index_dtype_as_placeholder
+        V.kernel.write_index_dtype_as_placeholder = False
         try:
             var = cls.index_expr(expr, dtype)
         finally:
             V.kernel._index_dtype = real_index_dtype
-            V.kernel.index_dtype_placeholder = placeholder
+            V.kernel.write_index_dtype_as_placeholder = placeholder
         # In a shared body, real_index_dtype is the int32 version's, so this may write
         # a cast the int64 version would leave out, or leave one out that it would
         # write; either cast is to the dtype the value already has.
@@ -2840,7 +2841,7 @@ class TritonKernelOverrides(TritonOverrides):
         ):
             # In the int64 version this narrowing is from int64 and keeps no symbolic
             # index (above), so it builds its own body.
-            V.kernel.set_index_dtype_separate_body_reason(
+            V.kernel.mark_body_not_reusable_for_int64(
                 "an index narrowed to int32 under mask_aware_index_simplification"
             )
         return var
