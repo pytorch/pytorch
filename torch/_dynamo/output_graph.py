@@ -3147,7 +3147,7 @@ class OutputGraph(OutputGraphCommon):
         is enabled, otherwise None.
         """
         with torch._guards.TracingContext.clear_frame():
-            from .decorators import disable
+            from .eval_frame import _disable_compiled_graph
 
             if not self.should_exit:
                 raise AssertionError(
@@ -3404,7 +3404,7 @@ class OutputGraph(OutputGraphCommon):
 
                 compiled_fn = _tf_subclass_disabled_wrapper
 
-            compiled_fn = disable(
+            compiled_fn = _disable_compiled_graph(
                 compiled_fn, reason="do not trace Dynamo-compiled graph"
             )
 
@@ -3420,7 +3420,7 @@ class OutputGraph(OutputGraphCommon):
                     check_fn_source = inspect.getsource(specialization.check_fn).strip()
                     # Required because the LABDA_GUARD API requires a root guard manager
                     unused_root_guard_manager = RootGuardManager()
-                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]
+                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
                         unused_root_guard_manager,
                         specialization.check_fn,
                         [check_fn_source],
@@ -3947,6 +3947,11 @@ class OutputGraph(OutputGraphCommon):
         # There is a reference cycle between tracer and OutputGraph, causing
         # some of the tensor objects to be held alive for longer than necessary.
         self.root_tx = None  # type: ignore[assignment]
+        # A generator left suspended by a failed frame keeps its tracer's .parent
+        # pointing at the frame's tracer, a cycle that holds the frame's inputs
+        # until a full GC. Unlink it so they are freed by refcount.
+        for gen in self.local_generators:
+            gen.inline_tracer.parent = None  # type: ignore[assignment]
         self.local_generators.clear()
         self.nn_modules.clear()
         self.used_inlined_inbuilt_modules_names.clear()

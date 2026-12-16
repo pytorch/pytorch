@@ -3919,6 +3919,16 @@
       ]
     }
   ],
+  "GB6883": [
+    {
+      "Gb_type": "torch.cuda.use_mem_pool with no_grow",
+      "Context": "no_grow={no_grow}",
+      "Explanation": "Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+      "Hints": [
+        "Enter the context outside the compiled region."
+      ]
+    }
+  ],
   "GB0203": [
     {
       "Gb_type": "non-const keys in dict_keys",
@@ -7302,6 +7312,16 @@
       "Gb_type": "Attribute mutation on an untracked user-defined object",
       "Context": "object={self}, name={name_str}, value={value}",
       "Explanation": "Dynamo cannot safely apply this attribute mutation because the object is not tracked for mutation.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB4683": [
+    {
+      "Gb_type": "Native mapping subscription after slot mutation",
+      "Context": "type={mapping_type.__qualname__}",
+      "Explanation": "The native mapping's __getitem__ changed earlier in the trace.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]

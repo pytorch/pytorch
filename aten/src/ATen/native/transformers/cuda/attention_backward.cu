@@ -592,11 +592,6 @@ _efficient_attention_backward(
     const auto my_softmax_scale = sdp::calculate_scale(query, scale).expect_float();
     // Store grad_bias in optional
     std::optional<at::Tensor> opt_grad_bias = grad_bias;
-    // CK reads the int64 seed/offset of the forward as uint64.
-    const auto ck_philox_seed =
-        use_dropout ? philox_seed.view(at::kUInt64) : at::zeros({}, at::dtype(at::kLong));
-    const auto ck_philox_offset =
-        use_dropout ? philox_offset.view(at::kUInt64) : at::zeros({}, at::dtype(at::kLong));
     auto
         [dQ,
          dK,
@@ -625,8 +620,8 @@ _efficient_attention_backward(
                      custom_mask_type == static_cast<int64_t>(sdp::CustomMaskType::CausalFromTopLeft), // causal_top_left
                      false, // deterministic
                      false, // zero_tensors
-                     ck_philox_seed,
-                     ck_philox_offset);
+                     philox_seed,
+                     philox_offset);
     grad_bias = dBias;
 #else
     TORCH_CHECK(false, "Attempting to use CK mem_eff_backward backend in a build that has not built CK");

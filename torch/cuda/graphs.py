@@ -911,11 +911,10 @@ class CUDAGraph(_CUDAGraph):
             return
         if self._annotation_key_by == "source":
             # Annotations stay keyed to the capture graph: the consumer reads CUPTI's
-            # sourceGraphNodeId, which reports the node each exec node came from. Host and
-            # memcpy nodes are the exception -- CUPTI reports no source id for those, so
-            # they still need an exec-keyed copy (see alias_sourceless_to_exec_graph). The
-            # capture id, and any exec id an alias landed under, go to the destroy hooks,
-            # which is what purges these entries when the graph dies.
+            # sourceGraphNodeId, which reports the node each exec node came from.
+            # Nodes that can emit activities without a source ID also get an exec key
+            # (see alias_sourceless_to_exec_graph). The destroy hooks receive the capture
+            # ID and any alias exec IDs so they can purge the entries when the graph dies.
             from torch.cuda._graph_annotations import alias_sourceless_to_exec_graph
 
             aliased_exec_id = alias_sourceless_to_exec_graph(self)

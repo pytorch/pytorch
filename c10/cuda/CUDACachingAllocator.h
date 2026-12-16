@@ -214,6 +214,20 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
+  // beginAllocateToPool with no_grow: an allocation that finds no free block
+  // in the pool falls back to the enclosing scope's pool, or to the default
+  // pool. A separate method, not a new argument of the one above, so that
+  // existing allocator subclasses keep compiling.
+  virtual void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/,
+      std::function<bool(cudaStream_t)> /*filter*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support beginAllocateToPool with no_grow. "
+        "If you need it, please file an issue describing your use case.");
+  }
   virtual void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) = 0;
@@ -274,11 +288,14 @@ class CUDAAllocator : public DeviceAllocator {
         "If you need it, please file an issue describing your use case.");
   }
 
-  // returns true if the allocated blocks are equal to expected live allocations
+  // returns true if the allocated blocks are equal to expected live
+  // allocations; with include_in_flight, blocks freed while another stream
+  // still uses them count as allocated
   virtual bool checkPoolLiveAllocations(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
-      const std::unordered_set<void*>& /*expected_live_allocations*/) {
+      const std::unordered_set<void*>& /*expected_live_allocations*/,
+      bool /*include_in_flight*/) {
     TORCH_CHECK(
         false,
         name(),
@@ -549,8 +566,13 @@ inline void restoreExpandableSegment(
 inline void beginAllocateToPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+    std::function<bool(cudaStream_t)> filter,
+    bool no_grow = false) {
+  if (no_grow) {
+    get()->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
+  } else {
+    get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+  }
 }
 
 inline void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
@@ -609,9 +631,10 @@ inline std::shared_ptr<GatheredContext> getContextForPointer(const void* ptr) {
 inline bool checkPoolLiveAllocations(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    const std::unordered_set<void*>& expected_live_allocations) {
+    const std::unordered_set<void*>& expected_live_allocations,
+    bool include_in_flight = false) {
   return get()->checkPoolLiveAllocations(
-      device, mempool_id, expected_live_allocations);
+      device, mempool_id, expected_live_allocations, include_in_flight);
 }
 
 inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
