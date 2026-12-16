@@ -26,9 +26,6 @@
 
     num_pid_in_group = GROUP_M * grid_n
     {%- if USE_CLC %}
-    # CLC (Cluster Launch Control) tile schedule: the grid covers every tile; a
-    # CTA that finishes a tile takes over a not-yet-launched CTA's tile, and
-    # yields its SM to a pending higher-priority kernel (e.g. NCCL).
     sched = tl.clc_tile_scheduler()
     while tl.condition(
         sched.is_valid(),
