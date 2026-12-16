@@ -2383,8 +2383,9 @@ def _check_traced_kv_batch(
     are deferred instead, following the usual unbacked broadcasting policy (as
     infer_size does): key's batch broadcasts against query's only when it is
     statically 1, and then the block_mask's batch must match query's;
-    otherwise query's and key's batches must be equal, which is also what the
-    backward assumes.
+    otherwise query's and key's batches must be equal. When key broadcasts
+    against an unbacked query batch, the backward requires query's batch to be
+    at most 1.
     """
 
     def _bm_mismatch_msg() -> str:
@@ -2427,13 +2428,13 @@ def _check_traced_kv_batch(
             )
 
     # Value must match key's batch, since the Triton templates index value with
-    # key's batch. When query's and key's batches are not unbacked, a value batch
-    # statically different from key's keeps main's behavior (eager broadcasts a
-    # batch-1 value). Read before _check_kv_batch, whose asserts can replace an
-    # unbacked bq or bk with a constant.
-    unbacked_qk = has_free_unbacked_symbols(bq) or has_free_unbacked_symbols(bk)
+    # key's batch. When no batch is unbacked, a value batch statically different
+    # from key's keeps main's behavior (eager broadcasts a batch-1 value). Read
+    # before _check_kv_batch, whose asserts can replace an unbacked bq or bk with a
+    # constant.
+    unbacked = any(has_free_unbacked_symbols(b) for b in (bq, bk, bv))
     _check_kv_batch(bk)
-    if unbacked_qk or not statically_known_true(bk != bv):
+    if unbacked or not statically_known_true(bk != bv):
         torch._check_value(
             bk == bv, lambda: "Expect key and value to have the same batch size."
         )
