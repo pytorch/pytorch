@@ -2918,6 +2918,18 @@ class BenchmarkRunner:
                     self.model_iter_fn, *self.maybe_cast(model, example_inputs)
                 )
 
+        uses_export_warmup = (
+            self.args.export_aot_inductor
+            or self.args.export_nativert
+            or self.args.aot_precompile
+        )
+        # Warm the same specialization that cache-only timing will reuse.
+        warmup_kwargs = (
+            {"collect_outputs": self.args.collect_outputs}
+            if experiment.func is speedup_experiment and not uses_export_warmup
+            else {}
+        )
+
         def warmup(
             fn, model, example_inputs, mode, measure_iters=5, stabilization_iters=0
         ):
@@ -2932,11 +2944,11 @@ class BenchmarkRunner:
                     torch.hpu.reset_peak_memory_stats()
                 t0 = time.perf_counter()
                 for _ in range(measure_iters):
-                    fn(model, example_inputs)
+                    fn(model, example_inputs, **warmup_kwargs)
                 t1 = time.perf_counter()
                 latency = t1 - t0
                 for _ in range(stabilization_iters):
-                    fn(model, example_inputs)
+                    fn(model, example_inputs, **warmup_kwargs)
                 if current_device == "cuda":
                     peak_mem = get_peak_memory()
                 elif current_device == "hpu":
@@ -3011,11 +3023,7 @@ class BenchmarkRunner:
                 model.name = name
             self.init_optimizer(name, current_device, model.parameters())
 
-            if (
-                self.args.export_aot_inductor
-                or self.args.export_nativert
-                or self.args.aot_precompile
-            ):
+            if uses_export_warmup:
                 optimized_model_iter_fn = optimize_ctx
             else:
                 if getattr(self, "hf_llm", False):
