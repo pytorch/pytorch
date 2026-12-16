@@ -57,6 +57,8 @@ from torch.testing._internal.common_utils import (
 )
 
 
+# NCCLCollConfig is a plain dataclass that loads no NCCL or CUDA library, so it
+# also works with RCCL on ROCm, from either NVIDIA's or RCCL's nccl4py.
 try:
     from nccl.core import NCCLCollConfig
 
@@ -64,16 +66,15 @@ try:
 except ImportError:
     HAS_NCCL_COLL_CONFIG = False
 
-TEST_NCCL4PY = HAS_NCCL_COLL_CONFIG and not torch.version.hip
-requires_nccl4py = unittest.skipUnless(TEST_NCCL4PY, "requires nccl4py 0.5+ and CUDA")
+requires_nccl4py = unittest.skipUnless(HAS_NCCL_COLL_CONFIG, "requires nccl4py 0.5+")
 requires_nccl4py_on_cuda = unittest.skipUnless(
     HAS_NCCL_COLL_CONFIG or torch.version.hip, "requires nccl4py 0.5+ on CUDA"
 )
 
 
 def coll_config(**kwargs):
-    """NCCLCollConfig on CUDA; the equivalent dict on ROCm, which has no nccl4py."""
-    return NCCLCollConfig(**kwargs) if TEST_NCCL4PY else kwargs
+    """NCCLCollConfig if nccl4py is installed, else the equivalent dict."""
+    return NCCLCollConfig(**kwargs) if HAS_NCCL_COLL_CONFIG else kwargs
 
 
 @instantiate_parametrized_tests
