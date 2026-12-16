@@ -402,6 +402,14 @@ T = TypeVar("T")
 
 DimList = list
 
+_SCALAR_TENSOR_RECOMPILE_HINT = (
+    " If tensor semantics are acceptable, pass a 0-d tensor; when using "
+    "`dynamic_shapes`, give that input a matching `TensorSpec([])`."
+)
+_SOURCE_LIST_RECOMPILE_HINT = (
+    ' Use canonical source names from `TORCH_LOGS="guards"` for source lists.'
+)
+
 
 def safe_has_grad(t: object) -> bool:
     with torch._logging.hide_warnings(torch._logging._internal.safe_grad_filter):
@@ -1847,9 +1855,9 @@ class VariableBuilder:
                     GuardBuilder.ID_MATCH,
                     recompile_hint=(
                         f"Dynamo traced `{self.source.name}` as the NumPy "
-                        f"type-info object `{value!r}`. Replacing it changes "
-                        "the metadata and limits available to the compiled "
-                        "graph."
+                        f"type-info object `{type(value).__name__}`. Replacing "
+                        "it changes the metadata and limits available to the "
+                        "compiled graph."
                     ),
                 )
             return ConstantLikeVariable(value, source=self.source)
@@ -2588,7 +2596,7 @@ class VariableBuilder:
             )
         elif value is random.Random:
             self.install_guards(
-                GuardBuilder.CLASS_MATCH,
+                GuardBuilder.ID_MATCH,
                 recompile_hint=(
                     f"Dynamo traced `{self.source.name}` as the exact "
                     "`random.Random` class. A different class makes the runtime "
@@ -3376,12 +3384,12 @@ class VariableBuilder:
         return self.tx.output.side_effects.track_object_existing(value, result)
 
     def wrap_bytearray(self, value: bytearray) -> VariableTracker:
+        self.install_guards(GuardBuilder.TYPE_MATCH)
         self.install_guards(
-            GuardBuilder.TYPE_MATCH,
             GuardBuilder.EQUALS_MATCH,
             recompile_hint=(
-                f"Dynamo captured the exact bytearray `{self.source.name}` as "
-                f"`{bytes(value)!r}`. Mutating it or passing a different bytearray "
+                f"Dynamo captured the contents of bytearray `{self.source.name}`. "
+                "Mutating it or passing a bytearray with different contents "
                 "changes indexing and arithmetic."
             ),
         )
@@ -3398,10 +3406,11 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the torch.Size `{self.source.name}` to "
-                    f"`{tuple(value)!r}` because `specialize_int=True`. A different "
+                    f"Dynamo specialized the torch.Size `{self.source.name}` "
+                    "because `torch._dynamo.config.specialize_int=True`. A different "
                     "size changes shape metadata and forces a recompile. Setting "
-                    "`specialize_int=False` removes this whole-Size guard, but length "
+                    "`torch._dynamo.config.specialize_int=False` removes this "
+                    "whole-Size guard, but length "
                     "changes and still-static dimensions can still force recompiles; "
                     "mark varying dimensions dynamic if you need symbolic sizes."
                 ),
@@ -3432,8 +3441,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the nn.Module tuple `{self.source.name}` "
-                    f"to `{tuple(value)!r}`. Changing any item changes module "
+                    f"Dynamo specialized the nn.Module tuple `{self.source.name}`. "
+                    "Changing any item changes module "
                     "configuration and forces a recompile."
                 ),
             )
@@ -3872,10 +3881,10 @@ class VariableBuilder:
                             f"Dynamo specialized the integer `{self.source.name}` "
                             f"to `{value!r}` because no dynamic shape was declared "
                             "for it. Changing the value changes the traced "
-                            "computation. Declare this source with an "
-                            "IntVar/SymInt in dynamic_shapes if it should vary; "
-                            "If tensor semantics are acceptable, pass this value "
-                            "as a tensor."
+                            "computation. Declare varying integer inputs with an "
+                            "IntVar/SymInt in `dynamic_shapes`; for sources not "
+                            "reachable from an input, pass the value as an input "
+                            f"first.{_SCALAR_TENSOR_RECOMPILE_HINT}"
                         ),
                     )
                     return ConstantVariable.create(value=value, source=self.source)
@@ -3892,9 +3901,9 @@ class VariableBuilder:
                             f"Dynamo specialized the integer `{self.source.name}` "
                             f"to the static value `{value!r}` declared by the "
                             "shape spec. Passing a different value violates that "
-                            "spec and forces a recompile. Use an IntVar/SymInt "
-                            "in the shape spec if this value should vary, or pass "
-                            "it as a tensor with a matching TensorSpec."
+                            "spec and raises an error when Dynamo retraces. Use "
+                            "an IntVar/SymInt in the shape spec if this value "
+                            f"should vary.{_SCALAR_TENSOR_RECOMPILE_HINT}"
                         ),
                     )
                     return ConstantVariable.create(value=value, source=self.source)
@@ -3919,9 +3928,11 @@ class VariableBuilder:
                         f"Dynamo specialized the integer `{self.source.name}` to "
                         f"`{value!r}` because this source is marked static. "
                         "Changing it changes the traced computation. Remove "
-                        "the static-sources entry or use dynamic_sources/"
-                        "unbacked_sources if this value should vary. If tensor "
-                        "semantics are acceptable, pass this value as a tensor."
+                        "the matching `torch.compiler.config.static_sources` "
+                        "entry and use `torch.compiler.config.dynamic_sources` "
+                        "or `torch.compiler.config.unbacked_sources` if this "
+                        f"value should vary.{_SOURCE_LIST_RECOMPILE_HINT}"
+                        f"{_SCALAR_TENSOR_RECOMPILE_HINT}"
                     ),
                 )
                 return ConstantVariable.create(value=value, source=self.source)
@@ -3959,10 +3970,14 @@ class VariableBuilder:
                         # for recompilation later.
                         recompile_hint = (
                             f"Dynamo specialized the nn.Module integer "
-                            f"`{self.source.name}` to `{value!r}`. Changing it "
-                            "forces a recompile; convert it to a tensor, or "
-                            "enable allow_unspec_int_on_nn_module while leaving "
-                            "specialize_int=False to make it dynamic."
+                            f"`{self.source.name}` to `{value!r}` as module "
+                            "configuration. Changing it invalidates the traced "
+                            "computation. Setting "
+                            "`torch._dynamo.config.allow_unspec_int_on_nn_module=True` "
+                            "with `torch._dynamo.config.specialize_int=False` "
+                            "removes module-specific specialization; other "
+                            "specialization rules and the usual dynamic-shape "
+                            f"policy still apply.{_SCALAR_TENSOR_RECOMPILE_HINT}"
                         )
 
                     process_automatic_dynamic(
@@ -3980,37 +3995,14 @@ class VariableBuilder:
 
                 return self._wrap_lazy_constant(value, self._wrap_symint_for_lazy)
 
-            return self._wrap_lazy_constant(
-                value,
-                recompile_hint=(
-                    f"Dynamo specialized the integer `{self.source.name}` to "
-                    f"`{value!r}` because `specialize_int=True`. Changing it "
-                    "forces a recompile. Mark this source with dynamic_sources "
-                    "or unbacked_sources, or declare an IntVar/SymInt in "
-                    "dynamic_shapes; these make the source symbolic and "
-                    "override specialize_int. If tensor semantics are "
-                    "acceptable, pass the value as a tensor."
-                ),
-            )
+            return self._wrap_lazy_constant(value)
         elif type(value) is float:
             if not isinstance(value, float):
                 raise AssertionError(f"Expected float, got {type(value)}")
             if not config.specialize_float:
                 return self._wrap_lazy_constant(value, self._wrap_symfloat_for_lazy)
 
-            return self._wrap_lazy_constant(
-                value,
-                recompile_hint=(
-                    f"Dynamo specialized the float `{self.source.name}` to "
-                    f"`{value!r}` because `specialize_float=True`. Changing it "
-                    "forces a recompile. Python floats do not support "
-                    "dynamic_sources, unbacked_sources, or SymFloat; use "
-                    "`dynamic=True` or `assume_static_by_default=False` with "
-                    "`specialize_float=False`, or pass a 0-d tensor with "
-                    "`TensorSpec([])` in `dynamic_shapes` if tensor semantics "
-                    "are acceptable."
-                ),
-            )
+            return self._wrap_lazy_constant(value)
         elif type(value) in (bool, str):
             if not isinstance(value, (bool, str)):
                 raise AssertionError(f"Expected bool or str, got {type(value)}")
@@ -4019,8 +4011,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo baked the exact value `{value!r}` from "
-                    f"`{self.source.name}` into the graph. Changing any part of "
+                    f"Dynamo baked the exact value from `{self.source.name}` "
+                    "into the graph. Changing any part of "
                     "it changes the traced computation."
                 ),
             )
@@ -4040,8 +4032,6 @@ class VariableBuilder:
         self,
         value: int,
         wrap_fn: Callable[[int], VariableTracker],
-        *,
-        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     @overload
@@ -4049,8 +4039,6 @@ class VariableBuilder:
         self,
         value: float,
         wrap_fn: Callable[[float], VariableTracker],
-        *,
-        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     @overload
@@ -4058,37 +4046,50 @@ class VariableBuilder:
         self,
         value: int | float | bool | str,
         wrap_fn: None = None,
-        *,
-        recompile_hint: str | None = None,
     ) -> VariableTracker: ...
 
     def _wrap_lazy_constant(
         self,
         value: int | float | bool | str,
         wrap_fn: Callable[[Any], VariableTracker] | None = None,
-        *,
-        recompile_hint: str | None = None,
     ) -> VariableTracker:
         """Wrap a primitive constant, deferring guard installation if allowed."""
         if not self.allow_lazy_constant:
             if wrap_fn is not None:
                 return wrap_fn(value)
-            tensor_hint = (
-                " If tensor semantics are acceptable, pass this integer as a tensor."
-                if type(value) is int
-                else ""
-            )
+            if type(value) is int:
+                recompile_hint = (
+                    f"Dynamo specialized the integer `{self.source.name}` to "
+                    f"`{value!r}` because `torch._dynamo.config.specialize_int=True`. "
+                    "Changing it forces a recompile. Mark this source with "
+                    "`torch.compiler.config.dynamic_sources` or "
+                    "`torch.compiler.config.unbacked_sources`, or declare a "
+                    "varying integer input with an IntVar/SymInt in "
+                    "`dynamic_shapes`; these make the source symbolic and "
+                    "override `torch._dynamo.config.specialize_int`."
+                    f"{_SOURCE_LIST_RECOMPILE_HINT}{_SCALAR_TENSOR_RECOMPILE_HINT}"
+                )
+            elif type(value) is float:
+                recompile_hint = (
+                    f"Dynamo specialized the float `{self.source.name}` to "
+                    f"`{value!r}` because `torch._dynamo.config.specialize_float=True`. "
+                    "Changing it forces a recompile. Set "
+                    "`torch._dynamo.config.specialize_float=False` and use "
+                    "`torch.compile(dynamic=True)` to request symbolic tracing "
+                    "from the first compile. `dynamic_shapes` does not make "
+                    "Python floats symbolic, and "
+                    "`torch.compiler.config.dynamic_sources`/"
+                    "`torch.compiler.config.unbacked_sources` do not apply to "
+                    "them. NaN/Infinity, cudagraphs, and torch.func grad tracking "
+                    f"still specialize.{_SCALAR_TENSOR_RECOMPILE_HINT}"
+                )
+            else:
+                recompile_hint = (
+                    f"Dynamo specialized the constant `{self.source.name}`. "
+                    "A different value changes the traced computation."
+                )
             self.install_guards(
-                GuardBuilder.CONSTANT_MATCH,
-                recompile_hint=(
-                    recompile_hint
-                    if recompile_hint is not None
-                    else (
-                        f"Dynamo specialized the constant `{self.source.name}` to "
-                        f"`{value!r}`. A different value changes the traced "
-                        f"computation.{tensor_hint}"
-                    )
-                ),
+                GuardBuilder.CONSTANT_MATCH, recompile_hint=recompile_hint
             )
             return ConstantVariable.create(value=value, source=self.source)
         return LazyConstantVariable.create(value, source=self.source)
@@ -4630,12 +4631,19 @@ class VariableBuilder:
                     recompile_hint=(
                         f"Dynamo specialized the integer `{self.source.name}` to "
                         f"`{value!r}` because unmarked integers are static by "
-                        "default. Mark this source with dynamic_sources or "
-                        "unbacked_sources, set assume_static_by_default=False, or "
-                        "declare an IntVar/SymInt in dynamic_shapes to make it "
-                        "symbolic. Automatic dynamic shapes promote it only after "
-                        "the first changed value, so one recompile remains. If "
-                        "tensor semantics are acceptable, pass the value as a tensor."
+                        "default. Use `torch.compile(dynamic=True)`, mark this "
+                        "source with `torch.compiler.config.dynamic_sources` or "
+                        "`torch.compiler.config.unbacked_sources`, or declare a "
+                        "varying integer input with an IntVar/SymInt in "
+                        "`dynamic_shapes` to make it symbolic. "
+                        + (
+                            "Automatic dynamic shapes can promote it after a "
+                            "changed value, requiring an initial recompile."
+                            if config.automatic_dynamic_shapes
+                            else "Automatic dynamic shapes are disabled for this compile."
+                        )
+                        + _SOURCE_LIST_RECOMPILE_HINT
+                        + _SCALAR_TENSOR_RECOMPILE_HINT
                     ),
                 )
                 return ConstantVariable.create(value=value)
@@ -4664,16 +4672,7 @@ class VariableBuilder:
                     f"Expected constant source, got {self.get_source()}"
                 )
             # TODO: Do I actually need guard for constant source?
-            self.install_guards(
-                GuardBuilder.CONSTANT_MATCH,
-                recompile_hint=(
-                    f"Dynamo specialized the constant integer "
-                    f"`{self.source.name}` to `{value!r}`. Changing the constant "
-                    "source forces a recompile. A constant source has no "
-                    "dynamic-shape override; keep it stable or move the value to "
-                    "a real input if it must vary."
-                ),
-            )
+            self.install_guards(GuardBuilder.CONSTANT_MATCH)
             return ConstantVariable.create(value=value, source=self.source)
 
         if isinstance(self.get_source(), RandomValueSource):
@@ -4761,15 +4760,21 @@ class VariableBuilder:
                 recompile_hint=(
                     f"Dynamo specialized the float `{self.source.name}` to "
                     f"`{value!r}` because it is static on this path "
-                    "(constant source, NaN/Infinity, cudagraphs, or "
-                    "static-by-default). A finite Python float can be symbolic "
-                    "from the first compile with `dynamic=True` or "
-                    "`assume_static_by_default=False` while `specialize_float=False`; "
-                    "automatic dynamic shapes need one initial recompile. "
-                    "`dynamic_sources`/`unbacked_sources` do not apply to Python "
-                    "floats. NaN/Infinity and cudagraphs still specialize. If "
-                    "tensor semantics are acceptable, pass a 0-d tensor and use "
-                    "`TensorSpec([])` in `dynamic_shapes`."
+                    "(float specialization, NaN/Infinity, cudagraphs, or "
+                    "static-by-default). Set "
+                    "`torch._dynamo.config.specialize_float=False` and use "
+                    "`torch.compile(dynamic=True)` to request symbolic tracing "
+                    "from the first compile for finite Python floats. "
+                    + (
+                        "Automatic dynamic shapes can promote finite values "
+                        "after a changed value, requiring an initial recompile. "
+                        if config.automatic_dynamic_shapes
+                        else "Automatic dynamic shapes are disabled for this compile. "
+                    )
+                    + "`torch.compiler.config.dynamic_sources`/"
+                    "`torch.compiler.config.unbacked_sources` do not apply to "
+                    "Python floats. NaN/Infinity and cudagraphs still specialize."
+                    + _SCALAR_TENSOR_RECOMPILE_HINT
                 ),
             )
             return ConstantVariable.create(value=value, source=self.source)
@@ -4782,7 +4787,7 @@ class VariableBuilder:
 
         wrapped_value = torch.tensor(value, dtype=torch.float64)
 
-        # We don't support specializing floats for grad checking tensors
+        # We don't support symbolic floats for torch.func grad-tracking tensors
         # See https://github.com/pytorch/pytorch/pull/140828 for more
         # context.
         if torch._C._functorch.is_gradtrackingtensor(wrapped_value):
@@ -4790,10 +4795,10 @@ class VariableBuilder:
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
                     f"Dynamo specialized the float `{self.source.name}` to "
-                    f"`{value!r}` because grad-checking tensorifies the value. "
-                    "There is no dynamic-shape setting for this path; keep the "
-                    "value stable, move the computation out of the grad-checking "
-                    "region, or pass a tensor if tensor semantics are acceptable."
+                    f"`{value!r}` because torch.func grad tracking tensorifies "
+                    "the value. There is no dynamic-shape setting for this path; "
+                    "keep the value stable or move the computation out of the "
+                    f"torch.func grad-tracking region.{_SCALAR_TENSOR_RECOMPILE_HINT}"
                 ),
             )
             return ConstantVariable.create(value=value, source=self.source)

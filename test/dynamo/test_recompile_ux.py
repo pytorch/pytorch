@@ -877,7 +877,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(reasons), 1)
         self.assertIn("tag == b'ab'", reasons[0])
         self.assertIn(
-            "Dynamo baked the exact value `b'ab'` from `tag` into the graph",
+            "Dynamo baked the exact value from `tag` into the graph",
             reasons[0],
         )
         self.assertIn(
@@ -920,6 +920,106 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             reasons[0],
         )
 
+    @parametrize("dynamic,automatic", [(None, True), (False, True), (None, False)])
+    @torch._dynamo.config.patch(specialize_int=False, recompile_limit=8)
+    def test_static_int_hint_respects_dynamic_policy(self, dynamic, automatic):
+        reasons = []
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, n):
+            return x + n
+
+        with torch._dynamo.config.patch(automatic_dynamic_shapes=automatic):
+            compiled = torch._dynamo.optimize(
+                counter,
+                dynamic=dynamic,
+                guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            )(fn)
+            x = torch.randn(3)
+            for n in (2, 3, 4):
+                self.assertEqual(compiled(x, n), fn(x, n))
+
+        promotes = automatic and dynamic is not False
+        self.assertEqual(counter.frame_count, 2 if promotes else 3)
+        self.assertIn("torch.compile(dynamic=True)", reasons[0])
+        self.assertIn(
+            "Automatic dynamic shapes can promote"
+            if promotes
+            else "Automatic dynamic shapes are disabled",
+            reasons[0],
+        )
+        self.assertNotIn("set assume_static_by_default=False", reasons[0])
+
+    @parametrize("closure", [False, True])
+    @torch._dynamo.config.patch(recompile_limit=8)
+    def test_dynamic_shapes_hint_for_noninput_integer(self, closure):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        reasons = []
+        counter = torch._dynamo.testing.CompileCounter()
+        n = 2
+        namespace = {"n": n}
+        if closure:
+
+            def fn(x):
+                return x + n
+        else:
+            exec("def fn(x): return x + n", namespace)
+            fn = namespace["fn"]
+
+        compiled = torch._dynamo.optimize(
+            counter,
+            dynamic_shapes={"x": TensorSpec([3])},
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(fn)
+        x = torch.randn(3)
+        self.assertEqual(compiled(x), x + 2)
+        n = namespace["n"] = 3
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertIn("pass the value as an input first", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=8)
+    def test_explicit_static_integer_spec_hint(self):
+        reasons = []
+
+        def fn(x, n):
+            return x + n
+
+        compiled = torch._dynamo.optimize(
+            "eager",
+            dynamic_shapes={"n": 2},
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(fn)
+        x = torch.randn(3)
+        self.assertEqual(compiled(x, 2), fn(x, 2))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.InternalTorchDynamoError, "declared.*as static"
+        ):
+            compiled(x, 3)
+        self.assertIn("raises an error", reasons[0])
+
+    @parametrize("changed_type", [False, True])
+    @torch._dynamo.config.patch(recompile_limit=8)
+    def test_bytearray_type_and_contents_hints(self, changed_type):
+        reasons = []
+
+        def fn(x, data):
+            return x + data[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, bytearray(b"ab"))
+        data = b"ab" if changed_type else bytearray(b"cb")
+        self.assertEqual(compiled(x, data), fn(x, data))
+        if changed_type:
+            self.assertIn("type bytearray", reasons[0])
+            self.assertNotIn("captured the contents", reasons[0])
+        else:
+            self.assertIn("captured the contents", reasons[0])
+
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_numpy_dtype_recompile_hint(self):
         reasons = []
@@ -943,6 +1043,146 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             "Passing a different dtype changes the traced operation and result",
             reasons[0],
         )
+
+    @torch._dynamo.config.patch(specialize_float=False, recompile_limit=8)
+    def test_float_hint_for_torch_func_grad_tracking(self):
+        reasons = []
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return (x * scale).sum()
+
+        grad_fn = torch.func.grad(fn)
+        compiled = torch._dynamo.optimize(
+            counter,
+            dynamic=True,
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(grad_fn)
+        x = torch.ones(3)
+        for scale in (1.0, 2.0):
+            self.assertEqual(compiled(x, scale), grad_fn(x, scale))
+        self.assertEqual(counter.frame_count, 2)
+        self.assertIn("torch.func grad tracking", reasons[0])
+        self.assertNotIn("grad-checking", reasons[0])
+
+    def test_random_class_preserves_id_guard_metadata(self):
+        entries = []
+
+        def record(guards):
+            entries.extend(guards)
+            return [True] * len(guards)
+
+        def fn(x, cls):
+            return x + 1, cls
+
+        compiled = torch.compile(
+            fn, backend="eager", options={"guard_filter_fn": record}
+        )
+        x = torch.randn(3)
+        self.assertEqual(compiled(x, random.Random), fn(x, random.Random))
+        self.assertTrue(
+            any(
+                entry.guard_type == "ID_MATCH" and entry.value is random.Random
+                for entry in entries
+            )
+        )
+
+    @parametrize("automatic", [False, True])
+    @torch._dynamo.config.patch(specialize_float=False, recompile_limit=8)
+    def test_static_float_hint_respects_dynamic_policy(self, automatic):
+        reasons = []
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        with torch._dynamo.config.patch(automatic_dynamic_shapes=automatic):
+            compiled = torch._dynamo.optimize(
+                counter, guard_fail_fn=lambda failure: reasons.append(failure.reason)
+            )(fn)
+            x = torch.randn(3)
+            for scale in (2.0, 3.0, 4.0):
+                self.assertEqual(compiled(x, scale), fn(x, scale))
+
+        self.assertEqual(counter.frame_count, 2 if automatic else 3)
+        self.assertIn(
+            "Automatic dynamic shapes can promote"
+            if automatic
+            else "Automatic dynamic shapes are disabled",
+            reasons[0],
+        )
+        self.assertNotIn("constant source", reasons[0])
+
+    @parametrize("first", [float("nan"), float("inf")])
+    @torch._dynamo.config.patch(specialize_float=False, recompile_limit=8)
+    def test_nonfinite_python_float_recompile_hint(self, first):
+        reasons = []
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        compiled = torch._dynamo.optimize(
+            counter,
+            dynamic=True,
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(fn)
+        x = torch.ones(3)
+        for scale in (first, float("-inf")):
+            self.assertEqual(compiled(x, scale), fn(x, scale))
+        self.assertEqual(counter.frame_count, 2)
+        self.assertIn("NaN/Infinity and cudagraphs still specialize", reasons[0])
+        self.assertNotIn("constant source", reasons[0])
+
+    @parametrize("source_list", ["dynamic_sources", "unbacked_sources"])
+    @torch._dynamo.config.patch(recompile_limit=8)
+    def test_static_source_hint_explains_precedence(self, source_list):
+        reasons = []
+
+        def fn(x, n):
+            return x + n
+
+        with torch.compiler.config.patch(
+            {"static_sources": "L['n']", source_list: "L['n']"}
+        ):
+            compiled = torch._dynamo.optimize(
+                "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+            )(fn)
+            x = torch.randn(3)
+            compiled(x, 2)
+            self.assertEqual(compiled(x, 3), fn(x, 3))
+
+        self.assertIn(
+            "entry and use `torch.compiler.config.dynamic_sources`", reasons[0]
+        )
+        self.assertIn('canonical source names from `TORCH_LOGS="guards"`', reasons[0])
+
+    @torch._dynamo.config.patch(
+        specialize_int=False, allow_unspec_int_on_nn_module=False, recompile_limit=8
+    )
+    def test_module_integer_hint_explains_dynamic_policy(self):
+        reasons = []
+
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.n = 2
+
+            def forward(self, x):
+                return x + self.n
+
+        module = Module()
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(module)
+        x = torch.randn(3)
+        compiled(x)
+        module.n = 3
+        self.assertEqual(compiled(x), module(x))
+        self.assertIn(
+            "torch._dynamo.config.allow_unspec_int_on_nn_module=True", reasons[0]
+        )
+        self.assertIn("usual dynamic-shape policy still apply", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_partial_layout_recompile_hint(self):
@@ -974,24 +1214,6 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             reasons[0],
         )
 
-    @torch._dynamo.config.patch(specialize_int=True)
-    def test_dynamic_sources_override_int_specialization(self):
-        from torch._dynamo.variables import builder
-
-        builder._DYNAMIC_SOURCES = None
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, n):
-            return x + n
-
-        with torch.compiler.config.patch(dynamic_sources="L['n']"):
-            compiled = torch._dynamo.optimize(backend=counter)(fn)
-            x = torch.randn(3)
-            for n in (1, 2, 3):
-                compiled(x, n)
-
-        self.assertEqual(counter.frame_count, 1)
-
     @torch._dynamo.config.patch(specialize_int=True, recompile_limit=1)
     def test_specialize_int_recompile_hint(self):
         reasons = []
@@ -1009,62 +1231,8 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled(x, 2)
 
         self.assertEqual(len(reasons), 1)
-        self.assertIn("because `specialize_int=True`", reasons[0])
+        self.assertIn("because `torch._dynamo.config.specialize_int=True`", reasons[0])
         self.assertIn("these make the source symbolic", reasons[0])
-
-    @torch._dynamo.config.patch(specialize_int=True)
-    def test_dynamic_shapes_intvar_overrides_int_specialization(self):
-        from torch.fx.experimental.dynamic_spec import (
-            IntVar,
-            ShapeVar,
-            STATIC,
-            TensorSpec,
-        )
-
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, n):
-            return x + n
-
-        compiled = torch._dynamo.optimize(
-            backend=counter,
-            dynamic_shapes={
-                "x": TensorSpec([ShapeVar("batch"), STATIC]),
-                "n": IntVar("size"),
-            },
-        )(fn)
-        x = torch.randn(4, 3)
-        for n in (1, 2, 3):
-            compiled(x, n)
-
-        self.assertEqual(counter.frame_count, 1)
-
-    @torch._dynamo.config.patch(specialize_int=True)
-    def test_tensor_scalar_avoids_int_specialization(self):
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, n):
-            return x + n
-
-        compiled = torch._dynamo.optimize(backend=counter)(fn)
-        x = torch.randn(3)
-        for n in (torch.tensor(1), torch.tensor(2), torch.tensor(3)):
-            compiled(x, n)
-
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_dynamic_true_avoids_float_specialization(self):
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, scale):
-            return x * scale
-
-        compiled = torch._dynamo.optimize(backend=counter, dynamic=True)(fn)
-        x = torch.randn(3)
-        for scale in (1.0, 2.0, 3.0):
-            compiled(x, scale)
-
-        self.assertEqual(counter.frame_count, 1)
 
     @torch._dynamo.config.patch(specialize_float=True, recompile_limit=1)
     def test_specialize_float_recompile_hint(self):
@@ -1083,8 +1251,13 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled(x, 2.0)
 
         self.assertEqual(len(reasons), 1)
-        self.assertIn("because `specialize_float=True`", reasons[0])
-        self.assertIn("Python floats do not support dynamic_sources", reasons[0])
+        self.assertIn(
+            "because `torch._dynamo.config.specialize_float=True`", reasons[0]
+        )
+        self.assertIn(
+            "`torch.compiler.config.dynamic_sources`/`torch.compiler.config.unbacked_sources` do not apply",
+            reasons[0],
+        )
 
     @torch._dynamo.config.patch(specialize_float=True, recompile_limit=8)
     def test_specialize_float_overrides_dynamic_true(self):
@@ -1096,47 +1269,9 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled = torch._dynamo.optimize(backend=counter, dynamic=True)(fn)
         x = torch.randn(3)
         for scale in (1.0, 2.0, 3.0):
-            compiled(x, scale)
+            self.assertEqual(compiled(x, scale), fn(x, scale))
 
         self.assertEqual(counter.frame_count, 3)
-
-    @torch._dynamo.config.patch(specialize_float=True)
-    def test_tensor_spec_avoids_float_specialization(self):
-        from torch.fx.experimental.dynamic_spec import TensorSpec
-
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, scale):
-            return x * scale
-
-        compiled = torch._dynamo.optimize(
-            backend=counter,
-            dynamic_shapes={"scale": TensorSpec([])},
-        )(fn)
-        x = torch.randn(3)
-        for scale in (1.0, 2.0, 3.0):
-            compiled(x, torch.tensor(scale))
-
-        self.assertEqual(counter.frame_count, 1)
-
-    @torch._dynamo.config.patch(specialize_float=True)
-    def test_nonfinite_tensor_scalar_avoids_float_specialization(self):
-        from torch.fx.experimental.dynamic_spec import TensorSpec
-
-        counter = torch._dynamo.testing.CompileCounter()
-
-        def fn(x, scale):
-            return x * scale
-
-        compiled = torch._dynamo.optimize(
-            backend=counter,
-            dynamic_shapes={"scale": TensorSpec([])},
-        )(fn)
-        x = torch.randn(3)
-        for scale in (float("nan"), float("inf")):
-            compiled(x, torch.tensor(scale))
-
-        self.assertEqual(counter.frame_count, 1)
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_recompile_child_run_only(self):
@@ -1165,6 +1300,646 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         res = opt_f(inp, 1)
 
         self.assertEqual(res, inp + 3)
+
+    @parametrize("chained", [False, True])
+    def test_constant_sources_do_not_install_recompile_hints(self, chained):
+        from unittest import mock
+
+        from torch._dynamo.guards import GuardBuilder
+        from torch._dynamo.source import AttrSource, ConstantSource, is_constant_source
+        from torch._dynamo.variables import builder as builder_module
+
+        source = ConstantSource("constant")
+        if chained:
+            source = AttrSource(source, "value")
+        self.assertTrue(is_constant_source(source))
+        with self.assertRaises(NotImplementedError):
+            source.make_guard(GuardBuilder.CONSTANT_MATCH)
+
+        builder = object.__new__(builder_module.VariableBuilder)
+        builder.source = source
+        with mock.patch.object(builder_module, "install_guard") as install_guard:
+            self.assertIsNone(
+                builder.install_guards(
+                    GuardBuilder.CONSTANT_MATCH, recompile_hint="unreachable"
+                )
+            )
+        install_guard.assert_not_called()
+
+    @parametrize("value", [2, 2.0, True, "ab"])
+    @torch._dynamo.config.patch(specialize_int=True, specialize_float=True)
+    def test_lazy_scalar_hint_formatting_is_deferred(self, value):
+        from unittest import mock
+
+        from torch._dynamo.source import LocalSource
+        from torch._dynamo.variables.builder import VariableBuilder
+        from torch._dynamo.variables.constant import ConstantVariable
+        from torch._dynamo.variables.lazy import LazyConstantVariable
+
+        formatted = []
+
+        class SourceName(str):
+            __slots__ = ()
+
+            def __format__(self, spec):
+                formatted.append(spec)
+                return super().__format__(spec)
+
+        source = LocalSource("hint_value")
+        builder = object.__new__(VariableBuilder)
+        builder.source = source
+        builder.allow_lazy_constant = True
+        with (
+            mock.patch.object(
+                LocalSource,
+                "name",
+                new_callable=mock.PropertyMock,
+                return_value=SourceName(source.name),
+            ),
+            mock.patch.object(builder, "install_guards") as install_guards,
+        ):
+            lazy = builder.wrap_literal(value)
+            self.assertIs(type(lazy), LazyConstantVariable)
+            self.assertFalse(lazy.is_realized())
+            self.assertEqual(lazy.original_value(), value)
+            self.assertIs(lazy.original_source(), source)
+            self.assertEqual(formatted, [])
+            install_guards.assert_not_called()
+
+            builder.allow_lazy_constant = False
+            constant = builder.wrap_literal(value)
+            self.assertIs(
+                type(constant), type(ConstantVariable.create(value, source=source))
+            )
+            self.assertEqual(constant.as_python_constant(), value)
+            self.assertIs(constant.source, source)
+            self.assertTrue(formatted)
+            install_guards.assert_called_once()
+            self.assertIn(
+                "Dynamo specialized", install_guards.call_args.kwargs["recompile_hint"]
+            )
+
+    @parametrize("kind", ["bytes", "bytearray", "size", "module_tuple", "str"])
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_constant_payload_is_not_duplicated_in_hint(self, kind):
+        hints = []
+        prefixes = {
+            "bytes": "Dynamo baked the exact value",
+            "bytearray": "Dynamo captured the contents of bytearray",
+            "size": "Dynamo specialized the torch.Size",
+            "module_tuple": "Dynamo specialized the nn.Module tuple",
+            "str": "Dynamo specialized the constant",
+        }
+        for length in (3, 1000):
+            torch._dynamo.reset()
+            guards = []
+            payload = "a" * length
+            if kind == "module_tuple":
+
+                class Module(torch.nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.config = (payload,)
+
+                    def forward(self, x):
+                        return x + len(self.config[0])
+
+                value = Module()
+
+                def fn(x, value):
+                    return value(x)
+            else:
+                value = {
+                    "bytes": payload.encode(),
+                    "bytearray": bytearray(payload.encode()),
+                    "size": torch.Size([1] * length),
+                    "str": payload,
+                }[kind]
+
+                def fn(x, value):
+                    return x + len(value)
+
+            compiled = torch._dynamo.optimize(
+                "eager", guard_export_fn=lambda exported: guards.extend(exported)
+            )(fn)
+            x = torch.ones(3)
+            self.assertEqual(compiled(x, value), fn(x, value))
+            matching = [
+                guard.recompile_hint
+                for guard in guards
+                if guard.recompile_hint
+                and guard.recompile_hint.startswith(prefixes[kind])
+            ]
+            self.assertEqual(len(matching), 1)
+            hints.append(matching[0])
+        self.assertEqual(hints[0], hints[1])
+
+
+class RecompileHintWorkaroundTests(torch._dynamo.test_case.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._exit_stack.enter_context(
+            torch._dynamo.config.patch(
+                recompile_limit=8, fail_on_recompile_limit_hit=True
+            )
+        )
+
+    def _check_compilations(self, fn, x, values, expected_frames, hint=None, **kwargs):
+        # Config changes do not invalidate cached graphs from the previous phase.
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounter()
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            counter,
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            **kwargs,
+        )(fn)
+        for i, value in enumerate(values):
+            self.assertEqual(compiled(x, value), fn(x, value))
+            if i == 0:
+                self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.frame_count, expected_frames)
+        if hint is None:
+            self.assertEqual(reasons, [])
+        else:
+            self.assertTrue(reasons)
+            self.assertIn(hint, reasons[0])
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_dynamic_sources_override_int_specialization(self):
+        def fn(x, n):
+            return x + n
+
+        x = torch.randn(3)
+        values = (2, 3, 4)
+        self._check_compilations(
+            fn, x, values, len(values), hint="dynamic_sources", dynamic=False
+        )
+        with torch.compiler.config.patch(dynamic_sources="L['n']"):
+            self._check_compilations(fn, x, values, 1, dynamic=False)
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_dynamic_shapes_intvar_overrides_int_specialization(self):
+        from torch.fx.experimental.dynamic_spec import (
+            IntVar,
+            ShapeVar,
+            STATIC,
+            TensorSpec,
+        )
+
+        def fn(x, n):
+            return x + n
+
+        x = torch.randn(4, 3)
+        values = (2, 3, 4)
+        self._check_compilations(
+            fn, x, values, len(values), hint="IntVar/SymInt", dynamic=False
+        )
+        self._check_compilations(
+            fn,
+            x,
+            values,
+            1,
+            dynamic_shapes={
+                "x": TensorSpec([ShapeVar("batch"), STATIC]),
+                "n": IntVar("size"),
+            },
+        )
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_tensor_scalar_avoids_int_specialization(self):
+        def fn(x, n):
+            return x + n
+
+        x = torch.randn(3)
+        values = (2, 3, 4)
+        self._check_compilations(
+            fn, x, values, len(values), hint="tensor", dynamic=False
+        )
+        self._check_compilations(fn, x, [torch.tensor(n) for n in values], 1)
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_dynamic_true_avoids_float_specialization(self):
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        self._check_compilations(
+            fn, x, values, len(values), hint="dynamic=True", dynamic=False
+        )
+        self._check_compilations(fn, x, values, 1, dynamic=True)
+
+    @torch._dynamo.config.patch(specialize_float=True)
+    def test_tensor_spec_avoids_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        self._check_compilations(
+            fn, x, values, len(values), hint="TensorSpec([])", dynamic=False
+        )
+        self._check_compilations(
+            fn,
+            x,
+            [torch.tensor(scale) for scale in values],
+            1,
+            dynamic_shapes={"scale": TensorSpec([])},
+        )
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_nonfinite_tensor_scalar_avoids_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (float("nan"), float("inf"))
+        self._check_compilations(
+            fn, x, values, len(values), hint="NaN/Infinity", dynamic=True
+        )
+        self._check_compilations(
+            fn,
+            x,
+            [torch.tensor(scale) for scale in values],
+            1,
+            dynamic_shapes={"scale": TensorSpec([])},
+        )
+
+    @parametrize("specialize", [False, True])
+    @parametrize(
+        "remedy",
+        [
+            "dynamic_true",
+            "dynamic_sources",
+            "unbacked_sources",
+            "IntVar",
+            "tensor",
+            "TensorSpec",
+        ],
+    )
+    def test_integer_hint_suggestions(self, specialize, remedy):
+        from torch.fx.experimental.dynamic_spec import IntVar, TensorSpec
+
+        def fn(x, n):
+            return x + n
+
+        x = torch.randn(3)
+        values = (2, 3, 4)
+        with torch._dynamo.config.patch(specialize_int=specialize):
+            self._check_compilations(
+                fn, x, values, len(values), hint="Dynamo specialized", dynamic=False
+            )
+            if remedy == "dynamic_true":
+                # dynamic=True cannot override specialize_int=True.
+                with torch._dynamo.config.patch(specialize_int=False):
+                    self._check_compilations(fn, x, values, 1, dynamic=True)
+            elif remedy in ("dynamic_sources", "unbacked_sources"):
+                with torch.compiler.config.patch({remedy: "L['n']"}):
+                    self._check_compilations(fn, x, values, 1, dynamic=False)
+            elif remedy == "IntVar":
+                spec = IntVar("size")
+                self._check_compilations(fn, x, values, 1, dynamic_shapes={"n": spec})
+            else:
+                kwargs = (
+                    {"dynamic_shapes": {"n": TensorSpec([])}}
+                    if remedy == "TensorSpec"
+                    else {}
+                )
+                self._check_compilations(
+                    fn, x, [torch.tensor(n) for n in values], 1, **kwargs
+                )
+
+    @parametrize("source_list", ["dynamic_sources", "unbacked_sources"])
+    @torch._dynamo.config.patch(specialize_int=False)
+    def test_static_source_hint_workaround(self, source_list):
+        def fn(x, n):
+            return x + n
+
+        x = torch.randn(3)
+        values = (2, 3, 4)
+        with torch.compiler.config.patch(
+            {"static_sources": "L['n']", source_list: "L['n']"}
+        ):
+            self._check_compilations(
+                fn, x, values, len(values), hint="entry and use", dynamic=False
+            )
+            with torch.compiler.config.patch(static_sources=""):
+                self._check_compilations(fn, x, values, 1, dynamic=False)
+
+    @parametrize("remedy", ["IntVar", "TensorSpec"])
+    def test_explicit_static_spec_hint_workarounds(self, remedy):
+        from torch.fx.experimental.dynamic_spec import IntVar, TensorSpec
+
+        def fn(x, n):
+            return x + n
+
+        torch._dynamo.reset()
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            "eager",
+            dynamic_shapes={"n": 2},
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(fn)
+        x = torch.randn(3)
+        self.assertEqual(compiled(x, 2), fn(x, 2))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.InternalTorchDynamoError, "declared.*as static"
+        ):
+            compiled(x, 3)
+        self.assertIn("raises an error", reasons[0])
+        values = (2, 3, 4)
+        if remedy == "TensorSpec":
+            spec = TensorSpec([])
+            values = [torch.tensor(n) for n in values]
+        else:
+            spec = IntVar("size")
+        self._check_compilations(fn, x, values, 1, dynamic_shapes={"n": spec})
+
+    @parametrize("closure", [False, True])
+    def test_noninput_integer_hint_workaround(self, closure):
+        from torch.fx.experimental.dynamic_spec import IntVar, TensorSpec
+
+        n = 2
+        namespace = {"n": n}
+        if closure:
+
+            def fn(x):
+                return x + n
+        else:
+            exec("def fn(x): return x + n", namespace)
+            fn = namespace["fn"]
+        torch._dynamo.reset()
+        counter = torch._dynamo.testing.CompileCounter()
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            counter,
+            dynamic_shapes={"x": TensorSpec([3])},
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+        )(fn)
+        x = torch.randn(3)
+        self.assertEqual(compiled(x), x + 2)
+        n = namespace["n"] = 3
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertIn("pass the value as an input first", reasons[0])
+
+        def fn_with_integer_input(x, n):
+            return x + n
+
+        self._check_compilations(
+            fn_with_integer_input,
+            x,
+            (2, 3, 4),
+            1,
+            dynamic_shapes={"x": TensorSpec([3]), "n": IntVar("size")},
+        )
+
+    @torch._dynamo.config.patch(specialize_int=False)
+    def test_module_integer_hint_workarounds(self):
+        from torch.fx.experimental.dynamic_spec import ObjectSpec, TensorSpec
+
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.n = 2
+
+            def forward(self, x):
+                return x + self.n
+
+        def fn(x, module):
+            return module(x)
+
+        def modules(tensor=False):
+            module = Module()
+            for n in (2, 3, 4):
+                module.n = torch.tensor(n) if tensor else n
+                yield module
+
+        x = torch.randn(3)
+        with torch._dynamo.config.patch(allow_unspec_int_on_nn_module=False):
+            self._check_compilations(
+                fn,
+                x,
+                modules(),
+                3,
+                hint="torch._dynamo.config.allow_unspec_int_on_nn_module=True",
+                dynamic=True,
+            )
+        with torch._dynamo.config.patch(allow_unspec_int_on_nn_module=True):
+            with torch._dynamo.config.patch(specialize_int=True):
+                self._check_compilations(
+                    fn,
+                    x,
+                    modules(),
+                    3,
+                    hint="torch._dynamo.config.specialize_int=True",
+                    dynamic=True,
+                )
+            self._check_compilations(fn, x, modules(), 1, dynamic=True)
+            self._check_compilations(
+                fn, x, modules(), 3, hint="static by default", dynamic=False
+            )
+            self._check_compilations(
+                fn,
+                x,
+                modules(),
+                2,
+                hint="Automatic dynamic shapes can promote",
+            )
+        with torch._dynamo.config.patch(allow_unspec_int_on_nn_module=False):
+            self._check_compilations(fn, x, modules(tensor=True), 1)
+            self._check_compilations(
+                fn,
+                x,
+                modules(tensor=True),
+                1,
+                dynamic_shapes={"module": ObjectSpec({"n": TensorSpec([])})},
+            )
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_stable_float_avoids_grad_tracking_specialization(self):
+        def fn(x, scale):
+            return (x * scale).sum()
+
+        grad_fn = torch.func.grad(fn)
+        x = torch.ones(3)
+        self._check_compilations(
+            grad_fn,
+            x,
+            (2.0, 3.0, 4.0),
+            3,
+            hint="torch.func grad tracking",
+            dynamic=True,
+        )
+        self._check_compilations(grad_fn, x, (2.0, 2.0, 2.0), 1, dynamic=True)
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_tensor_scalar_avoids_grad_tracking_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        def fn(x, scale):
+            return (x * scale).sum()
+
+        grad_fn = torch.func.grad(fn)
+        x = torch.ones(3)
+        values = (2.0, 3.0, 4.0)
+        self._check_compilations(
+            grad_fn,
+            x,
+            values,
+            len(values),
+            hint="torch.func grad tracking",
+            dynamic=True,
+        )
+        tensors = [torch.tensor(scale) for scale in values]
+        self._check_compilations(grad_fn, x, tensors, 1, dynamic=True)
+        self._check_compilations(
+            grad_fn, x, tensors, 1, dynamic_shapes={"scale": TensorSpec([])}
+        )
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_moving_float_outside_grad_tracking_avoids_specialization(self):
+        def fn(x, scale):
+            return (x * scale).sum()
+
+        grad_fn = torch.func.grad(fn)
+
+        def grad_with_scale_outside(x, scale):
+            return torch.func.grad(lambda t: t.sum())(x) * scale
+
+        x = torch.ones(3)
+        values = (2.0, 3.0, 4.0)
+        self._check_compilations(
+            grad_fn,
+            x,
+            values,
+            len(values),
+            hint="torch.func grad tracking",
+            dynamic=True,
+        )
+        for scale in values:
+            self.assertEqual(grad_with_scale_outside(x, scale), grad_fn(x, scale))
+        self._check_compilations(grad_with_scale_outside, x, values, 1, dynamic=True)
+
+    def test_specialize_float_false_enables_symbolic_values(self):
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        with torch._dynamo.config.patch(specialize_float=True):
+            self._check_compilations(
+                fn, x, values, len(values), hint="specialize_float", dynamic=True
+            )
+        with torch._dynamo.config.patch(specialize_float=False):
+            self._check_compilations(fn, x, values, 1, dynamic=True)
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_cudagraphs_preserve_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        with torch._inductor.config.patch("triton.cudagraphs", True):
+            self._check_compilations(
+                fn, x, values, len(values), hint="cudagraphs", dynamic=True
+            )
+            self._check_compilations(
+                fn,
+                x,
+                [torch.tensor(scale) for scale in values],
+                1,
+                dynamic_shapes={"scale": TensorSpec([])},
+            )
+        with torch._inductor.config.patch("triton.cudagraphs", False):
+            self._check_compilations(fn, x, values, 1, dynamic=True)
+
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_source_lists_do_not_unspecialize_python_floats(self):
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        for source_list in ("dynamic_sources", "unbacked_sources"):
+            with self.subTest(source_list=source_list):
+                with torch.compiler.config.patch({source_list: "L['scale']"}):
+                    self._check_compilations(
+                        fn, x, values, len(values), hint="do not apply", dynamic=False
+                    )
+                    self._check_compilations(fn, x, values, 1, dynamic=True)
+
+    @torch._dynamo.config.patch(specialize_float=False, automatic_dynamic_shapes=False)
+    def test_dynamic_shapes_do_not_unspecialize_python_floats(self):
+        from torch.fx.experimental.dynamic_spec import IntVar, TensorSpec
+
+        def fn(x, scale):
+            return x * scale
+
+        x = torch.randn(3)
+        values = (2.0, 3.0, 4.0)
+        for spec in (IntVar("scale"), TensorSpec([])):
+            with self.subTest(spec_type=type(spec).__name__):
+                self._check_compilations(
+                    fn,
+                    x,
+                    values,
+                    len(values),
+                    hint="static on this path",
+                    dynamic_shapes={"scale": spec},
+                )
+        self._check_compilations(
+            fn,
+            x,
+            [torch.tensor(scale) for scale in values],
+            1,
+            dynamic_shapes={"scale": TensorSpec([])},
+        )
+
+    @parametrize("specialize", [False, True])
+    def test_derived_symint_spec_avoids_int_specialization(self, specialize):
+        from torch.fx.experimental.dynamic_spec import IntVar, SeqSpec
+
+        def fn(x, n):
+            return x + n[0] + n[1] * 0
+
+        x = torch.randn(3)
+        values = ((4, 3), (5, 4), (6, 5))
+        with torch._dynamo.config.patch(specialize_int=specialize):
+            self._check_compilations(
+                fn, x, values, len(values), hint="Dynamo specialized", dynamic=False
+            )
+            base = IntVar("base")
+            self._check_compilations(
+                fn, x, values, 1, dynamic_shapes={"n": SeqSpec([base + 1, base])}
+            )
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_torch_size_hint_workarounds(self):
+        def fn(x, size):
+            return x + size[0]
+
+        x = torch.randn(3)
+        values = [torch.Size([n, 3]) for n in (2, 3, 4)]
+        self._check_compilations(fn, x, values, len(values), hint="whole-Size guard")
+        with torch._dynamo.config.patch(specialize_int=False):
+            self._check_compilations(
+                fn, x, values, len(values), hint="static by default", dynamic=False
+            )
+            self._check_compilations(fn, x, values, 1, dynamic=True)
+            lengths = [torch.Size([n] * n) for n in (2, 3, 4)]
+            self._check_compilations(
+                fn, x, lengths, len(lengths), hint="positional layout", dynamic=True
+            )
 
 
 class RecompileLimitKwargTests(torch._dynamo.test_case.TestCase):
@@ -2534,6 +3309,7 @@ class IsolateRecompilesTests(torch._dynamo.test_case.TestCase):
 
 
 instantiate_parametrized_tests(RecompileUxTests)
+instantiate_parametrized_tests(RecompileHintWorkaroundTests)
 instantiate_parametrized_tests(IsolateRecompilesTests)
 
 
