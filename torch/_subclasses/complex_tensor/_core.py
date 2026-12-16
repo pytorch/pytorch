@@ -75,6 +75,7 @@ class ComplexTensor(Tensor):
             real = real.clone()
             imag = imag.clone()
             storage_offset = real.storage_offset()
+            strides = real.stride()
 
         res = Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
             cls,
