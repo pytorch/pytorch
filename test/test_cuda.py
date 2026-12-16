@@ -11768,7 +11768,7 @@ for args in ((a, b), (a, b, False)):
         allocator = torch._C._cuda_createPythonAllocator(alloc, free)
         pool = torch.cuda.graph_pool_handle()
         with (
-            torch.cuda.memory._route_capture_allocations(allocator, pool),
+            torch.cuda._memory_planning._route_capture_allocations(allocator, pool),
             torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool),
         ):
             # x * 2, made by the Python allocator, is freed while the
@@ -16620,7 +16620,7 @@ class TestCudaArchList(TestCase):
             self.assertEqual(torch.cuda.get_arch_list(), expected)
 
 
-_route_capture_allocations = torch.cuda.memory._route_capture_allocations
+_route_capture_allocations = torch.cuda._memory_planning._route_capture_allocations
 
 
 @contextlib.contextmanager
@@ -16827,6 +16827,9 @@ assert torch.cuda.memory.get_allocator_backend() == "native"
                 torch.cuda.synchronize()  # not allowed: invalidates the capture
         self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
         pool = torch.cuda.graph_pool_handle()
+        with self.assertRaisesRegex(ValueError, "requires an allocator"):
+            torch._C._cuda_beginCaptureRouting(None, pool)
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
         with _route_capture_allocations(bump.allocator, pool):
             with self.assertRaisesRegex(RuntimeError, "one routing at a time"):
                 with _route_capture_allocations(bump.allocator, pool):
@@ -16889,6 +16892,45 @@ assert torch.cuda.memory.get_allocator_backend() == "native"
         self.assertEqual(bump.live, {})
         self._check_routing_works()
 
+    @unittest.skipIf(
+        not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    def test_other_captures_conditional_node_is_not_ours(self):
+        # a conditional node in another thread's unrouted capture (its own
+        # pool) while routing is open does not make routing raise
+        bump = self.Bump()
+        pred = torch.ones((), device="cuda", dtype=torch.bool)
+        x = torch.zeros(1024, device="cuda")
+        other = torch.cuda.CUDAGraph()
+        errors = []
+
+        def worker():
+            try:
+                with torch.cuda.graph(other, capture_error_mode="thread_local"):
+                    y = x + 1
+                    other.begin_capture_to_if_node(pred)
+                    y.add_(x + 2)
+                    other.end_capture_to_conditional_node()
+            except Exception as e:
+                errors.append(e)
+
+        g = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        with _route_capture_allocations(bump.allocator, pool):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join()
+            with torch.cuda.graph(g, pool=pool):
+                z = x + 3
+        self.assertEqual(errors, [])
+        self.assertTrue(bump.owns(z))
+        g.replay()
+        other.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(z, x + 3)
+
     def test_pass_through(self):
         # while routing, everything but the capture's tensor allocations is
         # forwarded to the caching allocator
@@ -16916,6 +16958,18 @@ assert torch.cuda.memory.get_allocator_backend() == "native"
         g.replay()
         torch.cuda.synchronize()
         self.assertEqual(y, x + 1)
+        # memory stats, the memory fraction and the history flag
+        fraction = torch.cuda.get_per_process_memory_fraction()
+        with _route_capture_allocations(bump.allocator, torch.cuda.graph_pool_handle()):
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.reset_accumulated_memory_stats()
+            torch.cuda.set_per_process_memory_fraction(0.5)
+            try:
+                self.assertEqual(torch.cuda.get_per_process_memory_fraction(), 0.5)
+            finally:
+                torch.cuda.set_per_process_memory_fraction(fraction)
+            self.assertFalse(torch._C._cuda_isHistoryEnabled())
+        self.assertEqual(torch.cuda.get_per_process_memory_fraction(), fraction)
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
