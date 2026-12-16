@@ -4735,11 +4735,16 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(MultiOutputLine(self, result_name, arg_name, node.indices))
 
     def codegen_dynamic_select_index(self, node, clamp):
-        index_str = f"{node.index} + {node.size} if {node.index} < 0 else {node.index}"
+        index = self.codegen_sizevar(node.index)
+        size = self.codegen_sizevar(node.size)
+        base_offset = self.codegen_sizevar(node.base_offset)
+        base_dim_stride = self.codegen_sizevar(node.base_dim_stride)
+        index_plus_size = self.codegen_sizevar(node.index + node.size)
+        index_str = f"{index_plus_size} if ({index}) < 0 else {index}"
         if clamp:
-            index_str = f"max(0, min({node.size}, {index_str}))"
+            index_str = f"max(0, min({size}, {index_str}))"
         self.writeline(
-            f"{node.unbacked_offset_symbol} = {node.base_offset} + {node.base_dim_stride} * ({index_str})"
+            f"{node.unbacked_offset_symbol} = ({base_offset}) + ({base_dim_stride}) * ({index_str})"
         )
         # record in unbacked_symbol_decls so we won't generate a declaration of the symbol again
         self.unbacked_symbol_decls.add(str(node.unbacked_offset_symbol))

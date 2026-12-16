@@ -1710,6 +1710,37 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
             torch.compile(fn, fullgraph=True)(*args)
 
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_dynamic_select_and_slice_sympy_expr(self, device):
+        # Regression test for #209526: DynamicSelectStorageOffset codegen must
+        # render SymPy expressions (e.g., PythonMod, FloorDiv) via
+        # codegen_sizevar instead of str().
+        def fn_select(x):
+            k = x[0, 0].item() % x.shape[0] - x.shape[0] // 2
+            return x[k] * 3
+
+        def fn_slice(x):
+            k = x[0, 0].item() % x.shape[0] - x.shape[0] // 2
+            return x[k:] * 3
+
+        def fn_select_offset_view(x):
+            # Exercise non-zero base_offset and strided base_dim_stride with
+            # SymPy expressions (FloorDiv).
+            v = x[x.shape[0] // 4 :, ::2]
+            k = x[0, 0].item() % v.shape[0] - v.shape[0] // 2
+            return v[k] + 1
+
+        torch.manual_seed(0)
+        x_neg = torch.randint(-100, 100, (13, 19), dtype=torch.int32, device=device)
+        x_pos = x_neg.clone()
+        x_pos[0, 0] = 12  # ensures k >= 0
+
+        for fn in (fn_select, fn_slice, fn_select_offset_view):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+            for x in (x_neg, x_pos):
+                self.assertEqual(cfn(x), fn(x))
+
 
 instantiate_device_type_tests(TestUnbackedSymints, globals(), allow_xpu=True)
 
