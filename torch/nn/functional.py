@@ -7490,13 +7490,13 @@ def quantize_tensor(
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
         ... )
         >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **mxfp4_kwargs)
-        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> outer_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
         >>> nvfp4_kwargs = dict(
         ...     scaling_type=F.ScalingType.BlockWise1x16,
         ...     qdata_dtype=torch.float4_e2m1fn_x2,
         ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-        ...     precalculated_scale=[plane_scale],
+        ...     precalculated_scale=[outer_scale],
         ... )
         >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **nvfp4_kwargs)
     """
@@ -7628,13 +7628,13 @@ def quantize_tensor_dual(
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp4_kwargs)
-        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> outer_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
         >>> nvfp4_kwargs = dict(
         ...     scaling_type=F.ScalingType.BlockWise1x16,
         ...     qdata_dtype=torch.float4_e2m1fn_x2,
         ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-        ...     precalculated_scale=[plane_scale],
+        ...     precalculated_scale=[outer_scale],
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """

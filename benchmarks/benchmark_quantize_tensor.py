@@ -57,18 +57,18 @@ def _parse_sizes(value, name):
     return sizes
 
 
-def _reference_dim_k(input, square, swizzled, qformat, plane_scale=None):
+def _reference_dim_k(input, square, swizzled, qformat, outer_scale=None):
     if square:
         return mxfp8_32x32_swizzle_f(input)
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
     if qformat == "nvfp4":
-        scales, qdata = to_nvfp4(input, plane_scale, swizzle_type)
+        scales, qdata = to_nvfp4(input, outer_scale, swizzle_type)
     else:
         scales, qdata = to_mxfp(input, format=qformat, swizzle_type=swizzle_type)
     return qdata, scales
 
 
-def _reference(input, dim: int, square, swizzled, qformat, plane_scale=None):
+def _reference(input, dim: int, square, swizzled, qformat, outer_scale=None):
     if input.ndim != 2 or dim not in (-2, -1, 0, 1):
         raise ValueError(f"unsupported quantization dim: {dim}")
     dim %= 2
@@ -76,10 +76,10 @@ def _reference(input, dim: int, square, swizzled, qformat, plane_scale=None):
         if not swizzled:
             raise ValueError("dim-m benchmark reference requires swizzled scales")
         qdata, scales = _reference_dim_k(
-            input.t().contiguous(), square, swizzled, qformat, plane_scale
+            input.t().contiguous(), square, swizzled, qformat, outer_scale
         )
         return qdata.t(), scales.t()
-    return _reference_dim_k(input, square, swizzled, qformat, plane_scale)
+    return _reference_dim_k(input, square, swizzled, qformat, outer_scale)
 
 
 def _benchmark_one(kernel, M, K, dtype, warmup, rep):
@@ -92,15 +92,15 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
     )
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
     quantize = F.quantize_tensor_dual if selection == "dual" else F.quantize_tensor
-    plane_scale = (
+    outer_scale = (
         input.float().abs().amax().reshape(1) / (6 * 448)
         if qformat == "nvfp4"
         else None
     )
     precalculated_scale = (
-        ([plane_scale], [plane_scale])
+        ([outer_scale], [outer_scale])
         if qformat == "nvfp4" and selection == "dual"
-        else ([plane_scale] if qformat == "nvfp4" else None)
+        else ([outer_scale] if qformat == "nvfp4" else None)
     )
 
     def run():
@@ -123,12 +123,12 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
     torch.cuda.synchronize()
     if selection == "dual":
         expected = (
-            *_reference(input, -1, square, swizzled, qformat, plane_scale),
-            *_reference(input, -2, square, swizzled, qformat, plane_scale),
+            *_reference(input, -1, square, swizzled, qformat, outer_scale),
+            *_reference(input, -2, square, swizzled, qformat, outer_scale),
         )
     else:
         expected = _reference(
-            input, selection[-1], square, swizzled, qformat, plane_scale
+            input, selection[-1], square, swizzled, qformat, outer_scale
         )
     if len(outputs) != len(expected):
         raise AssertionError(f"expected {len(expected)} outputs, got {len(outputs)}")
