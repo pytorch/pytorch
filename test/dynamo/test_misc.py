@@ -4582,6 +4582,34 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(ref, res)
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_torch_Tensor_from_numpy_uses_default_dtype(self):
+        # Regression test for #209875: torch.Tensor(ndarray) in eager converts
+        # to the default floating dtype, but compiled preserved the numpy dtype.
+        def f(a):
+            return torch.Tensor(a)
+
+        compiled = torch.compile(f, backend="eager", fullgraph=True)
+
+        for np_dtype in (np.float64, np.int64, np.float32):
+            a = np.array([1.0, 2.0], dtype=np_dtype)
+            ref = f(a)
+            out = compiled(a)
+            self.assertEqual(ref.dtype, out.dtype, msg=f"np_dtype={np_dtype}")
+            self.assertEqual(ref, out)
+
+        # With a non-default dtype, still converts to default floating dtype.
+        orig = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            a = np.array([1.0, 2.0], dtype=np.float32)
+            ref = f(a)
+            torch._dynamo.reset()
+            compiled2 = torch.compile(f, backend="eager", fullgraph=True)
+            out = compiled2(a)
+            self.assertEqual(ref.dtype, out.dtype)
+        finally:
+            torch.set_default_dtype(orig)
+
     def test_numpy_force(self):
         def fn(x):
             return x.numpy(force=False)

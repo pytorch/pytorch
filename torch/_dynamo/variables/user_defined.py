@@ -2033,6 +2033,34 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 args = []
 
             if (
+                self.value is torch.Tensor
+                and len(args) == 1
+                and "dtype" not in kwargs
+            ):
+                from .tensor import NumpyNdarrayVariable
+
+                if isinstance(args[0], NumpyNdarrayVariable):
+                    # torch.Tensor(ndarray) in eager converts to the default
+                    # floating-point dtype (e.g. float32) regardless of the
+                    # array's dtype.  When tracing, the ndarray is already
+                    # lowered to a typed tensor graph input, so emitting
+                    # call_function(torch.Tensor, tensor) would just return
+                    # that tensor as-is, preserving its numpy dtype.  Emit
+                    # torch.as_tensor(..., dtype=default_dtype) instead to
+                    # match eager semantics.
+                    from .builder import wrap_fx_proxy
+
+                    default_dtype = torch.get_default_dtype()
+                    return wrap_fx_proxy(
+                        tx=tx,
+                        proxy=tx.output.create_proxy(
+                            "call_function",
+                            torch.as_tensor,
+                            *proxy_args_kwargs(args, {"dtype": variables.ConstantVariable.create(default_dtype)}),
+                        ),
+                    )
+
+            if (
                 np
                 and (
                     self.value in tensortype_to_dtype
