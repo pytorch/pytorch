@@ -1414,7 +1414,10 @@ class TestLocalizationCudagraphs(TestCase):
         }[caller]
         config = {
             "triton.cudagraph_skip_dynamic_graphs": caller == "cudagraph_skip",
-            # TODO: graph partitions break localization's stream codegen.
+            # TODO: Re-enable partitioning for cudagraph_skip once Inductor
+            # binds side streams in the partitioned wrapper.
+            # https://github.com/pytorch/pytorch/issues/206053
+            # Minimal repro: https://github.com/pytorch/pytorch/issues/206053#issuecomment-7764724681
             "graph_partition": caller != "cudagraph_skip",
             "triton.cudagraph_capture_sizes": (
                 (None, 6) if caller == "uncaptured_size" else None
