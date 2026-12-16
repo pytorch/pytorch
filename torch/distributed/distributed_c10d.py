@@ -3533,7 +3533,9 @@ def _coalescing_manager(
     futures only after the window has closed: inside the window a wait on
     one of their works raises and a wait on its future hangs. If the body
     raises or the collectives cannot be coalesced, the window is cancelled,
-    and a backend that implements cancellation launches none of it.
+    and a backend that implements cancellation launches none of it. A backend
+    that doesn't warns and keeps the window open, because ending it would
+    launch whatever part this rank reached.
 
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
