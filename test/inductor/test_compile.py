@@ -527,15 +527,18 @@ class TestStandaloneInductor(TestCase):
         self, failing_archs, kernels=("kernel",), bundler_fails=False
     ):
         # The compiler, the bundler and subprocess.run are mocked; clang fails for
-        # failing_archs with a message that repeats a line, and the bundler fails
-        # if bundler_fails.
+        # failing_archs with output that, like the IR verifier's, alternates a
+        # repeated message with the node it is about, and the bundler fails if
+        # bundler_fails.
         from torch._inductor import rocm_multiarch_utils
 
         def run(cmd, **kwargs):
             if bundler_fails and cmd[0] == "bundler":
                 raise subprocess.CalledProcessError(1, cmd, stderr="bundler failed\n")
             if any(f"-mcpu={arch}" in cmd for arch in failing_archs):
-                stderr = "bad operand\n" * 3 + "fatal error: Broken module found\n"
+                stderr = (
+                    "bad operand\n!1 = !{}\n" * 3 + "fatal error: Broken module found\n"
+                )
                 raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
             # clang ends with the output path, the bundler with --output=<path>
             with open(cmd[-1].removeprefix("--output="), "w"):
@@ -564,6 +567,7 @@ class TestStandaloneInductor(TestCase):
                         llvm_ir_path,
                         os.path.join(tmp_dir, f"{kernel}.hsaco"),
                         ["gfx90a", "gfx942"],
+                        kernel_name=f"triton_{kernel}",
                     )
                 )
         return bundled, logs.output
@@ -576,6 +580,11 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("could not be compiled for gfx942", warning)
         self.assertNotIn("gfx90a", warning)
         self.assertIn("aot_inductor.multi_arch_kernel_targets", warning)
+        self.assertIn(
+            "DEBUG:torch._inductor.rocm_multiarch_utils:"
+            "Kernel triton_k1 was not compiled for gfx942",
+            logs,
+        )
         clang_outputs = [out for out in logs if "-mcpu=gfx942" in out]
         self.assertEqual(len(clang_outputs), 2)
         for clang_output in clang_outputs:
@@ -584,7 +593,7 @@ class TestStandaloneInductor(TestCase):
 
     def test_rocm_multiarch_raises_clang_error_if_no_arch_compiles(self):
         with self.assertRaisesRegex(
-            RuntimeError, "could not be compiled for any target"
+            RuntimeError, "Kernel triton_kernel could not be compiled for any target"
         ) as cm:
             self._bundle_for_gfx90a_and_gfx942(["gfx90a", "gfx942"])
 
@@ -592,6 +601,8 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("-mcpu=gfx90a", error)
         self.assertEqual(error.count("bad operand"), 1)
         self.assertIn("fatal error: Broken module found", error)
+        self.assertIsInstance(cm.exception.__cause__, subprocess.CalledProcessError)
+        self.assertIn("-mcpu=gfx90a", cm.exception.__cause__.cmd)
 
     def test_rocm_multiarch_no_warning_if_bundling_fails(self):
         bundled, logs = self._bundle_for_gfx90a_and_gfx942(
@@ -600,6 +611,9 @@ class TestStandaloneInductor(TestCase):
 
         self.assertEqual(bundled, [False])
         self.assertFalse([out for out in logs if out.startswith("WARNING:")])
+        (bundler_output,) = [out for out in logs if "bundler failed" in out]
+        self.assertTrue(bundler_output.startswith("DEBUG:"))
+        self.assertIn("--output=", bundler_output)
 
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
