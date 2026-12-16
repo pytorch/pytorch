@@ -126,7 +126,6 @@ def _on_graph_node_created(_domain: int, _cbid: int, cbdata: int) -> None:
         _get_annotatable_types,
         capture_root_graph_id,
         current_annotation,
-        node_type_has_source_id,
         note_body_graph_id,
         note_sourceless_node,
         record_node_annotation,
@@ -166,8 +165,7 @@ def _on_graph_node_created(_domain: int, _cbid: int, cbdata: int) -> None:
     # The node type is only in hand here, and the registry needs it to know which entries
     # a source-keyed capture must still alias into exec space (see
     # _graph_annotations.note_sourceless_node).
-    if not node_type_has_source_id(graph_data.node_type):
-        note_sourceless_node(tools_id)
+    note_sourceless_node(tools_id, graph_data.node_type)
     if annotation is not None:
         record_node_annotation(tools_id, annotation)
     if _RECORD_PY_STACKS:

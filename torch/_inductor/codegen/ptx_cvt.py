@@ -79,9 +79,16 @@ _cvt(
     (["f32"], ["bf16"], _ALL_ROUNDINGS),
     Cvt(min_cc=80, min_ptx=70),
 )
+# In PTX 8.1, but ptxas 12.8 and 12.9 miscompile code that takes the second
+# value of its pair apart (e.g. converting it back to float32 in round_toward):
+# they read registers that hold something else. ptxas 13.0 compiles it
+# correctly. Triton 3.9 compiles sm_89 with its bundled ptxas 12.9 (and sm_90
+# and newer with ptxas 13), so min_ptx asks for PTX 9.0, which comes with
+# ptxas 13.0 (as when TRITON_PTXAS_PATH points to a newer ptxas). See
+# https://github.com/triton-lang/triton/issues/13287.
 _cvt(
     (["f32", "f16"], ["e4m3", "e5m2"], ["rn"]),
-    Cvt(min_cc=89, min_ptx=81, pack=2, satfinite=True),
+    Cvt(min_cc=89, min_ptx=90, pack=2, satfinite=True),
 )
 _cvt(
     (["bf16"], ["e4m3", "e5m2"], ["rn"]),

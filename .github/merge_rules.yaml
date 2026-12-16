@@ -186,6 +186,21 @@
   - Lint
   - pull
 
+- name: GreenLight config and policy
+  patterns:
+  - .github/greenlight/**
+  approved_by:
+  - jeanschmidt
+  - ezyang
+  - drisspg
+  - albanD
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+  - greenlight-config-check / get-label-type
+  - greenlight-config-check / check
+
 - name: OSS CI / Runners
   patterns:
   - .github/arc.yaml
@@ -268,6 +283,7 @@
   - .ci/**
   - scripts/**
   - tools/**
+  - '-.github/greenlight/**'
   approved_by:
   - alband
   - huydhn
@@ -423,6 +439,81 @@
   - cpuhrsch
   - pearu
   - IvanYashchuk
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+
+- name: CUDA
+  patterns:
+  - '**cuda**'
+  - '**CUDA**'
+  - '**Cuda**'
+  - '**cudnn**'
+  - '**CUDNN**'
+  - '**cusparselt**'
+  - '**nvrtc**'
+  - '**NVRTC**'
+  - '**nvtx**'
+  - '**NVTX**'
+  - '**cupti**'
+  - '**Cupti**'
+  - '**cutlass**'
+  - '**cutedsl**'
+  - '**jiterator**'
+  - aten/**.cu
+  - aten/src/ATen/AccumulateType.*
+  - aten/src/ATen/BlasBackend.h
+  - aten/src/ATen/Context.*
+  - aten/src/ATen/Dispatch*
+  - aten/src/ATen/OpMathType.h
+  - aten/src/ATen/TensorIterator*
+  - aten/src/ATen/core/CachingHostAllocator.*
+  - aten/src/ATen/native/ConvUtils.h
+  - aten/src/ATen/native/Convolution.cpp
+  - aten/src/ATen/native/DispatchStub.*
+  - aten/src/ATen/native/GroupedMMUtils.h
+  - aten/src/ATen/native/ScaledBlas*
+  - aten/src/ATen/native/TensorAdvancedIndexing*
+  - aten/src/ATen/native/TensorIterator*
+  - aten/src/ATen/native/native_functions.yaml
+  - aten/src/ATen/native/tags.yaml
+  - aten/src/ATen/native/transformers/attention.cpp
+  - aten/src/ATen/templates/**
+  - benchmarks/operator_benchmark/pt/**
+  - build_variables.bzl
+  - c10/core/Allocator*
+  - c10/core/CachingDeviceAllocator.*
+  - c10/util/**
+  - caffe2/CMakeLists.txt
+  - cmake/**
+  - CMakeLists.txt
+  - docs/**
+  - test/**
+  - torch/**.cu
+  - torch/**cuspy**
+  - torch/_C/__init__.pyi.in
+  - torch/__init__.py
+  - torch/_dynamo/trace_rules.py
+  - torch/_meta_registrations.py
+  - torch/_native/ops/norm/rmsnorm_*
+  - torch/csrc/Event.*
+  - torch/csrc/Module.cpp
+  - torch/csrc/StorageMethods.*
+  - torch/csrc/StorageSharing.*
+  - torch/csrc/Stream.*
+  - torch/csrc/distributed/c10d/**ProcessGroupNCCL*
+  - torch/nn/functional.py*
+  - torch/testing/**
+  - torch/utils/cpp_extension.py
+  - '-.agents/**'
+  - '-.ci/**'
+  - '-.devcontainer/**'
+  - '-.github/**'
+  - '-third_party/**'
+  - '-tools/autograd/**'
+  approved_by:
+  - galv
   mandatory_checks_name:
   - EasyCLA
   - Lint
@@ -761,6 +852,7 @@
   - torch/_C/_dynamo/**
   - test/cpython/**
   - test/dynamo/**
+  - test/higher_order_ops/test_hop_opinfo.py
   - test/dynamo_expected_failures/**
   - test/dynamo_skips/**
   - test/inductor_expected_failures/**
@@ -916,6 +1008,7 @@
 - name: Metamates
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - aditvenk
   - aelavender
@@ -962,7 +1055,6 @@
   - Nicoshev
   - njriasan
   - nullplay
-  - pdesupinski
   - pianpwk
   - sanketpurandare
   - sanrise
@@ -971,6 +1063,7 @@
   - SherlockNoMad
   - slayton58
   - soulitzer
+  - thomasywang
   - tianyu-l
   - tushar00jain
   - vkuzo
@@ -980,6 +1073,7 @@
   - ydwu4
   - yushangdi
   - zoranzhao
+  - zytyz
   mandatory_checks_name:
   - EasyCLA
   - Lint
@@ -988,6 +1082,7 @@
 - name: Greenlight Review Bot
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - pytorchgreenlight
   mandatory_checks_name:
@@ -998,6 +1093,7 @@
 - name: Core Reviewers
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - mruberry
   - lezcano
