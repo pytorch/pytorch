@@ -27,6 +27,10 @@ namespace at {
 using c10::CachingAllocator::Stat;
 using c10::CachingAllocator::DurationStat;
 
+// True while the process is exiting. Only ever true on Windows, where other
+// threads are already dead by the time static destructors run.
+TORCH_API bool isProcessTerminating();
+
 // Allocates and frees the memory of a host mem pool's blocks in place of the
 // backend's default (HostAllocator::create_pool).
 struct HostMemPoolAllocator {
@@ -506,6 +510,11 @@ struct CachingHostAllocatorImpl {
   virtual ~CachingHostAllocatorImpl() {
     if (active_) {
       active_ = false;
+      // At Windows process exit the background thread is already dead, so
+      // waiting for it would hang forever. Skipping the wait is safe.
+      if (isProcessTerminating()) {
+        return;
+      }
       getBackgroundThreadPool()->waitWorkComplete();
     }
   }
