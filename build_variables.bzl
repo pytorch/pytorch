@@ -1200,6 +1200,7 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/TensorMeta.cpp",
     "aten/src/ATen/TensorUtils.cpp",
     "aten/src/ATen/ThreadLocalState.cpp",
+    "aten/src/ATen/TunableOpExecution.cpp",
     "aten/src/ATen/FuncTorchTLS.cpp",
     "aten/src/ATen/Utils.cpp",
     "aten/src/ATen/Version.cpp",

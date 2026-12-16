@@ -324,7 +324,9 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         rem = second.register_memory(dst).to_remote_buffer()
 
         with mock.patch.object(
-            first, "_cuda_stream_views", return_value=[mem.to_view()]
+            first,
+            "_cuda_stream_transfers",
+            return_value=[SimpleNamespace(local=mem.to_view())],
         ):
             with self.assertRaisesRegex(RuntimeError, "CUDA stream"):
                 first.unregister_memory(mem)

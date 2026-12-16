@@ -865,6 +865,23 @@ class DistMathOpsTest(DTensorContinuousTestBase):
     def test_mean(self):
         self.linear_op_reductions("mean")
 
+    @with_comms
+    def test_mean_dtype_out_uneven_shards(self):
+        if self.world_size < 2:
+            self.skipTest("Uneven sharding requires at least two ranks")
+        device_mesh = self.build_device_mesh()
+        size = 2 * self.world_size - 1
+        x = torch.randn(size, size, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        zeros = torch.zeros((), device=self.device_type)
+
+        # Partial("avg") of the uneven shards would weight every rank's mean equally.
+        out = DTensor.from_local(zeros, device_mesh, [Partial("avg")])
+        with self.assertRaisesRegex(
+            RuntimeError, r"redistribute from S\(0\) to P\(avg\) not supported yet"
+        ):
+            torch.mean(dx, dtype=torch.float32, out=out)
+
     # TODO: forward test can be removed once test_softmax_with_bwd passes on CPU
     @with_comms
     def test_softmax_fwd(self):
@@ -2934,6 +2951,30 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(batch_comm_mode.get_total_counts(), 0)
 
     @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("batched", [False, True])
+    def test_pooling_out_empty_first_dim_shard(self, spatial_rank, batched):
+        if self.world_size < 2:
+            self.skipTest("Requires an empty shard on at least one rank")
+        mesh = self.build_device_mesh()
+        shape = (self.world_size - 1, *((2,) if batched else ()), *(4,) * spatial_rank)
+        x = torch.randn(shape, device=self.device_type)
+        pool = getattr(aten, f"avg_pool{spatial_rank}d")
+        expected = pool.default(x, [2] * spatial_rank)
+        dx = distribute_tensor(x, mesh, [Shard(0)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(0)])
+        if not batched:
+            with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+                pool.out(dx, [2] * spatial_rank, out=out)
+            return
+        with CommDebugMode() as comm_mode:
+            result = pool.out(dx, [2] * spatial_rank, out=out)
+        self.assertIs(result, out)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(out.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
     @parametrize("name", list(CHANNEL_SHARDED_FNS))
     @parametrize("channels", ["empty", "uneven"])
     def test_spatial_ops_empty_channel_shard(self, name, channels):
@@ -3398,6 +3439,59 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.full_tensor(), shuffle(partial.full_tensor()))
 
     @with_comms
+    @parametrize("op_name", ["pixel_shuffle", "pixel_unshuffle"])
+    @parametrize("shard_dim", [1, 2, 3])
+    @parametrize("factor", [2, 3])
+    def test_pixel_shuffle_out(self, op_name, shard_dim, factor):
+        if self.world_size < 2:
+            self.skipTest("Requires at least two ranks")
+        mesh = self.build_device_mesh()
+        if op_name == "pixel_shuffle":
+            shape = [1, factor * factor, 2, 2]
+            shape[shard_dim] = self.world_size * (
+                factor * factor if shard_dim == 1 else 1
+            )
+        else:
+            shape = [1, 1, factor * 2, factor * 2]
+            shape[shard_dim] = self.world_size * (1 if shard_dim == 1 else factor)
+        x = (
+            torch.arange(torch.Size(shape).numel(), device=self.device_type)
+            .reshape(shape)
+            .float()
+        )
+        op = getattr(aten, op_name)
+        expected = op.default(x, factor)
+        dx = distribute_tensor(x, mesh, [Shard(shard_dim)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(shard_dim)])
+        for _ in range(2):
+            out.fill_(-1)
+            with CommDebugMode() as comm_mode:
+                result = op.out(dx, factor, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(out.placements, (Shard(shard_dim),))
+            self.assertEqual(out.full_tensor(), expected)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("op_name", ["pixel_shuffle", "pixel_unshuffle"])
+    def test_pixel_shuffle_out_rejects_invalid_blocks(self, op_name):
+        if self.world_size < 2:
+            self.skipTest("Requires at least two ranks")
+        mesh = self.build_device_mesh()
+        factor = 2
+        if op_name == "pixel_shuffle":
+            shape, dim = (1, factor * factor * (2 * self.world_size - 1), 2, 2), 1
+        else:
+            shape, dim = (1, 1, factor * (self.world_size + 1), 4), 2
+        x = torch.randn(shape, device=self.device_type)
+        op = getattr(aten, op_name)
+        expected = op.default(x, factor)
+        dx = distribute_tensor(x, mesh, [Shard(dim)])
+        out = distribute_tensor(torch.zeros_like(expected), mesh, [Shard(dim)])
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            op.out(dx, factor, out=out)
+
+    @with_comms
     def test_interpolation_upsample_ops(self):
         """Test forward and backward for F.interpolate with DTensor.
 
@@ -3729,9 +3823,8 @@ class TestPointwiseLossRegistration(TestCase):
         self.assertEqual(shape_env.guards, [])
 
     def test_overloads_registered(self):
-        # Every overload is registered explicitly with the full-mesh filter, which
-        # autogen would drop for the forward .out overloads; every backward
-        # overload, and no forward one, gets the "mean" custom op handler.
+        # Every overload has the full-mesh filter; only backward overloads get
+        # the "mean" custom op handler.
         from torch.distributed.tensor._ops._math_ops import (
             _pointwise_loss_backward_handler,
             _pointwise_loss_full_mesh_strategy_filter,
