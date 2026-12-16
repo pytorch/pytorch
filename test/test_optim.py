@@ -3108,6 +3108,8 @@ class TestOptimRenewed(TestCase):
         args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
         expected = [_muon._zeropower_via_newtonschulz(g, *args) for g in grads]
         actual = _muon._multi_tensor_zeropower_via_newtonschulz(list(grads), *args)
+        # The three (8, 16) outputs should be views of one batched result
+        self.assertEqual(actual[0]._base.shape, (3, 8, 16))
         # bmm and mm can round differently in bf16
         self.assertEqual(actual, expected, atol=1e-2, rtol=0)
 
