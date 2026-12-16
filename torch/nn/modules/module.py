@@ -797,6 +797,10 @@ class Module:
             raise ValueError("Cannot set the submodule without a target name!")
 
         atoms: list[str] = target.split(".")
+        if "" in atoms:
+            raise ValueError(
+                f"Cannot set the submodule with an empty path segment: {target!r}"
+            )
         if not isinstance(module, torch.nn.Module):
             raise ValueError(
                 "`" + "module" + f"` is not an nn.Module, found {type(module)}"
