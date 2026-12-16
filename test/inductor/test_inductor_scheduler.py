@@ -3556,7 +3556,8 @@ class TestScheduler(TestCase):
             if cpp_wrapper
             else "= torch.ops.aten.index_put_.default("
         )
-        self.assertIn(fallback_call, "\n".join(code))
+        # The complex wrapper lowers `index_put_` on the real and imaginary parts
+        self.assertNotIn(fallback_call, "\n".join(code))
 
     def test_partition_signature_cleaning_only_removes_current_codegen_buffers(self):
         scheduler = Scheduler.__new__(Scheduler)

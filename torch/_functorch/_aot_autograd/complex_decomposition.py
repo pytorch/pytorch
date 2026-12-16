@@ -28,8 +28,12 @@ from torch._subclasses.complex_tensor import (
     InterleavedComplexTensor,
     WrapComplexMode,
 )
-from torch._subclasses.complex_tensor._ops.common import INDUCTOR_OVERLOADS
-from torch.fx.experimental.proxy_tensor import make_fx
+from torch._subclasses.complex_tensor._ops.common import (
+    complex_to_real_dtype,
+    INDUCTOR_OVERLOADS,
+)
+from torch._subclasses.fake_tensor import unset_fake_temporarily
+from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, make_fx
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
     statically_known_true,
@@ -252,6 +256,24 @@ class _ComplexInterpreter(fx.Interpreter):
             raw = self.raw_inputs[id(args[0])]
             raw.copy_(_maybe_unwrap(args[1]), *args[2:], **kwargs)
             return args[0]
+        if (
+            isinstance(target, torch._ops.OpOverload)
+            and args
+            and isinstance(args[0], complex)
+            and not pytree.tree_any(lambda a: isinstance(a, Tensor), (args, kwargs))
+        ):
+            # Ops on complex literals, e.g. the backward's `_conj((2+1j))`: fake tensors
+            # drop the conj bit of the result, so trace the resolved value instead.
+            with disable_proxy_modes_tracing(), unset_fake_temporarily():
+                out = target(*args, **kwargs)
+                is_conj = isinstance(out, Tensor) and out.ndim == 0 and out.is_conj()
+                value = out.resolve_conj().item() if is_conj else None
+            if value is not None:
+                kw = {"dtype": complex_to_real_dtype(out.dtype), "device": out.device}
+                scalar_tensor = torch.ops.aten.scalar_tensor.default
+                return ComplexTensor(
+                    scalar_tensor(value.real, **kw), scalar_tensor(value.imag, **kw)
+                )
         if target is torch.ops.aten.view.dtype and isinstance(args[0], ComplexTensor):
             # `ComplexTensor` can't be viewed as another dtype, but the graph is functional,
             # so viewing an interleaved copy is equivalent.
@@ -317,6 +339,15 @@ def decompose_complex_in_graph(
 
     with fx_traceback.preserve_node_meta():
         out = make_fx(wrapper, decomposition_table=decompositions)(*flat_args)
+    # Inductor classifies backward inputs by placeholder name, e.g. `tangents_*`.
+    for old, new in zip(
+        gm.graph.find_nodes(op="placeholder"),
+        out.graph.find_nodes(op="placeholder"),
+        strict=True,
+    ):
+        new.target = old.target
+        new._rename(old.name)
+        new.meta = {**old.meta, **new.meta}
     # Tracing subclass construction records unused metadata queries (e.g. `aten.is_pinned`)
     # that Inductor has no lowering for.
     out.graph.eliminate_dead_code()

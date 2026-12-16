@@ -2049,7 +2049,7 @@ class CommonTemplate:
             ]
             code = "\n".join(filtered_lines)
             self.assertGreaterEqual(
-                code.count("view_dtype" if config.cpp_wrapper else "aten.view"), 3
+                code.count("view_as_real" if config.cpp_wrapper else "aten.view"), 3
             )
 
     def test_add_complex_strided_fallback(self):
@@ -2066,24 +2066,18 @@ class CommonTemplate:
 
         torch._inductor.metrics.reset()
         _, code = run_and_get_code(fn, x, y)
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 0)
+        # CPU lowers the repacking `cat` to a `ConcatKernel`; GPUs fuse it, and also
+        # fuse the strided copy with static shapes. Halide generates a kernel for the `cat`.
+        if self.device == "cpu":
+            expected_kernels = 4 if is_halide_backend(self.device) else 3
+        else:
+            expected_kernels = 2 if is_dynamic_shape_enabled() else 1
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, expected_kernels
+        )
 
         code = " ".join(code)
-        fallback_markers = [
-            "extern_kernels.add",
-            "torch.ops.aten.add.Tensor",
-        ]
-        if config.cpp_wrapper:
-            fallback_markers.extend(
-                [
-                    "aoti_torch_cuda_add_Tensor",
-                    "aoti_torch_cpu_add_Tensor",
-                ]
-            )
-        self.assertTrue(
-            any(code.count(marker) >= 1 for marker in fallback_markers),
-            msg=lambda msg: f"{msg}\nExpected complex add with strided inputs to fall back to extern kernels, got:\n{code}",
-        )
+        self.assertIn("view_as_complex", code)
 
     def test_add_complex5(self):
         def fn(a, b, alpha):
@@ -8617,7 +8611,7 @@ for dtype in (torch.int32, torch.int64):
             fn,
             (torch.randn([1, 2, 4, 8]).to(dtype=torch.complex64),),
         )
-        assertGeneratedKernelCountEqual(self, 0)
+        assertGeneratedKernelCountEqual(self, 1)
 
         class ToComplex(nn.Module):
             def forward(self, x):
@@ -8626,7 +8620,7 @@ for dtype in (torch.int32, torch.int64):
         self.common(ToComplex(), (torch.rand([1, 2, 4, 8]),), check_lowp=False)
 
         if self.device != "cpu":
-            assertGeneratedKernelCountEqual(self, 1)
+            assertGeneratedKernelCountEqual(self, 2)
 
     def test_complex_python_literal_backward(self):
         dtypes = [
@@ -14083,10 +14077,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(f, (torch.zeros((4, 2)),))
 
         code = run_and_get_triton_code(torch.compile(f), torch.zeros((4, 2)))
-        # Make sure that we haven't added complex support and made this test
-        # invalid. If we've added complex support please update the test to use
-        # a different set of view ops we don't lower
-        self.assertTrue("aten.view_as_real" in code)
+        # The complex wrapper decomposes the complex views into real ops
+        self.assertNotIn("aten.view_as_real", code)
 
         def f2(x):
             z = x + 1
