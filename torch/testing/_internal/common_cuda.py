@@ -294,6 +294,13 @@ def evaluate_platform_supports_ck_sdpa():
     else:
         return False
 
+# Same check as the CK BLAS backend setter: the device is on the CK GEMM arch
+# list, is not gfx1250 A0 silicon reporting gfx1250, and CK GEMM was built.
+def evaluate_platform_supports_ck_gemm():
+    if TEST_WITH_ROCM:
+        return torch._C._is_ck_gemm_available()
+    return False
+
 # Gate for RDNA 3/3.5, which supports SDPA but up to 256
 def evaluate_platform_sdpa_supports_hdim512():
     if not TEST_WITH_ROCM:
@@ -350,6 +357,8 @@ PLATFORM_SUPPORTS_FUSED_ATTENTION: bool = LazyVal(lambda: PLATFORM_SUPPORTS_FLAS
 PLATFORM_SUPPORTS_FUSED_SDPA: bool = TEST_CUDA and not TEST_WITH_ROCM
 
 PLATFORM_SUPPORTS_CK_SDPA: bool = LazyVal(lambda: evaluate_platform_supports_ck_sdpa())
+
+PLATFORM_SUPPORTS_CK_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_ck_gemm())
 
 PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512: bool = LazyVal(lambda: evaluate_platform_sdpa_supports_hdim512())
 
