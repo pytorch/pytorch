@@ -226,9 +226,8 @@ class HashableTracker:
         if result.is_symnode_like():
             return bool(guard_if_dyn(result))
 
-        # Comparison did not resolve to a constant (e.g. keys whose __eq__ could
-        # not be determined). Fall back to identity-based hash equality, which
-        # mirrors CPython treating such keys as equal only when identical.
+        # Defensive fallback for a non-boolean result from a custom truth slot.
+        # Ordinary rich comparisons have already gone through PyObject_IsTrue.
         return (
             self._hash_is_identity
             and other._hash_is_identity
