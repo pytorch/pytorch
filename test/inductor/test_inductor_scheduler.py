@@ -887,6 +887,25 @@ class TestScheduler(TestCase):
         self.assertFalse(template.is_native_matmul())
         self.assertTrue(matmul.is_native_matmul())
 
+    def test_config_supports_reduction_epilogue(self):
+        """Template configs that partition data, run the mm template as a 2CTA
+        cluster, or flatten the bmm output to rank 2 don't host a reduction
+        epilogue."""
+
+        def supports(**meta):
+            kernel = SimpleNamespace(meta=meta)
+            return TritonTemplateKernel._config_supports_reduction_epilogue(kernel)
+
+        self.assertTrue(supports())
+        self.assertTrue(
+            supports(DATA_PARTITION_FACTOR=1, TWO_CTAS=False, FLATTEN_OUTPUT=False)
+        )
+        self.assertFalse(supports(DATA_PARTITION_FACTOR=2))
+        self.assertFalse(supports(TWO_CTAS=True))
+        # The bmm template, the only one that sets LOGICAL_N, hosts one on 2CTA.
+        self.assertTrue(supports(TWO_CTAS=True, LOGICAL_N=128))
+        self.assertFalse(supports(FLATTEN_OUTPUT=True))
+
     def test_stable_topological_sort_schedule(self):
         consumer = self._mock_base_snode("consumer")
         independent = self._mock_base_snode("independent")
@@ -1387,9 +1406,8 @@ class TestScheduler(TestCase):
             self.assertEqual(Scheduler.deps_match_normalized(dep1, dep2), expected)
 
     def test_order_reduction_epilogue_candidates(self):
-        """The choice fusion-benchmarked first for a row reduction epilogue:
-        the fastest one whose tile spans N, and so finishes row reductions in
-        the tile, when it is within the tie of the fastest host."""
+        """The choice fusion-benchmarked first for a row reduction epilogue: the
+        fastest one whose tile spans N, if within the tie of the fastest host."""
 
         def choice(name, cols):
             c = ir.TritonTemplateCallerBase(name, [], Mock(), "")
@@ -2149,9 +2167,8 @@ class TestScheduler(TestCase):
         mean = node("buf1", [("buf0", N * x + r)], True)
         center = node("buf2", [("buf0", N * x + r), ("buf1", x)], False)
         sq_sum = node("buf3", [("buf2", N * x + r)], True)
-        # Row reductions of tiles narrower than N store partials. center reads
-        # mean's finished result, so it runs after the kernel, and so must
-        # sq_sum, which reads center.
+        # Row reductions of tiles narrower than N store partials, so center (reading
+        # mean's result) and sq_sum (reading center) run after the kernel.
         tile = (128, 32, 1)
         with (
             V.set_graph_handler(Mock(sizevars=SizeVarAllocator())),
@@ -2252,9 +2269,8 @@ class TestScheduler(TestCase):
         self.assertEqual(budget({}, 3), 0)
 
     def test_tile_tma_store_int32_coordinates(self):
-        """A post-reduction TMA store passes the tile origin as the descriptor's
-        int32 coordinates, also when a large output makes the kernel index in
-        int64, and falls back to tl.store when the output's shape exceeds int32."""
+        """A post-reduction TMA store uses int32 tile-origin coordinates even when
+        the kernel indexes in int64, and falls back to tl.store past int32 shapes."""
         x, r, cm, cn = sympy.symbols("xtile r0_tile offs_cm offs_cn_i", integer=True)
 
         def store_line(rows, index_dtype, view=None):
@@ -2505,9 +2521,8 @@ class TestScheduler(TestCase):
         )
 
     def test_tma_dim_fits_int32_guards_dynamic_size(self):
-        """A dynamic TMA descriptor dim is guarded below 2**31, so a larger size
-        recompiles. A size whose hint is already past it, or an unbacked size,
-        uses tl.store without a guard."""
+        """A dynamic TMA descriptor dim is guarded below 2**31; a size whose hint
+        is past it, or an unbacked one, uses tl.store without a guard."""
         from torch._dynamo.source import ConstantSource
         from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 
@@ -5026,9 +5041,8 @@ class TestScoreFusionMemory(TestCase):
 
 class TestExtractPointwiseFromReduction(TestCase):
     def test_leaves_original_body(self):
-        """Mix-order benchmarking converts a reduction's body to a partial
-        accumulate and restores the old body from a snapshot afterwards, so
-        the conversion must not mutate it."""
+        """Mix-order benchmarking must not mutate the body it converts to a
+        partial accumulate."""
         x, r = sympy.symbols("x r", integer=True, nonnegative=True)
 
         def fn(index, rindex):
