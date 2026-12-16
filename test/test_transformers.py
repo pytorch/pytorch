@@ -78,6 +78,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_CK_SDPA,
     PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512,
+    PLATFORM_SUPPORTS_BF16,
     tf32_off,
     tf32_on_and_off,
     tf32_enabled,
@@ -308,6 +309,34 @@ def query_key_value_clones(query: torch.Tensor, key: torch.Tensor, value: torch.
     key_ref = key.detach().to(dtype=dtype, copy=True).requires_grad_(key.requires_grad)
     value_ref = value.detach().to(dtype=dtype, copy=True).requires_grad_(value.requires_grad)
     return query_ref, key_ref, value_ref
+
+def _is_rocm_ck_fa():
+    return TEST_WITH_ROCM and torch.backends.cuda.preferred_rocm_fa_library() == torch._C._ROCmFABackend.Ck
+
+def _ck_dropout_keep_mask(randval, p):
+    # CK reports the random byte it drew for each element and keeps the element when that byte is
+    # <= int((1 - p) * 255).
+    return randval <= int((1.0 - p) * 255.0)
+
+def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device, head_dim, dtype):
+    if _is_rocm_ck_fa():
+        # CK mem-efficient attention runs the CK flash forward, so the flash debug mask (CK's random
+        # bytes) generated from the same seed/offset and shapes is the dropout mask mem-efficient
+        # attention applied. CK has no fp32 kernels, so fp32 callers get the fp16 mask.
+        mask_dtype = torch.float16 if dtype == torch.float32 else dtype
+        q = torch.zeros(batch_size, n_heads, q_len, head_dim, device=device, dtype=mask_dtype)
+        k = torch.zeros(batch_size, n_heads, kv_len, head_dim, device=device, dtype=mask_dtype)
+        gen = torch.cuda.default_generators[q.device.index]
+        with torch.random.fork_rng(devices=[q.device]):
+            gen.manual_seed(seed)
+            gen.set_offset(offset)
+            dbug_mask = torch.ops.aten._scaled_dot_product_flash_attention(q, k, k, p, return_debug_mask=True)[-1]
+        return _ck_dropout_keep_mask(dbug_mask, p).to(torch.float32)
+    mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
+    rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
+    # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
+    tester_p = p if not TEST_WITH_ROCM else 0.0
+    return (rand_uniform > tester_p).to(torch.float32)
 
 def get_platform_specific_sdpa():
     ret = []
@@ -2438,10 +2467,10 @@ class TestSDPAFailureModes(NNTestCase):
     @tf32_off()
     @decorateIf(
         unittest.skip('bfloat16 requires SM80 or later'),
-        lambda p: p['dtype'] == torch.bfloat16 and (not SM80OrLater),
+        lambda p: p['dtype'] == torch.bfloat16 and (not PLATFORM_SUPPORTS_BF16),
     )
     def test_sdpa_large_batch_or_heads(self, device, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
-        if dtype == torch.bfloat16 and not SM80OrLater:
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             self.skipTest("bfloat16 requires SM80 or later")
         if TEST_WITH_ROCM and dtype == torch.float32 and heads // kv_heads > 65536:
             # Also fails on gfx942, where nothing is chunked.
@@ -3449,6 +3478,32 @@ class TestSDPACPU(NNTestCase):
             self.assertEqual(grad_q_actual, grad_q_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
             self.assertEqual(grad_k_actual, grad_k_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
             self.assertEqual(grad_v_actual, grad_v_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
+
+    @parametrize("n_heads", [[2, 4], [6, 4], [4, 0]])
+    def test_flash_attention_for_cpu_invalid_num_heads(self, device, n_heads):
+        # The CPU flash attention kernel maps query heads onto key/value heads
+        # with num_head / kv_num_head, which used to SIGFPE (or index out of
+        # bounds) when called directly with incompatible head counts.
+        q_n_head, kv_n_head = n_heads
+        batch_size, seq_len, head_dim = 2, 8, 16
+        q = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        k = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        v = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        msg = "must be a multiple of the number of key/value heads"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
+
+        out = torch.randn_like(q)
+        lse = torch.randn(batch_size, q_n_head, seq_len, device=device)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu_backward(
+                torch.randn_like(out), q, k, v, out, lse, 0.0, False)
+
+        # key and value head counts must match
+        v = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        if kv_n_head != q_n_head:
+            with self.assertRaisesRegex(RuntimeError, "Key and value must have the same number of heads"):
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
 
     def test_sdpa_with_inf(self, device):
         # https://github.com/pytorch/pytorch/issues/127055.
@@ -5267,6 +5322,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
             self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
 
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported on this system")
+    @parametrize("mask_type", ["bool", "additive"])
+    @parametrize("seq_len", [128, 770])
+    def test_cudnn_attention_fully_masked_query_grad_206817(self, device, mask_type, seq_len):
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100/SM103 and cuDNN head_dim=256 support")
+
+        dtype = torch.bfloat16
+        pad = 64
+        q = torch.randn(2, 16, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 4, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        valid_keys = torch.ones(2, seq_len, dtype=torch.bool, device=device)
+        valid_keys[0, :pad] = False
+        mask = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()[None, None]
+        mask = mask & valid_keys[:, None, None, :]
+        if mask_type == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, -torch.inf)
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            out = F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+
+        for tensor in (out, dq, dk, dv):
+            self.assertTrue(tensor.isfinite().all())
+            masked = tensor[0, :, :pad]
+            self.assertEqual(masked, torch.zeros_like(masked))
+        self.assertTrue(dq[0, :, pad:].count_nonzero().item() > 0)
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_mask_broken_177842(self):
         # https://github.com/pytorch/pytorch/issues/177842
@@ -5615,9 +5700,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
 
     @unittest.skipIf(not PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512, "hdim=512 fused attention is unsupported.")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     @parametrize("kv_len,num_heads,is_causal", [(289, 40, False), (400, 16, True)])
     def test_mem_eff_attention_single_query_tail(self, device, kv_len, num_heads, is_causal):
         # head_dim > 128 gives 32 queries per block, so 289 queries leave a single-query
@@ -5638,7 +5723,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     def test_mem_eff_attention_dropout_rng_offset_no_wraparound(self, device):
         # num_queries * num_keys == 2^32, which wraps a 32-bit offset so that head 1
         # replays head 0's mask. Inputs are identical per head, so a shared mask shows
@@ -5653,7 +5738,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertFalse(torch.equal(out[0, 0], out[0, 1]))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     def test_mem_eff_attention_dropout_single_query_tail(self, device):
         # The tail remap makes rows heads while the RNG offset still treats them as
         # queries, so head h's tail row would replay head 1's row h - 1. kv_len == 1
@@ -6162,13 +6247,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     def test_mem_efficient_attention_vs_math_ref_grads(self, device, batch_size: int, seq_len_q: int, seq_len_k: int,
                                                        head_dim: int, is_causal: bool, dropout_p: float, dtype: torch.dtype,
                                                        scale: str):
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
         if max(seq_len_q, seq_len_k) >= 2048 and torch.accelerator.get_memory_info()[1] < 40 * 2**30:
             self.skipTest("Reference implementation OOM")
         if dropout_p > 0.0 and seq_len_q > 1024:
@@ -6207,7 +6285,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         else:
             # Create the dropout_mask
             torch.manual_seed(seed)
-            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device=device)
+            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device,
+                                                  head_dim, dtype)
             # High Precision Math Reference
             with tf32_off():
                 out_ref = torch.ops.aten._scaled_dot_product_attention_math(
@@ -6287,13 +6366,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                                  dropout_p: float, dtype: torch.dtype,
                                                                  scale: str):
 
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, p, seed, offset, device=device):
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
         if max(seq_len_q, seq_len_k) >= 2048 and torch.accelerator.get_memory_info()[1] < 40 * 2**30:
             self.skipTest("Reference implementation OOM")
         if dropout_p > 0.0 and seq_len_q > 1024:
@@ -6336,8 +6408,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         else:
             # Create the dropout_mask
             torch.manual_seed(seed)
-            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q,
-                                                  seq_len_k, dropout_p, seed, 0, device=device)
+            dropout_mask = _get_mem_eff_drop_mask(batch_size, n_heads, seq_len_q, seq_len_k, dropout_p, seed, 0, device,
+                                                  head_dim, dtype)
             # High Precision Math Reference
             with tf32_off():
                 out_ref = torch.ops.aten._scaled_dot_product_attention_math(
@@ -6709,9 +6781,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                 )[:, :, :sq, :sk]
                 # CK cannot be handed a dropout mask, so recover the one it used
                 # from the randval it reported -- same threshold as the sweep above.
-                dropout_mask = (
-                    softmax_mask <= int((1.0 - dropout_p) * 255.0)
-                ).to(torch.float32)
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p).to(torch.float32)
                 self.assertEqual(
                     tuple(dropout_mask.shape), (batch, heads, sq, sk), name
                 )
@@ -6924,7 +6994,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             # This is necessary because CK doesn't support passing in custom dropout masks
             # So we use this logic to ensure we are comparing apples to apples.
             if TEST_WITH_CK:
-                dropout_mask = (softmax_mask <= int((1.0 - dropout_p) * 255.0)).to(torch.float32)
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p).to(torch.float32)
 
             # High Precision Math Reference
             with tf32_off():
@@ -7020,21 +7090,13 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                                          dropout_p: float,
                                                          dtype: torch.dtype,
                                                          fused_kernel: SDPBackend):
-        def _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, seed, offset, device=device):
-            mask = torch.empty((batch_size, n_heads, q_len, kv_len), device=device, dtype=torch.float32)
-            rand_uniform = torch._fill_mem_eff_dropout_mask_(mask, dropout_p, seed, offset)
-            # On ROCM _fill_mem_eff_dropout_mask fills 0.5 if (prng > p) otherwise -0.5 to the tensor
-            tester_p = dropout_p if not TEST_WITH_ROCM else 0.0
-            mask = (rand_uniform > tester_p).to(torch.float32)
-            return mask
-
         def get_dropout_mask(output, fused_kernel, batch_size, n_heads, q_len, kv_len, dropout_p, device=device):
             if fused_kernel == SDPBackend.EFFICIENT_ATTENTION:
                 output_seed, output_offset = output_tuple[2], output_tuple[3]
                 output_seed = output_seed.item()
                 output_offset = output_offset.item()
-                return _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len,
-                                              dropout_p, output_seed, output_offset, device=device)
+                return _get_mem_eff_drop_mask(batch_size, n_heads, q_len, kv_len, dropout_p, output_seed, output_offset,
+                                              device, head_dim, dtype)
             else:
                 # Build dropout_mask
                 dbug_mask = output_tuple[-1]
@@ -7047,6 +7109,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                     dbug_mask, seq_len_q, seq_len_k, query_padding_mask, key_padding_mask,
                     causal=is_causal)[:, :, :seq_len_q, :seq_len_k]
                 dropout_mask = softmax_mask >= 0
+                # CK returns its random bytes, not a signed softmax; match CK's keep rule as the dense test does.
+                if _is_rocm_ck_fa():
+                    dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p)
                 return dropout_mask
 
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
@@ -7437,6 +7502,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             softmax_mask = self.convert_flash_attn_S_to_softmax(
                 dbug_mask, max_seq_len_q, max_seq_len_kv, query_padding_mask, key_padding_mask, causal=is_causal)
             dropout_mask = softmax_mask >= 0
+            # CK returns its random bytes, not a signed softmax; match CK's keep rule as the dense test does.
+            if _is_rocm_ck_fa():
+                dropout_mask = _ck_dropout_keep_mask(softmax_mask, dropout_p)
             nt_stack = [
                 dropout_mask[batch, :, :seq_lens_q[batch], :seq_lens_kv[batch]]
                 for batch in range(batch_size)
