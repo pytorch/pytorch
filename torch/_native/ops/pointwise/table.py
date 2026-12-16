@@ -48,6 +48,7 @@ _INT2FLOAT = PromotionKind.INT_TO_FLOAT
 _BOOL = PromotionKind.ALWAYS_BOOL
 
 _INT_DTYPES = (torch.int32, torch.int64)
+_DIV = Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True, preset="mul"))
 
 
 def _lowest(dt: torch.dtype) -> int | float:
@@ -134,7 +135,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor",
         2,
-        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
+        _DIV,
         promotion=_INT2FLOAT,
         int_via_float=True,
     ),
@@ -175,7 +176,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         "xlogy.Tensor", 2, Functor("_xlogy"), promotion=_INT2FLOAT, int_via_float=True
     ),
     # Integer power uses ATen.
-    PointwiseDef("pow.Tensor_Tensor", 2, Functor("_pow")),
+    PointwiseDef("pow.Tensor_Tensor", 2, Functor("_pow", cpu_rhs=Functor("_pow_cpu"))),
     PointwiseDef(
         "fmod.Tensor",
         2,
@@ -485,12 +486,20 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor_mode",
         2,
-        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
+        _DIV,
         mode_kwarg="rounding_mode",
         mode_fns={
-            None: Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
-            "floor": Functor("_floor_divide", cpu_rhs=Functor("_floor_divide_cpu")),
-            "trunc": Functor("_div_trunc", cpu_rhs=Functor("_div_trunc_cpu")),
+            None: _DIV,
+            "floor": Functor(
+                "_floor_divide",
+                cpu_rhs=Functor("_floor_divide_cpu", preset="floor_divide"),
+                preset="floor_divide",
+            ),
+            "trunc": Functor(
+                "_div_trunc",
+                cpu_rhs=Functor("_div_trunc_cpu", preset="div_trunc"),
+                preset="div_trunc",
+            ),
         },
         mode_promotion={None: _INT2FLOAT, "floor": _DEFAULT, "trunc": _DEFAULT},
         int_dtypes=_INT_DTYPES,
@@ -521,7 +530,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "lerp.Scalar",
         2,
-        Functor("_lerp_scalar"),
+        Functor("_lerp_scalar", preset="lerp_scalar"),
         scalars=("weight",),
         precondition=_lerp_dtypes_ok,
         cpu_scalar_inputs=(),
