@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -49,6 +50,9 @@
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
 namespace c10d::nccl2 {
+
+// An NCCL call that a coalescing window holds until it closes.
+using NcclCall = std::function<ncclResult_t()>;
 
 // Hint key names for NCCL backend configuration
 constexpr std::string_view kHintMaxEventPoolSize = "max_event_pool_size";
@@ -389,7 +393,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     return nccl_api_.get();
   }
   void setNcclApi(std::shared_ptr<NcclApi> api) {
-    nccl_api_ = std::move(api);
+    nccl_api_ = wrapNcclApi(std::move(api));
   }
   const at::Device& getDevice() const {
     return device_;
@@ -503,6 +507,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
+  static std::shared_ptr<NcclApi> wrapNcclApi(std::shared_ptr<NcclApi> api);
+  std::shared_ptr<NcclApi> makeNcclApi();
+
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
   struct RedOpRAII {
