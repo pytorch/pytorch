@@ -203,12 +203,12 @@ class GpuQueues:
         """
         if self._closed:
             return
+        from torch.cuda._utils import _check_cuda_bindings
+
         first_err: BaseException | None = None
         remaining: list[tuple[int, int, int]] = []
         driver = None
         if self._mapped:
-            from torch.cuda._utils import _check_cuda_bindings
-
             driver = _ibverbs._cuda_driver("map_queues")
             _check_cuda_bindings(driver.cuCtxPushCurrent(self._cu_ctx))
             try:
@@ -221,19 +221,25 @@ class GpuQueues:
                         if first_err is None:
                             first_err = exc
             finally:
-                driver.cuCtxPopCurrent()
+                pop_res = driver.cuCtxPopCurrent()
+                if first_err is None:
+                    try:
+                        _check_cuda_bindings(pop_res)
+                    except BaseException as exc:
+                        first_err = exc
         self._mapped = list(reversed(remaining))
         if first_err is not None:
             raise first_err
         while self._exports:
             self._exports.pop().close()
+        self.queues = []
         if self._cu_dev is not None:
             if driver is None:
                 driver = _ibverbs._cuda_driver("map_queues")
-            driver.cuDevicePrimaryCtxRelease(self._cu_dev)
+            cu_dev = self._cu_dev
             self._cu_dev = None
             self._cu_ctx = None
-        self.queues = []
+            _check_cuda_bindings(driver.cuDevicePrimaryCtxRelease(cu_dev))
         self._closed = True
 
     def __del__(self) -> None:
@@ -407,11 +413,18 @@ def map_queues(
                         _post_receives(driver, queue, stream)
                     gpu.queues.append(queue)
                 _check_cuda_bindings(driver.cuStreamSynchronize(stream))
-            finally:
+            except BaseException:
                 driver.cuStreamDestroy(stream)
-        finally:
+                raise
+            _check_cuda_bindings(driver.cuStreamDestroy(stream))
+        except BaseException:
             driver.cuCtxPopCurrent()
+            raise
+        _check_cuda_bindings(driver.cuCtxPopCurrent())
     except BaseException:
-        gpu.close()
+        try:
+            gpu.close()
+        except Exception:
+            pass
         raise
     return gpu

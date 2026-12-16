@@ -53,7 +53,6 @@ struct QueueInfo {
 // addresses of its queues. The queue pair cannot close until close().
 class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
  public:
-  ExportedQueue(c10::intrusive_ptr<QueuePair> qp, const QueueInfo& info);
   ~ExportedQueue() override;
   ExportedQueue(const ExportedQueue&) = delete;
   ExportedQueue& operator=(const ExportedQueue&) = delete;
@@ -65,6 +64,10 @@ class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
   const QueueInfo& info();
 
  private:
+  friend c10::intrusive_ptr<ExportedQueue> exportQueue(
+      const c10::intrusive_ptr<QueuePair>& qp);
+  ExportedQueue(c10::intrusive_ptr<QueuePair> qp, const QueueInfo& info);
+
   const c10::intrusive_ptr<QueuePair> qp_;
   const QueueInfo info_;
   std::mutex mutex_;
