@@ -37,6 +37,7 @@ from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    skipIfXpu,
     subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
@@ -690,6 +691,7 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self.assertEqual(actual_inputs, expected_inputs)
         self.assertTrue(torch._C._is_alias_of(actual, actual_inputs[0]))
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6345")
     def test_reinplacement_canonicalizes_philox_result(self):
         def f(key):
             return random.uniform(key, (8,))
