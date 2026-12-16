@@ -227,16 +227,25 @@ class DeterministicTest(TestCase):
         b = torch.randn(H, device=GPU_TYPE, dtype=torch.bfloat16)
         x_full = torch.randn(FULL, H, device=GPU_TYPE, dtype=torch.bfloat16)
 
+        def static(t):
+            # mark_static keeps Dynamo from auto-marking dim 0, so each size
+            # compiles static: this checks the persistent-reduction size-hint
+            # floor, not the unbacked batch dim.
+            torch._dynamo.mark_static(t, 0)
+            return t
+
+        static(w)
+        static(b)
         compiled = torch.compile(fn)
         torch._dynamo.reset()
-        out_full = compiled(x_full, w, b)
+        out_full = compiled(static(x_full), w, b)
         self.assertEqual(out_full, fn(x_full, w, b))
 
         # Halving sweep, matching what the benchmark harness does.
         size = FULL // 2
         while size >= 1:
             torch._dynamo.reset()
-            out = compiled(x_full[:size].contiguous(), w, b)
+            out = compiled(static(x_full[:size].contiguous()), w, b)
             ref = out_full[:size].contiguous()
             self.assertTrue(
                 torch.equal(ref, out),
