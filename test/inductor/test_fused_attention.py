@@ -12,6 +12,7 @@ import torch._inductor.config
 import torch.utils.checkpoint
 from torch._C import FileCheck
 from torch._dynamo.debug_utils import aot_graph_input_parser
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -2264,6 +2265,26 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                     expected_fused_attention_patterns={False: name + "_inference"},
                 )
 
+        # key lengths that pad by 3 and by 1 rather than by 8
+        q = torch.randn((2, 4, 8, 16), device=self.device)
+        for L in [13, 15]:
+            k, v = (torch.randn((2, 4, L, 16), device=self.device) for _ in range(2))
+            self._check_common(sink_attention, args1=[q, k, v], check_train=False)
+
+        # a dynamic key length compiles once across the kv_len % 8 boundaries
+        torch._dynamo.reset()
+        counters.clear()
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(sink_attention, backend=cnt)
+        for L in [13, 15, 16]:
+            k, v = (torch.randn((2, 4, L, 16), device=self.device) for _ in range(2))
+            torch._dynamo.mark_dynamic(k, 2)
+            torch._dynamo.mark_dynamic(v, 2)
+            out = compiled(q, k, v)
+            self.assertEqual(out, sink_attention(q, k, v), atol=1e-3, rtol=0.2)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["fuse_attention"], 1)
+
         # reject fusion when the slice removes a real key instead of sink
         args = [torch.randn((2, 4, 8, 16), device=self.device) for _ in range(3)]
         self._check_common(
@@ -2275,7 +2296,8 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         )
         self.assertEqual(counters["inductor"]["fuse_attention"], 0)
 
-        # a sink wider than one column, with value covering the extra column
+        # a sink wider than one column; value has to cover the extra column,
+        # so the key/value length check is what rejects it
         q, k = (torch.randn((2, 4, 8, 16), device=self.device) for _ in range(2))
         v = torch.randn((2, 4, 9, 16), device=self.device)
         self._check_common(

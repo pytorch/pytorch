@@ -980,21 +980,21 @@ def _sfdp_pattern_32(query, key, value, attn_bias, attn_mask, sinks, scale_facto
 def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
     # The sink becomes an extra key with zero K/V whose mask column holds the
     # sink logit. The appended keys round the key length up to a multiple of 8,
-    # so the mask needs no further padding for alignment.
+    # so with static shapes the mem-efficient kernel needs no extra mask padding.
+    # Padding in place, instead of building n_pad-wide blocks and concatenating
+    # them, keeps a dynamic key length from guarding on kv_len % 8.
     counters["inductor"]["fuse_attention"] += 1
     kv_len = key.size(-2)
     n_pad = 8 - kv_len % 8
     mask = attn_bias.to(dtype=query.dtype) + attn_mask.to(dtype=query.dtype)
     mask = mask.expand(*sinks.shape[:-1], kv_len)
-    pad_shape = (*sinks.shape[:-1], n_pad - 1)
-    pad = sinks.new_full(pad_shape, float("-inf"), dtype=query.dtype)
-    mask = torch.cat([mask, sinks.to(dtype=query.dtype), pad], dim=-1)
-    zero_key = key.new_zeros(*key.shape[:-2], n_pad, key.size(-1))
-    zero_value = value.new_zeros(*value.shape[:-2], n_pad, value.size(-1))
+    mask = torch.nn.functional.pad(mask, (0, n_pad), value=float("-inf"))
+    is_sink = torch.arange(kv_len + n_pad, device=query.device) == kv_len
+    mask = torch.where(is_sink, sinks.to(dtype=query.dtype), mask)
     return _scaled_dot_product_attention(
         query,
-        torch.cat([key, zero_key], dim=-2),
-        torch.cat([value, zero_value], dim=-2),
+        torch.nn.functional.pad(key, (0, 0, 0, n_pad)),
+        torch.nn.functional.pad(value, (0, 0, 0, n_pad)),
         attn_mask=mask,
         dropout_p=0.0,
         is_causal=False,
@@ -1131,9 +1131,9 @@ def _sfdp_extra_check(
 def _sfdp_sink_check(match):
     if not _sfdp_extra_check(aten.mul.Tensor)(match):
         return False
+    # _sfdp_params_check only validates the first add's operand, attn_bias
     query = match.kwargs["query"].meta["val"]
-    masks = (match.kwargs["attn_bias"], match.kwargs["attn_mask"])
-    if not all(_is_supported_attn_mask(m, query) for m in masks):
+    if not _is_supported_attn_mask(match.kwargs["attn_mask"], query):
         return False
     # the serialized pattern leaves the sink's shape Ignored(), and the
     # replacement handles a single sink column only
@@ -1546,9 +1546,6 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_32,
                 [g(), g(), g(), pb(), b(), sink(), c()],
                 {},
-                # not gated by fp32_upcast_softmax: that hook is scoped to the
-                # tight-tolerance checks of patterns 25-27, and this pattern
-                # passes _test_sdpa_rewriter_32 on CUDA with the gate off
                 _sfdp_sink_check,
             ),
         ]
