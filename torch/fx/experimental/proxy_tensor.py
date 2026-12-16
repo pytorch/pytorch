@@ -189,7 +189,7 @@ def fake_signature(fn: Callable[_P, R], nargs: int) -> Callable[_P, R]:
 @contextmanager
 def decompose(
     decomposition_table: _DecompositionTable | None,
-) -> Generator[_DecompositionTable, None, None]:
+) -> Generator[Mapping[OperatorBase, Callable[..., Any]], None, None]:
     mode = get_proxy_mode()
     if mode is None:
         raise AssertionError("Expected proxy mode to be set")
@@ -2274,8 +2274,12 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         # ProxyTorchDispatchMode state was (if there was any).
         # This lets us properly reset the state on exit.
         self.enter_stack: list[ProxyTorchDispatchMode | None] = []
-        self.decomposition_table: _DecompositionTable = decomposition_table or {}
-        self._decomposition_table_stack: list[_DecompositionTable] = []
+        self.decomposition_table: Mapping[OperatorBase, Callable[..., Any]] = cast(
+            "Mapping[OperatorBase, Callable[..., Any]]", decomposition_table or {}
+        )
+        self._decomposition_table_stack: list[
+            Mapping[OperatorBase, Callable[..., Any]]
+        ] = []
         self.decomp_layers: int = 0
         # See invoke_subgraph
         self._invoke_subgraph_names: set[str] = set()
@@ -2331,8 +2335,10 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
     def enable_decompositions(
         self,
         decomposition_table: _DecompositionTable | None,
-    ) -> Generator[_DecompositionTable, None, None]:
-        table = decomposition_table or {}
+    ) -> Generator[Mapping[OperatorBase, Callable[..., Any]], None, None]:
+        table = cast(
+            "Mapping[OperatorBase, Callable[..., Any]]", decomposition_table or {}
+        )
         self._decomposition_table_stack.append(self.decomposition_table)
         self.decomposition_table = table
         try:
@@ -3134,10 +3140,7 @@ class _MakefxTracer:
         # Configurations that are used to initialize the context managers and their states.
         # Should not modify them during tracing.
         self.decomposition_table: dict[OperatorBase, Callable[..., Any]] = dict(
-            cast(
-                "Mapping[OperatorBase, Callable[..., Any]]",
-                decomposition_table or {},
-            )
+            (decomposition_table or {}).items()
         )
         self.decomposition_table.setdefault(
             torch.ops.aten.sym_numel.default, torch._decomp.decompositions.sym_numel
@@ -3789,7 +3792,7 @@ def disable_proxy_modes_tracing() -> Generator[ProxyTorchDispatchMode, None, Non
 
 def maybe_handle_decomp(
     proxy_mode: ProxyTorchDispatchMode,
-    op: OpOverload,
+    op: OperatorBase,
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
