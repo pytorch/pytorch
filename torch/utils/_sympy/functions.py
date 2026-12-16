@@ -16,6 +16,7 @@ from sympy.core.numbers import equal_valued
 from sympy.core.operations import LatticeOp, ShortCircuit
 from sympy.core.sorting import ordered
 from sympy.core.traversal import walk
+from sympy.polys.polyerrors import PolificationFailed
 from sympy.printing.precedence import PRECEDENCE
 from sympy.utilities.iterables import sift
 
@@ -658,6 +659,25 @@ class FloorToInt(sympy.Function):
         return f"(int64_t)(floor({number}))"
 
 
+def _ceildiv_is_divisible(base: sympy.Expr, divisor: sympy.Expr) -> bool:
+    if (
+        isinstance(divisor, sympy.Integer)
+        and divisor > 1
+        and type(base) in (sympy.Add, sympy.Mul)
+        and not _is_wide_add(base)
+    ):
+        try:
+            (polynomial, _), _ = sympy.parallel_poly_from_expr((base, divisor))
+        except (PolificationFailed, sympy.PolynomialError):
+            pass
+        else:
+            if polynomial.domain.is_ZZ:
+                # Over ZZ a constant divides a polynomial exactly when it
+                # divides every coefficient.
+                return bool(polynomial.content() % divisor == 0)
+    return bool(safe_gcd(base, divisor) == divisor)
+
+
 class CeilDiv(sympy.Function):
     """
     Div used in indexing that rounds up.
@@ -668,7 +688,7 @@ class CeilDiv(sympy.Function):
     def __new__(cls, base: sympy.Expr, divisor: sympy.Expr) -> sympy.Basic:
         base = sympy.sympify(base)
         divisor = sympy.sympify(divisor)
-        if sympy.gcd(base, divisor) == divisor:
+        if _ceildiv_is_divisible(base, divisor):
             return CleanDiv(base, divisor)
         else:
             return FloorDiv(base + (divisor - 1), divisor)
