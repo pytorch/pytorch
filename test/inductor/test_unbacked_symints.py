@@ -1752,7 +1752,11 @@ class TestUnbackedSymints(InductorTestCase):
         n = torch.tensor([3, 3, 6, 6])
         for fn in (baddbmm_fn, searchsorted_fn):
             torch._dynamo.reset()
-            self.assertEqual(torch.compile(fn, fullgraph=True)(n), fn(n))
+            compiled = torch.compile(fn, fullgraph=True)
+            self.assertEqual(compiled(n), fn(n))
+            # A batch mismatch still fails, as the deferred check.
+            with self.assertRaisesRegex(RuntimeError, r"Eq\(u\d+, u\d+\)"):
+                compiled(torch.tensor([3, 2, 6, 6]))
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention

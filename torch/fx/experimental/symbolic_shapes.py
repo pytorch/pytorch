@@ -7357,7 +7357,12 @@ class ShapeEnv:
 
         add_expr(e)
         # Other relational expressions this expression implies
-        if isinstance(e, sympy.Eq):
+        if isinstance(e, sympy.And):
+            # Each conjunct holds on its own; _maybe_guard_rel only learns the ones a
+            # replacement or range can express, e.g. not Eq(u0, u1) for two .item()s.
+            for arg in e.args:
+                equiv.update(self.get_implications(arg))
+        elif isinstance(e, sympy.Eq):
             add_expr(sympy.Le(e.lhs, e.rhs, evaluate=False))
             add_expr(sympy.Ge(e.lhs, e.rhs, evaluate=False))
         elif isinstance(e, sympy.Lt):
@@ -9205,15 +9210,6 @@ class ShapeEnv:
                 to the expression, if applicable
         """
         expr = orig_expr
-
-        if isinstance(expr, sympy.And):
-            # Assert each conjunct on its own, as separate torch._check calls would:
-            # ShapeEnv's axioms for an And cover only the And itself, so a conjunct
-            # that no replacement or range captures (e.g. Eq(u0, u1)) stays unknown.
-            for arg in expr.args:
-                if not self.guard_or_defer_runtime_assert(arg, msg, fx_node):
-                    return False
-            return True
 
         # Try to quickly evaluate trivially true/false comparisons
         # using var_to_range, before calling expensive _maybe_evaluate_static.
