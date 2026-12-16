@@ -76,6 +76,12 @@ def _validate_and_get_batch_size(
             f"dimension, got sizes {batch_sizes} for the mapped dimension"
         )
 
+    # TorchScript tracing can give sizes as tensors, which guard_or_false rejects.
+    if torch.jit.is_tracing():
+        if any(size != batch_sizes[0] for size in batch_sizes):
+            raise ValueError(mismatch_msg())
+        return batch_sizes[0]
+
     # Sizes that decide the comparison raise the full message; unbacked ones defer.
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
