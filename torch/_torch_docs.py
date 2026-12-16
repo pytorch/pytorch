@@ -6784,7 +6784,9 @@ For summation index :math:`j` given by `dim` and other indices :math:`i`, the re
     .. math::
         \text{{logsumexp}}(x)_{{i}} = \log \sum_j \exp(x_{{ij}})
 
-Unlike NumPy, an empty :attr:`dim` (``dim=()``) reduces over all dimensions.
+An empty :attr:`dim` (``dim=()``) reduces over all dimensions, unlike NumPy
+reductions with ``axis=()``, which reduce nothing; this matches the default
+behaviour of :func:`torch.sum` and :func:`torch.amax`.
 
 {keepdim_details}
 
