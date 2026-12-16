@@ -170,6 +170,18 @@ void XpuptiActivityProfilerSession::enumDeviceUUIDs() {
   }
 }
 
+bool reportsCopyExecutingDevice() {
+  if constexpr (kHasPeerCopyV3Record) {
+    static const bool reports = [] {
+      const pti_version version = ptiVersion();
+      return version._major > 1 || (version._major == 1 && version._minor >= 3);
+    }();
+    return reports;
+  } else {
+    return false;
+  }
+}
+
 DeviceIndex_t XpuptiActivityProfilerSession::getDeviceIdxFromUUID(
     const uint8_t deviceUUID[16]) {
   auto it = std::ranges::find_if(
