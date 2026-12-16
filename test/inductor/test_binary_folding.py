@@ -223,6 +223,54 @@ class BinaryFoldingTemplate(TestCase):
                 expect_success=True,
             )
 
+    @inductor_config.patch({"freezing": True})
+    @torch.no_grad()
+    def test_conv_transpose_binary_folding(self):
+        # ConvTranspose weights are [C_in, C_out // groups, *k], so the folded
+        # scale must not be applied along dim 0.
+        class ConvTransposeBN(nn.Module):
+            def __init__(self, in_channels, out_channels):
+                super().__init__()
+                self.conv = nn.ConvTranspose2d(
+                    in_channels, out_channels, 3, stride=2, padding=1, output_padding=1
+                )
+                self.bn = nn.BatchNorm2d(out_channels)
+
+            def forward(self, x):
+                return self.bn(self.conv(x))
+
+        class ConvTransposeAdd(nn.Module):
+            def __init__(self, in_channels, out_channels):
+                super().__init__()
+                self.conv = nn.ConvTranspose2d(
+                    in_channels,
+                    out_channels,
+                    3,
+                    stride=2,
+                    padding=1,
+                    output_padding=1,
+                    bias=False,
+                )
+
+            def forward(self, x):
+                return self.conv(x) + 1.0
+
+        for mod_cls, in_channels, out_channels in [
+            (ConvTransposeBN, 16, 16),
+            (ConvTransposeAdd, 16, 8),
+        ]:
+            torch._dynamo.reset()
+            mod = mod_cls(in_channels, out_channels).to(self.device).eval()
+            if mod_cls is ConvTransposeBN:
+                mod.bn.running_mean.uniform_(-1, 1)
+                mod.bn.running_var.uniform_(0.5, 2.0)
+                mod.bn.weight.uniform_(0.5, 2.0)
+                mod.bn.bias.uniform_(-1, 1)
+            x = torch.randn(2, in_channels, 8, 8, device=self.device)
+            expected = mod(x)
+            actual = torch.compile(mod)(x)
+            self.assertEqual(actual, expected, atol=2e-4, rtol=1e-5)
+
     @inductor_config.patch({"enable_linear_binary_folding": True})
     def test_linear_binary_folding(self):
         @torch.no_grad()
