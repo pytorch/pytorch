@@ -4589,11 +4589,11 @@ class TestCase(expecttest.TestCase):
                     super_run = self.compile_fn(super_run, "eager_noexcept", nopython)
 
                 if TEST_WITH_TORCHINDUCTOR and compiles_op:
-                    method = getattr(self, self._testMethodName)
+                    test_method = getattr(self, self._testMethodName)
 
-                    @wraps(method)
+                    @wraps(test_method)
                     def raise_backend_errors(*args, **kwargs):
-                        method(*args, **kwargs)
+                        test_method(*args, **kwargs)
                         if backend_errors:
                             raise backend_errors[0]
                     setattr(self, self._testMethodName, raise_backend_errors)
