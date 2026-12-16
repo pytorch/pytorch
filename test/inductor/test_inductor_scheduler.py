@@ -888,8 +888,9 @@ class TestScheduler(TestCase):
         self.assertTrue(matmul.is_native_matmul())
 
     def test_config_supports_reduction_epilogue(self):
-        """Template configs that partition data, run as a 2CTA cluster, or
-        flatten the bmm output to rank 2 don't host a reduction epilogue."""
+        """Template configs that partition data, run the mm template as a 2CTA
+        cluster, or flatten the bmm output to rank 2 don't host a reduction
+        epilogue."""
 
         def supports(**meta):
             kernel = SimpleNamespace(meta=meta)
@@ -901,6 +902,8 @@ class TestScheduler(TestCase):
         )
         self.assertFalse(supports(DATA_PARTITION_FACTOR=2))
         self.assertFalse(supports(TWO_CTAS=True))
+        # The bmm template, the only one that sets LOGICAL_N, hosts one on 2CTA.
+        self.assertTrue(supports(TWO_CTAS=True, LOGICAL_N=128))
         self.assertFalse(supports(FLATTEN_OUTPUT=True))
 
     def test_stable_topological_sort_schedule(self):
@@ -1829,6 +1832,64 @@ class TestScheduler(TestCase):
         self.assertEqual(possible, [(template, pointwise), (reduction, pointwise)])
         self.assertTrue(scheduler._template_reductions_deferred_this_round)
 
+    def test_order_reduction_epilogue_candidates_two_ctas(self):
+        """The choice fusion-benchmarked first for a reduction epilogue: one
+        whose tile spans N and so finishes row reductions in the tile, when it
+        ties the fastest; else, when the fastest is 2-CTA, the fastest 1-CTA."""
+
+        def choice(name, cols, two_ctas):
+            c = ir.TritonTemplateCallerBase(name, [], Mock(), "")
+            c.output_tile = (128, cols, 1)
+            c.output_two_ctas = two_ctas
+            return c
+
+        n = sympy.Integer(256)
+        narrow_2cta = choice("narrow_2cta", 128, True)
+        wide_2cta = choice("wide_2cta", 256, True)
+        narrow_1cta = choice("narrow_1cta", 128, False)
+        extern = ir.ChoiceCaller("extern", [], Mock(), "")
+
+        def order(timings, hosts=lambda c: True):
+            with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
+                ordered, first = _order_reduction_epilogue_candidates(timings, n, hosts)
+            names = [c.name for c, _ in ordered]
+            # The choice moved first is reported, so it bypasses the early-out.
+            self.assertIs(first is None, names == [c.name for c, _ in timings])
+            return names
+
+        # A spanning choice within the tie goes first, past a faster choice
+        # that can't host the epilogue.
+        def triton_only(c):
+            return isinstance(c, ir.TritonTemplateCallerBase)
+
+        self.assertEqual(
+            order([(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)], triton_only)[
+                :2
+            ],
+            ["wide_2cta", "extern"],
+        )
+        # Another backend's fastest host (e.g. NVGEMM) keeps its place.
+        timings = [(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)]
+        self.assertEqual(order(timings), ["extern", "narrow_2cta", "wide_2cta"])
+        # Past the tie, a 2-CTA fastest gives way to the fastest 1-CTA.
+        self.assertEqual(
+            order([(narrow_2cta, 1.0), (wide_2cta, 1.2), (narrow_1cta, 1.1)])[0],
+            "narrow_1cta",
+        )
+        # A spanning fastest, or a 1-CTA fastest, keeps the timing order.
+        timings = [(wide_2cta, 1.0), (narrow_1cta, 1.1)]
+        self.assertEqual(order(timings), ["wide_2cta", "narrow_1cta"])
+        timings = [(narrow_1cta, 1.0), (narrow_2cta, 1.2)]
+        self.assertEqual(order(timings), ["narrow_1cta", "narrow_2cta"])
+        # Choices that can't host the epilogue are never moved first.
+        self.assertEqual(
+            order(
+                [(narrow_2cta, 1.0), (wide_2cta, 1.01)],
+                hosts=lambda c: c is not wide_2cta,
+            )[0],
+            "narrow_2cta",
+        )
+
     def test_choice_supports_reduction_epilogue(self):
         template = self._mock_base_snode("template")
         template.is_template.return_value = True
@@ -1852,7 +1913,7 @@ class TestScheduler(TestCase):
             ) as supported,
             patch(
                 "torch._inductor.codegen.simd.tile_fits_reduction_epilogue",
-                side_effect=lambda tile, template, nodes: tile[1] >= 256,
+                side_effect=lambda tile, template, nodes, two_ctas: tile[1] >= 256,
             ) as fits,
         ):
             self.assertEqual(
