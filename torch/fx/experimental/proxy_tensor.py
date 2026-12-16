@@ -3792,7 +3792,7 @@ def disable_proxy_modes_tracing() -> Generator[ProxyTorchDispatchMode, None, Non
 
 def maybe_handle_decomp(
     proxy_mode: ProxyTorchDispatchMode,
-    op: OperatorBase,
+    op: OpOverload,
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
