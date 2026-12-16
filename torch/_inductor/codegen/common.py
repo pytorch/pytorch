@@ -2290,7 +2290,7 @@ class CSEVariable:
         self.dtype = dtype
         self.shape = shape
         # In a body that the int64 version of a dual kernel reuses
-        # (Kernel.index_dtype_placeholder): whether this variable is computed from the
+        # (Kernel.write_index_dtype_as_placeholder): whether this variable is computed from the
         # index arithmetic, so that it is int64 in the int64 version although dtype
         # says int32. Set on index_expr results and passed on by the ops in
         # _INDEX_DTYPE_AGNOSTIC_OPS.
@@ -2538,14 +2538,14 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     overrides: Callable[[], OpsHandler[Any]] | None = None
     # Only a SIMDKernel whose body the int64 version of a dual kernel reuses sets
     # these; see SIMDKernel.__init__.
-    index_dtype_placeholder: bool = False
-    index_dtype_separate_body_reason: str | None = None
+    write_index_dtype_as_placeholder: bool = False
+    _body_not_reusable_for_int64_reason: str | None = None
 
-    def set_index_dtype_separate_body_reason(self, reason: str) -> None:
-        """Make the int64 version of this kernel build its own body rather than reuse
-        this one, for reason (the first one is kept, for the log)."""
-        if self.index_dtype_separate_body_reason is None:
-            self.index_dtype_separate_body_reason = reason
+    def mark_body_not_reusable_for_int64(self, reason: str) -> None:
+        """Make the int64 version of this kernel generate its own body instead of
+        reusing this one. The first reason given is kept, for the log."""
+        if self._body_not_reusable_for_int64_reason is None:
+            self._body_not_reusable_for_int64_reason = reason
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -3105,14 +3105,14 @@ class CSEProxy(DefaultHandler):
         kernel reuses. Such an input is int64 in the int64 version although its
         recorded dtype is int32, so unless the op is in _INDEX_DTYPE_AGNOSTIC_OPS, the
         int64 version builds its own body."""
-        if not self.kernel.index_dtype_placeholder:
+        if not self.kernel.write_index_dtype_as_placeholder:
             return False
         derived = any(
             isinstance(x, CSEVariable) and x.index_dtype_derived
             for x in pytree.tree_leaves((args, kwargs))
         )
         if derived and name not in _INDEX_DTYPE_AGNOSTIC_OPS:
-            self.kernel.set_index_dtype_separate_body_reason(
+            self.kernel.mark_body_not_reusable_for_int64(
                 f"{name} reads a value computed from the index arithmetic"
             )
         return derived
