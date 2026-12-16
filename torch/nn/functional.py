@@ -7650,8 +7650,8 @@ def quantize_tensor_dual(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
-        precalculated_scale0=first_scales,
-        precalculated_scale1=reverse_scales,
+        precalculated_scale=first_scales,
+        precalculated_scale_reverse=reverse_scales,
     )
     return outputs[0], outputs[1], outputs[2], outputs[3]
 
