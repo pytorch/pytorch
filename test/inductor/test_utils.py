@@ -231,6 +231,30 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
                     )
                     fallback.assert_called_once_with(expected_index)
 
+    @unittest.skipIf(
+        not triton_utils.has_triton_package(),
+        "requires Triton",
+    )
+    def test_get_device_dram_gbps_triton_fallback_invalid_returns_none(self):
+        with mock.patch(
+            "torch._inductor.utils._get_device_info_key",
+            return_value="unknown_test_arch",
+        ):
+            for device_name in ("cuda:0", "xpu:0"):
+                for invalid_bw in (0.0, -1.0, float("nan"), float("inf")):
+                    _get_device_dram_gbps.cache_clear()
+                    with (
+                        self.subTest(device=device_name, invalid_bw=invalid_bw),
+                        mock.patch(
+                            "triton.testing.get_dram_gbps", return_value=invalid_bw
+                        ),
+                        self.assertLogs("torch._inductor.utils", level="WARNING") as logs,
+                    ):
+                        self.assertIsNone(
+                            get_device_dram_gbps(torch.device(device_name))
+                        )
+                    self.assertIn("returning None", logs.output[0])
+
     def test_get_gpu_dram_gbps_is_cached(self):
         with mock.patch(
             "torch._inductor.utils.datasheet_dram_bw_gbs",
@@ -1146,11 +1170,15 @@ class TestRuntimeEstimation(_TestDeviceInfoTestCase):
     def test_get_transfer_time_missing_bandwidth_returns_zero(self):
         from torch.utils._runtime_estimation import get_transfer_time
 
-        with mock.patch(
-            "torch.utils._runtime_estimation.get_device_dram_gbps",
-            return_value=None,
-        ):
-            self.assertEqual(get_transfer_time([torch.ones(2)], []), 0.0)
+        for bw in (None, 0.0, -1.0, float("nan"), float("inf")):
+            with (
+                self.subTest(bw=bw),
+                mock.patch(
+                    "torch.utils._runtime_estimation.get_device_dram_gbps",
+                    return_value=bw,
+                ),
+            ):
+                self.assertEqual(get_transfer_time([torch.ones(2)], []), 0.0)
 
     def test_get_compute_time_units(self):
         """TFLOPS-to-FLOPS/s conversion must use 1e12, not 1e15."""

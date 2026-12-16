@@ -12,6 +12,7 @@ import inspect
 import io
 import itertools
 import logging
+import math
 import operator
 import os
 import platform
@@ -4321,7 +4322,9 @@ def _get_device_dram_gbps(device: torch.device) -> float | None:
     if device.type in ("cuda", "xpu"):
         from triton.testing import get_dram_gbps
 
-        return get_dram_gbps(device.index)
+        triton_bw = get_dram_gbps(device.index)
+        if triton_bw is not None and math.isfinite(triton_bw) and triton_bw > 0:
+            return triton_bw
 
     log.warning(
         "No DRAM bandwidth estimate available for %s (reported key: %s); "
