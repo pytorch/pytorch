@@ -1191,6 +1191,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._nn._test_optional_filled_intlist",
         "torch._C._nn._test_optional_floatlist",
         "torch._C._nn._test_optional_intlist",
+        "torch._C._nn._test_optional_tensorlist",
         "torch._C._nn._test_string_default",
         "torch._C._nn._test_warn_in_autograd",
         "torch._C._nn._upsample_bicubic2d_aa",
