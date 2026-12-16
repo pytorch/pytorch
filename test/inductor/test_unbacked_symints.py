@@ -1872,13 +1872,15 @@ class TestUnbackedSymints(InductorTestCase):
             backend=make_backend(),
             fullgraph=True,
         )
+        # The deferred check unifies the two unbacked input batches, so Dynamo fails
+        # its own entry guard on this frame instead of raising the flex error, a
+        # known Dynamo limitation.
         guard_pat = r"size\(\)\[0\] == .*size\(\)\[0\]"
         with self.assertRaisesRegex(AssertionError, guard_pat):
             compiled_bm(q4, v4)
 
         # With unbacked query and key batches, key's batch must match query's unless it
-        # is statically 1: the usual unbacked broadcasting policy, which the backward
-        # also assumes.
+        # is statically 1: the usual unbacked broadcasting policy.
         q9, kv9 = (torch.randn(4, 2, 128, 16, device=device) for _ in range(2))
         kv1 = torch.randn(1, 2, 128, 16, device=device)
         for t in (q9, kv9, kv1):
