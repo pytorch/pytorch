@@ -194,13 +194,28 @@ def guard_to_detect_forward_monkeypatching(
             forward_source = AttrSource(source, "forward")
             if type(fwd) is types.MethodType:
                 forward_source = AttrSource(forward_source, "__func__")
-                install_guard(forward_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+                install_guard(
+                    forward_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+                    recompile_hint=(
+                        "This module's forward was replaced with a bound method. "
+                        "Dynamo guards the underlying function's closure, so "
+                        "replacing it with a different function or changing its "
+                        "closure recompiles."
+                    ),
+                )
             elif isinstance(fwd, functools.partial):
                 guard_to_detect_forward_partial_monkeypatching(
                     source, mod, forward_source, fwd
                 )
             else:
-                install_guard(forward_source.make_guard(GuardBuilder.CLOSURE_MATCH))
+                install_guard(
+                    forward_source.make_guard(GuardBuilder.CLOSURE_MATCH),
+                    recompile_hint=(
+                        "This module's forward was replaced. Dynamo guards the "
+                        "replacement's closure, so replacing it with a different "
+                        "function or changing its closure recompiles."
+                    ),
+                )
         else:
             # Common case - check that the forward key is absent in mod __dict__
             install_guard(
@@ -208,7 +223,13 @@ def guard_to_detect_forward_monkeypatching(
                     functools.partial(
                         GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr="forward"
                     )
-                )
+                ),
+                recompile_hint=(
+                    "This module's forward has not been replaced. Dynamo guards "
+                    "that the instance does not define its own forward, so "
+                    "adding a monkey-patched forward (including a "
+                    "functools.partial) recompiles."
+                ),
             )
 
 
