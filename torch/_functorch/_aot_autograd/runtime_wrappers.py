@@ -26,7 +26,10 @@ from torch import Tensor
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import config as dynamo_config
 from torch._dynamo.callback import callback_handler, CallbackTrigger
-from torch._dynamo.graph_bytecode_inputs import set_external_object_by_index
+from torch._dynamo.graph_bytecode_inputs import (
+    set_current_stream_indices,
+    set_external_object_by_index,
+)
 from torch._dynamo.utils import (
     CompileEventLogger,
     deferred_full_gc,
@@ -2752,6 +2755,8 @@ class _AOTDispatchAutogradFunctionFactory:
 
                 for idx, obj in getattr(ctx, "_external_objects", {}).items():
                     set_external_object_by_index(idx, obj)
+                if hasattr(ctx, "_current_stream_indices"):
+                    set_current_stream_indices(*ctx._current_stream_indices)
 
                 return call_func_at_runtime_with_args(
                     compiled_bw,

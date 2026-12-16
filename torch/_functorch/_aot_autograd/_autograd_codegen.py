@@ -13,7 +13,10 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch._custom_class_base import CustomClassBase
-from torch._dynamo.graph_bytecode_inputs import index_to_external_object_weakref
+from torch._dynamo.graph_bytecode_inputs import (
+    current_stream_indices,
+    index_to_external_object_weakref,
+)
 from torch._library.opaque_object import is_custom_class
 from torch._prims_common import CUDARngStateHelper
 from torch.fx.experimental._backward_state import BackwardState
@@ -401,6 +404,7 @@ def _snapshot_external_objects(ctx: Any) -> None:
             for k, ref in enumerate(index_to_external_object_weakref)
             if (r := ref()) is not None
         }
+        ctx._current_stream_indices = list(current_stream_indices)
 
 
 def _codegen_finalize_forward(
