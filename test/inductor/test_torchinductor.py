@@ -24647,17 +24647,19 @@ if RUN_GPU:
 
             batch_size = 32
             seq_length = 50
+            hidden_size = 512 if torch.version.hip is not None else 256
             # The in-place update needs a split weight/bias grad reduction.
-            # Reduction.num_splits stops splitting at the output cutoff.
+            # Keep the original size whenever Reduction.num_splits allows it.
             props = DeviceProperties.create(torch.device(self.device))
-            warp_size = props.warp_size_or_default
-            hidden_size = 8 * warp_size
             split_cutoff = props.multi_processor_count * 64
-            if warp_size == 32 and hidden_size == split_cutoff:
-                # On a 4-CU gfx1170, 192 still exercises the in-place update.
-                hidden_size = 192
+            if hidden_size >= split_cutoff and props.warp_size_or_default == 32:
+                # Both sizes exercise donation on wave32. At four CUs, 192
+                # is the largest multiple of 64 strictly below the cutoff.
+                hidden_size = 256 if split_cutoff > 256 else 192
             if hidden_size >= split_cutoff:
-                self.skipTest("split heuristics depend on SM count; GPU too small")
+                self.skipTest(
+                    f"hidden_size {hidden_size} >= num_splits cutoff {split_cutoff}"
+                )
 
             inp = torch.randn(
                 batch_size,
@@ -25191,7 +25193,7 @@ if RUN_GPU:
             def fn(x, mask):
                 return (x * mask.t()).sum(1)
 
-            # Keep the output count below the num_splits vote cutoff on small GPUs.
+            # 64 outputs stay below the num_splits vote cutoff with at least 2 SMs.
             x = torch.randn(64, 1024, device=GPU_TYPE)
             mask = torch.rand(1024, 64, device=GPU_TYPE) < 0.5
             result, code = run_and_get_code(torch.compile(fn), x, mask)
@@ -25218,7 +25220,7 @@ if RUN_GPU:
             # x.t() repeat-interleaved by 2 doesn't move at reduction step 1 but
             # jumps a full row every other step, so it must still vote OUTER
             # against the contiguous y.
-            # Keep the output count below the num_splits vote cutoff on small GPUs.
+            # 64 outputs stay below the num_splits vote cutoff with at least 2 SMs.
             outputs = 64
 
             def fn(y, x):
