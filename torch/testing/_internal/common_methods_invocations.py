@@ -16175,6 +16175,9 @@ op_db: list[OpInfo] = [
                #     return torch.nn.functional.adaptive_avg_pool2d(i0, (None, 7))
                #            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ <--- HERE
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            supports_out=False,
            supports_forward_ad=True,
@@ -17086,6 +17089,9 @@ op_db: list[OpInfo] = [
                # INTERNAL ASSERT FAILED at "../torch/csrc/jit/passes/utils/check_alias_annotation.cpp":185,
                # please report a bug to PyTorch.
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            supports_out=False),
     OpInfo('nn.functional.interpolate',
@@ -19643,6 +19649,9 @@ op_db: list[OpInfo] = [
                    unittest.expectedFailure, 'TestConsistency', device_type='mps',
                    dtypes=(torch.bool, torch.uint8, torch.int8, torch.int64, torch.int32, torch.int16)
                ),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            assert_autodiffed=True),
     UnaryUfuncInfo('angle',
