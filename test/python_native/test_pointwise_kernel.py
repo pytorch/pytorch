@@ -1338,7 +1338,6 @@ class TestPointwiseKernel(TestCase):
         self.assertIs(result, target)
         self.assertEqual(result, x.item() * y.item())
 
-
     @onlyCUDA
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.bfloat16)
