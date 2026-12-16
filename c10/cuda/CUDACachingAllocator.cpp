@@ -2957,6 +2957,19 @@ class DeviceCachingAllocator {
     drain_deferred_custom_frees(std::move(frees));
   }
 
+#if C10_ASAN_ENABLED
+  // Like emptyCache(), but skipped when releasing would run memory-history or
+  // trace-tracker callbacks, whose owners (Python, process groups) may already
+  // be gone at exit.
+  void emptyCacheAtExit() {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if (record_history || !trace_trackers_.empty()) {
+      return;
+    }
+    release_cached_blocks(nullptr, {0, 0});
+  }
+#endif
+
   /** Retrieves size of largest unused block held by the memory cache **/
   void cacheInfo(size_t* largest) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -5370,6 +5383,27 @@ class NativeCachingAllocator : public CUDAAllocator {
 
  public:
   std::vector<std::unique_ptr<DeviceCachingAllocator>> device_allocator;
+
+#if C10_ASAN_ENABLED
+  // The cache has the same lifetime as the process: unless empty_cache() is
+  // called, cached segments are held until exit and then reclaimed by the
+  // driver. Not releasing them at exit is therefore not a real leak, and
+  // non-ASan builds deliberately skip it. ROCm's LeakSanitizer, however,
+  // reports every device allocation not freed by exit, even if still
+  // referenced, so ASan builds release the cache here and LSan only reports
+  // memory still held by live tensors.
+  ~NativeCachingAllocator() override {
+    if (c10::impl::GPUTrace::get_trace()) {
+      return;
+    }
+    for (auto& da : device_allocator) {
+      try {
+        da->emptyCacheAtExit();
+      } catch (...) {
+      }
+    }
+  }
+#endif
 
   Block* get_allocated_block(const void* ptr, bool remove = false) {
     const auto mutex_shard_id = get_mutex_shard_id(ptr);
