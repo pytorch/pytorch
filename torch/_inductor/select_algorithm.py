@@ -2765,6 +2765,19 @@ class TritonTemplateKernel(TritonKernel):
             template_out = 0
         return limit - ring - template_out - margin
 
+    def _operand_ring_slack(self) -> int:
+        """Shared memory autoWS frees for epilogue staging: its planner grows the
+        operand ring only into what's left, down to 2 copies (0 without meta WS)."""
+        tile = [self.meta.get(k) for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K")]
+        if not self.meta.get("USE_META_WS") or None in tile:
+            return 0
+        bm, bn, bk = tile
+        operands = self.input_nodes[
+            self.prefix_args : len(self.input_nodes) - self.suffix_args
+        ]
+        elem = max(node.get_dtype().itemsize for node in operands)
+        return max(self.num_stages - 2, 0) * (bm * bk + bk * bn) * elem
+
     def _plain_store_scratch(self, itemsizes: Sequence[int]) -> int:
         """Layout-conversion scratch shared by the full-tile tensors an epilogue
         reads or plain-stores: measured at BLOCK_M x BLOCK_N / EPILOGUE_SUBTILE x
@@ -2872,8 +2885,6 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 ):
                     reads[dep.name] = buf.get_dtype().itemsize
-        if self.tma_load_for_template_epilogue:
-            budget -= (self._staged_tile_elems() or 0) * sum(reads.values())
         if self.epilogue_tma_plan == "all":
             return OrderedSet(name for name, _ in outputs), OrderedSet(
                 name
@@ -2889,13 +2900,22 @@ class TritonTemplateKernel(TritonKernel):
             )
             kept = tma_store_outputs_within_budget(outputs, budget - scratch)
         inputs: OrderedSet[str] = OrderedSet()
-        # The budget already charges every full-tile read's staging.
-        left = budget - scratch - sum(n for name, n in outputs if name in kept)
-        if self.tma_load_for_template_epilogue and left >= 0:
-            inputs = OrderedSet(
-                name
-                for name, _ in self._full_tile_epilogue_inputs(template_node, nodes)
+        if self.tma_load_for_template_epilogue:
+            # Stage full-tile inputs largest first in what the kept TMA stores and the
+            # shortened autoWS operand ring leave; the rest keep tl.load.
+            left = (
+                budget
+                - scratch
+                - sum(n for name, n in outputs if name in kept)
+                + self._operand_ring_slack()
             )
+            for name, nbytes in sorted(
+                self._full_tile_epilogue_inputs(template_node, nodes),
+                key=lambda x: -x[1],
+            ):
+                if nbytes <= left:
+                    inputs.add(name)
+                    left -= nbytes
         return kept, inputs
 
     def _full_tile_epilogue_inputs(
