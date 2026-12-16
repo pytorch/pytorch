@@ -59,25 +59,39 @@ at::Allocator* GetAllocator(const at::DeviceType& t) {
 }
 
 namespace {
-// Count of live reporters; lets memoryProfilingEnabled() skip the
-// thread-local lookup when none are installed.
+// Count of live reporters. While none is alive, none can be installed as the
+// PROFILER_STATE debug info, so the allocator hooks skip the TLS lookup.
+// Relaxed suffices: a thread that sees an installed reporter is already
+// ordered after its construction and before its destruction.
 std::atomic<int64_t> num_reporters{0};
+
+MemoryReportingInfoBase* current_memory_reporter() {
+  if (C10_LIKELY(num_reporters.load(std::memory_order_relaxed) == 0)) {
+    return nullptr;
+  }
+  return static_cast<MemoryReportingInfoBase*>(
+      ThreadLocalDebugInfo::get(DebugInfoKind::PROFILER_STATE));
+}
 } // namespace
 
-MemoryReportingInfoBase::MemoryReportingInfoBase() {
+MemoryReportingInfoBase::MemoryReportingInfoBase() noexcept {
   num_reporters.fetch_add(1, std::memory_order_relaxed);
 }
+
+MemoryReportingInfoBase::MemoryReportingInfoBase(
+    const MemoryReportingInfoBase& /*other*/) noexcept
+    : MemoryReportingInfoBase() {}
+
+MemoryReportingInfoBase::MemoryReportingInfoBase(
+    MemoryReportingInfoBase&& /*other*/) noexcept
+    : MemoryReportingInfoBase() {}
 
 MemoryReportingInfoBase::~MemoryReportingInfoBase() {
   num_reporters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool memoryProfilingEnabled() {
-  if (num_reporters.load(std::memory_order_relaxed) == 0) {
-    return false;
-  }
-  auto* reporter_ptr = static_cast<MemoryReportingInfoBase*>(
-      ThreadLocalDebugInfo::get(DebugInfoKind::PROFILER_STATE));
+  auto* reporter_ptr = current_memory_reporter();
   return reporter_ptr && reporter_ptr->memoryProfilingEnabled();
 }
 
@@ -87,8 +101,7 @@ void reportMemoryUsageToProfiler(
     size_t total_allocated,
     size_t total_reserved,
     Device device) {
-  auto* reporter_ptr = static_cast<MemoryReportingInfoBase*>(
-      ThreadLocalDebugInfo::get(DebugInfoKind::PROFILER_STATE));
+  auto* reporter_ptr = current_memory_reporter();
   if (reporter_ptr) {
     reporter_ptr->reportMemoryUsage(
         ptr, alloc_size, total_allocated, total_reserved, device);
@@ -100,8 +113,7 @@ void reportOutOfMemoryToProfiler(
     size_t total_allocated,
     size_t total_reserved,
     Device device) {
-  auto* reporter_ptr = static_cast<MemoryReportingInfoBase*>(
-      ThreadLocalDebugInfo::get(DebugInfoKind::PROFILER_STATE));
+  auto* reporter_ptr = current_memory_reporter();
   if (reporter_ptr) {
     reporter_ptr->reportOutOfMemory(
         alloc_size, total_allocated, total_reserved, device);
