@@ -845,7 +845,7 @@ class TestDeviceTflopsTritonFallback(TestCase):
             ret = get_device_tflops(torch.float16)
         self.assertGreater(ret, 10.0)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "skip if no device")
+    @unittest.skipIf(not torch.accelerator.is_available(), "skip if no device")
     @recover_orig_fp32_precision
     def test_get_device_tflops_tracks_tf32_toggle(self):
         def fake_datasheet_tops(dtype, is_tf32, device_name):
@@ -859,10 +859,21 @@ class TestDeviceTflopsTritonFallback(TestCase):
                 inductor_utils, "datasheet_tops", side_effect=fake_datasheet_tops
             ),
         ):
-            torch.backends.cuda.matmul.fp32_precision = "ieee"
-            self.assertEqual(get_device_tflops(torch.float32), 10.0)
-            torch.backends.cuda.matmul.fp32_precision = "tf32"
-            self.assertEqual(get_device_tflops(torch.float32), 100.0)
+            if torch.accelerator.current_accelerator().type == "xpu":
+                # get_device_tflops reads the oneDNN TF32 flag on XPU.
+                mkldnn = torch.backends.mkldnn
+                for allow_tf32, expected in ((False, 10.0), (True, 100.0)):
+                    with mkldnn.flags(
+                        enabled=mkldnn.enabled,
+                        deterministic=mkldnn.deterministic,
+                        allow_tf32=allow_tf32,
+                    ):
+                        self.assertEqual(get_device_tflops(torch.float32), expected)
+            else:
+                torch.backends.cuda.matmul.fp32_precision = "ieee"
+                self.assertEqual(get_device_tflops(torch.float32), 10.0)
+                torch.backends.cuda.matmul.fp32_precision = "tf32"
+                self.assertEqual(get_device_tflops(torch.float32), 100.0)
 
 
 instantiate_device_type_tests(TestUtils, globals(), allow_xpu=True)
