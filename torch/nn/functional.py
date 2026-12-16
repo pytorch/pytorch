@@ -6,7 +6,7 @@ import importlib
 import math
 import typing as _typing
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence as _Sequence
 from typing import (
     Any as _Any,
     cast as _cast,
@@ -40,6 +40,7 @@ from torch.overrides import (
     has_torch_function_unary,
     has_torch_function_variadic,
 )
+from torch.types import IntLikeType as _IntLikeType
 
 
 # Set visibility of the bound enums to this module
@@ -2921,6 +2922,29 @@ def _verify_batch_size(size: list[int]) -> None:
         )
 
 
+@_jit_unused
+def _symbolic_sizes_differ(
+    target_size: _Sequence[_IntLikeType], input_size: _Sequence[_IntLikeType]
+) -> bool:
+    # TorchScript tracing can give sizes as tensors, which guard_or_false rejects.
+    if torch.jit.is_tracing():
+        return target_size != input_size
+    # An unbacked dimension that can't be resolved doesn't trigger a warning,
+    # and doesn't stop the other dimensions from being checked.
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    return len(target_size) != len(input_size) or any(
+        guard_or_false(s_t != s_i) for s_t, s_i in zip(target_size, input_size)
+    )
+
+
+def _sizes_differ_for_warning(target: Tensor, input: Tensor) -> bool:
+    if torch.jit.is_scripting():
+        return target.size() != input.size()
+    else:
+        return _symbolic_sizes_differ(target.size(), input.size())
+
+
 def batch_norm(
     input: Tensor,
     running_mean: Tensor | None,
@@ -4166,7 +4190,7 @@ def smooth_l1_loss(
             reduction=reduction,
             beta=beta,
         )
-    if target.size() != input.size():
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4236,7 +4260,7 @@ def huber_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4322,7 +4346,7 @@ def l1_loss(
             reduction=reduction,
             weight=weight,
         )
-    if target.size() != input.size():
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4398,7 +4422,7 @@ def mse_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "

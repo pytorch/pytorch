@@ -4688,6 +4688,85 @@ class TestUnbacked(TestCase):
         func(torch.tensor([5]), torch.tensor([100]))
         func(torch.tensor([100]), torch.tensor([5]))
 
+    @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @parametrize("backend", ["inductor", "eager"])
+    def test_deferred_sym_and_assert(self, backend):
+        # Each conjunct of the checked And is learned, so code after the check can use it.
+        @torch.compile(fullgraph=True, backend=backend)
+        def func(a, b):
+            u0, u1, u2, u3 = a.tolist()
+            torch._check(operator.and_(u0 == u1, u2 == u3))
+            return b * 2 if u0 == u1 and u2 == u3 else b
+
+        b = torch.ones(2)
+        self.assertEqual(func(torch.tensor([1, 1, 2, 2]), b), b * 2)
+        # One runtime assert for the whole And fails on either part.
+        for bad in ([1, 2, 3, 3], [1, 1, 2, 3]):
+            with self.assertRaisesRegex(
+                RuntimeError, r"Eq\(u\d+, u\d+\) & Eq\(u\d+, u\d+\)"
+            ):
+                func(torch.tensor(bad), b)
+
+    def test_deferred_and_assert_axioms_and_false_state(self):
+        # A checked And stays one runtime assert, and each conjunct becomes a fact.
+        shape_env = ShapeEnv()
+        i0, i1, i2, i3 = (shape_env.create_unbacked_symint() for _ in range(4))
+        u0, u1, u2, u3 = (i.node.expr for i in (i0, i1, i2, i3))
+        num_asserts = shape_env.num_deferred_runtime_asserts
+        both = sympy.And(sympy.Eq(u0, u1), sympy.Eq(u2, u3))
+        self.assertTrue(shape_env.guard_or_defer_runtime_assert(both, "test"))
+        self.assertEqual(shape_env.num_deferred_runtime_asserts, num_asserts + 1)
+        for conjunct in (sympy.Eq(u0, u1), sympy.Eq(u3, u2)):
+            self.assertEqual(shape_env._maybe_evaluate_static(conjunct), sympy.true)
+
+        # An And that is known to be False returns False before anything is deferred
+        # or replaced.
+        torch._check(i1 >= 0)
+        p = sympy.And(sympy.Ne(u0, 0), sympy.Ne(u1, 0))
+        shape_env.guard_or_defer_runtime_assert(sympy.Not(p), "setup")
+
+        def state():
+            return (
+                shape_env.num_deferred_runtime_asserts,
+                dict(shape_env.replacements),
+                dict(shape_env.var_to_range),
+                dict(shape_env.axioms),
+            )
+
+        before = state()
+        for expr in (sympy.And(sympy.Eq(u0, 4), sympy.Lt(u1, 0)), p):
+            self.assertFalse(shape_env.guard_or_defer_runtime_assert(expr, "test"))
+        self.assertEqual(state(), before)
+
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_export_mixed_backed_unbacked_and_check(self):
+        # The backed part of a checked And must not become a guard: not every batch
+        # in the declared range is even, so a guard would violate the constraint.
+        class M(torch.nn.Module):
+            def forward(self, x, b):
+                torch._check((x.shape[0] % 2 == 0) & (b.item() > 0))
+                return x + 1
+
+        dynamic_shapes = {"x": {0: torch.export.Dim("batch", min=2, max=10)}, "b": {}}
+        for strict in (False, True):
+            ep = torch.export.export(
+                M(),
+                (torch.zeros(4), torch.tensor(1)),
+                dynamic_shapes=dynamic_shapes,
+                strict=strict,
+            )
+            self.assertEqual(
+                ep.module()(torch.zeros(6), torch.tensor(1)), torch.ones(6)
+            )
+            # Both parts are still checked when the exported program runs.
+            for bad in (
+                (torch.zeros(5), torch.tensor(1)),
+                (torch.zeros(6), torch.tensor(0)),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed"):
+                    ep.module()(*bad)
+
     def test_has_free_symbols(self):
         self.assertFalse(has_free_symbols(sympy.S.true))
         self.assertFalse(has_free_symbols(sympy.Max(1, 10, evaluate=False)))

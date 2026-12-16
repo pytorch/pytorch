@@ -7358,7 +7358,12 @@ class ShapeEnv:
 
         add_expr(e)
         # Other relational expressions this expression implies
-        if isinstance(e, sympy.Eq):
+        if isinstance(e, sympy.And):
+            # Each conjunct holds on its own; _maybe_guard_rel only learns the ones a
+            # replacement or range can express, e.g. not Eq(u0, u1) for two .item()s.
+            for arg in e.args:
+                equiv.update(self.get_implications(arg))
+        elif isinstance(e, sympy.Eq):
             add_expr(sympy.Le(e.lhs, e.rhs, evaluate=False))
             add_expr(sympy.Ge(e.lhs, e.rhs, evaluate=False))
         elif isinstance(e, sympy.Lt):
