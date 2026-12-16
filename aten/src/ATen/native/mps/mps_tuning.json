@@ -24,18 +24,12 @@
       }
     },
     "gemm": {
-      "float32": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8
-      },
-      "float16": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      },
-      "bfloat16": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      }
+      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8},
+      "float16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
+      "bfloat16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                   "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
     }
   },
   "apple8": {
@@ -63,18 +57,12 @@
       }
     },
     "gemm": {
-      "float32": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8
-      },
-      "float16": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      },
-      "bfloat16": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      }
+      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8},
+      "float16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
+      "bfloat16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
+                   "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
     }
   },
   "apple9": {
@@ -102,18 +90,12 @@
       }
     },
     "gemm": {
-      "float32": {
-        "tile_simdgroups": 4, "long_step": 32, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 8
-      },
-      "float16": {
-        "tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1
-      },
-      "bfloat16": {
-        "tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1
-      }
+      "float32": {"tile_simdgroups": 4, "long_step": 32, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 8},
+      "float16": {"tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1},
+      "bfloat16": {"tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
+                   "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1}
     }
   },
   "apple10": {
@@ -141,18 +123,12 @@
       }
     },
     "gemm": {
-      "float32": {
-        "tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 4194304,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 32, "ultra_max_splits": 8
-      },
-      "float16": {
-        "tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      },
-      "bfloat16": {
-        "tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
-        "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8
-      }
+      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 4194304,
+                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 32, "ultra_max_splits": 8},
+      "float16": {"tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
+                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
+      "bfloat16": {"tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
+                   "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
     }
   }
 }

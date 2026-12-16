@@ -4,9 +4,7 @@
 #include <ATen/native/mps/kernels/MppGemm.h>
 #include <c10/core/ScalarType.h>
 
-#include <array>
 #include <cstdint>
-#include <vector>
 
 namespace at::native::mps {
 
@@ -87,52 +85,17 @@ class GemvPolicy {
   uint32_t cores_; // scales the occupancy targets with device size
 };
 
-// The tiling knobs of the MPP GEMM kernels (kernels/MppGemm.h) that differ by
-// GPU generation or dtype: the gemm entries of mps_tuning.json.
-struct MppGemmTuning {
-  int tile_simdgroups; // simdgroups of a tile along M and N
-  int long_step; // K per step of a long split
-  int cache_bytes_per_core; // operand bytes per core taken as cached
-  int full_grid_per_core; // tiles per core of a grid that fills the GPU
-  int latency_simdgroups_per_core; // simdgroups per core that hide memory
-                                   // latency
-  int ultra_max_splits; // threadgroups an Ultra splits one K across at most
-};
-
-// The gemm entry for a dtype, read like gemv_tuning; the first call for a
-// dtype with an overridden field warns.
-const MppGemmTuning& mpp_gemm_tuning(c10::ScalarType dt);
-
-// Kernel function constants (MppGemmConstant order).
-struct MppGemmSpecialization {
-  int simd_m = 1, simd_n = 1; // simdgroups along M and N
-  int k_groups = 1; // groups of them splitting K in the threadgroup
-  MppGemmStage stage = MppGemmStage::None;
-  MppGemmPace pace = MppGemmPace::Free;
-  int pace_every = 1; // steps between paces
-  bool aligned = false; // M and N are multiples of the tile
-  bool k_aligned = false; // aligned and every split's K is a multiple of
-                          // KC * k_groups
-  MppGemmStore store = MppGemmStore::Tensor;
-  std::vector<MetalFunctionConstant> constants() const;
-};
-
 struct MppGemmShape {
   int64_t M, N, K, batch;
-  bool trans_a, trans_b;
-  bool a_aligned, b_aligned; // the rows of A and B are 16-byte aligned
-  bool sum_batches; // addbmm: the batches' products are summed into C
+  bool trans_a, trans_b, a_aligned, b_aligned; // rows are 16-byte aligned
+  bool partials; // addbmm's summed batches or an fp32 C of narrower operands
   bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
-  bool widens; // C is fp32, wider than the operands: blocks go via partials
   c10::ScalarType dtype;
 };
 
-// A GEMM on the MPP kernels (kernels/MppGemm.h), tiled per GPU family and
-// core count.
 struct MppGemmPlan {
-  int tm, tn; // the block of C a simdgroup computes
-  int kc; // K per step
-  MppGemmSpecialization spec;
+  int64_t tm, tn, kc; // the block of C a simdgroup computes and K per step
+  std::vector<MetalFunctionConstant> constants; // in MppGemmConstant order
   MppGemmParams params; // the tiling fields; the caller fills the operands'
   std::array<int64_t, 3> grid; // threadgroups
   int64_t threads, tgmem_bytes; // per threadgroup

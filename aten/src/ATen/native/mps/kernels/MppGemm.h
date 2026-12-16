@@ -19,66 +19,42 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
-// Rows of C a threadgroup of mpp_gemm_reduce covers.
-C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4;
-// An A of at most this many rows is copied to aligned row-major storage, so
-// its simdgroups stage it.
+C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4; // per threadgroup
+// Tallest A the host copies to aligned row-major storage for staging.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinACopyRows = 32;
-// Bytes a thread of the tensor units holds side by side in a row of C (two
-// floats, four halves), which the run stores write at once.
+// Bytes of a row of C a tensor unit's thread holds, which a run store writes.
 C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
 // Operand a simdgroup loads to registers before each step.
 enum class MppGemmStage : int32_t { None, A, B };
 
-// Steps a paced simdgroup may run ahead of the slowest one.
-C10_METAL_CONSTEXPR int32_t kMppGemmPaceLead = 2;
-
 // How the simdgroups of a threadgroup keep in step.
 enum class MppGemmPace : int32_t {
   Free, // free running
-  Lead, // wait for the simdgroups kMppGemmPaceLead steps behind
+  Lead, // wait for the simdgroups kPaceLead steps behind
   Barrier, // threadgroup barrier
-};
-
-// How a finished block leaves a simdgroup's registers.
-enum class MppGemmStore : int32_t {
-  Tensor, // the cooperative tensor's own store
-  Runs, // each thread writes the contiguous runs of a row it holds
 };
 
 // Simdgroups a threadgroup holds at most: 16 (512 threads) fit every Apple
 // GPU's threadgroup; 32 exceed what Apple7 and Apple8 grant these kernels.
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSimdgroups = 16;
-// Longest K step the stepped kernels are built with.
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxStep = 256;
-// The tiles and K steps of a threadgroup reach less than this past M, N and K.
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxStep = 256; // longest K step built
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
-    2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep;
+    2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep; // bounds reach past M, N and K
 
 // Tiling knobs of operations/GemmHeuristics.cpp.
-// The smallest Ultra GPU.
-C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60;
-// Side of a tensor unit's block and MPP's shortest K step.
-C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16;
-// MPP blocks have sides of half units.
-C10_METAL_CONSTEXPR int32_t kMppGemmHalfUnit = kMppGemmUnit / 2;
-// Longest side of a simdgroup's block.
-C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit;
-// Tiles along a side of an uber tile.
-C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2;
-// Threadgroups one K is split across at most.
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8;
+C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
+C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16; // tensor unit's M, N and K
+C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
+C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2; // tiles along its side
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8; // threadgroups along K
 // K groups a tile doubles up to to hide memory latency.
 C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
-// Simdgroups of a tile that doubling stops at.
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8;
-// Steps between paces.
-C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4;
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
+C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4; // steps between paces
 // Tallest C whose row-major B tiles pace with barriers.
 C10_METAL_CONSTEXPR int32_t kMppGemmBarrierPaceMaxM = 128;
-// Shortest K step the stepped kernels are built with, which short splits take.
-C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32;
+C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32; // shortest K step built
 // Units of K from which a split takes long steps.
 C10_METAL_CONSTEXPR int32_t kMppGemmLongStepUnits = 4;
 // Most units of K a K group of a thin product steps by.
@@ -89,9 +65,8 @@ C10_METAL_CONSTEXPR int32_t kMppGemmThinRowsPerCore = 128;
 C10_METAL_CONSTEXPR int32_t kMppGemmThinLongSide = 16384;
 // Simdgroups along the long side of a shorter thin product.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinSimdgroups = 2;
-// Simdgroups per core from which a thin grid caps its K groups.
+// Simdgroups per core from and up to which a thin grid caps its K groups.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinBusySimdgroupsPerCore = 2;
-// And up to which it does.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinCappedSimdgroupsPerCore = 64;
 // Tiles along a side an Ultra keeps when it widens tiles.
 C10_METAL_CONSTEXPR int32_t kMppGemmUltraMinTiles = 64;
@@ -100,10 +75,8 @@ C10_METAL_CONSTEXPR int64_t kMppGemmUltraMaxK = 12288;
 C10_METAL_CONSTEXPR int64_t kMppGemmUltraMaxKTransA = 6000;
 // Shortest K of a threadgroup when splits fill an Ultra.
 C10_METAL_CONSTEXPR int64_t kMppGemmUltraMinK = 512;
-// Metal takes threadgroup memory in 16-byte units.
-C10_METAL_CONSTEXPR int64_t kMppGemmMinScratchFloats = 4;
-// Most planes a 2-D grid stacks along z.
-C10_METAL_CONSTEXPR int64_t kMppGemmMaxGridPlanes = 65535;
+C10_METAL_CONSTEXPR int64_t kMppGemmMinScratchFloats = 4; // 16-byte Metal unit
+C10_METAL_CONSTEXPR int64_t kMppGemmMaxGridPlanes = 65535; // max planes along z
 
 struct MppGemmParams {
   int32_t M, N, K;
@@ -138,7 +111,7 @@ enum class MppGemmConstant : uint32_t {
   pace_every, // steps between paces
   aligned, // M and N are multiples of the tile: no edge handling
   k_aligned, // aligned and every split's K is k_iters * KC * k_groups
-  store, // an MppGemmStore
+  store_runs, // each thread writes the contiguous runs of a row it holds
   count
 };
 
@@ -163,11 +136,10 @@ constant bool fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
 constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
-constant int fc_store
-    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store))]];
+constant bool fc_store_runs
+    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store_runs))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
 constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
-constant bool fc_store_runs = fc_store == int(MppGemmStore::Runs);
 
 namespace mpp_gemm {
 
@@ -178,6 +150,8 @@ constant constexpr int kTailStep = 16;
 // A K tail the stepped kernel covers in up to this many kTailStep-wide steps
 // takes them; a longer one takes a whole step.
 constant constexpr int kMaxTailSteps = 3;
+// Steps a paced simdgroup may run ahead of the slowest one.
+constant constexpr int kPaceLead = 2;
 
 using Ext = dextents<int32_t, 2>;
 using Str = metal::array<int32_t, 2>;
@@ -405,14 +379,6 @@ inline void reduce_groups(
   }
 }
 
-// Host only selects MppGemmStore::Runs when !p.partials and bias is absent or
-// unit-strided along columns, so aligned tiles compile-time dead-code eliminate
-// the fallback cooperative tensor store path.
-template <typename Blk>
-inline bool stores_runs(thread const Blk& blk) {
-  return fc_store_runs && blk.active && blk.inside();
-}
-
 template <typename T, bool BIAS, int W, typename Acc>
 inline bool store_run(
     thread Acc& acc,
@@ -609,12 +575,12 @@ inline void accumulate_edge_step(
 
 // Keeps the simdgroups of a threadgroup in step. Lead pacing is lock-free:
 // each simdgroup publishes its finished step count and periodically waits
-// until all simdgroups are within kMppGemmPaceLead steps.
+// until all simdgroups are within kPaceLead steps.
 struct Pacer {
   threadgroup atomic_int* done; // finished steps of each simdgroup
   int simdgroups;
   ushort sgid, lane;
-  bool lead_paced; // MppGemmPace::Lead with over kMppGemmPaceLead steps to run
+  bool lead_paced; // MppGemmPace::Lead with more than kPaceLead steps to run
 
   void publish(int steps) const {
     if (lead_paced && lane == 0) {
@@ -624,13 +590,13 @@ struct Pacer {
   void wait_lead(int it) const {
     if (int(lane) < simdgroups) {
       while (atomic_load_explicit(&done[lane], memory_order_relaxed) <=
-             it - kMppGemmPaceLead) {
+             it - kPaceLead) {
       }
     }
     simdgroup_barrier(mem_flags::mem_none);
   }
   void wait(int it) const {
-    if (lead_paced && it >= kMppGemmPaceLead && it % fc_pace_every == 0) {
+    if (lead_paced && it >= kPaceLead && it % fc_pace_every == 0) {
       wait_lead(it);
     } else if (
         fc_pacing == MppGemmPace::Barrier && it && it % fc_pace_every == 0) {
@@ -715,7 +681,7 @@ kernel void mpp_gemm_stepped(
       blocks * groups,
       sgid,
       lane,
-      leads && p.k_iters > kMppGemmPaceLead};
+      leads && p.k_iters > kPaceLead};
   pacer.publish(0);
   auto static_step = [&](int kk) {
     accumulate_step<KC, T>(op, acc, reg_a, reg_b, blk, whole_a, whole_b, kk);
@@ -742,8 +708,8 @@ kernel void mpp_gemm_stepped(
     reduce_groups<TM, TN>(
         acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
   }
-  // Return before constructing the T cooperative tensor when using run stores.
-  if (stores_runs(blk)) {
+  // Host-checked: no partials, bias absent or unit-strided; skips the T tensor.
+  if (fc_store_runs && blk.active && blk.inside()) {
     if (group == 0 && p.beta != 0.0f) {
       store_runs<T, true>(acc, blk, C, bias, p);
     } else if (group == 0) {
