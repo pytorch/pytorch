@@ -32,6 +32,7 @@ if not dist.is_available():
 from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
     _snapshot_fp32_precision,
+    HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
@@ -74,6 +75,17 @@ if BACKEND in _allowed_backends:
             torch.backends.cudnn.flags(enabled=True, allow_tf32=False).__enter__()
 
     TestDistBackendWithSpawn.mark_statically_skipped()
+
+    class TestDistBackendWithSpawnNccl(
+        TestDistBackend, DistributedTest._NcclDistTestBase
+    ):
+        hw_classification = HardwareClassification.CUDA
+
+        def setUp(self):
+            super().setUp()
+            self._spawn_processes()
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False).__enter__()
+
 
 else:
     print(f"Invalid backend {BACKEND}. Tests will not be run!")
