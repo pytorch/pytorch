@@ -114,6 +114,8 @@ class TestCommunicationHooks(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
+        if self.device_type == "cpu":
+            self.skipTest("requires an accelerator")
         if self.device_type != FSDP_DEVICE_TYPE:
             self.skipTest(
                 f"FSDP workers use {FSDP_DEVICE_TYPE}, requested {self.device_type}"
@@ -469,7 +471,6 @@ class TestCommunicationHooks(FSDPTestContinuous):
 instantiate_device_type_tests(
     TestCommunicationHooks,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
