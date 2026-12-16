@@ -258,12 +258,16 @@ def create_multiarch_bundle(code_objects: dict, output_bundle_path: str) -> bool
 
         return True
 
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as e:
+        log.debug("%s failed:\n%s", shlex.join(e.cmd), e.stderr)
         return False
 
 
 def compile_multiarch_bundle_from_llvm_ir(
-    llvm_ir_path: str, output_bundle_path: str, target_archs: list[str] | None = None
+    llvm_ir_path: str,
+    output_bundle_path: str,
+    target_archs: list[str] | None = None,
+    kernel_name: str | None = None,
 ) -> bool:
     """
     Complete workflow: LLVM IR → multiple code objects → bundle.
@@ -274,9 +278,14 @@ def compile_multiarch_bundle_from_llvm_ir(
         llvm_ir_path: Path to .ll file
         output_bundle_path: Where to write bundle
         target_archs: Optional list of architectures
+        kernel_name: Kernel name for messages (default: the .ll file's name)
 
     Returns:
         True if successful
+
+    Raises:
+        RuntimeError: If clang fails for every architecture; the message has
+            the first failure's command and output
     """
     if target_archs is None:
         # Get architectures from environment variable or config
@@ -286,12 +295,14 @@ def compile_multiarch_bundle_from_llvm_ir(
     code_objects = {}
     clang_errors = []
     temp_dir = os.path.dirname(output_bundle_path)
-    kernel_name = os.path.splitext(os.path.basename(llvm_ir_path))[0]
+    ir_name = os.path.splitext(os.path.basename(llvm_ir_path))[0]
+    if kernel_name is None:
+        kernel_name = ir_name
 
     for arch in target_archs:
         # Create temporary single-architecture code object
-        # Format: kernel_name_gfx90a.co, kernel_name_gfx942.co, etc.
-        co_path = os.path.join(temp_dir, f"{kernel_name}_{arch}.co")
+        # Format: ir_name_gfx90a.co, ir_name_gfx942.co, etc.
+        co_path = os.path.join(temp_dir, f"{ir_name}_{arch}.co")
 
         # Compile with clang backend: LLVM IR → GPU machine code
         try:
@@ -300,15 +311,16 @@ def compile_multiarch_bundle_from_llvm_ir(
         except subprocess.CalledProcessError as e:
             # The IR verifier repeats its message for every use: keep each line once.
             stderr = "\n".join(dict.fromkeys(e.stderr.splitlines()))
-            clang_errors.append(f"{shlex.join(e.cmd)} failed:\n{stderr}")
-            log.debug("%s", clang_errors[-1])
+            message = f"{shlex.join(e.cmd)} failed:\n{stderr}"
+            log.debug("%s", message)
+            clang_errors.append((e, message))
 
     if not code_objects:
         if clang_errors:
+            error, message = clang_errors[0]
             raise RuntimeError(
-                f"Kernel {kernel_name} could not be compiled for any target. "
-                f"{clang_errors[0]}"
-            )
+                f"Kernel {kernel_name} could not be compiled for any target. {message}"
+            ) from error
         return False
 
     # Step 2: Bundle all code objects together
