@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import itertools
+import socket
 import struct
+import threading
+import time
+import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,7 +15,12 @@ from typing import Any
 from unittest import mock
 
 import torch
-from torch.distributed._transport.ibverbs import _device, _memory, IBVerbsRemoteBuffer
+from torch.distributed._transport.ibverbs import (
+    _connection,
+    _device,
+    _memory,
+    IBVerbsRemoteBuffer,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -180,6 +189,35 @@ class _FakeIBVerbs:
 class TestIBVerbsConnection(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def _make_manager(
+        self,
+        ib: _FakeIBVerbs | None = None,
+        *,
+        host: str = "127.0.0.1",
+        timeout: float = 10.0,
+    ) -> _connection._ConnectionManager:
+        ib = _FakeIBVerbs() if ib is None else ib
+        ctx = ib.device.open()
+        pd = ctx.alloc_pd()
+        caps = _device._query_capabilities(ctx, ib.device.name, 1, None, 128)
+        access = int(
+            ib.AccessFlags.LOCAL_WRITE
+            | ib.AccessFlags.REMOTE_WRITE
+            | ib.AccessFlags.REMOTE_READ
+        )
+        mgr = _connection._ConnectionManager(
+            ib,
+            ctx,
+            pd,
+            caps,
+            engine_id=uuid.uuid4().hex,
+            host=host,
+            timeout=timeout,
+            access_flags=access,
+        )
+        self.addCleanup(mgr.close)
+        return mgr
+
     def test_device_and_gid_selection(self) -> None:
         devices = [SimpleNamespace(name="first"), SimpleNamespace(name="second")]
         with TemporaryDirectory() as directory:
@@ -321,6 +359,372 @@ class TestIBVerbsConnection(TestCase):
         reg.active = False
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
             reg.ensure_active()
+
+    def test_self_connect_multi_peer_and_max_rd_atomic(self) -> None:
+        first = self._make_manager()
+        second = self._make_manager(_FakeIBVerbs(max_qp_rd_atom=4))
+        third = self._make_manager()
+
+        url = first.bind()
+        self.assertEqual(first.bind(), url)
+        self.assertEqual(first.connect(url), 0)
+        self.assertEqual(first.connect(second.bind()), 0)
+        self.assertEqual(first.connect(third.bind()), 0)
+        self.assertTrue(first.has_peers())
+        peer_self = first.get_peer(first._engine_id)
+        peer_third = first.get_peer(third._engine_id)
+        if peer_self is None or peer_third is None:
+            raise AssertionError("expected self and third peers")
+        self.assertEqual(peer_self.qp.remote_qp_num, peer_self.qp.qp_num)
+
+        peer_second = first.get_peer(second._engine_id)
+        peer_first = second.get_peer(first._engine_id)
+        self.assertIsNotNone(peer_second)
+        self.assertIsNotNone(peer_first)
+        if peer_second is None or peer_first is None:
+            raise AssertionError("expected connected peers")
+        self.assertEqual(peer_second.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
+        self.assertEqual(peer_second.qp.rts_kwargs["max_rd_atomic"], 4)
+        self.assertEqual(peer_first.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
+
+        fourth = self._make_manager()
+        parsed = _memory._PeerUrl.deserialize(fourth.bind())
+        stale = _memory._PeerUrl(
+            engine_id="0" * 32, host=parsed.host, port=parsed.port
+        ).serialize()
+        with self.assertRaisesRegex(RuntimeError, "engine_id mismatch"):
+            first.connect(stale)
+
+    def test_simultaneous_and_mutual_connect(self) -> None:
+        for _ in range(5):
+            first = self._make_manager()
+            second = self._make_manager()
+            url_a = first.bind()
+            url_b = second.bind()
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def run_connect(
+                src: _connection._ConnectionManager, dst_url: bytes
+            ) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    self.assertEqual(src.connect(dst_url), 0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_connect, args=(first, url_b), daemon=True)
+            t2 = threading.Thread(target=run_connect, args=(second, url_a), daemon=True)
+            try:
+                t1.start()
+                t2.start()
+            finally:
+                t1.join(10)
+                t2.join(10)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+
+            peer_a = first.get_peer(second._engine_id)
+            peer_b = second.get_peer(first._engine_id)
+            if peer_a is None or peer_b is None:
+                raise AssertionError("expected mutually connected peers")
+            self.assertFalse(peer_a.qp.closed)
+            self.assertFalse(peer_b.qp.closed)
+            self.assertEqual(peer_a.qp.remote_qp_num, peer_b.qp.qp_num)
+            self.assertEqual(peer_b.qp.remote_qp_num, peer_a.qp.qp_num)
+            self.assertEqual(first.connect(url_b), 0)
+            self.assertEqual(second.connect(url_a), 0)
+
+    def test_peer_failure_and_stalled_connect_close(self) -> None:
+        first = self._make_manager()
+        second = self._make_manager()
+        self.assertEqual(first.connect(second.bind()), 0)
+        peer = first.get_peer(second._engine_id)
+        if peer is None:
+            raise AssertionError("expected peer")
+        peer.mark_failed(RuntimeError("boom"), ib=first._ib)
+        self.assertEqual(peer.qp.state, first._ib.QPState.ERR)
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            peer.check_healthy()
+
+        sock = mock.Mock()
+        with self.assertRaisesRegex(TimeoutError, "timed out"):
+            _connection._apply_socket_deadline(sock, time.monotonic() - 1.0)
+        sock.settimeout.assert_not_called()
+
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+        srv.settimeout(5.0)
+        accepted = threading.Event()
+        conns: list[socket.socket] = []
+        errs: list[BaseException | None] = []
+
+        def accept_only() -> None:
+            try:
+                conns.append(srv.accept()[0])
+                accepted.set()
+            except OSError:
+                pass
+
+        at = threading.Thread(target=accept_only, daemon=True)
+        at.start()
+        mgr = self._make_manager(timeout=10.0)
+        url = _memory._PeerUrl(
+            "deadbeef" * 4, "127.0.0.1", srv.getsockname()[1]
+        ).serialize()
+
+        def call_connect() -> None:
+            try:
+                mgr.connect(url)
+            except BaseException as exc:
+                errs.append(exc)
+            else:
+                errs.append(None)
+
+        ct = threading.Thread(target=call_connect, daemon=True)
+        ct.start()
+        try:
+            self.assertTrue(accepted.wait(timeout=5))
+            mgr.close()
+            ct.join(5)
+            self.assertFalse(ct.is_alive())
+            self.assertEqual(len(errs), 1)
+            self.assertIsInstance(errs[0], RuntimeError)
+            self.assertRegex(str(errs[0]), "closed")
+            self.assertTrue(mgr._closed)
+        finally:
+            mgr.close()
+            srv.close()
+            ct.join(5)
+            at.join(5)
+            for c in conns:
+                c.close()
+
+    def test_handshake_commit_race_and_reconnect(self) -> None:
+        orig_recv = _connection._recv_frame
+
+        def fail_once(status: str) -> Any:
+            failed = False
+
+            def wrapper(sock: socket.socket, **kwargs: Any) -> dict[str, Any]:
+                nonlocal failed
+                frame = orig_recv(sock, **kwargs)
+                if not failed and frame.get("status") == status:
+                    failed = True
+                    raise TimeoutError("handshake timed out")
+                return frame
+
+            return wrapper
+
+        # 1. If the dialer fails on "ok" before sending "ack", the inbound side
+        # never installs a peer and closes its QP cleanly.
+        first = self._make_manager()
+        second = self._make_manager()
+        url_b = second.bind()
+        with mock.patch.object(_connection, "_recv_frame", fail_once("ok")):
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                first.connect(url_b)
+
+        deadline = time.monotonic() + 5.0
+        while not (
+            len(second._pd.created_qps) == 1
+            and all(qp.closed for qp in second._pd.created_qps)
+        ):
+            if time.monotonic() >= deadline:
+                raise AssertionError("inbound QP was not closed after failed commit")
+            time.sleep(0.005)
+        self.assertIsNone(first.get_peer(second._engine_id))
+        self.assertIsNone(second.get_peer(first._engine_id))
+
+        self.assertEqual(first.connect(url_b), 0)
+        self.assertTrue(second.has_peers())
+        peer_a = first.get_peer(second._engine_id)
+        peer_b = second.get_peer(first._engine_id)
+        if peer_a is None or peer_b is None:
+            raise AssertionError("expected connected peers after retry")
+        self.assertEqual(peer_a.qp.remote_qp_num, peer_b.qp.qp_num)
+        self.assertEqual(peer_b.qp.remote_qp_num, peer_a.qp.qp_num)
+
+        # 2. If the dialer fails on "committed" (residual Two-Generals window),
+        # retry must recover via already_connected -> replace_token.
+        third = self._make_manager()
+        fourth = self._make_manager()
+        url_d = fourth.bind()
+        with mock.patch.object(_connection, "_recv_frame", fail_once("committed")):
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                third.connect(url_d)
+        stale_peer = fourth.get_peer(third._engine_id)
+        if stale_peer is None:
+            raise AssertionError("expected orphaned inbound peer after commit drop")
+        self.assertIsNone(third.get_peer(fourth._engine_id))
+
+        before_qps = len(third._pd.created_qps)
+        self.assertEqual(third.connect(url_d), 0)
+        # First attempt gets already_connected(peer_token), second replaces it.
+        self.assertEqual(len(third._pd.created_qps) - before_qps, 2)
+        self.assertTrue(third._pd.created_qps[before_qps].closed)
+        self.assertTrue(stale_peer.closed)
+        self.assertTrue(fourth.has_peers())
+        peer_c = third.get_peer(fourth._engine_id)
+        peer_d = fourth.get_peer(third._engine_id)
+        if peer_c is None or peer_d is None:
+            raise AssertionError("expected peers after stale-peer replacement")
+        self.assertIsNot(peer_d, stale_peer)
+        self.assertEqual(peer_c.qp.remote_qp_num, peer_d.qp.qp_num)
+        self.assertEqual(peer_d.qp.remote_qp_num, peer_c.qp.qp_num)
+
+        # 3. connect() must replace a failed peer cleanly (remote and self) and
+        # has_peers() must exclude failed peers.
+        peer_c.mark_failed(RuntimeError("boom"), ib=third._ib)
+        self.assertFalse(third.has_peers())
+        self.assertEqual(third.connect(url_d), 0)
+        self.assertTrue(peer_c.closed)
+        self.assertTrue(peer_d.closed)
+        self.assertTrue(third.has_peers())
+        self.assertTrue(fourth.has_peers())
+        new_c = third.get_peer(fourth._engine_id)
+        new_d = fourth.get_peer(third._engine_id)
+        if new_c is None or new_d is None:
+            raise AssertionError("expected healthy peers after reconnect")
+        self.assertFalse(new_c.failed)
+        self.assertFalse(new_d.failed)
+        self.assertEqual(new_c.qp.remote_qp_num, new_d.qp.qp_num)
+        self.assertEqual(new_d.qp.remote_qp_num, new_c.qp.qp_num)
+
+        # A stale replace_token must not tear down a newer healthy peer.
+        parsed_d = _memory._PeerUrl.deserialize(url_d)
+        with _connection._connect_tcp_socket(
+            parsed_d.host, parsed_d.port, deadline=time.monotonic() + 5.0
+        ) as probe:
+            _connection._send_frame(
+                probe,
+                {
+                    "v": 1,
+                    "engine_id": third._engine_id,
+                    "max_rd_atomic": 1,
+                    "qp": _connection.base64.b64encode(_QPInfo(999).to_bytes()).decode(
+                        "ascii"
+                    ),
+                    "replace_token": stale_peer.token,
+                },
+            )
+            probe_resp = _connection._recv_frame(probe, deadline=time.monotonic() + 5.0)
+        self.assertEqual(probe_resp.get("status"), "already_connected")
+        self.assertEqual(probe_resp.get("peer_token"), new_d.token)
+        self.assertIs(fourth.get_peer(third._engine_id), new_d)
+        self.assertFalse(new_d.closed)
+
+        self_url = third.bind()
+        self.assertEqual(third.connect(self_url), 0)
+        self_peer = third.get_peer(third._engine_id)
+        if self_peer is None:
+            raise AssertionError("expected self peer")
+        self_peer.mark_failed(RuntimeError("self boom"), ib=third._ib)
+        self.assertEqual(third.connect(self_url), 0)
+        self.assertTrue(self_peer.closed)
+        new_self = third.get_peer(third._engine_id)
+        if new_self is None or new_self.failed:
+            raise AssertionError("expected healthy self peer after reconnect")
+        self.assertEqual(new_self.qp.remote_qp_num, new_self.qp.qp_num)
+
+    def test_timeout_validation_lock_free_qp_create_and_accept_cap(self) -> None:
+        for bad_timeout in (None, -1.0, float("nan"), float("inf"), True):
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                self._make_manager(timeout=bad_timeout)  # type: ignore[arg-type]
+
+        # _create_rc_qp must run without holding manager.lock on self, outbound,
+        # and inbound paths.
+        first, second = self._make_manager(), self._make_manager()
+        url_a, url_b = first.bind(), second.bind()
+        lock_by_pd = {first._pd: first.lock, second._pd: second.lock}
+        orig_create = _connection._create_rc_qp
+        lock_free: list[bool] = []
+
+        def check_lock_free(ib: Any, ctx: Any, pd: Any, caps: Any) -> Any:
+            lock = lock_by_pd[pd]
+
+            def probe() -> None:
+                got = lock.acquire(timeout=0.5)
+                if got:
+                    lock.release()
+                lock_free.append(got)
+
+            t = threading.Thread(target=probe, daemon=True)
+            t.start()
+            t.join(5)
+            self.assertFalse(t.is_alive())
+            return orig_create(ib, ctx, pd, caps)
+
+        with mock.patch.object(_connection, "_create_rc_qp", check_lock_free):
+            self.assertEqual(first.connect(url_a), 0)
+            self.assertEqual(first.connect(url_b), 0)
+        self.assertEqual(lock_free, [True, True, True])
+
+        # Exceeding _MAX_CONCURRENT_HANDSHAKES pauses accept rather than dropping.
+        server = self._make_manager()
+        paused, release = threading.Event(), threading.Event()
+        held = False
+        real_sel = _connection.selectors.DefaultSelector
+
+        def make_selector() -> Any:
+            sel: Any = real_sel()
+            orig_select = sel.select
+
+            def tracked_select(timeout: float | None = None) -> Any:
+                if server._accept_paused:
+                    paused.set()
+                return orig_select(timeout=timeout)
+
+            sel.select = tracked_select
+            return sel
+
+        def hold_first(ib: Any, ctx: Any, pd: Any, caps: Any) -> Any:
+            nonlocal held
+            if pd is server._pd and not held:
+                held = True
+                release.wait(timeout=5)
+            return orig_create(ib, ctx, pd, caps)
+
+        peers = [self._make_manager(timeout=5.0) for _ in range(3)]
+        errors: list[BaseException] = []
+
+        def dial(peer: _connection._ConnectionManager, target_url: bytes) -> None:
+            try:
+                self.assertEqual(peer.connect(target_url), 0)
+            except BaseException as exc:
+                errors.append(exc)
+
+        started: list[threading.Thread] = []
+        patch = mock.patch.object
+        with (
+            patch(_connection, "_MAX_CONCURRENT_HANDSHAKES", 1),
+            patch(_connection.selectors, "DefaultSelector", make_selector),
+            patch(
+                server, "_wake_accept_locked", wraps=server._wake_accept_locked
+            ) as wake_spy,
+            patch(_connection, "_create_rc_qp", hold_first),
+        ):
+            url_s = server.bind()
+            try:
+                for p in peers:
+                    t = threading.Thread(target=dial, args=(p, url_s), daemon=True)
+                    t.start()
+                    started.append(t)
+                self.assertTrue(paused.wait(timeout=5))
+            finally:
+                release.set()
+                for t in started:
+                    t.join(10)
+        self.assertTrue(all(not t.is_alive() for t in started))
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(wake_spy.call_count, 1)
+        for p in peers:
+            p_peer = p.get_peer(server._engine_id)
+            s_peer = server.get_peer(p._engine_id)
+            if p_peer is None or s_peer is None:
+                raise AssertionError("expected connected peer under accept cap")
+            self.assertEqual(p_peer.qp.remote_qp_num, s_peer.qp.qp_num)
 
 
 if __name__ == "__main__":
