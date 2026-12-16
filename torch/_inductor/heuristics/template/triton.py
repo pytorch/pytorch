@@ -3729,15 +3729,9 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         template_kwargs: dict[str, Any],
         autows: bool,
     ) -> bool:
-        """Whether to schedule this autoWS config's tiles with CLC
-        (config.triton.blackwell_persistent_clc; 2-CTA configs also need
-        config.triton.blackwell_persistent_clc_two_ctas, on by default). The CLC
-        loop needs the autoWS while loop; only mm/addmm are
-        validated; a single K tile has no K loop to pipeline under it; and with
-        at most one tile per CTA (one wave) the static schedule is the same
-        schedule, since no CTA has a second tile to take over or to hold its SM
-        for, so CLC would only add its fixed cost. Sizes are judged at their
-        hints. An SM carveout keeps the static schedule, whose grid honors it."""
+        """Whether to schedule this autoWS config's tiles with CLC. Skipped for a
+        single K tile or at most one wave of tiles (judged at size hints), where
+        CLC only adds its fixed cost; only mm/addmm are validated."""
         two_ctas = template_kwargs.get("TWO_CTAS", False)
         if not (
             config.triton.blackwell_persistent_clc

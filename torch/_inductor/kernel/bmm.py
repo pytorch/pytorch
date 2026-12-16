@@ -236,14 +236,10 @@ _BMM_DOT_DECOMPOSE_DTYPES = (
 
 
 def _output_feeds_reduction(node: torch.fx.Node | None, max_depth: int = 8) -> bool:
-    """Whether node's output reaches a reduction through views and pointwise
-    ops within max_depth users. The Blackwell WS BMM template is only worth
-    offering (and compiling and benchmarking) for a bmm whose output can feed
-    a reduction epilogue: on its own it doesn't beat the other choices. This
-    is a superset of what the scheduler fuses; outside an FX lowering (node
-    None) the template is offered. An online softmax
-    (prims.prepare_softmax_online, as attention's softmax becomes) is not a
-    reduction the template epilogue hosts, so it doesn't count."""
+    """Whether node's output reaches a reduction through views and pointwise ops
+    within max_depth users; the Blackwell WS BMM template only pays off fused.
+    A superset of what the scheduler fuses; True when node is None. An online
+    softmax (prims.prepare_softmax_online) doesn't count."""
     if node is None:
         return True
     if not inductor_config.triton.template_reduction_epilogue:
