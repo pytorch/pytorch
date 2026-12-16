@@ -75,6 +75,7 @@ class ComplexTensor(Tensor):
             real = real.clone()
             imag = imag.clone()
             storage_offset = real.storage_offset()
+            strides = real.stride()
 
         neg = real.is_neg()
         conj = neg != imag.is_neg()

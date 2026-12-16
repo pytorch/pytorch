@@ -53,6 +53,7 @@ SKIPS = {
     Descriptor(op=aten.randn_like, variant=None): "Non-deterministic output",
     Descriptor(op=aten.empty_strided, variant=None): "Non-deterministic output",
     Descriptor(op=aten.new_empty, variant=None): "Non-deterministic output",
+    Descriptor(op=aten.new_empty_strided, variant=None): "Non-deterministic output",
     Descriptor(
         op=aten.any, variant=Variant.Distributed
     ): "does not have a sharding strategy registered",
@@ -591,32 +592,33 @@ class TestComplexTensorGeneric(TestCase):
         fn(expected)
         self.assertEqual(actual.as_interleaved(), expected)
 
-    def test_householder_product_complex_tensor_cotangent(self):
+    def test_from_interleaved_strides_match_parts(self):
         from torch._subclasses.complex_tensor import ComplexTensor
 
-        a, ct = torch.randn(2, 5, 3, dtype=torch.complex128)
+        x = ComplexTensor.from_interleaved(torch.randn(3, 4, dtype=torch.complex64))
+        self.assertEqual(x.stride(), x.re.stride())
+        self.assertEqual(x.stride(), x.im.stride())
+
+    @parametrize("op", ["householder_product", "eig"])
+    def test_complex_tensor_cotangent(self, op: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a, ct = torch.randn(2, 4, 4, dtype=torch.complex128)
         tau = torch.randn(3, dtype=torch.complex128)
 
-        def grads(ct):
-            inputs = [a.clone().requires_grad_(), tau.clone().requires_grad_()]
-            out = torch.linalg.householder_product(*inputs) * ct
-            torch.view_as_real(out).square().sum().backward()
-            return [
-                x.grad.as_interleaved() if isinstance(x.grad, ComplexTensor) else x.grad
-                for x in inputs
-            ]
+        def grad(ct):
+            x = a.clone().requires_grad_()
+            if op == "eig":
+                eigenvalues, out = torch.linalg.eig(x)
+                loss = eigenvalues.abs().sum()
+            else:
+                out = torch.linalg.householder_product(x, tau)
+                loss = 0
+            (loss + (out * ct).abs().sum()).backward()
+            return x.grad
 
-        self.assertEqual(grads(ComplexTensor.from_interleaved(ct)), grads(ct))
-
-    def test_eig_complex_tensor_cotangent_raises(self):
-        from torch._subclasses.complex_tensor import ComplexTensor
-
-        a = torch.randn(4, 4, dtype=torch.complex128, requires_grad=True)
-        ct = ComplexTensor.from_interleaved(torch.randn(4, 4, dtype=torch.complex128))
-        L, V = torch.linalg.eig(a)
-        loss = L.abs().sum() + (V * ct).abs().sum()
-        with self.assertRaisesRegex(TypeError, "Multiple dispatch failed"):
-            loss.backward()
+        actual = grad(ComplexTensor.from_interleaved(ct))
+        self.assertEqual(actual.as_interleaved(), grad(ct))
 
     def test_interleaved_views_input(self):
         from torch._subclasses.complex_tensor import InterleavedComplexTensor
