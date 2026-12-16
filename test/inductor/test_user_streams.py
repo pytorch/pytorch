@@ -3199,6 +3199,101 @@ class TestStreamCudagraphInteraction(InductorTestCase):
             result = compiled_fn(x, y)
         self.assertEqual(result, expected)
 
+    @unittest.skipIf(
+        torch.accelerator.device_count() < 2,
+        "requires at least 2 accelerator devices",
+    )
+    def test_explicit_current_stream_non_current_device_with_cudagraphs(self):
+        # Regression test for #209871: explicit current_stream(device) queries
+        # on a non-current device get slots beyond CURRENT_STREAM_INDEX and must
+        # also be updated to the capture stream during cudagraph warmup/capture.
+        prev_device = device_module.current_device()
+        try:
+            device_module.set_device(0)
+            side = device_module.Stream(device=1)
+            ready = device_module.Event()
+            done = device_module.Event()
+
+            def fn(x):
+                ready.record(device_module.current_stream(x.device))
+                with device_module.stream(side):
+                    ready.wait()
+                    y = x * 2
+                    done.record()
+                done.wait(device_module.current_stream(x.device))
+                return y + 1
+
+            compiled_fn = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+            with torch.inference_mode():
+                for i in range(5):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    x = torch.full((128,), float(i), device=f"{GPU_TYPE}:1")
+                    y = compiled_fn(x)
+                    self.assertEqual(y, x * 2 + 1)
+        finally:
+            device_module.set_device(prev_device)
+
+    @unittest.skipIf(
+        torch.accelerator.device_count() < 2,
+        "requires at least 2 accelerator devices",
+    )
+    def test_update_current_stream_external_object_explicit_indices(self):
+        from torch._dynamo.graph_bytecode_inputs import (
+            get_external_object_by_index,
+            reset_user_object_tracking,
+            set_current_stream_indices,
+            store_user_object_weakrefs,
+        )
+        from torch._inductor.cudagraph_trees import (
+            _update_current_stream_external_object,
+        )
+
+        stream_dev0 = device_module.current_stream(0)
+        side_dev1 = device_module.Stream(device=1)
+        stream_dev1_a = device_module.current_stream(1)
+        stream_dev1_b = device_module.current_stream(1)
+        capture_stream_dev1 = device_module.Stream(device=1)
+
+        try:
+            store_user_object_weakrefs(
+                stream_dev0, side_dev1, stream_dev1_a, stream_dev1_b
+            )
+            set_current_stream_indices(0, 2, 3)
+
+            with (
+                torch.accelerator.device_index(1),
+                device_module.stream(capture_stream_dev1),
+                _update_current_stream_external_object(),
+            ):
+                # Device-0 current stream and device-1 user side stream stay intact.
+                self.assertIs(get_external_object_by_index(0), stream_dev0)
+                self.assertIs(get_external_object_by_index(1), side_dev1)
+                # Explicit device-1 current_stream slots see the capture stream.
+                self.assertEqual(
+                    get_external_object_by_index(2).stream_id,
+                    capture_stream_dev1.stream_id,
+                )
+                self.assertEqual(
+                    get_external_object_by_index(2).device,
+                    capture_stream_dev1.device,
+                )
+                self.assertEqual(
+                    get_external_object_by_index(3).stream_id,
+                    capture_stream_dev1.stream_id,
+                )
+                self.assertEqual(
+                    get_external_object_by_index(3).device,
+                    capture_stream_dev1.device,
+                )
+
+            # Original stream refs are restored after exiting the context.
+            self.assertIs(get_external_object_by_index(0), stream_dev0)
+            self.assertIs(get_external_object_by_index(1), side_dev1)
+            self.assertIs(get_external_object_by_index(2), stream_dev1_a)
+            self.assertIs(get_external_object_by_index(3), stream_dev1_b)
+        finally:
+            reset_user_object_tracking()
+
     def test_wait_stream_fork_join_with_cudagraphs(self):
         """wait_stream fork-join pattern must work under cudagraph capture.
 

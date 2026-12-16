@@ -18,6 +18,11 @@ PyCodegen = Any
 # the trace-time objects of the trace being compiled (UserObjectRegistry.install).
 index_to_external_object_weakref: list[weakref.ReferenceType[object]] = []
 
+# Indices into index_to_external_object_weakref that hold ambient
+# current_stream queries (CURRENT_STREAM_INDEX plus any explicit
+# current_stream(device) queries for non-current devices).
+current_stream_indices: list[int] = []
+
 keep_alive: list[object] = []
 
 
@@ -49,6 +54,8 @@ class UserObjectRegistry:
         self.weakrefs: list[weakref.ReferenceType[object]] = []
         # Graph-created trace-time objects; user objects are only weakly held.
         self.keep_alive: list[object] = []
+        # Indices holding ambient current_stream queries (default and explicit device).
+        self.current_stream_indices: list[int] = []
         # True while the graph hasn't referenced the current stream registered
         # at CURRENT_STREAM_INDEX, so pre-graph bytecode can skip looking it up.
         self.current_stream_unused = False
@@ -59,16 +66,22 @@ class UserObjectRegistry:
 
     def install(self) -> None:
         index_to_external_object_weakref[:] = self.weakrefs
+        current_stream_indices[:] = self.current_stream_indices
 
     def register(
         self,
         ref: weakref.ReferenceType[object],
         construct: Callable[[PyCodegen], None],
+        *,
+        is_current_stream: bool = False,
     ) -> int:
+        idx = len(self.weakrefs)
         self.bytecode_constructors.append(construct)
         self.weakrefs.append(ref)
+        if is_current_stream:
+            self.current_stream_indices.append(idx)
         self.install()
-        return len(self.weakrefs) - 1
+        return idx
 
 
 def _active_registry() -> UserObjectRegistry | None:
@@ -108,7 +121,7 @@ def register_current_stream(stream: object, source: Source) -> None:
         else:
             cg(source)
 
-    registry.register(weakref.ref(stream), construct)
+    registry.register(weakref.ref(stream), construct, is_current_stream=True)
     registry.current_stream_unused = True
 
 
@@ -138,10 +151,16 @@ def get_external_object_by_index(index: int) -> object:
 
 def store_user_object_weakrefs(*args: object) -> None:
     index_to_external_object_weakref[:] = map(weakref.ref, args)
+    current_stream_indices[:] = [CURRENT_STREAM_INDEX] if args else []
+
+
+def set_current_stream_indices(*indices: int) -> None:
+    current_stream_indices[:] = indices
 
 
 def reset_user_object_tracking() -> None:
     index_to_external_object_weakref.clear()
+    current_stream_indices.clear()
     keep_alive.clear()
 
 
@@ -152,7 +171,10 @@ def install_captured_registry(registry: UserObjectRegistry) -> None:
 
 
 def register_graph_created_object(
-    example_value: object, construct_fn: Callable[[int, PyCodegen], None]
+    example_value: object,
+    construct_fn: Callable[[int, PyCodegen], None],
+    *,
+    is_current_stream: bool = False,
 ) -> int:
     try:
         ref = weakref.ref(example_value)
@@ -168,12 +190,18 @@ def register_graph_created_object(
         )
     registry = _require_active_registry()
     registry.keep_alive.append(example_value)
-    index = registry.register(ref, lambda cg: construct_fn(index, cg))
+    index = registry.register(
+        ref,
+        lambda cg: construct_fn(index, cg),
+        is_current_stream=is_current_stream,
+    )
     return index
 
 
 # Register a user object to be used in the graph
 def register_user_object(value: object, source: Source) -> int:
+    from .source import CurrentStreamSource
+
     try:
         ref = weakref.ref(value)
     except TypeError as e:
@@ -186,7 +214,11 @@ def register_user_object(value: object, source: Source) -> int:
             hints=[],
             from_exc=e,
         )
-    return _require_active_registry().register(ref, lambda cg: cg(source))
+    return _require_active_registry().register(
+        ref,
+        lambda cg: cg(source),
+        is_current_stream=isinstance(source, CurrentStreamSource),
+    )
 
 
 # Register a callback so invoke_leaf_function can retrieve nn.Module instances at runtime.

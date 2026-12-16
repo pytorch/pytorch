@@ -3506,6 +3506,23 @@ class OutputGraph(OutputGraphCommon):
                 cg.call_function(len(tmp_vars), False)
                 cg.pop_top()
 
+                if any(
+                    idx != torch._dynamo.graph_bytecode_inputs.CURRENT_STREAM_INDEX
+                    for idx in self.user_objects.current_stream_indices
+                ):
+                    cg.add_push_null(
+                        lambda: cg.load_import_from(
+                            torch._dynamo.graph_bytecode_inputs.__name__,
+                            "set_current_stream_indices",
+                        )
+                    )
+                    for idx in self.user_objects.current_stream_indices:
+                        cg.append_output(cg.create_load_const(idx))
+                    cg.call_function(
+                        len(self.user_objects.current_stream_indices), False
+                    )
+                    cg.pop_top()
+
             for idx, arg in enumerate(self.graphargs):
                 self.export_metadata.graph_input_idx_to_local_source[idx] = arg.source
 
