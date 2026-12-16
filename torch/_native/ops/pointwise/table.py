@@ -134,7 +134,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor",
         2,
-        Functor("_div"),
+        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
         promotion=_INT2FLOAT,
         int_via_float=True,
     ),
@@ -485,12 +485,12 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor_mode",
         2,
-        Functor("_div"),
+        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
         mode_kwarg="rounding_mode",
         mode_fns={
-            None: Functor("_div"),
-            "floor": Functor("_floor_divide_int"),
-            "trunc": Functor("_div_trunc_int"),
+            None: Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
+            "floor": Functor("_floor_divide", cpu_rhs=Functor("_floor_divide_cpu")),
+            "trunc": Functor("_div_trunc", cpu_rhs=Functor("_div_trunc_cpu")),
         },
         mode_promotion={None: _INT2FLOAT, "floor": _DEFAULT, "trunc": _DEFAULT},
         int_dtypes=_INT_DTYPES,
