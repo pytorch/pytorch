@@ -30,15 +30,14 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     Capability,
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCUDA,
     onlyOn,
     preserves_device_selection,
     requires_capabilities,
-    skipCPUIf,
     skipCUDAIf,
     skipIf,
     skipMPS,
-    skipMPSIf,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -477,8 +476,8 @@ class TestFP8TypesAccelerator(TestCase):
             amax_buffer_compiled, amax_buffer, rtol=1e-2, atol=1e-2
         )
 
-    @skipCPUIf(True, "benchmark test requires GPU")
-    @skipMPSIf(True, "benchmark test requires GPU")
+    @onlyAccelerator
+    @skipMPS
     @skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("float8_dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
     @parametrize("shape", ("4,2048,4096",))
@@ -545,7 +544,7 @@ class TestFP8TypesAccelerator(TestCase):
         )
 
     @requires_capabilities(Capability.dtype.fp8)
-    @skipMPSIf(True, "not supported on mps")
+    @skipMPS
     def test_scaled_mm_pdl_handles_none_bias(self, device):
         dtype_float8 = _fix_fp8_dtype_for_rocm(torch.float8_e4m3fn, device)
         M, K, N = 32, 64, 32
