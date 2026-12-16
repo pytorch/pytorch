@@ -8,10 +8,12 @@ from collections.abc import Callable
 from unittest import expectedFailure
 from unittest.mock import patch
 
+import sympy
+
 import torch
 from torch._dynamo.device_interface import CudaInterface
 from torch._inductor.exc import InductorError
-from torch._inductor.kernel.flex.flex_decoding import get_split_k
+from torch._inductor.kernel.flex.flex_decoding import flex_decoding_grid, get_split_k
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.nn.attention.experimental._paged_attention import PagedAttention
@@ -2565,6 +2567,23 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
         self.assertEqual(calls, [torch.device("cuda", 1)])
         self.assertEqual(split_k, 80 // (2 * 4) * 2)
+
+
+class TestFlexDecodingGrid(common_utils.TestCase):
+    # CUDA limits grid X to 2**31 - 1 and grid Y and Z to 65535.
+    def test_grid_axes_within_cuda_limits(self):
+        meta = {"BLOCK_M": 16, "SPLIT_KV": 32}
+        for seq_len_q, num_block_m in ((1, 1), (16, 4)):
+            grid = flex_decoding_grid(2048, 32, 4, seq_len_q, 128, meta)
+            self.assertEqual(grid, (num_block_m * 2048 * 32, 1, 32))
+            self.assertLessEqual(grid[0], 2**31 - 1)
+            self.assertLessEqual(max(grid[1:]), 65535)
+
+    def test_symbolic_batch_only_on_grid_x(self):
+        b = sympy.Symbol("u0", integer=True, positive=True)
+        meta = {"BLOCK_M": 16, "SPLIT_KV": 32}
+        grid = flex_decoding_grid.sympy_call(b, 32, 4, 16, 128, meta)
+        self.assertEqual(grid, (4 * 32 * b, 1, 32))
 
 
 instantiate_device_type_tests(
