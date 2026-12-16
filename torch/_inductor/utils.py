@@ -4773,6 +4773,43 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
+def _deterministic_disables_implicit_fma() -> bool:
+    from torch._inductor import config
+
+    return config.triton.deterministic_disables_implicit_fma and (
+        config.deterministic_mode_enabled() or config.batch_invariant
+    )
+
+
+def triton_fp_fusion_enabled() -> bool:
+    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+
+    Which multiply-adds Triton contracts can depend on the block size and
+    num_warps, so deterministic mode turns it off (see
+    ``config.triton.deterministic_disables_implicit_fma``): otherwise the result
+    depends on the config autotuning picks. ``config.triton.enable_fp_fusion``
+    explicitly overrides that, and ``emulate_precision_casts`` always turns it off.
+    """
+    from torch._inductor import config
+
+    if config.emulate_precision_casts:
+        return False
+    if config.triton.enable_fp_fusion is not None:
+        return config.triton.enable_fp_fusion
+    return not _deterministic_disables_implicit_fma()
+
+
+def triton_helpers_use_fma() -> bool:
+    """Whether Inductor's kernels ask the triton_helpers multiply-adds for explicit FMAs.
+
+    Exactly when ``config.triton.deterministic_disables_implicit_fma`` applies;
+    independent of contraction, since an explicit ``tl.fma`` rounds once either
+    way. Otherwise the helpers keep their plain multiply-adds and generate the same
+    code as before they had a ``USE_FMA`` flag.
+    """
+    return _deterministic_disables_implicit_fma()
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
