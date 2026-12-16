@@ -213,9 +213,17 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
             hint_enum = TileHint if kind == KernelKind.POINTWISE else ReductionHint
             hint = hint_enum[hint_name]
         device_cc = entry.get("device_cc")
-        if isinstance(device_cc, (int, str)):
+        if device_cc is not None and not (
+            isinstance(device_cc, (list, tuple))
+            and all(
+                (isinstance(cc, int) and not isinstance(cc, bool))
+                or (isinstance(cc, str) and not cc.isdigit())
+                for cc in device_cc
+            )
+        ):
             raise TypeError(
-                f"device_cc must be a list of compute capabilities, got {device_cc!r}"
+                "device_cc must be a list of DeviceProperties.cc values, e.g. [103] "
+                f'on CUDA or ["gfx950"] on ROCm, got {device_cc!r}'
             )
         rules.append(
             KernelConfigRule(
