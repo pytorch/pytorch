@@ -43,7 +43,7 @@ from labels import (
 
 
 BOT_TRIAGED = "bot-triaged"
-PT2 = "oncall: pt2"
+PT2_QUEUES = frozenset({"oncall: pt2", "oncall: export"})
 TRIAGE_REVIEW = "triage review"
 TRIAGE_BOT = "github-actions[bot]"
 LABELING_DECISIONS = {"label", "redirect_oncall", "triage_review"}
@@ -103,7 +103,9 @@ def gh_api(args: list[str], *, read: bool = False, retry: bool = True) -> str:
 
 def has_blocking_oncall(labels: set[str]) -> bool:
     """Whether labels already route the issue to a non-PT2 oncall queue."""
-    return any(label.startswith("oncall:") and label != PT2 for label in labels)
+    return any(
+        label.startswith("oncall:") and label not in PT2_QUEUES for label in labels
+    )
 
 
 def classify(labels: set[str], state: str, mutated: bool) -> str:
@@ -525,8 +527,8 @@ def plan_effects(
         )
     posted = posted or reference_posted
 
-    # PT2 and fully routed distributed issues can complete triage in this pass.
-    completing_queues = {PT2}
+    # PT2 (including export) and fully routed distributed issues can complete triage in this pass.
+    completing_queues = set(PT2_QUEUES)
     if sub_queue is not None:
         completing_queues |= {DISTRIBUTED, sub_queue}
     if (

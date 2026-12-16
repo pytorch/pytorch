@@ -278,7 +278,8 @@ class UmbrellaPlanTest(unittest.TestCase):
     def test_routed_or_nonissue_sources_are_not_mutated(self):
         for source in (
             issue(SOURCE, labels=["oncall: jit"]),
-            issue(SOURCE, labels=["oncall: pt2", "oncall: export"]),
+            issue(SOURCE, labels=["oncall: pt2", "oncall: cpu inductor"]),
+            issue(SOURCE, labels=["oncall: export", "oncall: cpu inductor"]),
             issue(SOURCE, labels=["oncall: distributed", "actionable"]),
             issue(SOURCE, state="closed"),
             issue(SOURCE, pull_request={}),
@@ -337,6 +338,8 @@ class UmbrellaPlanTest(unittest.TestCase):
             ([], ["oncall: pt2"], 1),
             (["oncall: pt2"], [], 0),
             (["oncall: pt2"], ["oncall: pt2"], 1),
+            (["oncall: export"], [], 0),
+            (["oncall: pt2", "oncall: export"], [], 1),
         ):
             with self.subTest(existing=existing, labels=labels, failures=failures):
                 proposal = plan(labels=labels)
@@ -352,8 +355,8 @@ class UmbrellaPlanTest(unittest.TestCase):
                 if failures:
                     self.assertEqual(result.comment, "")
                     self.assertEqual(result.add_labels, [])
-                if existing or labels:
-                    self.assertIn({"name": "oncall: pt2"}, api.source["labels"])
+                for label in existing + labels:
+                    self.assertIn({"name": label}, api.source["labels"])
                 self.assertEqual(
                     [args[1] for args in api.writes],
                     ["POST", "POST", "PATCH"] + ["PATCH"] * failures,

@@ -119,6 +119,8 @@ class PlanEffectsTest(unittest.TestCase):
         for labels in (
             ["module: mps", "module: performance", "module: memory format"],
             ["oncall: pt2", "module: aotdispatch"],
+            ["oncall: export"],
+            ["oncall: pt2", "oncall: export", "module: aotinductor"],
         ):
             with self.subTest(labels=labels):
                 result = effects("label", labels)
@@ -156,36 +158,60 @@ class PlanEffectsTest(unittest.TestCase):
     def test_existing_non_pt2_oncall_label_wins_over_plan(self):
         for existing in (
             {"oncall: jit"},
-            {"oncall: export"},
-            {"oncall: pt2", "oncall: export"},
+            {"oncall: cpu inductor"},
+            {"oncall: pt2", "oncall: cpu inductor"},
+            {"oncall: export", "oncall: cpu inductor"},
         ):
             with self.subTest(existing=existing):
                 result = effects("label", ["module: nn"], existing=existing)
                 self.assertFalse(result.mutates)
 
-    def test_existing_pt2_label_is_triaged_not_skipped(self):
-        for decision, labels, expected in (
+    def test_existing_pt2_or_export_label_is_triaged_not_skipped(self):
+        for existing, decision, labels, expected in (
             (
+                {"oncall: pt2"},
                 "label",
                 ["module: inductor"],
                 ["module: inductor", "triaged", "bot-triaged"],
             ),
             (
+                {"oncall: pt2"},
                 "label",
                 ["oncall: pt2", "module: inductor"],
                 ["module: inductor", "triaged", "bot-triaged"],
             ),
             (
+                {"oncall: export"},
+                "label",
+                ["module: aotinductor"],
+                ["module: aotinductor", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2", "oncall: export"},
+                "label",
+                ["module: dynamic shapes"],
+                ["module: dynamic shapes", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
                 "triage_review",
                 ["module: dynamo"],
                 ["module: dynamo", "triage review", "bot-triaged"],
             ),
             (
+                {"oncall: export"},
+                "triage_review",
+                ["module: aotinductor"],
+                ["module: aotinductor", "triage review", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
                 "redirect_oncall",
                 ["oncall: cpu inductor"],
                 ["oncall: cpu inductor", "bot-triaged"],
             ),
             (
+                {"oncall: pt2"},
                 "label",
                 ["oncall: distributed infra", "module: inductor"],
                 [
@@ -197,17 +223,26 @@ class PlanEffectsTest(unittest.TestCase):
                 ],
             ),
         ):
-            with self.subTest(decision=decision, labels=labels):
-                result = effects(decision, labels, existing={"oncall: pt2"})
+            with self.subTest(existing=existing, decision=decision, labels=labels):
+                result = effects(decision, labels, existing=existing)
                 self.assertEqual(result.add_labels, expected)
 
     def test_skip_requires_a_non_pt2_existing_oncall(self):
-        for existing in ({"oncall: jit"}, {"oncall: pt2", "oncall: export"}):
+        for existing in (
+            {"oncall: jit"},
+            {"oncall: pt2", "oncall: cpu inductor"},
+            {"oncall: export", "oncall: jit"},
+        ):
             with self.subTest(existing=existing):
                 self.assertFalse(
                     effects("skip_already_routed", existing=existing).mutates
                 )
-        for existing in (set(), {"oncall: pt2"}):
+        for existing in (
+            set(),
+            {"oncall: pt2"},
+            {"oncall: export"},
+            {"oncall: pt2", "oncall: export"},
+        ):
             with self.subTest(existing=existing):
                 skipped = effects("skip_already_routed", existing=existing)
                 self.assertEqual(skipped.add_labels, ["triage review", "bot-triaged"])
@@ -215,7 +250,12 @@ class PlanEffectsTest(unittest.TestCase):
                 self.assertEqual(skipped.comment, "")
 
     def test_unjustified_skip_reports_review(self):
-        for existing in ([], [{"name": "oncall: pt2"}]):
+        for existing in (
+            [],
+            [{"name": "oncall: pt2"}],
+            [{"name": "oncall: export"}],
+            [{"name": "oncall: pt2"}, {"name": "oncall: export"}],
+        ):
             with (
                 self.subTest(existing=existing),
                 tempfile.TemporaryDirectory() as temp,
