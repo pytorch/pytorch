@@ -35,6 +35,15 @@ class TestShardedTensorBinaryOps(ShardedTensorTestBase):
 
     seed = 42
 
+    def setUp(self):
+        # Each rank needs its own accelerator device. Keep the CPU variant in
+        # discovery and skip it before the parent setUp spawns the workers.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest(
+                "sharded tensor binary ops tests need per-rank accelerator devices"
+            )
+        super().setUp()
+
     def get_random_tensors(
         self, spec1, spec2, *sizes, pg1=None, pg2=None, seed_offset=0
     ):
@@ -166,12 +175,7 @@ class TestShardedTensorBinaryOps(ShardedTensorTestBase):
         self.assertTrue(torch.allclose(st1, st2, atol=1))
 
 
-instantiate_device_type_tests(
-    TestShardedTensorBinaryOps,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestShardedTensorBinaryOps, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
