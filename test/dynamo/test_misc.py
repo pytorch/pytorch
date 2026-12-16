@@ -2925,6 +2925,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.compile(f, backend=backend)(x)
         self.assertEqual(str(compiled_cm.exception), str(eager_cm.exception))
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("inlined", [False, True])
+    def test_check_tensor_all_in_try_block(self, inlined):
+        def check(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+
+        def f(x):
+            try:
+                if inlined:
+                    check(x)
+                else:
+                    torch._check_tensor_all(x > 0, "all must be positive")
+            except RuntimeError:
+                return x - 1
+            return x + 1
+
+        compiled = torch.compile(f, backend="eager")
+        for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
+            self.assertEqual(compiled(x), f(x))
+
     def test_check_tensor_predicate_raises_clear_error(self):
         @torch.compile(backend="eager")
         def f(x):
