@@ -602,15 +602,6 @@ def _define_native_op_once(name: str, lib_symbol: str, op_symbol: str) -> None:
     # through the opaque _native op. Reusing the overridden op's meta is safe
     # because the schema (and therefore shape rules) is cloned from it.
     orig_overload = _resolve_overload(lib_symbol, op_symbol)
-    # Preserve the original operator's handling of lazy tensor metadata.
-    for key in ("Negative", "Conjugate", "ZeroTensor"):
-        original = f"{lib_symbol}::{op_symbol}"
-        if torch._C._dispatch_has_kernel_for_dispatch_key(
-            original, key
-        ) and torch._C._dispatch_kernel_for_dispatch_key_is_fallthrough(original, key):
-            _get_def_library("_native").impl(
-                name, torch.library.fallthrough_kernel, key
-            )
     torch.library.register_fake(f"_native::{name}")(
         lambda *args, _orig_overload=orig_overload, **kwargs: _orig_overload(
             *args, **kwargs
