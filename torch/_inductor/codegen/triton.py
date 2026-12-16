@@ -121,7 +121,6 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
-    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -1662,20 +1661,13 @@ class TritonOverrides(OpOverrides):
             return TritonOverrides.inline_asm_elementwise(
                 x, asm=asm, constraints=constraints, dtype=dtype, pack=pack
             )
-        # Rounded to nearest by step's instruction, then stepped. round_toward
-        # converts back with Triton's float8 conversions, which convert several
-        # values at once.
+        # Triton's float8 conversions convert several values at once.
         V.kernel.min_elem_per_thread = max(
             V.kernel.min_elem_per_thread,
             _get_min_elements_per_thread(step.src, step.dtype),
         )
-        nearest = dataclasses.replace(step, rounding="to_nearest_even", adjusted=False)
-        expr = TritonOverrides._rounded_step(x, nearest)
-        rounded = V.kernel.cse.generate(
-            V.kernel.compute, expr, dtype=step.dtype, shape=x.shape
-        )
         saturation = ptx_cvt.saturation(step.dtype)
-        return f'triton_helpers.round_toward({x}, {rounded}, "{step.rounding}", {saturation})'
+        return f'triton_helpers.round_toward({x}, {triton_type(step.dtype)}, "{step.rounding}", {saturation})'
 
     @staticmethod
     def _shaped_constant(value, dtype, shape):
@@ -8569,7 +8561,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": triton_fp_fusion_enabled(),
+            "enable_fp_fusion": (
+                config.triton.enable_fp_fusion and not config.emulate_precision_casts
+            ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
