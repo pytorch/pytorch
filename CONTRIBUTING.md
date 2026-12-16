@@ -32,7 +32,9 @@ aspects of contributing to PyTorch.
   - [C++ Unit Testing](#c-unit-testing)
   - [Run Specific CI Jobs](#run-specific-ci-jobs)
   - [Skip CI while iterating](#skip-ci-while-iterating)
+  - [Keep PR stacks small](#keep-pr-stacks-small)
 - [Merging your Change](#merging-your-change)
+  - [Continue a GitHub-native stack after part of it lands](#continue-a-github-native-stack-after-part-of-it-lands)
 - [GreenLight](#greenlight)
 - [Writing documentation](#writing-documentation)
   - [Docstring type formatting](#docstring-type-formatting)
@@ -45,6 +47,16 @@ aspects of contributing to PyTorch.
 - [Managing multiple build trees](#managing-multiple-build-trees)
 - [C++ development tips](#c-development-tips)
   - [Build only what you need](#build-only-what-you-need)
+  - [Build environment variable reference](#build-environment-variable-reference)
+    - [How to set them](#how-to-set-them)
+    - [What the annotations mean](#what-the-annotations-mean)
+    - [Everyday knobs](#everyday-knobs)
+    - [Feature toggles](#feature-toggles)
+    - [Architecture selection](#architecture-selection)
+    - [Library and backend selection](#library-and-backend-selection)
+    - [Library location hints](#library-location-hints)
+    - [Handled outside the forwarding module](#handled-outside-the-forwarding-module)
+    - [CMake-only options](#cmake-only-options)
   - [Profile build time](#profile-build-time)
   - [Code completion and IDE support](#code-completion-and-ide-support)
   - [Make no-op build fast](#make-no-op-build-fast)
@@ -81,12 +93,13 @@ This workflow is being rolled out and not all of it is live yet, see [Current st
 Issues are a way to report feedback or make suggestions. PyTorch uses issues to track ongoing efforts and considerations for improving the codebase. Before opening an issue, please check to see if there's already an existing issue for your topic, as it may be more effective to contribute there!
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     new[New issue] --> ai(AI triage)
-    ai -- success --> triaged["Triaged<br/>#quot;triaged#quot; + #quot;module: *#quot; / #quot;oncall: *#quot; labels"]
-    ai -- "fails, or #quot;no automated triage#quot;" --> manual(Manual triage) --> triaged
+    ai -- success --> triaged["Triaged<br/>“triaged” + “module: *” / “oncall: *” labels"]
+    ai -- "fails, or “no automated triage”" --> manual(Manual triage) --> triaged
     triaged --> mtriage("Module-level triage<br/>any module maintainer")
-    mtriage --> full["Fully triaged<br/>#quot;needs reproduction#quot; / #quot;needs research#quot; /<br/>#quot;needs design#quot; / #quot;actionable#quot; / #quot;won't fix#quot;"]
+    mtriage --> full["Fully triaged<br/>“needs reproduction” / “needs research” /<br/>“needs design” / “actionable” / “won't fix”"]
     full -- "remove the label to request<br/>re-evaluation" --> triaged
     classDef state fill:#f3f4f6,stroke:#6b7280,color:#000
     classDef aiproc fill:#dbeafe,stroke:#2563eb,color:#000
@@ -123,22 +136,20 @@ Two other labels are orthogonal to the states above:
 ### PR lifecycle
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     draft[Draft PR] -- author marks ready --> ready[Ready PR]
-    ready --> ai("AI triage<br/>CODEOWNERS, #quot;module: *#quot;, linked issue")
+    ready --> ai("AI triage<br/>CODEOWNERS, “module: *”, linked issue")
     ai -- fails pre-conditions --> closed[Closed]
-    ai -- success --> triaged["Triaged PR<br/>#quot;triaged#quot;, one reviewer per module"]
-    ai -- "fails, or #quot;no automated triage#quot;" --> htriage(Manual triage) --> triaged
-    triaged --> pre(Pre-review)
-    pre -- any assigned reviewer rejects --> closed
-    pre -- needs clarification --> draft
-    pre -- every assigned reviewer accepts --> dev["In development by author<br/>#quot;in progress#quot;"]
-    dev --> auto(Automated review) -- passes --> rfr["Ready for review by maintainer<br/>#quot;ready for review#quot;"]
+    ai -- success --> triaged["Triaged PR<br/>“triaged”, one reviewer per module"]
+    ai -- "fails, or “no automated triage”" --> htriage(Manual triage) --> triaged
+    triaged --> dev["In development by author<br/>“in progress”"]
+    dev --> auto(Automated review) -- passes --> rfr["Ready for review by maintainer<br/>“ready for review”"]
     auto -- changes needed --> dev
-    dev -- "#quot;no automated review#quot;" --> rfr
+    dev -- "“no automated review”" --> rfr
     rfr --> review(Human review)
     review -- "needs significant changes,<br/>automated review enabled" --> dev
-    review -- "needs significant changes,<br/>#quot;no automated review#quot;" --> rfr
+    review -- "needs significant changes,<br/>“no automated review”" --> rfr
     review -- any reviewer accepts --> accepted[Accepted]
     ready --> gl("GreenLight<br/>merge_rules.yaml authors only") --> accepted
     accepted -- "@pytorchbot merge" --> merged[Merged]
@@ -147,7 +158,7 @@ flowchart TD
     classDef humanproc fill:#fef3c7,stroke:#d97706,color:#000
     class draft,ready,closed,triaged,dev,rfr,accepted,merged state
     class ai,auto,gl aiproc
-    class htriage,pre,review humanproc
+    class htriage,review humanproc
 ```
 
 Rectangles are states. Rounded boxes are processes that move an item between states: blue for AI-based processes and orange for human-based ones.
@@ -156,12 +167,14 @@ Rectangles are states. Rounded boxes are processes that move an item between sta
 |---|---|---|---|
 | Draft | (GitHub draft) | Author | Mark the PR as ready for review once the description and code are ready to be looked at. |
 | Ready | | Triage bot, or a maintainer if the bot fails or the PR has `no automated triage` | PRs that do not meet pre-conditions (detailed below) are closed. Otherwise one reviewer per module or team is assigned and `triaged` is added. |
-| Pre-review | `triaged` | Assigned reviewers | Every assigned reviewer must accept the pre-review, by reacting with a thumbs-up to the PR description or commenting `@pytorchbot pre-review accept`, for the PR to move to `in progress`. If any rejects it, it is closed or moved back to draft. |
-| In progress | `in progress` | Author | Iterate until the PR meets the `ready for review` criteria below. With the `no automated review` label, this step is skipped. |
+| Triaged | `triaged` | Bot | The bot adds `in progress`, even if the PR is already approved. This starts the automated review, unless the PR has `no automated review`. |
+| In progress | `in progress` | Author | Iterate until the PR meets the `ready for review` criteria below. With the `no automated review` label, this step is skipped. Adding that label also withdraws the automated review's change requests. |
 | Ready for review | `ready for review` | Assigned reviewers | An assigned reviewer does the full review. If significant changes are needed, they request changes and the PR goes back to `in progress`, unless it has `no automated review`. Opted-out PRs stay `ready for review` while the author addresses the feedback. |
 | Accepted | (approved review) | Author | Fix all CI failures and comment `@pytorchbot merge`. |
 
 The `in progress` and `ready for review` labels are managed by bots: authors should not add them by hand.
+
+The labels are the source of truth for where your PR is in the process. For what to do next, check the first pytorchbot comment, which displays status, CI results, doc previews, among other fun details.
 
 **When does my PR become `ready for review`?** The bot replaces `in progress` with `ready for review` once all of the following hold:
 
@@ -171,7 +184,11 @@ The `in progress` and `ready for review` labels are managed by bots: authors sho
 
 If a maintainer requests changes and your PR returns to `in progress`, please address their feedback before the PR returns to maintainer review. A fresh automated review checks that the feedback has been addressed, and the PR must meet all of the readiness criteria above again. The earlier passing review cannot move the PR back to `ready for review`. If you address comments without pushing, comment `@pytorchbot review` to run the automated review again.
 
-With the `no automated review` label, your PR skips these checks and moves directly to `ready for review`. A maintainer requesting changes does not move it back to `in progress`; you still need to address the maintainer's feedback until the PR is accepted.
+With the `no automated review` label, your PR skips these checks and moves directly to `ready for review`. Adding the label withdraws any change requests from the automated review; a maintainer still needs to approve the PR. A maintainer requesting changes does not move it back to `in progress`; you still need to address the maintainer's feedback until the PR is accepted.
+
+**Address the automated review first**: maintainers are not expected to start reviewing your PR until it is `ready for review`. Put in the time to address the automated review's feedback before then.
+
+**Passing the automated review does not guarantee your PR lands**: a reviewer can still reject a PR that is moving in the wrong direction, for example because it needs a design discussion first or does not solve an important problem. If a PR requires a longer discussion, that discussion should happen on the associated issue before the PR is opened.
 
 **Pre-conditions**:
 
@@ -180,24 +197,6 @@ With the `no automated review` label, your PR skips these checks and moves direc
 - the author names the maintainer who pre-approved the change (see the "Supported by" line of the [PR template](.github/PULL_REQUEST_TEMPLATE.md))
 
 The PR must follow the [AI policy](AI_POLICY.md).
-
-**Pre-review** is a quick review of the direction of the PR, to ensure it is worth the author's time to get it through automated review and finalize it.
-It is the author's responsibility to give the reviewers all the information they'd need to make a quick (<1m) decision for faster turnaround.
-It is always ok for a reviewer to reject a PR at pre-review, including on the basis that the description is not clear enough and the assessment would be too time consuming.
-If the PR requires a longer discussion, that discussion should happen on the associated issue before the PR is opened.
-
-To assess a PR:
-
-- Is the PR description clear, concise and reflective of the change?
-- Is this PR solving a problem that is important?
-- Is the approach of the PR clear and in line with the discussion on the issue and the PR description?
-- Is this PR modular and simple enough to review, or does it need a design discussion first?
-
-Based on that:
-
-- If a design discussion is needed: the PR is closed and the discussion moves to the issue.
-- If the description lacks the justification needed for a quick decision: the PR is closed or moved back to draft.
-- If only a minor clarification is needed: the PR is moved back to draft.
 
 **GreenLight**: PRs from authors listed in [`.github/merge_rules.yaml`](.github/merge_rules.yaml) can also be approved directly by [GreenLight](#greenlight).
 
@@ -214,7 +213,7 @@ This workflow is being rolled out. The following parts are still in progress:
 |---|---|
 | The `no automated triage` label on issues | The label exists, but the issue triage bot does not act on it yet. |
 | Requesting re-evaluation of an issue by removing its label. This needs `@pytorchbot` to support removing labels: today `@pytorchbot label` can only add labels and there is no command to remove one. | Comment on the issue with the new information and mention the maintainer who applied the label. |
-| PR triage: a bot assigns one reviewer per module and adds `triaged` | The bot only triages PRs labeled `open source` and only assigns reviewers for a few modules. Other reviewers are requested through [CODEOWNERS](CODEOWNERS) and manual reviewer assignment. |
+| PR triage: a bot assigns one reviewer per module and adds `triaged` | The bot requests every codepath owner from [OWNERSHIP.yaml](OWNERSHIP.yaml) and assigns semantic reviewers for only a few modules. Other reviewers are requested manually. |
 
 ### Why was my issue or PR closed?
 
@@ -297,7 +296,7 @@ Follow the instructions for [installing PyTorch from source](https://github.com/
   4. The main step within `python -m pip install -e . -v --no-build-isolation` is the CMake build in the
     `build` directory (`ninja` by default). If you want to experiment with some environment variables, you
     can pass them into the command (see
-    [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake) for the environment variables the build forwards):
+    [Build environment variable reference](#build-environment-variable-reference) for the environment variables the build forwards):
       ```bash
       ENV_KEY1=ENV_VAL1[, ENV_KEY2=ENV_VAL2]* python -m pip install --no-build-isolation -v -e .
       ```
@@ -361,6 +360,9 @@ To install the nightly binaries built with ROCm, you can pass in the flag `--roc
 ./tools/nightly.py checkout -b my-nightly-branch --rocm
 source venv/bin/activate  # or `. .\venv\Scripts\activate` on Windows
 ```
+
+Pass `--rocm preview` to opt into the moving ROCm preview channel. Bare
+`--rocm` continues to select the latest supported numeric ROCm version.
 
 You can also use this tool to pull the nightly commits into the current branch:
 
@@ -656,6 +658,17 @@ preserve it, so you do not need to repeat the prefix on each update.
 there too if you use that option. This is separate from GitHub's `[no ci]`
 commit-message directive, which applies only to the commit that contains it.
 
+### Keep PR stacks small
+
+Stacks of pull requests must have fewer than 10 PRs. Every PR in a stack runs
+CI on each push, so large stacks use up shared CI resources. Land the bottom of
+a stack before adding more on top, and use
+[`[no-ci]`](#skip-ci-while-iterating) on PRs that don't need CI yet.
+
+For `ghstack` stacks, the automated review requests changes on a PR that is
+10th or higher from the bottom, and CI fails on a PR with 10 or more PRs below
+it unless the PR has the `ciflow/trunk` label.
+
 ## Merging your Change
 The labels described in the [PR lifecycle](#pr-lifecycle) and the pytorchbot comment on your PR represent the status of your PR, including what the next step is and who is expected to take it.
 
@@ -667,11 +680,30 @@ Once your PR is approved and CI is green, you can merge it in by entering a comm
 
 The bot also handles GitHub-native stacks of PRs based on `main`. `@pytorchbot merge` on a PR of such a stack lands it and every open PR below it, one commit per PR, and closes them; the stack itself is kept. `@pytorchbot revert` on a landed PR also reverts the PRs of its stack that landed above it, reopens them, and merges `main` into their branches when needed so that each shows only its own changes again. `@pytorchbot rebase` merges `main` or `viable/strict` into the branches of the commented PR and the PRs below it, without force-pushing them. A merge or rebase is refused if a ghstack PR is below the commented PR in its stack.
 
+A merge of a stacked PR, ghstack or GitHub-native, holds every PR it lands to the same checks as the commented PR: it waits for their checks, ciflow runs included, and a failure on any of them stops the merge unless Dr. CI classifies it as unrelated to that PR. `@pytorchbot merge -i` ignores the failures already present on any of them when the merge starts.
+
+### Continue a GitHub-native stack after part of it lands
+
+The bot lands a PR by pushing its commit to `main` and closing the PR, so GitHub shows the PR as closed, not merged. The landed PRs stay at the bottom of the GitHub stack, and keeping them there matters: when a PR above them lands, its commit lists them as stack dependencies, and that link is what makes `@pytorchbot revert` on a landed PR also revert the PRs that landed on top of it.
+
+[`gh stack`](https://github.com/github/gh-stack) skips only branches whose PR GitHub marks as merged, so it treats the landed branches as active branches with no PR: `gh stack submit` opens new PRs for them, `gh stack rebase`, `sync` and `push` rebase and force-push them, and `gh stack unstack` takes them out of the GitHub stack. Do not run `gh stack` on a stack until all of it has landed. Keep the rest of it up to date with plain git instead: give the topmost landed branch the exact content of `main` with a merge commit, then merge each branch into the one above it, bottom to top. For a stack `A <- B <- C` whose bottom PR `A` has landed:
+
+```bash
+git fetch origin
+git checkout A && git merge --ff-only origin/A
+git merge --ff-only "$(git commit-tree -p HEAD -p origin/main -m 'Merge main into A' 'origin/main^{tree}')"
+git push origin A
+git checkout B && git merge --ff-only origin/B && git merge A && git push origin B
+git checkout C && git merge --ff-only origin/C && git merge B && git push origin C
+```
+
+A plain `git merge origin/main` is not enough for `A`: `main` holds `A`'s changes as a different commit, so later `main` changes to those lines conflict, and a file `A` added that `main` later deleted would stay on `A` and reach the PRs above. Every push is a fast-forward, and each open PR still shows only its own changes. You only need this to pick up a newer `main` or to resolve conflicts with it; `@pytorchbot rebase -b main` on the top PR does the same update on GitHub. New work goes the same way: commit on its branch, merge it into the branches above, and `git push`. Never add commits other than merges of `main` to a landed branch: the bot refuses to land the PRs above a closed PR whose branch has commits that never landed.
+
 ## GreenLight
 
 GreenLight is an automated reviewer for pull requests. It is separate from the automated review in the [PR lifecycle](#pr-lifecycle): it only applies to authors listed in [`.github/merge_rules.yaml`](.github/merge_rules.yaml), and can approve their PRs without a human review.
 
-A PR is eligible when one rule in `merge_rules.yaml` names you and covers every file the PR changes. A scan picks up your eligible open PRs every few minutes; one that becomes eligible while it is open may need a new push first. GreenLight reads the changes and decides whether they are safe to land as-is; when they are, it approves the PR, and that approval alone satisfies a merge rule. The criteria it applies are in [its review skill](https://github.com/pytorch/test-infra/tree/main/.claude/skills/greenlight-review).
+A PR is eligible when one rule in `merge_rules.yaml` names you and covers every file the PR changes. A scan picks up your eligible open PRs every few minutes; one that becomes eligible while it is open may need a new push first. GreenLight reads the changes and decides whether they are safe to land as-is; when they are, it approves the PR, and that approval alone satisfies a merge rule. The criteria it applies are in [its review policy](.github/greenlight/SKILL.md).
 
 The Dr. CI comment on your PR (the pytorchbot comment) shows whether the PR is eligible, when GreenLight's review starts, and whether the result is `PR approved to be merged without human review` or `PR requires human review`. An approval appears on the PR as a review from `pytorchgreenlight[bot]`.
 
@@ -933,35 +965,13 @@ only interested in a specific component.
   rebuild only that test binary (without rerunning cmake). (Replace `ninja` with
   `make` if you don't have ninja installed).
 
-On the initial build, you can also speed things up by disabling the features you don't need. Common ones to know about are
-
-- `DEBUG=1` will enable debug builds (this should rarely be used) (-g -O0)
-- `REL_WITH_DEB_INFO=1` will enable debug symbols with optimizations (-g -O3)
-- `USE_DISTRIBUTED=0` will disable distributed (c10d, gloo, mpi, etc.) build.
-- `USE_MKLDNN=0` will disable using MKL-DNN.
-- `USE_CUDA=0` will disable compiling CUDA.
-- `BUILD_TEST=0` will disable building C++ test binaries.
-- `USE_FBGEMM=0` will disable using FBGEMM (quantized 8-bit server operators).
-- `USE_NNPACK=0` will disable compiling with NNPACK.
-- `USE_XNNPACK=0` will disable compiling with XNNPACK.
-- `USE_FLASH_ATTENTION=0` and `USE_MEM_EFF_ATTENTION=0` will disable compiling flash attention and memory efficient kernels respectively.
-- `BUILD_LAZY_TS_BACKEND=0` will disable the lazy TorchScript backend (Lazy Tensor Core).
-- `USE_PYTORCH_QNNPACK=0` will disable PyTorch's internal QNNPACK quantized kernels.
-- `USE_CPU_VECTORIZATION=0` will disable building vectorized CPU kernel variants (AVX2, AVX512, VSX, ZVECTOR, SVE). Only the scalar DEFAULT kernels are built. Fine for correctness/dispatch work; not for CPU benchmarking.
-- `USE_COLORIZE_OUTPUT=1` will colorize compiler output for easier reading.
-- `TORCH_NATIVE_AOT=0` will disable the native-AOT stage-2 step (exporting the DSL kernels and embedding them into `libtorch_cuda`; see `tools/native_aot/build_stage2.py`, whose module docstring lists these in the order they are checked). Stage 2 already skips itself when the platform is not Linux, when the built torch does not import or was built without CUDA, when no toolchain targets this backend, when CUDA is older than 13 or cannot be determined, when the interpreter has no published DSL wheel and none is installed, when `BUILD_SHARED_LIBS=OFF` leaves a static `torch_cuda` that cannot take the version script, when nothing declares kernels, and when no op declares a target compatible with a supported arch -- note that with `TORCH_CUDA_ARCH_LIST` unset it exports for whatever GPU is present, so a GPU compatible with a declared target does not hit that last one. Once it decides it *will* export, a missing DSL wheel is a hard error rather than a skip, so this is the switch to use when you want a build without the DSL toolchain installed.
-
-  Native-AOT export for supported Hopper and Blackwell targets requires Triton at
-  build time alongside CuTeDSL. Install the pinned Triton wheel with
-  `bash scripts/install_triton_wheel.sh`. Embedded Triton kernels do not require
-  the Triton Python package at runtime.
-
-The full list of build environment variables, what each one does, and how it reaches CMake is
-documented at the top of [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake).
+On the initial build, you can also speed things up by disabling the features you don't need.
+See [Build environment variable reference](#build-environment-variable-reference) below for the
+full set of toggles and what each one does.
 
 For example, a good default for the most minimal build is to add to your bashrc is:
 ```bash
-alias BUILD_CONFIG='CMAKE_GENERATOR=Ninja USE_DISTRIBUTED=0 USE_FLASH_ATTENTION=0 USE_MEM_EFF_ATTENTION=0 USE_MKLDNN=0 USE_CUDA=0 BUILD_TEST=0 USE_FBGEMM=0 USE_NNPACK=0 USE_XNNPACK=0 BUILD_LAZY_TS_BACKEND=0 USE_PYTORCH_QNNPACK=0 USE_CPU_VECTORIZATION=0 USE_COLORIZE_OUTPUT=1'
+alias BUILD_CONFIG='CMAKE_GENERATOR=Ninja USE_DISTRIBUTED=0 USE_FLASH_ATTENTION=0 USE_MEM_EFF_ATTENTION=0 USE_MKLDNN=0 USE_CUDA=0 BUILD_TEST=0 USE_FBGEMM=0 USE_XNNPACK=0 BUILD_LAZY_TS_BACKEND=0 USE_PYTORCH_QNNPACK=0 USE_CPU_VECTORIZATION=0 USE_COLORIZE_OUTPUT=1'
 ```
 
 You can then re-enable features selectively
@@ -976,10 +986,219 @@ BUILD_CONFIG USE_CUDA=1 pip install --no-build-isolation -v -e .
 BUILD_CONFIG USE_CUDA=1 USE_DISTRIBUTED=1 pip install --no-build-isolation -v -e .
 ```
 
-For subsequent builds (i.e., when `build/CMakeCache.txt` exists), the build
-options passed for the first time will persist; please run `ccmake build/`, run
-`cmake-gui build/`, or directly edit `build/CMakeCache.txt` to adapt build
-options.
+Build options persist in `build/CMakeCache.txt` between builds, with a wrinkle depending on how
+each one reaches CMake; see
+[How to set them](#how-to-set-them) below.
+
+### Build environment variable reference
+
+Build configuration is set through environment variables, which
+[`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake) forwards into the CMake cache.
+An environment variable reaches CMake, as a cache variable of the same name, if it
+
+- starts with `BUILD_`, `USE_`, or `CMAKE_`,
+- ends with `EXITCODE` or `EXITCODE__TRYRUN_OUTPUT`, or
+- appears in the `_ENV_ALIASES` or `_ENV_PASSTHROUGH` lists in that module.
+
+Anything else is not forwarded; set it as a CMake option with `-D` / `cmake.define` instead.
+
+#### How to set them
+
+Everything in this reference except the [CMake-only options](#cmake-only-options) is set as an
+environment variable on the build command:
+
+```bash
+USE_CUDA=0 BUILD_TEST=0 python -m pip install --no-build-isolation -v -e .
+```
+
+A forwarded variable overrides the cache on every configure, whichever of the three ways it is
+matched by. Environment variables win over `-C` flags (`-D` / `cmake.define`), `-C` flags win
+over `pyproject.toml`, and all three win over what `build/CMakeCache.txt` remembers from the last
+configure. To change one setting for a single command, put the variable in front of the command.
+
+A variable that is no longer in the environment keeps the value the cache remembers, so dropping
+it from the command line does not reset it. To change a cached option without setting its
+variable, run `ccmake build/` or `cmake-gui build/`, or edit `build/CMakeCache.txt` directly. To
+discard the cache and configure from scratch, like `cmake --fresh`, pass `-C cmake.fresh=true`:
+
+```bash
+python -m pip install --no-build-isolation -v -e . -C cmake.fresh=true
+```
+
+An alias applies only when its canonical name is not in the environment itself, and where several
+aliases name the same variable, the first one listed in `_ENV_ALIASES` wins. Variables a CMake
+module reads directly are read fresh on every configure, at the location noted in their entry.
+
+#### What the annotations mean
+
+Entries below note how each variable reaches CMake, which is what to check when one appears not
+to take effect:
+
+- **forwarded by prefix** -- matches the prefix rule above; set as a cache variable of the same
+  name, overriding the cache
+- **passthrough** -- does not match the prefix rule, but is listed in `_ENV_PASSTHROUGH` and
+  forwarded under the same name, overriding the cache
+- **alias** -- forwarded under a *different* CMake name, from `_ENV_ALIASES`, overriding the
+  cache unless the canonical name is set as well
+- **read from the environment** -- not forwarded at all; the named CMake module reads `$ENV{...}`
+  itself
+- **CMake-native**, or handled via `pyproject.toml` -- consumed by CMake or scikit-build-core
+  directly, not by the forwarding module
+
+#### Everyday knobs
+
+- `DEBUG=1` -- build with `-O0 -g`; mapped to the CMake build type by
+  `[[tool.scikit-build.overrides]]` in `pyproject.toml`
+- `REL_WITH_DEB_INFO=1` -- optimized build with `-g`, same mechanism as `DEBUG`
+- `MAX_JOBS` -- compile parallelism; aliased to `CMAKE_BUILD_PARALLEL_LEVEL` by
+  `[tool.scikit-build.env]` in `pyproject.toml`
+- `FLASH_ATTENTION_MAX_JOBS` -- max concurrent FlashAttention CUDA compilations; unset by
+  default, set by CUDA CI based on runner memory
+- `TORCH_HIP_OFFLOAD_JOBS` -- device offloading threads per HIP compilation (default 1); each
+  compile may use up to that many threads and more memory, so `MAX_JOBS` may need lowering.
+  `jobserver` uses a make-style jobserver from the environment; plain Ninja provides none and
+  falls back to one job
+- `CC` / `CXX` / `CFLAGS` -- compiler and flags; read by CMake / scikit-build-core directly
+  (`CFLAGS` also applies to C++ unless `CXXFLAGS` is set)
+- `TORCH_CUDA_ARCH_LIST` -- CUDA arches to build for, e.g. `"8.0;9.0"`
+- `USE_COLORIZE_OUTPUT=1` -- colorize compiler output for easier reading
+- `CMAKE_GENERATOR=Ninja` -- select the build generator; ninja is the default when
+  available. This replaces the old `USE_NINJA` toggle
+
+#### Feature toggles
+
+Forwarded by prefix (`USE_*` / `BUILD_*`):
+
+- `USE_CUDA=0` -- disables the CUDA build
+- `USE_CUDNN=0` -- disables the cuDNN build
+- `USE_CUSPARSELT=0` -- disables the cuSPARSELt build
+- `USE_CUDSS=0` -- disables the cuDSS build
+- `USE_CUFILE=0` -- disables the cuFile build
+- `USE_FBGEMM=0` -- disables the FBGEMM build (quantized 8-bit server operators)
+- `USE_MSLK=0` -- disables the MSLK build
+- `USE_KINETO=0` -- disables libkineto profiling
+- `USE_NUMPY=0` -- disables the NumPy build
+- `USE_ITT=0` -- disables Intel(R) VTune ITT functionality
+- `USE_XNNPACK=0` -- disables the XNNPACK build
+- `USE_PYTORCH_QNNPACK=0` -- disables PyTorch's internal QNNPACK quantized kernels
+- `USE_DISTRIBUTED=0` -- disables the distributed (c10d, gloo, mpi, etc.) build
+- `USE_TENSORPIPE=0` -- disables the Tensorpipe backend
+- `USE_GLOO=0` -- disables the gloo backend
+- `USE_MPI=0` -- disables the MPI backend
+- `USE_SYSTEM_NCCL=0` -- use the submoduled nccl instead of system nccl
+- `USE_OPENMP=0` -- disables OpenMP parallelization
+- `USE_MKLDNN=0` -- disables MKLDNN
+- `USE_MKLDNN_ACL` -- enables the Compute Library backend for MKLDNN on Arm (`USE_MKLDNN` must
+  be explicitly enabled)
+- `USE_STATIC_MKL` -- prefer to link MKL statically (Unix only)
+- `USE_FLASH_ATTENTION=0` -- disables flash attention for scaled dot product attention
+- `USE_MEM_EFF_ATTENTION=0` -- disables memory efficient attention for scaled dot product
+  attention
+- `USE_CPU_VECTORIZATION=0` -- disables vectorized CPU kernel variants (AVX2, AVX512, VSX,
+  ZVECTOR, SVE); only the scalar DEFAULT kernels are built. Fine for correctness/dispatch work,
+  not for CPU benchmarking
+- `USE_ROCM_KERNEL_ASSERT=1` -- enables kernel assert on ROCm
+- `USE_ROCM_CK_GEMM=1` -- builds the CK GEMM backend on ROCm
+- `USE_ROCM_CK_SDPA=1` -- builds the CK SDPA backend on ROCm
+- `USE_ROCM_CK_SDPA_GFX11=1` -- enables CK SDPA for targeted gfx11 architectures
+- `USE_ROCM_CK_SDPA_GFX12=1` -- enables CK SDPA for targeted gfx12 architectures
+- `USE_LAYERNORM_FAST_RECIPROCAL` -- fast reciprocals for layer norm (default on)
+- `USE_MIMALLOC` -- static-link mimalloc into c10 (default: Windows/AArch64)
+- `USE_CUSTOM_DEBINFO="a.cpp;b.cpp"` -- build debug info only for the listed files
+- `USE_SYSTEM_LIBS` -- use system-provided third-party libraries; expands to the individual
+  `USE_SYSTEM_*` toggles in CMake
+- `BUILD_TEST=0` -- disables the test build
+- `BUILD_BINARY` -- enables the extra `binaries/` build
+- `BUILD_LAZY_TS_BACKEND=0` -- disables the lazy TorchScript backend (Lazy Tensor Core)
+- `BUILD_LIBTORCH_WHL` -- builds `libtorch.so` and deps as a wheel
+- `BUILD_PYTHON_ONLY` -- builds the Python wheel against a separate `libtorch.so`
+
+#### Architecture selection
+
+Forwarded by prefix or read from the environment:
+
+- `TORCH_CUDA_ARCH_LIST` -- CUDA arches to build for, e.g. `"6.0;7.0"` (passthrough)
+- `TORCH_XPU_ARCH_LIST` -- XPU arches, e.g. `"ats-m150,lnl-m"` (passthrough)
+- `PYTORCH_ROCM_ARCH` -- AMD GPU targets, e.g. `"gfx900;gfx906"` (read from the environment in
+  `cmake/public/utils.cmake`)
+- `TORCH_CK_GEMM_ARCH_LIST` -- AMD GPU archs Composable Kernel GEMM is built and enabled for,
+  e.g. `"gfx90a;gfx942;gfx950"` (passthrough)
+
+#### Library and backend selection
+
+Passthrough or read from the environment:
+
+- `BLAS` -- `MKL`, `Eigen`, `ATLAS`, `FlexiBLAS`, or `OpenBLAS`; fails the build if the requested
+  BLAS is not found (passthrough)
+- `MKL_THREADING` -- MKL threading mode: `SEQ`, `TBB`, or `OMP` (default)
+- `MKLDNN_CPU_RUNTIME` -- MKL-DNN threading mode: `TBB` or `OMP` (default)
+- `ATEN_THREADING` -- `OMP` or `NATIVE` intra-/inter-op parallel backend
+- `ONNX_NAMESPACE` -- namespace for the ONNX built here
+- `ATEN_AVX512_256=TRUE` -- let ATen AVX2 kernels use 32 ymm registers (read from the environment
+  in `cmake/Codegen.cmake`)
+
+#### Library location hints
+
+Passthrough, alias, read from the environment, or CMake-native:
+
+- `CUDA_HOME` (Linux/macOS) / `CUDA_PATH` (Windows) -- CUDA install location
+- `CUDAHOSTCXX` -- host compiler for nvcc (alias)
+- `CUDA_NVCC_EXECUTABLE` -- nvcc to use (passthrough; CI points this at a cache)
+- `CUDNN_LIBRARY` / `CUDNN_INCLUDE_DIR` / `CUDNN_LIB_DIR` -- cuDNN location (`CUDNN_LIB_DIR` is
+  an alias for `CUDNN_LIBRARY`)
+- `MIOPEN_PATH` -- MIOpen install root (read from the environment in `LoadHIP.cmake`). Note that
+  the old `MIOPEN_LIB_DIR` / `MIOPEN_INCLUDE_DIR` / `MIOPEN_LIBRARY` environment variables are no
+  longer used
+- `NCCL_ROOT` / `NCCL_LIB_DIR` / `NCCL_INCLUDE_DIR` -- nccl location (read from the environment in
+  `cmake/Modules/FindNCCL.cmake`)
+- `ACL_ROOT_DIR` -- Arm Compute Library location (read from the environment in
+  `cmake/Modules/FindACL.cmake`)
+- `LIBRARY_PATH` / `LD_LIBRARY_PATH` -- searched for libraries (compiler/linker native)
+- `CAFFE2_CUSTOM_PROTOC_EXECUTABLE` -- host protoc to use instead of the one built from
+  `third_party/protobuf` (passthrough). Required when cross-compiling, where the built protoc
+  targets an architecture the build host cannot execute (see `cmake/ProtoBuf.cmake`)
+
+#### Handled outside the forwarding module
+
+See also the everyday knobs above, which are all handled via `pyproject.toml` or natively.
+
+- `TORCH_NATIVE_AOT=0` -- disables the native-AOT stage-2 step, which exports the DSL kernels and
+  embeds them into `libtorch_cuda`. Not forwarded: `tools/native_aot/build_stage2.py` and the
+  generated `build/native_aot/native_aot.cmake` both read the environment directly.
+
+  Stage 2 already skips itself if any of the following holds (the module docstring of
+  `tools/native_aot/build_stage2.py` lists them in the order they are checked):
+
+  - the platform is not Linux
+  - the built torch does not import or was built without CUDA
+  - no toolchain targets this backend
+  - CUDA is older than 13 or cannot be determined
+  - the interpreter has no published DSL wheel and none is installed
+  - `BUILD_SHARED_LIBS=OFF` leaves a static `torch_cuda` that cannot take the version script
+  - nothing declares kernels
+  - no op declares a target compatible with a supported arch. With `TORCH_CUDA_ARCH_LIST` unset
+    it exports for whatever GPU is present, so a GPU compatible with a declared target does not
+    hit this one
+
+  Once it decides it *will* export, a missing DSL wheel is a hard error rather than a skip, so
+  this is the switch to use when you want a build without the DSL toolchain installed.
+
+  Native-AOT export for supported Hopper and Blackwell targets requires Triton at
+  build time alongside CuTeDSL. Install the pinned Triton wheel with
+  `bash scripts/install_triton_wheel.sh`. Embedded Triton kernels do not require
+  the Triton Python package at runtime.
+- `PYTORCH_BUILD_VERSION` / `PYTORCH_BUILD_NUMBER` -- wheel version; consumed by the version
+  metadata provider (`tools/metadata`)
+
+#### CMake-only options
+
+These are CMake options, set with `-D` / `cmake.define`, not environment variables.
+
+- `DEBUG_CUDA` -- when compiling `DEBUG`, also build CUDA kernels with debug flags (may OOM
+  nvcc). This was always a CMake option; the `setup.py` comment that listed it as an environment
+  variable was inaccurate -- it was never forwarded
+- `CUDA_DEVICE_DEBUG` -- build CUDA device code with `-g -G` (read in `cmake/public/cuda.cmake`;
+  no effect on MSVC)
 
 ### Profile build time
 

@@ -19,8 +19,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable
-from typing import Any, Generic, NoReturn, TYPE_CHECKING, TypeVar
-from typing_extensions import Self
+from typing import Any, Generic, NoReturn, Self, TYPE_CHECKING, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -187,7 +186,10 @@ class DataLoader(Generic[_T_co]):
             from workers. Should always be non-negative. (default: ``0``)
         worker_init_fn (Callable, optional): If not ``None``, this will be called on each
             worker subprocess with the worker id (an int in ``[0, num_workers - 1]``) as
-            input, after seeding and before data loading. (default: ``None``)
+            input, after seeding and before data loading. On Unix, when the iterator
+            shuts down its workers, a worker that has not exited gets ``SIGTERM``, and
+            gets ``SIGKILL`` if it is still alive a few seconds later. A ``SIGTERM``
+            handler installed here should therefore exit quickly. (default: ``None``)
         multiprocessing_context (str or multiprocessing.context.BaseContext, optional): If
             ``None``, the default
             `multiprocessing context <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>`_ # noqa: D401
@@ -1081,6 +1083,9 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     #          ii.  Put `None` in each worker's `index_queue`.
     #          iii. Join the workers.
     #          iv.  Call `.cancel_join_thread()` on each worker's `index_queue`.
+    #          v.   Terminate any worker that is still alive, and kill it if it
+    #               survives `terminate()` (e.g., `worker_init_fn` replaced its
+    #               SIGTERM handler).
     #
     #        NOTE: (c) is better placed after (b) because it may leave corrupted
     #              data in `worker_result_queue`, which `pin_memory_thread`
@@ -1676,9 +1681,16 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                         # Existing mechanisms try to make the workers exit
                         # peacefully, but in case that we unfortunately reach
                         # here, which we shouldn't, (e.g., pytorch/pytorch#39570),
-                        # we kill the worker.
+                        # we terminate the worker, and kill it if needed.
                         w.terminate()
                         w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
+                        if w.is_alive():
+                            # SIGTERM can be caught or ignored, e.g., by a handler
+                            # installed in `worker_init_fn`. A worker left alive
+                            # here blocks interpreter exit, where multiprocessing
+                            # joins it without a timeout.
+                            w.kill()
+                            w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
 
     @staticmethod
     def _clean_up_persistent_workers_atexit() -> None:

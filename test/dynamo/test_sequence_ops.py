@@ -3,7 +3,6 @@
 """Tests for sequence protocol operations (sq_*) in PyTorch Dynamo."""
 
 import collections
-import sys
 
 import torch
 import torch._dynamo.test_case
@@ -80,6 +79,40 @@ class IndexLike:
 
     def __index__(self):
         return self.value
+
+
+class LengthHintRecorder:
+    """Iterable that logs __iter__/__length_hint__/__next__ calls; hint_exc is raised by __length_hint__."""
+
+    def __init__(self, items, hint_exc=None):
+        self.items = list(items)
+        self.hint_exc = hint_exc
+        self.events = []
+
+    def __iter__(self):
+        self.events.append("iter")
+        self.it = iter(self.items)
+        return self
+
+    def __next__(self):
+        self.events.append("next")
+        return next(self.it)
+
+    def __length_hint__(self):
+        self.events.append("hint")
+        if self.hint_exc is not None:
+            raise self.hint_exc
+        return len(self.items)
+
+
+class DictIterOverride(dict):
+    def __iter__(self):
+        return iter(["z"])
+
+
+class SetIterOverride(set):
+    def __iter__(self):
+        return iter([42])
 
 
 class TestSqConcat(torch._dynamo.test_case.TestCase):
@@ -487,6 +520,73 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         with self.assertRaises(TypeError):
             x.__init__(5)
         self.assertEqual(x, [])
+
+    # --- list.extend asks a generic iterable for a length hint (PyObject_LengthHint) ---
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_order(self):
+        # list_extend_iter_lock_held: GetIter, then LengthHint, then iterate.
+        r = LengthHintRecorder([1, 2])
+        x = [0]
+        x.extend(r)
+        self.assertEqual(x, [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "hint", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_error_propagates(self):
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        x = [0]
+        with self.assertRaises(RuntimeError):
+            x.extend(r)
+        self.assertEqual(x, [0])
+        self.assertEqual(r.events, ["iter", "hint"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_type_error_ignored(self):
+        # PyObject_LengthHint swallows a TypeError and uses the default.
+        r = LengthHintRecorder([1, 2], hint_exc=TypeError("ignored"))
+        self.assertEqual(list(r), [1, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_skips_length_hint(self):
+        # deque_extend never calls PyObject_LengthHint.
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        d = collections.deque([0])
+        d.extend(r)
+        self.assertEqual(list(d), [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_deque_extend_trims_per_item(self):
+        # deque_append_lock_held trims to maxlen after every item, so the
+        # iterable sees a deque that never grows past maxlen.
+        d = collections.deque([0, 1], maxlen=2)
+        seen = []
+
+        def gen():
+            for i in range(2, 5):
+                seen.append(len(d))
+                yield i
+
+        d.extend(gen())
+        self.assertEqual(list(d), [3, 4])
+        self.assertEqual(seen, [2, 2, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_self(self):
+        d = collections.deque([1, 2])
+        d.extend(d)
+        self.assertEqual(list(d), [1, 2, 1, 2])
+        d += d
+        self.assertEqual(len(d), 8)
+
+    @make_dynamo_test
+    def test_list_extend_dict_set_subclass_uses_iter(self):
+        # Only exact dicts and sets skip __iter__ in list_extend.
+        x = [0]
+        x.extend(DictIterOverride(a=1))
+        self.assertEqual(x, [0, "z"])
+        self.assertEqual(list(SetIterOverride({1})), [42])
 
     # --- deque re-init (deque.__init__) ---
 
@@ -1122,10 +1222,7 @@ class TestSqAssItem(torch._dynamo.test_case.TestCase):
         class L(list):
             pass
 
-        if sys.version_info >= (3, 11):
-            with self.assertRaises(TypeError):
-                L([1, 2], newarg=3)
-        else:
+        with self.assertRaises(TypeError):
             L([1, 2], newarg=3)
 
     # -- mutation visibility --
@@ -1625,6 +1722,109 @@ class TestRangeIndex(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 3)
 
 
+@instantiate_parametrized_tests
+class TestRangeCount(torch._dynamo.test_case.TestCase):
+    @parametrize("backend", ["eager", "aot_eager"])
+    @parametrize("value", [True, 1.0, 1 + 0j, 2.5])
+    def test_numeric_equality(self, backend, value):
+        def fn(x):
+            return x + range(3).count(value)
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend=backend, fullgraph=True)(x), fn(x))
+
+    @parametrize("bounds", [(0, 5, 1), (5, 0, -2), (0, 0, 1)])
+    def test_custom_equality_counts_all_matches(self, bounds):
+        class Match:
+            def __init__(self):
+                self.seen = []
+
+            def __eq__(self, other):
+                self.seen.append(other)
+                return other % 2 == 1
+
+        def fn(x):
+            needle = Match()
+            return x + range(*bounds).count(needle), needle.seen
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_int_subclass_uses_overridden_equality(self):
+        class Match(int):
+            def __eq__(self, other):
+                return other % 2 == 1
+
+        def fn(x):
+            return x + range(5).count(Match(99))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_int_subclass_uses_inherited_equality(self):
+        class IntSubclass(int):
+            pass
+
+        def fn(x):
+            return x + range(3).count(IntSubclass(1))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_symbolic_integer_needle(self):
+        def fn(x):
+            return x + range(10).count(x.shape[0])
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for size in (3, 12):
+            x = torch.zeros(size)
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_comparison_exception_propagates(self):
+        seen = []
+
+        class Match:
+            def __eq__(self, other):
+                seen.append(other)
+                if other == 2:
+                    raise RuntimeError("comparison failed")
+                return False
+
+        def fn():
+            try:
+                range(5).count(Match())
+            except RuntimeError:
+                return seen
+            return None
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(), [0, 1, 2]
+        )
+
+    def test_changed_bounds_and_search_value(self):
+        class EqualTo:
+            def __init__(self, target):
+                self.target = target
+
+            def __eq__(self, other):
+                return other == self.target
+
+        def fn(x, values, needle):
+            return x + values.count(needle)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        x = torch.zeros(3)
+        needle = EqualTo(3)
+        self.assertEqual(compiled(x, range(5), needle), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+        needle.target = 9
+        self.assertEqual(compiled(x, range(5), needle), x)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(compiled(x, range(10, 0, -1), needle), x + 1)
+        self.assertEqual(counter.frame_count, 3)
+
+
 class TestRangeIteratorSetstate(torch._dynamo.test_case.TestCase):
     # range_iterator.__setstate__(k) sets the iterator index, clamped to
     # [0, len], mirroring CPython rangeiter_setstate.
@@ -1759,6 +1959,17 @@ class TestRangeContains(torch._dynamo.test_case.TestCase):
             )
 
         self.assertEqual(fn(), (True, True, True, True, True, False, False))
+
+    def test_symbolic_integer_needle(self):
+        def fn(x):
+            return x + (x.shape[0] in range(10))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        for size in (3, 12):
+            x = torch.zeros(size)
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_negative_step_and_strided(self):
         @torch.compile(backend="eager", fullgraph=True)

@@ -13,6 +13,7 @@
 #include "GenericTraceActivity.h"
 #include "ITraceActivity.h"
 #include "MetadataFieldCatalog.h"
+#include "RocmStreamQueue.h"
 #include "RocprofLogger.h"
 #include "ThreadUtil.h"
 
@@ -37,7 +38,7 @@ template <class T>
 struct RocprofActivity : public ITraceActivity {
   explicit RocprofActivity(const T* activity, const ITraceActivity* linked)
       : activity_(*activity), linked_(linked) {}
-  // Our stored timestamps (from rocprof and generated) are in CLOCK_MONOTONIC
+  // Our stored timestamps (from rocprof and generated) are in the SDK clock
   // domain (in ns). Convert the timestamps.
   int64_t timestamp() const override {
     return activity_.begin;
@@ -86,16 +87,15 @@ struct GpuActivity : public RocprofActivity<rocprofAsyncRow> {
       const rocprofAsyncRow* activity,
       const ITraceActivity* linked)
       : RocprofActivity(activity, linked) {
-    switch (activity_.domain) {
-      case ROCPROFILER_BUFFER_TRACING_MEMORY_COPY:
-        type_ = ActivityType::GPU_MEMCPY;
-        break;
-      case ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH:
-      default:
-        type_ = ActivityType::CONCURRENT_KERNEL;
-        break;
-    }
+    type_ = detail::asyncActivityType(activity_);
   }
+  // A dispatch retyped as a memcpy reports the copy direction strings.
+  uint32_t memcpyKindDomain() const {
+    return activity_.internalApi == RocLogger::RuntimeInternalMemcpy
+        ? static_cast<uint32_t>(ROCPROFILER_BUFFER_TRACING_MEMORY_COPY)
+        : activity_.domain;
+  }
+
   int64_t correlationId() const override {
     return activity_.id;
   }

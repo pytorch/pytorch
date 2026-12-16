@@ -168,12 +168,12 @@ def broadcast(self: torch.Tensor, src: int, group: RANK_TYPES, tag: str = ""):
 
 
 def reduce(
-    self: torch.Tensor,
+    tensor: torch.Tensor,
+    /,
     dst: int,
     reduceOp: str | dist.ReduceOp,
     group: RANK_TYPES,
-    tag: str = "",
-):
+) -> torch.Tensor:
     """
     Reduces the tensor data across all processes onto ``dst``.
 
@@ -182,20 +182,22 @@ def reduce(
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        dst (int): Destination rank within the group
-        reduceOp (str or ReduceOp): The reduction operation
-        group (ProcessGroup or List[int]): The process group to work on.
-        tag (str, optional): A unique identifier for the collective. Default: empty string
+        tensor (Tensor): Input tensor.
+        dst (int): Destination rank within the group (group-local rank).
+        reduceOp (str or ReduceOp): The reduction operation.
+        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
+            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
+            ``(DeviceMesh, dim)``, or group name.
     """
-    group = _resolve_group(group, tag)
+    group = _resolve_group(group)
     reduce_op = reduceOp.lower() if isinstance(reduceOp, str) else reduceOp
-    tensor = torch.ops._c10d_functional.reduce(
-        self, dst, reduce_op, _group_or_group_name(group)
+    out = torch.ops._c10d_functional.reduce(
+        tensor, dst, reduce_op, _group_or_group_name(group)
     )
-    return _maybe_wrap_tensor(tensor)
+    return _maybe_wrap_tensor(out)
 
 
-def gather(self: torch.Tensor, dst: int, group: RANK_TYPES, tag: str = ""):
+def gather_single(tensor: torch.Tensor, /, dst: int, group: RANK_TYPES) -> torch.Tensor:
     """
     Gathers tensors from all processes onto ``dst``, concatenated along dim 0.
 
@@ -204,31 +206,38 @@ def gather(self: torch.Tensor, dst: int, group: RANK_TYPES, tag: str = ""):
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        dst (int): Destination rank within the group
-        group (ProcessGroup or List[int]): The process group to work on.
-        tag (str, optional): A unique identifier for the collective. Default: empty string
+        tensor (Tensor): Input tensor.
+        dst (int): Destination rank within the group (group-local rank).
+        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
+            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
+            ``(DeviceMesh, dim)``, or group name.
     """
-    group = _resolve_group(group, tag)
-    tensor = torch.ops._c10d_functional.gather(self, dst, _group_or_group_name(group))
-    return _maybe_wrap_tensor(tensor)
+    group = _resolve_group(group)
+    out = torch.ops._c10d_functional.gather(tensor, dst, _group_or_group_name(group))
+    return _maybe_wrap_tensor(out)
 
 
-def scatter(self: torch.Tensor, src: int, group: RANK_TYPES, tag: str = ""):
+def scatter_single(
+    tensor: torch.Tensor, /, src: int, group: RANK_TYPES
+) -> torch.Tensor:
     """
     Splits the tensor on ``src`` along dim 0 and sends one chunk to each process.
 
-    Every rank must pass a tensor of the same shape; its data is ignored on ranks other than ``src``.
+    Every rank must pass a tensor of the same shape, whose dim 0 is divisible by the
+    group size; its data is ignored on ranks other than ``src``.
 
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        src (int): Source rank within the group
-        group (ProcessGroup or List[int]): The process group to work on.
-        tag (str, optional): A unique identifier for the collective. Default: empty string
+        tensor (Tensor): Input tensor to scatter on ``src``.
+        src (int): Source rank within the group (group-local rank).
+        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
+            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
+            ``(DeviceMesh, dim)``, or group name.
     """
-    group = _resolve_group(group, tag)
-    tensor = torch.ops._c10d_functional.scatter(self, src, _group_or_group_name(group))
-    return _maybe_wrap_tensor(tensor)
+    group = _resolve_group(group)
+    out = torch.ops._c10d_functional.scatter(tensor, src, _group_or_group_name(group))
+    return _maybe_wrap_tensor(out)
 
 
 def all_reduce(
@@ -795,17 +804,49 @@ def _is_min_max(op: str | ReduceOp):
     return op in (ReduceOp.MIN, ReduceOp.MAX)
 
 
+def _is_product(op: str | ReduceOp):
+    op = _reduce_op_type(op)
+    if isinstance(op, str):
+        return op == "product"
+    return op == ReduceOp.PRODUCT
+
+
 def _is_reduceop_supported(op: str | ReduceOp):
     op = _reduce_op_type(op)
     if isinstance(op, str):
-        return op in ("sum", "avg", "premul_sum", "max", "min")
+        return op in ("sum", "avg", "premul_sum", "max", "min", "product")
     return op in (
         ReduceOp.SUM,
         ReduceOp.AVG,
         ReduceOp.PREMUL_SUM,
         ReduceOp.MIN,
         ReduceOp.MAX,
+        ReduceOp.PRODUCT,
     )
+
+
+def _product_backward(grads, fwd_inputs, group_name, config):
+    """Scale summed grads by the product of the other ranks' inputs.
+
+    One product all_reduce gives the product of the nonzero inputs and
+    2**zero_count. With no zeros the other ranks' product is that product /
+    input, which like torch.prod backward can overflow or underflow. With a
+    zero it is the nonzero product on the only zero's rank, else 0.
+    """
+    is_zero = [fwd_input == 0 for fwd_input in fwd_inputs]
+    nonzero = [torch.where(z, 1, x) for z, x in zip(is_zero, fwd_inputs)]
+    zero_pow = [torch.where(z, 2, 1).to(x.dtype) for z, x in zip(is_zero, fwd_inputs)]
+    reduced = wait_tensors(
+        torch.ops._c10d_functional.all_reduce_coalesced(
+            nonzero + zero_pow, "product", group_name, config=config
+        )
+    )
+    n = len(fwd_inputs)
+    others = [
+        torch.where(z, torch.where(p == 2, prod, 0), torch.where(p == 1, prod / x, 0))
+        for z, prod, p, x in zip(is_zero, reduced[:n], reduced[n:], fwd_inputs)
+    ]
+    return [g * other for g, other in zip(grads, others)]
 
 
 def _min_max_extremum_mask(fwd_input: torch.Tensor, fwd_output: torch.Tensor):
@@ -832,9 +873,11 @@ def all_reduce_backward(ctx, grad_output: torch.Tensor):
     reduce_op = ctx.reduce_op
     if not _is_reduceop_supported(reduce_op):
         raise RuntimeError(
-            f"all_reduce backward only supports `sum`, `premul_sum`, `avg`, `max`, `min` reductions, got '{reduce_op}'"
+            f"all_reduce backward only supports `sum`, `premul_sum`, `avg`, `max`, `min`, `product` reductions, got '{reduce_op}'"
         )
-    grad_reduce_op = "sum" if _is_min_max(reduce_op) else reduce_op
+    grad_reduce_op = (
+        "sum" if _is_min_max(reduce_op) or _is_product(reduce_op) else reduce_op
+    )
     output = torch.ops._c10d_functional.all_reduce(
         grad_output.contiguous(),
         grad_reduce_op,
@@ -863,6 +906,10 @@ def all_reduce_backward(ctx, grad_output: torch.Tensor):
         )
         scaled = (output / tie_count).to(output.dtype)
         output = torch.ops.aten.where.ScalarOther(mask, scaled, 0)
+    if _is_product(reduce_op):
+        (output,) = _product_backward(
+            [output], [ctx.saved_tensors[0]], group_name, ctx.config
+        )
     return (output,) + (None,) * (ctx.num_inputs - 1)
 
 
@@ -881,6 +928,8 @@ def all_reduce_setup_context(ctx, inputs, output):
     ctx.reduce_op = reduce_op.lower() if isinstance(reduce_op, str) else reduce_op
     if _is_min_max(ctx.reduce_op):
         ctx.save_for_backward(input, output)
+    elif _is_product(ctx.reduce_op):
+        ctx.save_for_backward(input)
 
 
 torch.library.register_autograd(
@@ -962,19 +1011,23 @@ def reduce_scatter_tensor_backward(ctx, grad_output: torch.Tensor):
     reduce_op = ctx.reduce_op
 
     # Lazy validation: check reduce_op only when backward is called
-    if reduce_op != "sum":
+    if reduce_op not in ("sum", "avg"):
         raise RuntimeError(
-            f"reduce_scatter_tensor backward only supports 'sum' reduction, got '{reduce_op}'"
+            f"reduce_scatter_tensor backward only supports 'sum' and 'avg' reductions, got '{reduce_op}'"
         )
 
     # Backward is all_gather
-    output = torch.ops._c10d_functional.all_gather_into_tensor(
-        grad_output.contiguous(),
-        group_size,
-        group_name,
-        config=ctx.config,
+    output = wait_tensor(
+        torch.ops._c10d_functional.all_gather_into_tensor(
+            grad_output.contiguous(),
+            group_size,
+            group_name,
+            config=ctx.config,
+        )
     )
-    return (wait_tensor(output),) + (None,) * (ctx.num_inputs - 1)
+    if reduce_op == "avg":
+        output = output / group_size
+    return (output,) + (None,) * (ctx.num_inputs - 1)
 
 
 def reduce_scatter_tensor_setup_context(ctx, inputs, output):
@@ -1173,9 +1226,11 @@ def all_reduce_coalesced_backward(ctx, grad_outputs: list[torch.Tensor]):
     reduce_op = ctx.reduce_op
     if not _is_reduceop_supported(reduce_op):
         raise RuntimeError(
-            f"all_reduce_coalesced backward only supports `sum`, `premul_sum`, `avg`, `max`, `min` reductions, got '{reduce_op}'"
+            f"all_reduce_coalesced backward only supports `sum`, `premul_sum`, `avg`, `max`, `min`, `product` reductions, got '{reduce_op}'"
         )
-    grad_reduce_op = "sum" if _is_min_max(reduce_op) else reduce_op
+    grad_reduce_op = (
+        "sum" if _is_min_max(reduce_op) or _is_product(reduce_op) else reduce_op
+    )
     grad_inputs = torch.ops._c10d_functional.all_reduce_coalesced(
         [grad_output.contiguous() for grad_output in grad_outputs],
         grad_reduce_op,
@@ -1211,6 +1266,10 @@ def all_reduce_coalesced_backward(ctx, grad_outputs: list[torch.Tensor]):
             torch.ops.aten.where.ScalarOther(mask, (g / count).to(g.dtype), 0)
             for g, mask, count in zip(grad_inputs, masks, tie_counts)
         ]
+    if _is_product(reduce_op):
+        grad_inputs = _product_backward(
+            grad_inputs, list(ctx.saved_tensors), group_name, ctx.config
+        )
     return (grad_inputs,) + (None,) * (ctx.num_inputs - 1)
 
 
@@ -1230,6 +1289,8 @@ def all_reduce_coalesced_setup_context(ctx, inputs, output):
     ctx.reduce_op = reduce_op.lower() if isinstance(reduce_op, str) else reduce_op
     if _is_min_max(ctx.reduce_op):
         ctx.save_for_backward(*tensor_list, *output)
+    elif _is_product(ctx.reduce_op):
+        ctx.save_for_backward(*tensor_list)
 
 
 torch.library.register_autograd(
@@ -1311,19 +1372,23 @@ def reduce_scatter_tensor_coalesced_backward(ctx, grad_outputs: list[torch.Tenso
     reduce_op = ctx.reduce_op
 
     # Lazy validation: check reduce_op only when backward is called
-    if reduce_op != "sum":
+    if reduce_op not in ("sum", "avg"):
         raise RuntimeError(
-            f"reduce_scatter_tensor_coalesced backward only supports 'sum' reduction, got '{reduce_op}'"
+            f"reduce_scatter_tensor_coalesced backward only supports 'sum' and 'avg' reductions, got '{reduce_op}'"
         )
 
     # Backward does all_gather on list of gradients
-    grad_inputs = torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
-        [grad_output.contiguous() for grad_output in grad_outputs],
-        group_size,
-        group_name,
-        config=ctx.config,
+    grad_inputs = wait_tensors(
+        torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
+            [grad_output.contiguous() for grad_output in grad_outputs],
+            group_size,
+            group_name,
+            config=ctx.config,
+        )
     )
-    return (wait_tensors(grad_inputs),) + (None,) * (ctx.num_inputs - 1)
+    if reduce_op == "avg":
+        grad_inputs = [g / group_size for g in grad_inputs]
+    return (grad_inputs,) + (None,) * (ctx.num_inputs - 1)
 
 
 def reduce_scatter_tensor_coalesced_setup_context(ctx, inputs, output):

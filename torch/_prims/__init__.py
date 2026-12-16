@@ -1356,7 +1356,6 @@ def _broadcast_in_dim_meta(
             original_idx = original_idx + 1
         else:
             if guard_or_true(shape[idx] != 1):
-                # consistent with previous use of guard_size_oblivious
                 new_strides.append(0)
             elif original_idx == a.ndim:
                 new_strides.append(1)
@@ -2282,7 +2281,7 @@ resize = _make_prim(
 )
 
 
-def _reduction_meta(inp, dims, *, output_dtype=None):
+def _reduction_meta(inp, dims, *, output_dtype=None, reduce_all_if_empty=True):
     """
     Meta function for single output reduction operations
     Stride logic is incorrect
@@ -2291,6 +2290,8 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
         raise AssertionError(f"inp must be TensorLike, got {type(inp)}")  # mypy
     if output_dtype is None:
         output_dtype = inp.dtype
+    if dims is None or (not dims and reduce_all_if_empty):
+        dims = list(range(inp.ndim))
     output_shape = utils.compute_reduction_output_shape(inp.shape, dims)
     return TensorMeta(
         shape=output_shape,
@@ -2300,7 +2301,7 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
     )
 
 
-def _var_reduction_meta(inp, dims, correction):
+def _var_reduction_meta(inp, dims, correction=None):
     if utils.is_complex_dtype(inp.dtype):
         output_dtype = utils.corresponding_real_dtype(inp.dtype)
     else:
@@ -2333,11 +2334,11 @@ _var_doc = """
     """
 
 
-def _make_reduction_prim(name: str, impl_aten, doc):
+def _make_reduction_prim(name: str, impl_aten, doc, *, reduce_all_if_empty=True):
     """Creates a reduction prim."""
     return _make_prim(
         schema=f"{name}(Tensor inp, int[]? dims, *, ScalarType? output_dtype=None) -> Tensor",
-        meta=_reduction_meta,
+        meta=partial(_reduction_meta, reduce_all_if_empty=reduce_all_if_empty),
         impl_aten=impl_aten,
         return_type=RETURN_TYPE.NEW,
         doc=doc,
@@ -2375,6 +2376,7 @@ xor_sum = _make_reduction_prim(
     name="xor_sum",
     impl_aten=_xor_sum_aten,
     doc=_xor_sum_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2400,6 +2402,7 @@ prod = _make_reduction_prim(
     name="prod",
     impl_aten=_prod_aten,
     doc=_prod_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2856,6 +2859,11 @@ def _uniform_meta(
     stride: ShapeType,
     generator: torch.Generator | None = None,
 ) -> TensorLikeType:
+    torch._check_not_implemented(
+        dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        or dtype.is_complex,
+        lambda: f'"check_uniform_bounds" not implemented for {dtype}',
+    )
     return TensorMeta(shape=shape, strides=stride, dtype=dtype, device=device)
 
 

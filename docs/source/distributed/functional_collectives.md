@@ -6,11 +6,6 @@
 
 Functional collectives take the group as an argument. Under `torch.compile` they are traced into the graph so the compiler can reorder and overlap communication.
 
-```{eval-rst}
-.. note::
-    The :mod:`torch.distributed.nn.functional` module is deprecated in favor of this module.
-```
-
 ```python
 import torch.distributed as dist
 import torch.distributed.functional_collectives as funcol
@@ -50,6 +45,18 @@ gathered = funcol.all_gather_single(tensor, gather_dim=0, group=mesh)
 
 ```{eval-rst}
 .. autofunction:: broadcast
+```
+
+```{eval-rst}
+.. autofunction:: reduce
+```
+
+```{eval-rst}
+.. autofunction:: gather_single
+```
+
+```{eval-rst}
+.. autofunction:: scatter_single
 ```
 
 ```{eval-rst}
