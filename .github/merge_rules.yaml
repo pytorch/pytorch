@@ -88,7 +88,6 @@
   - .ci/docker/manywheel/**
   - .ci/flash-attention/**
   - .ci/libtorch/**
-  - .ci/magma/**
   - .ci/pytorch/binary_*
   - .ci/pytorch/check_binary.sh
   - .ci/pytorch/check_wheel_soabi.py
@@ -108,7 +107,6 @@
   - .github/workflows/_build-triton-wheel-linux.yml
   - .github/workflows/_upload-triton-wheel.yml
   - .github/workflows/build-almalinux-images.yml
-  - .github/workflows/build-magma-*
   - .github/workflows/build-manywheel-images*
   - .github/workflows/build-triton-wheel.yml
   - .github/workflows/create_release.yml
@@ -187,6 +185,21 @@
   - EasyCLA
   - Lint
   - pull
+
+- name: GreenLight config and policy
+  patterns:
+  - .github/greenlight/**
+  approved_by:
+  - jeanschmidt
+  - ezyang
+  - drisspg
+  - albanD
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+  - greenlight-config-check / get-label-type
+  - greenlight-config-check / check
 
 - name: OSS CI / Runners
   patterns:
@@ -270,6 +283,7 @@
   - .ci/**
   - scripts/**
   - tools/**
+  - '-.github/greenlight/**'
   approved_by:
   - alband
   - huydhn
@@ -430,17 +444,110 @@
   - Lint
   - pull
 
+- name: CUDA
+  patterns:
+  - '**cuda**'
+  - '**CUDA**'
+  - '**Cuda**'
+  - '**cudnn**'
+  - '**CUDNN**'
+  - '**cusparselt**'
+  - '**nvrtc**'
+  - '**NVRTC**'
+  - '**nvtx**'
+  - '**NVTX**'
+  - '**cupti**'
+  - '**Cupti**'
+  - '**cutlass**'
+  - '**cutedsl**'
+  - '**jiterator**'
+  - aten/**.cu
+  - aten/src/ATen/AccumulateType.*
+  - aten/src/ATen/BlasBackend.h
+  - aten/src/ATen/Context.*
+  - aten/src/ATen/Dispatch*
+  - aten/src/ATen/OpMathType.h
+  - aten/src/ATen/TensorIterator*
+  - aten/src/ATen/core/CachingHostAllocator.*
+  - aten/src/ATen/native/ConvUtils.h
+  - aten/src/ATen/native/Convolution.cpp
+  - aten/src/ATen/native/DispatchStub.*
+  - aten/src/ATen/native/GroupedMMUtils.h
+  - aten/src/ATen/native/ScaledBlas*
+  - aten/src/ATen/native/TensorAdvancedIndexing*
+  - aten/src/ATen/native/TensorIterator*
+  - aten/src/ATen/native/native_functions.yaml
+  - aten/src/ATen/native/tags.yaml
+  - aten/src/ATen/native/transformers/attention.cpp
+  - aten/src/ATen/templates/**
+  - benchmarks/operator_benchmark/pt/**
+  - build_variables.bzl
+  - c10/core/Allocator*
+  - c10/core/CachingDeviceAllocator.*
+  - c10/util/**
+  - caffe2/CMakeLists.txt
+  - cmake/**
+  - CMakeLists.txt
+  - docs/**
+  - test/**
+  - torch/**.cu
+  - torch/**cuspy**
+  - torch/_C/__init__.pyi.in
+  - torch/__init__.py
+  - torch/_dynamo/trace_rules.py
+  - torch/_meta_registrations.py
+  - torch/_native/ops/norm/rmsnorm_*
+  - torch/csrc/Event.*
+  - torch/csrc/Module.cpp
+  - torch/csrc/StorageMethods.*
+  - torch/csrc/StorageSharing.*
+  - torch/csrc/Stream.*
+  - torch/csrc/distributed/c10d/**ProcessGroupNCCL*
+  - torch/nn/functional.py*
+  - torch/testing/**
+  - torch/utils/cpp_extension.py
+  - '-.agents/**'
+  - '-.ci/**'
+  - '-.devcontainer/**'
+  - '-.github/**'
+  - '-third_party/**'
+  - '-tools/autograd/**'
+  approved_by:
+  - galv
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+
 - name: MPS
   patterns:
   - test/**
+  - torch/mps/**
+  - torch/backends/mps/**
+  - torch/csrc/mps/**
+  - torch/csrc/api/include/torch/mps.h
+  - torch/csrc/api/src/mps.cpp
   - torch/_inductor/codegen/mps.py
+  - torch/_inductor/codegen/mps_device_op_overrides.py
+  - torch/_inductor/codegen/cpp_wrapper_mps.py
+  - torch/_inductor/codegen/metal_flex_attention_template.py
+  - torch/_inductor/kernel/flex/flex_mps.py
   - torch/csrc/inductor/aoti_torch/generated/c_shim_mps.h
+  - torch/csrc/inductor/aoti_torch/shim_mps.*
+  - torch/csrc/inductor/aoti_torch/c/shim_mps.h
+  - torch/csrc/inductor/aoti_runner/model_container_runner_mps.*
+  - torch/csrc/inductor/aoti_include/mps.h
+  - torch/csrc/inductor/cpp_wrapper/mps.h
+  - torch/csrc/inductor/cpp_wrapper/device_internal/mps.h
   - torch/testing/_internal/common_*.py
   - torch/testing/_internal/opinfo/**
   - aten/src/ATen/native/native_functions.yaml
   - aten/src/ATen/mps/**
   - aten/src/ATen/native/mps/**
+  - aten/src/ATen/native/sparse/mps/**
+  - aten/src/ATen/test/mps_test_*
   - c10/metal/**
+  - cmake/Metal.cmake
   approved_by:
   - malfet
   - kurtamohler
@@ -745,6 +852,7 @@
   - torch/_C/_dynamo/**
   - test/cpython/**
   - test/dynamo/**
+  - test/higher_order_ops/test_hop_opinfo.py
   - test/dynamo_expected_failures/**
   - test/dynamo_skips/**
   - test/inductor_expected_failures/**
@@ -900,6 +1008,7 @@
 - name: Metamates
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - aditvenk
   - aelavender
@@ -917,7 +1026,6 @@
   - digantdesai
   - dolpm
   - drisspg
-  - dshi7
   - egienvalue
   - fegin
   - georgehong
@@ -932,7 +1040,6 @@
   - jbschlosser
   - jdonald
   - jeanschmidt
-  - jerryzh168
   - jhou-jpg
   - joshuuuasu
   - kapilsh
@@ -948,9 +1055,7 @@
   - Nicoshev
   - njriasan
   - nullplay
-  - pdesupinski
   - pianpwk
-  - ryanzhang22
   - sanketpurandare
   - sanrise
   - scotts
@@ -958,6 +1063,7 @@
   - SherlockNoMad
   - slayton58
   - soulitzer
+  - thomasywang
   - tianyu-l
   - tushar00jain
   - vkuzo
@@ -967,6 +1073,7 @@
   - ydwu4
   - yushangdi
   - zoranzhao
+  - zytyz
   mandatory_checks_name:
   - EasyCLA
   - Lint
@@ -975,6 +1082,7 @@
 - name: Greenlight Review Bot
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - pytorchgreenlight
   mandatory_checks_name:
@@ -985,6 +1093,7 @@
 - name: Core Reviewers
   patterns:
   - '*'
+  - '-.github/greenlight/**'
   approved_by:
   - mruberry
   - lezcano
