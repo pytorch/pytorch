@@ -285,11 +285,6 @@ def decompose_complex_in_graph(
         return gm
 
     interleaved = _needs_interleaved(gm)
-    # `register_inductor` ops reject `ComplexTensor` inputs that require grad.
-    if torch.is_grad_enabled() and any(
-        n.target in INDUCTOR_OVERLOADS for n in gm.graph.nodes
-    ):
-        interleaved = [True] * len(interleaved)
     out_nodes, out_spec = pytree.tree_flatten(gm.graph.output_node().args[0])
     out_metas = [
         n.meta.get("val") if isinstance(n, fx.Node) else None for n in out_nodes
