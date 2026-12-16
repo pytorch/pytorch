@@ -725,6 +725,69 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             inp = torch.ones(8, 10, device=self.device_type)
             self._assert_optimizer(None, mod, opt, mod_copy, dist_opt, inp)
 
+    def _grad_scaler_step(self, params):
+        # one GradScaler step from scale 2.0, returns the scale after update()
+        opt = torch.optim.SGD(params, lr=0.5)
+        scaler = torch.amp.GradScaler(self.device_type, init_scale=2.0)
+        scaler.scale(torch.tensor(1.0, device=self.device_type))
+        scaler.step(opt)
+        scaler.update()
+        return scaler.get_scale()
+
+    def _ones_param(self, size, mesh=None, placements=None, grad=None):
+        tensor = torch.ones(size, device=self.device_type)
+        grad = torch.ones_like(tensor) if grad is None else grad
+        if mesh is None:
+            param = nn.Parameter(tensor)
+        else:
+            param = nn.Parameter(distribute_tensor(tensor, mesh, placements))
+            grad = distribute_tensor(grad, mesh, placements)
+        param.grad = grad
+        return param
+
+    @with_comms
+    def test_grad_scaler_found_inf_replicate_first_grad(self):
+        # GradScaler checks all grads of a device and dtype in one call. With a
+        # Replicate grad first and one inf in a sharded grad that only one rank
+        # (or one row of the mesh) holds, every rank must skip the step.
+        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        for mesh, placements in [
+            (mesh_1d, [Shard(0)]),
+            (mesh_2d, [Shard(0), Replicate()]),
+            (mesh_2d, [Replicate(), Shard(0)]),
+        ]:
+            size = (self.world_size, 4)
+            weight_grad = torch.ones(size, device=self.device_type)
+            weight_grad[-1, 0] = float("inf")
+            bias = self._ones_param(4, mesh, [Replicate()] * mesh.ndim)
+            weight = self._ones_param(size, mesh, placements, grad=weight_grad)
+
+            self.assertEqual(self._grad_scaler_step([bias, weight]), 1.0)
+            self.assertEqual(bias.to_local(), torch.ones(4))
+            self.assertEqual(weight.full_tensor(), torch.ones(size))
+
+    @with_comms
+    def test_grad_scaler_finite_grads_mixed_meshes(self):
+        # finite grads still step when a Replicate DTensor grad is followed by a
+        # plain 0-dim tensor grad, or by a grad on a mesh of another ndim
+        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        for first_mesh, second in [
+            (mesh_1d, lambda: self._ones_param(())),
+            (mesh_2d, lambda: self._ones_param(4, mesh_1d, [Replicate()])),
+        ]:
+            params = [
+                self._ones_param(4, first_mesh, [Replicate()] * first_mesh.ndim),
+                second(),
+            ]
+
+            self.assertEqual(self._grad_scaler_step(params), 2.0)
+            # the unscaled grads are 0.5, so SGD with lr 0.5 subtracts 0.25
+            for param in params:
+                local = param.to_local() if isinstance(param, DTensor) else param
+                self.assertEqual(local, torch.full(param.shape, 0.75))
+
     @with_comms
     @parametrize("foreach", [True, False])
     def test_adamw_sharding_cache_no_leak(self, foreach):

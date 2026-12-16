@@ -165,14 +165,18 @@ def found_inf_reduce_handler(
     local_tensor_args = cast(tuple[object, ...], local_tensor_args)
     op_call(*local_tensor_args, **op_info.local_kwargs)
 
-    grad_dtensor = cast(list[dtensor.DTensor], args[0])[0]
-    grad_placements = grad_dtensor.placements
-    mesh = grad_dtensor.device_mesh
+    grads = cast(list[dtensor.DTensor], args[0])
+    mesh = grads[0].device_mesh
+    # GradScaler passes every grad of one device and dtype in a single call, so
+    # reduce over each mesh dim on which some grad on this mesh is not Replicate
+    same_mesh = [
+        g for g in grads if isinstance(g, dtensor.DTensor) and g.device_mesh == mesh
+    ]
 
     found_inf_placements: list[Placement] = []
-    for placement in grad_placements:
-        if isinstance(placement, Replicate):
-            found_inf_placements.append(placement)
+    for i in range(mesh.ndim):
+        if all(isinstance(g.placements[i], Replicate) for g in same_mesh):
+            found_inf_placements.append(Replicate())
         else:
             found_inf_placements.append(Partial("max"))
 
