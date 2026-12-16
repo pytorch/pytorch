@@ -49,6 +49,7 @@ from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -81,6 +82,7 @@ from torch._inductor.runtime.triton_heuristics import (
     check_autotune_cache,
     check_config,
     config_to_dict,
+    DebugAutotuner,
     DEFER,
     Grid3D,
     GridExpr,
@@ -95,6 +97,15 @@ from torch._inductor.runtime.triton_heuristics import (
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache, get_code
+from torch.utils._debug_mode import DebugMode
+from torch.utils._debug_mode._calls import _TritonKernelCall
+
+
+def _get_raw_stream():
+    from torch._dynamo.device_interface import get_interface_for_device
+
+    device_interface = get_interface_for_device(GPU_TYPE)
+    return device_interface.get_raw_stream(device_interface.current_device())
 
 
 class _FindNamesProbe:
@@ -246,24 +257,6 @@ class TestTritonHeuristics(TestCase):
             self.assertIn("triton_poi_fused_add_0", _find_names(probe))
         finally:
             del namespace
-
-    def test_unbound_kernel_falls_back_to_inductor_meta_name(self):
-        """
-        The label DebugAutotuner.run derives for an unbound kernel. The stack
-        walk made _find_names return ['obj', 'self'], so max(..., key=len)
-        picked "self" instead of reaching the inductor_meta fallback.
-        """
-
-        class FakeAutotuner:
-            inductor_meta = {"kernel_name": "triton_poi_fused_add_0"}
-
-            def kernel_name(self):
-                possible_names = _find_names(self)
-                if possible_names:
-                    return f"{max(possible_names, key=len)}"
-                return self.inductor_meta["kernel_name"]
-
-        self.assertEqual(FakeAutotuner().kernel_name(), "triton_poi_fused_add_0")
 
     def test_triton_config(self):
         """
@@ -700,6 +693,28 @@ class TestTritonHeuristics(TestCase):
             [(c.kwargs["XBLOCK"], c.num_warps) for c in max_autotune_configs],
             expected_max_configs,
         )
+
+    def test_pointwise_atomic_add_offers_four_elements_per_thread(self):
+        from torch._inductor.runtime import triton_heuristics
+
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def configs(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in triton_heuristics.pointwise(
+                    {"x": 1 << 30},
+                    triton_meta,
+                    inductor_meta=meta,
+                    return_configs=True,
+                )
+            ]
+
+        plain = configs({})
+        atomic = configs({"atomic_add_found": True})
+        # 512 elements over 4 warps = 4 contiguous elements per thread.
+        self.assertNotIn((512, 4), plain)
+        self.assertEqual(atomic, plain + [(512, 4)])
 
     def test_max_autotune_reduction_false_keeps_default_reduction_configs(self):
         from torch._inductor.runtime import triton_heuristics
@@ -1932,6 +1947,331 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(len(benchmark_calls), 1)
 
 
+@triton.jit
+def debug_cos_kernel(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+    xmask = xindex < xnumel
+    tmp0 = tl.load(in_ptr0 + xindex, xmask)
+    tl.store(out_ptr0 + xindex, tl_math.cos(tmp0), xmask)
+
+
+@triton.jit
+def debug_atomic_add_kernel(in_ptr0, in_out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+    xmask = xindex < xnumel
+    tmp0 = tl.load(in_ptr0 + xindex, xmask)
+    tl.atomic_add(in_out_ptr0 + xindex, tmp0, xmask)
+
+
+@instantiate_parametrized_tests
+@skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+class TestDebugAutotuner(TestCase):
+    numel = 1000
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(triton_heuristics, "collected_calls", []))
+
+    def _make_autotuner(
+        self,
+        fn,
+        *,
+        mutated_arg_names=(),
+        reset_to_zero_arg_names=(),
+        regex_filter="",
+        configs=(triton_config({"x": 1024}, 128),),
+        **inductor_meta,
+    ):
+        signature = {
+            "in_ptr0": "*fp32",
+            fn.arg_names[1]: "*fp32",
+            "xnumel": "i32",
+            "XBLOCK": "constexpr",
+        }
+        return DebugAutotuner(
+            fn=fn,
+            triton_meta={
+                "signature": signature,
+                "device": DeviceProperties.create(torch.device(GPU_TYPE)),
+                "constants": {},
+                "configs": [
+                    AttrsDescriptorWrapper(divisible_by_16=(0, 1), equal_to_1=())
+                ],
+            },
+            configs=list(configs),
+            save_cache_hook=False,
+            mutated_arg_names=list(mutated_arg_names),
+            reset_to_zero_arg_names=list(reset_to_zero_arg_names),
+            optimize_mem=True,
+            heuristic_type=HeuristicType.POINTWISE,
+            size_hints={"x": 1024},
+            regex_filter=regex_filter,
+            inductor_meta={
+                "grid_type": "Grid1D",
+                "kernel_name": fn.__name__,
+                **inductor_meta,
+            },
+        )
+
+    def _run(self, kernel, x, out):
+        stream = _get_raw_stream()
+        kernel.run(x, out, self.numel, stream=stream)
+
+    def _check_cos_calls(self, kernel, n):
+        for i in range(n):
+            x = torch.randn(self.numel, device=GPU_TYPE)
+            out = torch.full_like(x, float("nan"))
+            self._run(kernel, x, out)
+            self.assertEqual(out, torch.cos(x), msg=f"call {i}")
+
+    def test_every_call_reports_the_one_timing(self):
+        kernel = self._make_autotuner(debug_cos_kernel)
+        x = torch.randn(self.numel, device=GPU_TYPE)
+        bench_orig = DebugAutotuner.bench
+        with patch.object(
+            DebugAutotuner, "bench", autospec=True, side_effect=bench_orig
+        ) as bench:
+            for _ in range(3):
+                self._run(kernel, x, torch.empty_like(x))
+        bench.assert_called_once()
+        self.assertEqual(kernel.cached[-1], "debug_cos_kernel")
+        self.assertEqual(triton_heuristics.collected_calls, [kernel.cached] * 3)
+
+    def test_measure_bandwidth_computes_and_caches_tuple(self):
+        x = torch.randn(self.numel, device=GPU_TYPE)
+        out = torch.empty_like(x)
+        ms = 2.0
+
+        kernel = self._make_autotuner(debug_cos_kernel)
+        with patch.object(
+            DebugAutotuner, "bench", autospec=True, return_value=ms
+        ) as bench:
+            self._run(kernel, x, out)
+        (launcher,) = kernel.launchers
+        bench.assert_called_once_with(
+            kernel, launcher, x, out, self.numel, with_profiler=False
+        )
+        expected_gb = (x.nbytes + out.nbytes) / 1e9
+        self.assertEqual(
+            kernel.cached,
+            (ms, expected_gb, expected_gb / (ms / 1e3), "debug_cos_kernel"),
+        )
+
+        override_gb = 0.25
+        kernel_with_override = self._make_autotuner(debug_cos_kernel)
+        kernel_with_override.inductor_meta = {
+            **kernel_with_override.inductor_meta,
+            "kernel_num_gb": override_gb,
+        }
+        kernel_with_override.with_profiler = True
+        with patch.object(
+            DebugAutotuner, "bench", autospec=True, return_value=ms
+        ) as bench:
+            self._run(kernel_with_override, x, out)
+        (launcher,) = kernel_with_override.launchers
+        bench.assert_called_once_with(
+            kernel_with_override, launcher, x, out, self.numel, with_profiler=True
+        )
+        self.assertEqual(
+            kernel_with_override.cached,
+            (ms, override_gb, override_gb / (ms / 1e3), "debug_cos_kernel"),
+        )
+
+    def test_every_call_writes_its_outputs(self):
+        kernel = self._make_autotuner(debug_cos_kernel)
+        self._check_cos_calls(kernel, 3)
+
+    def test_every_call_updates_in_place_once(self):
+        kernel = self._make_autotuner(
+            debug_atomic_add_kernel, mutated_arg_names=["in_out_ptr0"]
+        )
+        acc = torch.zeros(self.numel, device=GPU_TYPE)
+        expected = acc.clone()
+        for i in range(3):
+            # Small integers, so that the sums are exact.
+            x = torch.randint(-8, 8, (self.numel,), device=GPU_TYPE).float()
+            self._run(kernel, x, acc)
+            expected += x
+            self.assertEqual(acc, expected, msg=f"call {i}")
+
+    @parametrize("num_configs", [1, 2])
+    def test_timing_zeroes_reset_to_zero_args_as_autotuning_does(self, num_configs):
+        # An output the kernel accumulates into, which bench zeroes and launches into.
+        # Like autotuning, the timing leaves it zeroed for the real launch.
+        configs = [triton_config({"x": 1024}, b) for b in (128, 256)[:num_configs]]
+        kernel = self._make_autotuner(
+            debug_atomic_add_kernel,
+            reset_to_zero_arg_names=["in_out_ptr0"],
+            configs=configs,
+        )
+        x = torch.arange(self.numel, device=GPU_TYPE).float()
+        out = torch.full_like(x, 5.0)
+        self._run(kernel, x, out)
+        self.assertEqual(out, x)
+
+    def _check_timed_launcher(self, kernel):
+        # The launcher timed, by the last call to bench (tuning calls it too), is the
+        # one every call launches.
+        bench_orig = DebugAutotuner.bench
+        with patch.object(
+            DebugAutotuner, "bench", autospec=True, side_effect=bench_orig
+        ) as bench:
+            self._check_cos_calls(kernel, 2)
+        (launcher,) = kernel.launchers
+        self.assertIs(bench.call_args.args[1], launcher)
+        return launcher
+
+    def test_calls_launch_the_timed_config(self):
+        # Coordinate descent tuning runs before the timing.
+        kernel = self._make_autotuner(debug_cos_kernel, coordinate_descent_tuning=True)
+        launcher = self._check_timed_launcher(kernel)
+        self.assertTrue(getattr(launcher.config, "found_by_coordesc", False))
+
+    def test_a_plugin_picks_the_config_that_is_timed(self):
+        configs = [triton_config({"x": 1024}, 64), triton_config({"x": 1024}, 256)]
+
+        class PickTheLast(CachingAutotunerPlugin):
+            def pre_autotune(self, autotuner, *args, stream, **kwargs):
+                autotuner.launchers = autotuner.launchers[-1:]
+                return DEFER
+
+        with patch(_PLUGIN_FACTORY_PATH, return_value=[PickTheLast()]):
+            kernel = self._make_autotuner(debug_cos_kernel, configs=configs)
+        launcher = self._check_timed_launcher(kernel)
+        self.assertEqual(launcher.config.kwargs, {"XBLOCK": 256})
+
+    def test_the_regex_matches_the_name_the_kernel_is_bound_to(self):
+        kernel = self._make_autotuner(
+            debug_cos_kernel, regex_filter="triton_poi_fused_cos"
+        )
+        namespace = {"triton_poi_fused_cos_0": kernel}
+        try:
+            self._check_cos_calls(kernel, 1)
+            self.assertEqual(kernel.cached[-1], "triton_poi_fused_cos_0")
+        finally:
+            del namespace
+
+    def test_an_unbound_kernel_is_named_from_inductor_meta(self):
+        kernel = self._make_autotuner(debug_cos_kernel, regex_filter="triton_poi")
+        kernel.inductor_meta = {**kernel.inductor_meta, "kernel_name": "triton_poi_0"}
+        self._check_cos_calls(kernel, 1)
+        self.assertEqual(kernel.cached[-1], "triton_poi_0")
+
+    @parametrize("regex", ["", "no_such_kernel"])
+    def test_the_name_is_looked_up_once(self, regex):
+        # Including a call under DebugMode, which takes the slow path again.
+        kernel = self._make_autotuner(debug_cos_kernel, regex_filter=regex)
+        find_names = patch(
+            "torch._inductor.runtime.triton_heuristics._find_names",
+            wraps=triton_heuristics._find_names,
+        )
+        pre_launch_orig = DebugAutotuner._pre_launch
+        pre_launch_patch = patch.object(
+            DebugAutotuner,
+            "_pre_launch",
+            autospec=True,
+            side_effect=pre_launch_orig,
+        )
+        with find_names as found, pre_launch_patch as pre_launch:
+            self._check_cos_calls(kernel, 2)
+            with DebugMode():
+                self._check_cos_calls(kernel, 1)
+        self.assertEqual(pre_launch.call_count, 2)
+        found.assert_called_once()
+
+    def test_a_kernel_the_regex_does_not_select_is_not_timed(self):
+        kernel = self._make_autotuner(debug_cos_kernel, regex_filter="no_such_kernel")
+        with patch.object(DebugAutotuner, "bench", autospec=True) as bench:
+            self._check_cos_calls(kernel, 2)
+        bench.assert_not_called()
+        self.assertIsNone(kernel.cached)
+        self.assertEqual(triton_heuristics.collected_calls, [])
+
+    def test_being_benchmarked_it_only_runs(self):
+        # How TritonBenchmarkRequest runs it: no name lookup, no timing.
+        kernel = self._make_autotuner(debug_cos_kernel)
+        kernel.with_bandwidth_info = False
+        find_names = patch(
+            "torch._inductor.runtime.triton_heuristics._find_names",
+            wraps=triton_heuristics._find_names,
+        )
+        with (
+            find_names as found,
+            patch.object(DebugAutotuner, "bench", autospec=True) as bench,
+        ):
+            self._check_cos_calls(kernel, 2)
+        found.assert_not_called()
+        bench.assert_not_called()
+        self.assertIsNone(kernel.cached)
+        self.assertEqual(triton_heuristics.collected_calls, [])
+
+    @parametrize("autotune_at_compile_time", [False, True])
+    @parametrize("regex", ["", "no_such_kernel"])
+    def test_a_compiled_function_matches_eager(self, autotune_at_compile_time, regex):
+        # With compile-time autotuning, the module's call is a kernel's second call.
+        def fn(x, y):
+            y.add_(1)
+            return torch.mm(x, x).relu().cos() + y.sum(), y.clone()
+
+        x = torch.randn(64, 64, device=GPU_TYPE)
+        y = torch.randn(64, device=GPU_TYPE)
+        y_compiled = y.clone()
+        torch._dynamo.reset()
+        options = {
+            "profile_bandwidth": True,
+            "profile_bandwidth_regex": regex,
+            "force_disable_caches": True,
+            "triton.autotune_at_compile_time": autotune_at_compile_time,
+        }
+        with config.patch(options):
+            compiled = torch.compile(fn)
+            for i in range(3):
+                self.assertEqual(
+                    compiled(x, y_compiled),
+                    fn(x, y),
+                    atol=1e-3,
+                    rtol=1e-3,
+                    msg=f"call {i}",
+                )
+
+    def test_calls_are_instrumented(self):
+        kernel = self._make_autotuner(debug_cos_kernel)
+        x = torch.randn(self.numel, device=GPU_TYPE)
+        out = torch.full_like(x, float("nan"))
+        # The first call: bench's own launches are not DebugMode calls.
+        with DebugMode() as debug_mode:
+            self._run(kernel, x, out)
+        calls = [c for c in debug_mode.operators if isinstance(c, _TritonKernelCall)]
+        self.assertEqual([c.kernel_name for c in calls], ["debug_cos_kernel"])
+
+        # Profile a later call, so the first call's bench launches are not in the trace.
+        out = torch.full_like(x, float("nan"))
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        with torch.profiler.profile(activities=activities, record_shapes=True) as prof:
+            self._run(kernel, x, out)
+        self.assertEqual(out, torch.cos(x))
+        (event,) = [e for e in prof.events() if e.name == "debug_cos_kernel"]
+        self.assertEqual(event.kwinputs["kernel_backend"], "triton")
+        self.assertEqual(event.kwinputs["kernel_name"], "debug_cos_kernel")
+        self.assertEqual(event.kwinputs["kernel_kwargs"], "XBLOCK=128")
+
+    @skipUnless(GPU_TYPE == "cuda", "requires CUDA graphs")
+    def test_a_call_after_the_first_replays_in_cuda_graph(self):
+        # The first call times the kernel, which a capture cannot do.
+        kernel = self._make_autotuner(debug_cos_kernel)
+        self._check_cos_calls(kernel, 1)
+        x = torch.randn(self.numel, device=GPU_TYPE)
+        out = torch.empty_like(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self._run(kernel, x, out)
+        for _ in range(3):
+            x.copy_(torch.randn_like(x))
+            out.fill_(float("nan"))
+            graph.replay()
+            self.assertEqual(out, torch.cos(x))
+
+
 _PLUGIN_FACTORY_PATH = (
     "torch._inductor.runtime.triton_heuristics.get_caching_autotuner_plugins"
 )
@@ -1969,13 +2309,6 @@ class TestCachingAutotunerPlugin(TestCase):
     device_type = GPU_TYPE
 
     @staticmethod
-    def _get_stream():
-        from torch._dynamo.device_interface import get_interface_for_device
-
-        device_interface = get_interface_for_device(GPU_TYPE)
-        return device_interface.get_raw_stream(device_interface.current_device())
-
-    @staticmethod
     def _make_kernel_inputs():
         in_ptr = torch.zeros(16, device=GPU_TYPE, dtype=torch.float32)
         out_ptr = torch.zeros(16, device=GPU_TYPE, dtype=torch.float32)
@@ -2002,7 +2335,7 @@ class TestCachingAutotunerPlugin(TestCase):
             patch.object(autotuner, "autotune_to_one_config") as mock_autotune,
         ):
             result = autotuner.run(
-                *self._make_kernel_inputs(), stream=self._get_stream()
+                *self._make_kernel_inputs(), stream=_get_raw_stream()
             )
 
         self.assertIs(result, sentinel)
@@ -2019,7 +2352,7 @@ class TestCachingAutotunerPlugin(TestCase):
         autotuner = self._make_autotuner([_Plugin()])
         with patch.object(autotuner, "autotune_to_one_config") as mock_autotune:
             result = autotuner.run(
-                *self._make_kernel_inputs(), stream=self._get_stream()
+                *self._make_kernel_inputs(), stream=_get_raw_stream()
             )
 
         self.assertIs(result, sentinel)
@@ -2041,7 +2374,7 @@ class TestCachingAutotunerPlugin(TestCase):
         autotuner = self._make_autotuner(
             [_Plugin("a"), _Plugin("b"), _Plugin("c", sentinel), _Plugin("d")]
         )
-        result = autotuner.run(*self._make_kernel_inputs(), stream=self._get_stream())
+        result = autotuner.run(*self._make_kernel_inputs(), stream=_get_raw_stream())
 
         self.assertIs(result, sentinel)
         self.assertEqual(seen, ["a", "b", "c"])
@@ -2059,7 +2392,7 @@ class TestCachingAutotunerPlugin(TestCase):
         full_args = TestTritonHeuristics._get_cos_kernel_caching_autotuner_args()
         autotuner = self._make_autotuner([_Plugin()], configs=full_args["configs"][:1])
 
-        autotuner.run(*self._make_kernel_inputs(), stream=self._get_stream())
+        autotuner.run(*self._make_kernel_inputs(), stream=_get_raw_stream())
 
         self.assertEqual(seen, ["pre_dispatch"])
         self.assertEqual(len(autotuner.launchers), 1)
@@ -2405,6 +2738,70 @@ class TestRecheckAutotuneCache(TestCase):
             [{"backend_option": 2}, {"backend_option": 4}],
         )
         reload_source.assert_not_called()
+
+    def test_static_restore_reads_local_cache_dir(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+        from torch._inductor.runtime.hints import DeviceProperties, HeuristicType
+        from torch._inductor.runtime.runtime_utils import cache_dir
+        from torch._inductor.runtime.triton_heuristics import hash_configs
+
+        @triton.jit
+        def kernel(XBLOCK: tl.constexpr):
+            pass
+
+        configs = [
+            triton.Config({"XBLOCK": xblock}, num_warps=4, num_stages=1)
+            for xblock in (64, 128)
+        ]
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "coordinate_descent_tuning": False,
+            "is_fbcode": False,
+        }
+        # Pickled on a host whose cache dir does not exist on this one.
+        with tempfile.TemporaryDirectory() as other_cache_dir:
+            tuner = CachingAutotuner(
+                fn=kernel,
+                triton_meta={
+                    "device": DeviceProperties(
+                        type="cuda",
+                        index=0,
+                        multi_processor_count=1,
+                        cc=80,
+                        warp_size=32,
+                        max_threads_per_block=1024,
+                    ),
+                    "signature": {},
+                    "constants": {},
+                },
+                configs=configs,
+                save_cache_hook=None,
+                mutated_arg_names=[],
+                optimize_mem=True,
+                heuristic_type=HeuristicType.POINTWISE,
+                inductor_meta=inductor_meta,
+                filename=os.path.join(other_cache_dir, "aa", "kernel.py"),
+            )
+            tuner.prepare_for_pickle()
+            payload = pickle.dumps(tuner)
+
+        # The best config this host saved for the same kernel.
+        filename = os.path.join(cache_dir(), "aa", "kernel.py")
+        cache = AutotuneCache.create(inductor_meta, filename, hash_configs(configs))
+        self.assertIsNotNone(cache)
+        cache.save(configs[1], 1000)
+
+        restored = pickle.loads(payload)
+        restored.restore_after_unpickle(old_values=None)
+        results = [self._make_compile_result(cfg) for cfg in configs]
+        restored.compile_results = results
+        restored.recheck_autotune_cache(
+            MagicMock(side_effect=AssertionError("unexpected compilation"))
+        )
+        self.assertEqual(restored.filename, filename)
+        self.assertEqual(restored.autotune_cache_info["autotune_cache_state"], "hit")
+        self.assertEqual(restored.compile_results, [results[1]])
 
     @staticmethod
     def _make_compile_result(cfg):
