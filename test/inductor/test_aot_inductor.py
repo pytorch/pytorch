@@ -745,6 +745,34 @@ class AOTInductorTestsTemplate:
                 )
                 FileCheck().check(file_extension).run(code)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    @runOnRocm
+    def test_triton_mm_multi_arch(self):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        example_inputs = (
+            torch.randn(512, 512, device=self.device),
+            torch.randn(512, 512, device=self.device),
+        )
+        # ROCm's clang has more to accept in the IR of a matmul template than
+        # in a pointwise kernel's, such as the alias scopes of its LDS loads.
+        _, code = run_and_get_cpp_code(
+            self.check_model,
+            Model(),
+            example_inputs,
+            options={
+                "aot_inductor.emit_multi_arch_kernel": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+            },
+            atol=1e-3,
+            rtol=1e-3,
+        )
+        # A single-arch kernel is a .hsaco file too.
+        FileCheck().check("_multiarch.hsaco").run(code)
+
     def test_small_constant(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -6657,6 +6685,60 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             "L__self___foo_bar_test_buf": 6,
         }
         self.assertEqual(expected_dtypes, runner.get_constant_names_to_dtypes())
+
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_constants_info_table(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.layers = nn.ModuleList(
+                    nn.Linear(8, 8, device=device) for _ in range(8)
+                )
+                self.w_pre = nn.Buffer(torch.randn(8, 8, device=device))
+                self.scale = nn.Buffer(torch.rand(8, device=device).half())
+                self.gate = nn.Buffer(torch.rand(8, device=device).bfloat16())
+                self.index = nn.Buffer(torch.randperm(8, device=device))
+                self.weight_t = nn.Buffer(torch.randn(16, 8, device=device).t())
+                self.shift = nn.Buffer(torch.randn(24, device=device)[16:])
+                self.bias = nn.Buffer(torch.tensor(0.5, device=device))
+
+            def forward(self, x):
+                x = x @ (torch.relu(self.w_pre.t()) + 1)
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
+                x = x[:, self.index] * self.scale * self.gate + self.shift
+                return x @ self.weight_t + self.bias
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(4, 8, device=self.device),)
+        package_path, code = run_and_get_cpp_code(
+            AOTIRunnerUtil.compile,
+            model,
+            example_inputs,
+            inductor_configs={
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding,
+            },
+        )
+        FileCheck().check("static constexpr ConstantEntry constants[] = {").run(code)
+        FileCheck().check_not("constants_info_[0].name").run(code)
+
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
+        state = model.state_dict()
+        fqns = set(compiled.get_constant_fqns())
+        folded = {fqn for fqn in fqns if fqn.startswith("_FOLDED_CONST_")}
+        self.assertEqual(fqns - folded, set(state))
+        self.assertEqual(bool(folded), runtime_constant_folding)
+
+        new_state = {
+            fqn: t.flip(0) if fqn == "index" else torch.randn_like(t)
+            for fqn, t in state.items()
+        }
+        compiled.load_constants(new_state, check_full_update=False, user_managed=True)
+        model.load_state_dict(new_state)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
 
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
