@@ -1768,8 +1768,49 @@ class TestUnbackedSymints(InductorTestCase):
             self.assertEqual(compiled(n), fn(n))
             # A batch or inner-dim mismatch still fails, as the deferred check.
             for bad in ([3, 2, 6, 6], [3, 3, 6, 5]):
-                with self.assertRaisesRegex(RuntimeError, r"Eq\(u\d+, u\d+\)"):
+                with self.assertRaisesRegex(
+                    RuntimeError, r"Eq\(u\d+, u\d+\) & Eq\(u\d+, u\d+\)"
+                ):
                     compiled(torch.tensor(bad))
+            self.assertEqual(cnt.frame_count, 1)
+
+    def test_unbacked_shape_checks_reject_mismatch(self, device):
+        # max_unpool2d/3d and check_same_shape (prims.div) defer their size checks for
+        # unbacked sizes; a mismatch then fails the deferred check at run time.
+        def unpool(n, f, spatial):
+            k1, k2 = n.tolist()
+            torch._check(k1 >= 1)
+            torch._check(k2 >= 1)
+            y = torch.ones(k1, 3, *spatial, device=device)
+            idx = torch.zeros(k2, 3, *spatial, dtype=torch.int64, device=device)
+            return f(y, idx, 2, stride=2)
+
+        def same_shape(n):
+            k1, k2 = n.tolist()
+            torch._check(k1 >= 1)
+            torch._check(k2 >= 1)
+            a = torch.ones(k1, 4, device=device)
+            return torch.ops.prims.div(a, torch.ones(k2, 4, device=device))
+
+        for fn in (
+            functools.partial(
+                unpool, f=torch.nn.functional.max_unpool2d, spatial=(2, 2)
+            ),
+            functools.partial(
+                unpool, f=torch.nn.functional.max_unpool3d, spatial=(2, 2, 2)
+            ),
+            same_shape,
+        ):
+            torch._dynamo.reset()
+            cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            n = torch.tensor([3, 3])
+            self.assertEqual(compiled(n), fn(n))
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"Runtime assertion failed for expression Eq\(u\d+, u\d+\)",
+            ):
+                compiled(torch.tensor([3, 2]))
             self.assertEqual(cnt.frame_count, 1)
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
