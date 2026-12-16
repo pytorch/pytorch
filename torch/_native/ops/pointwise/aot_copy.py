@@ -89,7 +89,7 @@ struct TransposeAotMatch {{
   bool full=false, large=false;
   int64_t outer=1, b=0, middle=1, a=0, inner=1;
 }};
-inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Tensor& src, const cudaDeviceProp* props) {{
+inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Tensor& src, const cudaDeviceProp* props, at::TensorIterator& iterator) {{
   TransposeAotMatch p;
   if (!({types})) return p;
   if (!out.is_cuda() || src.device() != out.device() || out.layout() != at::kStrided ||
@@ -105,8 +105,9 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
   if (src.dim() == 2 && src.stride(0) == 1 && src.stride(1) == src.size(0)) {{
     p.b = src.size(0); p.a = src.size(1);
   }} else {{
-    auto iter = at::TensorIteratorConfig().set_check_mem_overlap(false).resize_outputs(false)
+    iterator = at::TensorIteratorConfig().set_check_mem_overlap(false).resize_outputs(false)
         .check_all_same_dtype(false).check_all_same_device(false).add_output(out).add_const_input(src).build();
+    const auto& iter = iterator;
     const auto shape = iter.shape();
     std::vector<int64_t> order(iter.ndim());
     for (int d = 0; d < iter.ndim(); ++d) order[d] = d;
@@ -191,13 +192,13 @@ if (!src._is_zerotensor()) {{
             self._checks()
             + f"""
 if (same_data || !self.numel()) {{ aot_result = self; return true; }}
-auto p = transpose_aot_match(self, src, _naot_props);
 at::TensorIterator iterator;
+auto p = transpose_aot_match(self, src, _naot_props, iterator);
 if (!p.layout) {{
   p.word = !src._is_zerotensor() && src.scalar_type() == self.scalar_type() ? self.element_size() : 0;
   p.layout = {self.LAYOUT_IDS["generic"]};
   const bool dense = p.word && self.is_contiguous() && src.is_contiguous() && self.numel() == src.numel();
-  if (!dense) {{
+  if (!dense && !iterator.ntensors()) {{
     iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src._is_zerotensor() ? self : src)
         .resize_outputs(false).check_all_same_dtype(false).set_check_mem_overlap(!src._is_zerotensor()).build();
   }}
