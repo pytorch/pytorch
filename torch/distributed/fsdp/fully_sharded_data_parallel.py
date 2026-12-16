@@ -154,10 +154,10 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
     .. note::
         FSDP assumes that each rank's current CUDA device is its
         destination device, so call ``torch.cuda.set_device(dev_id)``
-        before constructing FSDP, even when using option 1 or 3. With one
-        process per GPU (e.g. launched by ``torchrun``), ``dev_id`` is
-        usually the local rank. Otherwise, ranks may allocate memory on
-        the wrong GPU and collectives may hang.
+        before constructing FSDP, even when using option 1 or 3.
+        Otherwise, ranks may allocate memory on the wrong GPU and
+        collectives may hang. With one process per GPU (e.g. launched by
+        ``torchrun``), ``dev_id`` is usually the local rank.
 
     If you're using the ``sync_module_states=True`` flag, you need to
     ensure that the module is on a GPU or use the ``device_id``
