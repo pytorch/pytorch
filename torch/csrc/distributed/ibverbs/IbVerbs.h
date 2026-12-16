@@ -195,7 +195,6 @@ class TORCH_API MemoryRegion : public c10::intrusive_ptr_target {
 
 class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
  public:
-  CompletionQueue(c10::intrusive_ptr<Context> context, abi::ibv_cq* cq);
   ~CompletionQueue() override;
   CompletionQueue(const CompletionQueue&) = delete;
   CompletionQueue& operator=(const CompletionQueue&) = delete;
@@ -209,6 +208,9 @@ class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
   std::vector<WorkCompletion> poll(int maxEntries);
 
  private:
+  friend class Context;
+  CompletionQueue(c10::intrusive_ptr<Context> context, abi::ibv_cq* cq);
+
   const c10::intrusive_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;

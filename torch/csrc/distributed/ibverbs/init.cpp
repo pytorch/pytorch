@@ -114,7 +114,12 @@ until :meth:`close` completes and peers have stopped accessing it.)");
   auto pyWc = py::class_<WorkCompletion>(
       m,
       "WorkCompletion",
-      R"(Completion entry returned by :meth:`CompletionQueue.poll` (``ibv_wc``).)");
+      R"(Completion entry returned by :meth:`CompletionQueue.poll` (``ibv_wc``).
+
+When ``status != WCStatus.SUCCESS``, only ``wr_id``, ``status``,
+``vendor_err``, and ``qp_num`` are guaranteed valid by ``ibv_poll_cq``;
+``opcode``, ``byte_len``, ``imm_data``, and ``wc_flags`` are only valid on
+a successful completion.)");
   auto pyCq =
       py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
           m,
@@ -308,7 +313,7 @@ Raises:
       .def_readonly(
           "opcode",
           &WorkCompletion::opcode,
-          R"(Operation type as a :class:`WCOpcode` integer value.)")
+          R"(Operation type as a :class:`WCOpcode` integer value (valid when ``status == WCStatus.SUCCESS``).)")
       .def_readonly(
           "vendor_err",
           &WorkCompletion::vendorErr,
@@ -316,11 +321,11 @@ Raises:
       .def_readonly(
           "byte_len",
           &WorkCompletion::byteLen,
-          R"(Number of bytes transferred (valid for receives and RDMA reads).)")
+          R"(Number of bytes transferred (valid for successful receives and RDMA reads).)")
       .def_readonly(
           "imm_data",
           &WorkCompletion::immData,
-          R"(32-bit immediate value in host byte order when ``wc_flags & (1 << 1)`` (``IBV_WC_WITH_IMM``) is set, else ``0``.)")
+          R"(32-bit immediate value in host byte order when ``status == WCStatus.SUCCESS`` and ``wc_flags & (1 << 1)`` (``IBV_WC_WITH_IMM``) is set, else ``0``.)")
       .def_readonly(
           "qp_num",
           &WorkCompletion::qpNum,
@@ -328,7 +333,7 @@ Raises:
       .def_readonly(
           "wc_flags",
           &WorkCompletion::wcFlags,
-          R"(Bitmask of ``ibv_wc_flags`` (bit 1 = ``IBV_WC_WITH_IMM``).)")
+          R"(Bitmask of ``ibv_wc_flags`` (bit 1 = ``IBV_WC_WITH_IMM``; valid when ``status == WCStatus.SUCCESS``).)")
       .def_property_readonly(
           "status_str",
           &WorkCompletion::statusStr,
