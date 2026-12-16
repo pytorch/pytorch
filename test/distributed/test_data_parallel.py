@@ -632,6 +632,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_function_deletion(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         # this test case is originated from #16532
         def gradient_penalty(net, x):
             output = net(x)
@@ -687,6 +688,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_complex_parameters(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         # test that complex parameters are handled correctly by DataParallel
         class ComplexModel(torch.nn.Module):
             def __init__(self):
@@ -766,6 +768,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_complex_mixed_parameters(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         # test that mix complex and real parameters are handled correctly by DataParallel
         class MixedModel(torch.nn.Module):
             def __init__(self):
