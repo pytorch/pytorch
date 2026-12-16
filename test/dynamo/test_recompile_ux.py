@@ -1,11 +1,14 @@
 # Owner(s): ["module: dynamo"]
 import collections
+import functools
 import operator
 import random
 import types
 import unittest
 import weakref
 from functools import cache
+
+import numpy as np
 
 import torch
 import torch._dynamo
@@ -940,6 +943,30 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         else:
             self.assertIn("captured the contents", reasons[0])
 
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_numpy_dtype_recompile_hint(self):
+        reasons = []
+
+        def fn(x, dtype):
+            return x + 1, dtype
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, np.dtype("float32"))
+        compiled(x, np.dtype("int64"))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn(
+            "Dynamo traced `dtype` as the NumPy dtype `dtype('float32')`",
+            reasons[0],
+        )
+        self.assertIn(
+            "Passing a different dtype changes the traced operation and result",
+            reasons[0],
+        )
+
     @torch._dynamo.config.patch(specialize_float=False, recompile_limit=8)
     def test_float_hint_for_torch_func_grad_tracking(self):
         reasons = []
@@ -1079,6 +1106,36 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             "torch._dynamo.config.allow_unspec_int_on_nn_module=True", reasons[0]
         )
         self.assertIn("usual dynamic-shape policy still apply", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_partial_layout_recompile_hint(self):
+        reasons = []
+
+        def target(*args):
+            if len(args) == 1:
+                return args[0] + 1
+            return args[0] + args[1]
+
+        def fn(x, p):
+            return p()
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, functools.partial(target, x))
+        compiled(x, functools.partial(target, x, x))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn(
+            "Dynamo traced `p` as `functools.partial` with its positional "
+            "arguments and keyword keys `[]`",
+            reasons[0],
+        )
+        self.assertIn(
+            "Changing the partial's type, argument count, or keyword set",
+            reasons[0],
+        )
 
     @torch._dynamo.config.patch(specialize_int=True, recompile_limit=1)
     def test_specialize_int_recompile_hint(self):
