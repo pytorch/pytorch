@@ -548,6 +548,15 @@ class MultiKernelTest(TestCase):
         with config.patch("batch_invariant", True):
             self.assertFalse(built(lambda a: a.relu() + 1, z))
 
+        # dual_index_dtype_kernels: copies of the int32 version for the hints that fit
+        # int32 (2**22 rows of 1024 do not), and one int64 version.
+        w = torch.randn(4096, 1024, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(w, 0, multi_kernel_hints=[*hints, 2**22])
+        metrics.reset()
+        with config.patch("dual_index_dtype_kernels", True):
+            self.assertTrue(built(lambda a: a.relu() + 1, w))
+        self.assertEqual(metrics.generated_kernel_count, len(hints) + 1)
+
     @parametrize("force_kernel", (0, 1))
     @unittest.mock.patch.dict(
         os.environ, {"TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE": "1"}

@@ -5151,15 +5151,19 @@ class SIMDScheduling(BaseScheduling):
         return skipped_for is None
 
     def _create_size_hint_kernel(
-        self, kernel_features: SIMDKernelFeatures, kernel: SIMDKernel
+        self,
+        kernel_features: SIMDKernelFeatures,
+        kernel: SIMDKernel,
+        int32_conditions: list[sympy.Expr] | None = None,
     ) -> SIMDKernel | SizeHintMultiKernel:
         """Build step for multi_kernel_hints: if the kernel's sizes depend on exactly one
         symbol that has them, the kernel from _create_node_schedule_kernel plus one copy
-        per further hint. All are generated with the example's hints; each is rendered
-        with that symbol set to its hint (optimization_hint_overrides, applied by
-        _define_node_schedule_kernels) and keyed by its tensor arguments' shapes at that
-        hint. Returns the kernel unchanged unless two hints give distinct keys and
-        size_hints."""
+        per further hint. All are generated with the example's hints and index dtype;
+        each is rendered with that symbol set to its hint (optimization_hint_overrides,
+        applied by _define_node_schedule_kernels) and keyed by its tensor arguments'
+        shapes at that hint. For the int32 version of a dual index dtype kernel,
+        int32_conditions drops the hints at which it is never launched. Returns the
+        kernel unchanged unless two hints give distinct keys and size_hints."""
         sizevars = V.graph.sizevars
         numels = (kernel_features.numel, kernel_features.reduction_numel)
         all_hints = {
@@ -5188,6 +5192,12 @@ class SIMDScheduling(BaseScheduling):
                 if not all(
                     0 < sizevars.optimization_hint(n) <= limit
                     for n, limit in zip(numels, limits)
+                ) or any(
+                    cond.xreplace(
+                        {s: sizevars.optimization_hint(s) for s in cond.free_symbols}
+                    )
+                    is sympy.false
+                    for cond in int32_conditions or ()
                 ):
                     continue
                 size_hints = tuple(kernel.get_size_hints().values())
@@ -5221,6 +5231,7 @@ class SIMDScheduling(BaseScheduling):
                 {
                     "features": kernel_features,
                     "tiling_scores": kernel.tiling_scores,
+                    "override_index_dtype": kernel.get_index_dtype_as_torch_dtype(),
                     "optimization_hint_overrides": {symbol: hint},
                 },
             )
@@ -5275,6 +5286,15 @@ class SIMDScheduling(BaseScheduling):
                 metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
                 int64_kernel = build(torch.int64)
                 self._check_same_graph_effects([int32_kernel, int64_kernel])
+            # The int64 version only runs past int32 sizes, so only the int32 one gets
+            # a copy per hint.
+            if (
+                isinstance(int32_kernel, SIMDKernel)
+                and self._should_build_size_hint_kernels()
+            ):
+                int32_kernel = self._create_size_hint_kernel(
+                    kernel_features, int32_kernel, int32_conditions
+                )
             # The int64 version is valid for every size, so it goes last. The int32
             # version, the common path, goes first: its memory is planned as with the flag
             # off; see ConditionalMultiKernel.

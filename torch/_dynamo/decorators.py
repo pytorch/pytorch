@@ -1327,8 +1327,9 @@ def mark_dynamic(
     once per hint, tuned as if the dimension had that size, and launches the one whose hint is
     nearest (in log2) the runtime size. This adds no guards or recompiles; each hint costs one more
     kernel compile. One kernel is kept under cpp_wrapper/AOTInductor, the FX wrapper,
-    triton.autotune_at_compile_time, batch_invariant and dual_index_dtype_kernels. Like
-    hint_override, the hints are part of the FxGraphCache key.
+    triton.autotune_at_compile_time and batch_invariant. Under dual_index_dtype_kernels, only
+    the int32 version gets a kernel per hint. Like hint_override, the hints are part of the
+    FxGraphCache key.
     """
     if isinstance(t, torch.fx.Proxy):
         # FX tracers ignore @forbid_in_graph and pass a Proxy in place of the tensor.
