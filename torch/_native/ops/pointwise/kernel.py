@@ -27,7 +27,11 @@ from ...cutedsl.config import (
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
 )
 from ...cutedsl.dtypes import cute2torch, scalar_arg, torch2cute
-from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets, iteration_view
+from ...cutedsl.iteration import (
+    ITERATION_DIMS as _ITERATION_DIMS,
+    iteration_offsets,
+    iteration_view,
+)
 from ...cutedsl.plan_cache import cached_plan
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from ...utils.capability import is_traced
