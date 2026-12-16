@@ -192,7 +192,8 @@ c10::intrusive_ptr<ExportedQueue> exportQueue(
         cqInfo(dvRecv)};
   });
   try {
-    return c10::make_intrusive<ExportedQueue>(qp, info);
+    return c10::intrusive_ptr<ExportedQueue>::unsafe_steal_from_new(
+        new ExportedQueue(qp, info));
   } catch (...) {
     qp->releaseDataPath();
     throw;
