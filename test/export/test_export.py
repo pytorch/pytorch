@@ -20117,6 +20117,14 @@ class TestExportRNN(TorchTestCase):
 
 
 def _check_export_autocast_casts_inputs(test_case, device):
+    # The test only needs bf16 SDPA to be computable on the device (any
+    # attention backend); skip cleanly where it is not.
+    try:
+        probe = torch.randn(1, 2, 4, 8, device=device, dtype=torch.bfloat16)
+        F.scaled_dot_product_attention(probe, probe, probe)
+    except Exception as e:
+        test_case.skipTest(f"bf16 SDPA not supported on {device}: {e}")
+
     # Autocast needs a device type ("cuda"); inputs use the concrete device.
     device_type = torch.device(device).type
 
