@@ -37,7 +37,6 @@ class PointwiseDef(NamedTuple):
     mode_kwarg: str | None = None
     mode_fns: dict[Mode, Functor] | None = None
     mode_promotion: dict[Mode, PromotionKind] | None = None
-    mode_int_only: tuple[Mode, ...] = ()
     # Allowed CPU scalar input indices; None permits any single input.
     cpu_scalar_inputs: tuple[int, ...] | None = None
     # Native out kernels requiring the computed result dtype.
@@ -135,7 +134,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor",
         2,
-        Functor("_div"),
+        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
         promotion=_INT2FLOAT,
         int_via_float=True,
     ),
@@ -486,16 +485,15 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor_mode",
         2,
-        Functor("_div"),
+        Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
         mode_kwarg="rounding_mode",
         mode_fns={
-            None: Functor("_div"),
-            "floor": Functor("_floor_divide_int"),
-            "trunc": Functor("_div_trunc_int"),
+            None: Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True)),
+            "floor": Functor("_floor_divide", cpu_rhs=Functor("_floor_divide_cpu")),
+            "trunc": Functor("_div_trunc", cpu_rhs=Functor("_div_trunc_cpu")),
         },
         mode_promotion={None: _INT2FLOAT, "floor": _DEFAULT, "trunc": _DEFAULT},
         int_dtypes=_INT_DTYPES,
-        mode_int_only=("floor", "trunc"),
     ),
     # Omitted clamp bounds use the matching infinity or integer limit.
     PointwiseDef(

@@ -364,8 +364,27 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    @parametrize("operation", ("logaddexp", "bitwise_left_shift.Tensor"))
-    def test_mixed_dtype_adapter(self, device: str, operation: str) -> None:
+    @parametrize(
+        "operation,dtype,mode,cpu_rhs",
+        [
+            ("logaddexp", torch.float32, None, False),
+            ("bitwise_left_shift.Tensor", torch.int32, None, True),
+        ]
+        + [
+            ("div.Tensor_mode", dtype, mode, cpu_rhs)
+            for dtype in (torch.float32, torch.int32)
+            for mode in ("floor", "trunc")
+            for cpu_rhs in (False, True)
+        ],
+    )
+    def test_mixed_dtype_adapter(
+        self,
+        device: str,
+        operation: str,
+        dtype: torch.dtype,
+        mode: str | None,
+        cpu_rhs: bool,
+    ) -> None:
         from torch._native.ops.pointwise import overrides, table
 
         if (
@@ -374,24 +393,25 @@ class TestPointwiseKernel(TestCase):
         ):
             self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == operation)
-        integer = operation.startswith("bitwise_")
+        kwargs = {} if mode is None else {"rounding_mode": mode}
         with torch.backends.python_native.cutedsl.disabled():
             x = torch.full(
                 (32,),
-                1 if integer else 0,
+                -7 if mode is not None else 1,
                 device=device,
-                dtype=torch.int32 if integer else torch.float32,
+                dtype=dtype,
             )
-            y = (
-                torch.tensor(3, dtype=torch.int64)
-                if integer
-                else torch.zeros(32, device=device, dtype=torch.float64)
+            y = torch.full(
+                () if cpu_rhs else (32,),
+                3 if cpu_rhs or mode else 0,
+                device="cpu" if cpu_rhs else device,
+                dtype=torch.int64 if dtype is torch.int32 else torch.float64,
             )
-            expected = (
-                torch.bitwise_left_shift(x, y) if integer else torch.logaddexp(x, y)
+            expected = getattr(torch.ops.aten, operation.partition(".")[0])(
+                x, y, **kwargs
             )
-        self.assertTrue(overrides._make_cond(row, "functional")(x, y))
-        actual = overrides._make_impl(row, "functional")(x, y)
+        self.assertTrue(overrides._make_cond(row, "functional")(x, y, **kwargs))
+        actual = overrides._make_impl(row, "functional")(x, y, **kwargs)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @onlyCUDA

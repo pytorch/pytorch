@@ -679,7 +679,7 @@ def _build_plan(
     memory_inputs = len(streaming_inputs)
     vector_storage_bits = max(storage_bits, output_bits)
     preset_dtype = streaming_inputs[0].dtype if streaming_inputs else out_dtypes[0]
-    preset_name = getattr(fn, "__name__", "")
+    preset_name = op_name.removeprefix("aten::")
     cfg = _choose_config(
         math.prod(shape),
         compute.width,
@@ -809,12 +809,14 @@ def _build_plan(
             tma,
             input_types,
             result_types=result_types,
+            adaptive_groups=preset_name == "pow.Tensor_Tensor"
+            and torch2cute[storage] is cutlass.BFloat16,
         )
         cin, cout = op.fake_args(
             tma, tuple(torch2cute[t.dtype] for t in inputs), dynamic=True
         )
         path = "tma"
-        kkey = common + (path, tma.transposed, tma.rows_first)
+        kkey = common + (path, tma.transposed, tma.rows_first, op.adaptive_groups)
     elif vec1 or rg is not None:
         if rg is None:
             cin = [

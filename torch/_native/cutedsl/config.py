@@ -116,20 +116,6 @@ def pointwise_presets(
     """Return ascending (minimum elements, work per thread, vector bits) presets."""
     name = op.removeprefix("_").split(".")[0]
     name = _OP_ALIASES.get(name, name)
-    if (
-        name == "identity"
-        and nin == 1
-        and compute_bits <= 32
-        and storage_bits in (16, 32)
-    ):
-        return (
-            (0, 1, 128),
-            (
-                COPY_DENSE_MIN_BYTES // (storage_bits // 8),
-                COPY_DENSE_WORK_PER_THREAD,
-                128,
-            ),
-        )
     if rowgap:
         if (
             name == "add"
