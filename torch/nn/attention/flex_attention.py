@@ -2429,9 +2429,10 @@ def _check_traced_kv_batch(
 
     # Value must match key's batch, since the Triton templates index value with
     # key's batch. When no batch is unbacked, a value batch statically different
-    # from key's keeps main's behavior (eager broadcasts a batch-1 value). Read
-    # before _check_kv_batch, whose asserts can replace an unbacked bq or bk with a
-    # constant.
+    # from key's keeps main's behavior: the eager backend broadcasts a batch-1
+    # value, while the Triton templates can read past value when value's batch is 1
+    # and key's is > 1. Read before _check_kv_batch, whose asserts can replace an
+    # unbacked bq or bk with a constant.
     unbacked = any(has_free_unbacked_symbols(b) for b in (bq, bk, bv))
     _check_kv_batch(bk)
     if unbacked or not statically_known_true(bk != bv):
