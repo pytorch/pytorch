@@ -24,6 +24,14 @@ def normalize_quantize_dim(dim: object, ndim: int) -> tuple[int, int]:
     return first, second
 
 
+def _get_quant_block_size(scaling_type: int) -> tuple[int, int]:
+    from torch.nn.functional import ScalingType
+
+    if scaling_type == ScalingType.BlockWise1x32.value:
+        return (1, 32)
+    raise ValueError(f"unsupported quantization scaling type: {scaling_type}")
+
+
 def _get_quant_format(
     qdata_dtype: torch.dtype, scaling_algorithm: int, scaling_type: int
 ) -> _TensorQuantFormat:

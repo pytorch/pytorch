@@ -1,5 +1,6 @@
 import torch
 from torch.utils._quantize_tensor_validation import (
+    _get_quant_block_size,
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
@@ -28,7 +29,10 @@ def _validate_blockscaled_xpu(
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
     )
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
+    outer_block_size, inner_block_size = _get_quant_block_size(scaling_type)
     square = scaling_type_use_square_block_size
+    if square:
+        outer_block_size = inner_block_size
     if dual:
         axes = _quantize_tensor_dual_validate_inputs(
             quant_format, input, dim, swizzle_type, square
@@ -37,15 +41,15 @@ def _validate_blockscaled_xpu(
         axes = _quantize_tensor_validate_inputs(
             quant_format, input, dim, swizzle_type, square
         )
-    # Dual quantizes along both axes, even when each scale covers only 1x32.
+    # Dual uses the inner block size along both axes, one per direction.
     axes_to_check = axes if dual or square else axes[1:]
     for axis in axes_to_check:
         size = input.shape[axis]
         torch._check_value(
-            size % 32 == 0,
-            lambda: f"quantized axis {axis} must be divisible by 32; got size {size}",
+            size % inner_block_size == 0,
+            lambda: f"quantized axis {axis} must be divisible by {inner_block_size}; got size {size}",
         )
-    return axes, (32, 32) if square else (1, 32)
+    return axes, (outer_block_size, inner_block_size)
 
 
 def _quantize_tensor_xpu_impl(

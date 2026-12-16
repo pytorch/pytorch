@@ -27,14 +27,6 @@ _CUDA_GRID_Z_MAX = 2**16 - 1
 _CUDA_TMA_MAX_DIM = 2**32
 
 
-def _get_quant_block_size(scaling_type: int) -> tuple[int, int]:
-    from torch.nn.functional import ScalingType
-
-    if scaling_type == ScalingType.BlockWise1x32.value:
-        return (1, 32)
-    raise ValueError(f"unsupported quantization scaling type: {scaling_type}")
-
-
 def _layout_ceil_div(num: int, den: int) -> int:
     return num // den + (num % den != 0)
 

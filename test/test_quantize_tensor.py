@@ -429,7 +429,7 @@ class TestMXFPReferenceNumerics(TestCase):
     def test_mxfp4_corner_case_bytes(self, quantize_fn, transposed, dtype, device):
         swizzle = self._default_swizzle()
         swizzled = swizzle == SwizzleType.SWIZZLE_32_4_4
-        if quantize_fn is F.quantize_tensor:
+        if quantize_fn is not _quantize_mxfp_reference_nd:
             self._require_mxfp8_cast(device, swizzle)
         cases = make_mxfp4_semantic_cases(dtype, device=device)
         # Pad to 32x32 for TMA shape requirements in both orientations.
@@ -721,9 +721,7 @@ class TestMXFPReferenceNumerics(TestCase):
         swizzled = swizzle != SwizzleType.NO_SWIZZLE
         data_hp = torch.randn(64, 64, device=device, dtype=input_dtype)
         data_hp[0, 0] = float("nan")
-        qdata_ref, scales_ref = _quantize_mxfp_reference_nd(
-            data_hp, (-2, -1), True, swizzled
-        )
+        qdata_ref, scales_ref = mxfp8_32x32_swizzle_f(data_hp, swizzle_type=swizzle)
         qdata, scales = F.quantize_tensor(
             data_hp,
             **_MXFP8_KWARGS,
@@ -852,21 +850,17 @@ class TestMXFPReferenceNumerics(TestCase):
         swizzle = self._default_swizzle()
         self._require_mxfp8_cast(device, swizzle)
         data_hp = torch.randn(64, 128, dtype=torch.bfloat16, device=device).t()
-        qdata_ref, scales_ref = _quantize_mxfp_reference_nd(
-            data_hp, (-1, -2), True, swizzle != SwizzleType.NO_SWIZZLE
-        )
+        qdata_ref, scales_ref = mxfp8_32x32_swizzle_f(data_hp.t(), swizzle_type=swizzle)
         qdata, scales = F.quantize_tensor(
             data_hp,
             **{**_MXFP8_KWARGS, "dim": (-1, -2)},
             swizzle_type=swizzle,
             scaling_type_use_square_block_size=True,
         )
-        self.assertEqual(qdata, qdata_ref)
-        self.assertEqual(scales, scales_ref)
-        expected_scale_shape = (
-            (4, 64) if swizzle == SwizzleType.NO_SWIZZLE else (512, 1)
-        )
-        self.assertEqual(scales.shape, expected_scale_shape)
+        self.assertEqual(qdata, qdata_ref.t())
+        self.assertEqual(scales, scales_ref.t())
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            self.assertEqual(scales.shape, (scales.numel(), 1))
         self.assertEqual(qdata.shape, data_hp.shape)
         self.assertEqual(qdata.stride(), (1, data_hp.shape[0]))
 

@@ -17,14 +17,12 @@ def _batch_offset(batch, batch_shape, batch_strides):
 
 @triton.jit
 def _magnitude_bits(values):
-    # Unsigned magnitude bits order finite inputs and propagate any NaN or Inf.
     return values.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
 
 
 @triton.jit
 def _to_fp32(values):
     if values.dtype == tl.uint16:
-        # BF16 bits occupy the upper half of the equivalent FP32 value.
         return (values.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
     else:
         return values.to(tl.float32)
