@@ -6223,6 +6223,10 @@ class TestTuningProcess(TestCase):
                     for p in procs:
                         p.shutdown()
 
+
+class TestTuningProcessCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(GPU_TYPE != "cuda", "CUDA/ROCm UUID test")
     @config.patch({"autotune_multi_device": True})
     def test_subprocess_with_host_gpu_uuids_sees_one_device(self):
@@ -9777,14 +9781,12 @@ instantiate_device_type_tests(
     TestMaxAutotunePrecompileAccelerator,
     globals(),
     except_for="cpu",
-    allow_mps=True,
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestMaxAutotuneRemoteCache,
     globals(),
     except_for="cpu",
-    allow_mps=True,
     allow_xpu=True,
 )
 
