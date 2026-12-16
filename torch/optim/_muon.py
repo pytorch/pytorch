@@ -99,16 +99,15 @@ def _multi_tensor_zeropower_via_newtonschulz(
             updates[i] = _zeropower_via_newtonschulz(u, ns_coefficients, ns_steps, eps)
         return updates
 
-    batch_indices: dict[torch.Size, list[int]] = {}
-    for i, shape in enumerate([u.shape for u in updates]):
-        batch_indices.setdefault(shape, []).append(i)
+    batch_indices: dict[tuple[torch.device, torch.Size], list[int]] = {}
+    for i, u in enumerate(updates):
+        batch_indices.setdefault((u.device, u.shape), []).append(i)
     chunks = []
-    for shape, indices in batch_indices.items():
+    for (_, shape), indices in batch_indices.items():
         numel = shape.numel()
         size = max(1, _MAX_NS_BATCH_NUMEL // numel) if numel else 1
         chunks += [indices[k : k + size] for k in range(0, len(indices), size)]
 
-    device = updates[0].device
     batches = []
     for chunk in chunks:
         if len(chunk) == 1:
@@ -118,6 +117,7 @@ def _multi_tensor_zeropower_via_newtonschulz(
             updates[chunk[0]] = batch
         else:
             shape = updates[chunk[0]].shape
+            device = updates[chunk[0]].device
             batch_shape = (len(chunk), *shape)
             batch = torch.empty(batch_shape, dtype=torch.bfloat16, device=device)
             torch._foreach_copy_(batch.unbind(), [updates[i] for i in chunk])
