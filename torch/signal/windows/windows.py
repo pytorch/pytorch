@@ -720,6 +720,13 @@ def general_cosine(
 
     _window_function_checks("general_cosine", M, dtype, layout)
 
+    if not isinstance(a, Iterable):
+        raise TypeError("Coefficients must be a list/tuple")
+
+    a = list(a)
+    if not a:
+        raise ValueError("Coefficients cannot be empty")
+
     if M == 0:
         return torch.empty(
             (0,), dtype=dtype, layout=layout, device=device, requires_grad=requires_grad
@@ -729,12 +736,6 @@ def general_cosine(
         return torch.ones(
             (1,), dtype=dtype, layout=layout, device=device, requires_grad=requires_grad
         )
-
-    if not isinstance(a, Iterable):
-        raise TypeError("Coefficients must be a list/tuple")
-
-    if not a:
-        raise ValueError("Coefficients cannot be empty")
 
     constant = 2 * torch.pi / (M if not sym else M - 1)
 
