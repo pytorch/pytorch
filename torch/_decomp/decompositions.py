@@ -872,6 +872,9 @@ def slice_scatter(
     end: int | None = None,
     step: int = 1,
 ):
+    if step <= 0:
+        raise RuntimeError("slice step must be positive")
+
     dim = utils.canonicalize_dim(input.ndim, dim)
     dim_size = input.shape[dim]
     start, end = _normalize_start_end(input, dim, start, end)
