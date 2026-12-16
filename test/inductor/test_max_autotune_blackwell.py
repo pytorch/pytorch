@@ -1955,9 +1955,7 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             tol=1e-5 if "mean" in op else 0,
             lo=1,
-            # torchTLX's reduction epilogue would take center from the native
-            # template under test; facebookexperimental/triton#5725 fixes that.
-            **{"triton.template_reduction_epilogue": True, "triton.tlx_mode": None},
+            **{"triton.template_reduction_epilogue": True},
         )
         # The reductions fuse; nodes reading their finished results run after.
         after = op in ("mean", "mean_and_sqmean", "center")
