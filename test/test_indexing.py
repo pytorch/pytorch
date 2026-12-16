@@ -24,6 +24,7 @@ from torch.testing._internal.common_device_type import (
     largeMPSBufferTest,
     largeTensorTest,
     onlyAccelerator,
+    onlyCUDA,
     skipCUDAIf,
     skipXLA,
     skipXPUIf,
@@ -2589,6 +2590,35 @@ class TestIndexingDevice(TestCase):
         out.index_add_(0, idx, src)
         self.assertEqual(out.cpu(), expected)
 
+    @onlyAccelerator
+    @dtypes(torch.bool, torch.bfloat16, torch.float32)
+    def test_index_single_dim_copies_bits(self, device, dtype):
+        # The element gather copies elements bit for bit (NaN payloads, signed
+        # zeros, bool bytes other than 0 and 1), for negative indices too.
+        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[dtype.itemsize]
+        info = torch.iinfo(int_dtype)
+        n = 300001
+        bits = torch.randint(info.min, info.max, (n,), dtype=int_dtype, device=device)
+        idx = torch.randint(-n, n, (200000,), device=device)
+        actual = bits.view(dtype)[idx].view(int_dtype).cpu()
+        self.assertEqual(actual, bits.cpu()[idx.cpu()], atol=0, rtol=0)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16, torch.float32)
+    def test_index_strided_index(self, device, dtype):
+        # x[idx[::step]]: on gfx1250, wide rows at a row count above the
+        # row-sized launch thresholds (4 rows and 6144 16-byte vectors per
+        # multiprocessor) take the strided-index row gather, negative indices
+        # included; 64 rows and 128-element rows take other paths.
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        for row_elems in (128, 1536, 8192):
+            rows = max(4 * cus, 6144 * 16 * cus // (row_elems * dtype.itemsize)) + 7
+            src = make_tensor((1024, row_elems), device=device, dtype=dtype)
+            for n in (64, rows):
+                for step in (2, 3):
+                    idx = torch.randint(-1024, 1024, (n * step,), device=device)[::step]
+                    self.assertEqual(src[idx], src.cpu()[idx.cpu()], atol=0, rtol=0)
+
 
 class TestIndexingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -2888,33 +2918,6 @@ class TestIndexingCUDA(TestCase):
 
         self.assertTrue(ran_sorted)
         self.assertEqual(source.grad, expected, atol=0, rtol=0)
-
-    @dtypes(torch.bool, torch.bfloat16, torch.float32)
-    def test_index_single_dim_copies_bits(self, device, dtype):
-        # The element gather copies elements bit for bit (NaN payloads, signed
-        # zeros, bool bytes other than 0 and 1), for negative indices too.
-        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[dtype.itemsize]
-        info = torch.iinfo(int_dtype)
-        n = 300001
-        bits = torch.randint(info.min, info.max, (n,), dtype=int_dtype, device=device)
-        idx = torch.randint(-n, n, (200000,), device=device)
-        actual = bits.view(dtype)[idx].view(int_dtype).cpu()
-        self.assertEqual(actual, bits.cpu()[idx.cpu()], atol=0, rtol=0)
-
-    @dtypes(torch.bfloat16, torch.float32)
-    def test_index_strided_index(self, device, dtype):
-        # x[idx[::step]]: on gfx1250, wide rows at a row count above the
-        # row-sized launch thresholds (4 rows and 6144 16-byte vectors per
-        # multiprocessor) take the strided-index row gather, negative indices
-        # included; 64 rows and 128-element rows take other paths.
-        cus = torch.cuda.get_device_properties(device).multi_processor_count
-        for row_elems in (128, 1536, 8192):
-            rows = max(4 * cus, 6144 * 16 * cus // (row_elems * dtype.itemsize)) + 7
-            src = make_tensor((1024, row_elems), device=device, dtype=dtype)
-            for n in (64, rows):
-                for step in (2, 3):
-                    idx = torch.randint(-1024, 1024, (n * step,), device=device)[::step]
-                    self.assertEqual(src[idx], src.cpu()[idx.cpu()], atol=0, rtol=0)
 
 
 # The tests below are from NumPy test_indexing.py with some modifications to
