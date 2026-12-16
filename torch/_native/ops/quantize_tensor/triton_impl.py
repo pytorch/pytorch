@@ -4,7 +4,6 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
-    _TensorQuantFormat,
 )
 
 from ... import triton_utils as tu
@@ -30,10 +29,6 @@ def _validate_blockscaled_xpu(
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
     )
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
-    torch._check_value(
-        quant_format == _TensorQuantFormat.MXFP8,
-        lambda: f"quantize_tensor on XPU does not support {quant_format.value}",
-    )
     outer_block_size, inner_block_size = _get_quant_block_size(scaling_type)
     square = scaling_type_use_square_block_size
     if square:

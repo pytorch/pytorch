@@ -15,7 +15,10 @@ def _prepare_blockscaled(
     order = (*batch_axes, *axes)
     inverse = tuple(order.index(axis) for axis in range(input.ndim))
     matrix = input.permute(order)
-    qdata = matrix.new_empty(matrix.shape, dtype=qdata_dtype)
+    pack = 2 if qdata_dtype == torch.float4_e2m1fn_x2 else 1
+    qdata = matrix.new_empty(
+        (*matrix.shape[:-1], matrix.shape[-1] // pack), dtype=qdata_dtype
+    )
     scales = matrix.new_empty(
         # Expand the outer tile axis so scaled_mm sees one scale per row.
         (*matrix.shape[:-1], matrix.shape[-1] // block_cols),
