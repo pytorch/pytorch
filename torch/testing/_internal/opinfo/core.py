@@ -1395,18 +1395,18 @@ def test_foo(self, device, dtype, op):
         conj_samples = list(samples)
 
         def conjugate(tensor):
-            _requires_grad = tensor.requires_grad
-            tensor = tensor.conj()
-            return tensor.requires_grad_(_requires_grad)
+            # Detach so a tensor that requires grad stays a leaf, which gradient checks need.
+            return tensor.detach().conj().requires_grad_(tensor.requires_grad)
 
         for sample in conj_samples:
             # Only tensors and sequences of tensors are conjugated: other inputs (e.g. the int in eye) are left as is
             if isinstance(sample.input, torch.Tensor):
                 sample.input = conjugate(sample.input)
-            elif isinstance(sample.input, tuple):
-                sample.input = (conjugate(sample.input[0]), *sample.input[1:])
-            elif isinstance(sample.input, list):
-                sample.input[0] = conjugate(sample.input[0])
+            elif isinstance(sample.input, (tuple, list)):
+                # Build a new sequence: generators may share one list across samples.
+                if sample.input and isinstance(sample.input[0], torch.Tensor):
+                    first, *rest = sample.input
+                    sample.input = type(sample.input)([conjugate(first), *rest])
             elif not isinstance(
                 sample.input, (bool, int, float, complex, str, type(None))
             ):
