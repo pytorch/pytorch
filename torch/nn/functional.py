@@ -4640,7 +4640,8 @@ def multilabel_soft_margin_loss(
        reduction (str, optional): Specifies the reduction to apply to the output:
                                   'none' | 'mean' | 'sum'. 'mean': the mean of the output is taken.
                                   'sum': the output will be summed. 'none': no reduction will be applied.
-                                  Default: 'mean'.
+                                  The output is always first averaged over classes (after applying
+                                  :attr:`weight`), giving one loss per sample. Default: 'mean'.
 
     Returns:
        Tensor: Multilabel soft margin loss.
