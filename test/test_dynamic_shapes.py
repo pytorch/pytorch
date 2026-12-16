@@ -4701,10 +4701,12 @@ class TestUnbacked(TestCase):
 
         b = torch.ones(2)
         self.assertEqual(func(torch.tensor([1, 1, 2, 2]), b), b * 2)
-        with self.assertRaises(RuntimeError):
-            func(torch.tensor([1, 2, 3, 3]), b)
-        with self.assertRaises(RuntimeError):
-            func(torch.tensor([1, 1, 2, 3]), b)
+        # One runtime assert for the whole And fails on either part.
+        for bad in ([1, 2, 3, 3], [1, 1, 2, 3]):
+            with self.assertRaisesRegex(
+                RuntimeError, r"Eq\(u\d+, u\d+\) & Eq\(u\d+, u\d+\)"
+            ):
+                func(torch.tensor(bad), b)
 
     def test_deferred_and_assert_returns_false_without_state(self):
         # A checked And stays one runtime assert, so an And that is known to be False
