@@ -598,6 +598,51 @@ class TestComplexTensorGeneric(TestCase):
         actual = grad(InterleavedComplexTensor(a).requires_grad_())
         self.assertEqual(actual.as_interleaved(), expected)
 
+    @parametrize(
+        "case", ["diagonal_div", "diagonal_mul", "diagonal_copy", "slice_tril"]
+    )
+    def test_inplace_on_view_writes_through(self, case: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        fn = {
+            "diagonal_div": lambda t: t.diagonal().div_(2),
+            "diagonal_mul": lambda t: t.diagonal().mul_(2j),
+            "diagonal_copy": lambda t: t.diagonal().copy_(torch.ones(4) * 1j),
+            "slice_tril": lambda t: t[..., 1:].tril_(),
+        }[case]
+        expected = torch.randn(4, 4, dtype=torch.complex64)
+        actual = ComplexTensor.from_interleaved(expected.clone())
+        fn(actual)
+        fn(expected)
+        self.assertEqual(actual.as_interleaved(), expected)
+
+    def test_householder_product_complex_tensor_cotangent(self):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a, ct = torch.randn(2, 5, 3, dtype=torch.complex128)
+        tau = torch.randn(3, dtype=torch.complex128)
+
+        def grads(ct):
+            inputs = [a.clone().requires_grad_(), tau.clone().requires_grad_()]
+            out = torch.linalg.householder_product(*inputs) * ct
+            torch.view_as_real(out).square().sum().backward()
+            return [
+                x.grad.as_interleaved() if isinstance(x.grad, ComplexTensor) else x.grad
+                for x in inputs
+            ]
+
+        self.assertEqual(grads(ComplexTensor.from_interleaved(ct)), grads(ct))
+
+    def test_eig_complex_tensor_cotangent_raises(self):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a = torch.randn(4, 4, dtype=torch.complex128, requires_grad=True)
+        ct = ComplexTensor.from_interleaved(torch.randn(4, 4, dtype=torch.complex128))
+        L, V = torch.linalg.eig(a)
+        loss = L.abs().sum() + (V * ct).abs().sum()
+        with self.assertRaisesRegex(TypeError, "Multiple dispatch failed"):
+            loss.backward()
+
     def test_interleaved_views_input(self):
         from torch._subclasses.complex_tensor import InterleavedComplexTensor
 
@@ -686,12 +731,24 @@ class TestComplexTensorGeneric(TestCase):
             "add_",
             "mul_",
             "fill_",
+            "zero_",
+            "masked_fill_",
+            "index_put_",
+            "index_add_",
+            "scatter_add_",
         ],
     )
-    def test_conj_neg_bits(self, op: str, neg: bool, conj: bool, inference_mode: bool):
-        from torch._subclasses.complex_tensor import ComplexTensor
+    @parametrize("interleaved", [False, True])
+    def test_conj_neg_bits(
+        self, op: str, neg: bool, conj: bool, inference_mode: bool, interleaved: bool
+    ):
+        from torch._subclasses.complex_tensor import (
+            ComplexTensor,
+            InterleavedComplexTensor,
+        )
 
         other = torch.tensor([5 + 6j, 7 + 8j])
+        index = torch.tensor([1, 0])
         fn = {
             "vdot": lambda t: torch.vdot(t, other),
             "view_as_real": lambda t: torch.view_as_real(t.resolve_conj()),
@@ -700,22 +757,32 @@ class TestComplexTensorGeneric(TestCase):
             "add_": lambda t: t.add_(other),
             "mul_": lambda t: t.mul_(other),
             "fill_": lambda t: t.fill_(2j),
+            "zero_": lambda t: t.zero_(),
+            "masked_fill_": lambda t: t.masked_fill_(index.bool(), 2j),
+            "index_put_": lambda t: t.index_put_((index,), other),
+            "index_add_": lambda t: t.index_add_(0, index, other, alpha=2),
+            "scatter_add_": lambda t: t.scatter_add_(0, index, other),
         }.get(op, getattr(torch, op, None))
 
         with torch.inference_mode(inference_mode):
             expected = torch.tensor([1 + 2j, 3 - 4j])
-            re, im = expected.real.clone(), expected.imag.clone()
-            x = ComplexTensor(
-                torch._neg_view(-re) if neg else re,
-                torch._neg_view(-im) if neg != conj else im,
-            )
+            if interleaved:
+                x = -expected if neg else expected.clone()
+                x = x.conj_physical().conj() if conj else x
+                x = InterleavedComplexTensor(torch._neg_view(x) if neg else x)
+            else:
+                re, im = expected.real.clone(), expected.imag.clone()
+                x = ComplexTensor(
+                    torch._neg_view(-re) if neg else re,
+                    torch._neg_view(-im) if neg != conj else im,
+                )
             self.assertEqual(x.is_neg(), neg)
             self.assertEqual(x.is_conj(), conj)
 
             out, ref = fn(x), fn(expected)
             if op.endswith("_"):
                 out, ref = x, expected
-            if isinstance(out, ComplexTensor):
+            if isinstance(out, ComplexTensor | InterleavedComplexTensor):
                 out = out.as_interleaved()
             self.assertEqual(out, ref)
 
