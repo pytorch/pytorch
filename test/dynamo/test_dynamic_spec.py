@@ -1418,12 +1418,13 @@ class TestInputOutsideSpec(TestCase):
         x = torch.randn(3)
         self._check(lambda x, n: x * n, spec, (x, 4), (x, 10), "2 <= n <= 8")
 
-    def test_shared_var(self):
+    def test_shared_shape_var(self):
         batch = ShapeVar("batch")
         spec = {"x": TensorSpec([batch, STATIC]), "y": TensorSpec([batch, STATIC])}
-        x, y = torch.randn(4, 3), torch.randn(6, 3)
+        good = (torch.randn(4, 3), torch.randn(4, 3))
+        bad = (torch.randn(4, 3), torch.randn(6, 3))
         reason = r"y\.size\(\)\[0\] == x\.size\(\)\[0\]"
-        self._check(lambda x, y: x.sum(0) + y.sum(0), spec, (x, x), (x, y), reason)
+        self._check(lambda x, y: x.sum(0) + y.sum(0), spec, good, bad, reason)
 
     def test_mark_unbacked(self):
         x = torch.randn(10, 3)
