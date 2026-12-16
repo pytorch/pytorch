@@ -646,9 +646,9 @@ class CppPrinter(ExprPrinter):
             raise AssertionError("RoundDecimal expects exactly two arguments")
         number, ndigits = expr.args
         if number.is_integer:
-            # ndigits < 0 should have been filtered by the sympy function
             if ndigits >= 0:
-                raise AssertionError("ndigits must be negative for integer inputs")
+                # pyrefly: ignore [missing-attribute]
+                return self._print(number)
             raise ValueError(
                 f"For integer inputs, only non-negative ndigits are currently supported, but got {ndigits}."
             )

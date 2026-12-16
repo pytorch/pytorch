@@ -157,9 +157,9 @@ class MetalExprPrinter(ExprPrinter_):
             raise AssertionError(f"expected 2 args, got {len(expr.args)}")
         number, ndigits = expr.args
         if number.is_integer:
-            # ndigits < 0 should have been filtered by the sympy function
             if ndigits >= 0:
-                raise AssertionError(f"expected ndigits < 0, got {ndigits}")
+                # pyrefly: ignore [missing-attribute]
+                return self._print(number)
             raise ValueError(
                 f"For integer inputs, only non-negative ndigits are currently supported, but got {ndigits}."
             )
