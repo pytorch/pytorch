@@ -224,6 +224,7 @@ void launch_reduce_scatter_offset_kernel(
           ReduceScatterMode::ContiguousCta>
           <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
               window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       break;
     case ReduceScatterMode::PerRowWarp:
       reduce_scatter_offset_kernel<
@@ -232,6 +233,7 @@ void launch_reduce_scatter_offset_kernel(
           ReduceScatterMode::PerRowWarp>
           <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
               window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       break;
     case ReduceScatterMode::PerRowCta:
       reduce_scatter_offset_kernel<
@@ -240,9 +242,9 @@ void launch_reduce_scatter_offset_kernel(
           ReduceScatterMode::PerRowCta>
           <<<num_ctas, RS_THREADS_PER_CTA, 0, stream>>>(
               window, info, fixed_dim_size, col_sharded, outer_stride, devcomm);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       break;
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #endif // NCCL_DEVICE_HAS_REDUCE_COPY
