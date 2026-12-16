@@ -706,7 +706,7 @@ class B2BGEMMTest(TestCase):
     def test_b2b_gemm_precision(
         self, device, left_assoc, inner_dtype, outer_dtype, allow_tf32
     ):
-        if allow_tf32 and not torch.cuda.is_tf32_supported():
+        if allow_tf32 and GPU_TYPE == "cuda" and not torch.cuda.is_tf32_supported():
             self.skipTest("TF32 is not supported")
 
         def fn(a, b, c):
