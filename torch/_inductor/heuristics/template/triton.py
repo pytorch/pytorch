@@ -3706,10 +3706,52 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
+                "USE_CLC": self._use_clc(
+                    kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
+                ),
             }
+            out["TILE_PREFETCH_DEPTH"] = (
+                min(
+                    64,
+                    max(1, config.triton.blackwell_persistent_clc_tile_prefetch_depth),
+                )
+                if out["USE_CLC"]
+                else 1
+            )
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _use_clc(
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        template_kwargs: dict[str, Any],
+        autows: bool,
+    ) -> bool:
+        """Whether to schedule this autoWS config's tiles with CLC. Skipped for a
+        single K tile or at most one wave of tiles (judged at size hints), where
+        CLC only adds its fixed cost; only mm/addmm are validated."""
+        two_ctas = template_kwargs.get("TWO_CTAS", False)
+        if not (
+            config.triton.blackwell_persistent_clc
+            and (config.triton.blackwell_persistent_clc_two_ctas or not two_ctas)
+            and autows
+            and op_name in ("mm", "addmm")
+            and isinstance(kernel_inputs, MMKernelInputs)
+            # CLC's grid covers every tile, so it would also take carved-out SMs.
+            and not torch._C._get_sm_carveout_experimental()
+        ):
+            return False
+        m, n, k = kernel_inputs.mnk_hinted()
+        if k <= template_kwargs["BLOCK_K"]:
+            return False
+        tiles_m = math.ceil(m / template_kwargs["BLOCK_M"])
+        if two_ctas:
+            # must match blackwell_persistent_mm_grid's cluster-aligned M tiles
+            tiles_m = (tiles_m + 1) // 2 * 2
+        tiles = tiles_m * math.ceil(n / template_kwargs["BLOCK_N"])
+        return tiles > get_num_sms(two_ctas=two_ctas)
 
     @staticmethod
     def _autows_constraints_ok(
