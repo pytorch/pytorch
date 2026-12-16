@@ -307,11 +307,6 @@ def decompose_complex_in_graph(
         return gm
 
     interleaved = _needs_interleaved(gm)
-    # `register_inductor` ops reject `ComplexTensor` inputs that require grad.
-    if torch.is_grad_enabled() and any(
-        n.target in INDUCTOR_OVERLOADS for n in gm.graph.nodes
-    ):
-        interleaved = [True] * len(interleaved)
     out_nodes, out_spec = pytree.tree_flatten(gm.graph.output_node().args[0])
     out_metas = [
         n.meta.get("val") if isinstance(n, fx.Node) else None for n in out_nodes
@@ -340,6 +335,12 @@ def decompose_complex_in_graph(
     with fx_traceback.preserve_node_meta():
         out = make_fx(wrapper, decomposition_table=decompositions)(*flat_args)
     # Inductor classifies backward inputs by placeholder name, e.g. `tangents_*`.
+    # Free those names first, since `_rename` uniquifies names that are already taken.
+    names = {n.name for n in gm.graph.find_nodes(op="placeholder")}
+    for n in out.graph.nodes:
+        if n.name in names:
+            n._rename(f"{n.name}_retraced")
+    out.graph._graph_namespace._used_names -= names
     for old, new in zip(
         gm.graph.find_nodes(op="placeholder"),
         out.graph.find_nodes(op="placeholder"),
