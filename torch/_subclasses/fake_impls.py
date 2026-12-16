@@ -56,8 +56,10 @@ from torch._subclasses.fake_tensor import (
     maybe_set_real_tensor,
     maybe_set_sym_memo,
     run_fallback_kernel,
+    UnsupportedFakeTensorException,
     UnsupportedOperatorException,
 )
+from torch._subclasses.meta_utils import is_sparse_compressed
 from torch.fx.operator_schemas import _normalize_function_or_error
 from torch.utils._stats import count_label
 
@@ -724,6 +726,51 @@ def sparse_compressed_constructors(
     )
 
 
+@register_op_impl(aten.sparse_mask.default)
+def sparse_mask(
+    fake_mode: FakeTensorMode, func: OpOverload, self: FakeTensor, mask: FakeTensor
+) -> FakeTensor:
+    # With a strided self, the kernel recomputes the mask's sparsity pattern
+    # via nonzero, which is data-dependent and whose meta raises by default.
+    # The result has the mask's structure, so build it from the mask's
+    # metadata instead. Other cases keep the existing path; with nnz == 0 or
+    # numel == 0 eager returns mask.to(...), which keeps the mask's index
+    # dtype, so leave those too.
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_eq
+
+    if (
+        self.layout != torch.strided
+        or not is_sparse_compressed(mask)
+        or not guard_or_false(sym_eq(self.shape, mask.shape))
+        or guard_or_false(mask._nnz() == 0)
+        or guard_or_false(mask.numel() == 0)
+    ):
+        return NotImplemented
+    out_device, _ = FakeTensor._find_common_device(func, [self, mask])
+    with (
+        in_kernel_invocation_manager(fake_mode),
+        torch.sparse.check_sparse_tensor_invariants(False),
+    ):
+        if mask.layout in (torch.sparse_csr, torch.sparse_bsr):
+            compressed, plain = mask.crow_indices(), mask.col_indices()
+        else:
+            compressed, plain = mask.ccol_indices(), mask.row_indices()
+        # Eager's plain indices are row 1 of a (2, *plain.shape) buffer.
+        plain_buf = torch.empty((2, *plain.shape), dtype=torch.long, device="meta")
+        out = torch.ops.aten._sparse_compressed_tensor_unsafe.default(
+            torch.empty(compressed.shape, dtype=torch.long, device="meta"),
+            plain_buf[1],
+            torch.empty(mask.values().shape, dtype=self.dtype, device="meta"),
+            self.shape,
+            dtype=self.dtype,
+            layout=mask.layout,
+            device=torch.device("meta"),
+        )
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, out, out_device
+    )
+
+
 @register_op_impl(aten._to_dense.default)
 def _to_dense(
     fake_mode: FakeTensorMode,
@@ -763,7 +810,12 @@ def _to_dense(
 @register_op_impl(
     lambda func: torch.Tag.dynamic_output_shape in func.tags
     and func
-    not in [aten.index.Tensor, aten.nonzero.default, aten.repeat_interleave.Tensor]
+    not in [
+        aten.index.Tensor,
+        aten.nonzero.default,
+        aten.repeat_interleave.Tensor,
+        aten._ctc_loss.Tensor,
+    ]
 )
 def dyn_shape(
     fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
@@ -1424,6 +1476,69 @@ def repeat_interleave_tensor(
     return repeats.new_empty(output_size)  # type: ignore[return-value]
 
 
+@register_op_impl(aten._ctc_loss.Tensor)
+def ctc_loss_tensor(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: FakeTensor,
+    target_lengths: FakeTensor,
+    blank: int = 0,
+    zero_infinity: bool = False,
+) -> tuple[FakeTensor, FakeTensor]:
+    if (
+        fake_mode.shape_env is None
+        or not fake_mode.shape_env.allow_dynamic_output_shape_ops
+    ):
+        raise DynamicOutputShapeException(func)
+
+    device = log_probs.device
+    if input_lengths.device != device or target_lengths.device != device:
+        raise UnsupportedFakeTensorException(
+            "ctc_loss: input_lengths and target_lengths must be on log_probs.device"
+        )
+
+    from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
+
+    lp_dim, t_dim = log_probs.dim(), targets.dim()
+    torch._check(lp_dim == 3, lambda: f"log_probs must be 3-D, got {lp_dim}-D")
+    torch._check(t_dim in (1, 2), lambda: f"targets must be 1-D or 2-D, got {t_dim}-D")
+    T, batch_size, num_labels = log_probs.shape
+    torch._check(0 <= blank < num_labels, lambda: "blank must be in label range")
+    for name, lengths in (("input", input_lengths), ("target", target_lengths)):
+        torch._check(
+            is_integer_dtype(lengths.dtype), lambda: f"{name}_lengths must be integral"
+        )
+        torch._check(
+            lengths.numel() == batch_size,
+            lambda: f"{name}_lengths must be of size batch_size",
+        )
+    if t_dim == 2:
+        torch._check(
+            targets.size(0) == batch_size,
+            lambda: "targets.size(0) must equal batch_size",
+        )
+
+    max_target_len = targets.size(-1)
+    if isinstance(max_target_len, int) and max_target_len == 0:
+        alpha_len = 1
+    else:
+        # log_alpha is (batch, T, 2 * max(target_lengths) + 1). Use a bare
+        # unbacked symbol for the last dim so it can be bound from the output.
+        # Callers that drop log_alpha (e.g. the composite ctc_loss) won't bind
+        # it, so mark it ignorable; it is bound again wherever _ctc_loss.Tensor
+        # itself is traced.
+        shape_env = fake_mode.shape_env
+        alpha_len = shape_env.create_unbacked_symint()
+        shape_env.ignorable_fresh_unbacked_symbols.append(alpha_len.node._expr)
+        _constrain_range_for_size(alpha_len, min=1)
+        torch._check(alpha_len <= 2 * max_target_len + 1)
+    neg_log_likelihood = log_probs.new_empty(batch_size)
+    log_alpha = log_probs.new_empty((batch_size, T, alpha_len))
+    return neg_log_likelihood, log_alpha  # type: ignore[return-value]
+
+
 @register_op_impl(torch.ops.aten.item.default)
 @register_op_impl(torch.ops.aten._local_scalar_dense.default)
 def local_scalar_dense(
@@ -1673,13 +1788,17 @@ def masked_select(
     from torch.utils._sympy.numbers import IntInfinity
     from torch.utils._sympy.value_ranges import bound_sympy
 
+    # masked_select broadcasts self against mask, so the output can
+    # hold up to the number of elements in the broadcasted shape,
+    # not just self.numel().
+    broadcasted_numel = math.prod(torch.broadcast_shapes(self.shape, mask.shape))
     # If num elements is expressed symbolically, calculate
     # the concrete value based on upper bounds. Otherwise,
     # we can set max val directly.
-    if not has_free_symbols(self.numel()):
-        num_elements = int(self.numel())
+    if not has_free_symbols(broadcasted_numel):
+        num_elements = int(broadcasted_numel)
     else:
-        prod_node = math.prod(self.shape).node  # type: ignore[union-attr]
+        prod_node = broadcasted_numel.node  # type: ignore[union-attr]
         prod_range = bound_sympy(prod_node.expr, prod_node.shape_env.var_to_range)
         if isinstance(prod_range.upper, IntInfinity):
             num_elements = sys.maxsize - 1
