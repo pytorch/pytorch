@@ -34,7 +34,7 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_cuda import SM70OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_TRITON
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -2829,6 +2829,67 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)  # transitive
         self.assertEqual(outs[2].args, (view,))
 
+    def test_scan_clone_forward_output_saved_for_backward(self):
+        # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
+        # tanh saves its output for backward, so the same node can be both a
+        # forward output and a saved intermediate.  A view of the output can
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
+        from torch._higher_order_ops.scan import (
+            ScanAutogradImpl,
+            ScanForwardIntermediatesHandlingPolicy,
+        )
+
+        graph = torch.fx.Graph()
+        ph_init = graph.placeholder("init")
+        ph_init.meta["val"] = torch.empty(4)
+        ph_xs = graph.placeholder("xs")
+        ph_xs.meta["val"] = torch.empty(4)
+        tanh = graph.call_function(torch.ops.aten.tanh.default, args=(ph_xs,))
+        tanh.meta["val"] = torch.empty(4)
+        view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
+        view.meta["val"] = tanh.meta["val"].view(2, 2)
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
+        fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
+        # Stub instance: only fw_gm, n_fw_outputs, fw_spec and the output
+        # policy lists are read by the pass.
+        impl = ScanAutogradImpl.__new__(ScanAutogradImpl)
+        impl.hop_partitioned_graph = type(
+            "_S", (), {"fw_gm": fw_gm, "n_fw_outputs": 1}
+        )()
+        impl.init = init
+        impl.xs = xs
+        impl.additional_inputs = additional_inputs
+        impl.fw_spec = pytree.tree_flatten((init, xs, additional_inputs))[1]
+        impl.forward_intermediates_handling_policies = []
+        impl.saved_fw_xs = []
+        impl.saved_fw_additional_inputs = []
+
+        impl._optimize_forward_intermediates()
+
+        self.assertEqual(
+            impl.forward_intermediates_handling_policies,
+            [
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
+            ],
+        )
+        outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
+        self.assertIs(outs[0], tanh)
+        self.assertEqual(outs[1].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[1].args, (tanh,))
+        self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
+
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -3254,7 +3315,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
 
     @skipIfTorchDynamo("don't test compile on compile")
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["compile_dynamic_shape"])
     @parametrize("scalar", [False])
     def test_cond_autograd_zeros_unused_branch_complex_compile_fail(
@@ -3544,7 +3605,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         )
 
     @skipIfTorchDynamo("don't test compile on compile")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3584,7 +3645,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 if autograd:
                     self.check_autograd(result, result_exp, (init, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3644,7 +3705,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             )
             self.assertEqual(grads, expected_grads)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3731,7 +3792,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
     # TODO: Does not work because of the usage of vmap within associative_scan
     # The paT206899919 rameterization is commented out for the moment and the test is marked with expected fail
     # Fails with: AssertionError: scan is not an OpOverload
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_associative_scan(self, device):
         combine_mode = "generic"
         compile_mode_scan = "compile"
@@ -3857,7 +3918,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result, expected_result, (init, init2, inp))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4156,7 +4217,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 reverse=reverse,
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4292,7 +4353,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             self.check_autograd(result, expected_result, (*init_flat, *inp_flat))
 
     @skipIfTorchDynamo("don't test compile on compile")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize(
@@ -4380,7 +4441,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 )
 
     @skipIfTorchDynamo("not a dynamo test")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_scan_multiple_layers_gradient(self, device, layers):
@@ -4534,7 +4595,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 compiled_loss,
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4572,7 +4633,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             res_exp_req_grad_flat = pytree.tree_leaves(result_exp)[1:]
             self.check_autograd(res_req_grad_flat, res_exp_req_grad_flat, (x, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4610,7 +4671,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             res_exp_req_grad_flat = pytree.tree_leaves(result_exp)[1:]
             self.check_autograd(res_req_grad_flat, res_exp_req_grad_flat, (x, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4637,7 +4698,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[0], result_exp[0], (x, h1, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4670,7 +4731,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x, W_ih, b_ih))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4705,7 +4766,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4740,7 +4801,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4910,7 +4971,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_input_output_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_carry_carry_alias(self, device):
         def fct_carry_carry_alias(x, y):
             c = x[0] + y[1]
@@ -4931,7 +4992,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_carry_carry_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_carry_output_alias(self, device):
         def fct_carry_output_alias(x, y):
             c = x[0] + y[1]
@@ -4952,7 +5013,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_carry_output_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("alias_kind", ["disjoint", "overlap", "same_view"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("autograd", [False, True])
@@ -4981,7 +5042,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         and params["compile_mode"] in ("none", "eager"),
     )
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("alias_site", ["init", "nested"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("autograd", [False, True])
@@ -5048,7 +5109,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_aliased_mutation, init, xs, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile"])
     def test_scan_unaliased_additional_input_mutation(self, device, compile_mode):
         scan_fct = compile_mode_helper(scan, compile_mode)
@@ -5362,6 +5423,71 @@ class GraphModule(torch.nn.Module):
         ):
             associative_scan(fct_wrong_pytree, inp, 0, combine_mode="generic")
 
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mismatched_scan_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4, 2)
+        y = torch.randn(3, 2)
+        for xs in ((x, y), (y, x)):
+            with self.assertRaisesRegex(
+                ValueError, "All xs leaves must have the same scan dimension size"
+            ):
+                associative_scan(combine_fn, xs, dim=0, combine_mode=combine_mode)
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_negative_dim_mixed_rank(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4)
+        y = torch.randn(4, 2)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        # Both leaves have size 4 along their own last axis, so the rank rule is
+        # what rejects this, not the scan dimension size.
+        y = torch.randn(3, 4)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        z = torch.arange(8.0).reshape(2, 4)
+        w = torch.arange(12.0).reshape(3, 4)
+        out = associative_scan(combine_fn, (z, w), dim=-1, combine_mode=combine_mode)
+        self.assertEqual(out, (torch.cumsum(z, -1), torch.cumsum(w, -1)))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mixed_rank_non_negative_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(4.0)
+        y = torch.arange(8.0).reshape(4, 2)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_differing_non_scan_dims(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(8.0).reshape(4, 2)
+        y = torch.arange(12.0).reshape(4, 3)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("xs", [(), [], {}])
+    def test_associative_scan_empty_xs(self, xs):
+        with self.assertRaisesRegex(ValueError, "Expected at least 1 xs leaf"):
+            associative_scan(lambda a, b: a + b, xs, dim=0)
+
     @skipIfTorchDynamo("not a dynamo test")
     def test_associative_scan_in_vmap_unbatched_xs_error(self):
         # Batched additional_inputs (hi) with unbatched xs: the combine_fn outputs
@@ -5498,7 +5624,7 @@ class AssociativeScanTestsDevice(TestCase):
         kwargs_fake["compile_mode"] = "fake"
         return kwargs_fake
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
@@ -5536,7 +5662,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (x,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
@@ -5605,7 +5731,7 @@ class AssociativeScanTestsDevice(TestCase):
 
         self.assertEqual(result, results_torch)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
@@ -5660,7 +5786,7 @@ class AssociativeScanTestsDevice(TestCase):
                 self.assertEqual(results, results_torch)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @unittest.expectedFailure
     def test_associative_scan_dim_shape_failure(
         self, device, compile_mode, combine_mode
@@ -5685,7 +5811,7 @@ class AssociativeScanTestsDevice(TestCase):
             )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_pointwise_mixed_device_lowering_error(self, device):
         def combine_fn(x, y):
             return (x[0] + y[0], x[1] + y[1])
@@ -5703,7 +5829,7 @@ class AssociativeScanTestsDevice(TestCase):
         with self.assertRaisesRegex(InductorError, "is not supported on cpu"):
             torch.compile(M(), fullgraph=True)(a, b)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -5744,7 +5870,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else inp,
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("autograd", [False, True])
@@ -5771,7 +5897,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (x,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("autograd", [False, True])
@@ -5801,7 +5927,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (x,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -5843,7 +5969,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (x, y, z),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
@@ -5889,7 +6015,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
@@ -5936,7 +6062,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse_first", [False, True])
@@ -5995,7 +6121,7 @@ class AssociativeScanTestsDevice(TestCase):
     # TODO: NestedFn does not accept the kwargs passed here (dim, reverse, ...),
     # so this fails at model construction. Fix NestedFn's signature to re-enable.
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @unittest.expectedFailure
     def test_associative_scan_nested(self, device):
         combine_mode = "pointwise"
@@ -6041,7 +6167,7 @@ class AssociativeScanTestsDevice(TestCase):
             inputs=inp,
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("loop_type", ["for"])
     @parametrize("reverse", [False, True])
@@ -6092,7 +6218,7 @@ class AssociativeScanTestsDevice(TestCase):
     # TODO: Does not work because of the usage of vmap within associative_scan
     # TODO: Re-enable additional parameters again once this issues has been resolved
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @unittest.expectedFailure
     def test_associative_scan_loop_in_combine_fn_failure(self, device):
         compile_mode = "none"
@@ -6125,7 +6251,7 @@ class AssociativeScanTestsDevice(TestCase):
             inputs=inp,
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("autograd", [False, True])
@@ -6165,7 +6291,7 @@ class AssociativeScanTestsDevice(TestCase):
     # TODO: Does not work because of the usage of vmap within associative_scan
     # TODO: Re-enable additional parameters again once this issues has been resolved
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @unittest.expectedFailure
     def test_associative_scan_map_in_combine_fn(self, device):
         compile_mode = "none"
@@ -6195,7 +6321,7 @@ class AssociativeScanTestsDevice(TestCase):
             inputs=inp,
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("autograd", [False, True])
@@ -6227,7 +6353,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("autograd", [False, True])
@@ -6257,7 +6383,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (x,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -6302,7 +6428,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else elements,
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("partial_grad", [False, True])
@@ -6360,7 +6486,7 @@ class AssociativeScanTestsDevice(TestCase):
                 )
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize(
@@ -6497,7 +6623,7 @@ class AssociativeScanTestsDevice(TestCase):
                 )
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_pointwise_dependent_leaves_vmap_grads(self, device):
         def affine(left, right):
             (a_l, b_l), (a_r, b_r) = left, right
@@ -6520,7 +6646,7 @@ class AssociativeScanTestsDevice(TestCase):
 
     # torch.func.grad does not support HOPs yet
     @unittest.expectedFailure
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_pointwise_func_grad(self, device):
         def affine(left, right):
             (a_l, b_l), (a_r, b_r) = left, right
@@ -6555,7 +6681,7 @@ class AssociativeScanTestsDevice(TestCase):
         self.assertEqual(ys, ys_exp)
         self._check_autograd(list(ys), list(ys_exp), xs)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     def test_associative_scan_different_input_size(self, device, compile_mode, reverse):
@@ -6592,7 +6718,7 @@ class AssociativeScanTestsDevice(TestCase):
         )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_different_input_size_wrong_dim(self, device):
         batch = 5
         hidden_dim = 3
@@ -6617,7 +6743,7 @@ class AssociativeScanTestsDevice(TestCase):
                 combine_mode="pointwise",
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -6668,7 +6794,7 @@ class AssociativeScanTestsDevice(TestCase):
                 autograd_param=None if not autograd else (inp, *param),
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -6743,7 +6869,7 @@ class AssociativeScanTestsDevice(TestCase):
                 autograd_param=None if not autograd else (inp, *param),
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -6782,7 +6908,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("autograd", [False, True])
@@ -6820,7 +6946,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("reverse", [False, True])
@@ -6857,7 +6983,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (inp,),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
     @parametrize("combine_mode", ["pointwise", "generic"])
@@ -6911,7 +7037,7 @@ class AssociativeScanTestsDevice(TestCase):
             autograd_param=None if not autograd else (*pytree.tree_leaves(inp),),
         )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
@@ -6969,7 +7095,7 @@ class AssociativeScanTestsDevice(TestCase):
                 autograd_param=inp,
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("combine_mode", ["pointwise", "generic"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("reverse", [False, True])
@@ -7017,7 +7143,7 @@ class AssociativeScanTestsDevice(TestCase):
         )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_combine_fn_wrong_meta_in_combine_fn(self, device):
         B, N, C, H, W = 3, 3, 2, 3, 3
         x = torch.randn(B, N, C, H, W, device=device)
@@ -7039,7 +7165,7 @@ class AssociativeScanTestsDevice(TestCase):
                 associative_scan(fct, x, 0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_non_pointwise(self, device):
         x = torch.randn(3, 10, 2, device=device)
         with self.assertRaisesRegex(
@@ -7055,7 +7181,7 @@ class AssociativeScanTestsDevice(TestCase):
             )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_pointwise_multiple_additional_inputs_autograd(
         self, device
     ):
@@ -7078,7 +7204,7 @@ class AssociativeScanTestsDevice(TestCase):
         grads_ref = torch.autograd.grad(result_ref.sum(), xs)
         self.assertEqual(grads, grads_ref)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("xs_requires_grad", [False, True])
     def test_associative_scan_pointwise_additional_input_requires_grad(
@@ -7132,7 +7258,7 @@ class AssociativeScanTestsDevice(TestCase):
             associative_scan(fct_input_output_alias, inp, 0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_associative_scan_output_output_alias(self, device):
         def fct_output_output_alias(x, y):
             c = x[0] + y[1]
@@ -12254,31 +12380,36 @@ class GraphModule(torch.nn.Module):
                 """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[3, 3]", primals_2: "f32[3, 3]", primals_3: "f32[3]"):
+        zeros: "b8[]" = torch.ops.aten.zeros.default([], dtype = torch.bool, device = device(type='cpu'), pin_memory = False)
         while_loop_cond_graph_0 = self.while_loop_cond_graph_0
         while_loop_body_graph_0 = self.while_loop_body_graph_0
-        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (primals_1,), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = None
-        getitem: "f32[u2, 3, 3]" = while_loop_stack_output[0];  while_loop_stack_output = None
-        select: "f32[3, 3]" = torch.ops.aten.select.int(getitem, 0, -1)
+        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (zeros, primals_1), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = zeros = None
+        getitem: "b8[u2]" = while_loop_stack_output[0]
+        getitem_1: "f32[u2, 3, 3]" = while_loop_stack_output[1];  while_loop_stack_output = None
+        select: "b8[]" = torch.ops.aten.select.int(getitem, 0, -1);  getitem = None
+        select_1: "f32[3, 3]" = torch.ops.aten.select.int(getitem_1, 0, -1)
 
         unsqueeze: "f32[1, 3, 3]" = torch.ops.aten.unsqueeze.default(primals_1, 0);  primals_1 = None
-        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem, 0, 0, -1);  getitem = None
+        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem_1, 0, 0, -1);  getitem_1 = None
         cat: "f32[u2, 3, 3]" = torch.ops.aten.cat.default([unsqueeze, slice_1]);  unsqueeze = slice_1 = None
-        return (select, primals_2, primals_3, cat)
+        return (select_1, primals_2, primals_3, select, cat)
 
     class while_loop_cond_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            sum_1: "f32[]" = torch.ops.aten.sum.default(arg1_1);  arg1_1 = None
             lt: "b8[]" = torch.ops.aten.lt.Scalar(sum_1, 2);  sum_1 = None
             return lt
 
     class while_loop_body_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg0_1, arg0_1)
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            ones_like: "b8[]" = torch.ops.aten.ones_like.default(arg0_1, pin_memory = False);  arg0_1 = None
+
+            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, arg1_1)
             add: "f32[3, 3]" = torch.ops.aten.add.Tensor(mul, 1);  mul = None
-            t: "f32[3, 3]" = torch.ops.aten.t.default(arg2_1);  arg2_1 = None
-            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg1_1, arg0_1, t);  arg1_1 = arg0_1 = t = None
+            t: "f32[3, 3]" = torch.ops.aten.t.default(arg3_1);  arg3_1 = None
+            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg2_1, arg1_1, t);  arg2_1 = arg1_1 = t = None
             add_1: "f32[3, 3]" = torch.ops.aten.add.Tensor(add, addmm);  add = addmm = None
-            return (add_1,)
+            return (ones_like, add_1)
 """,
             )
 
@@ -12286,28 +12417,29 @@ class GraphModule(torch.nn.Module):
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
                 """\
 class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
+    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", select: "b8[]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
         clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
         zeros_like: "f32[3]" = torch.ops.aten.zeros_like.default(primals_3, pin_memory = False)
         zeros_like_1: "f32[3, 3]" = torch.ops.aten.zeros_like.default(primals_2, pin_memory = False)
         while_loop_cond_graph_1 = self.while_loop_cond_graph_1
         while_loop_body_graph_1 = self.while_loop_body_graph_1
-        zeros: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
-        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = None
-        getitem_2: "f32[3, 3]" = while_loop[1]
-        getitem_3: "f32[3]" = while_loop[2]
-        getitem_4: "f32[3, 3]" = while_loop[3];  while_loop = None
-        return (getitem_2, getitem_4, getitem_3)
+        zeros_1: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
+        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros_1, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2, select));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros_1 = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = select = None
+        getitem_3: "f32[3, 3]" = while_loop[1]
+        getitem_4: "f32[3]" = while_loop[2]
+        getitem_5: "f32[3, 3]" = while_loop[3];  while_loop = None
+        return (getitem_3, getitem_5, getitem_4)
 
     class while_loop_cond_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0);  arg4_1 = None
 
             lt: "b8[]" = torch.ops.aten.lt.Scalar(arg0_1, sym_size_int_1);  arg0_1 = sym_size_int_1 = None
-            return lt
+            bitwise_and: "b8[]" = torch.ops.aten.bitwise_and.Tensor(lt, arg7_1);  lt = arg7_1 = None
+            return bitwise_and
 
     class while_loop_body_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0)
 
             rsub: "i64[]" = torch.ops.aten.rsub.Scalar(arg0_1, sym_size_int_1);  sym_size_int_1 = None
@@ -12844,6 +12976,34 @@ class TestControlFlowTracedDevice(TestCase):
         torch._dynamo.reset()
         super().setUp()
 
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_autograd_iteration_count(self, device, backend):
+        def fn(x, weight, steps):
+            def cond_fn(i, value):
+                return i < steps
+
+            def body_fn(i, value):
+                return i + 1, value * weight
+
+            return torch.while_loop(cond_fn, body_fn, (torch.zeros_like(steps), x))[1]
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        for steps in range(3):
+            with self.subTest(steps=steps):
+                x = torch.ones(3, device=device, requires_grad=True)
+                weight = torch.tensor(2.0, device=device, requires_grad=True)
+                actual = run(x, weight, torch.tensor(steps, device=device))
+                expected = x * weight.pow(steps)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    torch.autograd.grad(actual.sum(), (x, weight)),
+                    torch.autograd.grad(expected.sum(), (x, weight)),
+                )
+
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     def test_cond_input_mutation(self, device):
         predicate_true = torch.tensor(True, device=device)
@@ -12865,6 +13025,26 @@ class TestControlFlowTracedDevice(TestCase):
             data = org_data.clone()
             output = torch.compile(fn)(predicate_true, data)
             self.assertEqual(output, org_data + 1)
+
+    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
+    def test_cond_out_kwarg_input_mutation(self, device):
+        def true_fn(x, out):
+            torch.mul(x, 2.0, out=out)
+            return x + 1
+
+        def false_fn(x, out):
+            return x - 1
+
+        def fn(pred, x, out):
+            return torch.cond(pred, true_fn, false_fn, (x, out))
+
+        x = torch.randn(8, device=device)
+        pred = torch.tensor(True, device=device)
+        with torch.no_grad():
+            out = torch.zeros(8, device=device)
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(pred, x, out)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(out, x * 2)
 
 
 class TestAutoFunctionalizeControlFlow(TestCase):
@@ -13433,7 +13613,7 @@ class TestAutoFunctionalizeControlFlowDevice(TestCase):
         return backend.fw_graphs[0]
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_cond_auto_functionalize_input_mutation(self, device, dynamic):
         class M(torch.nn.Module):
@@ -13487,7 +13667,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_cond_auto_functionalize_buffer_mutation(self, device, dynamic):
         class M(torch.nn.Module):
@@ -13552,7 +13732,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5193")
     @parametrize("dynamic", [True, False])
     def test_cond_auto_functionalize_union_input_mutation(self, device, dynamic):
@@ -13626,7 +13806,7 @@ class <lambda>(torch.nn.Module):
 
     # https://github.com/pytorch/pytorch/issues/201590
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_cond_auto_functionalize_output_alias_input_raises(self, device, dynamic):
         # A branch that mutates an operand makes cond's schema mutable, which routes
@@ -13659,7 +13839,7 @@ class <lambda>(torch.nn.Module):
 
     # https://github.com/pytorch/pytorch/issues/201590
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_cond_auto_functionalize_output_alias_output_raises(self, device, dynamic):
         # The same check also rejects output-output aliasing: a branch returning one
@@ -13692,7 +13872,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_auto_functionalize_buffer_mutation(self, device, dynamic):
         class M(torch.nn.Module):
@@ -13757,7 +13937,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_auto_functionalize_multiple_buffer_mutation(
         self, device, dynamic
@@ -13816,7 +13996,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_auto_functionalize_buffer_in_cond(self, device, dynamic):
         class M(torch.nn.Module):
@@ -13866,7 +14046,7 @@ class <lambda>(torch.nn.Module):
             )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_auto_functionalize_captured_tensor_mutation(
         self, device, dynamic
@@ -13925,7 +14105,7 @@ class <lambda>(torch.nn.Module):
 
     # https://github.com/pytorch/pytorch/issues/195327
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     @parametrize("mutate_in", ["cond", "body", "both"])
     def test_while_loop_auto_functionalize_pre_mutated_tensor_mutation(
@@ -13960,7 +14140,7 @@ class <lambda>(torch.nn.Module):
 
     # https://github.com/pytorch/pytorch/issues/195327
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_auto_functionalize_pre_mutated_tensor_in_cond_zero_iter(
         self, device, dynamic
@@ -13993,7 +14173,7 @@ class <lambda>(torch.nn.Module):
     # functionalization (auto-functionalization does not kick in because
     # no captured tensor is mutated).
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_while_loop_cond_mutates_carry_raises(self, device):
         def f(x):
             def cond_fn(i, acc):
@@ -14024,7 +14204,7 @@ class <lambda>(torch.nn.Module):
     # lowering instead of being rejected up front. The carry's final
     # value must come from body_fn's output, not the pre-loop buffer.
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_cond_mutates_carry_and_pre_mutated_tensor(
         self, device, dynamic
@@ -14056,7 +14236,7 @@ class <lambda>(torch.nn.Module):
 
     # https://github.com/pytorch/pytorch/issues/195327
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("dynamic", [True, False])
     def test_while_loop_pre_mutated_tensor_in_cond_repeated_calls(
         self, device, dynamic
