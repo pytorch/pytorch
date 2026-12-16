@@ -27,6 +27,10 @@ void THCPGraph_init(PyObject* module) {
 #if !defined(USE_ROCM)
   torch_C_m.attr("_cuda_graph_fill_block_size") =
       ::at::cuda::kGraphFillBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_block_size") =
+      ::at::cuda::kGraphMemcpyBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_bulk_shift") =
+      ::at::cuda::kGraphMemcpyBulkShift;
 #endif
   torch_C_m.def(
       "_cuda_get_graph_fill_kernel",

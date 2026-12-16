@@ -514,6 +514,18 @@ def _is_local_gpu_range(
     return True
 
 
+def _ensure_dma_buf_supported(device: int) -> None:
+    drv: Any = _cuda_driver
+    err, supported = drv.cuDeviceGetAttribute(
+        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device
+    )
+    if err != drv.CUresult.CUDA_SUCCESS or not supported:
+        raise RuntimeError(
+            "rewrite_d2d_memcpys requires DMA-BUF support "
+            "(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)"
+        )
+
+
 def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     """Replace intra-device 1-D D2D memcpy nodes in ``graph``'s captured
     ``cudaGraph_t`` with single-kernel copy nodes; returns the count rewritten."""
@@ -568,6 +580,7 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         device = _query_ptr_attr(raw_ptr_fn, ord_attr, dst, ctypes.c_int)
         if device is None:
             continue
+        _ensure_dma_buf_supported(device)
         with torch.cuda.device(device):
             if not _is_local_gpu_range(dst, nbytes, device, page_size, seg_cache):
                 continue
@@ -575,6 +588,10 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
                 continue
 
         small_func, aligned_func, misaligned_func = _get_graph_memcpy_kernels(device)
+        block_x = torch._C._cuda_graph_memcpy_block_size
+        bulk_shift = torch._C._cuda_graph_memcpy_bulk_shift
+        bulk_mask = (1 << bulk_shift) - 1
+        edge_bytes = block_x * 16
         arg_bufs: list[ctypes._SimpleCData]
         if nbytes <= (2 << 20):
             if nbytes >= (256 << 10) and ((dst - src) & 15) == 0:
@@ -583,7 +600,7 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
                 vs = 2
             else:
                 vs = 0
-            block_bytes = 256 << vs
+            block_bytes = block_x << vs
             grid_x = (nbytes + block_bytes - 1) // block_bytes
             func = small_func
             arg_bufs = [
@@ -595,9 +612,11 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         elif ((dst - src) & 15) == 0:
             prefix = (32 - (dst & 31)) & 31
             body = nbytes - prefix
-            full_blocks = body >> 15
-            tail = body - (full_blocks << 15)
-            edge_blocks = max(1, (tail + 4095) >> 12) if (prefix or tail) else 0
+            full_blocks = body >> bulk_shift
+            tail = body - (full_blocks << bulk_shift)
+            edge_blocks = (
+                max(1, (tail + edge_bytes - 1) // edge_bytes) if (prefix or tail) else 0
+            )
             grid_x, func = full_blocks + edge_blocks, aligned_func
             arg_bufs = [
                 ctypes.c_uint64(dst),
@@ -609,11 +628,11 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         else:
             prefix = (16 - (dst & 15)) & 15
             body = nbytes - prefix
-            full_blocks = body >> 15
-            if (body & 32767) < 16 and full_blocks > 0:
+            full_blocks = body >> bulk_shift
+            if (body & bulk_mask) < 16 and full_blocks > 0:
                 full_blocks -= 1
-            tail = body - (full_blocks << 15)
-            edge_blocks = max(1, (tail + 4095) >> 12)
+            tail = body - (full_blocks << bulk_shift)
+            edge_blocks = max(1, (tail + edge_bytes - 1) // edge_bytes)
             grid_x, func = full_blocks + edge_blocks, misaligned_func
             arg_bufs = [
                 ctypes.c_uint64(dst),
@@ -626,7 +645,7 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         if grid_x > 0x7FFFFFFF:
             continue
         _replace_node_with_kernel(
-            raw, node, func, grid_x, 256, arg_bufs, carry_annotations
+            raw, node, func, grid_x, block_x, arg_bufs, carry_annotations
         )
         rewritten += 1
     return rewritten
@@ -677,17 +696,10 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
         13020,
         "rewrite_d2d_memcpys requires a CUDA 13.2+ driver and cuda-bindings 13.2+",
     )
-    drv: Any = _cuda_driver
-    attr = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
-    err, supported = drv.cuDeviceGetAttribute(attr, 0)
-    if err == drv.CUresult.CUDA_ERROR_NOT_INITIALIZED:
-        drv.cuInit(0)
-        err, supported = drv.cuDeviceGetAttribute(attr, 0)
-    if err != drv.CUresult.CUDA_SUCCESS or not supported:
-        raise RuntimeError(
-            "rewrite_d2d_memcpys requires DMA-BUF support "
-            "(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)"
-        )
+    # Check DMA-BUF support eagerly only if CUDA is already initialized so
+    # creating the hook never initializes the driver behind torch.cuda._lazy_init.
+    if torch.cuda.is_initialized():
+        _ensure_dma_buf_supported(torch.cuda.current_device())
 
     def _hook(cuda_graph: CUDAGraph) -> None:
         _rewrite_d2d_memcpy_nodes(cuda_graph)

@@ -5454,6 +5454,19 @@ torch.cuda.synchronize()
                             _check_cuda_bindings(drv.cuMemMap(mc_va, mc_sz, 0, mc_h, 0))
                             mc_mapped = True
                             set_rw_dev0(mc_va, mc_sz)
+                            # Confirm this creator-side mapping actually reports nonzero
+                            # ALLOWED_HANDLE_TYPES (the exact case DMA-BUF must reject).
+                            raw_ptr_fn, _ = torch.cuda.graphs._get_raw_driver_attr_fns()
+                            self.assertGreater(
+                                torch.cuda.graphs._query_ptr_attr(
+                                    raw_ptr_fn,
+                                    drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES,
+                                    int(mc_va),
+                                    ctypes.c_uint64,
+                                )
+                                or 0,
+                                0,
+                            )
                             g_mc = torch.cuda.CUDAGraph(keep_graph=True)
                             g_mc.register_capture_end_hook(hook)
                             s_mc = torch.cuda.Stream()

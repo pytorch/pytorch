@@ -54,7 +54,8 @@ struct __align__(32) u32x8 {
 
 __device__ __forceinline__ u32x8 ld_256(const void* ptr) {
   u32x8 r;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12090 && \
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   asm volatile(
       "ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
       : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
@@ -69,7 +70,8 @@ __device__ __forceinline__ u32x8 ld_256(const void* ptr) {
 }
 
 __device__ __forceinline__ void st_256(void* ptr, const u32x8& r) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12090 && \
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   asm volatile(
       "st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
       :
@@ -104,14 +106,20 @@ shift_pair(uint4 a, uint4 b, uint32_t word_off, uint32_t bit_shift) {
       __funnelshift_r(w3, w4, bit_shift));
 }
 
+static_assert(
+    (1u << kGraphMemcpyBulkShift) == kGraphMemcpyBlockSize * 128u,
+    "bulk block size must be 128 bytes per thread");
+
 // Single-kernel D2D copy for small/medium transfers (<= 2 MiB).
 // vec_shift selects vector width: 4 = 16B, 2 = 4B, 0 = 1B.
-__global__ __launch_bounds__(256, 8) void graph_memcpy_small_kernel(
-    uint8_t* __restrict__ dst,
-    const uint8_t* __restrict__ src,
-    uint64_t nbytes,
-    uint32_t vec_shift) {
-  const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256 + threadIdx.x;
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
+    graph_memcpy_small_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes,
+        uint32_t vec_shift) {
+  const uint64_t idx =
+      static_cast<uint64_t>(blockIdx.x) * kGraphMemcpyBlockSize + threadIdx.x;
   if (vec_shift == 0) {
     if (idx < nbytes) {
       dst[idx] = src[idx];
@@ -151,13 +159,16 @@ __global__ __launch_bounds__(256, 8) void graph_memcpy_small_kernel(
 
 // Single-kernel D2D copy for large transfers (> 2 MiB) with (src - dst) % 16 == 0.
 // Wave-0 blocks [0, edge_blocks) copy prefix (<32B) and tail (<32KiB);
-// bulk blocks [edge_blocks, ...) copy 32 KiB each via 1-D gridDim.x.
-__global__ __launch_bounds__(256, 8) void graph_memcpy_aligned_kernel(
-    uint8_t* __restrict__ dst,
-    const uint8_t* __restrict__ src,
-    uint64_t nbytes,
-    uint64_t num_full_blocks,
-    uint32_t edge_blocks) {
+// bulk blocks [edge_blocks, ...) copy (1 << kGraphMemcpyBulkShift) bytes each.
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
+    graph_memcpy_aligned_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes,
+        uint64_t num_full_blocks,
+        uint32_t edge_blocks) {
+  constexpr uint32_t kThreads = kGraphMemcpyBlockSize;
+  constexpr uint32_t kStride256 = kThreads * 32u;
   const uint32_t tid = threadIdx.x;
   const uint64_t bid = blockIdx.x;
   const uint32_t prefix = static_cast<uint32_t>(
@@ -166,28 +177,28 @@ __global__ __launch_bounds__(256, 8) void graph_memcpy_aligned_kernel(
   const uint8_t* const s_shifted = src + prefix;
 
   if (bid >= edge_blocks) {
-    const uint64_t blk_off = (bid - edge_blocks) << 15;
+    const uint64_t blk_off = (bid - edge_blocks) << kGraphMemcpyBulkShift;
     if ((reinterpret_cast<uintptr_t>(s_shifted) & 31u) == 0) {
       const uint8_t* sp = s_shifted + blk_off + static_cast<uint64_t>(tid) * 32;
       uint8_t* dp = d_aligned + blk_off + static_cast<uint64_t>(tid) * 32;
 #pragma unroll
       for (int k = 0; k < 4; k += 2) {
-        u32x8 r0 = ld_256(sp + k * 8192);
-        u32x8 r1 = ld_256(sp + (k + 1) * 8192);
-        st_256(dp + k * 8192, r0);
-        st_256(dp + (k + 1) * 8192, r1);
+        u32x8 r0 = ld_256(sp + k * kStride256);
+        u32x8 r1 = ld_256(sp + (k + 1) * kStride256);
+        st_256(dp + k * kStride256, r0);
+        st_256(dp + (k + 1) * kStride256, r1);
       }
     } else {
       const uint4* sp = reinterpret_cast<const uint4*>(s_shifted + blk_off) + tid;
       uint4* dp = reinterpret_cast<uint4*>(d_aligned + blk_off) + tid;
 #pragma unroll
       for (int k = 0; k < 8; k += 4) {
-        uint4 r0 = sp[(k + 0) * 256], r1 = sp[(k + 1) * 256];
-        uint4 r2 = sp[(k + 2) * 256], r3 = sp[(k + 3) * 256];
-        dp[(k + 0) * 256] = r0;
-        dp[(k + 1) * 256] = r1;
-        dp[(k + 2) * 256] = r2;
-        dp[(k + 3) * 256] = r3;
+        uint4 r0 = sp[(k + 0) * kThreads], r1 = sp[(k + 1) * kThreads];
+        uint4 r2 = sp[(k + 2) * kThreads], r3 = sp[(k + 3) * kThreads];
+        dp[(k + 0) * kThreads] = r0;
+        dp[(k + 1) * kThreads] = r1;
+        dp[(k + 2) * kThreads] = r2;
+        dp[(k + 3) * kThreads] = r3;
       }
     }
     return;
@@ -196,12 +207,12 @@ __global__ __launch_bounds__(256, 8) void graph_memcpy_aligned_kernel(
   if (bid == 0 && tid < prefix) {
     dst[tid] = src[tid];
   }
-  const uint64_t bulk_bytes = num_full_blocks << 15;
+  const uint64_t bulk_bytes = num_full_blocks << kGraphMemcpyBulkShift;
   const uint64_t tail_bytes = (nbytes - prefix) - bulk_bytes;
   uint8_t* const dt = d_aligned + bulk_bytes;
   const uint8_t* const st = s_shifted + bulk_bytes;
   const uint64_t tail_vecs = tail_bytes >> 4;
-  const uint64_t vec_idx = bid * 256 + tid;
+  const uint64_t vec_idx = bid * kThreads + tid;
   if (vec_idx < tail_vecs) {
     reinterpret_cast<uint4*>(dt)[vec_idx] =
         reinterpret_cast<const uint4*>(st)[vec_idx];
@@ -217,12 +228,14 @@ __global__ __launch_bounds__(256, 8) void graph_memcpy_aligned_kernel(
 // Single-kernel D2D copy for large transfers (> 2 MiB) with (src - dst) % 16 != 0.
 // Uses coalesced 16B loads (4-deep MLP) + __shfl_down_sync + __funnelshift_r +
 // aligned 16B stores, zero shared memory, and Wave-0 edge blocks.
-__global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
-    uint8_t* __restrict__ dst,
-    const uint8_t* __restrict__ src,
-    uint64_t nbytes,
-    uint64_t num_full_blocks,
-    uint32_t edge_blocks) {
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 4) void
+    graph_memcpy_misaligned_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes,
+        uint64_t num_full_blocks,
+        uint32_t edge_blocks) {
+  constexpr uint32_t kThreads = kGraphMemcpyBlockSize;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid & 31u;
   const uint64_t bid = blockIdx.x;
@@ -236,7 +249,7 @@ __global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
   const uint32_t bit_shift = (byte_off & 3u) << 3;
 
   if (bid >= edge_blocks) {
-    const uint64_t blk_off = (bid - edge_blocks) << 15;
+    const uint64_t blk_off = (bid - edge_blocks) << kGraphMemcpyBulkShift;
     // Align down within the same 16B line (same page/allocation); caller holds
     // >= 16 tail bytes so no load crosses src + nbytes.
     const uint4* sp16 = reinterpret_cast<const uint4*>(
@@ -245,15 +258,15 @@ __global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
     uint4* dp16 = reinterpret_cast<uint4*>(d_aligned + blk_off);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      const uint64_t base = static_cast<uint64_t>(half) * 1024 + tid;
-      uint4 a0 = sp16[base + 0 * 256], a1 = sp16[base + 1 * 256];
-      uint4 a2 = sp16[base + 2 * 256], a3 = sp16[base + 3 * 256];
+      const uint64_t base = static_cast<uint64_t>(half) * (4 * kThreads) + tid;
+      uint4 a0 = sp16[base + 0 * kThreads], a1 = sp16[base + 1 * kThreads];
+      uint4 a2 = sp16[base + 2 * kThreads], a3 = sp16[base + 3 * kThreads];
       uint4 e0{}, e1{}, e2{}, e3{};
       if (lane == 31) {
-        e0 = sp16[base + 0 * 256 + 1];
-        e1 = sp16[base + 1 * 256 + 1];
-        e2 = sp16[base + 2 * 256 + 1];
-        e3 = sp16[base + 3 * 256 + 1];
+        e0 = sp16[base + 0 * kThreads + 1];
+        e1 = sp16[base + 1 * kThreads + 1];
+        e2 = sp16[base + 2 * kThreads + 1];
+        e3 = sp16[base + 3 * kThreads + 1];
       }
       auto get_b = [lane](uint4 a, uint4 e) {
         uint4 b{
@@ -263,10 +276,14 @@ __global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
             __shfl_down_sync(0xffffffffu, a.w, 1)};
         return lane == 31 ? e : b;
       };
-      dp16[base + 0 * 256] = shift_pair(a0, get_b(a0, e0), word_off, bit_shift);
-      dp16[base + 1 * 256] = shift_pair(a1, get_b(a1, e1), word_off, bit_shift);
-      dp16[base + 2 * 256] = shift_pair(a2, get_b(a2, e2), word_off, bit_shift);
-      dp16[base + 3 * 256] = shift_pair(a3, get_b(a3, e3), word_off, bit_shift);
+      dp16[base + 0 * kThreads] =
+          shift_pair(a0, get_b(a0, e0), word_off, bit_shift);
+      dp16[base + 1 * kThreads] =
+          shift_pair(a1, get_b(a1, e1), word_off, bit_shift);
+      dp16[base + 2 * kThreads] =
+          shift_pair(a2, get_b(a2, e2), word_off, bit_shift);
+      dp16[base + 3 * kThreads] =
+          shift_pair(a3, get_b(a3, e3), word_off, bit_shift);
     }
     return;
   }
@@ -274,12 +291,12 @@ __global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
   if (bid == 0 && tid < prefix) {
     dst[tid] = src[tid];
   }
-  const uint64_t bulk_bytes = num_full_blocks << 15;
+  const uint64_t bulk_bytes = num_full_blocks << kGraphMemcpyBulkShift;
   const uint64_t tail_bytes = (nbytes - prefix) - bulk_bytes;
   uint8_t* const dt = d_aligned + bulk_bytes;
   const uint8_t* const st = s_shifted + bulk_bytes;
   const uint64_t safe_vecs = (tail_bytes > 16) ? ((tail_bytes - 16) >> 4) : 0;
-  const uint64_t vec_idx = bid * 256 + tid;
+  const uint64_t vec_idx = bid * kThreads + tid;
   if (vec_idx < safe_vecs) {
     const uint4* sp16 = reinterpret_cast<const uint4*>(
         reinterpret_cast<uintptr_t>(st) & ~static_cast<uintptr_t>(15));
@@ -288,7 +305,7 @@ __global__ __launch_bounds__(256, 4) void graph_memcpy_misaligned_kernel(
   }
   if (bid == 0) {
     const uint64_t rem_off = safe_vecs << 4;
-    for (uint64_t i = rem_off + tid; i < tail_bytes; i += 256) {
+    for (uint64_t i = rem_off + tid; i < tail_bytes; i += kThreads) {
       dt[i] = st[i];
     }
   }
