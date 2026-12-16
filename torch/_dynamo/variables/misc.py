@@ -257,15 +257,14 @@ class SuperVariable(VariableTracker):
         # not just AttrSource).
         value, source = self._resolved_getattr_and_source(tx, name)
         if not variables.ConstantVariable.is_literal(value):
-            # value is the raw class __dict__ entry, which super() binds on
-            # access, so a descriptor's own type is not the attribute's type.
-            # Leave other descriptors (property, partialmethod, ...) untyped.
+            # value is usually the raw class __dict__ entry, which super() binds
+            # on access. A callable descriptor (function, slot wrapper, ...)
+            # binds to a callable, but a non-callable one (property,
+            # partialmethod, ...) binds to an unknown type, so leave it untyped.
             py_type: type | None = type(value)
             if isinstance(value, classmethod):
                 py_type = types.MethodType
-            elif hasattr(py_type, "__get__") and not isinstance(
-                value, (types.FunctionType, staticmethod)
-            ):
+            elif hasattr(py_type, "__get__") and not callable(value):
                 py_type = None
             return GetAttrVariable(self, name, py_type=py_type)
         if source:
