@@ -1234,6 +1234,128 @@ def mark_unbacked(
 
 
 @forbid_in_graph
+def mark_batch_invariant(
+    t: Any,
+    dim: int | list[int] | tuple[int, ...] = 0,
+    *,
+    optimization_size: int | None = None,
+) -> None:
+    """Mark tensor dimension(s) as batch-invariant by treating them as unbacked
+    with a fixed optimization-size hint.
+
+    Marks the dimensions with ``mark_unbacked`` so existing unbacked-aware
+    checks in Dynamo and Inductor avoid batch-size-dependent specializations,
+    and records ``optimization_size`` as the hint Dynamo gives those
+    dimensions under ``torch.compile``. Like ``hint_override``, the hint is
+    perf-only: changing it alone does not recompile.
+    Non-empty dimensions receive ``min=1`` unless an explicit lower bound is
+    already set. For ``DTensor`` inputs, the local tensor is marked as well.
+    ``torch.export`` does not preserve batch-invariant markings.
+
+    Args:
+        t: Input tensor (or ``DTensor``) to mark.
+        dim: Dimension index or sequence of dimension indices to mark (default: 0).
+        optimization_size: Positive integer optimization-size hint override.
+            Defaults to ``torch._inductor.config.batch_invariant_size_hint``.
+    """
+    if isinstance(t, torch.fx.Proxy):
+        return
+
+    if isinstance(t, torch.nn.Parameter):
+        import warnings
+
+        warnings.warn(
+            f"mark_batch_invariant called on an nn.Parameter (shape={tuple(t.shape)}). "
+            "Parameters are not batch dims; mark activations or model inputs instead.",
+            stacklevel=2,
+        )
+
+    if optimization_size is not None:
+        if isinstance(optimization_size, bool) or not isinstance(
+            optimization_size, int
+        ):
+            raise TypeError(
+                f"mark_batch_invariant: optimization_size must be a positive int, "
+                f"got {type(optimization_size).__name__}"
+            )
+        if optimization_size <= 0:
+            raise ValueError(
+                f"mark_batch_invariant: optimization_size must be a positive int, got {optimization_size!r}"
+            )
+
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        dims = [dim]
+    elif isinstance(dim, (list, tuple)):
+        if len(dim) == 0:
+            raise ValueError(
+                "mark_batch_invariant: dim must be non-empty when sequence"
+            )
+        dims = []
+        for d in dim:
+            if not isinstance(d, int) or isinstance(d, bool):
+                raise TypeError(
+                    f"mark_batch_invariant: dim must be int or list/tuple of ints, got {type(d).__name__}"
+                )
+            dims.append(d)
+    else:
+        raise TypeError(
+            f"mark_batch_invariant: dim must be int or list/tuple of ints, got {type(dim).__name__}"
+        )
+
+    normalized: list[int] = []
+    ndim = t.dim() if hasattr(t, "dim") else None
+    for d in dims:
+        if ndim is not None:
+            if d < 0:
+                if ndim == 0 or d < -ndim:
+                    raise IndexError(
+                        f"mark_batch_invariant: dim={d} out of range for tensor with {ndim} dims"
+                    )
+                d = d + ndim
+            elif d >= ndim:
+                raise IndexError(
+                    f"mark_batch_invariant: dim={d} out of range for tensor with {ndim} dims"
+                )
+        normalized.append(d)
+
+    if torch.distributed.is_available() and isinstance(
+        t, torch.distributed.tensor.DTensor
+    ):
+        mark_batch_invariant(
+            t._local_tensor, normalized, optimization_size=optimization_size
+        )
+    elif is_traceable_wrapper_subclass(t):
+        raise NotImplementedError(
+            "mark_batch_invariant is not implemented for general traceable wrapper subclasses"
+        )
+
+    import torch._inductor.config as inductor_config
+
+    hint = (
+        optimization_size
+        if optimization_size is not None
+        else inductor_config.batch_invariant_size_hint
+    )
+    t._dynamo_batch_invariant_dims = {
+        *getattr(t, "_dynamo_batch_invariant_dims", ()),
+        *normalized,
+    }
+    # Kept out of _dynamo_hint_overrides: torch.export would specialize on it.
+    t._dynamo_batch_invariant_hints = {
+        **getattr(t, "_dynamo_batch_invariant_hints", {}),
+        **dict.fromkeys(normalized, hint),
+    }
+    existing_bounds = getattr(t, "_dynamo_unbacked_bounds", {})
+    for d in normalized:
+        cur_min, cur_max = existing_bounds.get(d, (None, None))
+        if cur_min is None and (ndim is None or t.size(d) > 0):
+            min_bound: int | None = 1
+        else:
+            min_bound = cur_min
+        mark_unbacked(t, d, min=min_bound, max=cur_max)
+
+
+@forbid_in_graph
 def mark_dynamic(
     t: Any,
     index: int | list[Any] | tuple[Any],

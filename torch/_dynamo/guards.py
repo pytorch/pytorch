@@ -3675,7 +3675,11 @@ class GuardBuilder(GuardBuilderBase):
             gated_attrs = (
                 (
                     "_dynamo_unbacked_indices",
-                    ("_dynamo_shape_ids", "_dynamo_unbacked_bounds"),
+                    (
+                        "_dynamo_shape_ids",
+                        "_dynamo_unbacked_bounds",
+                        "_dynamo_batch_invariant_dims",
+                    ),
                 ),
                 ("_has_dynamo_dim_marking", ("_dynamo_dynamic_range",)),
             )
@@ -5198,6 +5202,18 @@ class CheckFunctionManager:
                     CompileContext.current_compile_id(),
                     backend=None,  # no need to set this because we are trying to find the offending guard entry
                 )
+                import torch._inductor.config as inductor_config
+
+                if inductor_config.batch_invariant:
+                    # Usually an input of size 1 broadcast along dim 0: both dim 0s
+                    # were marked unbacked, so they cannot broadcast.
+                    raise AssertionError(
+                        "Guard failed on the same frame it was created. "
+                        "torch._inductor.config.batch_invariant marks dim 0 of every "
+                        "input unbacked, so an input whose dim 0 broadcasts (size 1) "
+                        "must opt out with torch._dynamo.mark_static(t, 0). "
+                        f"Guard fail reason: {reasons}"
+                    )
                 raise AssertionError(
                     "Guard failed on the same frame it was created. This is a bug - please create an issue."
                     f"Guard fail reason: {reasons}"

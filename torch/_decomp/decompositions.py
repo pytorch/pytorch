@@ -603,10 +603,11 @@ def nll_loss_backward(
         )
 
     no_batch_dim = self.dim() == 1 and target.dim() == 0
-    if not (no_batch_dim or (self.shape[0] == target.shape[0])):
-        raise AssertionError(
-            f"size mismatch (got input: {self.shape}, target: {target.shape})"
-        )
+    torch._check_with(
+        AssertionError,
+        no_batch_dim or self.shape[0] == target.shape[0],
+        lambda: f"size mismatch (got input: {self.shape}, target: {target.shape})",
+    )
     if total_weight.numel() != 1:
         raise AssertionError(
             f"expected total_weight to be a single element tensor, got: "
@@ -619,16 +620,22 @@ def nll_loss_backward(
         )
 
     if reduction == Reduction.NONE.value and self.dim() == 2:
-        if not (grad_output.dim() == 1 and grad_output.shape[0] == self.shape[0]):
-            raise AssertionError(
+        torch._check_with(
+            AssertionError,
+            grad_output.dim() == 1 and grad_output.shape[0] == self.shape[0],
+            lambda: (
                 f"Expected a tensor of dimension 1 and tensor.size[0] == {self.shape[0]} but "
                 f"got: dimension {grad_output.dim()} and tensor.size[0] == {grad_output.shape[0]}"
-            )
+            ),
+        )
     else:
-        if not (grad_output.dim() <= 1 and grad_output.numel() == 1):
-            raise AssertionError(
+        torch._check_with(
+            AssertionError,
+            grad_output.dim() <= 1 and grad_output.numel() == 1,
+            lambda: (
                 f"Expected a single element grad_output tensor, but got: {grad_output.shape}"
-            )
+            ),
+        )
 
     return _nll_loss_backward(
         grad_output, self, target, weight, reduction, ignore_index, total_weight
@@ -3351,8 +3358,10 @@ def max_unpool2d(
             f"but got a tensor with {self.ndim} dimensions."
         ),
     )
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
     torch._check(
-        self.shape == indices.shape,
+        sym_eq(self.shape, indices.shape),
         lambda: (
             f"Expected shape of indices to be same as that of the input tensor ({self.shape}) "
             f"but got indices tensor with shape: {indices.shape}"
@@ -3403,8 +3412,10 @@ def max_unpool3d(
         len(padding) == 3,
         lambda: f"There should be exactly three elements (depth, height, width) in padding, but got: {len(padding)} elements.",
     )
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
     torch._check(
-        input.shape == indices.shape,
+        sym_eq(input.shape, indices.shape),
         lambda: (
             f"Expected shape of indices to be same as that of the input tensor ({input.shape}) "
             f"but got indices tensor with shape: {indices.shape}"

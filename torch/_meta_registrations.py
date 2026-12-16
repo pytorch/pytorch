@@ -2695,7 +2695,7 @@ def meta__pdist_backward(
 @register_meta([aten.baddbmm.default, aten.baddbmm.out])
 @out_wrapper(exact_dtype=True)
 def meta_baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
-    from torch.fx.experimental.symbolic_shapes import guard_or_true, sym_eq
+    from torch.fx.experimental.symbolic_shapes import guard_or_true, sym_and, sym_eq
 
     dim1 = batch1.size(0)
     dim2 = batch1.size(1)
@@ -2714,7 +2714,7 @@ def meta_baddbmm(self, batch1, batch2, *, beta=1, alpha=1):
     bs = batch1_sizes[0]
     contraction_size = batch1_sizes[2]
     torch._check(
-        batch2_sizes[0] == bs and batch2_sizes[1] == contraction_size,
+        sym_and(batch2_sizes[0] == bs, batch2_sizes[1] == contraction_size),
         lambda: (
             f"Expected size for first two dimensions of batch2 tensor to be: "
             f"[{bs}, {contraction_size}] but got: [{batch2_sizes[0]}, {batch2_sizes[1]}]."
@@ -8861,11 +8861,13 @@ def meta_searchsorted(
     side=None,
     sorter=None,
 ):
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
     # If the sorted_sequence is not one-dimensional, its shape must match that of values
     # in all but the last dimension.
     torch._check(
         len(sorted_sequence.shape) <= 1
-        or sorted_sequence.shape[:-1] == self.shape[:-1],
+        or sym_eq(sorted_sequence.shape[:-1], self.shape[:-1]),
         lambda: (
             "torch.searchsorted(): boundaries tensor should be 1 dimension or the "
             "first N-1 dimensions of boundaries tensor and input value tensor must "
@@ -8876,7 +8878,7 @@ def meta_searchsorted(
 
     # If a sorter array is provided, its dimensions must exactly match sorted_sequence.
     torch._check(
-        sorter is None or sorted_sequence.shape == sorter.shape,
+        sorter is None or sym_eq(sorted_sequence.shape, sorter.shape),
         lambda: (
             "torch.searchsorted(): boundary and sorter must have the same size, but "
             f"got boundary tensor {list(sorted_sequence.shape)} and got sorter tensor "

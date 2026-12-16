@@ -2331,6 +2331,9 @@ class StatelessSymbolicContext(SymbolicContext, Generic[_P1, _T1]):
     shape_ids: dict[int, str | None] | None = None
     # Maps dimension index to (min, max) bounds for unbacked dimensions.
     unbacked_bounds: dict[int, tuple[int | None, int | None]] | None = None
+    # Optional per-dim optimization hint overrides supplied by Dynamo without
+    # mutating user tensors (e.g. auto-marked batch_invariant dims).
+    hint_overrides: dict[int, int] | None = None
     # TODO: add storage offset and stride symbolic_context
 
     def __post_init__(self) -> None:
@@ -5321,7 +5324,20 @@ class ShapeEnv:
     ]:
         dim = len(ex_size)
 
-        if not hint_overrides:
+        ctx_hint_overrides = (
+            symbolic_context.hint_overrides
+            if isinstance(symbolic_context, StatelessSymbolicContext)
+            else None
+        )
+        if ctx_hint_overrides or hint_overrides:
+            # Dynamo's per-context hints (batch_invariant dims) take precedence.
+            merged_hints: dict[int, int] = {}
+            if hint_overrides:
+                merged_hints.update(hint_overrides)
+            if ctx_hint_overrides:
+                merged_hints.update(ctx_hint_overrides)
+            hint_overrides = merged_hints
+        else:
             hint_overrides = {}
 
         # Reimplement the legacy behavior
@@ -9207,7 +9223,15 @@ class ShapeEnv:
         """
         expr = orig_expr
 
-        # TODO: split conjunctions and evaluate them separately
+        if isinstance(expr, sympy.And):
+            # Assert each conjunct on its own, as separate torch._check calls would:
+            # ShapeEnv's axioms for an And cover only the And itself, so a conjunct
+            # that no replacement or range captures (e.g. Eq(u0, u1)) stays unknown.
+            for arg in expr.args:
+                if not self.guard_or_defer_runtime_assert(arg, msg, fx_node):
+                    return False
+            return True
+
         # Try to quickly evaluate trivially true/false comparisons
         # using var_to_range, before calling expensive _maybe_evaluate_static.
         fast_result = self._maybe_fast_eval_comparison(expr)

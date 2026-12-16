@@ -142,6 +142,7 @@ from ..source import (
     DynamicScalarSource,
     FloatTensorSource,
     FunctoolsPartialStateSource,
+    get_local_source_name,
     GetItemSource,
     GlobalSource,
     GradSource,
@@ -153,6 +154,7 @@ from ..source import (
     is_from_nonlocal_source,
     is_from_optimizer_source,
     is_from_unspecialized_nn_module_source,
+    is_from_unspecialized_param_buffer_source,
     ListGetItemSource,
     ListReverseIteratorBackingListSource,
     LocalSource,
@@ -5002,6 +5004,31 @@ def is_dynamic_value(value: int) -> bool:
     return value in dynamic_values
 
 
+def _is_batch_invariant_auto_target_source(
+    source: Source, tx: "InstructionTranslatorBase"
+) -> bool:
+    """True when `source` is a forward input (a local argument or an element of
+    one) rather than an nn.Module attribute, parameter or buffer, a global, a
+    closure, or a view base."""
+    if isinstance(source, AttrSource) and source.member == "_base":
+        return False
+    local_name = get_local_source_name(source, only_allow_input=True)
+    if local_name is None:
+        return False
+    guard_source = source.guard_source
+    if (
+        guard_source.is_specialized_nn_module()
+        or guard_source.is_unspecialized_nn_module()
+        or guard_source.is_fsdp_module()
+        or is_from_unspecialized_param_buffer_source(source)
+    ):
+        return False
+    # An FSDP-managed module keeps its own LOCAL source, so reads such as
+    # type(m).x or m.__dict__[k] on it carry no module guard source.
+    root = tx.output.root_tx.f_locals.get(local_name)
+    return not isinstance(root, torch.nn.Module)
+
+
 # Performs automatic dynamic dim determination.
 # Returns a SymbolicContext
 def _automatic_dynamic(
@@ -5011,6 +5038,7 @@ def _automatic_dynamic(
     static_shapes: bool,
     outer_only: bool = False,
     tensor_spec: TensorSpec | None = None,
+    _is_subclass_inner: bool = False,
 ) -> SymbolicContext:
     from ..decorators import _dim_range_to_value_ranges, _get_dim_range
 
@@ -5055,7 +5083,11 @@ def _automatic_dynamic(
                 case torch.Tensor() as inner_value:
                     inner_source = AttrSource(source, attr)
                     inner_contexts[attr] = _automatic_dynamic(
-                        inner_value, tx, inner_source, static_shapes
+                        inner_value,
+                        tx,
+                        inner_source,
+                        static_shapes,
+                        _is_subclass_inner=True,
                     )
                 case CustomClassBase():
                     pass
@@ -5072,6 +5104,8 @@ def _automatic_dynamic(
             view_base_context=view_base_context,
             tensor_source=outer_context.tensor_source,
             shape_env_to_source_to_symbol_cache=outer_context.shape_env_to_source_to_symbol_cache,
+            hint_overrides=outer_context.hint_overrides,
+            unbacked_bounds=outer_context.unbacked_bounds,
             inner_contexts=inner_contexts,
             track_outer_size_stride=not isinstance(
                 e, torch.nested._internal.nested_tensor.NestedTensor
@@ -5176,6 +5210,32 @@ def _automatic_dynamic(
     constraint_sizes = []
     constraint_strides = []
     specialize_on = []
+
+    import torch._inductor.config as inductor_config
+
+    from ..compiled_autograd import in_compiled_autograd_region
+
+    explicit_bi_dims = getattr(e, "_dynamo_batch_invariant_dims", ())
+    auto_bi_dim0 = (
+        inductor_config.batch_invariant
+        and not tx.output.export
+        and not _is_subclass_inner
+        and not isinstance(e, torch.nn.Parameter)
+        and not is_traceable_wrapper_subclass(e)
+        and e.dim() > 0
+        and e.size()[0] > 0
+        and not static_shapes
+        and not in_compiled_autograd_region
+        and not is_constant_source(source)
+        and _is_batch_invariant_auto_target_source(source, tx)
+    )
+    ctx_hint_overrides: dict[int, int] = {}
+    tensor_hint_overrides = getattr(e, "_dynamo_hint_overrides", {})
+    bi_hints = getattr(e, "_dynamo_batch_invariant_hints", {})
+    existing_unbacked_bounds = getattr(e, "_dynamo_unbacked_bounds", None)
+    ctx_unbacked_bounds: dict[int, tuple[int | None, int | None]] | None = (
+        dict(existing_unbacked_bounds) if existing_unbacked_bounds is not None else None
+    )
 
     for i in range(e.dim()):
         # NB: mark dynamic has precedence over static
@@ -5364,7 +5424,33 @@ def _automatic_dynamic(
         constraint_sizes.append(constraint_size)
         constraint_strides.append(constraint_stride)
 
-        if marked_unbacked or unbacked_via_source:
+        is_explicit_bi = i in explicit_bi_dims
+        is_auto_bi = auto_bi_dim0 and i == 0
+        # Explicit mark_batch_invariant matches mark_unbacked precedence (takes
+        # priority over static); auto-marking respects mark_static opt-out.
+        auto_unbacked_bi = is_explicit_bi or (is_auto_bi and not marked_static)
+
+        if auto_unbacked_bi:
+            ctx_hint_overrides[i] = (
+                bi_hints[i]
+                if i in bi_hints
+                else tensor_hint_overrides.get(
+                    i, inductor_config.batch_invariant_size_hint
+                )
+            )
+            if is_auto_bi:
+                if ctx_unbacked_bounds is None:
+                    ctx_unbacked_bounds = {}
+                cur_min, cur_max = ctx_unbacked_bounds.get(i, (None, None))
+                if cur_min is None:
+                    ctx_unbacked_bounds[i] = (1, cur_max)
+            # Clear backed constraint_size when auto-promoting dim 0 to unbacked
+            # (e.g. user also called mark_dynamic(x, 0) under batch_invariant=True),
+            # while preserving strict unbacked and export constraints.
+            if not marked_strict_unbacked and not tx.output.export:
+                constraint_sizes[-1] = None
+
+        if marked_unbacked or unbacked_via_source or auto_unbacked_bi:
             dynamic_size = DimDynamic.UNBACKED
         elif (
             constraint_size is not None
@@ -5409,7 +5495,8 @@ def _automatic_dynamic(
         tensor_source=source,
         shape_env_to_source_to_symbol_cache=shape_env_to_source_to_symbol_cache,
         shape_ids=getattr(e, "_dynamo_shape_ids", None),
-        unbacked_bounds=getattr(e, "_dynamo_unbacked_bounds", None),
+        unbacked_bounds=ctx_unbacked_bounds,
+        hint_overrides=ctx_hint_overrides or None,
         excluded_sizes=frame_state_entry.excluded_sizes,
     )
 
