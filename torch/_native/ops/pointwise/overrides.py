@@ -764,8 +764,8 @@ def _transpose_copy_plan(
         and out.dtype == src.dtype
         and out.device == src.device
         and out.is_contiguous()
-        and out.layout is torch.strided
-        and not out._is_zerotensor()
+        and not out.is_neg()
+        and not out.is_conj()
         and not cap.is_traced(out)
         and not torch._C._is_alias_of(out, src)
     ):
