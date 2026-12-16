@@ -1,6 +1,7 @@
 # Owner(s): ["module: unknown"]
 import contextlib
 import importlib.util
+import operator
 import os
 import pickle
 import queue
@@ -574,6 +575,14 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
                     pass
         self.assertTrue(config.e_bool)
 
+    def test_patch_deprecation_warns_at_caller(self):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            with config.patch(e_deprecated=False):
+                pass
+        self.assertEqual(len(w), 1)
+        self.assertEqual(os.path.basename(w[0].filename), os.path.basename(__file__))
+
     def test_reference_is_default(self):
         t = config.e_dict
         self.assertTrue(config._is_default("e_dict"))
@@ -880,25 +889,7 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         self.assertNotEqual(thread_hash[0], base_hash)
 
 
-@instantiate_parametrized_tests
-class TestConfigImplications(TestCase):
-    def setUp(self):
-        super().setUp()
-        self.stack = contextlib.ExitStack()
-        self.addCleanup(self.stack.close)
-        self.stack.enter_context(
-            implied_config.patch(
-                {
-                    "mode": "default",
-                    "enabled": False,
-                    "nested.enabled": False,
-                    "downstream": 0,
-                    "conflict": False,
-                    "unrelated": 1,
-                }
-            )
-        )
-
+class _ConfigFactoryTestCase(TestCase):
     def _make_config(self, definitions):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
@@ -918,6 +909,26 @@ class TestConfigImplications(TestCase):
         spec.loader.exec_module(module)
         install_config_module(module)
         return module
+
+
+@instantiate_parametrized_tests
+class TestConfigImplications(_ConfigFactoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(
+            implied_config.patch(
+                {
+                    "mode": "default",
+                    "enabled": False,
+                    "nested.enabled": False,
+                    "downstream": 0,
+                    "conflict": False,
+                    "unrelated": 1,
+                }
+            )
+        )
 
     def _make_lazy_module(self, owner, definitions):
         name = owner.__name__ + "_lazy"
@@ -1423,6 +1434,124 @@ class TestConfigImplications(TestCase):
             self.assertTrue(cfg.nested.flag)
         self.assertFalse(cfg.nested.flag)
         self.assertEqual(cfg.get_type("unrelated"), "UnresolvedType")
+
+
+@contextlib.contextmanager
+def _slow_reads(*modules):
+    """Yields the config names that reach a module's __getattr__, the slow path."""
+    slow = []
+    with contextlib.ExitStack() as stack:
+        for module in modules:
+
+            def record(name, module=module, resolve=module.__dict__["__getattr__"]):
+                slow.append(f"{module.__name__}.{name}")
+                return resolve(name)
+
+            stack.enter_context(patch.dict(module.__dict__, {"__getattr__": record}))
+        yield slow
+
+
+@instantiate_parametrized_tests
+class TestConfigFastPaths(_ConfigFactoryTestCase):
+    """Guards the read fast paths that runtime overhead depends on. A config falling
+    off them still works, but costs instructions on every read."""
+
+    def tearDown(self):
+        for k in config._config:
+            config._config[k].user_override.set(_UNSET_SENTINEL)
+            config._config[k]._deprecation_warned = False
+
+    @parametrize("module", [config, implied_config])
+    def test_no_class_level_getattr(self, module):
+        # Any class-level __getattr__ or __getattribute__ makes CPython route every
+        # module attribute read, even a data descriptor hit, through a slot wrapper.
+        # The module-level __getattr__ in __dict__ is the fast alternative.
+        cls = type(module)
+        self.assertIs(cls.__getattribute__, ModuleType.__getattribute__)
+        for base in cls.__mro__:
+            self.assertNotIn("__getattr__", vars(base), base)
+
+    @parametrize(
+        "name",
+        [
+            "e_bool",
+            "e_int",
+            "e_float",
+            "e_string",
+            "e_tuple",
+            "e_none",
+            "e_optional",
+            "e_config",
+            "e_env_default",
+            "e_env_default_FALSE",
+            "e_env_default_str",
+            "e_env_default_str_empty",
+            "nested.e_bool",
+        ],
+    )
+    def test_fast_read(self, name):
+        with _slow_reads(config) as slow:
+            operator.attrgetter(name)(config)
+        self.assertEqual(slow, [])
+
+    def test_fast_read_override(self):
+        config.e_bool = False
+        with _slow_reads(config) as slow:
+            self.assertFalse(config.e_bool)
+        self.assertEqual(slow, [])
+
+    @parametrize("name", ["e_list", "e_set", "e_dict"])
+    def test_fast_read_mutable_after_first_read(self, name):
+        read = operator.attrgetter(name)
+        read(config)
+        with _slow_reads(config) as slow:
+            read(config)
+            self.assertEqual(slow, [])
+
+    @parametrize(
+        "name",
+        [
+            "e_jk",
+            "e_jk_false",
+            "e_env_force",
+            "e_deprecated",
+            "e_aliased_bool",
+            "e_deprecated_alias",
+            "nested_alias.e_bool",
+        ],
+    )
+    def test_slow_read(self, name):
+        # Entries needing resolution on each read must reach __getattr__, so that
+        # deprecation warnings point at the caller and aliases and env forcing apply.
+        with warnings.catch_warnings(), _slow_reads(config) as slow:
+            warnings.simplefilter("ignore")
+            operator.attrgetter(name)(config)
+        self.assertIn(f"{config.__name__}.{name}", slow)
+
+    def test_names_matching_internal_attributes_get_no_descriptor(self):
+        # A data descriptor would shadow the proxy's _config and _prefix, breaking
+        # every config in the nested class, and the module's own _compile_ignored_keys.
+        module = self._make_config(
+            "_compile_ignored_keys = 1\n"
+            "class sub:\n"
+            "    _prefix = 1\n"
+            "    _config = 2\n"
+            "    x = 3\n"
+        )
+        self.assertEqual(module._compile_ignored_keys, set())
+        self.assertEqual(module.sub.x, 3)
+        module.sub.x = 4
+        self.assertEqual(module.sub.x, 4)
+        with module.patch({"sub.x": 5}):
+            self.assertEqual(module.sub.x, 5)
+        self.assertEqual(module.sub.x, 4)
+
+    def test_implications_fast_and_slow(self):
+        with _slow_reads(implied_config) as slow:
+            implied_config.unrelated
+            self.assertEqual(slow, [])
+            implied_config.downstream
+        self.assertEqual(slow, [f"{implied_config.__name__}.downstream"])
 
 
 if __name__ == "__main__":

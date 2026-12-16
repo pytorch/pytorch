@@ -216,14 +216,16 @@ class _ConfigAttr:
         # The name on the owner, without any SubConfigProxy prefix
         self.attr = attr
         self.entry = entry
-        # entry.default if it needs no further resolution, else _UNSET_SENTINEL
-        self.default = (
-            entry.default
-            if entry.env_value_default is _UNSET_SENTINEL
-            and entry.justknob is None
-            and isinstance(entry.default, _IMMUTABLE_CONFIG_TYPES)
-            else _UNSET_SENTINEL
-        )
+        # The value when not overridden, if it needs no further resolution, else
+        # _UNSET_SENTINEL. env_value_default is read from the environment at entry
+        # creation and takes precedence over a justknob and the default.
+        self.default = _UNSET_SENTINEL
+        if entry.env_value_default is not _UNSET_SENTINEL:
+            self.default = entry.env_value_default
+        elif entry.justknob is None and isinstance(
+            entry.default, _IMMUTABLE_CONFIG_TYPES
+        ):
+            self.default = entry.default
 
     def __get__(
         self, obj: "ConfigModule | SubConfigProxy | None", objtype: type | None = None
@@ -349,20 +351,6 @@ def install_config_module(module: ModuleType) -> None:
         module._implication_hash = repr(sorted(implications.items())).encode()  # type: ignore[attr-defined]
         cls = ImplicationConfigModuleInstance
 
-    # Install fast-read descriptors. Entries that need __getattr__ on every read get
-    # none, so reads reach it directly and deprecation warnings point at the caller.
-    # Names that would shadow a class attribute get none either.
-    for name, entry in config.items():
-        prefix, _, attr = name.rpartition(".")
-        owner = type(proxies[prefix]) if prefix else cls
-        if not (
-            entry.deprecated
-            or entry.alias is not None
-            or name in implications
-            or hasattr(owner, attr)
-        ):
-            setattr(owner, attr, _ConfigAttr(attr, entry))
-
     # Keys that patch() can set and restore directly, without the rollback that
     # _set_raw_values does for aliases and implications
     module._plain_patch_keys = frozenset(  # type: ignore[attr-defined]
@@ -380,6 +368,23 @@ def install_config_module(module: ModuleType) -> None:
     module._get_dict_cache_var = ContextVar(  # pyrefly: ignore[missing-attribute]
         f"{module.__name__}._get_dict_cache", default=None
     )  # type: ignore[attr-defined]
+
+    # Install fast-read descriptors. Entries that need __getattr__ on every read get
+    # none, so reads reach it directly and deprecation warnings point at the caller.
+    # Names that would shadow a class or instance attribute (such as _config on the
+    # module or a SubConfigProxy) get none either, since a data descriptor would win.
+    # This must follow the setting of every instance attribute above.
+    for name, entry in config.items():
+        prefix, _, attr = name.rpartition(".")
+        instance = proxies[prefix] if prefix else module
+        if not (
+            entry.deprecated
+            or entry.alias is not None
+            or name in implications
+            or hasattr(type(instance), attr)
+            or attr in vars(instance)
+        ):
+            setattr(type(instance), attr, _ConfigAttr(attr, entry))
 
 
 COMPILE_IGNORED_MARKER = "@compile_ignored"
@@ -614,7 +619,9 @@ class ConfigModule(ModuleType):
             f"use {__name__}.install_config_module(sys.modules[__name__])"
         )
 
-    def _warn_if_deprecated(self, name: str, config: _ConfigEntry) -> None:
+    def _warn_if_deprecated(
+        self, name: str, config: _ConfigEntry, stacklevel: int = 3
+    ) -> None:
         """Issue deprecation warning for config if not already warned."""
         if config.deprecated and not config._deprecation_warned:
             import warnings
@@ -623,7 +630,7 @@ class ConfigModule(ModuleType):
             if config.deprecation_message:
                 msg += f" and {config.deprecation_message}"
             msg += ". It will be removed in a future version of PyTorch."
-            warnings.warn(msg, FutureWarning, stacklevel=3)
+            warnings.warn(msg, FutureWarning, stacklevel=stacklevel)
             config._deprecation_warned = True
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -877,7 +884,8 @@ class ConfigModule(ModuleType):
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
             # Warn before changing anything, in case warnings are errors
             if entry.deprecated:
-                self._warn_if_deprecated(name, entry)
+                # Level 4 is the caller of _ConfigPatch.__enter__
+                self._warn_if_deprecated(name, entry, stacklevel=4)
             prior.append((entry, entry.user_override.get()))
         if "_custom_ops_profile" in changes:
             self._enable_cpp_fake_custom_op_profiles(changes["_custom_ops_profile"])
