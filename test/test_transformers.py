@@ -3664,6 +3664,19 @@ class TestSDPACPU(NNTestCase):
             actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
         self.assertEqual(actual, expected, atol=5e-3, rtol=1e-2)
 
+    @parametrize("kv_heads,is_causal", [(4, False), (1, True)])
+    def test_cpu_flash_attn_bf16_no_explicit_mask(self, device, kv_heads, is_causal):
+        q, k, v = self._generate_fixed_qkv_helper(
+            device, torch.bfloat16, batch_size=1, q_n_head=4, kv_n_head=kv_heads,
+            q_seq_len=512, kv_seq_len=512, head_dim=256,
+        )
+        kwargs = dict(is_causal=is_causal, enable_gqa=q.size(1) != k.size(1))
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = F.scaled_dot_product_attention(q, k, v, **kwargs)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            actual = F.scaled_dot_product_attention(q, k, v, **kwargs)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=1e-2)
+
     @parametrize("dtype", [torch.float32, torch.float16])
     def test_cpu_flash_attn_nan_propagation(self, dtype):
         # Setup tensors
