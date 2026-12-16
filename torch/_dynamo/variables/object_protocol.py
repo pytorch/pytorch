@@ -2278,7 +2278,10 @@ def generic_richcompare_bool(
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    result = generic_richcompare(tx, v, w, op)
+    if result.is_tensor() or result.is_symnode_like():
+        return result
+    return generic_is_true(tx, result)
 
 
 def generic_hash_impl(
