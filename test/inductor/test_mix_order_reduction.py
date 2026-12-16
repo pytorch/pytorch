@@ -2642,7 +2642,7 @@ def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
 
 
 @unittest.skipIf(
-    GPU_TYPE != "cuda" or torch.version.hip is not None or not SM80OrLater,
+    GPU_TYPE == "cuda" and (torch.version.hip is not None or not SM80OrLater),
     "reduction run loads require NVIDIA Ampere or newer",
 )
 @inductor_config.patch(
@@ -2696,6 +2696,7 @@ class ReductionRunLoadTest(TestBase):
         )
         self.assertNotRegex(code, r"tmp\d+ = tl\.arange\(")
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702")
     def test_index_forms(self):
         # The scale index uses r0 // 512 and (r0 // 128) % 2, so runs are 128 long.
         f = functools.partial(
@@ -2704,6 +2705,7 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
         self.assert_run_load(code, runs=8, run=128)
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702")
     @parametrize("mode", ("one_stage", "max_autotune"))
     def test_pipeline_configs(self, mode):
         options = {
@@ -2715,6 +2717,7 @@ class ReductionRunLoadTest(TestBase):
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_run_load(code, runs=8, run=128)
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702")
     @parametrize("loop_ordering_after_fusion", (False, True))
     def test_bf16(self, loop_ordering_after_fusion):
         f = functools.partial(_run_scaled_sums, x_view=(8, 64))
@@ -2728,6 +2731,10 @@ class ReductionRunLoadTest(TestBase):
             code, r"tl\.load\(in_ptr\d+ \+ \(tmp\d+ \+ 8\*x0\).*\.to\(tl\.float32\)\n"
         )
 
+    @decorateIf(
+        skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702"),
+        lambda p: p["dtype"] == torch.float32,
+    )
     @parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
     def test_scale_without_row_term(self, dtype):
         args = self.inputs(1024, (8,), dtype)
@@ -2737,6 +2744,10 @@ class ReductionRunLoadTest(TestBase):
         else:
             self.assert_gather(code, run=128)
 
+    @decorateIf(
+        skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702"),
+        lambda p: not p["shorter"],
+    )
     @parametrize(
         "dtype,upcast,min_run",
         (
@@ -2767,6 +2778,7 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(_run_scaled_sums, self.inputs(1024, (32769, 8)), exact=True)
         self.assert_gather(code, run=128)
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702")
     def test_int64_index(self):
         with mock.patch.object(
             SIMDKernelFeatures, "select_index_dtype", lambda self: torch.int64
@@ -2775,6 +2787,7 @@ class ReductionRunLoadTest(TestBase):
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702")
     def test_dynamic_rows(self):
         x, scale = self.inputs(1024, (8193, 8), rows=8193)
         torch._dynamo.mark_dynamic(x, 0)
@@ -2807,6 +2820,10 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(f, (x, scale, index), exact=True)
         self.assert_gather(code, run=128)
 
+    @decorateIf(
+        skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6702"),
+        lambda p: p["width"] <= _RUN_LOAD_MAX_WIDTH,
+    )
     @parametrize("width", (8192, 16384))
     def test_row_width_limit(self, width):
         f = functools.partial(_run_scaled_sums, x_view=(width // 128, 128))
