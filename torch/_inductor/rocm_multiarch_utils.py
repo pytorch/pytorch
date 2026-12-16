@@ -7,6 +7,7 @@ import functools
 import logging
 import os
 import re
+import shlex
 import subprocess
 
 import torch
@@ -184,6 +185,9 @@ def compile_llvm_ir_to_code_object(
 
     Returns:
         True if successful
+
+    Raises:
+        subprocess.CalledProcessError: If clang fails
     """
     if not os.path.exists(llvm_ir_path):
         return False
@@ -211,16 +215,12 @@ def compile_llvm_ir_to_code_object(
         output_path,
     ]
 
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
 
-        if not os.path.exists(output_path):
-            return False
-
-        return True
-
-    except subprocess.CalledProcessError:
+    if not os.path.exists(output_path):
         return False
+
+    return True
 
 
 def create_multiarch_bundle(code_objects: dict, output_bundle_path: str) -> bool:
@@ -287,12 +287,16 @@ def create_multiarch_bundle(code_objects: dict, output_bundle_path: str) -> bool
 
         return True
 
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as e:
+        log.debug("%s failed:\n%s", shlex.join(e.cmd), e.stderr)
         return False
 
 
 def compile_multiarch_bundle_from_llvm_ir(
-    llvm_ir_path: str, output_bundle_path: str, target_archs: list[str] | None = None
+    llvm_ir_path: str,
+    output_bundle_path: str,
+    target_archs: list[str] | None = None,
+    kernel_name: str | None = None,
 ) -> bool:
     """
     Complete workflow: LLVM IR → multiple code objects → bundle.
@@ -303,9 +307,14 @@ def compile_multiarch_bundle_from_llvm_ir(
         llvm_ir_path: Path to .ll file
         output_bundle_path: Where to write bundle
         target_archs: Optional list of architectures
+        kernel_name: Kernel name for messages (default: the .ll file's name)
 
     Returns:
         True if successful
+
+    Raises:
+        RuntimeError: If clang fails for every architecture; the message has
+            the first failure's command and output
     """
     if target_archs is None:
         # Get architectures from environment variable or config
@@ -313,24 +322,51 @@ def compile_multiarch_bundle_from_llvm_ir(
 
     # Step 1: Compile LLVM IR to code object for each architecture
     code_objects = {}
+    clang_errors = []
     temp_dir = os.path.dirname(output_bundle_path)
-    kernel_name = os.path.splitext(os.path.basename(llvm_ir_path))[0]
+    ir_name = os.path.splitext(os.path.basename(llvm_ir_path))[0]
+    if kernel_name is None:
+        kernel_name = ir_name
 
     for arch in target_archs:
         # Create temporary single-architecture code object
-        # Format: kernel_name_gfx90a.co, kernel_name_gfx942.co, etc.
-        co_path = os.path.join(temp_dir, f"{kernel_name}_{arch}.co")
+        # Format: ir_name_gfx90a.co, ir_name_gfx942.co, etc.
+        co_path = os.path.join(temp_dir, f"{ir_name}_{arch}.co")
 
         # Compile with clang backend: LLVM IR → GPU machine code
-        if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch):
-            code_objects[arch] = co_path
+        try:
+            if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch):
+                code_objects[arch] = co_path
+        except subprocess.CalledProcessError as e:
+            # The IR verifier repeats its message for every use: keep each line once.
+            stderr = "\n".join(dict.fromkeys(e.stderr.splitlines()))
+            message = f"{shlex.join(e.cmd)} failed:\n{stderr}"
+            log.debug("%s", message)
+            clang_errors.append((e, message))
 
     if not code_objects:
+        if clang_errors:
+            error, message = clang_errors[0]
+            raise RuntimeError(
+                f"Kernel {kernel_name} could not be compiled for any target. {message}"
+            ) from error
         return False
 
     # Step 2: Bundle all code objects together
     # Uses clang-offload-bundler to create fat binary
     success = create_multiarch_bundle(code_objects, output_bundle_path)
+
+    left_out = [arch for arch in target_archs if arch not in code_objects]
+    if success and left_out:
+        log.debug("Kernel %s was not compiled for %s", kernel_name, ", ".join(left_out))
+        torch._logging.warning_once(
+            log,
+            "Some Triton kernels could not be compiled for %s, so the AOTInductor "
+            "package has no code for them on those GPUs. To build only for the GPUs "
+            "you need, set aot_inductor.multi_arch_kernel_targets. Run with "
+            "TORCH_LOGS=+torch._inductor.rocm_multiarch_utils for details.",
+            ", ".join(left_out),
+        )
 
     # Step 3: Clean up temporary single-arch code objects
     # The bundle contains all the code, so intermediates are no longer needed
