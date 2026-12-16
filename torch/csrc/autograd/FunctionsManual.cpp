@@ -7591,7 +7591,11 @@ Tensor logsumexp_jvp(
     }
   }();
 
-  auto sumexp_p = self_p_exp.sum(dim, keepdim);
+  // Use opmath for the reductions to avoid reduced-precision overflow
+  // (#208440).
+  const auto dtype = self_p.scalar_type();
+  const auto opmath_dtype = at::toOpMathType(dtype);
+  auto sumexp_p = self_p_exp.sum(dim, keepdim, /*dtype=*/opmath_dtype);
 
   // NB: it's OK for logsumexp_jvp to be reused for formulas like
   // softmax/log_softmax
@@ -7599,14 +7603,13 @@ Tensor logsumexp_jvp(
   //     never zerotensors
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
   if (areAnyTensorSubclassLike({self_p, self_t})) {
-    auto result = (self_p_exp * self_t).sum(dim, keepdim);
-    result /= sumexp_p;
-    return result;
+    self_p_exp = self_p_exp * self_t;
   } else {
     self_p_exp *= self_t;
-    auto sumexp_t = self_p_exp.sum(dim, keepdim);
-    return sumexp_t /= sumexp_p;
   }
+  auto result = self_p_exp.sum(dim, keepdim, /*dtype=*/opmath_dtype);
+  result /= sumexp_p;
+  return opmath_dtype != dtype ? result.to(dtype) : result;
 }
 
 Tensor safe_logsumexp_jvp(
