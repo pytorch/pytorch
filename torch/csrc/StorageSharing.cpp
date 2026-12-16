@@ -335,7 +335,7 @@ static PyObject* THPStorage_shareDevice(PyObject* self, PyObject* /*noargs*/) {
     return nullptr;
   }
   PyTuple_SET_ITEM(tuple.get(), 0, device.release());
-  // cudaIpcMemHandle_t(of basePtr)
+  // Device IPC memory handle (of basePtr)
   PyTuple_SET_ITEM(tuple.get(), 1, _handle.release());
   // Size(in bytes) of the real storage, note this is not the size of basePtr
   // memory block.
@@ -492,17 +492,17 @@ static PyObject* THPStorage_newSharedDevice(
         // corrupt data)
 
         // Ideally all shared memory reference counting could be replaced by
-        // sending untriggered CUDA event from the producer to consumer and
-        // using this event as the criteria of memory release. However, CUDA
-        // (atm 10.1) does not support the creation of untriggered events and
-        // performance impact of having thousands of shared events is unknown.
+        // sending an untriggered device event from the producer to consumer and
+        // using this event as the criteria of memory release. However, backends
+        // (e.g. CUDA as of 10.1) may not support creating untriggered events,
+        // and the performance impact of thousands of shared events is unknown.
 
-        // TODO: Instead of cudaStreamSynchronize it is possible to add Stream
-        // Callback and release counter inside of it (need to check performance
-        // impact)
+        // TODO: Instead of synchronizing the stream it is possible to add a
+        // stream callback and release the counter inside of it (need to check
+        // performance impact)
 
-        // TODO: this isn't needed since CUDACachingAllocator already
-        // synchronizes on free.
+        // TODO: this may be redundant for backends whose caching allocator
+        // already synchronizes on free (e.g. CUDACachingAllocator).
         at::accelerator::getCurrentStream(ctx->device).synchronize();
 
         // We don't want to break existing code, so resource deletion is best
