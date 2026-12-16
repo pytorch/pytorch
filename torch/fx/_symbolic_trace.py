@@ -43,7 +43,14 @@ _orig_module_getattr: Callable[..., Any] = torch.nn.Module.__getattr__
 
 _proxyable_classes: dict[type, None] = {}
 
-_is_fx_tracing_tls = threading.local()
+
+# The class-level default avoids a raise-and-catch AttributeError in getattr on
+# the compile_wrapper hot path; do not replace with threading.local() + getattr.
+class _FxTracingFlag(threading.local):
+    flag: bool = False
+
+
+_is_fx_tracing_tls = _FxTracingFlag()
 
 _ConstantAttributeType: TypeAlias = (
     torch.Tensor | torch.ScriptObject | FakeScriptObject | pytree.TreeSpec
@@ -63,31 +70,32 @@ def is_fx_tracing_warning() -> None:
     )
 
 
-def _set_is_fx_tracing(value: bool) -> None:
-    _is_fx_tracing_tls.flag = value
+class _is_fx_tracing_context:
+    # A class rather than @contextmanager: avoids the generator's overhead.
+    __slots__ = ("value", "previous")
+
+    def __init__(self, value: bool) -> None:
+        self.value = value
+
+    def __enter__(self) -> None:
+        self.previous = _is_fx_tracing_tls.flag
+        _is_fx_tracing_tls.flag = self.value
+
+    def __exit__(self, *exc: object) -> None:
+        _is_fx_tracing_tls.flag = self.previous
 
 
 def _get_is_fx_tracing() -> bool:
-    return getattr(_is_fx_tracing_tls, "flag", False)
-
-
-@contextlib.contextmanager
-def _is_fx_tracing_context(value: bool) -> Iterator[None]:
-    previous = _get_is_fx_tracing()
-    _set_is_fx_tracing(value)
-    try:
-        yield
-    finally:
-        _set_is_fx_tracing(previous)
+    return _is_fx_tracing_tls.flag
 
 
 def is_fx_tracing() -> bool:
     is_fx_tracing_warning()
-    return _get_is_fx_tracing()
+    return _is_fx_tracing_tls.flag
 
 
 def is_fx_symbolic_tracing() -> bool:
-    return _get_is_fx_tracing() and not torch.compiler.is_compiling()
+    return _is_fx_tracing_tls.flag and not torch.compiler.is_compiling()
 
 
 @compatibility(is_backward_compatible=True)
@@ -840,8 +848,8 @@ class Tracer(TracerBase):
 
             A ``Graph`` representing the semantics of the passed-in ``root``.
         """
-        old_is_fx_tracing_flag = _get_is_fx_tracing()
-        _set_is_fx_tracing(True)
+        old_is_fx_tracing_flag = _is_fx_tracing_tls.flag
+        _is_fx_tracing_tls.flag = True
         try:
             if isinstance(root, torch.nn.Module):
                 # do real recompilation for _LazyGraphModule before retracing since the trace
@@ -990,7 +998,7 @@ class Tracer(TracerBase):
 
             raise
         finally:
-            _set_is_fx_tracing(old_is_fx_tracing_flag)
+            _is_fx_tracing_tls.flag = old_is_fx_tracing_flag
         return self.graph
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "Tracer":
