@@ -17,6 +17,7 @@ import functools
 import gc
 import unittest
 import warnings
+import weakref
 from typing import NamedTuple
 from unittest import mock
 
@@ -587,6 +588,50 @@ class TestLocalizeContract(TestCase):
             m.zero_grad(set_to_none=True)
             torch.cuda.localize(m)
             self.assertTrue(all(_is_localized_tensor(p) for p in m.parameters()))
+
+    @_requires_green_contexts
+    @parametrize("case", ["weakref", "slots", "view", "frozen_view", "two_views"])
+    def test_localize_checks_swaps_before_converting(self, case):
+        m = nn.Linear(8, 8, device="cuda")
+        if case == "weakref":
+            ref = weakref.ref(m.bias)
+            error = "weakref"
+        elif case == "slots":
+
+            class SlottedParameter(nn.Parameter):
+                __slots__ = ("extra",)
+
+            m.bias = SlottedParameter(m.bias.detach())
+            error = "slots"
+        else:
+            if case == "frozen_view":
+                m.bias.requires_grad_(False)
+            count = 2 if case == "two_views" else 1
+            with torch.no_grad():
+                views = [m.bias.view(-1) for _ in range(count)]
+            error = "use count"
+
+        with torch.inference_mode():
+            x = torch.ones(2, 8, device="cuda")
+            expected = m(x)
+            with self.assertRaisesRegex(RuntimeError, error):
+                torch.cuda.localize(m)
+            self.assertFalse(any(_is_localized_tensor(p) for p in m.parameters()))
+            self.assertEqual(m(x), expected)
+            if case == "weakref":
+                self.assertIs(ref(), m.bias)
+            elif case != "slots":
+                self.assertEqual(views[0], m.bias)
+
+    @_requires_green_contexts
+    def test_localize_accepts_existing_accumulate_grad(self):
+        m = nn.Linear(8, 8, device="cuda")
+        x = torch.ones(2, 8, device="cuda")
+        output = m(x)
+        with torch.inference_mode():
+            torch.cuda.localize(m)
+            self.assertTrue(all(_is_localized_tensor(p) for p in m.parameters()))
+            self.assertEqual(m(x), output)
 
     @_requires_green_contexts
     def test_rejects_odd_output_dim(self):

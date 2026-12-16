@@ -25,8 +25,10 @@ not need them.
 
 from __future__ import annotations
 
+import copyreg
 import os
 import warnings
+import weakref
 from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch
@@ -548,6 +550,32 @@ def _localize_tensor(
     return _LocalizedTensor(halves, pools)
 
 
+def _validate_swap(p: torch.Tensor) -> None:
+    # Mirror swap_tensors without swapping or installing its backward pre-hook.
+    if weakref.getweakrefs(p):
+        raise RuntimeError("localize() cannot swap a parameter with a weakref.")
+    slots = set(copyreg._slotnames(type(p)))  # type: ignore[attr-defined]
+    if slots != set(copyreg._slotnames(_LocalizedTensor)):  # type: ignore[attr-defined]
+        raise RuntimeError(
+            "localize() cannot swap a parameter with incompatible slots."
+        )
+
+    count = p._use_count()
+    if count == 1:
+        return
+    if count == 2 and p.is_leaf and p.requires_grad and not p.is_inference():
+        with torch.inference_mode(False):
+            # Keep the edge alive: a newly created AccumulateGrad raises the
+            # count to three, so the original second owner was something else.
+            _edge = torch.autograd.graph.get_gradient_edge(p)
+            if p._use_count() == 2:
+                return
+    raise RuntimeError(
+        f"localize() cannot swap a parameter with use count {count}. "
+        "Release outstanding views or other tensor references first."
+    )
+
+
 def _register_default_localizable_ops() -> None:
     """Register the built-in localizable ops.
 
@@ -628,6 +656,10 @@ def localize(module: nn.Module) -> nn.Module:
         * **Registered parameters only.** Remove parametrizations and hooks
           that regenerate weights (such as pruning or legacy spectral norm)
           before calling :func:`localize`.
+        * **Parameter swaps.** Release weak references and views of target
+          parameters before localization. Incompatible slots and unsupported
+          tensor use counts also prevent swapping. Allocation failures during
+          conversion can leave the module partially localized.
         * **Single-threaded.** Localize and run modules on a given CUDA
           device from one host thread. Calls from different CUDA streams share
           one branch stream per domain, so a slow call can delay later calls.
@@ -796,6 +828,7 @@ def localize(module: nn.Module) -> nn.Module:
                 f"tensor.shape[0] ({p.shape[0]}) must be divisible by the number "
                 f"of locality domains ({num_domains})"
             )
+        _validate_swap(p)
         to_swap.append(p)
 
     pools_by_device: dict[int, _LocalizationPools] = {}
