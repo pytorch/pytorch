@@ -26,5 +26,7 @@ def enable_pointwise_test_device(test: TestCase) -> None:
     test.addCleanup(contexts.close)
     contexts.enter_context(patch.dict(os.environ, TORCH_NATIVE_POINTWISE_TESTING="1"))
     for module in (config, overrides):
-        name = "POINTWISE_OVERRIDE_CAPABILITIES" if module is config else "_CAPABILITIES"
+        name = (
+            "POINTWISE_OVERRIDE_CAPABILITIES" if module is config else "_CAPABILITIES"
+        )
         contexts.enter_context(patch.object(module, name, (capability,)))
