@@ -1888,6 +1888,12 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn, backend="eager", fullgraph=True)(q, q8, v)
 
+        # An unbacked value batch that provably differs from key's static batch.
+        v9 = torch.randn(5, 2, 16, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(v9, 0, min=5)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, q, v9)
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):
