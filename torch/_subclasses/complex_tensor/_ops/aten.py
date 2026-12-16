@@ -5,6 +5,7 @@ import warnings
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from .._core import ComplexTensor, InterleavedComplexTensor
 from .common import (
@@ -116,7 +117,6 @@ SIMPLE_OPS_LIST = [
     aten.detach,
     aten.select,
     aten.squeeze,
-    aten.zero_,
     aten.transpose,
     aten.t,
     aten.gather,
@@ -323,6 +323,13 @@ def fill__impl(
     self: ComplexTensor | torch.Tensor, value: ComplexTensor
 ) -> ComplexTensor | torch.Tensor:
     self.copy_(fill_impl(self, value))
+    return self
+
+
+@register_complex(aten.zero_)
+def zero__impl(self: ComplexTensor) -> ComplexTensor:
+    self.re.zero_()
+    self.im.zero_()
     return self
 
 
@@ -1019,7 +1026,7 @@ def logical_not_impl(self: ComplexTensor, *args: Any, **kwargs: Any) -> torch.Te
 def view_as_real_impl(self: ComplexTensor) -> torch.Tensor:
     re, im = split_complex_tensor(self)
     out = torch.stack([re, im], dim=-1)
-    if re.is_contiguous():
+    if re.is_contiguous() or not is_non_overlapping_and_dense_or_false(re):
         return out
     # Match the strides of the interleaved view, e.g. of `stft(return_complex=False)`.
     return torch.ops.prims.copy_strided(out, [2 * s for s in re.stride()] + [1])
@@ -1178,17 +1185,8 @@ def index_add__impl(
     source: ComplexTensor,
     **kwargs: Any,
 ) -> ComplexTensor:
-    alpha = kwargs.pop("alpha", None)
-    if alpha is not None:
-        source = source * alpha
-
-    self_re, self_im = split_complex_arg(self)
-    source_re, source_im = split_complex_arg(source)
-
-    ret_re = self_re.index_add_(dim, index, source_re)
-    ret_im = self_im.index_add_(dim, index, source_im)
-
-    return ComplexTensor(ret_re, ret_im)
+    self.copy_(index_add_impl(self, dim, index, source, **kwargs))
+    return self
 
 
 @register_complex(aten.masked_fill)
@@ -1209,13 +1207,8 @@ def masked_fill_impl(
 def masked_fill__impl(
     self: ComplexTensor, mask: torch.Tensor, value: complex
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    value_re, value_im = split_complex_arg(value)
-
-    ret_re = self_re.masked_fill_(mask, value_re)
-    ret_im = self_im.masked_fill_(mask, value_im)
-
-    return ComplexTensor(ret_re, ret_im)
+    self.copy_(masked_fill_impl(self, mask, value))
+    return self
 
 
 @register_complex(aten.constant_pad_nd)
@@ -1257,13 +1250,8 @@ def scatter_add_impl(
 def scatter_add__impl(
     self: ComplexTensor, dim: int, index: torch.Tensor, src: ComplexTensor
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    src_re, src_im = split_complex_arg(src)
-
-    out_re = self_re.scatter_add_(dim, index, src_re)
-    out_im = self_im.scatter_add_(dim, index, src_im)
-
-    return ComplexTensor(out_re, out_im)
+    self.copy_(scatter_add_impl(self, dim, index, src))
+    return self
 
 
 @register_complex(aten.index_put_)
@@ -1273,13 +1261,8 @@ def index_put__impl(
     values: ComplexTensor,
     accumulate: bool = False,
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    values_re, values_im = split_complex_arg(values)
-
-    out_re = self_re.index_put_(indices, values_re, accumulate=accumulate)
-    out_im = self_im.index_put_(indices, values_im, accumulate=accumulate)
-
-    return ComplexTensor(out_re, out_im)
+    self.copy_(index_put_impl(self, indices, values, accumulate))
+    return self
 
 
 @register_complex(aten.index_put)
