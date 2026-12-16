@@ -540,6 +540,23 @@ class TestLocalizeContract(TestCase):
                 torch.cuda.localize(m)
         self.assertFalse(_is_localized_tensor(m[0].weight))
 
+    @unittest.skipIf(not TEST_CUDA, "CUDA not available")
+    @parametrize("hook", ["pruning", "spectral_norm"])
+    def test_localize_rejects_recomputed_weight(self, hook):
+        from torch.nn.utils import prune, spectral_norm
+
+        m = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).cuda().eval()
+        if hook == "pruning":
+            prune.identity(m[1], "weight")
+        else:
+            spectral_norm(m[1])
+
+        with torch.inference_mode():
+            with self.assertRaisesRegex(NotImplementedError, "registered parameter"):
+                torch.cuda.localize(m)
+            self.assertFalse(any(_is_localized_tensor(p) for p in m.parameters()))
+            m(torch.ones(2, 8, device="cuda"))
+
     def test_rejects_graph_module(self):
         gm = torch.fx.symbolic_trace(_OneLinear(64, 128))
         with torch.inference_mode():

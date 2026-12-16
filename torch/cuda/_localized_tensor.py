@@ -623,6 +623,9 @@ def localize(module: nn.Module) -> nn.Module:
           ``.grad`` on a swapped parameter is cleared, and the fork/join is
           not set up to backprop through the split, so localized modules
           should not be trained.
+        * **Registered parameters only.** Remove parametrizations and hooks
+          that regenerate weights (such as pruning or legacy spectral norm)
+          before calling :func:`localize`.
         * **Single-threaded.** Localize and run modules on a given CUDA
           device from one host thread. Calls from different CUDA streams share
           one branch stream per domain, so a slow call can delay later calls.
@@ -752,6 +755,11 @@ def localize(module: nn.Module) -> nn.Module:
             for name in param_names:
                 p = getattr(child, name, None)
                 if p is not None and p.is_cuda and not isinstance(p, _LocalizedTensor):
+                    if child._parameters.get(name) is not p:
+                        raise NotImplementedError(
+                            f"localize() requires {name} to be a registered parameter. "
+                            "Remove hooks that recompute it before calling localize()."
+                        )
                     targets[id(p)] = p
             break
         else:
