@@ -2545,18 +2545,6 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def as_python_constant(self) -> types.FunctionType:
         return self.get_function()
 
-    def tp_descr_get_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
-        owner: VariableTracker,
-    ) -> VariableTracker:
-        # Mirrors CPython's func_descr_get:
-        # https://github.com/python/cpython/blob/73b4b1ef43d7496f51fe6d99351d5dbce719e05c/Objects/funcobject.c#L1076-L1084
-        if obj is None:
-            return self
-        return UserMethodVariable(self, obj)
-
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> "VariableTracker":
         try:
             return super().tp_repr_impl(tx)
