@@ -71,6 +71,8 @@ class _HostScalarArithmetic(_Arithmetic):
 
 
 class _RuntimeStrided(_ElementwiseStrided):
+    reciprocal_rhs: bool = False
+
     @cute.jit
     def _load_input(self, k: int, operand: Any, offset: Index, consts: Any) -> Scalar:
         value = cutlass.Float32(0)
@@ -114,7 +116,7 @@ class _RuntimeStrided(_ElementwiseStrided):
 
     @cute.jit
     def _evaluate(self, vals: tuple[Scalar, ...], consts: Any) -> MathResult:
-        if cutlass.const_expr(self.fn.__name__ == "_div"):
+        if cutlass.const_expr(self.reciprocal_rhs):
             result = cutlass.Float32(0)
             if consts[2] == 2:
                 result = cutlass.Float32(vals[0]) * cpu_scalar_value(
@@ -206,6 +208,9 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             casts,
             result_types=results,
         )
+        generic_op.reciprocal_rhs = (
+            row.fn.cpu_rhs is not None and row.fn.cpu_rhs.reciprocal_rhs
+        )
         if any(generic_op.output_arguments):
             generic_op.out_types = (cutlass.Float32,)
             generic_op.result_types = (cutlass.Float32,)
@@ -217,7 +222,8 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             read_only=("x0", "x1", "x2"),
         )
     host_index = spec["scalar"] if spec["layout"] == "scalar" and spec["host"] else None
-    cpu_divisor = row.aten == "div.Tensor" and host_index == 1
+    fn = row.fn.cpu_rhs if host_index == 1 and row.fn.cpu_rhs is not None else row.fn
+    cpu_divisor = fn.reciprocal_rhs
     if spec["layout"] in ("dense", "scalar"):
         vector = spec["vec_bits"] // storage.width
         nin = 1 if cpu_divisor else row.nin
@@ -231,7 +237,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             for k in range(nin)
         )
         op = _ElementwiseVec(
-            ops.get_fn("_mul" if cpu_divisor else row.fn),
+            ops.get_fn(fn),
             nin,
             1,
             1 if cpu_divisor else len(row.scalars),
@@ -288,11 +294,13 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             layout,
             casts,
             results,
+            adaptive_groups=row.aten == "pow.Tensor_Tensor"
+            and storage is cutlass.BFloat16,
         )
         inputs, outputs = op.fake_args(
             layout,
             (storage,) * row.nin,
-            dynamic=row.aten == "pow.Tensor_Tensor" and storage is cutlass.BFloat16,
+            dynamic=op.adaptive_groups,
         )
         tensors = inputs + [inputs[0]] * (3 - row.nin) + outputs
         tag = f"t{spec['transpose']}" + (f"_s{shape}" if shape else "")

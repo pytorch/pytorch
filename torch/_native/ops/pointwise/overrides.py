@@ -150,8 +150,8 @@ def _functor_and_promotion(
         mode = _mode_of(row, args, kwargs)
         fn = (row.mode_fns or {}).get(mode)
         promotion = (row.mode_promotion or {}).get(mode, row.promotion)
-    if fn is not None and fn.name == "_div" and _is_wrapped_scalar(args[1]):
-        fn = Functor("_mul")
+    if fn is not None and fn.cpu_rhs is not None and _is_wrapped_scalar(args[1]):
+        fn = fn.cpu_rhs
     return fn, promotion
 
 
@@ -403,11 +403,7 @@ def _make_impl(
             for t in args[: row.nin]
         ]
         fn_override, promotion = _functor_and_promotion(row, args, kwargs)
-        cpu_divisor = (
-            row.fn.name == "_div"
-            and fn_override is not None
-            and fn_override.name == "_mul"
-        )
+        cpu_divisor = fn_override is not None and fn_override.reciprocal_rhs
         signature = _signature(
             row,
             ins,
