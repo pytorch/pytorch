@@ -1390,19 +1390,80 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
     @parametrize("invert", [False, True])
     @parametrize("path", ["default", "sorting"])
     def test_isin_nan(self, device, dtype, invert, path):
-        elements = torch.tensor([1.0, nan, 2.0, 5.0], device=device, dtype=dtype)
+        elements = torch.tensor(
+            [float("-inf"), -1.0, -0.0, 0.0, 1.0, nan, 2.0, 5.0, float("inf")],
+            device=device,
+            dtype=dtype,
+        )
+        # Construct explicit +NaN and -NaN bit patterns so both radix-sort ends
+        # (leading -NaN, trailing +NaN) and bitonic-sort tails are exercised.
+        nan_bits = {
+            torch.float16: (torch.int16, 0x7E00, -0x0200),
+            torch.bfloat16: (torch.int16, 0x7FC0, -0x0040),
+            torch.float32: (torch.int32, 0x7FC00000, -0x00400000),
+            torch.float64: (torch.int64, 0x7FF8000000000000, -0x0008000000000000),
+        }
+        int_dt, pos_bits, neg_bits = nan_bits[dtype]
+        pos_nan = torch.tensor([pos_bits], dtype=int_dt, device=device).view(dtype)
+        neg_nan = torch.tensor([neg_bits], dtype=int_dt, device=device).view(dtype)
+        vals = torch.tensor(
+            [float("-inf"), -0.0, 1.0, 2.0, float("inf")],
+            device=device,
+            dtype=dtype,
+        )
         cases = [
-            ([nan, 1.0, 2.0], [True, False, True, False]),
-            ([nan] * 200 + [1.0, 2.0], [True, False, True, False]),
-            ([nan] * 200, [False] * 4),
+            (
+                torch.cat([pos_nan, neg_nan, vals]),
+                [True, False, True, True, True, False, True, False, True],
+            ),
+            (
+                torch.cat([neg_nan.repeat(600), pos_nan.repeat(600), vals]),
+                [True, False, True, True, True, False, True, False, True],
+            ),
+            (
+                torch.cat([neg_nan.repeat(600), pos_nan.repeat(600)]),
+                [False] * elements.numel(),
+            ),
         ]
-        for test_values, expected_values in cases:
-            test_elements = torch.tensor(test_values, device=device, dtype=dtype)
+        for test_elements, expected_values in cases:
             expected = torch.tensor(expected_values, device=device)
             if invert:
                 expected = expected.logical_not()
             actual = self._run_isin(path, elements, test_elements, invert=invert)
             self.assertEqual(actual, expected)
+
+        # Also cover bitonic-sort size (256 < M < 1024) on the sorted path.
+        if path == "sorting":
+            big_elements = elements.repeat(600)
+            bitonic_test = torch.cat([neg_nan.repeat(150), pos_nan.repeat(150), vals])
+            expected = torch.tensor(
+                [True, False, True, True, True, False, True, False, True],
+                device=device,
+            )
+            if invert:
+                expected = expected.logical_not()
+            self.assertEqual(
+                torch.isin(big_elements, bitonic_test, invert=invert),
+                expected.repeat(600),
+            )
+
+    @dtypes(torch.int64, torch.float32, torch.bfloat16)
+    @parametrize("invert", [False, True])
+    def test_isin_strided_and_out_views(self, device, dtype, invert):
+        # Covers small (LDS scan), medium (broadcast for tiny N), and large
+        # (sorted binary search) test_elements with strided inputs and strided
+        # out tensors.
+        for n_elem, n_test in ((64, 16), (256, 88), (500, 300), (5000, 500)):
+            e_full = torch.randint(0, 200, (n_elem * 2,), device=device).to(dtype)
+            t_full = torch.randint(0, 200, (n_test * 2,), device=device).to(dtype)
+            e = e_full[::2]
+            t = t_full[::2]
+            ref = torch.isin(e.cpu(), t.cpu(), invert=invert).to(device)
+            self.assertEqual(torch.isin(e, t, invert=invert), ref)
+            out_full = torch.empty((n_elem * 2,), dtype=torch.bool, device=device)
+            out = out_full[::2]
+            torch.isin(e, t, invert=invert, out=out)
+            self.assertEqual(out, ref)
 
     @parametrize("path", ["default", "sorting"])
     def test_isin_different_dtypes(self, device, path):

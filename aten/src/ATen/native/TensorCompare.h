@@ -8,6 +8,7 @@ class Scalar;
 
 namespace at {
 class Tensor;
+class TensorBase;
 struct TensorIterator;
 struct TensorIteratorBase;
 } // namespace at
@@ -52,5 +53,16 @@ DECLARE_DISPATCH(
 using isin_default_fn =
     void (*)(const Tensor&, const Tensor&, bool, const Tensor&);
 DECLARE_DISPATCH(isin_default_fn, isin_default_stub)
+
+void isin_lds_scan_cuda(
+    const TensorBase& elements,
+    const TensorBase& test_elements,
+    bool invert,
+    const TensorBase& out);
+void isin_sorted_bsearch_cuda(
+    const TensorBase& elements,
+    const TensorBase& sorted_test,
+    bool invert,
+    const TensorBase& out);
 
 } // namespace at::native
