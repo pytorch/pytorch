@@ -29,7 +29,7 @@ from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHint
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.sym_node import method_to_operator, SymNode, to_node
 from torch.fx.experimental.symbolic_shapes import (
-    _axioms_free_symbols,
+    _axiom_free_symbols,
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
@@ -7886,12 +7886,12 @@ class ShapeEnvAxiomCacheInvalidationTest(TestCase):
         a, b, c = (create_symint(shape_env, v, duck=False).node.expr for v in (8, 5, 9))
         axioms = (sympy.Ge(a, b), sympy.Ge(c, b))
         evaluate = functools.partial(shape_env._maybe_evaluate_static, axioms=axioms)
-        _axioms_free_symbols.cache_clear()
+        _axiom_free_symbols.cache_clear()
         self.assertEqual(evaluate(sympy.Ge(a, b)), sympy.true)
         self.assertEqual(evaluate(sympy.Ge(c, b)), sympy.true)
         self.assertIsNone(evaluate(sympy.Ge(a, c)))
-        info = _axioms_free_symbols.cache_info()
-        self.assertEqual((info.misses, info.hits), (1, 2))
+        info = _axiom_free_symbols.cache_info()
+        self.assertEqual((info.misses, info.hits), (2, 4))
 
     def test_explicit_axioms_preserve_pending_floor_div_resimplification(self):
         for axioms in ((), (sympy.true,)):
