@@ -57,7 +57,6 @@ from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -70,6 +69,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    set_warn_always_context,
     skipIfCppFakeTensor,
     skipIfRocm,
     skipIfTorchDynamo,
@@ -96,12 +96,8 @@ def get_profiler_activities(device_type):
     return activities
 
 
-# if tqdm is not shutdown properly, it will leave the monitor thread alive.
-# This causes an issue in the multithreading test because we check all events
-# in that test with their tids. The events that correspond to these lingering
-# threads all have TID of (uint64_t)(-1) which is invalid.
-# The work around is turning off monitoring thread when tqdm is loaded.
-# Since these are unit tests, it is safe to turn off monitor thread.
+# The Python tracer records every live thread, and an idle tqdm monitor thread
+# shows up with tid -1. Turn it off; that is safe in unit tests.
 try:
     import tqdm
 
@@ -765,6 +761,18 @@ class TestProfiler(TestCase):
                 self.assertFalse(t.is_alive())
 
         roots = prof.profiler.kineto_results.experimental_event_tree()
+
+        # Idle threads the test didn't start keep tid -1, so keep only roots from
+        # this file; the no_tid check below still covers the test's own threads.
+        def from_this_file(root):
+            return any(
+                isinstance(node.extra_fields, _ExtraFields_PyCall)
+                and os.path.basename(node.extra_fields.callsite.file_name)
+                == os.path.basename(__file__)
+                for node in _utils.traverse_dfs([root])
+            )
+
+        roots = [root for root in roots if from_this_file(root)]
         nodes = [
             node
             for node in _utils.traverse_dfs(roots)
@@ -1136,6 +1144,32 @@ class TestProfiler(TestCase):
                     raise AssertionError(
                         f"Expected trace['test_key2'] == [1, 2, 3], got {trace['test_key2']}"
                     )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(
+        not (IS_LINUX or IS_WINDOWS),
+        "Process names are only supported on Linux and Windows",
+    )
+    def test_profiler_process_metadata(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(1)
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                trace = json.load(f)
+
+        pid = os.getpid()
+        metadata = {
+            event["name"]: event["args"]
+            for event in trace["traceEvents"]
+            if event.get("ph") == "M" and event.get("pid") == pid
+        }
+        self.assertEqual(
+            metadata.get("process_name"), {"name": os.path.basename(sys.executable)}
+        )
+        self.assertEqual(metadata.get("process_labels"), {"labels": "CPU"})
+        self.assertEqual(metadata.get("process_sort_index"), {"sort_index": pid})
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_profiler_trace_sanitizes_python_function_names(self):
@@ -1595,6 +1629,15 @@ torch.ones(10) * 2
             [None, None, [6], None, None, None, None, [True, False, False]],
             concrete["aten::native_layer_norm_backward"],
         )
+
+    def test_record_shapes_without_profile_memory(self):
+        x = torch.ones(4)
+        with profile(record_shapes=True) as p:
+            x.mul(2)
+        self.assertTrue(any(e.name == "aten::mul" for e in p.events()))
+
+        # Tensors that were op inputs during profiling can still be swapped.
+        torch.utils.swap_tensors(x, torch.zeros(4))
 
     def test_concrete_inputs_profiling_toggling(self):
         try:
@@ -2423,6 +2466,17 @@ torch.ones(10) * 2
             ) as p:
                 x = torch.randn(10, 10)
                 y = torch.mm(x, x)
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("name", ["XPU_RUNTIME", "XPU_DRIVER"])
+    def test_activity_filter_xpu_host_type_in_cpu_group_deprecated(self, name):
+        """A CPU dict still accepts the host-side XPU types, with a warning."""
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(UserWarning, "ProfilerActivity.CPU is deprecated"),
+        ):
+            with profile(activities=[{ProfilerActivity.CPU: [name]}]):
+                torch.randn(2)
 
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(IS_WINDOWS, "can't use os.fork() on Windows")
@@ -3399,10 +3453,6 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
             y = torch.mm(x, x)
         self.assertEqual(len(p.events()), 0)
 
-    @skipXPUIf(
-        True,
-        "XPU kernel args lack stream/grid/block! Refer https://github.com/intel/torch-xpu-ops/issues/5284",
-    )
     @onlyAccelerator
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_kineto_kernel_metadata_in_trace(self, device):
@@ -3435,10 +3485,18 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
                     lambda msg: f"{msg}\nkernel '{name}' should provide grid and block together",
                 )
                 has_kernel_launch_metadata |= has_grid
-            self.assertTrue(
-                has_kernel_launch_metadata,
-                "Error: No kernel events in trace contained grid/block metadata",
-            )
+            if device_type == "xpu":
+                # PTI does not expose launch geometry yet: https://github.com/intel/torch-xpu-ops/issues/5284
+                # When this fails, PTI started reporting it and this branch should go.
+                self.assertFalse(
+                    has_kernel_launch_metadata,
+                    "XPU kernels now carry grid/block; drop this carve-out",
+                )
+            else:
+                self.assertTrue(
+                    has_kernel_launch_metadata,
+                    "Error: No kernel events in trace contained grid/block metadata",
+                )
 
     @onlyAccelerator
     @skipIfRocm(msg="ROCm does not emit OVERHEAD activity records")
@@ -4436,7 +4494,9 @@ class TestProfilerDeviceStopped(TestCase):
         self.assertGreater(event_counts[1], 0, "Cycle 2 trace should contain events")
 
 
-instantiate_device_type_tests(TestProfilerDeviceStopped, globals(), except_for=("cpu",))
+instantiate_device_type_tests(
+    TestProfilerDeviceStopped, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
@@ -4781,7 +4841,7 @@ class TestProfilerEventsParityDevice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestProfilerEventsParityDevice, globals(), except_for=("cpu",)
+    TestProfilerEventsParityDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
@@ -5127,6 +5187,130 @@ class TestProfilerTraceCompression(TestCase):
                 self.assertEqual(f.read(), b"existing trace")
             # The partially written file is cleaned up.
             self.assertEqual(os.listdir(tmpdir), ["trace.json.gz"])
+
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            # Only the requested Perfetto trace should be written (no sibling .json).
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                data = f.read()
+            self.assertGreater(len(data), 0)
+            # Every Perfetto Trace begins with Trace.packet (field 1,
+            # length-delimited => wire tag 0x0a) followed by a varint length.
+            self.assertEqual(data[0], 0x0A)
+            # Consistent with export_chrome_trace(), a second save fails.
+            with self.assertRaisesRegex(RuntimeError, "already saved"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "second.pftrace"))
+
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace_missing_dir(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_path = os.path.join(tmpdir, "missing_dir", "trace" + suffix)
+            error = RuntimeError if suffix == ".pftrace" else FileNotFoundError
+            with self.assertRaisesRegex(error, "missing_dir"):
+                prof.export_perfetto_trace(bad_path)
+            # A failed export must not consume the native trace.
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                self.assertGreater(len(f.read()), 0)
+
+    def test_export_perfetto_trace_cuspy_backend(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        prof._use_cuspy = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(ValueError, "Zstd compression"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.pftrace.zst"))
+            with self.assertRaisesRegex(ValueError, r"\.pftrace"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.perfetto"))
+
+            # Observer unavailable: warns, clears window state, and writes nothing.
+            prof._cuspy_profiler_observer = None
+            prof._cuspy_window_id = 7
+            out_path = os.path.join(tmpdir, "trace.pftrace")
+            with (
+                patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+                self.assertWarnsRegex(UserWarning, "skipping perfetto trace export"),
+            ):
+                prof.export_perfetto_trace(out_path)
+            self.assertIsNone(prof._cuspy_window_id)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+            # Mock available observer: exports Chrome JSON to a temp file and
+            # delegates Perfetto conversion to set_export + join.
+            calls = []
+
+            class _FakeCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    calls.append(("set_export", window_id, json_path, pftrace_path))
+
+                def join(self):
+                    calls.append(("join",))
+
+            prof._cuspy_profiler_observer = _FakeCuspyObserver()
+            prof._cuspy_window_id = 42
+            prof._cuspy_async_export = False
+            try:
+                prof.export_perfetto_trace(out_path)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][0], "set_export")
+                self.assertEqual(calls[0][1], 42)
+                self.assertTrue(os.path.exists(calls[0][2]))
+                self.assertEqual(calls[0][3], out_path)
+                self.assertEqual(calls[1], ("join",))
+                self.assertIsNone(prof._cuspy_profiler_observer)
+                self.assertIsNone(prof._cuspy_window_id)
+            finally:
+                if (
+                    calls
+                    and calls[0][0] == "set_export"
+                    and os.path.exists(calls[0][2])
+                ):
+                    os.remove(calls[0][2])
+
+            # If set_export raises, the temporary Chrome JSON file is cleaned up.
+            leaked_paths = []
+
+            class _FailingCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    leaked_paths.append(json_path)
+                    raise RuntimeError("set_export failed")
+
+            with profile(activities=[ProfilerActivity.CPU]) as prof2:
+                torch.ones(8) + 1
+            prof2._use_cuspy = True
+            prof2._cuspy_profiler_observer = _FailingCuspyObserver()
+            prof2._cuspy_window_id = 43
+            with self.assertRaisesRegex(RuntimeError, "set_export failed"):
+                prof2.export_perfetto_trace(out_path)
+            self.assertEqual(len(leaked_paths), 1)
+            self.assertFalse(os.path.exists(leaked_paths[0]))
 
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")

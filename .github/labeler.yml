@@ -3,10 +3,12 @@
 - torch/csrc/dynamo/**
 - benchmarks/dynamo/**
 - test/dynamo/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "module: inductor":
 - torch/_inductor/**
 - test/inductor/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "ciflow/inductor":
 - torch/_decomp/**
@@ -40,6 +42,7 @@
 - test/cpp/aoti_inference/**
 - test/inductor/**
 - test/dynamo/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "module: cpu":
 - aten/src/ATen/cpu/**
@@ -223,6 +226,11 @@
 - torch/distributed/_symmetric_memory/**
 - test/distributed/**/*mem*
 - test/distributed/**/*mem*/**
+
+"ciflow/distributed-rdma":
+- torch/distributed/_transport/**
+- test/distributed/test_transport_*
+- test/distributed/transport_test_utils.py
 
 "ciflow/docker":
 - .ci/docker/**
