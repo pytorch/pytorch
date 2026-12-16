@@ -1151,10 +1151,22 @@ class TritonPrinter(PythonPrinter):  # noqa: docstring_linter
         div_s = self._print(div)
         return f"triton_helpers.div_floor_integer({quot_s},  {div_s})"
 
-    # TODO: This is wrong, when lhs, rhs > 2**53, Python does a higher
-    # precision algorithm, which we would need to replicate here
+    # Triton divides two ints in float32, so convert the operands first like
+    # the C++ printer does. This matches Python int / int exactly only for
+    # |lhs|, |rhs| <= 2**53; beyond that Python uses a correctly rounded
+    # algorithm, which we would need to replicate here.
     def _print_IntTrueDiv(self, expr: sympy.Expr) -> str:
-        return self.stringify(expr.args, " / ", PRECEDENCE["Atom"] - 0.5)
+        float_type = self._get_scalar_float_type()
+
+        def to_float(arg: sympy.Expr) -> str:
+            if arg.is_Integer:
+                # pyrefly: ignore [missing-attribute]
+                return self._print(arg)
+            s = self.parenthesize(arg, PRECEDENCE["Atom"] - 0.5)
+            return f"{s}.to({float_type})"
+
+        lhs, rhs = map(to_float, expr.args)
+        return f"({lhs} / {rhs})"
 
     # NB: sympy.floor/ceiling produce integers, so we have to do the
     # conversion to index dtype
