@@ -260,9 +260,11 @@ def export(
         import warnings
 
         warnings.warn(
-            "torch.export does not preserve mark_batch_invariant: the "
-            "exported graph carries no batch-invariance guarantee. Use "
-            "torch.compile if batch invariance is required.",
+            "torch.export ignores mark_batch_invariant: marked dims are "
+            "exported as if unmarked (use dynamic_shapes or mark_unbacked for "
+            "a dynamic batch), and the exported program carries no "
+            "batch-invariance guarantee. Use torch.compile if batch "
+            "invariance is required.",
             stacklevel=2,
         )
 

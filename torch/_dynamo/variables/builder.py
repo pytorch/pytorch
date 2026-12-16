@@ -5166,10 +5166,15 @@ def _automatic_dynamic(
 
     from ..compiled_autograd import in_compiled_autograd_region
 
-    explicit_bi_dims = getattr(e, "_dynamo_batch_invariant_dims", ())
+    # torch.export ignores batch_invariant and mark_batch_invariant. The legacy
+    # strict capture sets tx.output.export, the others only is_exporting().
+    exporting = tx.output.export or torch.compiler.is_exporting()
+    explicit_bi_dims = (
+        () if exporting else getattr(e, "_dynamo_batch_invariant_dims", ())
+    )
     auto_bi_dim0 = (
         inductor_config.batch_invariant
-        and not tx.output.export
+        and not exporting
         and not _is_subclass_inner
         and not isinstance(e, torch.nn.Parameter)
         and not is_traceable_wrapper_subclass(e)
@@ -5389,7 +5394,7 @@ def _automatic_dynamic(
                     i, inductor_config.batch_invariant_size_hint
                 )
             )
-            if is_auto_bi:
+            if e.size()[i] > 0:
                 if ctx_unbacked_bounds is None:
                     ctx_unbacked_bounds = {}
                 cur_min, cur_max = ctx_unbacked_bounds.get(i, (None, None))
@@ -5397,8 +5402,8 @@ def _automatic_dynamic(
                     ctx_unbacked_bounds[i] = (1, cur_max)
             # Clear backed constraint_size when auto-promoting dim 0 to unbacked
             # (e.g. user also called mark_dynamic(x, 0) under batch_invariant=True),
-            # while preserving strict unbacked and export constraints.
-            if not marked_strict_unbacked and not tx.output.export:
+            # while preserving strict unbacked constraints.
+            if not marked_strict_unbacked:
                 constraint_sizes[-1] = None
 
         if marked_unbacked or unbacked_via_source or auto_unbacked_bi:

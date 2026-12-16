@@ -3269,6 +3269,59 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         self.assertEqual(a, b)
         self.assertEqual(a, obj.m(x))
 
+    def test_mark_batch_invariant_bounds_and_specialize_on(self):
+        def dim0_range(marks):
+            torch._dynamo.reset()
+            ranges = []
+
+            def backend(gm, example_inputs):
+                sym = next(a for a in example_inputs if isinstance(a, torch.SymInt))
+                ranges.append(str(sym.node.shape_env.var_to_range[sym.node.expr]))
+                return gm.forward
+
+            x = torch.randn(8, 16)
+            for mark in marks:
+                mark(x)
+            torch.compile(lambda a: a * 2, backend=backend, fullgraph=True)(x)
+            return ranges[0]
+
+        def mark_bi(x):
+            torch._dynamo.mark_batch_invariant(x, 0)
+
+        for max_, expected in ((None, "VR[1, int_oo]"), (64, "VR[1, 64]")):
+
+            def mark_unbacked(x):
+                torch._dynamo.decorators.mark_unbacked(x, 0, max=max_)
+
+            # Same bounds as the config.batch_invariant auto-mark, in either order.
+            with torch._inductor.config.patch(batch_invariant=True):
+                self.assertEqual(dim0_range([mark_unbacked]), expected)
+            self.assertEqual(dim0_range([mark_unbacked, mark_bi]), expected)
+            self.assertEqual(dim0_range([mark_bi, mark_unbacked]), expected)
+
+        x = torch.randn(8, 16)
+        torch._dynamo.mark_dynamic(x, 1, specialize_on=[lambda s: s == 16])
+        torch._dynamo.mark_batch_invariant(x, 0)
+        self.assertEqual(list(x._specialize_on), [1])
+        self.assertEqual(len(x._specialize_on[1]), 1)
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(lambda a: a * 2, backend="eager")(x), x * 2)
+
+    def test_mark_batch_invariant_recompiles_from_unmarked(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(lambda a: a * 2, backend=cnt)
+        fn(torch.randn(8, 4))
+        x = torch.randn(8, 4)
+        torch._dynamo.mark_batch_invariant(x, 0)
+        fn(x)
+        self.assertEqual(cnt.frame_count, 2)
+        # The optimization size is a hint only, like hint_override.
+        y = torch.randn(8, 4)
+        torch._dynamo.mark_batch_invariant(y, 0, optimization_size=1024)
+        fn(y)
+        fn(torch.randn(16, 4))
+        self.assertEqual(cnt.frame_count, 2)
+
 
 instantiate_parametrized_tests(DecoratorTests)
 

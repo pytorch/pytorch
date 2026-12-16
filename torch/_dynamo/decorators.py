@@ -1243,14 +1243,17 @@ def mark_batch_invariant(
     """Mark tensor dimension(s) as batch-invariant by treating them as unbacked
     with a fixed optimization-size hint.
 
-    Marks the dimensions with ``mark_unbacked`` so existing unbacked-aware
-    checks in Dynamo and Inductor avoid batch-size-dependent specializations,
-    and records ``optimization_size`` as the hint Dynamo gives those
-    dimensions under ``torch.compile``. Like ``hint_override``, the hint is
-    perf-only: changing it alone does not recompile.
-    Non-empty dimensions receive ``min=1`` unless an explicit lower bound is
-    already set. For ``DTensor`` inputs, the local tensor is marked as well.
-    ``torch.export`` does not preserve batch-invariant markings.
+    Under ``torch.compile`` Dynamo traces the dimensions as unbacked, as for
+    ``mark_unbacked``, so existing unbacked-aware checks in Dynamo and Inductor
+    avoid batch-size-dependent specializations, and gives them
+    ``optimization_size`` as their hint. Like ``hint_override``, the hint is
+    perf-only: changing it alone does not recompile. As with
+    ``torch._inductor.config.batch_invariant``, a non-empty dimension gets
+    ``min=1`` unless ``mark_unbacked`` set a lower bound. For ``DTensor``
+    inputs, the local tensor is marked as well. ``torch.export`` ignores these
+    markings: marked dimensions export as if unmarked, and the exported program
+    carries no batch-invariance guarantee. ``torch._precompile`` reads only
+    ``mark_unbacked``'s markings, so it captures these dimensions as static.
 
     Args:
         t: Input tensor (or ``DTensor``) to mark.
@@ -1345,14 +1348,7 @@ def mark_batch_invariant(
         **getattr(t, "_dynamo_batch_invariant_hints", {}),
         **dict.fromkeys(normalized, hint),
     }
-    existing_bounds = getattr(t, "_dynamo_unbacked_bounds", {})
-    for d in normalized:
-        cur_min, cur_max = existing_bounds.get(d, (None, None))
-        if cur_min is None and (ndim is None or t.size(d) > 0):
-            min_bound: int | None = 1
-        else:
-            min_bound = cur_min
-        mark_unbacked(t, d, min=min_bound, max=cur_max)
+    t._has_dynamo_dim_marking = True
 
 
 @forbid_in_graph
