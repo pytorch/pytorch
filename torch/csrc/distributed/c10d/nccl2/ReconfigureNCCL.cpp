@@ -456,6 +456,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // avoid a concurrent second commRevoke on the same communicator. Done even
   // if a previous initialization failed after starting the watchdog.
   stopWatchdog();
+  closeCoalescing();
   // If teardown or comm creation throws, still publish the cancelled work's
   // results. On success the queue is drained below instead.
   auto finalizeOnError = c10::make_scope_exit([this] {

@@ -4,6 +4,14 @@
 
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
+#include <ATen/core/ivalue.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
+#include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
+
+#include <algorithm>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 
@@ -227,7 +235,274 @@ class CoalescingNcclApi final : public NcclApi {
 };
 #undef HELD_NCCL_CALL
 #undef FORWARDED_NCCL_CALL
+
+CoalescingNcclApi& callHolder(const std::shared_ptr<NcclApi>& api) {
+  auto* holder = dynamic_cast<CoalescingNcclApi*>(api.get());
+  TORCH_INTERNAL_ASSERT(holder, "NcclApi was not wrapped for coalescing");
+  return *holder;
+}
 } // namespace
+
+class CoalescedOpWork;
+
+// One coalescing window. The batch holds every NCCL call the window's
+// operations issued, the inputs those calls read, and the events and
+// watchdog entry that say when the window finished, and it's the work the
+// window hands back. There's one batch however many operations the window
+// holds, so batch_isend_irecv doesn't pay a full WorkNCCL per send. It runs on
+// the stream of the window's first operation; the other streams the window
+// launched on are joined into that one when the window closes.
+class CoalescingBatchWork final : public WorkNCCL {
+ public:
+  using WorkNCCL::WorkNCCL;
+
+  // The kernels are queued, so the deferred copies can run and the batch can
+  // record where it ends. Returns the first error from a failed output copy,
+  // which does not keep the batch from completing.
+  std::exception_ptr launch();
+  // Completes the handles' futures. The caller enqueues the batch first, so
+  // a callback that issues a collective can't put newer work ahead of it.
+  void publish();
+  // The window was cancelled: none of the calls was made.
+  void fail();
+
+  std::vector<NcclCall> calls;
+  // Destroying what the calls needed, which happens either way.
+  std::vector<NcclCall> cleanups;
+  std::vector<cudaStream_t> streams;
+  // The operations in the window, in order. Dropped once the window closes,
+  // because each handle points back here.
+  std::vector<c10::intrusive_ptr<CoalescedOpWork>> handles;
+  std::atomic<bool> queued{true};
+  bool started = false;
+
+  void retain(at::ArrayRef<at::Tensor> inputs) {
+    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
+    inputTensors_->tensors.insert(
+        inputTensors_->tensors.end(), inputs.begin(), inputs.end());
+  }
+};
+
+// An operation issued in a coalescing window. The operation won't launch
+// until the window closes, so the handle has no completion of its own: it
+// shares the batch's state and keeps only what belongs to this operation,
+// which is its stream, its timeout, its sequence number, its outputs and
+// future, and any output copies it deferred. A start event is the one other
+// thing it may own, and only when collectives timing is on, because a
+// duration measured from the start of the window would charge a late
+// operation for the wait before it was issued.
+class CoalescedOpWork final : public WorkNCCL {
+ public:
+  CoalescedOpWork(
+      c10::intrusive_ptr<CoalescingBatchWork> batch,
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout)
+      : WorkNCCL(batch->state_),
+        batch_(std::move(batch)),
+        stream_(at::cuda::getStreamFromExternal(
+            stream,
+            state_->comm->getDevice().index())),
+        timeout_(timeout) {
+    // A future for this operation completes on the stream that wrote its
+    // outputs, which isn't necessarily the batch's stream.
+    outputsStream_ = stream_;
+    // Waiting on any handle releases the window's inputs, as waiting on the
+    // window does. The kernels have launched by then, so the allocator won't
+    // reclaim the memory until they run.
+    inputTensors_ = batch_->inputTensors_;
+  }
+
+  bool isCompleted() override {
+    return !batch_->queued && WorkNCCL::isCompleted();
+  }
+  bool wait(std::chrono::milliseconds timeout) override {
+    checkLaunched("wait on");
+    return WorkNCCL::wait(timeout);
+  }
+  void synchronize() override {
+    checkLaunched("synchronize on");
+    WorkNCCL::synchronize();
+  }
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
+    return batch_->queued ? state_->futureWorkResult
+                          : WorkNCCL::getFutureResult();
+  }
+  float getDuration() const override {
+    TORCH_CHECK(
+        !batch_->queued, "getDuration only works after the work has completed");
+    return startEvents_ ? state_->getDuration(*startEvents_)
+                        : WorkNCCL::getDuration();
+  }
+  uint64_t getSequencenumber() const override {
+    return seq_;
+  }
+  std::chrono::milliseconds getTimeout() const override {
+    return timeout_;
+  }
+  void setSequenceNumber(uint64_t seq) override {
+    seq_ = seq;
+    // The batch carries the last operation's number, as a window's work did
+    // before.
+    batch_->state_->seq = seq;
+  }
+
+  const at::cuda::CUDAStream& stream() const {
+    return stream_;
+  }
+  // Runs the copies this operation deferred, on its own stream, and
+  // remembers a failure so this operation's future reports it while its
+  // siblings complete.
+  std::exception_ptr runCopies() {
+    if (copies_.empty()) {
+      return nullptr;
+    }
+    c10::cuda::CUDAStreamGuard guard(stream_);
+    for (auto& [dst, src] : std::exchange(copies_, {})) {
+      try {
+        // A staging source may be freed before this stream runs the copy.
+        if (src.device() == stream_.device()) {
+          c10::cuda::CUDACachingAllocator::recordStream(
+              src.storage().data_ptr(), stream_);
+        }
+        dst.copy_(src, /*non_blocking=*/true);
+      } catch (...) {
+        copyError_ = copyError_ ? copyError_ : std::current_exception();
+      }
+    }
+    return copyError_;
+  }
+  // Completes the future if the caller asked for one. One asked for later
+  // goes through completeFuture() and gets the same answer.
+  void publishFuture() {
+    {
+      std::lock_guard<std::recursive_mutex> lock(futureMutex_);
+      if (!future_ || futureClaimed_) {
+        return;
+      }
+      futureClaimed_ = true;
+    }
+    // Outside the lock: callbacks run inline and may need the GIL, which a
+    // thread in get_future() may be holding while it waits for this mutex.
+    completeFuture();
+  }
+
+ protected:
+  void recordStart(std::string_view coll_name, at::ArrayRef<at::Tensor> inputs)
+      override {
+    recordFunctionStart(coll_name, inputs);
+    if (!std::exchange(started_, true)) {
+      if (!std::exchange(batch_->started, true)) {
+        state_->events->start->record(stream_);
+      } else if (state_->timingEnabled) {
+        // A later tensor of a *_coalesced call shares this handle, so this
+        // runs once for the call.
+        startEvents_ = std::make_shared<Events>(
+            state_->comm->getEventPool(), state_->timingEnabled);
+        startEvents_->start->record(stream_);
+      }
+    }
+    // The launch reads the inputs after a synchronous operation has
+    // returned, and the batch is what stays alive until then.
+    batch_->retain(inputs);
+  }
+  void recordEnd() override {
+    // Only the profiler event ends here: the batch records where it ends.
+    if (recordFunction_ && recordFunction_->isActive()) {
+      recordFunction_->end();
+    }
+  }
+  void copyOutput(const at::Tensor& dst, const at::Tensor& src) override {
+    copies_.emplace_back(dst, src);
+  }
+  void completeFuture() override {
+    // Left to the batch, which completes the future when the window closes.
+    if (batch_->queued) {
+      return;
+    }
+    if (copyError_) {
+      future_->setError(copyError_);
+      return;
+    }
+    if (status() == WorkStatus::ERROR || status() == WorkStatus::TIMEDOUT) {
+      future_->setError(exception());
+      return;
+    }
+    WorkNCCL::completeFuture();
+  }
+
+ private:
+  void checkLaunched(std::string_view what) const {
+    TORCH_CHECK(
+        !batch_->queued,
+        "Cannot ",
+        what,
+        " an operation in a coalescing window that hasn't closed: nothing "
+        "in the window has launched yet. Close the window first, or wait "
+        "on the work it returns.");
+  }
+  c10::intrusive_ptr<CoalescingBatchWork> batch_;
+  at::cuda::CUDAStream stream_;
+  std::chrono::milliseconds timeout_;
+  uint64_t seq_ = 0;
+  bool started_ = false;
+  std::shared_ptr<Events> startEvents_;
+  // (destination, source) pairs to copy once the collective is launched.
+  std::vector<std::pair<at::Tensor, at::Tensor>> copies_;
+  std::exception_ptr copyError_;
+};
+
+void CoalescingBatchWork::publish() {
+  for (const auto& handle : std::exchange(handles, {})) {
+    handle->publishFuture();
+  }
+}
+
+std::exception_ptr CoalescingBatchWork::launch() {
+  calls.clear();
+  state_->workStartTime = std::chrono::steady_clock::now();
+  std::exception_ptr copyError;
+  for (const auto& handle : handles) {
+    auto error = handle->runCopies();
+    copyError = copyError ? copyError : error;
+    if (std::ranges::find(streams, handle->stream().stream()) ==
+        streams.end()) {
+      streams.push_back(handle->stream().stream());
+    }
+  }
+  // Join the other streams the window launched on, so one end event covers
+  // the whole window. A window usually launches on one stream and this does
+  // nothing.
+  for (auto stream : streams) {
+    if (stream == state_->stream.stream()) {
+      continue;
+    }
+    auto events = std::make_shared<Events>(
+        state_->comm->getEventPool(), state_->timingEnabled);
+    events->end->record(
+        at::cuda::getStreamFromExternal(stream, state_->stream.device_index()));
+    events->end->block(state_->stream);
+    state_->joinEvents.push_back(std::move(events));
+  }
+  WorkNCCL::recordEnd();
+  queued = false;
+  return copyError;
+}
+
+void CoalescingBatchWork::fail() {
+  calls.clear();
+  // As after a reconfigure, a wait must not take the communicator for failed.
+  state_->cancelledByReconfigure = true;
+  const bool timedOut = state_->comm->getError() == ErrorType::TIMEOUT;
+  state_->setTerminalStatus(
+      timedOut ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
+      "NCCL coalescing window closed without launching");
+  queued = false;
+  state_->releaseEphemeralTimeout();
+  state_->publishResult();
+  for (const auto& handle : std::exchange(handles, {})) {
+    handle->publishFuture();
+  }
+}
 
 std::shared_ptr<NcclApi> ProcessGroupNCCL::wrapNcclApi(
     std::shared_ptr<NcclApi> api) {
@@ -239,6 +514,207 @@ std::shared_ptr<NcclApi> ProcessGroupNCCL::wrapNcclApi(
 
 std::shared_ptr<NcclApi> ProcessGroupNCCL::makeNcclApi() {
   return wrapNcclApi(std::make_shared<DefaultNcclApi>());
+}
+
+namespace {
+// The window the backend is holding, if it has one.
+CoalescingBatchWork* batchOf(const c10::intrusive_ptr<WorkNCCL>& batch) {
+  return static_cast<CoalescingBatchWork*>(batch.get());
+}
+} // namespace
+
+c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createCoalescedOpWork(
+    cudaStream_t stream,
+    std::chrono::milliseconds timeout,
+    const std::vector<at::Tensor>& inputs) {
+  // What an operation that failed while issuing had left.
+  held_nccl_calls_.clear();
+  held_factors_.clear();
+  for (const auto& cleanup : std::exchange(held_cleanups_, {})) {
+    cleanup();
+  }
+  if (!coalescing_batch_) {
+    callHolder(nccl_api_).hold(nccl_comm_, &held_nccl_calls_, &held_cleanups_);
+  }
+  if (!coalescing_batch_ || batchOf(coalescing_batch_)->handles.empty()) {
+    // The window's first operation, or the first one after an operation
+    // failed before it queued anything, whose batch has nothing worth
+    // keeping.
+    if (coalescing_batch_) {
+      coalescing_batch_->state_->releaseEphemeralTimeout();
+    }
+    coalescing_batch_ = c10::make_intrusive<CoalescingBatchWork>(
+        this, stream, timeout, std::vector<at::Tensor>{});
+  }
+  auto& batch = *batchOf(coalescing_batch_);
+  batch.retain(inputs);
+  if (coalesced_call_work_ && *coalesced_call_work_) {
+    // A later tensor of a *_coalesced call. One handle stands for all of
+    // them, because the call returns one work.
+    return *coalesced_call_work_;
+  }
+  auto work = c10::make_intrusive<CoalescedOpWork>(
+      c10::static_intrusive_pointer_cast<CoalescingBatchWork>(
+          coalescing_batch_),
+      stream,
+      timeout);
+  if (coalesced_call_work_) {
+    coalesced_call_work_ = work;
+  }
+  return work;
+}
+
+bool ProcessGroupNCCL::queueCoalescedOpWork(
+    const c10::intrusive_ptr<WorkNCCL>& work) {
+  if (!coalescing_active_) {
+    return false;
+  }
+  auto& batch = *batchOf(coalescing_batch_);
+  std::ranges::move(
+      std::exchange(held_nccl_calls_, {}), std::back_inserter(batch.calls));
+  std::ranges::move(
+      std::exchange(held_cleanups_, {}), std::back_inserter(batch.cleanups));
+  batch.retain(std::exchange(held_factors_, {}));
+  // The watchdog only polls the head of each per-stream queue, so a batch
+  // whose timeout was the longest in the window would hide a shorter one.
+  // The earliest deadline governs the window.
+  batch.state_->timeout = std::min(batch.state_->timeout, work->getTimeout());
+  auto handle = c10::static_intrusive_pointer_cast<CoalescedOpWork>(work);
+  if (batch.handles.empty() || batch.handles.back() != handle) {
+    batch.handles.push_back(std::move(handle));
+  }
+  return true;
+}
+
+c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::runCoalesced(
+    c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue) {
+  coalesced_call_work_.emplace();
+  auto leave = c10::make_scope_exit([&] { coalesced_call_work_.reset(); });
+  if (coalescing_active_) {
+    // The window ends the group. A time estimate doesn't stop this: the
+    // group the window opens nests inside the estimate's, so the estimate
+    // covers the coalesced launches instead of separate ones.
+    return issue();
+  }
+  coalescing_active_ = true;
+  // As without a group, operations issued before a failure are launched.
+  auto launchIssued = c10::make_scope_exit([&] {
+    try {
+      endCoalescedGroup();
+    } catch (const std::exception& e) {
+      TC_LOG(ERROR, this) << "Failed to end NCCL group: " << e.what();
+    }
+  });
+  auto work = issue();
+  launchIssued.release();
+  endCoalescedGroup();
+  return work;
+}
+
+c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::endCoalescedGroup() {
+  // Leave the window on every path, failing a batch that didn't launch.
+  auto close = c10::make_scope_exit([&] { closeCoalescing(); });
+  // From here on calls are made, not held.
+  coalescing_active_ = false;
+  coalescing_explicit_ = false;
+  if (nccl_api_) {
+    callHolder(nccl_api_).release(&held_nccl_calls_);
+  }
+  if (!coalescing_batch_ || batchOf(coalescing_batch_)->handles.empty()) {
+    return nullptr;
+  }
+  TORCH_CHECK(
+      !estimatingGroup() || estimatingGroup() == this,
+      "Cannot close a coalescing window inside another group's time "
+      "estimate");
+  auto batch = coalescing_batch_;
+  auto& held = *batchOf(batch);
+  // After an abort or revoke the window must not launch.
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      getError() == ::c10d::ErrorType::SUCCESS,
+      "NCCL coalescing window was not launched: the communicator failed");
+  {
+    c10::cuda::CUDAGuard guard(device_);
+    // Peers and arguments are validated at issue, so an error here is a
+    // fatal NCCL error rather than a rejected call. The guard still closes
+    // the group, and the scope exit fails the batch.
+    auto group = ncclGroup(batch->state_->timeout);
+    // The launch itself, so Kineto can attribute the fused kernels. The
+    // per-operation events only cover host time in the window body.
+    held.recordFunctionStart("coalesced", {});
+    for (const auto& call : held.calls) {
+      NCCL_CHECK_NONBLOCKING(
+          nccl_api_,
+          nccl_comm_,
+          call(),
+          "NCCL call failed in a coalescing window");
+    }
+    group.end();
+  }
+  for (const auto& cleanup : std::exchange(held.cleanups, {})) {
+    cleanup();
+  }
+  // The batch is launched from here, so the scope exit must not fail it.
+  coalescing_batch_.reset();
+  // A window holding one operation hands back that operation's own work,
+  // which carries its outputs.
+  c10::intrusive_ptr<WorkNCCL> work = held.handles.size() == 1
+      ? c10::intrusive_ptr<WorkNCCL>(held.handles[0])
+      : batch;
+  auto copyError = held.launch();
+  // Every stream the window launched on, so a later operation on one of
+  // them can't become that queue's head and time out before it starts.
+  for (auto stream : held.streams) {
+    enqueueWork(batch, stream);
+  }
+  close.release();
+  held.publish();
+  if (copyError) {
+    std::rethrow_exception(copyError);
+  }
+  return work;
+}
+
+void ProcessGroupNCCL::closeCoalescing() noexcept {
+  coalescing_active_ = false;
+  coalescing_explicit_ = false;
+  if (nccl_api_) {
+    callHolder(nccl_api_).release(&held_nccl_calls_);
+  }
+  held_nccl_calls_.clear();
+  held_factors_.clear();
+  auto heldCleanups = std::exchange(held_cleanups_, {});
+  auto batch = std::exchange(coalescing_batch_, nullptr);
+  // An aborted communicator already freed what these would destroy.
+  if (getError() == ::c10d::ErrorType::SUCCESS) {
+    try {
+      for (const auto& cleanup : heldCleanups) {
+        cleanup();
+      }
+      if (batch) {
+        for (const auto& cleanup :
+             std::exchange(batchOf(batch)->cleanups, {})) {
+          cleanup();
+        }
+      }
+    } catch (const std::exception& e) {
+      TC_LOG(ERROR, this) << "Coalescing cleanup failed: " << e.what();
+    }
+  }
+  if (!batch) {
+    return;
+  }
+  if (batchOf(batch)->handles.empty()) {
+    batch->state_->releaseEphemeralTimeout();
+    return;
+  }
+  // Nothing of the window has reached NCCL, so no communicator is touched.
+  try {
+    batchOf(batch)->fail();
+  } catch (const std::exception& e) {
+    TC_LOG(ERROR, this) << "Failed to fail a cancelled batch: " << e.what();
+  }
 }
 
 } // namespace c10d::nccl2
