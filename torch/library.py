@@ -1692,7 +1692,7 @@ def _caller_module_name_for_pystub(frame: FrameType) -> str | None:
     source = frame.f_code.co_filename
     if not isinstance(filename, str) or not filename:
         return None
-    if filename.endswith(".pyc"):
+    if filename.endswith(".pyc") and source.endswith(".py"):
         filename = filename[:-1]
     # exec can use a module's globals while running code from another filename.
     if source == filename or os.path.normcase(

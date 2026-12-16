@@ -6752,6 +6752,10 @@ class TestLibrarySourceLocation(TestCase):
                 ("_test_fake", "/m.pyc", "/m.py", True, True), name="mismatched_pyc"
             ),
             subtest(
+                ("_test_fake", "/m.pyc", "/m.pyc", True, True),
+                name="mismatched_pyc_filename",
+            ),
+            subtest(
                 ("torchvision._test_fake", "/m.py", "/m.py", True, False),
                 name="torchvision",
             ),
