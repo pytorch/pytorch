@@ -1,10 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
-"""Run with: mpiexec -n 2 python test/distributed/test_c10d_mpi.py."""
+"""Run with: mpiexec -n 2 python test/distributed/test_c10d_mpi.py.
+
+CUDA coverage requires CUDA-aware MPI and one visible GPU per MPI rank.
+"""
 
 import math
+import os
 import sys
 import unittest
+
+import pytest
 
 import torch
 import torch.distributed as dist
@@ -13,6 +19,21 @@ import torch.distributed as dist
 if not dist.is_available() or not dist.is_mpi_available():
     print("c10d MPI not available, skipping tests", file=sys.stderr)
     sys.exit(0)
+
+# MPI may initialize accelerator transports during MPI_Init, before ranks exist.
+if torch.accelerator.is_available():
+    for rank_env in (
+        "OMPI_COMM_WORLD_LOCAL_RANK",
+        "MPI_LOCALRANKID",
+        "MV2_COMM_WORLD_LOCAL_RANK",
+        "LOCAL_RANK",
+    ):
+        if rank_env in os.environ:
+            local_rank = int(os.environ[rank_env])
+            torch.accelerator.set_device_index(
+                local_rank % torch.accelerator.device_count()
+            )
+            break
 
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -26,10 +47,8 @@ from torch.testing._internal.common_utils import (
 class ProcessGroupMPITest(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    # Leak checks inspect every visible GPU, including those used by other ranks.
-    _do_cuda_memory_leak_check = False
-    # Parametrize CUDA tests without invoking setUpClass during discovery.
-    primary_device = "cuda"
+    # Parametrize without invoking device-base setup during discovery.
+    primary_device = str(torch.accelerator.current_accelerator() or "cpu")
 
     @classmethod
     def setUpClass(cls):
@@ -41,21 +60,21 @@ class ProcessGroupMPITest(TestCase):
         if cls.world_size < 2:
             raise unittest.SkipTest("Run MPI tests with mpiexec -n 2 or more ranks")
 
-        if cls.device_type == "cuda":
-            if cls.world_size != torch.cuda.device_count():
+        if cls.device_type != "cpu":
+            if cls.world_size > torch.accelerator.device_count():
                 raise unittest.SkipTest(
-                    "CUDA tests require one MPI rank per available GPU"
+                    "Accelerator tests require one GPU per MPI rank"
                 )
-            torch.cuda.set_device(cls.rank)
-            probe = torch.ones(1, device="cuda")
-            torch.cuda.synchronize()
+            torch.accelerator.set_device_index(cls.rank)
+            probe = torch.ones(1, device=cls.device_type)
+            torch.accelerator.synchronize()
             try:
                 dist.broadcast(probe, src=0)
             except RuntimeError as error:
                 if "doesn't have CUDA-aware MPI support" not in str(error):
                     raise
                 raise unittest.SkipTest("MPI does not support CUDA tensors") from error
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
 
     def _tensor(self, device, value, size=32):
         # Device parametrization captures an index before MPI assigns ranks.
@@ -63,9 +82,9 @@ class ProcessGroupMPITest(TestCase):
         return torch.full((size,), value, dtype=torch.float32, device=device)
 
     def _synchronize(self):
-        # MPI accesses CUDA buffers without using the current PyTorch stream.
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
+        # MPI accesses accelerator buffers without using the current PyTorch stream.
+        if self.device_type != "cpu":
+            torch.accelerator.synchronize()
 
     def _collective(self, operation, *args, async_op, **kwargs):
         self._synchronize()
@@ -193,6 +212,11 @@ class ProcessGroupMPITest(TestCase):
     @parametrize("async_op", [False, True])
     def test_barrier(self, device, async_op):
         self._collective(dist.barrier, async_op=async_op)
+        tensor = self._tensor(device, self.rank + 1)
+        self._collective(dist.all_reduce, tensor, async_op=async_op)
+        self.assertEqual(
+            tensor, self._tensor(device, sum(range(1, self.world_size + 1)))
+        )
 
     @parametrize("async_op", [False, True])
     @parametrize("any_source", [False, True])
@@ -240,12 +264,43 @@ class ProcessGroupMPITest(TestCase):
         self.assertEqual(received, self._tensor(device, source + 1))
 
 
+mpi_set_up_class = ProcessGroupMPITest.setUpClass.__func__
 instantiate_device_type_tests(
     ProcessGroupMPITest,
     globals(),
     except_for=("mps", "xpu", "hpu", "privateuse1", "lazy", "xla"),
 )
 
+# instantiate_device_type_tests wraps setUpClass in closures that share the loop's
+# final device base. When CUDA is enabled, even the CPU class can call CUDA setup,
+# which allocates on GPU 0. Replace both wrappers with MPI setup to preserve the
+# device selected for this rank before MPI initialization.
+for class_name in ("ProcessGroupMPITestCPU", "ProcessGroupMPITestCUDA"):
+    if class_name in globals():
+        globals()[class_name].setUpClass = classmethod(mpi_set_up_class)
+
+# The generated CUDA class inherits from CUDATestBase before ProcessGroupMPITest,
+# so CUDATestBase's attribute values take precedence over the test template's.
+# Apply overrides directly to the generated class so they take effect.
+if "ProcessGroupMPITestCUDA" in globals():
+    cuda_tests = globals()["ProcessGroupMPITestCUDA"]
+    # The launcher creates ranks externally, so conftest cannot infer this marker.
+    cuda_tests.pytestmark = pytest.mark.multigpu
+    # The leak check and non-default-stream check initialize every visible GPU.
+    # Disable them to keep each MPI rank confined to its assigned GPU.
+    cuda_tests._do_cuda_memory_leak_check = False
+    cuda_tests._do_cuda_non_default_stream = False
+    del cuda_tests
+del mpi_set_up_class
+
 
 if __name__ == "__main__":
-    run_tests()
+    try:
+        run_tests()
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            # Skip collective MPI_Finalize on failure so mpiexec can terminate peers.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        raise

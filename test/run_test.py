@@ -617,6 +617,7 @@ def run_test(
     extra_unittest_args=None,
     env=None,
     print_log=True,
+    timeout_override=None,
 ) -> int:
     scribe_token = os.getenv("SCRIBE_GRAPHQL_ACCESS_TOKEN", "")
     if scribe_token:
@@ -784,6 +785,8 @@ def run_test(
         if options.pytest_xdist_workers is not None and test_file in XDIST_SERIAL_FILES
         else None
     )
+    if timeout_override is not None:
+        timeout = timeout_override
     print_to_stderr(f"Executing {command} ... [{datetime.now()}]")
 
     with ExitStack() as stack:
@@ -1373,24 +1376,19 @@ def test_distributed_mpi(test_module, test_directory, options):
 
     launcher_opts = []
     with open(os.devnull, "w") as devnull:
-        if (
-            subprocess.call(
-                [launcher, "--allow-run-as-root", "-n", "1", "bash", "-c", ""],
-                stdout=devnull,
-                stderr=subprocess.STDOUT,
-            )
-            == 0
-        ):
-            launcher_opts.append("--allow-run-as-root")
-        if (
-            subprocess.call(
-                [launcher, *launcher_opts, "-n", "1", "--noprefix", "bash", "-c", ""],
-                stdout=devnull,
-                stderr=subprocess.STDOUT,
-            )
-            == 0
-        ):
-            launcher_opts.append("--noprefix")
+        for flag in ("--allow-run-as-root", "--noprefix"):
+            try:
+                result = subprocess.call(
+                    [launcher, *launcher_opts, flag, "-n", "1", "bash", "-c", ""],
+                    stdout=devnull,
+                    stderr=subprocess.STDOUT,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                print_to_stderr(f"MPI launcher probe timed out: {flag}")
+                return 1
+            if result == 0:
+                launcher_opts.append(flag)
 
     world_size = max(2, torch.cuda.device_count())
     env = os.environ.copy()
@@ -1401,6 +1399,7 @@ def test_distributed_mpi(test_module, test_directory, options):
         options,
         launcher_cmd=[launcher, *launcher_opts, "-n", str(world_size)],
         env=env,
+        timeout_override=THRESHOLD * 3,
     )
 
 
