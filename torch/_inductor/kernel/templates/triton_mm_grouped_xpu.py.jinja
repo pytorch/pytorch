@@ -239,6 +239,12 @@ def do_mma(a, b, accumulator):
 {%- endif %}
                     accumulator = do_mma(a, b, accumulator)
 
+{%- if M_IS_VARYING and USE_DESC_STORE %}
+                # The descriptor ends at the group's last row, so the 2D block store
+                # drops rows of the next group instead of masking them.
+                {{store_output(("m_offset", "n_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
+{%- else %}
+
                 offs_am = m_tile_offset + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
                 offs_bn = n_tile_offset + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
 {%- if M_IS_VARYING %}
@@ -252,14 +258,11 @@ def do_mma(a, b, accumulator):
                 idx_n = offs_bn[None, :]
 {%- endif %}
                 mask = (offs_am[:, None] < m_size) & (offs_bn[None, :] < n_size)
-{%- if M_IS_VARYING and USE_DESC_STORE %}
-                # The descriptor ends at the group's last row, so the 2D block store
-                # drops rows of the next group instead of masking them.
-                {{store_output(("idx_m", "idx_n"), "accumulator", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), descriptor_store=(("m_offset", "n_offset"), ("m_end_offset", "N")))}}
-{%- elif M_IS_VARYING or N_IS_VARYING %}
+{%- if M_IS_VARYING or N_IS_VARYING %}
                 {{store_output(("idx_m", "idx_n"), "accumulator", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "accumulator", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
+{%- endif %}
 {%- endif %}
 
             iterated_tiles += num_tiles

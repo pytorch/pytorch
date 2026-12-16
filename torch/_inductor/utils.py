@@ -3185,21 +3185,26 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
-    """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not config.triton.enable_xpu_mm_templates:
+def xpu_mm_templates_enabled(
+    device: torch.device, dtype: torch.dtype | None = None
+) -> bool:
+    """Whether the XPU mm templates may run on `device`, and take `dtype` (BF16/FP16)
+    if given. Gated to Xe2 or later by the device-ID table in torch.xpu._utils
+    (currently BMG only, where the configs were tuned); other devices keep the
+    default templates."""
+    if device.type != "xpu" or not config.triton.enable_xpu_mm_templates:
         return False
-    if layout.device.type != "xpu" or layout.dtype not in (
-        torch.bfloat16,
-        torch.float16,
-    ):
+    if dtype is not None and dtype not in (torch.bfloat16, torch.float16):
         return False
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    return has_triton_stable_tma_api() and get_xpu_arch(device) >= XPUArch.Xe2
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this mm."""
+    if not matrices or not xpu_mm_templates_enabled(layout.device, layout.dtype):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
 

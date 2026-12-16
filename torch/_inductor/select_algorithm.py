@@ -57,7 +57,6 @@ from .autotune_process import (
 from .codecache import code_hash, PersistentCache, PyCodeCache
 from .codegen.common import (
     CSEVariable,
-    DeferredLine,
     IndentedBuffer,
     KernelTemplate,
     OpOverrides,
@@ -68,9 +67,9 @@ from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
+    BlockDescriptorOptions,
     texpr,
     TMACompatibilityChecker,
-    triton_store_type,
     TritonKernel,
     TritonScheduling,
     TritonSymbols,
@@ -78,7 +77,6 @@ from .codegen.triton import (
 from .codegen.triton_utils import (
     config_of,
     equal_1_arg_indices,
-    is_unaligned_buffer_name,
     signature_to_meta,
     triton_meta_device_props,
 )
@@ -359,17 +357,6 @@ class PartialRender:
         return self.code
 
 
-@dataclasses.dataclass(frozen=True)
-class OutputDescriptorStore:
-    """Tensor descriptor a store_output(descriptor_store=...) subgraph stores the
-    output tile at `index` through; epilogue stores at the same index use it too."""
-
-    offsets: tuple[str, ...]
-    shape: tuple[str, ...]
-    block_shape: tuple[str, ...]
-    index: sympy.Expr
-
-
 # This is used to store info needed for lowering each subgraph in triton
 # templates
 
@@ -396,7 +383,9 @@ class SubgraphInfo:
     # prologue hooks to apply text-level renames in a structured way.
     root_var_renames: dict[str, str] = dataclasses.field(default_factory=dict)
 
-    output_descriptor_store: OutputDescriptorStore | None = None
+    # TMA block offset symbol -> template expression that ends the output tile's
+    # dim there, from store_output(shape_override=...).
+    output_shape_override: dict[sympy.Symbol, sympy.Expr] | None = None
 
     def __post_init__(self):
         self.only_copy_if_non_none_fields = (
@@ -756,7 +745,7 @@ class TritonTemplateKernel(TritonKernel):
         self.template_out_shape: str | tuple[str] | None = None
         self.ops_handler: V.WrapperHandler | None = None  # type: ignore[name-defined]
         self.root_var_renames: dict[str, str] = {}
-        self.output_descriptor_store: OutputDescriptorStore | None = None
+        self.output_shape_override: dict[sympy.Symbol, sympy.Expr] | None = None
         # Per store_output subgraph: scalar (row, col) tile origin and (rows, cols,
         # subtiles) tile shape from block indexing, used to codegen reduction
         # epilogues over the tile.
@@ -1824,33 +1813,6 @@ class TritonTemplateKernel(TritonKernel):
         """
         return f"{output_name} = {index_name} < {shape_val}"
 
-    def store(
-        self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
-    ) -> None:
-        desc = self.output_descriptor_store
-        dtype = V.graph.get_dtype(name)
-        # A buffer stored at the output's index has the output's element strides, so
-        # an aligned base and a dtype at least as wide keep the descriptor's 16-byte
-        # alignment.
-        if (
-            desc is None
-            or mode is not None
-            or index != desc.index
-            or dtype.itemsize < self.output_node.get_dtype().itemsize
-            or is_unaligned_buffer_name(name)
-        ):
-            return super().store(name, index, value, mode)
-        block = ", ".join(desc.block_shape)
-        line = (
-            f"tl.make_tensor_descriptor({self.args.output(name)}, shape=[{', '.join(desc.shape)}], "
-            f"strides=[{self.stride(None)}], block_shape=[{block}])"
-            f".store([{', '.join(desc.offsets)}], tl.broadcast_to({value}, [{block}]).to({triton_store_type(dtype)}))"
-        )
-        self._handle_pdl_before_access(self.stores, name, consider_reads=True)
-        self.stores.writeline(DeferredLine(name, line))
-        if not self.inside_reduction:
-            self.outside_loop_vars.add(value)
-
     def store_output(
         self,
         indices: list[Any] | tuple[Any],
@@ -1860,7 +1822,7 @@ class TritonTemplateKernel(TritonKernel):
         val_shape: tuple[str] | None = None,
         block_indexing: bool = False,
         subtile_loop: tuple[str, str] | None = None,
-        descriptor_store: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
+        shape_override: tuple[str | None, ...] | None = None,
     ):
         """Generates store-output input producers fusion, applies output epilogue fusions,
         and stores the final output unless it has been optimized away.
@@ -1878,12 +1840,11 @@ class TritonTemplateKernel(TritonKernel):
             subtile_loop (Optional[Tuple[str, str]]): (index, count) of an enclosing unrolled
                 `tl.static_range` loop in which this call stores subtile `index` of `count`
                 subtiles that split the output tile's columns.
-            descriptor_store (Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]]): (offsets, shape) to
-                store the template output through a tensor descriptor of `shape`, the output strides
-                and block shape `val_shape`, at block `offsets`, instead of a masked pointer store.
-                `shape` may end before the output does, e.g. at a group's last row in a grouped GEMM;
-                elements past it are dropped. Epilogue stores at the output index use the descriptor too,
-                other epilogue loads and stores use `indices` and `mask`.
+            shape_override (Optional[Tuple[Optional[str], ...]]): With block_indexing, one template
+                expression per output dim that ends the output there for this store instead of at
+                the output size (None keeps the size), e.g. at a group's last row in a grouped GEMM.
+                The epilogue masks and block descriptor shapes use it, so elements past it are not
+                stored.
         """
         subgraph_idx = next(self.store_output_ctr)
         subgraph_name = self._get_store_output_subgraph_name(subgraph_idx)
@@ -1906,21 +1867,13 @@ class TritonTemplateKernel(TritonKernel):
                 raise AssertionError(
                     f"expected block_indexing to be bool, got {type(block_indexing)}"
                 )
-            if descriptor_store is not None:
-                if block_indexing or self.tma_store:
-                    raise AssertionError(
-                        "descriptor_store is not supported with block indexing or TMA stores"
-                    )
-                rank = len(self.output_node.get_size())
-                if not (
-                    val_shape
-                    and len(val_shape) == rank
-                    and all(len(part) == rank for part in descriptor_store)
-                ):
-                    raise AssertionError(
-                        f"descriptor_store needs offsets, shape and val_shape of the "
-                        f"output rank {rank}, got {descriptor_store} and {val_shape}"
-                    )
+            if shape_override is not None and not (
+                block_indexing
+                and len(shape_override) == len(self.output_node.get_size())
+            ):
+                raise AssertionError(
+                    f"shape_override needs block_indexing and one entry per output dim, got {shape_override}"
+                )
             if self.template_mask is not None:
                 raise AssertionError("template_mask must be None")
             indices = list(map(OpOverrides.paren, indices))
@@ -1955,6 +1908,10 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 if mask:
                     raise AssertionError("Mask is not supported with blocking indexing")
+                bounds = [
+                    self.size(None, i) if bound is None else bound
+                    for i, bound in enumerate(shape_override or [None] * len(lengths))
+                ]
                 meta = {
                     sympy.Symbol(k): v
                     for k, v in self.meta.items()
@@ -1964,10 +1921,11 @@ class TritonTemplateKernel(TritonKernel):
                 tile = [sympy.sympify(s).subs(meta) for s in (*val_shape, subtiles)]
                 if (
                     all(isinstance(t, sympy.Integer) for t in tile)
-                    # Automatic warp specialization's data partitioning and
-                    # 2CTA are untested with reduction epilogues.
+                    # Automatic warp specialization's data partitioning, 2CTA
+                    # and shape overrides are untested with reduction epilogues.
                     and self.meta.get("DATA_PARTITION_FACTOR", 1) == 1
                     and not self.meta.get("TWO_CTAS", False)
+                    and shape_override is None
                 ):
                     self.output_tiles[subgraph_idx] = (
                         index_symbols,
@@ -2011,7 +1969,7 @@ class TritonTemplateKernel(TritonKernel):
                         intermediate_lines.append(
                             self._generated_mask_for_tma(
                                 name,
-                                self.size(None, i),
+                                bounds[i],
                                 name.replace("index", "mask"),
                             )
                         )
@@ -2021,6 +1979,14 @@ class TritonTemplateKernel(TritonKernel):
                         val_shape_copy[i] = f"{range_tree.prefix.upper()}BLOCK"
                     # pyrefly: ignore [bad-assignment]
                     val_shape = tuple(val_shape_copy)
+                    if shape_override is not None:
+                        self.output_shape_override = {
+                            TritonSymbols.get_block_offset(tree): sympy_index_symbol(
+                                bound
+                            )
+                            for tree, bound in zip(self.range_trees, shape_override)
+                            if bound is not None
+                        }
                 else:
                     mask_vars: list[str] = []
                     for i, (index, shape) in enumerate(zip(index_symbols, val_shape)):
@@ -2043,7 +2009,7 @@ class TritonTemplateKernel(TritonKernel):
                         intermediate_lines.append(
                             self._generated_mask_for_tma(
                                 index_name,
-                                self.size(None, i),
+                                bounds[i],
                                 mask_name,
                             )
                         )
@@ -2176,22 +2142,6 @@ class TritonTemplateKernel(TritonKernel):
                     epilogue_result, acc_dtype, src_dtype=output_dtype
                 )
 
-            if descriptor_store is not None:
-                # Fused epilogues index through the range tree symbols, which unlike
-                # the index symbols here are nonnegative, so match theirs.
-                output_index = output_index.xreplace(
-                    {
-                        sympy.Symbol(n, integer=True): sympy_index_symbol(n)
-                        for n in (*indices, "xindex")
-                    }
-                )
-                offsets, shape = descriptor_store
-                self.output_descriptor_store = OutputDescriptorStore(
-                    tuple(offsets),
-                    tuple(shape),
-                    tuple(val_shape),  # type: ignore[arg-type]
-                    output_index,
-                )
             V.ops.store(
                 self.output_node.get_name(),
                 output_index,
@@ -2313,20 +2263,43 @@ class TritonTemplateKernel(TritonKernel):
         allow_reduction_invariant_indexing=False,
     ):
         """
-        Override the default indexing to use our custom mask and output shape.
+        Override the default indexing to use our custom mask and output shape, and to
+        end block descriptors where store_output's shape_override ends the output.
         """
-        return super().indexing(
-            index,
-            dense_indexing=False,
+        kwargs = {
+            "dense_indexing": False,
             # We pass template_out as the shape to broadcast the indexing to as
             # the mask might be broadcast to the output shape
-            copy_shape=self.template_out_shape,
-            override_mask=self.template_mask,
+            "copy_shape": self.template_out_shape,
+            "override_mask": self.template_mask,
+            "mask_constant_index": mask_constant_index,
+            "allow_reduction_invariant_indexing": allow_reduction_invariant_indexing,
+        }
+        result = super().indexing(
+            index,
             block_ptr=block_ptr,
             tma_compatibility_checker=tma_compatibility_checker,
-            mask_constant_index=mask_constant_index,
-            allow_reduction_invariant_indexing=allow_reduction_invariant_indexing,
+            **kwargs,
         )
+        bounds = self.output_shape_override
+        if not bounds or not isinstance(result, BlockDescriptorOptions):
+            return result
+        # A dim whose offset mixes in a bounded offset can't be bounded, so the
+        # masks, which are bounded too, guard such an access instead.
+        if any(
+            offset not in bounds and sympy.sympify(offset).free_symbols & bounds.keys()
+            for offset in result.offsets
+        ):
+            return super().indexing(
+                index, block_ptr=False, tma_compatibility_checker=None, **kwargs
+            )
+        result.params.shape = [
+            bounds.get(offset, dim) for offset, dim in zip(result.offsets, result.shape)
+        ]
+        # The bounds are template variables, so the descriptor can't be hoisted.
+        result.can_lift = False
+        result.compute_boundary_check(self.max_block, self.active_range_trees())
+        return result
 
     def codegen_range_tree(self):
         pass  # ignore default codegen

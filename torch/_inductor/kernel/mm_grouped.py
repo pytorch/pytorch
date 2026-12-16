@@ -25,6 +25,7 @@ from ..select_algorithm import (
 )
 from ..utils import (
     _descriptor_shape_fits_in_int32,
+    _descriptor_shapes_fit_in_int32,
     _tma_descriptor_max_offset_fits_in_int32,
     flydsl_device_properties,
     flydsl_xcc_count,
@@ -38,6 +39,7 @@ from ..utils import (
     use_flydsl_gemm_template,
     use_nv_universal_gemm_template,
     use_triton_template,
+    xpu_mm_templates_enabled,
 )
 from .mm_common import (
     _fits_int32_buffer_span,
@@ -322,12 +324,19 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
+def _descriptor_sizes_and_max_offset(sizes, strides) -> list[Any]:
+    """The values of a tensor descriptor that must fit in int32: its sizes, and its
+    max element offset, which can overflow even when every size fits."""
+    return [*sizes, sum((size - 1) * stride for size, stride in zip(sizes, strides))]
+
+
 def _use_xpu_descriptor_store(layout: Layout, a_is_2d: bool, b_is_2d: bool) -> bool:
     """Whether a ragged-M grouped GEMM can store its output tiles through a
     descriptor ending at each group's last row: XPU masked pointer stores bound
     by a runtime group size cannot lower to 2D block stores, but a descriptor
     store can, letting the hardware drop rows past the group. That needs a unit
-    last stride and a 16-byte aligned base and row pitch."""
+    last stride, a 16-byte aligned row pitch, a zero offset since the descriptor
+    starts at the output pointer, and int32 sizes and offsets."""
     if not (a_is_2d and not b_is_2d):
         return False
     sizevars = V.graph.sizevars
@@ -335,8 +344,11 @@ def _use_xpu_descriptor_store(layout: Layout, a_is_2d: bool, b_is_2d: bool) -> b
     return (
         sizevars.statically_known_equals(layout.stride[-1], 1)
         and sizevars.statically_known_multiple_of(layout.stride[-2] * itemsize, 16)
-        and sizevars.statically_known_multiple_of(layout.offset * itemsize, 16)
-        and _descriptor_shape_fits_in_int32(layout.size, add_guards=True)
+        and sizevars.statically_known_equals(layout.offset, 0)
+        and _descriptor_shapes_fit_in_int32(
+            [_descriptor_sizes_and_max_offset(layout.size, layout.stride)],
+            add_guards=True,
+        )
     )
 
 
@@ -371,12 +383,14 @@ def _append_xpu_grouped_mm_choices(
     a_is_2d: bool,
     b_is_2d: bool,
 ) -> None:
-    # The XPU template only loads through tensor descriptors.
-    if not (
-        _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
-        and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
-        and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
-        and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
+    # The XPU template only loads through tensor descriptors. One range check
+    # installs at most one guard, and none if it fails.
+    if not _descriptor_shapes_fit_in_int32(
+        [
+            _descriptor_sizes_and_max_offset(mat.get_size(), mat.get_stride())
+            for mat in (mat_a, mat_b)
+        ],
+        add_guards=True,
     ):
         return
     kwargs = {
@@ -396,6 +410,7 @@ def _append_xpu_grouped_mm_choices(
             num_stages=config.num_stages,
             num_warps=config.num_warps,
             call_sizes=(g, m, n),
+            tma_store=config.kwargs["USE_DESC_STORE"],
             **kwargs,
             **config.kwargs,
         )
@@ -403,12 +418,7 @@ def _append_xpu_grouped_mm_choices(
 
 def has_grouped_mm_triton_support(device: torch.device | None = None) -> bool:
     if device is not None and device.type == "xpu":
-        from torch.utils._triton import has_triton_stable_tma_api
-        from torch.xpu._utils import get_xpu_arch, XPUArch
-
-        # The template loads through tensor descriptors and the XPU configs are
-        # tuned on Xe2 (BMG).
-        return has_triton_stable_tma_api() and get_xpu_arch(device) >= XPUArch.Xe2
+        return xpu_mm_templates_enabled(device)
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -553,11 +563,7 @@ def can_use_triton_kernel(
         return False
     if not has_triton():
         return False
-    # The XPU configs cover the 16-bit dtypes only.
-    if device.type == "xpu" and mat_a.get_dtype() not in (
-        torch.bfloat16,
-        torch.float16,
-    ):
+    if device.type == "xpu" and not xpu_mm_templates_enabled(device, mat_a.get_dtype()):
         return False
 
     # The _grouped_mm()/_scaled_grouped_mm() operator do not support
