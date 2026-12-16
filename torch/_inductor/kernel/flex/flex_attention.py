@@ -24,6 +24,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
 from torch.utils._sympy.functions import CeilDiv, Max
 
+from ... import config
 from ...ir import (
     ComputedBuffer,
     ExternKernel,
@@ -67,7 +68,11 @@ from .common import (
     SubgraphResults,
 )
 from .flex_cpu import lower_cpu
-from .flex_decoding import _use_flex_decoding, create_flex_decoding_kernel
+from .flex_decoding import (
+    _batch_invariant_single_token,
+    _use_flex_decoding,
+    create_flex_decoding_kernel,
+)
 from .flex_flash_attention import (
     _use_flex_flash_attention,
     _use_flex_flash_attention_backward,
@@ -421,7 +426,12 @@ def flex_attention(
     can_use_decode = _use_flex_decoding(
         query, kv_indices, value, kernel_options, enable_gqa
     )
-    use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and can_use_decode)
+    # Under batch_invariant, AUTO takes flex_decoding only for single-token decode,
+    # whose KV split does not depend on the batch size. Longer queries take this
+    # kernel, whose per-row work does not depend on it either.
+    single_token = _batch_invariant_single_token(query.get_size()[-2])
+    auto_decode = can_use_decode and (single_token or not config.batch_invariant)
+    use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and auto_decode)
 
     if backend == "TRITON_DECODE" and not can_use_decode:
         raise RuntimeError(

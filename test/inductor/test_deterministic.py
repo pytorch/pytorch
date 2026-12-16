@@ -589,12 +589,11 @@ class DeterministicTest(TestCase):
                 outs[b], codes = run_and_get_code(torch.compile(fn), *sliced)
                 used_decode.append("BLOCK_M_PER_HQ" in "\n".join(codes))
 
-        # A static batch takes flex_decoding as on main. Only single-token decode
-        # splits KV as for B=1; longer queries use main's B-dependent split.
-        self.assertEqual(used_decode, [True, True])
-        self.assertEqual(split_batches, [1, 1] if q_len == 1 else [8, 5])
-        if q_len == 1:
-            self.assertEqual(outs[5].view(torch.int32), outs[8][:5].view(torch.int32))
+        # A static batch, too, takes flex_decoding only for single-token decode,
+        # which splits KV as for B=1; longer queries take the general kernel.
+        self.assertEqual(used_decode, [q_len == 1] * 2)
+        self.assertEqual(split_batches, [1, 1] if q_len == 1 else [])
+        self.assertEqual(outs[5].view(torch.int32), outs[8][:5].view(torch.int32))
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
