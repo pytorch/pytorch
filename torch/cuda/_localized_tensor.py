@@ -619,10 +619,12 @@ def localize(module: nn.Module) -> nn.Module:
 
         * **Inference only.** Localization and subsequent forward calls must
           run inside :func:`torch.inference_mode`. Calling :func:`localize`
-          outside inference mode raises a :class:`RuntimeError`. Any live
-          ``.grad`` on a swapped parameter is cleared, and the fork/join is
-          not set up to backprop through the split, so localized modules
-          should not be trained.
+          outside inference mode raises a :class:`RuntimeError`.
+          The fork/join does not support backward.
+        * **Existing gradients.** If any parameter selected for localization
+          has a non-None ``.grad``, :func:`localize` raises a :class:`RuntimeError`
+          before replacing any parameters. If the gradients are no longer
+          needed, call ``module.zero_grad(set_to_none=True)`` first.
         * **Registered parameters only.** Remove parametrizations and hooks
           that regenerate weights (such as pruning or legacy spectral norm)
           before calling :func:`localize`.
@@ -693,20 +695,6 @@ def localize(module: nn.Module) -> nn.Module:
 
     def _swap_to_localized(p: torch.Tensor, pools: _LocalizationPools) -> None:
         new = nn.Parameter(_localize_tensor(p, pools), requires_grad=p.requires_grad)
-        # swap_tensors poisons the AccumulateGrad node attached to the
-        # original parameter (see torch.utils.swap_tensors); clearing
-        # ``p.grad`` first avoids that diagnostic.  Localization is
-        # inference-only and does not backprop through the fork/join, so a
-        # live gradient here is silently discarded -- warn before we do.
-        if p.grad is not None:
-            if p.requires_grad:
-                _warn_once(
-                    "localize() is discarding a live .grad on a parameter with "
-                    "requires_grad=True; localization is inference-only and does "
-                    "not backprop through the fork/join split.",
-                    stacklevel=3,
-                )
-            p.grad = None
         # swap_tensors inspects the parameter's autograd edge when anything
         # else still references it (use_count 2), and inference mode leaves
         # no grad_fn for it to find -- the lookup fails with an AttributeError
@@ -790,6 +778,12 @@ def localize(module: nn.Module) -> nn.Module:
                 "localize() cannot localize a layer that shares a parameter with "
                 "a layer whose forward is overridden. Untie the parameter before "
                 "calling torch.cuda.localize()."
+            )
+        if p.grad is not None:
+            raise RuntimeError(
+                "localize() requires .grad to be None for all parameters being "
+                "localized. If you no longer need the gradients, call "
+                "module.zero_grad(set_to_none=True) before localization."
             )
         if p.ndim == 0:
             raise ValueError(

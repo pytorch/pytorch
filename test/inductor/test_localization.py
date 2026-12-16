@@ -566,6 +566,29 @@ class TestLocalizeContract(TestCase):
                 torch.cuda.localize(gm)
 
     @_requires_green_contexts
+    @parametrize("requires_grad", [True, False])
+    @parametrize("clear_to_zero", [True, False])
+    def test_localize_rejects_existing_gradients(self, requires_grad, clear_to_zero):
+        m = nn.Linear(8, 8, device="cuda")
+        m.bias.requires_grad_(requires_grad)
+        grad = torch.ones_like(m.bias)
+        m.bias.grad = grad
+
+        with torch.inference_mode():
+            if clear_to_zero:
+                m.zero_grad(set_to_none=False)
+            expected = grad.clone()
+            with self.assertRaisesRegex(RuntimeError, "zero_grad"):
+                torch.cuda.localize(m)
+            self.assertFalse(any(_is_localized_tensor(p) for p in m.parameters()))
+            self.assertIs(m.bias.grad, grad)
+            self.assertEqual(m.bias.grad, expected)
+
+            m.zero_grad(set_to_none=True)
+            torch.cuda.localize(m)
+            self.assertTrue(all(_is_localized_tensor(p) for p in m.parameters()))
+
+    @_requires_green_contexts
     def test_rejects_odd_output_dim(self):
         """Splitting an odd output dim must error rather than silently
         miscompute, before any layer is localized."""
