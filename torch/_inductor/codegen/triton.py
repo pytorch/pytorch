@@ -3652,10 +3652,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
         self.outside_loop_vars = OrderedSet[Any]()
         # Distinct loads emitted inside the current reduction loop body, whether
-        # that body updates welford accumulators, and whether it reduces at all
-        # (a loop after the reduction may only load, compute and store).
+        # that body updates welford accumulators, how many arg reductions it
+        # has, whether it scans, and whether it reduces at all (a loop after
+        # the reduction may only load, compute and store).
         self.num_loop_loads = 0
         self.loop_has_welford = False
+        self.num_loop_arg_reductions = 0
+        self.loop_has_scan = False
         self.loop_has_reduction = False
         self.min_elem_per_thread = min_elem_per_thread
         self.block_ptr_id = itertools.count()
@@ -6574,6 +6577,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
 
             if reduction_type in arg_reduction_types:
+                self.num_loop_arg_reductions += 1
                 accumulator_index = f"_{result_prefix}_index"
                 if index_dtype is None:
                     raise AssertionError("index_dtype must be set for arg reductions")
@@ -7528,6 +7532,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
         if not self.persistent_reduction:
+            self.loop_has_scan = True
+
             # tl.reduce doesn't work for non-commutative operators, so instead
             # of repeating the scan op as a reduction, we use sum to select the
             # last scan value
@@ -7888,6 +7894,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.compute.clear()
         self.num_loop_loads = 0
         self.loop_has_welford = False
+        self.num_loop_arg_reductions = 0
+        self.loop_has_scan = False
         self.loop_has_reduction = False
         self.stores.clear()
         self.post_loop_combine.clear()
@@ -8100,7 +8108,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         size keep LLVM's own unrolling, large tiles, which already issue
         several loads per thread, are left alone, and loops with fewer
         than `factor` full blocks are not unrolled. Loops that do not
-        reduce (including scans), loops without loads, and loops with more than
+        reduce, loops with a scan or more than one arg reduction,
+        loops without loads, and loops with more than
         _reduction_loop_unroll_max_loads loads per iteration get no
         hint, and loops that update welford
         accumulators use at most _reduction_loop_unroll_welford_factor
@@ -8125,9 +8134,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # Loops that do not reduce get no hint. On GB200 it slowed the
             # one-load loop that writes the gradient in a fused cross_entropy
             # backward, although it sped up the normalize loops of layer_norm
-            # and rms_norm. Scan loops count as not reducing: Triton 3.9 did
-            # not finish compiling an unrolled cummax loop within 300 s.
+            # and rms_norm.
             or not self.loop_has_reduction
+            # Triton 3.9 did not finish compiling, within 120 s, an unrolled
+            # loop with a cummax or cummin scan next to a reduction (a loop with
+            # only a scan does not reduce), or with two arg reductions of the
+            # same value, such as x.max(-1).values together with x.argmax(-1).
+            or self.loop_has_scan
+            or self.num_loop_arg_reductions > 1
         ):
             return ""
         if self.loop_has_welford:

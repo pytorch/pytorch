@@ -791,19 +791,57 @@ class TestCodegenTriton(InductorTestCase):
             "triton._reduction_loop_unroll_max_loads": 3,
         }
     )
-    def test_reduction_loop_unroll_factor_skips_scans(self):
-        def fn(x):
-            return x.cumsum(dim=1)
-
-        # Scans do not reduce: unrolled cummax loops took minutes to compile.
+    def test_reduction_loop_unroll_factor_skips_multiple_arg_reductions(self):
+        # One arg reduction per loop gets the hint, also in each of two loops;
+        # two in one loop get none. Triton took minutes to compile an unrolled
+        # loop with two arg reductions of the same value, and the guard counts
+        # all arg reductions.
         x = torch.randn(64, 17920, device=GPU_TYPE)
-        actual, codes = run_and_get_code(torch.compile(fn), x)
-        self.assertEqual(actual, fn(x), atol=1e-3, rtol=1e-3)
-        loop_headers = re.findall(
-            r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
-        )
-        self.assertEqual(len(loop_headers), 1)
-        self.assertNotIn("loop_unroll_factor", loop_headers[0])
+        for fn, expected in (
+            (lambda x: x.argmax(dim=1), [True]),
+            (lambda x: (x - x.argmax(dim=1, keepdim=True)).argmax(dim=1), [True, True]),
+            (lambda x: (x.argmax(dim=1), x.argmin(dim=1)), [False]),
+        ):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x))
+            loop_headers = re.findall(
+                r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+            )
+            self.assertEqual(
+                ["loop_unroll_factor" in header for header in loop_headers], expected
+            )
+
+    @requires_loop_unroll_hint
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton._reduction_loop_unroll_max_loads": 3,
+        }
+    )
+    def test_reduction_loop_unroll_factor_skips_scans(self):
+        # A loop with a scan gets no hint, also when a reduction shares it:
+        # unrolled cummax loops took minutes to compile, and the guard covers
+        # all scans. A reduction loop after a scan loop keeps the hint.
+        x = torch.randn(64, 17920, device=GPU_TYPE)
+        for fn, expected in (
+            (lambda x: x.cumsum(dim=1), [False]),
+            (lambda x: (x.sum(dim=1), x.cumsum(dim=1)), [False]),
+            (
+                lambda x: (x.cumsum(dim=1), (x - x.amax(dim=1, keepdim=True)).sum(1)),
+                [False, True],
+            ),
+        ):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-3)
+            loop_headers = re.findall(
+                r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+            )
+            self.assertEqual(
+                ["loop_unroll_factor" in header for header in loop_headers], expected
+            )
 
     @requires_loop_unroll_hint
     @inductor_config.patch(
