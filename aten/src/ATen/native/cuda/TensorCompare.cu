@@ -59,6 +59,7 @@ void clamp_kernel_impl(TensorIteratorBase& iter) {
   }), AT_EXPAND(AT_ALL_TYPES), AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES), kHalf, kBFloat16);
 }
 
+// See Note [clamp.Tensor backward subgradient] in TensorCompare.cpp
 void clamp_tensor_backward_kernel_impl(TensorIteratorBase& iter) {
   AT_DISPATCH_V2(iter.common_dtype(), "clamp_tensor_backward_cuda", AT_WRAP([&] {
     using opmath_t = at::opmath_type<scalar_t>;

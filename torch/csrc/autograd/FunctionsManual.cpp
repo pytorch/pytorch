@@ -16,6 +16,7 @@
 #include <ATen/native/Activation.h>
 #include <ATen/native/GridSamplerUtils.h>
 #include <ATen/native/LinearAlgebraUtils.h>
+#include <ATen/native/TypeProperties.h>
 #include <ATen/native/nested/NestedTensorUtils.h>
 #include <c10/core/TensorOptions.h>
 #include <c10/util/OptionalArrayRef.h>
@@ -1446,8 +1447,7 @@ Tensor clamp_backward(
     const Tensor& min,
     const Tensor& max) {
   if (max.defined() && min.defined()) {
-    // The same strict losing-side mask handles ordered, equal, and reversed
-    // finite bounds.
+    // See Note [clamp.Tensor backward subgradient]
     return at::_clamp_tensor_backward(grad, self, min, max);
   } else if (min.defined()) {
     return masked_fill_inplace_if_safe(
@@ -1473,25 +1473,29 @@ std::tuple<at::Tensor, at::Tensor> clamp_backward_min_max(
   }
 
   if (max.defined() && min.defined()) {
-    const auto min_lt_max = min < max;
-    const auto min_eq_max = min == max;
+    // Compare in the forward's dtype, Note [clamp.Tensor backward subgradient]
+    const auto dtype = at::native::result_type({self, min, max});
+    const auto s = self.to(dtype);
+    const auto lo = min.to(dtype);
+    const auto hi = max.to(dtype);
+    const auto min_lt_max = lo < hi;
+    const auto min_eq_max = lo == hi;
     if (grad_input_mask[0]) {
-      const auto active = min_lt_max.logical_and(self <= min)
-                              .logical_or(min_eq_max.logical_and(self < min));
+      const auto active = min_lt_max.logical_and(s <= lo).logical_or(
+          min_eq_max.logical_and(s < lo));
       // min is active below its bound, splits ordinary ties, is inactive at
       // equal bounds, and is inactive everywhere for reversed bounds.
       std::get<0>(ret) = masked_fill_inplace_if_safe(
-          where(self == min, grad / 2, grad), active.logical_not(), 0);
+          where(s == lo, grad / 2, grad), active.logical_not(), 0);
     }
     if (grad_input_mask[1]) {
-      const auto max_lt_min = max < min;
-      const auto active =
-          max_lt_min.logical_or(min_lt_max.logical_and(self >= max))
-              .logical_or(min_eq_max.logical_and(self > max));
+      const auto max_lt_min = hi < lo;
+      const auto active = max_lt_min.logical_or(min_lt_max.logical_and(s >= hi))
+                              .logical_or(min_eq_max.logical_and(s > hi));
       // max receives the whole gradient for reversed bounds, splits only
       // ordinary ties, and is inactive at equality when both bounds are equal.
       std::get<1>(ret) = masked_fill_inplace_if_safe(
-          where((self == max).logical_and(min_lt_max), grad / 2, grad),
+          where((s == hi).logical_and(min_lt_max), grad / 2, grad),
           active.logical_not(),
           0);
     }
@@ -1519,18 +1523,19 @@ at::Tensor clamp_jvp(
     // a Tensor tangent, and where_out would break higher-order autograd. Equal
     // bounds retain self_t at equality, while reversed bounds select max_t
     // everywhere to match the forward operation.
-    auto result = where(self_p < min_p, min_t, self_t);
-    result = where(self_p > max_p, max_t, result);
-    const auto ordered_bounds = min_p < max_p;
+    // Compare in the forward's dtype, Note [clamp.Tensor backward subgradient]
+    const auto dtype = at::native::result_type({self_p, min_p, max_p});
+    const auto s = self_p.to(dtype);
+    const auto lo = min_p.to(dtype);
+    const auto hi = max_p.to(dtype);
+    auto result = where(s < lo, min_t, self_t);
+    result = where(s > hi, max_t, result);
+    const auto ordered_bounds = lo < hi;
     result = where(
-        ordered_bounds.logical_and(self_p == min_p),
-        (self_t + min_t) / 2,
-        result);
+        ordered_bounds.logical_and(s == lo), (self_t + min_t) / 2, result);
     result = where(
-        ordered_bounds.logical_and(self_p == max_p),
-        (self_t + max_t) / 2,
-        result);
-    return where(min_p > max_p, max_t, result);
+        ordered_bounds.logical_and(s == hi), (self_t + max_t) / 2, result);
+    return where(lo > hi, max_t, result);
   } else if (min_p.defined()) {
     // Both non-tie branches select Tensor tangents, so scalar-only
     // masked_fill_ cannot replace either where without losing

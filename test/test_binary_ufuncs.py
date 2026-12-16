@@ -2694,28 +2694,44 @@ class TestBinaryUfuncsDevice(TestCase):
         self.assertEqual(tangent, [1.0, float("nan"), float("nan"), 1.0])
 
     def test_tensor_clamp_subgradient_mixed_bounds(self, device):
+        # All gradients must compare in result_type(self, min, max), like the forward.
         f32 = partial(torch.tensor, device=device, dtype=torch.float32)
 
-        def grad(lo, hi, inplace=False):
+        def grads(lo, hi, inplace=False):
             x = torch.tensor(
                 [0.5, 0.5], device=device, dtype=torch.float16, requires_grad=True
             )
+            lo, hi = lo.requires_grad_(), hi.requires_grad_()
             y = x.clone().clamp_(lo, hi) if inplace else torch.clamp(x, lo, hi)
             y.sum().backward()
-            return x.grad
+            return [x.grad.tolist(), lo.grad.tolist(), hi.grad.tolist()]
 
-        def expected(values):
-            return torch.tensor(values, device=device, dtype=torch.float16)
+        def tangent(lo, hi):
+            x = torch.tensor([0.5, 0.5], device=device, dtype=torch.float16)
+            with fwAD.dual_level():
+                return fwAD.unpack_dual(
+                    torch.clamp(
+                        fwAD.make_dual(x, torch.ones_like(x)),
+                        fwAD.make_dual(lo, torch.full_like(lo, 10.0)),
+                        fwAD.make_dual(hi, torch.full_like(hi, 100.0)),
+                    )
+                ).tangent.tolist()
 
-        self.assertEqual(
-            grad(f32([0.50001, 0.5]), f32([1.0, 1.0])), expected([0.0, 0.5])
-        )
-        self.assertEqual(grad(f32(0.50001), f32([1.0, 1.0])), expected([0.0, 0.0]))
-        self.assertEqual(grad(f32(0.50001), f32(1.0)), expected([0.5, 0.5]))
-        self.assertEqual(
-            grad(f32([0.50001, 0.5]), f32([1.0, 1.0]), inplace=True),
-            expected([0.0, 0.5]),
-        )
+        cases = [
+            # lo, hi, [x.grad, lo.grad, hi.grad], tangent
+            (
+                [0.50001, 0.5],
+                [1.0, 1.0],
+                [[0.0, 0.5], [1.0, 0.5], [0.0, 0.0]],
+                [10.0, 5.5],
+            ),
+            (0.50001, [1.0, 1.0], [[0.0, 0.0], 2.0, [0.0, 0.0]], [10.0, 10.0]),
+            (0.50001, 1.0, [[0.5, 0.5], 1.0, 0.0], [5.5, 5.5]),
+        ]
+        for lo, hi, expected_grads, expected_tangent in cases:
+            self.assertEqual(grads(f32(lo), f32(hi)), expected_grads)
+            self.assertEqual(grads(f32(lo), f32(hi), inplace=True), expected_grads)
+            self.assertEqual(tangent(f32(lo), f32(hi)), expected_tangent)
 
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     def test_clamp_tensor_backward_matches_decomposition(self, device, dtype):
@@ -2738,6 +2754,7 @@ class TestBinaryUfuncsDevice(TestCase):
             (g, x, hi, lo),
             (g, x, lo_nan, hi),
             (g, x, lo.float(), hi.double()),
+            (g, x, torch.tensor(-1.0, device=device, dtype=torch.float64), hi),
             (g, x, torch.tensor(-1.0, device=device), torch.tensor(1.0, device=device)),
             (
                 make((5, 6), dtype=dtype, noncontiguous=True),
@@ -2752,6 +2769,20 @@ class TestBinaryUfuncsDevice(TestCase):
             out = torch.empty(0, device=device, dtype=expected.dtype)
             op.grad_input(*args, grad_input=out)
             self.assertEqual(out, expected, atol=0, rtol=0)
+
+    def test_clamp_tensor_backward_errors(self, device):
+        from torch._decomp import decomposition_table
+
+        op = torch.ops.aten._clamp_tensor_backward
+        for dev in (device, "meta"):
+            args = [torch.tensor([1, 2, 3], device=dev) for _ in range(4)]
+            for fn in (op, decomposition_table[op.default]):
+                with self.assertRaisesRegex(RuntimeError, "floating point"):
+                    fn(*args)
+        if torch.device(device).type != "cpu":
+            args = [torch.randn(3, device=device) for _ in range(4)]
+            with self.assertRaises(RuntimeError):
+                op.grad_input(*args, grad_input=torch.empty(3))
 
     @dtypes(torch.float, torch.double)
     def test_min_max_nan_gradients(self, device, dtype):

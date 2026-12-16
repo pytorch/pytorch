@@ -223,12 +223,19 @@ def hardtanh_backward(
 def _clamp_tensor_backward(
     grad_output: Tensor, self: Tensor, min: Tensor, max: Tensor
 ) -> Tensor:
+    # See Note [clamp.Tensor backward subgradient] in TensorCompare.cpp. Unlike
+    # hardtanh_backward, compare in the common dtype, not opmath: that is the
+    # dtype forward clamp compares in.
     _, dtype = utils.elementwise_dtypes(
         grad_output,
         self,
         min,
         max,
         type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    torch._check(
+        dtype.is_floating_point,
+        lambda: f"_clamp_tensor_backward: expected a floating point common dtype, but got {dtype}",
     )
     grad_output, self, min, max = (t.to(dtype) for t in (grad_output, self, min, max))
     tie = ((self == min) | (self == max)) & (min < max)
