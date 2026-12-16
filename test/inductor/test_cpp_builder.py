@@ -437,6 +437,21 @@ class TestCppBuilder(TestCase):
         self.assertIsInstance(env, dict)
         self.assertEqual(env["PATH"], "/mock/bin")
 
+    def test_line_tables_only_for_aot_mode(self) -> None:
+        def flags(aot_mode: bool) -> list[str]:
+            options = cpp_builder.CppTorchOptions(aot_mode=aot_mode)
+            return (
+                cpp_builder.CppBuilder("model", "model.cpp", options)
+                .get_command_line()
+                .split()
+            )
+
+        line_tables = {"-g1", "-gline-tables-only"}
+        with cpp_builder.config.patch({"aot_inductor.enable_line_tables": True}):
+            with mock.patch.object(cpp_builder, "_IS_WINDOWS", False):
+                self.assertFalse(line_tables & set(flags(aot_mode=False)))
+                self.assertTrue(line_tables & set(flags(aot_mode=True)))
+
     def test_extra_cflags_and_ldflags(self) -> None:
         def command(compile_only: bool) -> str:
             options = cpp_builder.CppOptions(compile_only=compile_only)
