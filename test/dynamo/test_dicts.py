@@ -257,6 +257,22 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
 
+    @parametrize("dict_type", [dict, OrderedDict])
+    def test_popitem_input_dict_guards_key_order(self, dict_type):
+        # https://github.com/pytorch/pytorch/issues/209575
+        def fn(x, d):
+            d.popitem()
+            return x * 2
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for items in ([("a", 1), ("b", 2)], [("b", 2), ("a", 1)]):
+            ref, res = dict_type(items), dict_type(items)
+            for _ in range(2):
+                fn(x, ref)
+                opt_fn(x, res)
+                self.assertEqual(list(res.items()), list(ref.items()))
+
     @parametrize("flag", [0, 1, "", "x", None, ()])
     def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
         # CPython resolves `last` with PyObject_IsTrue, so non-bool constants

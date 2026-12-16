@@ -1006,6 +1006,19 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             del self.items[key]
         return value
 
+    def _install_popitem_guard(self, tx: "InstructionTranslatorBase") -> None:
+        # The popped entry is chosen by position, not by key, so no key or value
+        # guard covers it; without this, a frame traced on a longer dict is reused
+        # and its replay writes back the stale remaining entries.
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`{name}.popitem()` removes an entry by position, so the traced "
+                "key set and order must match."
+            ),
+        )
+
     def dict_popitem(
         self,
         tx: "InstructionTranslatorBase",
@@ -1016,6 +1029,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return None
         # dict.popitem() takes no args (arity enforced by MethodFlags NOARGS).
         # OrderedDict.popitem(last=) is handled by OrderedDictVariable.call_method.
+        self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
                 KeyError,
@@ -1514,6 +1528,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
                 KeyError, tx, args=["popitem(): dictionary is empty"]
