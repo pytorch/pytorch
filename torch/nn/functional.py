@@ -2592,6 +2592,12 @@ def embedding(
         that it initializes the row of :attr:`weight` specified by
         :attr:`padding_idx` to all zeros on construction.
 
+    .. note::
+        Indices must be in the range ``[0, weight.size(0) - 1]``. On CUDA, an out-of-range
+        index triggers a device-side assert, which may only be reported by a later operation.
+        To find the failing call, run with ``CUDA_LAUNCH_BLOCKING=1`` or on CPU, where it
+        raises an ``IndexError``.
+
     Args:
         input (LongTensor): Tensor containing indices into the embedding matrix
         weight (Tensor): The embedding matrix (must be 2-D) with number of rows equal to the maximum possible index + 1,
