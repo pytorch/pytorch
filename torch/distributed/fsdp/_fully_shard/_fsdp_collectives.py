@@ -1,4 +1,6 @@
 import math
+import threading
+import weakref
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
 from typing import Any, cast, Literal, NamedTuple
@@ -340,9 +342,10 @@ def _record_grad_output_stream_default(
     device_index: int,
     device_type: int,
 ) -> None:
-    # No-op default. Where free is host-side bookkeeping (e.g. CUDA) the block
-    # stays mapped, so no read-before-free edge is needed. A backend whose free
-    # releases device memory registers its own impl. See foreach_reduce.
+    # No-op default. A backend whose free is a device op that needs a
+    # read-before-free edge registers its own impl. Separately, FSDP orders the
+    # free of each handed-over gradient behind its consumer streams
+    # (_GradFreeGuard).
     return
 
 
@@ -742,7 +745,11 @@ def foreach_reduce(
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
     reduce-dtype gradients in place of the reduce-scatter input.
     """
-
+    device_handle = _get_device_handle(device.type)
+    current_stream = device_handle.current_stream()
+    _raise_if_grad_free_failed(
+        device, current_stream, reduce_scatter_stream, all_reduce_stream
+    )
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
         _get_gradient_divide_factors(
             reduce_scatter_group,
@@ -787,9 +794,6 @@ def foreach_reduce(
             device,
             div_factors,
         )
-    device_handle = _get_device_handle(device.type)
-    current_stream = device_handle.current_stream()
-
     shard_dims = [p.fsdp_placement.dim for p in fsdp_params]
     padded_sharded_numels = [p.padded_sharded_param_size.numel() for p in fsdp_params]
     # See Note [Reduce-scatter input fn]
@@ -826,11 +830,13 @@ def foreach_reduce(
             if all_reduce_group is None:
                 # The packed input already is the reduction output
                 reduce_output = reduce_scatter_input
+                reduce_output_stream = current_stream
             else:
                 # HSDP/replicate keeps a separate output, allocated in the RS
                 # stream, since its all-reduce and partial accumulation outlive
                 # the input
                 reduce_output = torch.empty_like(reduce_scatter_input)
+                reduce_output_stream = reduce_scatter_stream
                 reduce_output.copy_(reduce_scatter_input)
             _div_if_needed(reduce_output, divide_in_op)
         else:
@@ -839,6 +845,7 @@ def foreach_reduce(
                 dtype=reduce_dtype,
                 device=device,
             )
+            reduce_output_stream = reduce_scatter_stream
             reduce_scatter_comm(
                 output_tensor=reduce_output,
                 input_tensor=reduce_scatter_input,
@@ -916,9 +923,13 @@ def foreach_reduce(
         # caller's stream. The op is a no-op by default; a backend whose free is
         # a device op that releases the memory registers an impl that records
         # the consumer stream, so the free is ordered behind that read.
-        record_grad_output_stream(reduce_output, current_stream)
+        _hand_off_grad_output(reduce_output, current_stream, reduce_output_stream)
         sharded_grads = _cast_and_view_sharded_grads(
-            reduce_output, fsdp_params, padded_sharded_numels, current_stream
+            reduce_output,
+            fsdp_params,
+            padded_sharded_numels,
+            current_stream,
+            post_reduce_stream,
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
@@ -958,7 +969,9 @@ def foreach_reduce(
                     # Record an event on which to block the CPU thread to
                     # ensure that the D2H copy finishes before the optimizer
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            _accumulate_sharded_grad(
+                fsdp_param, new_sharded_grad, current_stream, post_reduce_stream
+            )
         post_reduce_event = post_reduce_stream.record_event()
     # The RS output is allocated in the RS stream and used in the default
     # stream (for optimizer); the sharded parameters hold refs through the end
@@ -1017,13 +1030,19 @@ def _reduce_single_rank(
             new_sharded_grad = _to_dtype_if_needed(
                 reduce_grad, fsdp_param.sharded_grad_dtype
             )
-            if (
-                fsdp_param.sharded_param.grad is None
-                and new_sharded_grad is not reduce_grad
-            ):
-                # Allocated in the reduce-scatter stream and used in the current one
-                record_grad_output_stream(new_sharded_grad, current_stream)
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            if fsdp_param.sharded_param.grad is None:
+                if new_sharded_grad is reduce_grad:
+                    # The reduce-dtype copy, made on the current stream
+                    _note_grad_allocation(new_sharded_grad, current_stream)
+                else:
+                    # A cast copy, allocated in the reduce-scatter stream and
+                    # used in the current one
+                    _hand_off_grad_output(
+                        new_sharded_grad, current_stream, reduce_scatter_stream
+                    )
+            _accumulate_sharded_grad(
+                fsdp_param, new_sharded_grad, current_stream, reduce_scatter_stream
+            )
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
         post_reduce_event = reduce_scatter_stream.record_event()
@@ -1038,9 +1057,165 @@ def _reduce_single_rank(
     )
 
 
-def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
-    """Adds ``grad`` to the sharded gradient, or sets it, and then runs the
-    post-accumulate-grad hooks."""
+class _GradFreeGuard:
+    """
+    Orders the free of a sharded gradient storage, allocated on
+    ``allocation_stream``, behind the reads of every stream FSDP handed it to.
+    User code frees the gradient where FSDP has no hook (e.g. zero_grad), on any
+    stream. The allocator returns the freed block to the stream that allocated
+    it, so without a wait the next allocation on that stream, or a release of
+    the block, can run before the consumers' reads finish. Freeing the memory
+    while keeping the storage, e.g. with ``untyped_storage().resize_(0)``,
+    bypasses the guard.
+    """
+
+    def __init__(self, allocation_stream: torch.Stream) -> None:
+        self.allocation_stream = allocation_stream
+        self.allocation_key = _stream_key(allocation_stream)
+        self.consumer_streams: dict[tuple[int, int, int], torch.Stream] = {}
+
+    def add_consumer(
+        self, storage: torch.UntypedStorage, consumer_stream: torch.Stream
+    ) -> None:
+        key = _stream_key(consumer_stream)
+        if key == self.allocation_key or key in self.consumer_streams:
+            return
+        if not self.consumer_streams:
+            # Runs just before the storage's free and holds this guard until
+            # then, so the guard must not reference the storage
+            weakref.finalize(storage, self.wait_for_consumers).atexit = False
+        self.consumer_streams[key] = consumer_stream
+
+    def wait_for_consumers(self) -> None:
+        # A finalizer cannot raise into the code that freed the gradient, so a
+        # wait it cannot issue becomes an error that FSDP raises before it next
+        # allocates on the allocation stream
+        for consumer_stream in self.consumer_streams.values():
+            try:
+                if _is_capturing(consumer_stream) == _is_capturing(
+                    self.allocation_stream
+                ):
+                    self.allocation_stream.wait_stream(consumer_stream)
+                    continue
+                error = (
+                    "FSDP sharded gradients were freed across a graph capture "
+                    "boundary: the stream they were handed to and the stream "
+                    "that allocated them differ in capture state, so the free "
+                    "could not be ordered after their reads. Free the gradients "
+                    "on the side of the capture where they were created, e.g. "
+                    "call zero_grad() before capture."
+                )
+            except Exception as e:
+                error = (
+                    "FSDP could not order the free of sharded gradients after "
+                    f"their reads: {e}"
+                )
+            _record_grad_free_error(self.allocation_stream, error)
+
+
+def _stream_key(stream: torch.Stream) -> tuple[int, int, int]:
+    # A device stream type does not compare equal to a generic torch.Stream for
+    # the same stream, nor hash the same
+    return (stream.device_type, stream.device_index, stream.stream_id)
+
+
+def _is_capturing(stream: torch.Stream) -> bool:
+    # A backend stream type without is_capturing() has no graph capture
+    is_capturing = getattr(stream, "is_capturing", None)
+    return is_capturing is not None and is_capturing()
+
+
+# One guard per storage, created when FSDP allocates the buffer; each stream
+# the storage is handed to (again) adds a consumer
+_grad_free_guards: weakref.WeakKeyDictionary[torch.UntypedStorage, _GradFreeGuard] = (
+    weakref.WeakKeyDictionary()
+)
+# Errors of finalizers that could not order a free, by allocation stream
+_grad_free_errors: dict[tuple[int, int, int], str] = {}
+# Autograd runs post-backward on several threads and finalizers run on any
+# thread; reentrant since a finalizer can run while its thread holds the lock
+_guard_lock = threading.RLock()
+
+
+def _record_grad_free_error(allocation_stream: torch.Stream, error: str) -> None:
+    with _guard_lock:
+        _grad_free_errors.setdefault(_stream_key(allocation_stream), error)
+
+
+def _raise_if_grad_free_failed(device: torch.device, *streams: torch.Stream) -> None:
+    """Raises the error of a free that could not be ordered behind its reads,
+    if it was allocated on one of ``streams``, which FSDP is about to allocate
+    on."""
+    # CPU gradients are never guarded, and CPU streams have no stream ids
+    if device.type == "cpu" or not _grad_free_errors:
+        return
+    with _guard_lock:
+        errors = [
+            error
+            for stream in streams
+            if (error := _grad_free_errors.pop(_stream_key(stream), None))
+        ]
+    if errors:
+        raise RuntimeError(errors[0])
+
+
+def _note_grad_allocation(
+    buffer: torch.Tensor, allocation_stream: torch.Stream
+) -> None:
+    """Records the stream that allocated a buffer that may back sharded
+    gradients."""
+    if buffer.is_cpu:
+        return
+    storage = buffer.untyped_storage()
+    with _guard_lock:
+        if storage not in _grad_free_guards:
+            _grad_free_guards[storage] = _GradFreeGuard(allocation_stream)
+
+
+def _hand_off_grad_output(
+    buffer: torch.Tensor,
+    consumer_stream: torch.Stream,
+    allocation_stream: torch.Stream,
+) -> None:
+    record_grad_output_stream(buffer, consumer_stream)
+    _note_grad_allocation(buffer, allocation_stream)
+
+
+def _hand_over_grad(
+    grad: torch.Tensor,
+    consumer_stream: torch.Stream,
+    hook_stream: torch.Stream | None = None,
+) -> None:
+    """
+    Orders the free of the sharded gradient ``grad`` behind ``consumer_stream``.
+    FSDP notes the allocation stream of each buffer it creates. A storage
+    without a note is guarded only when ``hook_stream`` is given, i.e. a
+    post-accumulate-grad hook allocated it there; a gradient that user code
+    allocated is not FSDP's to guard.
+    """
+    if isinstance(grad, DTensor):
+        grad = grad._local_tensor
+    if grad.is_cpu:
+        return
+    storage = grad.untyped_storage()
+    with _guard_lock:
+        guard = _grad_free_guards.get(storage)
+        if guard is None:
+            if hook_stream is None:
+                return
+            guard = _grad_free_guards[storage] = _GradFreeGuard(hook_stream)
+        guard.add_consumer(storage, consumer_stream)
+
+
+def _accumulate_sharded_grad(
+    fsdp_param: FSDPParam,
+    grad: torch.Tensor,
+    consumer_stream: torch.Stream,
+    hook_stream: torch.Stream,
+) -> None:
+    """Adds ``grad`` to the sharded gradient, or sets it, runs the
+    post-accumulate-grad hooks, which run on ``hook_stream``, and hands the
+    gradient they leave over to ``consumer_stream``."""
     sharded_param = fsdp_param.sharded_param
     if sharded_param.grad is not None:
         if not isinstance(sharded_param.grad, DTensor):
@@ -1050,10 +1225,18 @@ def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
         sharded_param.grad._local_tensor += grad
     else:
         sharded_param.grad = fsdp_param.to_sharded_dtensor(grad)
+    accumulated_grad = sharded_param.grad
     for hook in (
         getattr(sharded_param, "_post_accumulate_grad_hooks", {}) or {}
     ).values():
         hook(sharded_param)
+    # A hook that consumed and freed the gradient (optimizer in backward) did so
+    # on the hook stream, so it needs no guard
+    if (sharded_grad := sharded_param.grad) is not None:
+        replaced_by_hook = sharded_grad is not accumulated_grad
+        _hand_over_grad(
+            sharded_grad, consumer_stream, hook_stream if replaced_by_hook else None
+        )
 
 
 def _cast_and_view_sharded_grads(
@@ -1061,6 +1244,7 @@ def _cast_and_view_sharded_grads(
     fsdp_params: list[FSDPParam],
     padded_sharded_numels: Sequence[int],
     consumer_stream: torch.Stream,
+    allocation_stream: torch.Stream,
 ) -> list[torch.Tensor]:
     # Inputs follow the sharded gradient dtype order cached at lazy init.
     # Each contiguous region needs at most one flat cast/allocation after
@@ -1097,7 +1281,7 @@ def _cast_and_view_sharded_grads(
             new_output = group_output.clone()
         if new_output is not group_output:
             # These sharded gradients alias the new buffer instead
-            record_grad_output_stream(new_output, consumer_stream)
+            _hand_off_grad_output(new_output, consumer_stream, allocation_stream)
         group_output = new_output
         group_offset = group_output.storage_offset()
         for fsdp_param, padded_sharded_numel in param_group:
@@ -1117,7 +1301,7 @@ def _cast_and_view_sharded_grads(
                     stride=padded_stride,
                     storage_offset=group_offset,
                 ).clone(memory_format=torch.contiguous_format)
-                record_grad_output_stream(grad, consumer_stream)
+                _hand_off_grad_output(grad, consumer_stream, allocation_stream)
             else:
                 grad = torch.as_strided(
                     group_output,

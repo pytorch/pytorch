@@ -25,7 +25,9 @@ from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
     _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
+    _hand_over_grad,
     _parameter_major_all_gather,
+    _raise_if_grad_free_failed,
     _wait_all_gather,
     AllGather,
     AllGatherResult,
@@ -335,6 +337,9 @@ class FSDPParamGroup:
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
+        # Streams this group's reductions handed the sharded gradients to since
+        # the end of the last backward
+        self._grad_consumer_streams: set[torch.Stream] = set()
         # Holds the reshard-after-forward CUDA event when resharding to a
         # different world size, which should be waited on in the next unshard;
         # also recorded after allocating and releasing a parameter-major output
@@ -695,6 +700,8 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
+        self._hand_over_grads(current_stream)
+        self._grad_consumer_streams.clear()
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
@@ -862,6 +869,14 @@ class FSDPParamGroup:
                     all_reduce_stream = self._all_reduce_hook_stream
                 else:
                     all_reduce_stream = self.comm_ctx.all_reduce_stream
+                current_stream = self.device_handle.current_stream()
+                # Before anything below allocates on these streams
+                _raise_if_grad_free_failed(
+                    self.device,
+                    current_stream,
+                    self.comm_ctx.reduce_scatter_stream,
+                    all_reduce_stream,
+                )
 
                 reduce_dtype = self._get_reduce_dtype(
                     fsdp_params_with_grad, unsharded_grads
@@ -923,6 +938,7 @@ class FSDPParamGroup:
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
+                self._grad_consumer_streams.add(current_stream)
                 self.comm_ctx.reduce_scatter_states.append(
                     ReduceScatterState(
                         reduce_scatter_input,
@@ -978,6 +994,7 @@ class FSDPParamGroup:
 
     def finalize_backward(self):
         self._post_reduce_event = None
+        self._grad_consumer_streams.clear()
         self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
@@ -1141,10 +1158,23 @@ class FSDPParamGroup:
         self._partial_reduce_output = repacked_output
         return repacked_output
 
+    def _hand_over_grads(self, stream: torch.Stream) -> None:
+        # ``stream`` waited on this group's reductions, so it may read the
+        # gradients they produced, which already wait on the streams the
+        # reductions ran on. Stream objects that compare unequal for the same
+        # stream only repeat a hand-over, which the guards deduplicate.
+        if self._grad_consumer_streams <= {stream}:
+            return
+        for fsdp_param in self.fsdp_params:
+            if fsdp_param.sharded_param.grad is not None:
+                _hand_over_grad(fsdp_param.sharded_param.grad, stream)
+
     def _wait_for_post_backward(self):
         if self._post_reduce_event is not None:
-            self.device_handle.current_stream().wait_event(self._post_reduce_event)
+            current_stream = self.device_handle.current_stream()
+            current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
+            self._hand_over_grads(current_stream)
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
