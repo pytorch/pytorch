@@ -20,7 +20,7 @@ inline float rounded_conversion_load(
     case ScalarType::Float8_e8m0fnu:
       return detail::fp8e8m0fnu_to_fp32(val_at_offs<uchar>(input, offset));
     default:
-      return metal::as_type<float>(val_at_offs<uint>(input, offset));
+      return as_type<float>(val_at_offs<uint>(input, offset));
   }
 }
 

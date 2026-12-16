@@ -107,7 +107,8 @@ using Bits = std::conditional_t<
 template <typename To, typename From>
 #ifdef __METAL__
 inline To cast_bits(From x) {
-  return ::metal::as_type<To>(x);
+  // Metal's as_type builtin must be unqualified.
+  return as_type<To>(x);
 }
 #else
 C10_HOST_DEVICE constexpr To cast_bits(const From& x) {

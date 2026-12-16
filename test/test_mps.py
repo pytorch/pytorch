@@ -16526,7 +16526,7 @@ class TestMetalFloatRounding(TestCaseMPS):
                                      constant int& mode [[buffer(3)]],
                                      uint idx [[thread_position_in_grid]]) {
                 output[idx] = torch::headeronly::detail::convert_to_format(
-                    metal::as_type<float>(input[idx]), format,
+                    as_type<float>(input[idx]), format,
                     static_cast<torch::headeronly::FloatRoundingMode>(mode));
             }
         """)
