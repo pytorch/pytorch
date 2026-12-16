@@ -20,7 +20,10 @@ from torch._dynamo.testing import (
 )
 from torch._dynamo.utils import counters
 from torch.nn import functional as F
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    TEST_CUDNN,
+)
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCUDA,
@@ -28,6 +31,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    skipIfRocm,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
@@ -2031,6 +2035,60 @@ class GraphModule(torch.nn.Module):
             opt_f(torch.randn(4))
             self.assertEqual(torch.backends.cudnn.enabled, not orig)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_cudnn_flags_ctx_manager_aot(self):
+        def read_enabled(x):
+            return x + 1 if torch.backends.cudnn.enabled else x - 1
+
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("implicit_read(Tensor x) -> Tensor")
+            lib.define("explicit_read(Tensor x) -> Tensor")
+            lib.impl("implicit_read", read_enabled, "CompositeImplicitAutograd")
+            lib.impl("explicit_read", read_enabled, "CPU")
+            torch.library.register_fake(
+                "mylib::explicit_read", torch.empty_like, lib=lib
+            )
+
+            def f(x):
+                with torch.backends.cudnn.flags(enabled=False):
+                    a = torch.ops.mylib.implicit_read(x)
+                    b = torch.ops.mylib.explicit_read(x)
+                return a, b
+
+            x = torch.zeros(4)
+            with (
+                torch.backends.cudnn.flags(enabled=True),
+                mock.patch.object(torch._dynamo.utils, "warn_once_cache", set()),
+                self.assertWarnsRegex(UserWarning, "such as convolution"),
+            ):
+                a, b = torch.compile(f, backend="aot_eager", fullgraph=True)(x)
+                self.assertTrue(torch.backends.cudnn.enabled)
+            self.assertEqual(a, x - 1)
+            self.assertEqual(b, x + 1)
+
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @skipIfRocm
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_cudnn_flags_ctx_manager_ctc_loss(self):
+        T, N, C, S = 10, 2, 5, 4
+        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
+        targets = torch.randint(1, C, (N * S,), dtype=torch.int32, device="cuda")
+        input_lengths = torch.full((N,), T, dtype=torch.int32, device="cuda")
+        target_lengths = torch.full((N,), S, dtype=torch.int32, device="cuda")
+        args = (log_probs, targets, input_lengths, target_lengths)
+
+        def f(*args):
+            with torch.backends.cudnn.flags(enabled=False):
+                return F.ctc_loss(*args)
+
+        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
+        with torch.backends.cudnn.flags(enabled=True):
+            self.assertTrue(torch._use_cudnn_ctc_loss(*args, 0))
+            out = torch.compile(f, backend=backend, fullgraph=True)(*args)
+            self.assertEqual(out, f(*args))
+        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
+        self.assertIn("aten._ctc_loss.Tensor", ops)
+        self.assertFalse(any("cudnn_ctc_loss" in op for op in ops))
 
     # test sdpa_kernel graph break with 2 arguments
     def test_sdpa_kernel_ctx_manager3(self):

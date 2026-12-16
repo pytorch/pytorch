@@ -42,6 +42,7 @@ from ..utils import (
     _get_error_on_graph_break,
     _set_error_on_graph_break,
     is_safe_constant,
+    warn_once,
 )
 from .base import VariableTracker
 from .descriptors import MethodDescriptorVariable
@@ -1694,6 +1695,12 @@ class CudnnFlagsVariable(ContextWrappingVariable):
 
     @staticmethod
     def create(target_values: list[Any], **kwargs: Any) -> "CudnnFlagsVariable":
+        warn_once(
+            "torch.backends.cudnn.flags inside torch.compile only applies to ops "
+            "that choose a cuDNN kernel while being traced. With AOT backends "
+            "(e.g. aot_eager, inductor), ops that read the flags when they run, "
+            "such as convolution, see the flags set outside the compiled region."
+        )
         return CudnnFlagsVariable(target_values=target_values, **kwargs)
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
