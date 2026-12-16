@@ -349,40 +349,49 @@ class IBVerbsTransport(Transport):
     ) -> _FutureWork:
         _validate_timeout(timeout)
         effective_timeout = self._timeout if timeout is None else timeout
-        if deadline is not None:
-            rem = deadline - time.monotonic()
+        slot_deadline = (
+            deadline if deadline is not None else time.monotonic() + effective_timeout
+        )
+        opcode = self._rdma_read_op if operation == "READ" else self._rdma_write_op
+        while True:
+            rem = max(0.0, slot_deadline - time.monotonic())
             if rem <= 0 and effective_timeout > 0:
                 raise TimeoutError("transfer timed out")
-            rem = max(0.0, rem)
-        else:
-            rem = effective_timeout
-        opcode = self._rdma_read_op if operation == "READ" else self._rdma_write_op
-        with self._locked(rem):
-            self._ensure_open()
-            if notification is not None:
-                self._check_notification(notification)
-            if deadline is not None and effective_timeout > 0:
-                if deadline - time.monotonic() <= 0:
+            with self._locked(rem):
+                self._ensure_open()
+                if notification is not None:
+                    self._check_notification(notification)
+                if effective_timeout > 0 and slot_deadline - time.monotonic() <= 0:
                     raise TimeoutError("transfer timed out")
-            view, remote, reg, peer = self._check_transfer_locked(
-                local_buffer,
-                remote_buffer,
-                mutable=mutable,
-                check_peer_health=False,
-            )
-            if view.size() == 0:
-                return _completed_work()
-            sge = reg.mr.sge(view._length, view._offset)
-            rkey = remote.rkey
-            cuda_device = reg.device_index if operation == "READ" else None
-            work_timeout = (
-                max(0.0, deadline - time.monotonic())
-                if deadline is not None
-                else effective_timeout
-            )
-            transfer = self._progress.register_transfer(
-                peer, reg, view, cuda_device=cuda_device, timeout=work_timeout
-            )
+                view, remote, reg, peer = self._check_transfer_locked(
+                    local_buffer,
+                    remote_buffer,
+                    mutable=mutable,
+                    check_peer_health=False,
+                )
+                if view.size() == 0:
+                    return _completed_work()
+                sge = reg.mr.sge(view._length, view._offset)
+                rkey = remote.rkey
+                cuda_device = reg.device_index if operation == "READ" else None
+                work_timeout = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else effective_timeout
+                )
+                transfer = self._progress.register_transfer(
+                    peer,
+                    reg,
+                    view,
+                    queue_depth=self._caps.queue_depth,
+                    cuda_device=cuda_device,
+                    timeout=work_timeout,
+                )
+                if transfer is None:
+                    peer.check_healthy()
+            if transfer is not None:
+                break
+            self._progress.wait_for_slot(peer, self._caps.queue_depth, slot_deadline)
         try:
             wr = self._ib.SendWR(
                 wr_id=transfer.wr_id,
@@ -527,6 +536,7 @@ class IBVerbsTransport(Transport):
 
     def _begin_close(self, timeout: float) -> list[_FutureWork]:
         self._closing = True
+        self._progress.begin_close()
         with self._locked(timeout):
             self._conn.begin_close()
             return self._progress.pending_works()
