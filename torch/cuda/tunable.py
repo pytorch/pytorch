@@ -116,6 +116,14 @@ set_cublaslt_requested_algo_count() or
 PYTORCH_TUNABLEOP_CUBLASLT_REQUESTED_ALGO_COUNT, which defaults to 8. If this
 count is 1, only the top cuBLASLt heuristic candidate is available.
 
+A tuned cuBLASLt solution is only used if the current reduced-precision and
+split-K reduction settings
+(``torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`` and
+``torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction``) allow
+its reduction scheme. Otherwise TunableOp warns once and falls back to the
+untuned implementation. To use tuned solutions under stricter settings, tune
+under those settings.
+
 Offline Tuning
 ==============
 
@@ -179,7 +187,10 @@ Tuning Context
 The behavior of TunableOp is currently manipulated through environment
 variables, the C++ interface of at::cuda::tunable::getTuningContext(), or the
 torch.cuda.tunable python interfaces. The environment variables take precedence
-over any setting you manipulate using the C++ or Python APIs.
+over any setting you manipulate using the C++ or Python APIs. In a process that
+uses managed TunableOp (see :func:`is_managed`), the settings that enable
+TunableOp, tuning, recording or a results file no longer apply: each call's
+binding decides whether TunableOp results are used.
 
 Environment Variable Interface
 ------------------------------
@@ -210,6 +221,7 @@ _DYN_BATCH_BIT = 1 << 3
 __all__ = [
     "enable",
     "is_enabled",
+    "is_managed",
     "tuning_enable",
     "tuning_is_enabled",
     "record_untuned_enable",
@@ -244,6 +256,25 @@ def enable(val: bool = True) -> None:
 def is_enabled() -> bool:
     r"""Returns whether the TunableOp feature is enabled."""
     return torch._C._cuda_tunableop_is_enabled()  # type: ignore[attr-defined]
+
+
+def is_managed() -> bool:
+    r"""Returns whether this process uses managed TunableOp.
+
+    .. warning::
+        Managed mode is experimental and may change without notice.
+
+    Managed mode is turned on from C++ by a serving process with
+    ``at::InitializeManagedTunableOp()`` and cannot be turned off. Once it is
+    on, each call's binding decides whether TunableOp results are used, and
+    :func:`is_enabled` reports the current thread's binding. The setters that
+    enable TunableOp, tuning, recording, wildcard fallback or a results file,
+    and the ``PYTORCH_TUNABLEOP_*`` environment variables with the same
+    effect, no longer apply to any call. :func:`read_file` still loads rows
+    into the process-wide table, which managed calls never read. Logging and
+    the variables that select rocBLAS or hipBLASLt candidates still apply.
+    """
+    return torch._C._cuda_tunableop_is_managed()  # type: ignore[attr-defined]
 
 
 def tuning_enable(val: bool = True) -> None:
@@ -288,6 +319,66 @@ def wildcard_fallback_enable(val: bool = True) -> None:
 def wildcard_fallback_is_enabled() -> bool:
     r"""Returns whether wildcard fallback is enabled for TunableOp dispatch."""
     return torch._C._cuda_tunableop_wildcard_fallback_is_enabled()  # type: ignore[attr-defined]
+
+
+# The four helpers below drive the compile-time two-phase flow and are private:
+# the setters are called only by Inductor orchestration, and these Python
+# queries only by tests. The value they carry is read back on the C++ side
+# through TuningContext::IsNearestMatchEnabled/IsRecordBorrowedEnabled, not
+# through these. They are deliberately absent from __all__ and from
+# docs/source/cuda.tunable.md -- promoting them would commit us to a supported
+# contract for what is an internal compile-time mechanism.
+def _nearest_match_enable(val: bool = True) -> None:
+    r"""Allow a compile-time reuse pass to borrow a tuned solution.
+
+    Setting it records an intent in the tuning context, and dispatch acts on
+    it: with tuning disabled, a shape with no exact match borrows from a
+    neighbour, benchmarks the borrow against the default and records the
+    verdict. Leave it off outside a reuse pass -- while it is on, every such
+    miss costs a nearest-match scan and a benchmark.
+
+    Borrowing means reusing the solution tuned for a shape identical except in
+    one free dimension (M, N or batch count), rounded up. A borrow is a guess
+    and is expected to be benchmarked before it is trusted.
+
+    Borrowing requires recording: it is off whenever _record_borrowed_enable
+    is, since a borrow nothing records leaves runtime on the default kernel
+    while the pass measured the donor. So this setter does not round-trip --
+    _nearest_match_is_enabled() still reads False after setting it while
+    recording is off. Either PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED=0 or
+    PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 forces this off for the process.
+    """
+    torch._C._cuda_tunableop_nearest_match_enable(val)  # type: ignore[attr-defined]
+
+
+def _nearest_match_is_enabled() -> bool:
+    r"""Whether a reuse pass may borrow: the setting, both env kill switches,
+    and the record-borrowed gate, since borrowing requires recording.
+    """
+    return torch._C._cuda_tunableop_nearest_match_is_enabled()  # type: ignore[attr-defined]
+
+
+def _record_borrowed_enable(val: bool = True) -> None:
+    r"""Let a compile-time reuse pass borrow a solution and keep the verdict.
+
+    Companion to _nearest_match_enable, and the master switch of the two: with
+    it off nothing is borrowed at all, because _nearest_match_is_enabled()
+    reads it. It also suppresses the untuned record for a shape a borrow is
+    about to cover. What it does not do is gate the write: a borrow that gets
+    validated is always persisted, because a reuse pass runs with tuning off
+    and the ordinary write path would otherwise skip it.
+
+    Setting PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 forces this off for the
+    process and cannot be overridden here.
+    """
+    torch._C._cuda_tunableop_record_borrowed_enable(val)  # type: ignore[attr-defined]
+
+
+def _record_borrowed_is_enabled() -> bool:
+    r"""Returns the reuse pass's recording setting, with the env kill switch
+    applied. Gates borrowing as well -- see _nearest_match_is_enabled.
+    """
+    return torch._C._cuda_tunableop_record_borrowed_is_enabled()  # type: ignore[attr-defined]
 
 
 def set_max_tuning_duration(duration: int) -> None:
@@ -1038,8 +1129,42 @@ def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
         X, matA = _create_matrices(
             m, n, k, lda, ldb, ldc, transA, transB, dtype, deviceid, subMatrix=subMatrix
         )
-        matA = matA.t()
-        torch.nn.functional.linear(X, matA, bias)
+        # A key carries a labelled "_act_<name>" token when _addmm_activation set
+        # an epilogue, and a trailing "_bias_None" when the call reached the Lt
+        # path without a 1-D bias; on CUDA either can appear without the other.
+        # Replay has to reproduce both or it tunes a different key and leaves
+        # the recorded one unfilled. The "act" label is what says an epilogue is
+        # there at all.
+        tokens = untuned_gemm_temp
+        no_bias = tokens[-2:] == ["bias", "None"]
+        if no_bias:
+            tokens = tokens[:-2]
+        epilogue = tokens[-1] if len(tokens) > 1 and tokens[-2] == "act" else None
+        if epilogue not in (None, "RELU", "GELU"):
+            warnings.warn(
+                f"error: unknown epilogue {epilogue}. "
+                + f"Skipped tuning for: {untuned_gemm[1]}",
+                stacklevel=2,
+            )
+            return
+
+        if no_bias:
+            # Every self that reaches this path without being 1-D leaves the
+            # bias null, and for one epilogue they share a key. On CUDA a
+            # contiguous (1, n) is the shape to replay with because it gets
+            # there with or without an epilogue, while any other 2-D self
+            # needs one. ROCm never records such a key.
+            addmm_self = torch.rand(1, n, dtype=dtype, device=deviceid)
+        else:
+            addmm_self = bias
+
+        if epilogue is not None:
+            torch._addmm_activation(addmm_self, X, matA, use_gelu=(epilogue == "GELU"))
+        elif no_bias:
+            torch.addmm(addmm_self, X, matA)
+        else:
+            matA = matA.t()
+            torch.nn.functional.linear(X, matA, bias)
     else:
         warnings.warn(f"error: unknown op {op_sig}", stacklevel=2)
 

@@ -403,6 +403,10 @@ PYTORCH_RELEASES_CODE_CC: dict[str, dict[str, set[int]]] = {
         "x86_64": {75, 80, 86, 90, 100, 120},
         "aarch64": {80, 90, 100, 110, 120},
     },
+    "13.5": {
+        "x86_64": {75, 80, 86, 90, 100, 120},
+        "aarch64": {80, 90, 100, 110, 120},
+    },
 }
 
 
@@ -1356,7 +1360,7 @@ def get_gencode_flags() -> str:
     arch_list_ = [arch.split("_") for arch in arch_list]
     return " ".join(
         [
-            f"-gencode compute=compute_{arch},code={kind}_{arch}"
+            f"-gencode arch=compute_{arch},code={kind}_{arch}"
             for (kind, arch) in arch_list_
         ]
     )
@@ -1364,7 +1368,8 @@ def get_gencode_flags() -> str:
 
 def current_device() -> int:
     r"""Return the index of a currently selected device."""
-    _lazy_init()
+    if not _initialized or _is_in_bad_fork():
+        _lazy_init()
     return torch._C._cuda_getDevice()
 
 
@@ -2278,6 +2283,7 @@ __all__ = [
     "MemPool",
     "LocalizedAllocator",
     "use_mem_pool",
+    "HostMemPool",
     "temperature",
     "power_draw",
     "clock_rate",

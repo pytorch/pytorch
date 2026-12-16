@@ -97,6 +97,7 @@ exclude_patterns = [
     'c10/util/strong_type.h',
     '**/fb/**',
     'torch/csrc/inductor/aoti_torch/generated/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
     'torch/csrc/utils/pythoncapi_compat.h',
     'aten/src/ATen/dlpack.h',
@@ -210,7 +211,7 @@ exclude_patterns = [
     'c10/xpu/XPUMacros.h',
     'c10/benchmark/intrusive_ptr_benchmark.cpp',
     'c10/cuda/CUDAAlgorithm.h',
-    'c10/util/complex_math.h',
+    'torch/headeronly/util/complex_math.h',
     'torch/headeronly/util/complex_utils.h',
     'torch/headeronly/cuda/Atomic.h',
     'torch/headeronly/cuda/KernelUtils.h',
@@ -225,12 +226,12 @@ exclude_patterns = [
     'c10/test/**/*.cpp',
     'third_party/**/*',
     'torch/csrc/profiler/kineto/benchmarks/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/profiler/kineto/libkineto/test/**',
     # Need ROCm/XPU SDK headers, which the lint image doesn't have
     'torch/csrc/profiler/kineto/libkineto/src/Roc*',
     'torch/csrc/profiler/kineto/libkineto/src/plugin/xpupti/**',
     'torch/csrc/distributed/**/*.cu',
-    'torch/csrc/distributed/c10d/WinSockUtils.hpp',
     'torch/csrc/distributed/c10d/quantization/quantization_gpu.h',
     'torch/csrc/dynamo/eval_frame.h',
     'torch/csrc/inductor/aoti_torch/c/shim.h',
@@ -283,6 +284,8 @@ exclude_patterns = [
     'torch/headeronly/util/irange.h',
     'torch/headeronly/util/MathConstants.h',
     'torch/headeronly/util/overflows.h',
+    'torch/headeronly/native/cpu/zmath.h',
+    'torch/headeronly/native/Math.h',
 ]
 init_command = [
     'python3',
@@ -312,6 +315,7 @@ include_patterns = [
     'c10/util/BFloat16.h',
     'c10/util/BFloat16-inl.h',
     'c10/util/BFloat16-math.h',
+    'c10/util/FloatRounding.h',
     'c10/util/Half.h',
     'c10/util/Half-inl.h',
     'c10/util/TypeSafeSignMath.h',
@@ -328,6 +332,7 @@ include_patterns = [
     'torch/headeronly/macros/Macros.h',
     'torch/headeronly/util/BFloat16.h',
     'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/FloatRounding.h',
     'torch/headeronly/util/Half.h',
     'torch/headeronly/util/TypeSafeSignMath.h',
     'torch/headeronly/util/bit_cast.h',
@@ -730,6 +735,30 @@ command = [
 ]
 
 [[linter]]
+code = 'LAMBDA_GUARD'
+include_patterns = ['torch/**/*.py']
+exclude_patterns = [
+    '**/fb/**',
+    'torch/testing/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=\b(add_lambda_guard|add_lambda_guard_no_args|add_epilogue_lambda_guard|LAMBDA_GUARD)\(',
+    '--line-allowlist-pattern=noqa: LAMBDA_GUARD',
+    '--linter-name=LAMBDA_GUARD',
+    '--error-name=new lambda guard',
+    """--error-description=\
+        Lambda guards call into Python on every guard evaluation, which is \
+        far slower than a C++ leaf guard. Add a C++ leaf guard in \
+        torch/csrc/dynamo/guards.cpp instead. If a lambda guard is truly \
+        unavoidable, add a `# noqa: LAMBDA_GUARD` comment to the line.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'ISINSTANCE_FAKE_TENSOR'
 include_patterns = ['torch/**/*.py']
 exclude_patterns = [
@@ -744,11 +773,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
@@ -1085,8 +1115,10 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
+    '.github/label_to_label.yml',
+    'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
 ]
 command = [
@@ -1276,6 +1308,23 @@ command = [
     '3.11',
     '--script',
     'tools/linter/adapters/workflow_consistency_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'WORKFLOWDUP'
+include_patterns = [
+    '.github/workflows/*.yml',
+    '.github/workflows/*.yaml',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/workflow_duplicate_jobs_linter.py',
     '--',
     '@{{PATHSFILE}}'
 ]
