@@ -301,6 +301,9 @@ void initTensorIteratorBindings(PyObject* module) {
                 "TensorIterator data_offset requires storage or a meta iterator");
             const auto base =
                 reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
+            TORCH_CHECK(
+                it.data_ptr(i) != nullptr || (it.numel() == 0 && base == 0),
+                "TensorIterator data_offset requires an initialized data pointer");
             return static_cast<int64_t>(
                        reinterpret_cast<uintptr_t>(it.data_ptr(i)) - base) /
                 it.element_size(i);
