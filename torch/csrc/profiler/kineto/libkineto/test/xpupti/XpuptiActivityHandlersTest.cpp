@@ -145,6 +145,25 @@ TEST_F(XpuptiActivityHandlersTest, SessionMetadataIncludesPtiVersion) {
   EXPECT_FALSE(metadata.at("xpupti_version").empty());
 }
 
+TEST_F(XpuptiActivityHandlersTest, OverheadLaneNameMatchesTracedTypes) {
+  const std::vector<
+      std::pair<std::set<ActivityType>, std::optional<std::string>>>
+      cases = {
+          {{ActivityType::OVERHEAD, ActivityType::XPU_SYNC},
+           "XPU Overhead & Sync"},
+          {{ActivityType::OVERHEAD}, "XPU Overhead"},
+          {{ActivityType::XPU_SYNC}, "XPU Sync"},
+          {{ActivityType::CONCURRENT_KERNEL}, std::nullopt},
+      };
+  Config config;
+  for (const auto& [activity_types, expected] : cases) {
+    KN::XpuptiActivityProfilerSession session(
+        mockApi_, "__test_profiler__", config, activity_types);
+    EXPECT_EQ(session.getOverheadLaneName(), expected)
+        << expected.value_or("<none>");
+  }
+}
+
 // --- Communication Activity Tests ---
 
 TEST_F(XpuptiActivityHandlersTest, CommunicationActivityHasXcclPrefix) {
