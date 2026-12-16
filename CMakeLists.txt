@@ -383,7 +383,7 @@ cmake_dependent_option(USE_ROCM_CK_GEMM "Use ROCm Composable Kernel for GEMMs" O
 # cmake/public/utils.cmake) and the runtime support check / dispatch, which read
 # it through the generated ATen/ROCmCKGEMMConfig.h. Add a WMMA arch (e.g.
 # gfx1200) here to opt it back in without patching source.
-set(TORCH_CK_GEMM_ARCH_LIST "gfx90a;gfx942;gfx950" CACHE STRING
+set(TORCH_CK_GEMM_ARCH_LIST "gfx90a;gfx942;gfx950;gfx1250;gfx1250-strict" CACHE STRING
     "Semicolon-separated GPU archs Composable Kernel GEMM is built and enabled for")
 cmake_dependent_option(USE_ROCM_CK_SDPA "Use ROCm Composable Kernel for SDPA" ON "USE_ROCM;NOT WIN32" OFF)
 # Off by default because enabling gfx11/gfx12 adds CK SDPA code generation and
