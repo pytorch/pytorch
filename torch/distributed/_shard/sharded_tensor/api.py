@@ -427,6 +427,8 @@ class ShardedTensor(ShardedTensorBase):
                 stacklevel=2,
             )
 
+                if dtype is None:
+                    dtype = self.metadata().tensor_properties.dtype
         rank = dist.get_rank(self._process_group)
         full_size = self.metadata().size
         _validate_output_tensor_for_gather(rank, dst, full_size, out)
