@@ -1264,9 +1264,14 @@ class TestOptimRenewed(TestCase):
                     nintermediates = 3
 
             elif optim_cls.__name__ == "Muon":
-                # Muon orthogonalizes the updates of same-shape params in batches, so
-                # a normalized batch, its previous and next iterates and two batched
-                # Gram matrices are alive at once
+                # The foreach step peaks during the Newton-Schulz iterations on the batch
+                # of the 10 (16, 8) params. Alive then, in bf16: the normalized batch and
+                # the previous and next iterates (3 x 2560 B), and the batched Gram matrix
+                # and its update (2 x 1280 B, rounded up to 1536 B blocks by the caching
+                # allocator), and the norms of the last chunk (20 B, in a 512 B block), so
+                # 11264 B. The for-loop step peaks with six 512 B blocks alive (the fp32
+                # update, and five bf16 tensors of one param), so 3072 B. The difference,
+                # 8192 B, is 1.6 intermediates of 5120 B.
                 nintermediates = 2
 
             # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
