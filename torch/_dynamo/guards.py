@@ -150,6 +150,7 @@ from torch.fx.experimental.symbolic_shapes import (
     _CppShapeGuardsHelper,
     _get_placeholder_expr,
     _ShapeGuardsHelper,
+    ConstraintViolationError,
     EqualityConstraint,
     has_free_unbacked_symbols,
     is_symbolic,
@@ -916,6 +917,8 @@ class GuardBuilder(GuardBuilderBase):
         # shape env guards get run after tensor match guards (since the
         # tensor match guards make sure we actually have tensors)
         self.shape_env_code: list[GuardCodeList] = []
+        # All shape guards, if any input is unbacked. Otherwise empty.
+        self.unbacked_shape_guards: list[str] = []
 
         # Collect the guard managers and debug info to insert no tensor aliasing
         # guards.
@@ -3249,6 +3252,9 @@ class GuardBuilder(GuardBuilderBase):
                     ("python", "verbose_python")
                 )
 
+            if output_graph.shape_env.unbacked_inputs:
+                self.unbacked_shape_guards = verbose_code_parts.exprs
+
             # When exporting, we may work with the shape constraints some more in
             # postprocessing, so don't freeze yet
             if not output_graph.export:
@@ -5163,6 +5169,13 @@ class CheckFunctionManager:
                     CompileContext.current_compile_id(),
                     backend=None,  # no need to set this because we are trying to find the offending guard entry
                 )
+                # Tracing does not look at the size of an unbacked input, so this is
+                # the first time that the constraints on it are checked.
+                failed = self.guard_manager.check_verbose(output_graph.local_scope)
+                if set(failed.verbose_code_parts) & set(builder.unbacked_shape_guards):
+                    raise ConstraintViolationError(
+                        f"Input violates a constraint on its dynamic shapes: {reasons}"
+                    )
                 raise AssertionError(
                     "Guard failed on the same frame it was created. This is a bug - please create an issue."
                     f"Guard fail reason: {reasons}"

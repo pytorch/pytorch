@@ -6762,7 +6762,7 @@ class ShapeEnv:
                                 res = f"{res}  # {sloc}"
                             else:
                                 res = f"{res}  # (unknown var {s0}, please file a bug)"
-                        else:
+                        elif not has_free_unbacked_symbols(expr):
                             res = f"{res}  # (unknown source {srcname}, please file a bug)"
                     exprs.append(res)
 

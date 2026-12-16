@@ -31,6 +31,7 @@ from torch.fx.experimental.symbolic_shapes import (
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
+    ConstraintViolationError,
     DimConstraints,
     DimDynamic,
     expect_true,
@@ -6645,8 +6646,8 @@ def forward(self, arg0_1: "i64[1][1]cpu", arg1_1: "Sym(u1)", arg2_1: "i64[u1][1]
         torch._dynamo.decorators.mark_unbacked(x2, 0, shape_id="batch")
         torch._dynamo.decorators.mark_unbacked(y2, 0, shape_id="batch")
 
-        # Should raise an AssertionError during guard building because batch sizes don't match
-        with self.assertRaises(AssertionError):
+        # Rejected during guard building because batch sizes don't match
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled_func(x2, y2)
 
     @skipIfTorchDynamo("mark_unbacked is not traceable")

@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import itertools
+from unittest import mock
 
 import torch
 import torch._dynamo
@@ -20,10 +21,15 @@ from torch.fx.experimental.dynamic_spec import (
     TensorSpec,
 )
 from torch.fx.experimental.symbolic_shapes import (
+    ConstraintViolationError,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def _reset_uid_counter():
@@ -984,7 +990,7 @@ class TestDerivedDimSpec(TestCase):
 
         # Violation: 7 != 2 * 4 → guard fails
         torch._dynamo.reset()
-        with self.assertRaisesRegex(AssertionError, "Guard fail"):
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled(torch.randn(4, 3), torch.randn(7, 5))
 
         # Sanity: WITHOUT the derived spec the same conditional DDEs.
@@ -1034,7 +1040,7 @@ class TestDerivedDimSpec(TestCase):
 
         # Violation: 99 != 3 * 4 + 1
         torch._dynamo.reset()
-        with self.assertRaisesRegex(AssertionError, "Guard fail"):
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled(torch.randn(3, 2), torch.randn(4, 2), torch.randn(99, 2))
 
         # Sanity: WITHOUT the derived spec the same conditional DDEs.
@@ -1106,7 +1112,7 @@ class TestDerivedDimSpec(TestCase):
 
         # Violation: n = 7 != 2 * 4
         torch._dynamo.reset()
-        with self.assertRaisesRegex(AssertionError, "Guard fail"):
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled(torch.randn(4, 3), 7)
 
         # Sanity: WITHOUT the derived spec the same conditional DDEs.
@@ -1186,7 +1192,7 @@ class TestDerivedDimSpec(TestCase):
 
         # Violation: 99 != 3 * 4
         torch._dynamo.reset()
-        with self.assertRaisesRegex(AssertionError, "Guard fail"):
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled(torch.randn(99, 2), torch.randn(3, 2), torch.randn(4, 2))
 
         # Sanity: WITHOUT the derived spec the same conditional DDEs.
@@ -1382,6 +1388,68 @@ class TestAssumptionsSpec(TestCase):
             ShapesSpec(assumptions=[True])
         with self.assertRaisesRegex(TypeError, r"expected SymBool"):
             ShapesSpec(assumptions=[1])
+
+
+@instantiate_parametrized_tests
+class TestInputOutsideSpec(TestCase):
+    """An input that breaks a constraint is a user error, not a Dynamo bug."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def _check(self, fn, spec, good, bad, reason):
+        msg = f"violates a constraint on its dynamic shapes.*{reason}"
+        compiled = torch.compile(fn, backend="eager", dynamic_shapes=spec)
+        compiled(*good)
+        with self.assertRaisesRegex(ConstraintViolationError, msg) as cm:
+            compiled(*bad)
+        self.assertNotIn("file a bug", str(cm.exception))
+        compiled(*good)
+
+    @parametrize("cpp_guards", (False, True))
+    def test_tensor_range(self, cpp_guards):
+        spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), STATIC])}
+        good, bad = (torch.randn(4, 3),), (torch.randn(10, 3),)
+        reason = r"2 <= x.size\(\)\[0\] <= 8"
+        with torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards):
+            self._check(lambda x: x + 1, spec, good, bad, reason)
+
+    def test_int_range(self):
+        spec = {"n": IntVar("n", min=2, max=8)}
+        x = torch.randn(3)
+        self._check(lambda x, n: x * n, spec, (x, 4), (x, 10), "2 <= n <= 8")
+
+    def test_shared_var(self):
+        batch = ShapeVar("batch")
+        spec = {"x": TensorSpec([batch, STATIC]), "y": TensorSpec([batch, STATIC])}
+        x, y = torch.randn(4, 3), torch.randn(6, 3)
+        reason = r"y.size\(\)\[0\] == x.size\(\)\[0\]"
+        self._check(lambda x, y: x.sum(0) + y.sum(0), spec, (x, x), (x, y), reason)
+
+    def test_mark_unbacked(self):
+        x = torch.randn(10, 3)
+        torch._dynamo.decorators.mark_unbacked(x, 0, min=2, max=8)
+        msg = r"violates a constraint on its dynamic shapes.*2 <= x.size\(\)\[0\] <= 8"
+        compiled = torch.compile(lambda x: x + 1, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(ConstraintViolationError, msg):
+            compiled(x)
+        with self.assertRaisesRegex(ConstraintViolationError, msg):
+            compiled.aot_compile(((x,), {}))
+
+    def test_other_guard_failure_is_still_a_bug(self):
+        manager = torch._dynamo.guards.CheckFunctionManager
+        compile_check_fn = manager.compile_check_fn
+
+        def add_failing_guard(self, *args):
+            compile_check_fn(self, *args)
+            root = self.guard_manager.root
+            root.add_lambda_guard(lambda _: False, ["not a shape guard"], None)
+
+        spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), STATIC])}
+        compiled = torch.compile(lambda x: x + 1, backend="eager", dynamic_shapes=spec)
+        msg = "Guard failed on the same frame"
+        with mock.patch.object(manager, "compile_check_fn", add_failing_guard):
+            with self.assertRaisesRegex(AssertionError, msg):
+                compiled(torch.randn(4, 3))
 
 
 class TestObjectSpec(TestCase):
