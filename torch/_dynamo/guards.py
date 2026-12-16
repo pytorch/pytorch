@@ -1971,7 +1971,7 @@ class GuardBuilder(GuardBuilderBase):
             return
 
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             functools.partial(_native_subscript_matches, metadata=(slot, absent_key)),
             get_verbose_code_parts(code, guard),
             guard.user_stack,
