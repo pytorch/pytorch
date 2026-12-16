@@ -1055,7 +1055,6 @@
   - Nicoshev
   - njriasan
   - nullplay
-  - pdesupinski
   - pianpwk
   - sanketpurandare
   - sanrise
@@ -1064,6 +1063,7 @@
   - SherlockNoMad
   - slayton58
   - soulitzer
+  - thomasywang
   - tianyu-l
   - tushar00jain
   - vkuzo
@@ -1073,6 +1073,7 @@
   - ydwu4
   - yushangdi
   - zoranzhao
+  - zytyz
   mandatory_checks_name:
   - EasyCLA
   - Lint
