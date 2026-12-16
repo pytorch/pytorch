@@ -123,9 +123,8 @@ def _require_cuda_bindings() -> None:
 
 # ---------------------------------------------------------------------------
 # Opt-in capture-end hook (rewrite_small_memsets): replace small memset nodes
-# in a captured cudaGraph_t with the compiled graph_fill_kernel from
-# ATen/cuda/CUDAGraph.cu, resolved once per device via cudaGetFuncBySymbol
-# (no side-capture stream or temporary tensor aliases).
+# in a captured cudaGraph_t with graph_fill_kernel from ATen/cuda/CUDAGraph.cu,
+# resolved once per device via cudaGetFuncBySymbol.
 # ---------------------------------------------------------------------------
 _graph_fill_kernel_cache: dict[int, int] = {}
 _graph_fill_kernel_lock = threading.Lock()
