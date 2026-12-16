@@ -4268,8 +4268,8 @@ def rebenchmark_near_ties(
     timings: dict[ChoiceCaller, float],
 ) -> dict[ChoiceCaller, float]:
     """Re-benchmark ``prefer_extern_choice``'s comparison (best extern vs best
-    other) when it is within ``V.choices.extern_choice_preference``, keeping each
-    one's min."""
+    other) when it is within a ``V.choices.extern_choice_preference`` factor of
+    that rule's decision boundary, keeping each one's min over all its samples."""
     reps = config.max_autotune_near_tie_rebenchmark_reps
     pref = V.choices.extern_choice_preference(timings)
     if reps <= 0 or not pref > 1.0:
@@ -4281,17 +4281,16 @@ def rebenchmark_near_ties(
     other = next((c for c in finite if not isinstance(c, ExternKernelCaller)), None)
     if extern is None or other is None:
         return timings
-    fast, slow = sorted((extern, other), key=timings.__getitem__)
-    if timings[slow] > timings[fast] * pref:
+    # the pick flips at extern / other == pref; below 1 the extern wins regardless
+    e, o = timings[extern], timings[other]
+    if e < o or e > o * pref * pref:
         return timings
-    best = {extern: math.inf, other: math.inf}
+    best = {extern: timings[extern], other: timings[other]}
     for rep in range(reps):
         pair = [extern, other] if rep % 2 == 0 else [other, extern]
         for choice, timing in benchmark_fn(pair).items():
             if choice in best:
                 best[choice] = min(best[choice], timing)
-    if not all(math.isfinite(t) for t in best.values()):
-        return timings
     log.debug(
         "Near tie %s %.4f / %s %.4f ms re-benchmarked to %.4f / %.4f ms",
         extern.name,

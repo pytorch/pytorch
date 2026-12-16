@@ -972,7 +972,7 @@ class TestBenchmarker(TestCase):
     not torch.cuda.is_available() or torch.version.hip is not None, "requires CUDA"
 )
 class TestBenchmarkPreStartSleep(TestCase):
-    def _trace(self, sleep_us):
+    def _trace(self, sleep_us, max_autotune_gemm=True):
         events = []
         real_sleep = torch.cuda._sleep
         x = torch.randn(256, 256, device="cuda")
@@ -987,6 +987,8 @@ class TestBenchmarkPreStartSleep(TestCase):
 
         with (
             patch("torch._inductor.config.benchmark_pre_start_sleep_us", sleep_us),
+            patch("torch._inductor.config.max_autotune", False),
+            patch("torch._inductor.config.max_autotune_gemm", max_autotune_gemm),
             patch.object(torch.cuda, "_sleep", sleep),
         ):
             InductorBenchmarker().benchmark_gpu(
@@ -1008,6 +1010,10 @@ class TestBenchmarkPreStartSleep(TestCase):
 
     def test_zero_disables_sleep(self):
         events = self._trace(0.0)
+        self.assertEqual(events, ["call"] * (1 + 3 + 4))
+
+    def test_no_sleep_without_max_autotune(self):
+        events = self._trace(50.0, max_autotune_gemm=False)
         self.assertEqual(events, ["call"] * (1 + 3 + 4))
 
 
@@ -1048,14 +1054,24 @@ class TestNearTieRebenchmark(TestCase):
         timings = {t1: 1.00, t2: 1.01, mm: 1.04}
         out, calls = self._run(timings, {"t1": 1.10, "mm": 0.99})
         self.assertEqual(calls, [["mm", "t1"], ["t1", "mm"], ["mm", "t1"]])
-        self.assertEqual(out, {t1: 1.10, t2: 1.01, mm: 0.99})
+        # each keeps its min over the original and re-benchmarked samples
+        self.assertEqual(out, {t1: 1.00, t2: 1.01, mm: 0.99})
+
+    def test_rebenchmark_just_past_decision_boundary(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        # 1.06 is just past the 1.05 preference, where the template would win
+        timings = {t1: 1.00, mm: 1.06}
+        out, calls = self._run(timings, {"t1": 1.01, "mm": 1.02})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(out, {t1: 1.00, mm: 1.02})
 
     def test_no_rebenchmark_outside_band(self):
         t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
-        timings = {t1: 1.00, mm: 1.10}
-        out, calls = self._run(timings, {"t1": 0.5, "mm": 0.5})
-        self.assertEqual(calls, [])
-        self.assertIs(out, timings)
+        for mm_timing in (1.20, 0.98):
+            timings = {t1: 1.00, mm: mm_timing}
+            out, calls = self._run(timings, {"t1": 0.5, "mm": 0.5})
+            self.assertEqual(calls, [])
+            self.assertIs(out, timings)
 
     def test_no_rebenchmark_without_extern(self):
         t1, t2 = _fake_choice("t1"), _fake_choice("t2")
@@ -1072,11 +1088,11 @@ class TestNearTieRebenchmark(TestCase):
             self.assertEqual(calls, [])
             self.assertIs(out, timings)
 
-    def test_failed_rebenchmark_keeps_timings(self):
+    def test_failed_rebenchmark_keeps_original_sample(self):
         t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
         timings = {t1: 1.00, mm: 1.01}
         out, _ = self._run(timings, {"t1": float("inf"), "mm": 0.9})
-        self.assertIs(out, timings)
+        self.assertEqual(out, {t1: 1.00, mm: 0.9})
 
     def test_autotune_benchmark_rebenchmarks_except_collectives(self):
         from torch._inductor.select_algorithm import AlgorithmSelectorCache

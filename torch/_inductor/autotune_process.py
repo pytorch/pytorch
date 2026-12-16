@@ -757,6 +757,7 @@ class BenchmarkRequest:
         # process-global Inductor config does not match the graph compiler.
         # Snapshot the effective policy so every candidate uses the same mode.
         self.config_max_autotune = config.max_autotune
+        self.config_max_autotune_gemm = config.max_autotune_gemm
         if benchmark_device_type is None:
             benchmark_device_type = next(
                 (
@@ -784,6 +785,7 @@ class BenchmarkRequest:
         """Restore the parent process's benchmark policy around this request."""
         with config.patch(
             max_autotune=self.config_max_autotune,
+            max_autotune_gemm=self.config_max_autotune_gemm,
             autotune_cudagraph_benchmarking=self.config_cudagraph_benchmarking,
             benchmark_pre_start_sleep_us=self.config_pre_start_sleep_us,
         ):

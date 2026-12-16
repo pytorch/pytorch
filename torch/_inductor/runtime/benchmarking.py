@@ -803,6 +803,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         sleep_us = inductor_config.benchmark_pre_start_sleep_us
         if (
             sleep_us <= 0
+            or not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
             or device_type != "cuda"
             or torch.version.hip is not None
             or not torch.cuda.is_available()

@@ -227,6 +227,22 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             self.assertFalse(config.max_autotune)
             self.assertFalse(config.autotune_cudagraph_benchmarking)
 
+    def test_benchmark_request_restores_pre_start_sleep_policy(self):
+        import pickle
+
+        tensor_meta = self._tensor_meta(GPU_TYPE)
+        with config.patch(
+            max_autotune=False, max_autotune_gemm=True, benchmark_pre_start_sleep_us=50
+        ):
+            request = BenchmarkRequest("kernel", [tensor_meta], tensor_meta, ())
+        request = pickle.loads(pickle.dumps(request))
+
+        with config.patch(max_autotune_gemm=False, benchmark_pre_start_sleep_us=0):
+            with request.apply_benchmark_config():
+                self.assertTrue(config.max_autotune_gemm)
+                self.assertEqual(config.benchmark_pre_start_sleep_us, 50)
+            self.assertFalse(config.max_autotune_gemm)
+
     def test_benchmark_request_finds_gpu_after_cpu_auxiliary_input(self):
         cpu_meta = self._tensor_meta("cpu")
         gpu_meta = self._tensor_meta(GPU_TYPE)

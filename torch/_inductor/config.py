@@ -698,8 +698,9 @@ autotune_cudagraph_benchmarking_iters: int = int(
 )
 
 # Device-side sleep (us) InductorBenchmarker enqueues on CUDA between each L2 flush
-# and the start event, stretched to the estimated runtime, so host launch latency
-# isn't timed as kernel time and long kernels stay under the power cap. 0 disables.
+# and the start event under max_autotune(_gemm), stretched to the estimated runtime,
+# so host launch latency isn't timed as kernel time and long kernels stay under the
+# power cap. 0 disables.
 benchmark_pre_start_sleep_us: float = float(
     os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "100")
 )
