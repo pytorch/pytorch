@@ -163,6 +163,58 @@ def _cuda_worker(rank, connection):
     connection.close()
 
 
+def _mixed_batch_worker(rank, connection):
+    device = torch.device("cuda", rank % torch.cuda.device_count())
+    torch.cuda.set_device(device)
+    with new_transport("nixl", timeout=10) as transport:
+        tensors = [
+            torch.tensor(
+                [2 * i + 1, 2 * i + 2, 0, 0] if rank else [0] * 4,
+                dtype=torch.uint8,
+                device=target,
+            )
+            for i, target in enumerate(("cpu", device))
+        ]
+        memories = [transport.register_memory(t) for t in tensors]
+        torch.cuda.synchronize(device)
+
+        def check_buffers(expected):
+            for tensor, values in zip(tensors, expected):
+                torch.testing.assert_close(
+                    tensor.cpu(), torch.tensor(values, dtype=torch.uint8)
+                )
+
+        if rank == 1:
+            connection.send_bytes(transport.bind())
+            for memory in memories:
+                connection.send_bytes(memory.to_remote_buffer().serialize())
+            if _receive(connection, timeout=30) != b"done":
+                raise AssertionError("unexpected control-plane message")
+            check_buffers([[1, 2, 1, 2], [3, 4, 3, 4]])
+            connection.send_bytes(b"checked")
+        else:
+            transport.connect(_receive(connection, timeout=30))
+            remotes = [
+                NIXLRemoteBuffer.deserialize(_receive(connection, timeout=30))
+                for _ in memories
+            ]
+            reads, writes = [], []
+            for i, memory in enumerate(memories):
+                for j, remote in enumerate(remotes):
+                    # Read one byte from each peer memory type, then write it back
+                    # into a disjoint slot on the peer.
+                    view = memory.to_mutable_view(j, 1)
+                    reads.append((view, remote[i : i + 1]))
+                    writes.append((view, remote[2 + i : 3 + i]))
+            asyncio.run(transport.read_batch_async(reads))
+            check_buffers([[1, 3, 0, 0], [2, 4, 0, 0]])
+            transport.write_batch(writes, async_op=True).wait()
+            connection.send_bytes(b"done")
+            if _receive(connection, timeout=30) != b"checked":
+                raise AssertionError("unexpected control-plane message")
+    connection.close()
+
+
 def _multi_peer_worker(rank, connections):
     # Rank 0 reads from ranks 1 and 2 through one endpoint.
     with new_transport("nixl", "cpu", timeout=5) as transport:
@@ -356,6 +408,15 @@ class TestNIXLNative(TestCase):
         connections = multiprocessing.Pipe()
         self._spawn(
             _cuda_worker, [(connection,) for connection in connections], connections
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_two_process_mixed_device_batches(self):
+        connections = multiprocessing.Pipe()
+        self._spawn(
+            _mixed_batch_worker,
+            [(connection,) for connection in connections],
+            connections,
         )
 
     def test_three_process_cpu_multi_peer(self):
