@@ -55,7 +55,7 @@ def _quantize_tensor_impl(
             is_scale_swizzled,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            plane_scales=tuple(precalculated_scale or ()),
+            outer_scales=tuple(precalculated_scale or ()),
         )
     )
 
@@ -106,19 +106,19 @@ def _quantize_tensor_dual_impl(
     from .blockscaled_tma.blockscaled_tma_impl import _blockscaled_tma_impl_dual
 
     ordered = (min(axes), max(axes))
-    plane_scales = (
+    outer_scales = (
         *tuple(precalculated_scale0 or ()),
         *tuple(precalculated_scale1 or ()),
     )
     if axes != ordered:
-        plane_scales = plane_scales[::-1]
+        outer_scales = outer_scales[::-1]
     outputs = _blockscaled_tma_impl_dual(
         input,
         dim=ordered,
         is_square_scaling=scaling_type_use_square_block_size,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
-        plane_scales=plane_scales,
+        outer_scales=outer_scales,
     )
     return list((*outputs[2:], *outputs[:2]) if axes != ordered else outputs)
 

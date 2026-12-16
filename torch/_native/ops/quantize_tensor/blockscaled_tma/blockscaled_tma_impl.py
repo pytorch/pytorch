@@ -10,15 +10,15 @@ from .blockscaled_tma_layout import (
     _BlockscaledTmaSpec,
     _build_blockscaled_tma_spec,
     _canonicalize_matrix_input,
+    _MatrixInputLayout,
     _plan_blockscaled_tma_launch,
     _plan_matrix_input,
     _restore_matrix_output,
     _SingleQuantDim,
+    _TMA_ALIGNMENT_BYTES,
 )
-from .blockscaled_tma_plan import BlockscaledTmaPlan
+from .blockscaled_tma_plan import _MX_BLOCK_SIZE, BlockscaledTmaPlan
 
-
-_INPUT_ALIGNMENT_BYTES = 16
 
 _TwoTensorOutput: TypeAlias = tuple[torch.Tensor, torch.Tensor]
 _FourTensorOutput: TypeAlias = tuple[
@@ -186,6 +186,44 @@ def _format_blockscaled_tma_output(
     return output_k, scale_k, output_m, scale_m
 
 
+def _prepare_outer_scales(
+    input: torch.Tensor,
+    layout: _MatrixInputLayout,
+    spec: _BlockscaledTmaSpec,
+    outer_scales: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+    if not outer_scales:
+        return None, None, 0
+
+    plane_shape = tuple(
+        1 if axis in layout.matrix_axes else size
+        for axis, size in enumerate(input.shape)
+    )
+    # CuTe linearizes the first mode fastest, so reverse the canonical batch
+    # axes to map grid.z to the original strides, including broadcast strides.
+    batch_axes = tuple(
+        axis
+        for axis in reversed(layout.input_permutation)
+        if axis not in layout.matrix_axes
+    )
+    scales = tuple(
+        scale.expand(plane_shape)
+        .permute(*batch_axes, *layout.matrix_axes)
+        .squeeze((-2, -1))
+        if batch_axes
+        else scale.reshape(1)
+        for scale in outer_scales
+    )
+    rank = scales[0].ndim
+    if spec.do_dim_k and spec.do_dim_m:
+        # The first requested orientation can map to dim-M after layout planning.
+        scale_k, scale_m = scales[::-1] if layout.swap_dual_outputs else scales
+        return scale_k, scale_m, rank
+    if spec.do_dim_k:
+        return scales[0], None, rank
+    return None, scales[0], rank
+
+
 def _blockscaled_tma_impl_on_current_device(
     input: torch.Tensor,
     dim: _SingleQuantDim,
@@ -195,7 +233,7 @@ def _blockscaled_tma_impl_on_current_device(
     dual: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    plane_scales: tuple[torch.Tensor, ...] = (),
+    outer_scales: tuple[torch.Tensor, ...] = (),
 ) -> _BlockscaledTmaOutput:
     layout = _plan_matrix_input(
         input,
@@ -221,37 +259,11 @@ def _blockscaled_tma_impl_on_current_device(
             _format_blockscaled_tma_output(spec, launch), layout
         )
 
-    scale_k = scale_m = None
-    plane_scale_rank = 0
-    if plane_scales:
-        plane_shape = tuple(
-            1 if axis in layout.matrix_axes else size
-            for axis, size in enumerate(input.shape)
-        )
-        # CuTe linearizes the first mode fastest. Reverse the canonical batch axes
-        # to map grid.z to the original scale strides, including broadcast strides.
-        batch_axes = tuple(
-            axis
-            for axis in reversed(layout.input_permutation)
-            if axis not in layout.matrix_axes
-        )
-        scales = tuple(
-            scale.expand(plane_shape)
-            .permute(*batch_axes, *layout.matrix_axes)
-            .squeeze((-2, -1))
-            if batch_axes
-            else scale.reshape(1)
-            for scale in plane_scales
-        )
-        plane_scale_rank = scales[0].ndim
-        if dual:
-            scale_k, scale_m = scales[::-1] if layout.swap_dual_outputs else scales
-        elif spec.do_dim_k:
-            scale_k = scales[0]
-        else:
-            scale_m = scales[0]
+    outer_scale_k, outer_scale_m, outer_scale_rank = _prepare_outer_scales(
+        input, layout, spec, outer_scales
+    )
     input = _canonicalize_matrix_input(input, layout)
-    if input.data_ptr() % _INPUT_ALIGNMENT_BYTES:
+    if input.data_ptr() % _TMA_ALIGNMENT_BYTES:
         input = input.clone()
 
     fn = _compile_blockscaled_tma(
@@ -266,7 +278,7 @@ def _blockscaled_tma_impl_on_current_device(
         spec.is_batched,
         spec.quant_block_size,
         spec.qdata_dtype,
-        plane_scale_rank,
+        outer_scale_rank,
     )
     output_k, output_m = launch.output_k, launch.output_m
     tma_input = input
@@ -290,8 +302,8 @@ def _blockscaled_tma_impl_on_current_device(
         launch.scale_k,
         output_m,
         launch.scale_m,
-        scale_k,
-        scale_m,
+        outer_scale_k,
+        outer_scale_m,
         spec.M,
         spec.K,
         launch.plan.grid_m,
@@ -309,7 +321,7 @@ def _run_blockscaled_tma(
     dual: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    plane_scales: tuple[torch.Tensor, ...] = (),
+    outer_scales: tuple[torch.Tensor, ...] = (),
     **kwargs: object,
 ) -> _BlockscaledTmaOutput:
     if kwargs:
@@ -337,7 +349,7 @@ def _run_blockscaled_tma(
             dual=dual,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            plane_scales=plane_scales,
+            outer_scales=outer_scales,
         )
 
     if device == torch.cuda.current_device():
@@ -352,12 +364,12 @@ def _blockscaled_tma_impl(
     is_square_scaling: bool,
     is_scale_swizzled: bool,
     *,
-    quant_block_size: tuple[int, int] = (1, 32),
+    quant_block_size: tuple[int, int] = _MX_BLOCK_SIZE,
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    plane_scales: tuple[torch.Tensor, ...] = (),
+    outer_scales: tuple[torch.Tensor, ...] = (),
     **kwargs: object,
 ) -> _TwoTensorOutput:
-    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size, qdata_dtype=torch.float8_e4m3fn, plane_scales=(), **kwargs) -> tuple[Tensor, Tensor]
+    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size, qdata_dtype=torch.float8_e4m3fn, outer_scales=(), **kwargs) -> tuple[Tensor, Tensor]
 
     Quantize an N-D tensor to MXFP8, MXFP4, or NVFP4 along ``dim[-1]``.
 
@@ -397,7 +409,7 @@ def _blockscaled_tma_impl(
         qdata_dtype (torch.dtype, optional): Quantized data format, either
             ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``. FP4 does not
             support square scaling. Default: ``torch.float8_e4m3fn``.
-        plane_scales (tuple[Tensor, ...], optional): One FP32 decoding scale
+        outer_scales (tuple[Tensor, ...], optional): One FP32 decoding scale
             tensor for NVFP4, broadcastable across the batch axes and singleton
             on both matrix axes. MXFP uses the default empty tuple.
         **kwargs: No additional keyword arguments are accepted.
@@ -436,7 +448,7 @@ def _blockscaled_tma_impl(
             dual=False,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            plane_scales=plane_scales,
+            outer_scales=outer_scales,
             **kwargs,
         ),
     )
@@ -447,11 +459,11 @@ def _blockscaled_tma_impl_dual(
     *,
     dim: _SingleQuantDim = (-2, -1),
     is_square_scaling: bool = False,
-    quant_block_size: tuple[int, int] = (1, 32),
+    quant_block_size: tuple[int, int] = _MX_BLOCK_SIZE,
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
-    plane_scales: tuple[torch.Tensor, ...] = (),
+    outer_scales: tuple[torch.Tensor, ...] = (),
 ) -> _FourTensorOutput:
-    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn, plane_scales=()) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn, outer_scales=()) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Quantize both matrix axes of an N-D tensor in one kernel launch.
 
@@ -476,7 +488,7 @@ def _blockscaled_tma_impl_dual(
         qdata_dtype (torch.dtype, optional): Quantized data format, either
             ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``.
             Default: ``torch.float8_e4m3fn``.
-        plane_scales (tuple[Tensor, ...], optional): Two FP32 decoding scale
+        outer_scales (tuple[Tensor, ...], optional): Two FP32 decoding scale
             tensors for NVFP4, one per orientation in output order. Each uses
             the same broadcast rules as in :func:`_blockscaled_tma_impl`.
             MXFP uses the default empty tuple.
@@ -506,6 +518,6 @@ def _blockscaled_tma_impl_dual(
             dual=True,
             quant_block_size=quant_block_size,
             qdata_dtype=qdata_dtype,
-            plane_scales=plane_scales,
+            outer_scales=outer_scales,
         ),
     )

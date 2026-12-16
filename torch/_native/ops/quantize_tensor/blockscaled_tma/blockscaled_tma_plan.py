@@ -8,6 +8,7 @@ import torch
 _QUANT_ORIENTATION_DIM_K = 0
 _QUANT_ORIENTATION_DIM_M = 1
 _QUANT_ORIENTATION_DIM_KM = 2
+_MX_BLOCK_SIZE = (1, 32)
 _NVFP4_BLOCK_SIZE = (1, 16)
 
 _DIM_K_TILE_M_SIZE_128 = 128
@@ -43,7 +44,7 @@ def select_blockscaled_tma_plan(
     quant_block_size: tuple[int, int],
 ) -> BlockscaledTmaPlan:
     """Select the existing B200-tuned tile, cluster, masking, and grid policy."""
-    if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
+    if quant_block_size not in (_MX_BLOCK_SIZE, _NVFP4_BLOCK_SIZE):
         raise AssertionError(f"unsupported quantization block size: {quant_block_size}")
     if quant_orientation_id not in (
         _QUANT_ORIENTATION_DIM_K,
