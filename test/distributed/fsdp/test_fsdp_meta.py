@@ -385,10 +385,10 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             init_fn=_init_with_torchdistX,
         )
 
-    def _test_bad_arg(self, device, meta_module_fn):
+    def _test_bad_arg(self, meta_module_fn):
         mod = meta_module_fn()
         with self.assertRaisesRegex(ValueError, "to be callable"):
-            FSDP(mod, param_init_fn=42, device_id=device)
+            FSDP(mod, param_init_fn=42)
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
@@ -402,17 +402,20 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         def meta_module_fn():
             return deferred_init.deferred_init(NestedModel, device)
 
-        self._test_bad_arg(device, meta_module_fn)
+        self._test_bad_arg(meta_module_fn)
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_bad_arg_meta(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        # With all parameters on meta, FSDP infers the current accelerator.
+        self.assertEqual(
+            torch.accelerator.current_accelerator().type, torch.device(device).type
+        )
 
         def meta_module_fn():
             return NestedModel(device="meta")
 
-        self._test_bad_arg(device, meta_module_fn)
+        self._test_bad_arg(meta_module_fn)
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
