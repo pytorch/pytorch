@@ -1914,7 +1914,6 @@ exclude_patterns = [
     "aten/src/ATen/native/sparse/SparseBlasImpl.cpp",  # triton implementation
     "aten/src/ATen/native/transformers/attention.cpp",
     "aten/src/ATen/native/**/cudnn/**",  # cudnn is cuda specific
-    "aten/src/ATen/DeviceIPC.cpp",  # Rocm specific
 ]
 command = [
     'python3',
