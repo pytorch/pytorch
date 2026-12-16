@@ -268,10 +268,11 @@ def guard_to_detect_forward_partial_value(
             value_source.make_guard(GuardBuilder.CONSTANT_MATCH),
             recompile_hint=(
                 "This module's forward was replaced with a functools.partial "
-                "that binds a constant value. Dynamo guards the bound value, so "
-                "a partial that binds a different constant recompiles, even when "
-                "the wrapped function would compute the same result. Reuse the "
-                "same constant to avoid this."
+                f"that binds the constant {value!r} at {value_source.name}. "
+                "Dynamo guards the bound value, so a partial that binds a "
+                "different constant recompiles, even when the wrapped function "
+                "would compute the same result. Reuse the same constant to avoid "
+                "this."
             ),
         )
     else:

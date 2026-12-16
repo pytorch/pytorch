@@ -2554,7 +2554,7 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("layer.forward.args[1] == 0", failures[0])
         self.assertIn(
-            "(HINT: This module's forward was replaced with a functools.partial that binds a constant value. Dynamo guards the bound value, so a partial that binds a different constant recompiles, even when the wrapped function would compute the same result. Reuse the same constant to avoid this.)",
+            "(HINT: This module's forward was replaced with a functools.partial that binds the constant 0 at layer.forward.args[1]. Dynamo guards the bound value, so a partial that binds a different constant recompiles, even when the wrapped function would compute the same result. Reuse the same constant to avoid this.)",
             failures[0],
         )
 
