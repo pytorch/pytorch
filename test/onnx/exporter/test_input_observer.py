@@ -737,6 +737,29 @@ class TestInputObserver(common_utils.TestCase):
         df = pandas.DataFrame(data)
         self.assertLess(df["abs"].max(), 1e-5)
 
+    def test_io_check_discrepancies_bool_output(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2, x > 0
+
+        inputs = [torch.randn(shape) for shape in [(5, 6), (7, 7), (7, 8), (7, 9)]]
+
+        model = Model()
+        observer = InputObserver()
+        with observer(model):
+            for x in inputs:
+                model(x)
+
+        epo = torch.onnx.export(
+            model,
+            observer.infer_arguments(),
+            dynamic_shapes=observer.infer_dynamic_shapes(set_batch_dimension_for=True),
+        )
+        data = observer.check_discrepancies(epo, progress_bar=False)
+        self.assertEqual(len(data), 3)
+        self.assertTrue(all(obs["SUCCESS"] for obs in data))
+        self.assertLess(max(obs["abs"] for obs in data), 1e-5)
+
     def test_io_infer_arguments(self):
         class Model(torch.nn.Module):
             def forward(self, x, y, z=None, w=None):
