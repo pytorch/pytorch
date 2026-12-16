@@ -105,6 +105,29 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
 
             self.assertEqual(params, opt_params)
 
+    def test_none_grad_recompile_hint(self):
+        failures = []
+        model = torch.nn.Linear(2, 2)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+
+        def step():
+            opt.step()
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(step)
+        model.weight.grad = torch.ones_like(model.weight)
+        compiled()
+        model.bias.grad = torch.ones_like(model.bias)
+        compiled()
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("param_groups[0]['params'][1].grad is None", failures[0])
+        self.assertIn(
+            """(HINT: Dynamo traced this optimizer step while "self.param_groups[0]['params'][1].grad" was None, so the compiled step treats that parameter as having no gradient. A later step where it has a gradient recompiles. This usually means step() ran before backward(), the traced iteration did not use this parameter, or it had requires_grad=False.)""",
+            failures[0],
+        )
+
     def test_stock_optimizer_init_group_after_disable_patch(self):
         # TorchPatcher wraps stock Optimizer._init_group with compiler.disable.
         # Compiling the inner step must still constant-fold _init_group via
