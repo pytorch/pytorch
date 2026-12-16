@@ -584,6 +584,7 @@ static void _mkldnn_matmul_i8i8i32_with_primitive(
   primitive.execute(mkldnn::IStream::default_stream(), args);
 }
 
+#if !defined(__aarch64__)
 template <typename a_type>
 static void _mkldnn_gemm_i8i8i32_with_blas(
   const Tensor& self,
@@ -639,6 +640,7 @@ static void _mkldnn_gemm_i8i8i32_with_blas(
       ", self sizes=", self.sizes(), " strides=", self.strides(),
       ", mat2 sizes=", mat2.sizes(), " strides=", mat2.strides());
   }
+#endif
 
 void mkldnn_matmul_i8i8i32(
     const Tensor &mat1,

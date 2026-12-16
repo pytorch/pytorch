@@ -4361,18 +4361,18 @@ class GuardAccessor {
  *     int y = 2;
  *
  * At compile time
- * >> guard_mananger = GuardManager()
- * >> guard_mananger.x.add_lambda_guard(
+ * >> guard_manager = GuardManager()
+ * >> guard_manager.x.add_lambda_guard(
  *        lambda x: isinstance(x, Pair),
  *        lambda x: f"expected Pair, found {type(x)}"
  *    )
- * >> guard_mananger.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
+ * >> guard_manager.x.add_lambda_guard(lambda x: x == 1, lambda x: f"found
  * {x}, expected 1")
- * >> guard_mananger.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
+ * >> guard_manager.y.add_lambda_guard(lambda x: x == 2, lambda x: f"found
  * {x}, expected 2")
  *
  * At runtime
- * >> guard_mananger.check(Pair())
+ * >> guard_manager.check(Pair())
  *
  * At compile time we build the tree structure. When we do `guard_manager.x`,
  * it creates an AttrGuardAccessorNode, initializes a child guard manager with
@@ -4515,25 +4515,26 @@ class GuardManager {
   void stash_dict_pointers(
       PyObject* value,
       std::vector<std::pair<PyObject*, uint64_t>> dict_pointers) {
-    _dict_pointers[value] = dict_pointers;
+    _dict_pointers.insert_or_assign(value, std::move(dict_pointers));
   }
 
   void stash_tensor_pointers(
       PyObject* value,
       std::vector<py::weakref> tensor_pointers) {
-    _tensor_pointers[value] = std::move(tensor_pointers);
+    _tensor_pointers.insert_or_assign(value, std::move(tensor_pointers));
   }
 
   void stash_tensor_metadata(
       PyObject* value,
       std::vector<RecordedTensorMetadata>&& tensor_metadata) {
-    _tensor_metadata_pointers[value] = std::move(tensor_metadata);
+    _tensor_metadata_pointers.insert_or_assign(
+        value, std::move(tensor_metadata));
   }
 
   void stash_dict_tag_guards(
       PyObject* value,
       std::vector<RecordedDictTagGuard>&& guards) {
-    _dict_tag_guards[value] = std::move(guards);
+    _dict_tag_guards.insert_or_assign(value, std::move(guards));
   }
 
   void disable_recursive_dict_tag_optimization() {
@@ -5799,6 +5800,11 @@ class DictGuardManager : public GuardManager {
       return false;
     }
 
+    // Early return
+    if (_size == 0) {
+      return true;
+    }
+
     PyObject *key = nullptr, *value = nullptr;
     Py_ssize_t pos = 0;
 
@@ -5848,6 +5854,11 @@ class DictGuardManager : public GuardManager {
     // than embedding these functionalities within the DictGuardManager itself.
     GuardDebugInfo debug_info = GuardManager::check_verbose_nopybind(obj);
     if (!debug_info.result) {
+      return debug_info;
+    }
+
+    // Early return
+    if (_size == 0) {
       return debug_info;
     }
 
@@ -5991,13 +6002,14 @@ class DictGuardManager : public GuardManager {
       std::unique_ptr<GuardManager>& key_manager = key_value_manager.first;
       std::unique_ptr<GuardManager>& value_manager = key_value_manager.second;
 
-      cloned_mgr->_key_value_managers[index] = std::make_pair(nullptr, nullptr);
+      auto& cloned_key_value_manager =
+          cloned_mgr->_key_value_managers.try_emplace(index).first->second;
 
       if (key_manager) {
         GuardManager* cloned_key_manager =
             key_manager->clone(cloned_root, clone_filter_fn);
         if (cloned_key_manager) {
-          cloned_mgr->_key_value_managers[index].first =
+          cloned_key_value_manager.first =
               std::unique_ptr<GuardManager>(cloned_key_manager);
         }
       }
@@ -6006,7 +6018,7 @@ class DictGuardManager : public GuardManager {
         GuardManager* cloned_value_manager =
             value_manager->clone(cloned_root, clone_filter_fn);
         if (cloned_value_manager) {
-          cloned_mgr->_key_value_managers[index].second =
+          cloned_key_value_manager.second =
               std::unique_ptr<GuardManager>(cloned_value_manager);
         }
       }
@@ -6029,15 +6041,13 @@ class DictGuardManager : public GuardManager {
   KeyValueManager& _get_index_manager(py::object key_index) {
     // Check if the accessor is already present.
     Py_ssize_t index = py::cast<Py_ssize_t>(std::move(key_index));
-    auto it = _key_value_managers.find(index);
-    if (it != _key_value_managers.end()) {
-      return it->second;
+    auto [it, inserted] = _key_value_managers.try_emplace(index);
+    if (inserted) {
+      _indices.push_back(index);
+      // Always keep the _indices array sorted
+      std::sort(_indices.begin(), _indices.end());
     }
-    _indices.push_back(index);
-    // Always keep the _indices array sorted
-    std::sort(_indices.begin(), _indices.end());
-    _key_value_managers[index] = std::make_pair(nullptr, nullptr);
-    return _key_value_managers[index];
+    return it->second;
   }
 
  protected:
@@ -7180,7 +7190,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return false;
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
@@ -7215,7 +7225,7 @@ class TensorPropertyGuardAccessor : public GuardAccessor {
     if (!THPVariable_CheckExact(obj) && !THPVariable_Check(obj)) {
       return GuardDebugInfo(false, "not a tensor" + get_source(), 0);
     }
-    at::Tensor tensor = THPVariable_Unpack(obj);
+    const at::Tensor& tensor = THPVariable_Unpack(obj);
     std::optional<int64_t> opt_value;
     if (_prop == TensorProperty::SIZE) {
       if (_index >= tensor.dim()) {
