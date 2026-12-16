@@ -317,7 +317,7 @@ class TestFP8TypesAccelerator(TestCase):
         compiled_fp8_cast = torch.compile(fp8_cast, backend="inductor", dynamic=True)
         x_shape = (16, 16, 16)
 
-        if torch.device(device).type in ("cuda", "xpu"):
+        if ir.is_triton(torch.device(device)):
             with self.assertRaisesRegex(
                 torch._dynamo.exc.BackendCompilerFailed,
                 "Conversions between float8_e5m2 and float8_e4m3fn is not supported!",
