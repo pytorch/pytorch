@@ -187,15 +187,12 @@ class _FSDPStateDictTestMixin:
             raise unittest.SkipTest(
                 f"FSDP workers use {accelerator}, not {cls.device_type}"
             )
-        if torch.accelerator.device_count() < cls.min_devices:
-            raise unittest.SkipTest(f"Requires at least {cls.min_devices} accelerators")
         super().setUpClass()
 
 
 class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
-    min_devices = 2
 
     @property
     def world_size(self):
@@ -436,6 +433,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         test and de-duplicate afterwards.
         """
         device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
         if state_dict_type == "sharded_state_dict" and rank0_only_and_offload:
             return  # not supported
         model_ac = TransformerWithSharedParams.init(
@@ -449,7 +447,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
             model_no_ac.transformer.encoder.layers[i] = FSDP(layer)
         for i, layer in enumerate(model_no_ac.transformer.decoder.layers):
             model_no_ac.transformer.decoder.layers[i] = FSDP(layer)
-        model_no_ac.transformer = FSDP(model_no_ac.transformer, device_id=device)
+        model_no_ac.transformer = FSDP(model_no_ac.transformer)
 
         # Manually wrap FSDP with AC as `FSDP(CheckpointWrapper(module))`
         for i, layer in enumerate(model_ac.transformer.encoder.layers):
@@ -458,7 +456,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         for i, layer in enumerate(model_ac.transformer.decoder.layers):
             layer = checkpoint_wrapper(layer)
             model_ac.transformer.decoder.layers[i] = FSDP(layer)
-        model_ac.transformer = FSDP(model_ac.transformer, device_id=device)
+        model_ac.transformer = FSDP(model_ac.transformer)
 
         # Save, load, and compare the two models
         with self._get_state_dict_mgr(
@@ -487,6 +485,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @parametrize("state_dict_type", _SUPPORTED_STATE_DICT_IMPLS)
     def test_state_dict_with_shared_parameters(self, device, state_dict_type):
         device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer}
         )
@@ -495,7 +494,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
             self.process_group,
             FSDPInitMode.RECURSIVE,
             DEVICEInitMode.DEVICE_BEFORE,
-            {"auto_wrap_policy": auto_wrap_policy, "device_id": device},
+            {"auto_wrap_policy": auto_wrap_policy},
         )
 
         fsdp_model = model_creator()
@@ -521,7 +520,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         )
         fsdp_kwargs = {
             "auto_wrap_policy": auto_wrap_policy,
-            "device_id": device,
             "use_orig_params": use_orig_params,
         }
         fsdp_model = TransformerWithSharedParams.init(
@@ -1024,11 +1022,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
         def _create_module(wrap_fsdp=True):
             LINEAR_SKIP = "linear_skip"
-            ctx = (
-                enable_wrap(wrapper_cls=FSDP, device_id=device)
-                if wrap_fsdp
-                else nullcontext()
-            )
+            ctx = enable_wrap(wrapper_cls=FSDP) if wrap_fsdp else nullcontext()
             with ctx:
                 module = SkipModel(double_nest=double_nest)
                 # Full name of linear_skip param tensors in SkipModel, as would be
@@ -1207,8 +1201,9 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_state_dict_type(self, device):
         device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
         module = SkipModel(double_nest=True)
-        with enable_wrap(wrapper_cls=FSDP, device_id=device):
+        with enable_wrap(wrapper_cls=FSDP):
             fsdp = wrap(module)
         with FSDP.state_dict_type(fsdp, StateDictType.LOCAL_STATE_DICT):
             pass
@@ -1314,7 +1309,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         )
         fsdp_kwargs = {
             "auto_wrap_policy": auto_wrap_policy,
-            "device_id": device,
             "use_orig_params": True,
         }
         for load_cpu in [True, False]:
@@ -1350,6 +1344,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_world_size_one(self, device):
         device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
         my_pg = None
         for i in range(self.world_size):
             pg = dist.new_group(ranks=[i])
@@ -1360,7 +1355,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
             my_pg,
             FSDPInitMode.RECURSIVE,
             DEVICEInitMode.DEVICE_BEFORE,
-            fsdp_kwargs={"device_id": device},
         )
         with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
             state_dict = model.state_dict()
@@ -1372,7 +1366,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 class TestFSDPStateDict4GPUs(_FSDPStateDictTestMixin, FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
-    min_devices = 4
 
     @property
     def world_size(self):
