@@ -721,6 +721,7 @@ class TestTransformersAccelerator(NNTestCase):
             self.assertEqual(out, out_fp.nan_to_num())
 
     @onlyAccelerator
+    @skipXPUIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "https://github.com/intel/torch-xpu-ops/issues/6282")
     def test_multiheadattention_fastpath_fp16_head_dim_alignment(self, device):
         previous_fastpath = torch.backends.mha.get_fastpath_enabled()
         try:
@@ -1933,7 +1934,8 @@ class TestSDPAFailureModes(NNTestCase):
                 )
 
     @onlyAccelerator
-    @unittest.skipIf(not (PLATFORM_SUPPORTS_MEM_EFF_ATTENTION or TEST_XPU), "Does not support SDPA or pre-SM80 hardware")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support SDPA or pre-SM80 hardware")
     @parametrize("fused_kernel", [SDPBackend.EFFICIENT_ATTENTION])
     def test_invalid_sdpa_kernel_grouped_query_attention_cuda(self, device, fused_kernel):
         rand_query = torch.rand(8, 8, 64, 64, device=device, dtype=torch.float16, requires_grad=True)
@@ -2274,7 +2276,8 @@ class TestSDPAFailureModes(NNTestCase):
 
     @skipIfCppFakeTensor("no nested tensor support")
     @onlyAccelerator
-    @unittest.skipIf(not (PLATFORM_SUPPORTS_MEM_EFF_ATTENTION or TEST_XPU), "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     def test_fused_kernels_nested_broadcasting_error_cases(self, device):
         # one of k,v needs to be broadcasted and other has non consistent seq_len dim
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float32)
@@ -2568,7 +2571,8 @@ class TestSDPAFailureModes(NNTestCase):
         self.assertNotEqual(replay_offsets[0], replay_offsets[1])
 
     @onlyAccelerator
-    @unittest.skipIf(not (PLATFORM_SUPPORTS_MEM_EFF_ATTENTION or TEST_XPU), "Does not support Efficient Attention")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     def test_mem_eff_attention_backward_requires_bias_when_bias_grad(self, device):
         q = torch.rand(2, 8, 256, 64, device=device, dtype=torch.float16, requires_grad=True)
         k = torch.rand(2, 8, 256, 64, device=device, dtype=torch.float16, requires_grad=True)
