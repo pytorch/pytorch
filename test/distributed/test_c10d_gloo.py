@@ -489,44 +489,6 @@ class ProcessGroupGlooTestBase(MultiProcessTestCase):
                 msg=(lambda msg: f"{msg}\nMismatch in iteration {i:d}"),
             )
 
-    def _test_allreduce_coalesced_basics(self, fn):
-        store = c10d.FileStore(self.file_name, self.world_size)
-        pg = self._create_process_group_gloo(
-            store, self.rank, self.world_size, self.opts()
-        )
-
-        test_cases = simple_coalesced_reduce_tests(self.rank, self.world_size)
-        for op, inputs, outputs in test_cases:
-            opts = c10d.AllreduceCoalescedOptions()
-            opts.reduceOp = op
-            tensors = [fn(x) for x in inputs]
-            fut = pg.allreduce_coalesced(tensors, opts).get_future()
-            fut.wait()
-            result = fut.value()
-            for result_tensor, expected in zip(result, outputs):
-                self.assertEqual(result_tensor, expected)
-
-    def _expected_output(self, i):
-        ws = self.world_size
-        return 2 * [torch.tensor([(i * ws) + (ws * (ws - 1) // 2)])]
-
-    def _test_allreduce_coalesced_stress(self, inputs):
-        store = c10d.FileStore(self.file_name, self.world_size)
-        pg = self._create_process_group_gloo(
-            store, self.rank, self.world_size, self.opts(threads=8)
-        )
-        future_handles = [
-            pg.allreduce_coalesced(input).get_future() for input in inputs
-        ]
-        for i, future_handle in enumerate(future_handles):
-            future_handle.wait()
-            result = future_handle.value()
-            self.assertEqual(
-                self._expected_output(i),
-                result,
-                msg=lambda msg: f"{msg}\nMismatch in iteration {i}",
-            )
-
     def _test_sparse_allreduce_basics(self, fn):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_gloo(
@@ -1008,6 +970,44 @@ class ProcessGroupGlooTest(ProcessGroupGlooTestBase):
         with self.assertRaisesRegex(RuntimeError, "unsupported layout"):
             opts = c10d.AllreduceCoalescedOptions()
             pg.allreduce_coalesced([t3, t3.clone()], opts)
+
+    def _test_allreduce_coalesced_basics(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+
+        test_cases = simple_coalesced_reduce_tests(self.rank, self.world_size)
+        for op, inputs, outputs in test_cases:
+            opts = c10d.AllreduceCoalescedOptions()
+            opts.reduceOp = op
+            tensors = [fn(x) for x in inputs]
+            fut = pg.allreduce_coalesced(tensors, opts).get_future()
+            fut.wait()
+            result = fut.value()
+            for result_tensor, expected in zip(result, outputs):
+                self.assertEqual(result_tensor, expected)
+
+    def _expected_output(self, i):
+        ws = self.world_size
+        return 2 * [torch.tensor([(i * ws) + (ws * (ws - 1) // 2)])]
+
+    def _test_allreduce_coalesced_stress(self, inputs):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts(threads=8)
+        )
+        future_handles = [
+            pg.allreduce_coalesced(input).get_future() for input in inputs
+        ]
+        for i, future_handle in enumerate(future_handles):
+            future_handle.wait()
+            result = future_handle.value()
+            self.assertEqual(
+                self._expected_output(i),
+                result,
+                msg=lambda msg: f"{msg}\nMismatch in iteration {i}",
+            )
 
     @requires_gloo()
     def test_allreduce_coalesced_basics(self):
@@ -3436,32 +3436,27 @@ class ReducerTest(TestCase):
         )
 
 
-@skip_if_win32()
-class ProcessGroupGlooLazyInitTest(ProcessGroupGlooTest):
+class _GlooLazyInitMixin:
     lazy_init = True
 
     def setUp(self):
-        os.environ["TORCH_GLOO_LAZY_INIT"] = "1"
+        key = "TORCH_GLOO_LAZY_INIT"
+        if key in os.environ:
+            self.addCleanup(os.environ.update, {key: os.environ[key]})
+        else:
+            self.addCleanup(os.environ.pop, key, None)
+        os.environ[key] = "1"
         super().setUp()
-
-    def tearDown(self) -> None:
-        del os.environ["TORCH_GLOO_LAZY_INIT"]
-        return super().tearDown()
 
 
 @skip_if_win32()
-class ProcessGroupGlooLazyInitTestCUDA(ProcessGroupGlooTestCUDA):
+class ProcessGroupGlooLazyInitTest(_GlooLazyInitMixin, ProcessGroupGlooTest):
+    pass
+
+
+@skip_if_win32()
+class ProcessGroupGlooLazyInitTestCUDA(_GlooLazyInitMixin, ProcessGroupGlooTestCUDA):
     hw_classification = HardwareClassification.CUDA
-
-    lazy_init = True
-
-    def setUp(self):
-        os.environ["TORCH_GLOO_LAZY_INIT"] = "1"
-        super().setUp()
-
-    def tearDown(self) -> None:
-        del os.environ["TORCH_GLOO_LAZY_INIT"]
-        return super().tearDown()
 
 
 class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
