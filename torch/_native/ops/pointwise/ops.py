@@ -168,6 +168,30 @@ def _pow(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 
 @cute.jit
+def _pow_cpu(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+    a, b = _opmath(x), _opmath(y)
+    result = a.__class__(0)
+    if b == 0.5:
+        result = cute.math.sqrt(a)
+    elif b == -0.5:
+        result = cute.math.rsqrt(a)
+    elif b == -1:
+        result = _math.divide_rn(a.__class__(1), a)
+    elif b == 2 or b == 3 or b == -2:
+        # Native half/BF16 multiplication rounds the square before reuse.
+        square = x.__class__(a * a)
+        if b == 3:
+            result = _opmath(x.__class__(_opmath(square) * a))
+        elif b == -2:
+            result = _math.divide_rn(a.__class__(1), _opmath(square))
+        else:
+            result = _opmath(square)
+    else:
+        result = _pow(x, y)
+    return result
+
+
+@cute.jit
 def _sigmoid(x: StorageScalar) -> ComputeScalar:
     x = _opmath(x)
     one = x.__class__(1.0)

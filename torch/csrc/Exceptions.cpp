@@ -212,6 +212,11 @@ PyWarningHandler::PyWarningHandler() noexcept(true)
   c10::WarningUtils::set_warning_handler(&internal_handler_);
 }
 
+PyWarningHandler::PyWarningHandler(int (*get_stacklevel)()) noexcept(true)
+    : PyWarningHandler() {
+  get_stacklevel_ = get_stacklevel;
+}
+
 // Get the Python warning type for a warning
 static PyObject* map_warning_to_python_type(const c10::Warning& warning) {
   struct Visitor {
@@ -240,13 +245,15 @@ PyWarningHandler::~PyWarningHandler() noexcept(false) {
       // error has been set yet
       PyErr_Fetch(&type, &value, &traceback);
     }
+    const int stacklevel =
+        get_stacklevel_ && !in_exception_ ? get_stacklevel_() : 1;
     for (const auto& warning : warning_buffer) {
       auto source_location = warning.source_location();
       auto msg = warning.msg();
       processErrorMsgInplace(msg);
       if (source_location.file == nullptr) {
-        result =
-            PyErr_WarnEx(map_warning_to_python_type(warning), msg.c_str(), 1);
+        result = PyErr_WarnEx(
+            map_warning_to_python_type(warning), msg.c_str(), stacklevel);
       } else if (warning.verbatim()) {
         // Sets the source location from the warning
         // Note: PyErr_WarnExplicit will disregard Python's warning filter
@@ -267,8 +274,8 @@ PyWarningHandler::~PyWarningHandler() noexcept(false) {
             msg,
             source_location.file,
             source_location.line);
-        result =
-            PyErr_WarnEx(map_warning_to_python_type(warning), buf.c_str(), 1);
+        result = PyErr_WarnEx(
+            map_warning_to_python_type(warning), buf.c_str(), stacklevel);
       }
       if (result < 0) {
         if (in_exception_) {

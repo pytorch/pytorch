@@ -96,12 +96,18 @@ _FP64_PRESETS: dict[str, PointwisePresets] = {
     for name in names.split()
 }
 _OP_ALIASES = {
+    "sgn": "sign",
     "roundeven": "round",
     "special_entr": "entr",
     "special_xlog1py": "xlog1py",
     "clamp_min": "maximum",
     "clamp_max": "minimum",
 }
+
+
+def pointwise_preset_name(op: str) -> str:
+    name = op.removeprefix("_").split(".")[0]
+    return _OP_ALIASES.get(name, name)
 
 
 def pointwise_presets(
@@ -114,8 +120,7 @@ def pointwise_presets(
     rowgap: bool = False,
 ) -> PointwisePresets:
     """Return ascending (minimum elements, work per thread, vector bits) presets."""
-    name = op.removeprefix("_").split(".")[0]
-    name = _OP_ALIASES.get(name, name)
+    name = pointwise_preset_name(op)
     if rowgap:
         if (
             name == "add"

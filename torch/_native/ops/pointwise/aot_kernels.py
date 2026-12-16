@@ -7,9 +7,9 @@ import cutlass.cute as cute
 
 from ...cutedsl import launch
 from ...cutedsl.aot import export_args
-from ...cutedsl.config import POINTWISE_TMA_SHAPES
+from ...cutedsl.config import pointwise_preset_name, POINTWISE_TMA_SHAPES
 from ...cutedsl.dtypes import cpu_scalar_value, torch2cute
-from ...cutedsl.types import Index, MathResult, NumericType, Scalar
+from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from . import ops
 from .export_metadata import COPY_LAYOUTS
 from .kernel import _ElementwiseStrided, _ElementwiseVec, _fake_iteration, _fake_vec
@@ -71,7 +71,12 @@ class _HostScalarArithmetic(_Arithmetic):
 
 
 class _RuntimeStrided(_ElementwiseStrided):
+    cpu_rhs: MathFn
     reciprocal_rhs: bool = False
+
+    def __post_init__(self, compute: NumericType) -> None:
+        super().__post_init__(compute)
+        self.cpu_rhs = self.fn
 
     @cute.jit
     def _load_input(self, k: int, operand: Any, offset: Index, consts: Any) -> Scalar:
@@ -116,12 +121,15 @@ class _RuntimeStrided(_ElementwiseStrided):
 
     @cute.jit
     def _evaluate(self, vals: tuple[Scalar, ...], consts: Any) -> MathResult:
-        if cutlass.const_expr(self.reciprocal_rhs):
+        if cutlass.const_expr(self.cpu_rhs is not self.fn):
             result = cutlass.Float32(0)
             if consts[2] == 2:
-                result = cutlass.Float32(vals[0]) * cpu_scalar_value(
-                    consts[5], consts[6], cutlass.Float32
-                )
+                if cutlass.const_expr(self.reciprocal_rhs):
+                    result = cutlass.Float32(vals[0]) * cpu_scalar_value(
+                        consts[5], consts[6], cutlass.Float32
+                    )
+                else:
+                    result = self.cpu_rhs(*vals, *consts[: self.nconsts])
             else:
                 result = self.fn(*vals, *consts[: self.nconsts])
         else:
@@ -211,6 +219,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
         generic_op.reciprocal_rhs = (
             row.fn.cpu_rhs is not None and row.fn.cpu_rhs.reciprocal_rhs
         )
+        generic_op.cpu_rhs = ops.get_fn(row.fn.cpu_rhs or row.fn)
         if any(generic_op.output_arguments):
             generic_op.out_types = (cutlass.Float32,)
             generic_op.result_types = (cutlass.Float32,)
@@ -294,7 +303,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             layout,
             casts,
             results,
-            adaptive_groups=row.aten == "pow.Tensor_Tensor"
+            adaptive_groups=pointwise_preset_name(row.fn.preset or row.aten) == "pow"
             and storage is cutlass.BFloat16,
         )
         inputs, outputs = op.fake_args(
