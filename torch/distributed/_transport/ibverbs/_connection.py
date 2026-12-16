@@ -294,6 +294,24 @@ class _Peer:
             raise first_error
 
 
+# Note [ibverbs handshake protocol]
+# Length-prefixed JSON v1 over TCP, assuming a trusted internal cluster network
+# (same threat model as TCPStore): peer_token is a concurrency guard, not auth.
+#   1. A -> B: req(engine_id, max_rd_atomic, qp, optional replace_token)
+#      B -> A: resp | busy | yield (tie-break B.id < A.id)
+#              | already_connected(peer_token) | error
+#   2. Both move local QP: RESET -> INIT -> RTR -> RTS.
+#   3. A -> B: ready  =>  B -> A: ok | already_connected | error
+#   4. A enters _outbound_committing (disjoint from _inbound_connecting) and
+#      sends ack => B installs _Peer, closes any replaced peer unlocked, and
+#      replies committed => A installs _Peer.
+# Neither side publishes an uncommitted _Peer. If "committed" is lost (residual
+# Two-Generals case), A closes its QP and retries: B returns already_connected(T)
+# and A re-dials with replace_token=T to replace only that stale peer without
+# clobbering a newer healthy link. Until A retries (or a CQ error marks it
+# failed), B.connect(A) treats its orphaned peer as connected.
+
+
 class _ConnectionManager:
     """Manages per-peer RC QPs and the TCP QP-exchange handshake side channel."""
 
@@ -310,14 +328,19 @@ class _ConnectionManager:
         access_flags: int,
         lock: threading.RLock | None = None,
     ) -> None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError("timeout must be a finite, nonnegative number")
+        _validate_timeout(timeout)
         self._ib = ib
         self._context = context
         self._pd = pd
         self._caps = caps
         self._engine_id = engine_id
         self._host = host
-        self._timeout = timeout
+        self._timeout = float(timeout)
         self._access_flags = access_flags
+        # Shared lock= must not be held across connect() or close()/drain_handshakes():
+        # handshake threads acquire it in finally while drain_handshakes() joins them.
         self.lock = threading.RLock() if lock is None else lock
         self._peer_cv = threading.Condition(self.lock)
         self._peers: dict[str, _Peer] = {}
@@ -332,6 +355,7 @@ class _ConnectionManager:
         self._wake_r: socket.socket | None = None
         self._wake_w: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
+        self._accept_paused = False
         self._closing = False
         self._closed = False
 
@@ -403,57 +427,117 @@ class _ConnectionManager:
             self._accept_thread = accept_thread
             return self._bound_url
 
+    def _wake_accept_locked(self) -> None:
+        if self._wake_w is not None:
+            try:
+                self._wake_w.send(b"\x01")
+            except OSError:
+                pass
+
     def _accept_loop(self, listen_sock: socket.socket, wake_r: socket.socket) -> None:
         selector = selectors.DefaultSelector()
-        selector.register(listen_sock, selectors.EVENT_READ, data="accept")
-        selector.register(wake_r, selectors.EVENT_READ, data="wake")
+        selector.register(listen_sock, selectors.EVENT_READ, "accept")
+        selector.register(wake_r, selectors.EVENT_READ, "wake")
+        watching = True
+        backoff_until: float | None = None
+
+        def pause_accept(backoff: float | None = None) -> None:
+            nonlocal watching, backoff_until
+            if watching:
+                selector.unregister(listen_sock)
+                watching = False
+            if backoff is not None:
+                backoff_until = time.monotonic() + backoff
+
         try:
             while True:
-                for key, _ in selector.select():
-                    if key.data == "wake":
-                        return
+                cap = _MAX_CONCURRENT_HANDSHAKES
+                if not watching:
+                    with self.lock:
+                        if self._closing or self._closed:
+                            return
+                        under_cap = len(self._handshake_threads) < cap
+                        re_register = backoff_until is None and under_cap
+                        self._accept_paused = not re_register
+                    if re_register:
+                        selector.register(listen_sock, selectors.EVENT_READ, "accept")
+                        watching = True
+
+                rem = (
+                    max(0.0, backoff_until - time.monotonic())
+                    if backoff_until is not None
+                    else None
+                )
+                events = selector.select(timeout=rem)
+                if backoff_until is not None and time.monotonic() >= backoff_until:
+                    backoff_until = None
+
+                if any(key.data == "wake" for key, _ in events):
                     while True:
                         try:
-                            conn, _ = listen_sock.accept()
+                            if not wake_r.recv(1024):
+                                return
                         except BlockingIOError:
                             break
                         except OSError:
-                            if self._closing or self._closed:
-                                return
-                            break
-                        with self.lock:
-                            if (
-                                self._closing
-                                or self._closed
-                                or len(self._handshake_threads)
-                                >= _MAX_CONCURRENT_HANDSHAKES
-                            ):
-                                conn.close()
-                                continue
-                            worker = threading.Thread(
-                                target=self._handle_inbound,
-                                args=(conn,),
-                                name="ibverbs-handshake",
-                                daemon=True,
-                            )
-                            try:
-                                worker.start()
-                            except Exception:
-                                conn.close()
-                                continue
+                            return
+                    with self.lock:
+                        if self._closing or self._closed:
+                            return
+                    backoff_until = None
+                if not any(key.data == "accept" for key, _ in events):
+                    continue
+
+                while True:
+                    with self.lock:
+                        if self._closing or self._closed:
+                            return
+                        at_cap = len(self._handshake_threads) >= cap
+                    if at_cap:
+                        pause_accept()
+                        break
+                    try:
+                        conn, _ = listen_sock.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        if self._closing or self._closed:
+                            return
+                        pause_accept(0.05)
+                        break
+                    started = False
+                    with self.lock:
+                        if self._closing or self._closed:
+                            conn.close()
+                            return
+                        worker = threading.Thread(
+                            target=self._handle_inbound,
+                            args=(conn,),
+                            name="ibverbs-handshake",
+                            daemon=True,
+                        )
+                        try:
+                            worker.start()
+                        except Exception:
+                            conn.close()
+                        else:
                             self._handshake_socks.add(conn)
                             self._handshake_threads.add(worker)
+                            started = True
+                    if not started:
+                        pause_accept(0.05)
+                        break
         finally:
             selector.close()
 
     def _handle_inbound(self, conn: socket.socket) -> None:
-        deadline = time.monotonic() + self._timeout
         qp = send_cq = recv_cq = None
         installed = False
         remote_id: str | None = None
         tracked_inbound = False
         try:
             with conn:
+                deadline = time.monotonic() + self._timeout
                 try:
                     req = _recv_frame(conn, deadline=deadline)
                     req_id = req.get("engine_id")
@@ -492,7 +576,6 @@ class _ConnectionManager:
                         1, min(self._caps.max_rd_atomic, remote_rd_atomic)
                     )
                     reject: dict[str, Any] | None = None
-                    local_info: Any = None
                     with self.lock:
                         existing = self._peers.get(remote_id)
                         if self._closing or self._closed:
@@ -520,13 +603,13 @@ class _ConnectionManager:
                         else:
                             self._inbound_connecting.add(remote_id)
                             tracked_inbound = True
-                            qp, send_cq, recv_cq, local_info = _create_rc_qp(
-                                self._ib, self._context, self._pd, self._caps
-                            )
                     if reject is not None:
                         _send_frame(conn, reject, deadline=deadline)
                         return
 
+                    qp, send_cq, recv_cq, local_info = _create_rc_qp(
+                        self._ib, self._context, self._pd, self._caps
+                    )
                     _connect_rc_qp(
                         qp,
                         remote_info,
@@ -621,16 +704,21 @@ class _ConnectionManager:
                     self._inbound_connecting.discard(remote_id)
                 self._handshake_socks.discard(conn)
                 self._handshake_threads.discard(threading.current_thread())
+                if (
+                    self._accept_paused
+                    and len(self._handshake_threads) < _MAX_CONCURRENT_HANDSHAKES
+                ):
+                    self._accept_paused = False
+                    self._wake_accept_locked()
                 self._peer_cv.notify_all()
 
-    def _connect_self_locked(self) -> _Peer | None:
-        existing = self._peers.get(self._engine_id)
-        if existing is not None and not existing.failed:
-            return None
-        qp, send_cq, recv_cq, info = _create_rc_qp(
-            self._ib, self._context, self._pd, self._caps
-        )
+    def _connect_self(self) -> int:
+        qp = send_cq = recv_cq = None
+        installed = False
         try:
+            qp, send_cq, recv_cq, info = _create_rc_qp(
+                self._ib, self._context, self._pd, self._caps
+            )
             _connect_rc_qp(
                 qp,
                 info,
@@ -638,15 +726,26 @@ class _ConnectionManager:
                 access=self._access_flags,
                 max_rd_atomic=self._caps.max_rd_atomic,
             )
-        except Exception:
-            _close_qp_handles(qp, send_cq, recv_cq)
-            raise
-        self._next_peer_token += 1
-        self._peers[self._engine_id] = _Peer(
-            self._engine_id, qp, send_cq, recv_cq, token=self._next_peer_token
-        )
-        self._peer_cv.notify_all()
-        return existing
+            replaced: _Peer | None = None
+            with self.lock:
+                self._ensure_open()
+                existing = self._peers.get(self._engine_id)
+                if existing is None or existing.failed:
+                    self._next_peer_token += 1
+                    tok = self._next_peer_token
+                    self._peers[self._engine_id] = _Peer(
+                        self._engine_id, qp, send_cq, recv_cq, token=tok
+                    )
+                    replaced = existing
+                    installed = True
+            _close_peer_quietly(replaced)
+        finally:
+            if not installed:
+                _close_qp_handles(qp, send_cq, recv_cq)
+            with self.lock:
+                self._connecting.discard(self._engine_id)
+                self._peer_cv.notify_all()
+        return 0
 
     def _wait_for_peer_locked(self, remote_id: str, deadline: float) -> None:
         while True:
@@ -667,32 +766,24 @@ class _ConnectionManager:
         _validate_timeout(timeout)
         timeout = self._timeout if timeout is None else timeout
         deadline = time.monotonic() + timeout
-        replaced_self: _Peer | None = None
-        is_self = False
         with self._locked(timeout):
             self._ensure_open()
             parsed = _PeerUrl.deserialize(peer_url)
             remote_id = parsed.engine_id
-            if remote_id == self._engine_id:
-                replaced_self = self._connect_self_locked()
-                is_self = True
-            else:
-                while (
-                    remote_id in self._connecting
-                    or remote_id in self._inbound_connecting
-                ):
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise TimeoutError("timed out waiting for peer connection")
-                    self._peer_cv.wait(timeout=rem)
-                    self._ensure_open()
-                existing = self._peers.get(remote_id)
-                if existing is not None and not existing.failed:
-                    return 0
-                self._connecting.add(remote_id)
-        if is_self:
-            _close_peer_quietly(replaced_self)
-            return 0
+            while (
+                remote_id in self._connecting or remote_id in self._inbound_connecting
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("timed out waiting for peer connection")
+                self._peer_cv.wait(timeout=rem)
+                self._ensure_open()
+            existing = self._peers.get(remote_id)
+            if existing is not None and not existing.failed:
+                return 0
+            self._connecting.add(remote_id)
+        if remote_id == self._engine_id:
+            return self._connect_self()
 
         qp = send_cq = recv_cq = None
         sock: socket.socket | None = None
@@ -720,9 +811,9 @@ class _ConnectionManager:
                         and remote_id not in self._inbound_connecting
                     ):
                         return 0
-                    qp, send_cq, recv_cq, local_info = _create_rc_qp(
-                        self._ib, self._context, self._pd, self._caps
-                    )
+                qp, send_cq, recv_cq, local_info = _create_rc_qp(
+                    self._ib, self._context, self._pd, self._caps
+                )
                 retry_busy = False
                 retry_replace = False
                 retry_inbound = False
@@ -934,11 +1025,7 @@ class _ConnectionManager:
         with self.lock:
             self._closing = True
             self._peer_cv.notify_all()
-            if self._wake_w is not None:
-                try:
-                    self._wake_w.send(b"\x01")
-                except OSError:
-                    pass
+            self._wake_accept_locked()
             accept_thread = self._accept_thread
 
         if (
