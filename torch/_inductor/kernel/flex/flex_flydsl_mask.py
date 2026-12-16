@@ -10,6 +10,7 @@ import torch
 from torch.fx import Node
 from torch.utils._ordered_set import OrderedSet
 
+from ...ir import fixed_layout_snapshot
 from ...virtualized import V
 
 
@@ -117,7 +118,10 @@ def lower_flydsl_mask_graph(
             for buffer in mask_mod_other_buffers
         )
         buffer_strides = tuple(
-            tuple(V.graph.sizevars.guard_int(value) for value in buffer.get_stride())
+            tuple(
+                V.graph.sizevars.guard_int(value)
+                for value in fixed_layout_snapshot(buffer).stride
+            )
             for buffer in mask_mod_other_buffers
         )
         buffer_dtypes = tuple(buffer.get_dtype() for buffer in mask_mod_other_buffers)

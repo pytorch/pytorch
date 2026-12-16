@@ -1287,6 +1287,116 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         )
         self.assertEqual(len(shape_env.guards), 1)
 
+    @parametrize(
+        "case",
+        (
+            ("capture", 1, lambda x, r, acc, row, col: r - x * col.view(1, 8, 2), None),
+            ("transform", 1, lambda x, r, acc, row, col: r - x.exp(), None),
+            ("sibling", 1, lambda x, r, acc, row, col: r - acc.view(4, 8, 2) * 2, None),
+            ("m_scale", 0, lambda x, r, acc, row, col: x * 2.0 - r, None),
+            (
+                "m_row_capture",
+                0,
+                lambda x, r, acc, row, col: x * row.view(2, 2, 1) - r,
+                None,
+            ),
+            (
+                "m_column_capture",
+                0,
+                lambda x, r, acc, row, col: x * col.view(1, 1, 16) - r,
+                "different grouped layouts",
+            ),
+            (
+                "mixed_views",
+                1,
+                lambda x, r, acc, row, col: r - x * acc.view(4, 8, 2).exp(),
+                "recognized broadcast",
+            ),
+            (
+                "second_reduction",
+                1,
+                lambda x, r, acc, row, col: r - x * x.amax(-1, keepdim=True),
+                "one generated physical reduction",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_feed_main_scaled_source_analysis(self, case):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        _, axis, combine, error = case
+        shape, dim = ((2, 2, 16), 1) if axis == 0 else ((4, 8, 2), -1)
+
+        def body(a, b, row, col):
+            acc = torch.mm(a, b)
+            x = acc.view(shape)
+            return combine(x, x.sum(dim, keepdim=True), acc, row, col).view(4, 16)
+
+        a, b = torch.randn(4, 8), torch.randn(8, 16)
+        graph_module = make_fx(body)(a, b, torch.randn(4, 1), torch.randn(1, 16))
+        gemm = gemm_node(graph_module, torch.ops.aten.mm.default)
+        if error is not None:
+            with self.assertRaisesRegex(NotImplementedError, error):
+                analyze_flex_gemm_epilogue(graph_module, gemm)
+            return
+        analysis = analyze_flex_gemm_epilogue(graph_module, gemm)
+        local_reduce = analysis.outputs.local_reduce
+        self.assertTrue(local_reduce.feeds_main)
+        self.assertEqual(local_reduce.match.geometry.axis, axis)
+
+    def test_m_axis_pointwise_main_with_large_group_aux_not_rejected_as_feed_main(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def body(a, b):
+            acc = torch.mm(a, b)
+            x = acc.view(2, 64, 16)
+            return (x.exp() * x.sigmoid()).view(128, 16), x.abs().amax(1)
+
+        graph_module = make_fx(body)(torch.randn(128, 8), torch.randn(8, 16))
+        analysis = analyze_flex_gemm_epilogue(
+            graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+        )
+        local_reduce = analysis.outputs.local_reduce
+        self.assertIsNotNone(local_reduce)
+        self.assertFalse(local_reduce.feeds_main)
+        self.assertEqual(local_reduce.match.geometry.axis, 0)
+        self.assertEqual(local_reduce.match.geometry.group, 64)
+
+    def test_n_axis_grouped_rejects_unviewed_col_capture_when_m_equals_n_groups(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for expr in (
+            lambda x, r, col: (r - x * col).view(8, 16),
+            lambda x, r, col: (x - r * col).view(8, 16),
+        ):
+
+            def body(a, b, col):
+                acc = torch.mm(a, b)
+                x = acc.view(8, 8, 2)
+                return expr(x, x.sum(-1, keepdim=True), col)
+
+            graph_module = make_fx(body)(
+                torch.randn(8, 8), torch.randn(8, 16), torch.randn(8, 1)
+            )
+            with self.assertRaisesRegex(
+                NotImplementedError, "different grouped layouts"
+            ):
+                analyze_flex_gemm_epilogue(
+                    graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+                )
+
     def test_output_contraction_does_not_contract_other_axes(self):
         from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
             analyze_flex_gemm_epilogue,
@@ -2601,6 +2711,175 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         with self.assertRaisesRegex(Exception, "currently support only aten.mm"):
             torch.compile(addmm_fn, backend="inductor", fullgraph=True)(bias, a, b)
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @parametrize(
+        "case",
+        (
+            # QuACK reads tiles per batch; a batch-shared tile is not a bmm capture.
+            (
+                "shared_tile",
+                torch.bmm,
+                lambda acc, t: acc * t,
+                (4, 5),
+                "captured tensor epilogue args must match",
+            ),
+            (
+                "aux",
+                torch.bmm,
+                lambda acc, t: (acc * t, acc + 1),
+                (2, 1, 5),
+                "generic aux tuple epilogues currently support only",
+            ),
+            (
+                "baddbmm",
+                torch.baddbmm,
+                lambda acc, t: acc * t,
+                (2, 1, 5),
+                "captured tensor reads currently support only aten.mm, aten.bmm",
+            ),
+            # An expanded [B, M, 2N] main output would read the row in the wrong domain.
+            (
+                "output_transform",
+                torch.bmm,
+                lambda acc, t: torch.cat([acc * t, acc], -1),
+                (2, 1, 8),
+                "shape-preserving main output",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_generated_bmm_capture_rejects_unsupported_scope(self, case):
+        _, gemm, epilogue, capture_shape, error = case
+        n = capture_shape[-1]
+        a, b = torch.randn(2, 4, 8), torch.randn(2, 8, n)
+        operands = (torch.randn(2, 4, n), a, b) if gemm is torch.baddbmm else (a, b)
+
+        def fn(capture, *operands):
+            return flex_gemm(
+                gemm,
+                operands,
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        with self.assertRaisesRegex(Exception, error):
+            torch.compile(fn, backend="inductor", fullgraph=True)(
+                torch.randn(capture_shape), *operands
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @parametrize(
+        "case",
+        (
+            (
+                "vector",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * c.view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "cast_column",
+                torch.bmm,
+                (8, 1),
+                lambda acc, c: acc * c.bfloat16().float().view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "squeezed_row",
+                torch.bmm,
+                (8, 1, 8),
+                lambda acc, c: acc * c.squeeze(1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "prims_reshape",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * torch.ops.prims.reshape.default(c, [8, 1, 1]),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "dtype_view",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * c.view(torch.int32).float(),
+                "reshape or reinterpret captures",
+            ),
+            # Eager scales each batch; a [B, 1] capture would read as a column.
+            (
+                "flattened_acc",
+                torch.bmm,
+                (8, 1),
+                lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
+                r"keep the \[B, M, N\] axes",
+            ),
+            # Non-bmm epilogues also drop non-terminal dtype views and axis flips.
+            (
+                "mm_axis_flip",
+                torch.mm,
+                (1, 8),
+                lambda acc, c: acc * c.view(8, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "mm_nonterminal_dtype_view",
+                torch.mm,
+                (1, 8),
+                lambda acc, c: acc.view(torch.int32).float() + c,
+                "GEMM-derived dtype views must be terminal",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_epilogue_rejects_axis_and_dtype_views(self, case):
+        _, gemm, shape, epilogue, fix = case
+        gemm_shape = (8, 8) if gemm is torch.mm else (8, 8, 8)
+        a, b = torch.randn(gemm_shape), torch.randn(gemm_shape)
+
+        def fn(a, b, capture):
+            return flex_gemm(
+                gemm,
+                (a, b),
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        with self.assertRaisesRegex(
+            InductorError, f"preserve broadcast axes and dtype.*{fix}"
+        ):
+            torch.compile(fn, fullgraph=True)(a, b, torch.randn(shape))
+
+    def test_capture_view_preserves_axes_nd_splits(self):
+        from torch._inductor.kernel.flex_gemm.lowering import (
+            _capture_view_preserves_axes,
+        )
+
+        # Varlen-K interleaved captures split the last axis of a 3-D tensor.
+        self.assertTrue(
+            _capture_view_preserves_axes(
+                (6, 72, 192), (6, 72, 96, 2), bmm_captures=False
+            )
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes(
+                (6, 72, 192), (6, 72, 96, 2), bmm_captures=True
+            )
+        )
+        # Normalized 1-D [N] captures have [1, N] metadata before w.view(N/g, g).
+        self.assertTrue(
+            _capture_view_preserves_axes((1, 64), (8, 8), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (1, 8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((4, 4), (4, 4, 1), bmm_captures=False)
+        )
 
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
@@ -5822,6 +6101,99 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         ).check("feeds_main=True").check("combine='add'").check(
             "prepass_combine='add'"
         ).run(code)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @parametrize("form", ("r_minus_xw", "xw_minus_r", "affine"))
+    def test_mm_local_reduce_feeds_main_through_scaled_source(self, form):
+        # A 2-point Hadamard per column pair: y0 = (x0 + x1) / sqrt(2) and
+        # y1 = (x0 - x1) / sqrt(2) = (r - 2 * x1) / sqrt(2), with r the pair sum.
+        m, n, k = 256, 256, 64
+        odd = (torch.arange(n, device="cuda") % 2).float()[None, :]
+        scale = 2**-0.5
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, 2)
+            r = x.sum(-1, keepdim=True)
+            w = (2 * odd).view(1, -1, 2)
+            if form == "r_minus_xw":
+                y = (r - x * w) * scale
+            elif form == "xw_minus_r":
+                y = (x * w - r) * -scale
+            else:
+                y = r * scale + x * (-w * scale)
+            return y.view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        FileCheck().check("feeds_main=True").check("combine='add'").run(code)
+
+        pairs = (a.double() @ b.double()).view(m, -1, 2)
+        hadamard = torch.stack(
+            (pairs[..., 0] + pairs[..., 1], pairs[..., 0] - pairs[..., 1]), -1
+        ).view(m, n)
+        self.assertMatchesLowPrecisionEager(
+            actual, epilogue_fn(a @ b), hadamard * scale, k
+        )
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    def test_mm_local_m_reduce_feeds_main_through_scaled_source(self):
+        m, n, k, group = 256, 128, 64, 8
+
+        def epilogue_fn(acc):
+            x = acc.float().view(-1, group, n)
+            r = x.sum(1, keepdim=True)
+            return (x * 2.0 - r).view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        self.assertPhysicalFeedMainCode(code, group)
+        self.assertMatchesLowPrecisionEager(
+            actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), k
+        )
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    def test_mm_local_reduce_feed_main_rejects_source_mixing_grouped_views(self):
+        m, n = 128, 128
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, 2)
+            r = x.sum(-1, keepdim=True)
+            # The operand multiplies two grouped views; neither is "the" source.
+            return (r - x * acc.float().view(m, -1, 2).exp()).view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(64, n, device="cuda", dtype=torch.bfloat16)
+        with self.assertRaisesRegex(
+            InductorError, "feed the main output through a recognized broadcast"
+        ):
+            torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
 
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
@@ -9492,6 +9864,129 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
 
 
 instantiate_device_type_tests(TestFlexGemmGroupedMmDevice, globals(), only_for="cuda")
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(not SM100OrLater, "SM100+ required")
+class TestFlexGemmBatchedCaptureDevice(FlexGemmTestCase):
+    """bmm captures read per batch or shared across batches."""
+
+    B, M, K, N = 3, 201, 64, 256
+
+    def makeCaptures(self, case, device):
+        B, M, N = self.B, self.M, self.N
+        # Offset each batch so reading another batch's capture is a large error.
+        offset = torch.arange(B, device=device).view(B, 1, 1)
+        if case == "per_batch":
+            # ACE-style gate sliced from modulation[B, 6, N]: batch stride 6N.
+            modulation = self.makeTensor(B, 6, N, device=device) + offset
+            residual = self.makeTensor(B, M, N, device=device) + offset
+            col = torch.rand(B, M, 1, device=device) + offset
+            return modulation[:, 5:6, :], residual, col
+        row = self.makeTensor(N, device=device) + 1
+        col = torch.rand(1, M, 1, device=device)
+        scalar = torch.full((1, 1, 1), 0.5, device=device)
+        return row, col, scalar
+
+    @parametrize("case", ("per_batch", "shared"))
+    def test_bmm_captures_match_reference(self, device, case):
+        a = self.makeTensor(self.B, self.M, self.K, device=device)
+        b = self.makeTensor(self.B, self.K, self.N, device=device)
+        x, y, z = self.makeCaptures(case, device)
+
+        def epilogue_fn(acc, x, y, z):
+            if case == "shared":
+                x = x.view(1, 1, self.N)
+            return (acc.float() * x + y) * z
+
+        def fn(a, b, x, y, z):
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue_fn(acc, x, y, z),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b, x, y, z
+        )
+
+        self.assertWorstElementMatchesLowPrecisionEager(
+            actual,
+            epilogue_fn(torch.bmm(a, b), x, y, z),
+            (torch.bmm(a.double(), b.double()) * x.double() + y.double()) * z.double(),
+            self.K,
+        )
+        self.assertFlexGemmGeneratedCode(code)
+        self.assertNotIn("extern_kernels.bmm(", code)
+
+    def test_bmm_captures_dynamic_batch(self, device):
+        def epilogue(acc, gate, residual):
+            return (acc.float() * gate.float() + residual.float()).to(acc.dtype)
+
+        def fn(a, weight, gate, residual):
+            b = weight.t().unsqueeze(0).expand(a.shape[0], -1, -1)
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue(acc, gate, residual),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        weight = self.makeTensor(self.N, self.K, device=device)
+        for index, (batch, rows) in enumerate(((2, 125), (4, 201))):
+            a = self.makeTensor(batch, rows, self.K, device=device)
+            modulation = self.makeTensor(batch, 6, self.N, device=device)
+            gate = modulation[:, 5:6, :]
+            residual = self.makeTensor(batch, rows, self.N, device=device)
+            if index == 0:
+                actual, (code,) = run_and_get_code(compiled, a, weight, gate, residual)
+                self.assertFlexGemmGeneratedCode(code)
+                self.assertNotIn("extern_kernels.bmm(", code)
+            else:
+                actual = compiled(a, weight, gate, residual)
+            self.assertMatchesLowPrecisionEager(
+                actual,
+                epilogue(a @ weight.t(), gate, residual),
+                (a.double() @ weight.double().t()) * gate.double() + residual.double(),
+                self.K,
+            )
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_bmm_capture_terminal_dtype_view(self, device):
+        # A terminal storage view of a GEMM-derived value is not a capture view.
+        a = self.makeTensor(self.B, self.M, self.K, device=device)
+        b = self.makeTensor(self.B, self.K, self.N, device=device)
+        row = self.makeTensor(self.B, 1, self.N, device=device)
+
+        def fn(a, b, row):
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: (acc * row).view(torch.float16),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b, row
+        )
+        self.assertFlexGemmGeneratedCode(code)
+        self.assertEqual(actual.dtype, torch.float16)
+        self.assertMatchesLowPrecisionEager(
+            actual.view(torch.bfloat16),
+            torch.bmm(a, b) * row,
+            torch.bmm(a.double(), b.double()) * row.double(),
+            self.K,
+        )
+
+
+instantiate_device_type_tests(
+    TestFlexGemmBatchedCaptureDevice, globals(), only_for="cuda"
+)
 
 
 @skipIfNoCuteDSL
