@@ -179,6 +179,8 @@ class BlackwellBMMConfig:
     data_partition_factor: int = 1
     separate_epilogue_store: bool = True
     two_ctas: bool = False
+    # Offer the config only when K spans at least this many BLOCK_K tiles.
+    min_k_tiles: int = 1
 
 
 def is_blackwell_bmm_2cta_compatible(
@@ -206,6 +208,11 @@ BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS = (
     BlackwellBMMConfig(64, 64, 128, 5, 4),
     BlackwellBMMConfig(128, 128, 128, 3, 8),
     BlackwellBMMConfig(128, 256, 64, 4, 8),
+    # A 128-wide N tile reads each batch's A once for N <= 128 (the 64-wide
+    # tile reads it once per N tile). Not offered when K fits in one BLOCK_K
+    # tile: Triton builds without the folded-K partition-skew fix (fb-triton
+    # #5406) can deadlock on this config there.
+    BlackwellBMMConfig(64, 128, 64, 6, 4, min_k_tiles=2),
     # Offered only where paired CTAs run (Meta autoWS and a safe output).
     BlackwellBMMConfig(128, 256, 64, 5, 8, two_ctas=True),
     BlackwellBMMConfig(128, 128, 128, 4, 4, two_ctas=True),
