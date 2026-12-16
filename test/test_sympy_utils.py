@@ -54,7 +54,11 @@ from torch.utils._sympy.reference import (
 )
 from torch.utils._sympy.singleton_int import SingletonInt
 from torch.utils._sympy.solve import INEQUALITY_TYPES, mirror_rel_op, try_solve
-from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._sympy.value_ranges import (
+    bound_sympy,
+    SymPyValueRangeAnalysis,
+    ValueRanges,
+)
 from torch._inductor.bounds import ValueRangeAnalysis
 from torch._inductor.index_propagation import TypedExpr
 
@@ -320,6 +324,33 @@ class TestValueRanges(TestCase):
         self.assertEqual(
             bound_sympy(x**-1, {x: ValueRanges(3, 4)}), ValueRanges.unknown()
         )
+
+    def test_bound_sympy_shared_subexpressions(self):
+        x = sympy.Symbol("x", integer=True)
+        expr = x
+        for _ in range(8):
+            expr = FloorDiv(expr + 1, 2) + FloorDiv(expr + 2, 3)
+
+        ranges = {x: ValueRanges(1, 3)}
+        with mock.patch.object(
+            SymPyValueRangeAnalysis, "floordiv", wraps=SymPyValueRangeAnalysis.floordiv
+        ) as floordiv:
+            self.assertEqual(bound_sympy(expr, ranges), ValueRanges(2, 3))
+        self.assertEqual(floordiv.call_count, len(expr.atoms(FloorDiv)))
+
+        # Reusing the same dict must not reuse bounds from an earlier call.
+        ranges[x] = ValueRanges(0, 0)
+        self.assertEqual(bound_sympy(expr, ranges), ValueRanges(0, 0))
+
+    def test_bound_sympy_custom_range_lookups(self):
+        class Ranges(dict):
+            get = mock.Mock(side_effect=[ValueRanges(2, 2), ValueRanges(4, 4)])
+
+        x = sympy.Symbol("x", integer=True)
+        shared = FloorDiv(x, 2)
+        expr = sympy.Add(shared, shared, evaluate=False)
+        ranges = Ranges({x: ValueRanges(2, 2)})
+        self.assertEqual(bound_sympy(expr, ranges), ValueRanges(3, 3))
 
     @parametrize("fn", BINARY_OPS)
     @parametrize("dtype", ("int", "float"))
@@ -685,6 +716,16 @@ class TestValueRanges(TestCase):
 
 class TestSympyInterp(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_shared_subexpressions_preserve_missing_handler_calls(self):
+        x = sympy.Symbol("x", integer=True)
+        shared = x + 1
+        expr = sympy.Add(shared, shared, evaluate=False)
+        missing = mock.Mock(side_effect=[2, 4])
+        self.assertEqual(
+            sympy_interp(PythonReferenceAnalysis, {}, expr, missing_handler=missing),
+            (2 + 1) + (4 + 1),
+        )
 
     @parametrize(
         "fn", UNARY_OPS + BINARY_OPS + UNARY_BOOL_OPS + BINARY_BOOL_OPS + COMPARE_OPS

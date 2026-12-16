@@ -201,6 +201,7 @@ def sympy_interp(
     *,
     index_dtype: torch.dtype = torch.int64,
     missing_handler: Callable[[sympy.Symbol], object] | None = None,
+    _memo: dict[sympy.Basic, Any] | None = None,
 ) -> Any:
     # Handle base cases
     dtype = None
@@ -221,8 +222,11 @@ def sympy_interp(
         else:
             raise KeyError(expr)
 
-    # Recursive case
-    return _run_sympy_handler(
+    # Only pure analyses can reuse results. Other handlers may build FX nodes.
+    if _memo is not None and expr in _memo:
+        return _memo[expr]
+
+    result = _run_sympy_handler(
         analysis,
         [
             sympy_interp(
@@ -231,9 +235,13 @@ def sympy_interp(
                 arg,
                 index_dtype=index_dtype,
                 missing_handler=missing_handler,
+                _memo=_memo,
             )
             for arg in expr.args
         ],
         expr,
         index_dtype=index_dtype,
     )
+    if _memo is not None:
+        _memo[expr] = result
+    return result
