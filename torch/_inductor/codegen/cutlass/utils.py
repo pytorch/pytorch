@@ -101,12 +101,7 @@ def try_import_cutlass() -> bool:
 
     # contains both cutlass and cutlass_library
     # we need cutlass for eVT
-    cutlass_dir = (
-        config.xpu.cutlass_dir
-        if torch.xpu._is_compiled()
-        else config.cutlass.cutlass_dir
-    )
-    cutlass_python_path = path_join(cutlass_dir, "python")
+    cutlass_python_path = path_join(config.cutlass.cutlass_dir, "python")
     torch_root = os.path.abspath(os.path.dirname(torch.__file__))
     mock_src_path = os.path.join(
         torch_root,
@@ -139,9 +134,7 @@ def try_import_cutlass() -> bool:
                         raise AssertionError(
                             f"{dst_link} is not a symlink. Try to remove {dst_link} manually and try again."
                         )
-                    if os.path.realpath(os.readlink(dst_link)) != os.path.realpath(
-                        src_path,
-                    ):
+                    if not os.path.samefile(dst_link, src_path):
                         raise AssertionError(
                             f"Symlink at {dst_link} does not point to {src_path}"
                         )
@@ -188,13 +181,33 @@ def try_import_cutlass() -> bool:
     return False
 
 
-def _normalize_xpu_arch(arch: str) -> str:
-    if arch.startswith("Xe"):
-        return arch[2:]
-    if 12 <= int(arch) and int(arch) <= 50:
-        return arch
-    else:
-        raise NotImplementedError(f"Unsupported xpu arch: {arch}")
+def is_cutlass_arch_supported(device_type: str) -> bool:
+    if device_type == "xpu":
+        return get_xpu_arch_for_sycl_tla() is not None
+    if device_type != "cuda":
+        return False
+
+    from ..cuda.compile_utils import _cuda_arch_number
+
+    arch = get_cuda_arch()
+    if arch is None:
+        return False
+    try:
+        capability = _cuda_arch_number(arch)
+    except ValueError:
+        return False
+    # Keys of cc_map; cutlass_cppgen is deprecated, so this set is frozen:
+    # https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/python/cutlass_cppgen/backend/evt/passes/util.py
+    return capability in (80, 86, 89, 90, 100, 101, 103)
+
+
+def _normalize_xpu_arch(arch: str | None) -> str:
+    if arch is not None:
+        if arch.startswith("Xe"):
+            return arch[2:]
+        if 12 <= int(arch) <= 50:
+            return arch
+    raise NotImplementedError(f"Unsupported xpu arch: {arch}")
 
 
 def _normalize_cuda_arch(arch: str) -> str:
@@ -246,15 +259,6 @@ def toolkit_version(device_type: str) -> str:
         return get_xpu_version()
     else:
         return get_cuda_version()
-
-
-def get_device_cutlass_config(device_type: str):
-    """Get device-specific CUTLASS config (xpu/cuda overrides general cutlass config)."""
-    if device_type == "xpu":
-        return config.xpu
-    from ...config import cutlass as inductor_cutlass_config
-
-    return inductor_cutlass_config
 
 
 @dataclass

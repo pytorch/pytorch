@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import threading
 import typing
 import warnings
 import weakref
@@ -28,7 +29,7 @@ except ImportError:
 
 if TYPE_CHECKING:
     # importing _POOL_HANDLE at runtime toplevel causes an import cycle
-    from torch.cuda import _POOL_HANDLE, MemPool
+    from torch.cuda import _POOL_HANDLE, HostMemPool, MemPool
     from torch.utils._cuda_debug import _CUDAGraphInputLivenessTracker
     from torch.utils.hooks import RemovableHandle
 
@@ -47,6 +48,7 @@ __all__ = [
     "make_graphed_callables",
     "export_dot",
     "export_graph_data",
+    "rewrite_small_memsets",
     "register_graph_capture_start_hook",
     "register_graph_capture_end_hook",
     "register_graph_instantiate_hook",
@@ -70,6 +72,8 @@ def _get_pool_id(pool: _GraphPool | None) -> _POOL_HANDLE | None:
         return None
     if _is_mem_pool(pool):
         return typing.cast("_POOL_HANDLE", pool.id)
+    if isinstance(pool, torch.cuda.HostMemPool):
+        raise TypeError("A HostMemPool cannot be used as a graph capture pool")
     return typing.cast("_POOL_HANDLE", pool)
 
 
@@ -115,6 +119,206 @@ def _require_cuda_bindings() -> None:
             "This CUDAGraph API requires the cuda-bindings package; "
             "install it with `pip install cuda-bindings`."
         )
+
+
+# ---------------------------------------------------------------------------
+# Opt-in capture-end hook (rewrite_small_memsets): replace small memset nodes
+# in a captured cudaGraph_t with graph_fill_kernel from ATen/cuda/CUDAGraph.cu,
+# resolved once per device via cudaGetFuncBySymbol.
+# ---------------------------------------------------------------------------
+_graph_fill_kernel_cache: dict[int, int] = {}
+_graph_fill_kernel_lock = threading.Lock()
+
+
+def _get_graph_fill_kernel(device: int) -> int:
+    """Return cached CUfunction handle for graph_fill_kernel on ``device``."""
+    with _graph_fill_kernel_lock:
+        func = _graph_fill_kernel_cache.get(device)
+        if func is None:
+            func = torch._C._cuda_get_graph_fill_kernel(device)
+            _graph_fill_kernel_cache[device] = func
+        return func
+
+
+def _replace_node_with_kernel(
+    raw: Any,
+    node: Any,
+    func: int,
+    grid_x: int,
+    block_x: int,
+    arg_bufs: list[ctypes._SimpleCData],
+    carry_annotations: bool,
+) -> Any:
+    """Replace ``node`` in ``raw`` with a 1-D kernel node, preserving incoming
+    and outgoing dependencies, edge data, and ``mark_kernels`` annotations."""
+    from torch.cuda._graph_annotations import transfer_node_annotation
+
+    drv: Any = _cuda_driver
+    rt: Any = _cuda_runtime
+    _, _, nd = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+    deps, dep_edges, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, nd))
+    _, _, no = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+    outs, out_edges, _ = _check_cuda_bindings(
+        drv.cuGraphNodeGetDependentNodes(node, no)
+    )
+
+    arg_ptrs = (ctypes.c_void_p * len(arg_bufs))(
+        *[ctypes.addressof(b) for b in arg_bufs]
+    )
+    params = drv.CUgraphNodeParams()
+    params.type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+    k = params.kernel
+    k.func = drv.CUfunction(func)
+    k.gridDimX, k.gridDimY, k.gridDimZ = grid_x, 1, 1
+    k.blockDimX, k.blockDimY, k.blockDimZ = block_x, 1, 1
+    k.sharedMemBytes = 0
+    k.kernelParams = ctypes.addressof(arg_ptrs)
+    k.extra = 0
+    kernel_node = _check_cuda_bindings(
+        drv.cuGraphAddNode(raw, deps, dep_edges if deps else None, len(deps), params)
+    )
+    if no:
+        _check_cuda_bindings(
+            drv.cuGraphAddDependencies(raw, [kernel_node] * no, outs, out_edges, no)
+        )
+    old_tools_id = (
+        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
+        if carry_annotations
+        else None
+    )
+    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
+    if old_tools_id is not None:
+        transfer_node_annotation(
+            old_tools_id,
+            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kernel_node)),
+        )
+    return kernel_node
+
+
+def _get_rewritable_graph_nodes(raw: Any, target_type: Any) -> list[Any]:
+    """Return nodes of ``target_type`` in ``raw``, raising before any mutation if
+    the graph contains memory allocation/free nodes (which forbid node destruction)."""
+    from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+    drv: Any = _cuda_driver
+    mem_types = (
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_ALLOC,
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_FREE,
+    )
+    matches = []
+    has_mem_node = False
+    for node in _get_graph_nodes(raw):
+        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
+        ntype = _get_node_type(node)
+        if ntype == target_type:
+            matches.append(node)
+        elif ntype in mem_types:
+            has_mem_node = True
+    if matches and has_mem_node:
+        raise RuntimeError(
+            "cannot rewrite nodes in a graph containing memory allocation or free nodes"
+        )
+    return matches
+
+
+def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
+    """Replace the memset nodes of at most ``max_bytes`` bytes in ``graph``'s captured
+    ``cudaGraph_t`` with fill-kernel nodes; returns the number of nodes rewritten. See
+    :func:`rewrite_small_memsets`."""
+    from torch.cuda import _graph_annotations
+    from torch.cuda._graph_annotations import _is_tools_id_unavailable
+
+    drv: Any = _cuda_driver
+    rt: Any = _cuda_runtime
+    raw = graph.raw_cuda_graph()
+    carry_annotations = (
+        _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
+    )
+    rewritten = 0
+    for node in _get_rewritable_graph_nodes(
+        raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+    ):
+        p = _check_cuda_bindings(rt.cudaGraphMemsetNodeGetParams(node))
+        if int(p.height) != 1 or int(p.elementSize) != 1:
+            continue
+        nbytes = int(p.width)
+        if nbytes == 0 or nbytes > max_bytes:
+            continue
+        dst, value = int(p.dst), int(p.value) & 0xFF
+        device = int(_check_cuda_bindings(rt.cudaPointerGetAttributes(dst)).device)
+        fill_func = _get_graph_fill_kernel(device)
+        block_x = torch._C._cuda_graph_fill_block_size
+        prefix = (16 - (dst & 15)) & 15
+        nvec = max(0, nbytes - prefix) >> 4
+        grid_x = max(1, min((nvec + block_x - 1) // block_x, 0x7FFFFFFF))
+        arg_bufs: list[ctypes._SimpleCData] = [
+            ctypes.c_uint64(dst),
+            ctypes.c_uint8(value),
+            ctypes.c_uint64(nbytes),
+        ]
+        _replace_node_with_kernel(
+            raw, node, fill_func, grid_x, block_x, arg_bufs, carry_annotations
+        )
+        rewritten += 1
+    return rewritten
+
+
+def rewrite_small_memsets(*, max_bytes: int = 8192) -> Callable[[CUDAGraph], None]:
+    r"""Return a capture-end hook that replaces the memset nodes of at most
+    ``max_bytes`` bytes in the captured graph (what ``zero_()`` on a small dense tensor
+    records) with fill-kernel nodes, keeping their dependencies, edge data and
+    ``mark_kernels`` annotations. The memory a replay writes is unchanged. What graph
+    inspection reports is not: node types, counts and handles from
+    :meth:`CUDAGraph.raw_cuda_graph`, the output of ``get_graph_data`` and
+    :func:`export_dot`, and profiler traces, where those ``Memset`` events become fill
+    kernels.
+
+    Nothing registers this hook by default. Register it on the graphs that should be
+    rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of
+    the process with :func:`register_graph_capture_end_hook`::
+
+        g = torch.cuda.CUDAGraph()
+        g.register_capture_end_hook(torch.cuda.graphs.rewrite_small_memsets())
+
+    Whether it helps depends on the graph: a small memset node replays slower than a
+    kernel node and interrupts the launch pipelining of the kernels around it, but
+    whether the replacement kernel is scheduled together with its neighbours depends on
+    conditions that are not a stable interface. Measure replay time before enabling it.
+
+    Only what ``cudaMemsetAsync`` records (1-D, byte-sized elements) is rewritten; nodes
+    inside child or conditional graphs are left alone. A node that cannot be rewritten
+    raises: with a per-graph registration the error propagates out of the capture, while
+    global hooks have their errors swallowed like those of any other global hook. In
+    particular, a graph that contains memory allocation or free nodes does not allow
+    nodes to be destroyed, so the hook raises on it.
+
+    Annotations are carried over only when the hook runs at the end of a capture made
+    with ``torch.cuda.graph(..., enable_annotations=True)``. Two cases are neither
+    detected nor supported: a memset captured on a green-context stream, and a memset
+    whose destination belongs to another device than the stream it was captured on.
+
+    Requires the cuda-bindings package (13.2 or newer) and a CUDA 13.2 or newer driver;
+    raises :class:`RuntimeError` otherwise.
+
+    .. warning::
+        This API is in beta and may change in future releases.
+    """
+    if torch.version.cuda is None or torch.version.hip is not None:
+        raise RuntimeError("rewrite_small_memsets is only supported on Nvidia CUDA")
+    _require_cuda_bindings()
+    from torch.cuda._utils import _ensure_cuda_version
+
+    _ensure_cuda_version(
+        13020,
+        "rewrite_small_memsets requires a CUDA 13.2+ driver and cuda-bindings 13.2+",
+    )
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+
+    def _hook(cuda_graph: CUDAGraph) -> None:
+        _rewrite_small_memset_nodes(cuda_graph, max_bytes)
+
+    return _hook
 
 
 class _RetainedCallbacks:
@@ -564,11 +768,10 @@ class CUDAGraph(_CUDAGraph):
             return
         if self._annotation_key_by == "source":
             # Annotations stay keyed to the capture graph: the consumer reads CUPTI's
-            # sourceGraphNodeId, which reports the node each exec node came from. Host and
-            # memcpy nodes are the exception -- CUPTI reports no source id for those, so
-            # they still need an exec-keyed copy (see alias_sourceless_to_exec_graph). The
-            # capture id, and any exec id an alias landed under, go to the destroy hooks,
-            # which is what purges these entries when the graph dies.
+            # sourceGraphNodeId, which reports the node each exec node came from.
+            # Nodes that can emit activities without a source ID also get an exec key
+            # (see alias_sourceless_to_exec_graph). The destroy hooks receive the capture
+            # ID and any alias exec IDs so they can purge the entries when the graph dies.
             from torch.cuda._graph_annotations import alias_sourceless_to_exec_graph
 
             aliased_exec_id = alias_sourceless_to_exec_graph(self)
@@ -632,6 +835,8 @@ class CUDAGraph(_CUDAGraph):
         if self._tracker is not None:
             self._tracker.stop()
             self._tracker = None
+        if _is_mem_pool(pool):
+            torch.cuda.memory._check_mem_pool_device(pool, torch.cuda.current_device())
         super().capture_begin(
             pool=_get_pool_id(pool), capture_error_mode=capture_error_mode
         )
@@ -699,6 +904,32 @@ class CUDAGraph(_CUDAGraph):
         by ``raw_cuda_graph``.
         """
         super().instantiate()
+        self._post_instantiate()
+
+    def set_raw_cuda_graph_exec(self, graph_exec: int) -> None:
+        r"""Adopt an externally instantiated executable for this CUDA graph.
+
+        Requires ``keep_graph=True`` and a completed capture. ``graph_exec`` must
+        be a live executable created from this instance's ``raw_cuda_graph()``.
+        To match PyTorch's CUDA instantiation, create it with
+        ``cudaGraphInstantiateFlagAutoFreeOnLaunch`` and
+        ``cudaGraphInstantiateFlagUseNodePriority``.
+        This object owns the installed executable and destroys it on reset or
+        collection. The replaced executable is not destroyed: save its handle
+        before this call and manage its lifetime in caller code. Finish outstanding
+        work and destroy detached executables before resetting or collecting this
+        object, since they still reference its captured resources.
+
+        Passing ``0`` clears the installed executable without destroying it;
+        a subsequent ``replay()`` uses the usual on-demand instantiation.
+        Nonzero handles run annotation remapping and instantiate hooks.
+        Ownership transfers before hooks run, even if a hook raises.
+        """
+        super().set_raw_cuda_graph_exec(graph_exec)
+        if graph_exec:
+            self._post_instantiate()
+
+    def _post_instantiate(self) -> None:
         self._maybe_remap_annotations()
         # Fire registered instantiate hooks (e.g. a profiler observer inspecting the freshly
         # instantiated graph). Registering a hook is the opt-in; no consumer -> a no-op.
@@ -779,7 +1010,11 @@ class CUDAGraph(_CUDAGraph):
         r"""Return opaque tokens for all memory pools retained by this graph."""
         return [torch.cuda._POOL_HANDLE(pool) for pool in super().pools()]
 
-    def _retain_pool(self, pool: _GraphPool) -> None:
+    def _retain_pool(self, pool: _GraphPool | HostMemPool) -> None:
+        # A HostMemPool cannot be a graph's pool, but a graph that routes to it
+        # during capture keeps it.
+        if isinstance(pool, torch.cuda.HostMemPool):
+            return super()._retain_pool(typing.cast("_POOL_HANDLE", pool.id))
         pool_id = _get_pool_id(pool)
         if pool_id is None:
             raise RuntimeError("CUDAGraph._retain_pool expected a memory pool")
@@ -817,7 +1052,12 @@ class CUDAGraph(_CUDAGraph):
         return super().raw_cuda_graph()
 
     def raw_cuda_graph_exec(self) -> int:
-        r"""Returns the underlying cudaGraphExec_t. ``instantiate`` must have been called if ``keep_graph`` is True, or ``capture_end`` must have been called if ``keep_graph`` is False. If you call ``instantiate()`` after ``raw_cuda_graph_exec()``, the previously returned cudaGraphExec_t will be destroyed. It is your responsibility not to use this object after destruction.
+        r"""Return the currently installed cudaGraphExec_t.
+
+        An executable must have been instantiated or installed through
+        :meth:`set_raw_cuda_graph_exec`. Calling ``instantiate()`` afterwards
+        destroys the previously returned executable; do not use it after
+        destruction.
 
         See the following for APIs for how to manipulate this object: `Graph Execution <https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__GRAPH__EXEC.html>`_ and `cuda-python Graph Execution bindings <https://nvidia.github.io/cuda-python/cuda-bindings/latest/module/runtime.html#graph-execution>`_
         """
@@ -826,8 +1066,8 @@ class CUDAGraph(_CUDAGraph):
     def get_graph_data(self) -> dict:
         r"""Return a dictionary describing the graph's topology and node metadata.
 
-        ``keep_graph`` must be True.  The graph must have been instantiated
-        (via :meth:`instantiate`) before calling this method.
+        ``keep_graph`` must be True. An executable must be available through
+        :meth:`instantiate` or :meth:`set_raw_cuda_graph_exec` before this call.
         Requires the ``cuda.bindings`` package.
 
         Returns a dictionary with structure::
@@ -912,6 +1152,7 @@ class CUDAGraph(_CUDAGraph):
         if self._instantiate_graph_data is not None:
             return self._instantiate_graph_data
         from torch.cuda._graph_annotations import (
+            _get_graph_nodes,
             _get_node_type,
             _is_tools_id_unavailable,
         )
@@ -954,10 +1195,8 @@ class CUDAGraph(_CUDAGraph):
 
         raw = self.raw_cuda_graph()
 
-        _, num = _check_cuda_bindings(_cuda_runtime.cudaGraphGetNodes(raw, numNodes=0))
-        nodes, num = _check_cuda_bindings(
-            _cuda_runtime.cudaGraphGetNodes(raw, numNodes=num)
-        )
+        nodes = _get_graph_nodes(raw)
+        num = len(nodes)
 
         handle_to_idx: dict[int, int] = {}
         node_infos: list[dict] = []
@@ -1313,10 +1552,10 @@ class graph:
         if stream is None and self.__class__.default_capture_stream is None:
             self.__class__.default_capture_stream = torch.cuda.Stream()
 
-        pool_id = _get_pool_id(pool)
-        self.pool: tuple[()] | tuple[_POOL_HANDLE] = (
-            () if pool_id is None else (pool_id,)
-        )
+        # Keep a MemPool object so that capture_begin can check its device.
+        if not _is_mem_pool(pool):
+            pool = _get_pool_id(pool)
+        self.pool: tuple[()] | tuple[_GraphPool] = () if pool is None else (pool,)
         self.capture_stream = (
             stream if stream is not None else self.__class__.default_capture_stream
         )
@@ -1711,7 +1950,7 @@ def make_graphed_callables(
         for _ in range(len(callables))
     ]
 
-    mempool = graph_pool_handle() if pool is None else _get_pool_id(pool)
+    mempool = graph_pool_handle() if pool is None else pool
 
     # Warmup
     # Hopefully prevents cudnn benchmarking and other lazy-initialization cuda work

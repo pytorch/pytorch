@@ -144,21 +144,23 @@ class CuspyConfig(_ProfilerExtensionConfig):
     CPU activity is currently required because Cuspy merges its trace with the
     CPU trace.
 
+    .. versionchanged:: 2.16
+        Graph event-node spans use ``enable_cuda_sync_events``; the separate
+        ``enable_event_node_ids`` option has been removed.
+
     Args:
         enable_cuda_sync_events (bool, optional): Collect CUDA synchronization
-            activities.
+            activities and graph event-record node spans. Graph-event spans and
+            annotations require CUDA driver support for 13.5; older drivers omit them.
         enable_environment_counters (bool, optional): Collect GPU environment
             counters.
         enable_graph_dependencies (bool, optional): Record CUDA graph
             dependency edges.
-        enable_event_node_ids (bool, optional): Associate CUDA events with CUDA
-            graph event-record nodes.
     """
 
     enable_cuda_sync_events: bool = False
     enable_environment_counters: bool = False
     enable_graph_dependencies: bool = False
-    enable_event_node_ids: bool = False
 
     def _to_config_entries(self) -> dict[str, str]:
         return {}
@@ -444,9 +446,6 @@ class _KinetoProfile:
                     enable_graph_dependencies=bool(
                         self._custom_profiler_config.get("enable_graph_dependencies")
                     ),
-                    enable_event_node_ids=bool(
-                        self._custom_profiler_config.get("enable_event_node_ids")
-                    ),
                 )
             if ProfilerActivity.CPU not in self.activities:
                 raise ValueError("Cuspy currently requires CPU activity")
@@ -461,12 +460,6 @@ class _KinetoProfile:
                 from torch.profiler._cuspy._graph_deps import _GraphDependencyRecorder
 
                 _GraphDependencyRecorder().arm()
-            # Same early-arm rationale for the CUDA_EVENT -> graph event-record node bridge:
-            # the recorder reads each graph's event nodes at its one-time instantiate().
-            if self._cuspy_config.enable_event_node_ids:
-                from torch.profiler._cuspy._event_nodes import _EventNodeRecorder
-
-                _EventNodeRecorder().arm()
         elif "cuspy_async_export" in self._custom_profiler_config:
             raise ValueError(
                 "cuspy_async_export is only supported with the cuspy backend"
@@ -478,6 +471,19 @@ class _KinetoProfile:
 
     def stop(self) -> None:
         self.stop_trace()
+
+    def _stop_trace_collection(self) -> None:
+        if self.profiler is None:
+            raise AssertionError(
+                "Profiler must be initialized before stopping collection"
+            )
+        if self._use_cuspy:
+            raise ValueError(
+                "_stop_collection() is not supported with the cuspy backend"
+            )
+        if self.execution_trace_observer:
+            self.execution_trace_observer.stop()
+        self.profiler._stop_collection()
 
     def prepare_trace(self) -> None:
         if hasattr(torch, "_inductor"):
@@ -560,10 +566,6 @@ class _KinetoProfile:
                 # Node->node CUDA-graph dependency arrows are opt-in (extra work at graph
                 # instantiate + arrow rendering); off unless the config requests them.
                 enable_graph_dependencies=self._cuspy_config.enable_graph_dependencies,
-                # Join CUDA_EVENT records (graph event-record nodes, e.g. NCCL under
-                # NCCL_GRAPH_MIXING_SUPPORT) back to their graph_node_id. Opt-in: pulls in the
-                # CUDA_EVENT record kind.
-                enable_event_node_ids=self._cuspy_config.enable_event_node_ids,
                 # gzip level for the native .pftrace encoder (0-9; 1 = fast, the default).
                 pftrace_compression_level=int(
                     self._custom_profiler_config.get("pftrace_compression_level", 1)
@@ -772,6 +774,88 @@ class _KinetoProfile:
                 raise
         else:
             self.profiler.export_chrome_trace(path, self._trace_metadata)
+
+    def export_perfetto_trace(self, path: str) -> None:
+        r"""
+        Exports the collected trace in Perfetto native protobuf (``.pftrace``)
+        format. If kineto is enabled, only the last cycle in schedule is
+        exported.
+
+        Paths ending in ``.gz`` use gzip compression; paths ending in ``.zst``
+        use zstd compression and require the optional ``zstandard`` or ``pyzstd``
+        package. Other paths are written directly by Kineto's Perfetto logger.
+
+        When the experimental Cuspy backend is enabled, ``path`` must include
+        ``.pftrace`` in its filename, ``.zst`` is not supported (raises
+        :class:`ValueError`), and Cuspy appends ``.gz`` if ``path`` does not
+        already end in ``.gz``.
+
+        A collected trace can only be exported once across
+        :meth:`export_chrome_trace` and :meth:`export_perfetto_trace`. Raises
+        :class:`RuntimeError` if Kineto cannot write the trace or was built
+        without Perfetto support. Exports that wrap compression in Python raise
+        :class:`OSError` on path errors.
+        """
+        if self.profiler is None:
+            raise AssertionError(
+                "Profiler must be initialized before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if self._use_cuspy:
+            if path.endswith(".zst"):
+                raise ValueError(
+                    "Zstd compression is not supported for Cuspy Perfetto traces"
+                )
+            if ".pftrace" not in os.path.basename(path):
+                raise ValueError(
+                    "Cuspy Perfetto trace output path must include "
+                    "'.pftrace' in its filename"
+                )
+            obs = self._cuspy_profiler_observer
+            if obs is None or not obs.available or self._cuspy_window_id is None:
+                _warn_once("Cuspy observer unavailable; skipping perfetto trace export")
+                if obs is not None and obs.available:
+                    obs.join()
+                self._cuspy_profiler_observer = None
+                self._cuspy_window_id = None
+                return
+            fp = tempfile.NamedTemporaryFile(  # noqa: SIM115
+                "w+t", suffix=".json", delete=False
+            )
+            fp.close()
+            try:
+                self.profiler.export_chrome_trace(fp.name, self._trace_metadata)
+                obs.set_export(self._cuspy_window_id, fp.name, path)
+            except BaseException:
+                if os.path.exists(fp.name):
+                    os.remove(fp.name)
+                raise
+            if not self._cuspy_async_export:
+                obs.join()
+                self._cuspy_profiler_observer = None
+                self._cuspy_window_id = None
+            return
+        # Validate compression before Kineto saves and consumes the trace, so a
+        # missing zstd dependency leaves it available for a later export.
+        trace_file_opener = _get_trace_file_opener(path)
+        if path.endswith((".gz", ".zst")):
+            partial_path = path + ".tmp"
+            try:
+                with (
+                    trace_file_opener(partial_path, "wb") as fout,
+                    tempfile.TemporaryDirectory() as tmpdir,
+                ):
+                    trace_path = os.path.join(tmpdir, "trace.pftrace")
+                    self.profiler.export_perfetto_trace(trace_path)
+                    with open(trace_path, "rb") as fin:
+                        shutil.copyfileobj(fin, fout)
+                os.replace(partial_path, path)
+            except BaseException:
+                if os.path.exists(partial_path):
+                    os.remove(partial_path)
+                raise
+        else:
+            self.profiler.export_perfetto_trace(path)
 
     def wait_for_exports(self) -> None:
         """Block until every deferred cuspy export is written, then unregister.
@@ -1020,9 +1104,10 @@ class ProfilerAction(Enum):
     Profiler actions that can be taken at the specified intervals.
 
     NONE, WARMUP, RECORD, and RECORD_AND_SAVE are user-facing values that may
-    be returned from a user-provided schedule. DEVICE_STOPPED is set
-    internally by the profiler when device collection stops early due to
-    errors; it must not be returned from a user-provided schedule.
+    be returned from a user-provided schedule. The profiler sets the others
+    internally, and a user-provided schedule must not return them:
+    DEVICE_STOPPED when device collection stops early due to errors, and
+    PENDING_FINALIZE from ``_stop_collection()`` until the trace is processed.
     """
 
     NONE = 0
@@ -1030,6 +1115,10 @@ class ProfilerAction(Enum):
     RECORD = 2
     RECORD_AND_SAVE = 3
     DEVICE_STOPPED = 4
+    PENDING_FINALIZE = 5
+
+
+_INTERNAL_ACTIONS = (ProfilerAction.DEVICE_STOPPED, ProfilerAction.PENDING_FINALIZE)
 
 
 def _unreachable_transition(prev: str, current: str) -> None:
@@ -1350,9 +1439,9 @@ class profile(_KinetoProfile):
         self.step_rec_fn: prof.record_function | None = None
 
         schedule_action = self.schedule(self.step_num)
-        if schedule_action == ProfilerAction.DEVICE_STOPPED:
+        if schedule_action in _INTERNAL_ACTIONS:
             raise ValueError(
-                "ProfilerAction.DEVICE_STOPPED is set internally by the "
+                f"ProfilerAction.{schedule_action.name} is set internally by the "
                 "profiler and must not be returned by a user-provided schedule"
             )
         self.current_action = schedule_action
@@ -1446,6 +1535,16 @@ class profile(_KinetoProfile):
                 self.prepare_trace,
                 self.start_trace,
             ],
+            # PENDING_FINALIZE: entered by _stop_collection() while recording.
+            # Collection has stopped, steps are absorbed, and stop() or
+            # _finalize() processes the trace.
+            (ProfilerAction.RECORD, ProfilerAction.PENDING_FINALIZE): [
+                self._stop_trace_collection,
+            ],
+            (ProfilerAction.RECORD_AND_SAVE, ProfilerAction.PENDING_FINALIZE): [
+                self._stop_trace_collection,
+            ],
+            (ProfilerAction.PENDING_FINALIZE, ProfilerAction.PENDING_FINALIZE): [],
             # Unreachable transitions:
             # - prev=NONE: step()'s entry guard excludes it, and start() and
             #   __init__ both reject DEVICE_STOPPED from a user schedule.
@@ -1465,6 +1564,7 @@ class profile(_KinetoProfile):
                 self._finalize_trace,
             ],
             (ProfilerAction.DEVICE_STOPPED, None): [],
+            (ProfilerAction.PENDING_FINALIZE, None): [self._finalize_trace],
         }
         # Start tracking increments to profiler step, this will be used
         # by Kineto
@@ -1503,6 +1603,41 @@ class profile(_KinetoProfile):
             )
         self.current_action = self._prev_schedule_action
 
+    def _stop_collection(self) -> None:
+        """Stop collecting and end the trace now, but leave processing it, and
+        ``on_trace_ready``, to a later :meth:`_finalize` or :meth:`stop`.
+
+        .. warning::
+            This is a private, experimental API. It may change or be removed
+            without notice.
+
+        This keeps that work out of a region being timed. Steps until then do
+        nothing. Does nothing if the profiler is not recording.
+        """
+        _warn_once(
+            "profile._stop_collection() is a private, experimental API and "
+            "may change or be removed without notice."
+        )
+        if self.current_action in (
+            ProfilerAction.RECORD,
+            ProfilerAction.RECORD_AND_SAVE,
+        ):
+            self._transit_action(self.current_action, ProfilerAction.PENDING_FINALIZE)
+            self.current_action = ProfilerAction.PENDING_FINALIZE
+
+    def _finalize(self) -> None:
+        """Process a trace stopped with :meth:`_stop_collection`.
+
+        .. warning::
+            This is a private, experimental API. It may change or be removed
+            without notice.
+
+        The trace still ends where collection stopped. Does nothing if no such
+        stop is pending.
+        """
+        if self.current_action == ProfilerAction.PENDING_FINALIZE:
+            self.stop()
+
     def step(self) -> None:
         """
         Signals the profiler that the next profiling step has started.
@@ -1520,9 +1655,9 @@ class profile(_KinetoProfile):
         # Note that we check schedule validity BEFORE changing the profiler's
         # internal state. This prevents the profiler from being in an invalid
         # state.
-        if schedule_action == ProfilerAction.DEVICE_STOPPED:
+        if schedule_action in _INTERNAL_ACTIONS:
             raise ValueError(
-                "ProfilerAction.DEVICE_STOPPED is set internally by the "
+                f"ProfilerAction.{schedule_action.name} is set internally by the "
                 "profiler and must not be returned by a user-provided schedule"
             )
 
@@ -1560,7 +1695,9 @@ class profile(_KinetoProfile):
         #   transitions already call prepare_trace, so overriding here would
         #   skip the reset and waste the next cycle.
 
-        if prev_action == ProfilerAction.DEVICE_STOPPED:
+        if prev_action == ProfilerAction.PENDING_FINALIZE:
+            self.current_action = ProfilerAction.PENDING_FINALIZE
+        elif prev_action == ProfilerAction.DEVICE_STOPPED:
             at_cycle_boundary = (
                 prev_schedule_action == ProfilerAction.RECORD_AND_SAVE
                 or self.current_action == ProfilerAction.NONE
