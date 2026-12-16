@@ -38,6 +38,7 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
     OpaqueUnaryFn_cos,
     PythonMod,
+    RoundDecimal,
     RShift,
     BitwiseFn_bitwise_and,
     simple_floordiv_gcd,
@@ -290,6 +291,17 @@ class TestCppPrinter(TestCase):
         printed = CppPrinter().doprint(TorchSymMax(sympy.Integer(4), s0))
         self.assertIn("std::max", printed)
         self.assertIn("static_cast<int64_t>", printed)
+
+    def test_round_decimal_integer_expressions(self):
+        from torch._inductor.codegen.mps import MetalExprPrinter
+
+        x = sympy.Symbol("x", integer=True)
+        for printer in (CppPrinter(), MetalExprPrinter()):
+            self.assertEqual(printer.doprint(RoundDecimal(x, 0)), "x")
+            with self.assertRaisesRegex(
+                ValueError, "only non-negative ndigits are currently supported"
+            ):
+                printer.doprint(RoundDecimal(x, -1))
 
 
 class TestValueRanges(TestCase):
