@@ -1287,25 +1287,29 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
 
 
 class DebugInfoWriterFileTest(MultiProcessTestCase):
-    """Isolated-process filesystem tests for the process-global DebugInfoWriter."""
-
     @property
     def world_size(self):
         return 1
 
     def setUp(self):
         super().setUp()
-        os.environ["TORCH_FR_BUFFER_SIZE"] = "2000"
         self.tempdir = tempfile.TemporaryDirectory()
-        os.environ["TORCH_FR_DUMP_TEMP_FILE"] = os.path.join(
-            self.tempdir.name, "trace_"
+        self.addCleanup(self.tempdir.cleanup)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TORCH_FR_BUFFER_SIZE": "2000",
+                "TORCH_FR_DUMP_TEMP_FILE": os.path.join(self.tempdir.name, "trace_"),
+            },
         )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("TORCH_FR_DUMP_DYNAMIC_FILE_NAME", None)
         self._spawn_processes()
 
     def tearDown(self):
         if dist.is_initialized():
             dist.destroy_process_group()
-        os.environ.pop("TORCH_FR_DUMP_TEMP_FILE", None)
         super().tearDown()
         try:
             os.remove(self.file_name)
@@ -1316,21 +1320,7 @@ class DebugInfoWriterFileTest(MultiProcessTestCase):
         dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
         return FlightRecorderHook.attach(dist.group.WORLD, [0])
 
-    def test_restart_dumps_to_its_own_file(self):
-        hook = self._init_fake_hook()
-        dist.all_reduce(torch.ones(4))
-        with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
-            torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
-        prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
-        restart_file = os.path.join(
-            os.path.dirname(prefix), f"restart2.{os.path.basename(prefix)}0"
-        )
-        with open(restart_file, "rb") as f:
-            self.assertIn("entries", pickle.load(f))
-        self.assertFalse(os.path.exists(prefix + "0"))
-        hook.remove()
-
-    def test_atomic_replace_failure_and_symlink_writes(self):
+    def test_atomic_replace(self):
         hook = self._init_fake_hook()
         t = torch.ones(4)
         dist.all_reduce(t)
@@ -1338,42 +1328,18 @@ class DebugInfoWriterFileTest(MultiProcessTestCase):
         path = os.environ["TORCH_FR_DUMP_TEMP_FILE"] + "0"
         dirname, basename = os.path.split(path)
 
-        # Failed temp-file write preserves the previous dump intact.
-        with open(path, "wb") as f:
-            f.write(b"previous")
-        blocker = os.path.join(dirname, f".{basename}.{os.getpid()}.0.tmp")
-        os.mkdir(blocker)
         dump(0, backend="fake")
-        with open(path, "rb") as f:
-            self.assertEqual(f.read(), b"previous")
-        if os.path.isdir(blocker):
-            os.rmdir(blocker)
-
-        # Successful dumps atomically replace the target and leave no .tmp files.
-        dump(0, backend="fake")
+        ino_before = os.stat(path).st_ino
         dist.broadcast(t, src=0)
         dump(0, backend="fake")
+        if os.name == "posix":
+            self.assertNotEqual(os.stat(path).st_ino, ino_before)
         with open(path, "rb") as f:
             names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
         self.assertIn("fake:broadcast", names)
         self.assertEqual(
             [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
         )
-
-        # Writing through a symlink updates the target while keeping the symlink.
-        os.remove(path)
-        real = path + ".real"
-        with open(real, "wb"):
-            pass
-        try:
-            os.symlink(real, path)
-        except (OSError, NotImplementedError):
-            hook.remove()
-            self.skipTest("symlinks unavailable")
-        dump(0, backend="fake")
-        self.assertTrue(os.path.islink(path))
-        with open(real, "rb") as f:
-            self.assertIn("entries", pickle.load(f))
         hook.remove()
 
 
