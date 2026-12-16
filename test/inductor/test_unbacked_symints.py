@@ -1902,13 +1902,14 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn, backend=make_backend(), fullgraph=True)(q5, k5, v5)
 
-        # Backed dynamic sizes: a value batch that differs from key's fails while compiling.
+        # Backed dynamic sizes keep main's behavior: a value batch that differs from
+        # key's fails in the broadcast, not in the key/value check.
         q6 = torch.randn(4, 2, 16, 16, device=device)
         v6 = torch.randn(2, 2, 16, 16, device=device)
         torch._dynamo.mark_dynamic(q6, 0)
         torch._dynamo.mark_dynamic(v6, 0)
-        with self.assertRaisesRegex(RuntimeError, msg):
-            torch.compile(fn_shared_qk, backend=make_backend(), fullgraph=True)(q6, v6)
+        with self.assertRaisesRegex(RuntimeError, "must match the existing size"):
+            torch.compile(fn_shared_qk, backend="eager", fullgraph=True)(q6, v6)
 
         # Concrete batch sizes keep main's checks: value may still broadcast (eager
         # backend only; the Triton templates do not support it on main either).
@@ -1940,6 +1941,30 @@ class TestUnbackedSymints(InductorTestCase):
         torch._dynamo.decorators.mark_unbacked(v9, 0, min=5)
         with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn, backend="eager", fullgraph=True)(q, q, v9)
+
+        # Backed sizes keep main's checks, also when 0/1 aren't specialized: the
+        # eager backend broadcasts a batch-1 value, and a batch-1 key with a block
+        # mask of query's batch is accepted.
+        v1 = torch.randn(1, 2, 16, 16, device=device)
+        bm4 = create_block_mask(causal, 4, None, 128, 128, device=device)
+        q128, k128 = torch.randn(4, 2, 128, 16, device=device), v4[:1].clone()
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            for f, args in (
+                (fn, (q, q, v1)),
+                (
+                    lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
+                    (q128, k128, k128),
+                ),
+                (
+                    lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
+                    (q128, k128, q128),
+                ),
+            ):
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    f, backend="eager", dynamic=True, fullgraph=True
+                )
+                self.assertEqual(compiled(*args), f(*args))
 
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]

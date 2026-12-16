@@ -2376,11 +2376,11 @@ def _check_traced_kv_batch(
     bv: int | torch.SymInt,
     bm_b: int | torch.SymInt | None,
 ) -> None:
-    """flex_attention's batch-size checks under torch.compile / torch.export.
+    """flex_attention's batch-size checks when a batch is unbacked.
 
-    Batch sizes that can be decided (static, or backed) get eager's checks. For
-    unbacked sizes that can't be decided nothing is guarded on; runtime asserts
-    are deferred instead, following the usual unbacked broadcasting policy (as
+    Batch sizes that can be decided get eager's checks. For unbacked sizes that
+    can't be decided nothing is guarded on; runtime asserts are deferred
+    instead, following the usual unbacked broadcasting policy (as
     infer_size does): key's batch broadcasts against query's only when it is
     statically 1, and then the block_mask's batch must match query's;
     otherwise query's and key's batches must be equal. When key broadcasts
@@ -2428,17 +2428,11 @@ def _check_traced_kv_batch(
             )
 
     # Value must match key's batch, since the Triton templates index value with
-    # key's batch. When no batch is unbacked, a value batch statically different
-    # from key's keeps main's behavior: the eager backend broadcasts a batch-1
-    # value, while the Triton templates can read past value when value's batch is 1
-    # and key's is > 1. Read before _check_kv_batch, whose asserts can replace an
-    # unbacked bq or bk with a constant.
-    unbacked = any(has_free_unbacked_symbols(b) for b in (bq, bk, bv))
+    # key's batch.
     _check_kv_batch(bk)
-    if unbacked or not statically_known_true(bk != bv):
-        torch._check_value(
-            bk == bv, lambda: "Expect key and value to have the same batch size."
-        )
+    torch._check_value(
+        bk == bv, lambda: "Expect key and value to have the same batch size."
+    )
 
 
 @overload
@@ -2626,10 +2620,12 @@ def flex_attention(
             )
     bq, bk, bv = query.size(0), key.size(0), value.size(0)
     bm_b = block_mask.kv_num_blocks.size(0) if block_mask is not None else None
-    # Only while compiling: these checks would also work in eager, but they would
-    # change which inputs error and how. isinstance(size, torch.SymInt) is False
-    # for sizes Dynamo traces, so the gate is is_compiling().
-    if torch.compiler.is_compiling():
+    # Only with an unbacked batch, where main's checks raise a data-dependent
+    # error. Static and backed batches keep main's checks, and value's batch is
+    # not compared, as on main: the eager backend broadcasts a batch-1 value, while
+    # the Triton templates can read past value when value's batch is 1 and key's
+    # is > 1.
+    if any(has_free_unbacked_symbols(b) for b in (bq, bk, bv)):
         _check_traced_kv_batch(bq, bk, bv, bm_b)
     elif query.size(0) != key.size(0):
         if block_mask is None:
