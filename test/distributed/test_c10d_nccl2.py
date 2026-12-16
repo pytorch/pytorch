@@ -502,11 +502,16 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         pg = dist.distributed_c10d._get_default_group()
         tensors = [torch.ones(4, device=self.device) for _ in range(2)]
         pg._start_coalescing(self.device)
-        dist.all_reduce_coalesced(tensors, async_op=True)
-        work = pg._end_coalescing(self.device)
+        try:
+            future = dist.all_reduce_coalesced(tensors, async_op=True)
+            # The op is queued, so its future is pending until the window closes.
+            self.assertFalse(future.done())
+        finally:
+            work = pg._end_coalescing(self.device)
         # The window returns the op's coalesced work, not a combined one.
         self.assertEqual(work.result(), tensors)
-        work.wait()
+        expected = [torch.full_like(t, self.world_size) for t in tensors]
+        self.assertEqual(future.wait(), expected)
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
@@ -564,18 +569,16 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
                 dist.isend(send_t, (self.rank + 1) % self.world_size),
                 dist.irecv(recv_t, (self.rank - 1) % self.world_size),
             ]
-            # Not issued yet, so the sentinels' result is still pending.
+            # Held until the window closes.
             pending = [not work.get_future_result().done() for work in works]
         finally:
             window = pg._end_coalescing(self.device)
         # Taken once: Work.get_future_result() polls the work.
         window_result = window.get_future_result()
         self.assertEqual(pending, [True, True])
-        # Each op's sentinel completes with the batch, not before it.
         for work in works:
             result = WorkResult(work.get_future_result().wait())
             self.assertEqual(result, WorkResult.SUCCESS)
-            self.assertTrue(window_result.done())
         window.wait()
         self.assertEqual(WorkResult(window_result.wait()), WorkResult.SUCCESS)
         peer = (self.rank - 1) % self.world_size
@@ -591,22 +594,38 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_coalescing_window_p2p_issue_error(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
-        # Non-contiguous: issuing the batch fails its contiguity check on every
-        # rank before any NCCL call.
-        send_t = torch.ones(4, 2, device=self.device).t()
+        peer = (self.rank - 1) % self.world_size
+        send_t = torch.full((4,), float(self.rank + 1), device=self.device)
+        recv_t = torch.full((4,), -1.0, device=self.device)
         pg._start_coalescing(self.device)
         try:
-            work = dist.isend(send_t, (self.rank + 1) % self.world_size)
-        except BaseException:
-            pg._end_coalescing(self.device)
-            raise
-        with self.assertRaisesRegex(ValueError, "Tensors must be contiguous"):
-            pg._end_coalescing(self.device)
-        self.assertEqual(
-            WorkResult(work.get_future_result().wait()), WorkResult.COMM_ERROR
-        )
-        # The group is still usable.
+            dist.isend(send_t, (self.rank + 1) % self.world_size)
+            dist.irecv(recv_t, peer)
+            with self.assertRaisesRegex(ValueError, "Tensors must be contiguous"):
+                dist.isend(torch.ones(4, 2, device=self.device).t(), peer)
+        finally:
+            window = pg._end_coalescing(self.device)
+        # The rejected op never entered the group: the ones before it launch.
+        window.wait()
+        self.assertEqual(recv_t, torch.full_like(recv_t, float(peer + 1)))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_batch_isend_irecv_invalid_op(self) -> None:
+        peer = (self.rank + 1) % self.world_size
         t = torch.ones(4, device=self.device)
+        invalid = [
+            (ValueError, "Tensors must be contiguous", t.expand(2, 4).t()),
+            (RuntimeError, "Unsupported tensor data type", t.short()),
+        ]
+        for error, message, tensor in invalid:
+            ops = [
+                dist.P2POp(dist.isend, t, peer),
+                dist.P2POp(dist.irecv, tensor, peer),
+            ]
+            with self.assertRaisesRegex(error, message):
+                dist.batch_isend_irecv(ops)
+        # Nothing was issued, so the group is still usable.
         dist.all_reduce(t)
         self.assertEqual(t, torch.full_like(t, self.world_size))
 
@@ -793,6 +812,136 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             RuntimeError, "No backend type associated with device type cuda"
         ):
             dist.new_group(backend="cpu:gloo", device_id=self.device)
+
+
+class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
+    COLLECTIVES = ["all_reduce", "all_gather", "reduce_scatter", "all_to_all"]
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "nccl2"
+
+    def setUp(self) -> None:
+        super().setUp()
+        torch.cuda.set_device(self.rank)
+
+    def _collectives(self, device, collective):
+        # Eight tensors per collective. Rank r contributes r + i + 1 to the i-th.
+        ranks = self.world_size
+        size = 32 * ranks if collective in ("reduce_scatter", "all_to_all") else 32
+        inputs = [torch.empty(size, device=device) for _ in range(8)]
+        outputs = inputs
+        if collective != "all_reduce":
+            size = 32 if collective == "reduce_scatter" else 32 * ranks
+            outputs = [torch.empty(size, device=device) for _ in range(8)]
+        if collective in ("all_reduce", "reduce_scatter"):
+            base = torch.full((32,), ranks * (ranks + 1) / 2, device=device)
+            expected = [base + ranks * i for i in range(8)]
+        else:
+            base = torch.arange(1.0, ranks + 1, device=device).repeat_interleave(32)
+            expected = [base + i for i in range(8)]
+
+        def refill():
+            # The sentinel makes a replay that launches nothing fail.
+            for i, (source, output) in enumerate(zip(inputs, outputs)):
+                output.fill_(-1)
+                source.fill_(self.rank + i + 1.0)
+
+        def issue():
+            for source, output in zip(inputs, outputs):
+                if collective == "all_reduce":
+                    dist.all_reduce(source)
+                elif collective == "all_gather":
+                    dist.all_gather_into_tensor(output, source)
+                elif collective == "reduce_scatter":
+                    dist.reduce_scatter_tensor(output, source)
+                else:
+                    dist.all_to_all_single(output, source, async_op=True)
+
+        return outputs, expected, refill, issue
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize(
+        "collective,device_window,async_ops,capture",
+        [
+            ("all_reduce", False, False, False),
+            ("all_gather", False, True, True),
+            ("reduce_scatter", True, False, False),
+            ("all_to_all", True, True, True),
+        ],
+    )
+    def test_coalesced_collectives(
+        self, device, collective, device_window, async_ops, capture
+    ) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        outputs, expected, refill, issue = self._collectives(device, collective)
+        window = device if device_window else None
+
+        def run():
+            with dist._coalescing_manager(device=window, async_ops=async_ops) as cm:
+                issue()
+            if async_ops:
+                cm.wait()
+
+        # Issue on a side stream to exercise the waits.
+        stream = torch.cuda.Stream(device=device)
+        refill()
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        self.assertEqual(outputs, expected)
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+            for _ in range(2):
+                refill()
+                graph.replay()
+                self.assertEqual(outputs, expected)
+            graph.reset()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(TEST_WITH_ROCM, "Checks NCCL CUDA kernel aggregation")
+    @parametrize("collective", COLLECTIVES)
+    def test_coalescing_reduces_launches(self, device, collective) -> None:
+        device = torch.device(torch.device(device).type, self.rank)
+        activities = [
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+        if activities[1] not in torch.profiler.supported_activities():
+            self.skipTest("CUDA profiling is unavailable")
+        _, _, refill, issue = self._collectives(device, collective)
+        refill()
+        issue()
+        torch.cuda.synchronize(device)
+        launches = []
+        for grouped in (False, True):
+            with torch.profiler.profile(activities=activities) as prof:
+                if grouped:
+                    with dist._coalescing_manager(device=device):
+                        issue()
+                else:
+                    issue()
+                torch.cuda.synchronize(device)
+            launches.append(
+                sum(
+                    event.device_type == torch.autograd.DeviceType.CUDA
+                    and not event.is_user_annotation
+                    and "nccl" in event.name.lower()
+                    for event in prof.events()
+                )
+            )
+        self.assertGreater(launches[1], 0)
+        self.assertLess(launches[1], launches[0])
+
+
+instantiate_device_type_tests(
+    ProcessGroupNCCL2CoalescingTest, globals(), only_for="cuda"
+)
 
 
 @instantiate_parametrized_tests
