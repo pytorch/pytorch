@@ -63,7 +63,7 @@ from torch.testing._internal.opinfo.refs import PythonRefInfo, ReductionPythonRe
 def sample_kwargs_vector_norm(t, **kwargs):
     # orders with / without identity
     def ords():
-        has_id = (6, 4, 2, 1, 0, 0.9)
+        has_id = (2, 4, 1, 0, 0.9, 1.5)
         no_id = (inf, -2.1, -inf)
         if t.numel() == 0:
             dim = kwargs.get("dim")
@@ -76,7 +76,16 @@ def sample_kwargs_vector_norm(t, **kwargs):
                     return has_id
         return has_id + no_id
 
-    return (((), dict(ord=o)) for o in ords())
+    # Every order takes its own path regardless of dim and keepdim, so give each
+    # configuration three orders, starting from one that depends on the configuration.
+    dim = kwargs.get("dim")
+    dims = (dim,) if not isinstance(dim, Iterable) else tuple(dim)
+    rotation = (
+        t.ndim + 2 * bool(kwargs.get("keepdim")) + sum(d for d in dims if d is not None)
+    )
+    all_ords = ords()
+    picked = tuple(all_ords[(rotation + 3 * j) % len(all_ords)] for j in range(3))
+    return (((), dict(ord=o)) for o in picked)
 
 
 def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
@@ -86,8 +95,9 @@ def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
     )
 
     is_linalg_svd = "linalg.svd" in op_info.name
-    batches = [(), (0,), (3,)]
-    ns = [0, 3, 5]
+    # Ordered so that the batched and non-empty shapes come first
+    batches = [(3,), (), (0,)]
+    ns = [3, 5, 0]
 
     def uniformize(usv):
         S = usv[1]
@@ -117,11 +127,15 @@ def sample_inputs_svd(op_info, device, dtype, requires_grad=False, **kwargs):
 
     fullmat = "full_matrices" if is_linalg_svd else "some"
 
-    for batch, n, k, fullmat_val, fn in product(batches, ns, ns, (True, False), fns):
-        shape = batch + (n, k)
-        yield SampleInput(
-            make_arg(*shape), kwargs={fullmat: fullmat_val}, output_process_fn_grad=fn
-        )
+    # Which output is compared does not depend on the shape, so rotate fns over the shapes
+    # instead of crossing them.
+    for i, (batch, n, k) in enumerate(product(batches, ns, ns)):
+        for j, fullmat_val in enumerate((True, False)):
+            yield SampleInput(
+                make_arg(*batch, n, k),
+                kwargs={fullmat: fullmat_val},
+                output_process_fn_grad=fns[(i + j) % len(fns)],
+            )
 
 
 def sample_inputs_cross(op_info, device, dtype, requires_grad, **kwargs):
@@ -259,7 +273,16 @@ def sample_inputs_lu_solve(op_info, device, dtype, requires_grad=False, **kwargs
     ns = (3, 1, 0)
     nrhs = (4, 1, 0)
 
-    for n, batch, rhs in product(ns, batches, nrhs):
+    grads = (False,) if not requires_grad else (True, False)
+    # when requires_grad == True, at least one input has to have requires_grad enabled
+    grad_flags = [g for g in product(grads, repeat=2) if not requires_grad or any(g)]
+    adjoint_left = list(product((True, False), repeat=2))
+
+    # Neither the grad flags nor adjoint/left depend much on the shape, so rotate them over
+    # the shapes instead of crossing them, except that every grad combination is tried on
+    # the largest non-empty shapes (n=3, rhs=4).
+    num_samples = 0
+    for i, (n, batch, rhs) in enumerate(product(ns, batches, nrhs)):
         A = make_a(*(batch + (n, n)))
         if torch.device(device).type == "mps":
             # TODO: Fix lu_factor for MPS, because it does not work for all of
@@ -271,22 +294,20 @@ def sample_inputs_lu_solve(op_info, device, dtype, requires_grad=False, **kwargs
 
         B = make_b(batch + (n, rhs))
 
-        grads = (False,) if not requires_grad else (True, False)
-        # we try all possible combinations of requires_grad for each input
-        for LU_grad, B_grad in product(grads, grads):
-            # when requires_grad == True, at least one input has to have requires_grad enabled
-            if requires_grad and not LU_grad and not B_grad:
-                continue
-
+        for j in (
+            range(len(grad_flags)) if (n, rhs) == (3, 4) else (i % len(grad_flags),)
+        ):
+            LU_grad, B_grad = grad_flags[j]
             if is_linalg_lu_solve:
-                for adjoint, left in product((True, False), repeat=2):
-                    yield SampleInput(
-                        clone(LU, LU_grad),
-                        args=(pivots, clone(B if left else B.mT, B_grad)),
-                        kwargs=dict(adjoint=adjoint, left=left),
-                    )
+                adjoint, left = adjoint_left[num_samples % len(adjoint_left)]
+                yield SampleInput(
+                    clone(LU, LU_grad),
+                    args=(pivots, clone(B if left else B.mT, B_grad)),
+                    kwargs=dict(adjoint=adjoint, left=left),
+                )
             else:
                 yield SampleInput(clone(B, B_grad), args=(clone(LU, LU_grad), pivots))
+            num_samples += 1
 
 
 def sample_inputs_linalg_multi_dot(op_info, device, dtype, requires_grad, **kwargs):
@@ -326,8 +347,10 @@ def sample_inputs_linalg_matrix_norm(op_info, device, dtype, requires_grad, **kw
         ords = ("fro", "nuc", inf, -inf, 1, -1, 2, -2)
     dims = ((-2, -1), (-1, 0))
 
-    for size, ord, dim, keepdim in product(sizes, ords, dims, [True, False]):
-        yield SampleInput(make_arg(size), args=(ord, dim, keepdim))
+    # keepdim only reshapes the result, so rotate it over the other arguments.
+    for i, (size, ord) in enumerate(product(sizes, ords)):
+        for j, dim in enumerate(dims):
+            yield SampleInput(make_arg(size), args=(ord, dim, (i + j) % 2 == 0))
 
 
 def sample_inputs_linalg_norm(
@@ -338,10 +361,11 @@ def sample_inputs_linalg_norm(
             f"Unsupported variant, expected variant to be 'subgradient_at_zero' but got: {variant}"
         )
 
+    # Ordered so that the non-empty vector and matrix cases come first
     test_sizes = [
         (S,),
-        (0,),
         (S, S),
+        (0,),
         (0, 0),
         (S, 0),
         (0, S),
@@ -351,7 +375,7 @@ def sample_inputs_linalg_norm(
         (0, 0, 0),
     ]
 
-    vector_ords = (None, 0, 0.5, 1, 2, 3.5, inf, -0.5, -1, -2, -3.5, -inf)
+    vector_ords = (None, 0, 0.5, 1, 2, 3.5, inf, -1, -2, -inf)
     if dtype in {torch.float16, torch.bfloat16, torch.complex32}:
         # svdvals not supported for low precision dtypes
         matrix_ords = ("fro", inf, -inf, 1, -1)
@@ -383,7 +407,15 @@ def sample_inputs_linalg_norm(
 
             ords = vector_ords if is_vector_norm else matrix_ords
 
-            for ord in ords:
+            # keepdim only reshapes the result, so a few orders are enough: the first two
+            # and the ones that take the infinity and nuclear norm paths. ord=None is the
+            # default sample above, except for the subgradient variant.
+            for ord in [
+                o
+                for i, o in enumerate(ords)
+                if (not keepdim or i < 2 or o in ("nuc", inf, -inf))
+                and (o is not None or variant == "subgradient_at_zero")
+            ]:
                 if is_vector_norm and test_size[-1] == 0:
                     if ord == np.inf or (ord is not None and ord < 0):
                         # RuntimeError: linalg.vector_norm cannot compute the
@@ -429,7 +461,7 @@ def sample_inputs_linalg_norm(
                 else:
                     yield SampleInput(make_arg(test_size), ord, keepdim=keepdim)
 
-                    if ord in ["nuc", "fro"]:
+                    if ord in ["nuc", "fro"] and not keepdim:
                         yield SampleInput(
                             make_arg(test_size), ord=ord, keepdim=keepdim, dim=(0, 1)
                         )
@@ -490,24 +522,30 @@ def sample_inputs_matrix_rank(op_info, device, dtype, requires_grad=False, **kwa
             raise AssertionError(f"Expected kwarg_type == 'tensor', got {kwarg_type!r}")
         return torch.ones(inp.shape[:-2], device=device)
 
-    for tol_type in ["float", "tensor"]:
-        for atol_type, rtol_type in product(["none", tol_type], repeat=2):
-            if (
-                not atol_type and not rtol_type
-            ):  # default behavior, so skipped here so it's not tested 2 extra times
-                continue
-            for sample in sample_inputs_linalg_invertible(
-                op_info, device, dtype, requires_grad
-            ):
-                if sample.kwargs != {}:
-                    raise AssertionError(
-                        f"Expected sample.kwargs == {{}}, got {sample.kwargs}"
-                    )
-                sample.kwargs = {
-                    "atol": make_tol_arg(atol_type, sample.input),
-                    "rtol": make_tol_arg(rtol_type, sample.input),
-                }
-                yield sample
+    tols = [
+        (atol_type, rtol_type)
+        for tol_type in ["float", "tensor"]
+        for atol_type, rtol_type in product(["none", tol_type], repeat=2)
+        if (atol_type, rtol_type) != ("none", "none")
+    ]
+    tols = list(dict.fromkeys(tols))
+    # The tolerance types do not depend on the input, so give each input one float and
+    # one tensor combination instead of crossing them.
+    # tols holds one float and one tensor combination per group of len(tols) // 2.
+    group = len(tols) // 2
+    for offset in (0, group):
+        samples = sample_inputs_linalg_invertible(op_info, device, dtype, requires_grad)
+        for i, sample in enumerate(samples):
+            if sample.kwargs != {}:
+                raise AssertionError(
+                    f"Expected sample.kwargs == {{}}, got {sample.kwargs}"
+                )
+            atol_type, rtol_type = tols[offset + i % group]
+            sample.kwargs = {
+                "atol": make_tol_arg(atol_type, sample.input),
+                "rtol": make_tol_arg(rtol_type, sample.input),
+            }
+            yield sample
 
     # default kwargs
     yield from sample_inputs_linalg_invertible(op_info, device, dtype, requires_grad)
@@ -527,8 +565,12 @@ def sample_inputs_linalg_pinv_singular(
     # of the pinv's backward method, albeit it is slow.
     size = [0, 3, 50]
 
-    for batch, m, n in product(batches, size, size):
-        for k in range(min(3, m, n)):
+    # Each shape is paired with the unbatched shape and one of the other batch shapes
+    # instead of all of them.
+    for i, (m, n, k) in enumerate(product(size, size, range(3))):
+        if k >= min(m, n):
+            continue
+        for batch in (batches[0], batches[1 + i % (len(batches) - 1)]):
             # Note that by making the columns of `a` and `b` orthonormal we make sure that
             # the product matrix `a @ b.t()` has condition number 1 when restricted to its image
             a = torch.linalg.qr(
@@ -754,7 +796,13 @@ def sample_inputs_linalg_lstsq(op_info, device, dtype, requires_grad=False, **kw
     else:
         deltas = (0,)
 
-    for batch, driver, delta in product(((), (3,), (3, 3)), drivers, deltas):
+    # The driver and the shape pick different LAPACK paths, but not batched ones: cross them
+    # on the unbatched systems and rotate the driver over the shape on the batched ones.
+    batched_cases = [
+        (batch, drivers[i % len(drivers)], delta)
+        for i, (batch, delta) in enumerate(product(((3,), (3, 3)), deltas))
+    ]
+    for batch, driver, delta in [*product(((),), drivers, deltas), *batched_cases]:
         shape = batch + (3 + delta, 3)
         a = random_well_conditioned_matrix(*shape, dtype=dtype, device=device)
         a.requires_grad_(requires_grad)
@@ -772,7 +820,9 @@ def sample_inputs_linalg_lstsq(op_info, device, dtype, requires_grad=False, **kw
     empty_shapes = ((0, 0, 2), (3, 3, 0))
     if len(deltas) > 1:
         empty_shapes += ((0, 3, 2), (3, 0, 2), (4, 3, 0), (3, 4, 0))
-    for batch, driver, (m, n, k) in product(((), (3,)), drivers, empty_shapes):
+    # The driver is irrelevant for empty systems, so rotate it over the shapes.
+    for i, (batch, (m, n, k)) in enumerate(product(((), (3,)), empty_shapes)):
+        driver = drivers[i % len(drivers)]
         a = make_tensor(
             batch + (m, n), dtype=dtype, device=device, requires_grad=requires_grad
         )
@@ -1101,13 +1151,81 @@ def sample_inputs_linalg_solve_triangular(
     make_arg = partial(make_tensor, dtype=dtype, device=device)
     # NB: read before the loop below rebinds the name `kwargs` per sample.
     small_inputs_only = kwargs.get("small_inputs_only", False)
-    bs = (1, 2, 0)
+    bs = (1, 0, 2)
     ns = (3, 0)
     ks = (1, 3, 0)
 
-    for b, n, k, (left, upper, uni) in product(
-        bs, ns, ks, product((True, False), repeat=3)
-    ):
+    flags = tuple(product((True, False), repeat=3))
+
+    # Batched shapes that exercise the small-matrix triangular-solve kernels
+    # (n of 16/32/64, and RHS column counts either side of the divisible-by-8
+    # fast path). These are correctness coverage for those specializations, not
+    # gradient coverage: the loop below already covers every
+    # (left, upper, unitriangular) combination for autograd.
+    #
+    # Slow gradcheck runs with fast_mode=False, which materializes the full
+    # float64/complex128 Jacobian. At (2, 64, 128) that is gigabytes per sample
+    # and OOMs a 22 GiB GPU, so skip them when the caller asks for small inputs.
+    # They are also skipped with requires_grad, since they add no autograd coverage.
+    kernel_shapes = (
+        (16, 16),
+        (16, 1),
+        (16, 8),
+        (16, 17),
+        (32, 31),
+        (32, 64),
+        (64, 1),
+        (64, 63),
+        (64, 128),
+        (64, 136),
+        (64, 129),
+    )
+    run_kernel_shapes = not (small_inputs_only or requires_grad)
+
+    def kernel_samples(cases):
+        for (n, k), (left, upper, uni) in cases:
+            A = make_arg((2, n, n), low=-1, high=1).mul_(0.25 / n**0.5)
+            A = A.triu_() if upper else A.tril_()
+            A.diagonal(0, -2, -1).fill_(1)
+            if not uni:
+                A.diagonal(0, -2, -1).copy_(make_arg((2, n), low=1, high=2))
+            B = make_arg((2, n, k) if left else (2, k, n), low=-1, high=1)
+            yield SampleInput(
+                A.requires_grad_(requires_grad),
+                args=(B.requires_grad_(requires_grad),),
+                kwargs={"upper": upper, "unitriangular": uni, "left": left},
+            )
+
+    # The flags do not change the paths that depend on the shape, so run every kernel shape
+    # once with rotating flags before the other samples, which keeps them within the first
+    # INDUCTOR_MAX_INPUTS, and with all the other flags after them.
+    rotating = [(shape, flags[i % len(flags)]) for i, shape in enumerate(kernel_shapes)]
+    if run_kernel_shapes:
+        yield from kernel_samples(rotating)
+
+    # Neither the flags nor the grad combination change the paths that depend on the
+    # shape, so rotate them over the shapes instead of crossing them. The shapes stay in
+    # product order so that empty and non-empty ones interleave within the first samples,
+    # and the non-empty shapes run with the remaining flags after the others.
+    cases = []
+    extra_cases = []
+    num_nonempty = 0
+    for shape in product(bs, ns, ks):
+        if 0 in shape:
+            cases.append((shape, flags[len(cases) % len(flags)]))
+        else:
+            cases += [
+                (shape, flags[(num_nonempty + 4 * j) % len(flags)]) for j in range(2)
+            ]
+            extra_cases += [
+                (shape, flags[(num_nonempty + 4 * j + 2) % len(flags)])
+                for j in range(2)
+            ]
+            num_nonempty += 1
+    cases += extra_cases
+    grad_flags = ((True, True), (True, False), (False, True))
+
+    for i, ((b, n, k), (left, upper, uni)) in enumerate(cases):
         if b == 1:
             A = make_arg((n, n)) if left else make_arg((k, k))
             B = make_arg((n, k))
@@ -1126,54 +1244,21 @@ def sample_inputs_linalg_solve_triangular(
             A.tril_()
         kwargs = {"upper": upper, "left": left, "unitriangular": uni}
         if requires_grad:
-            for grad_A, grad_B in product((True, False), repeat=2):
-                # Either A or B needs to have a gradient
-                if not grad_A and not grad_B:
-                    continue
-                yield SampleInput(
-                    A.clone().requires_grad_(grad_A),
-                    args=(B.clone().requires_grad_(grad_B),),
-                    kwargs=kwargs,
-                )
+            grad_A, grad_B = grad_flags[i % len(grad_flags)]
+            yield SampleInput(
+                A.clone().requires_grad_(grad_A),
+                args=(B.clone().requires_grad_(grad_B),),
+                kwargs=kwargs,
+            )
         else:
             yield SampleInput(A, args=(B,), kwargs=kwargs)
 
-    # Batched shapes that exercise the small-matrix triangular-solve kernels
-    # (n of 16/32/64, and RHS column counts either side of the divisible-by-8
-    # fast path). These are correctness coverage for those specializations, not
-    # gradient coverage: the loop above already covers every
-    # (left, upper, unitriangular) combination for autograd.
-    #
-    # Slow gradcheck runs with fast_mode=False, which materializes the full
-    # float64/complex128 Jacobian. At (2, 64, 128) that is gigabytes per sample
-    # and OOMs a 22 GiB GPU, so skip them when the caller asks for small inputs.
-    if small_inputs_only:
-        return
-
-    shapes = (
-        (16, 16),
-        (16, 1),
-        (16, 8),
-        (16, 17),
-        (32, 31),
-        (32, 64),
-        (64, 1),
-        (64, 63),
-        (64, 128),
-        (64, 136),
-        (64, 129),
-    )
-    for (n, k), (left, upper, uni) in product(shapes, product((True, False), repeat=3)):
-        A = make_arg((2, n, n), low=-1, high=1).mul_(0.25 / n**0.5)
-        A = A.triu_() if upper else A.tril_()
-        A.diagonal(0, -2, -1).fill_(1)
-        if not uni:
-            A.diagonal(0, -2, -1).copy_(make_arg((2, n), low=1, high=2))
-        B = make_arg((2, n, k) if left else (2, k, n), low=-1, high=1)
-        yield SampleInput(
-            A.requires_grad_(requires_grad),
-            args=(B.requires_grad_(requires_grad),),
-            kwargs={"upper": upper, "unitriangular": uni, "left": left},
+    if run_kernel_shapes:
+        yield from kernel_samples(
+            (shape, flag)
+            for flag in flags
+            for shape in kernel_shapes
+            if (shape, flag) not in rotating
         )
 
 

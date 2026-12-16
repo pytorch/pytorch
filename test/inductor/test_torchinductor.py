@@ -9195,6 +9195,66 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (x,))
 
+    @parametrize("requires_grad", (False, True))
+    def test_neg_view_input(self, requires_grad):
+        # Compiled code reads raw storage, so neg-bit inputs and tangents must be resolved.
+        x = torch.randn(4, dtype=torch.float64, device=self.device)
+        neg_view = torch._neg_view(-x).requires_grad_(requires_grad)
+        self.assertTrue(neg_view.is_neg())
+
+        def fn(a):
+            return a * 2 + 1
+
+        # The function is sign-sensitive: ignoring the neg bit gives 1 - 2x.
+        self.assertEqual(torch.compile(fn)(neg_view), fn(neg_view))
+
+        def square(a):
+            return a * a
+
+        a = x.clone().requires_grad_()
+        out = torch.compile(square)(a)
+        out.backward(torch._neg_view(-torch.ones_like(out)))
+        self.assertEqual(a.grad, 2 * x)
+
+    @parametrize("complex_input", (False, True))
+    def test_neg_conj_view_input_mutation(self, complex_input):
+        # The conj bit only exists on complex tensors; the neg bit is tested on real ones.
+        if complex_input:
+            x = torch.randn(4, dtype=torch.complex128, device=self.device)
+
+            def make():
+                return torch.conj_physical(x).conj()
+
+        else:
+            x = torch.randn(4, dtype=torch.float64, device=self.device)
+
+            def make():
+                return torch._neg_view(-x)
+
+        def mutate(a):
+            a.mul_(2)
+            return a + 1
+
+        def mutate_aliased(a, b):
+            a.mul_(2)
+            b.add_(1)
+            return a + b[0]
+
+        for fn, aliased in ((mutate, False), (mutate_aliased, True)):
+            expected_args = (make(),)
+            actual_args = (make(),)
+            if aliased:
+                expected_args += (expected_args[0][1:3],)
+                actual_args += (actual_args[0][1:3],)
+            expected = fn(*expected_args)
+            actual = torch.compile(fn)(*actual_args)
+            for got, want in ((actual, expected), (actual_args[0], expected_args[0])):
+                self.assertEqual(got.is_conj(), want.is_conj())
+                self.assertEqual(got.is_neg(), want.is_neg())
+                self.assertEqual(
+                    got.resolve_conj().resolve_neg(), want.resolve_conj().resolve_neg()
+                )
+
     def test_complex_real_imag_conj(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/171665
         # Tests that extracting real/imag from conjugated tensors works when compiled.
@@ -11033,6 +11093,25 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             return torch.full_like(a, 3)
 
         self.common(fn, (torch.rand(3, 4)[:, ::2],), exact_stride=True)
+
+    def test_like_size_one_dim_strides(self):
+        # Test that dense tensors produce exactly equivalent strides when a dimension
+        # has size 1.
+        fns: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = (
+            torch.empty_like,
+            torch.zeros_like,
+            torch.ones_like,
+            functools.partial(torch.full_like, fill_value=3),
+            torch.rand_like,
+            torch.randn_like,
+            functools.partial(torch.randint_like, high=10),
+        )
+        inputs = (
+            torch.rand(1, 5, device=self.device).t(),
+            torch.empty_strided((5, 1), (1, 100), device=self.device),
+        )
+        for fn, a in itertools.product(fns, inputs):
+            self.assertEqual(torch.compile(fn)(a).stride(), fn(a).stride())
 
     def test_full_truncation(self):
         def fn(a):
