@@ -1510,7 +1510,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     # with XsyevBatched (see #166004 and #203815). Keep these small enough
     # for regular CUDA CI rather than relying on largeTensorTest.
     @onlyCUDA
-    @skipCUDAIfRocm
     @skipCUDAIfNoCusolver
     @dtypes(torch.float32)
     @parametrize("batch_size", [65535, 65536, 100000])
@@ -8757,7 +8756,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @slowTest
     @skipCPUIfNoLapack
     @skipCUDAIfNoCusolver
-    @skipIfRocmVersionInRange([10, 2], [10, 3], "rocSOLVER gesvdj fails for batch > 65536, fixed by rocm-libraries#14170")
     @dtypes(*floating_and_complex_types())
     def test_lu_solve_batched_many_batches(self, device, dtype):
         def run_test(A_dims, b_dims):
