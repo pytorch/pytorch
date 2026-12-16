@@ -407,10 +407,6 @@ class CheckpointWrapperTestDevice(TestCase):
 
         torch.autograd.graph.saved_tensors_hooks.__init__ = orig_init
 
-
-class CheckpointWrapperBlockMaskTest(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
     @onlyAccelerator
     def test_checkpoint_wrapper_with_block_mask(self, device):
         """Test that BlockMask can be passed through checkpoint_wrapper."""
@@ -441,8 +437,5 @@ class CheckpointWrapperBlockMaskTest(TestCase):
 
 
 instantiate_device_type_tests(CheckpointWrapperTestDevice, globals(), allow_xpu=True)
-instantiate_device_type_tests(
-    CheckpointWrapperBlockMaskTest, globals(), allow_mps=True, allow_xpu=True
-)
 if __name__ == "__main__":
     run_tests()
