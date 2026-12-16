@@ -40,7 +40,7 @@ _MIN_CTA_THREADS_128 = _MIN_CTA_WARPS_4 * 32
 
 
 @cute.jit
-def _load_plane_scale(scale: cute.Tensor, batch_idx: cutlass.Int32):
+def _load_outer_scale(scale: cute.Tensor, batch_idx: cutlass.Int32):
     if cutlass.const_expr(cute.rank(scale) == 1):
         return scale[batch_idx]
     return scale[cute.idx2crd(batch_idx, scale.shape)]
@@ -91,8 +91,8 @@ class _BlockscaledTma:
         output_m_tma_tensor: cute.Tensor | None,
         mScaleKLogical: cute.Tensor | None,
         mScaleMLogical: cute.Tensor | None,
-        mPlaneScaleK: cute.Tensor | None,
-        mPlaneScaleM: cute.Tensor | None,
+        mOuterScaleK: cute.Tensor | None,
+        mOuterScaleM: cute.Tensor | None,
         input_smem_layout: cute.ComposedLayout,
         output_k_smem_layout: cute.ComposedLayout | None,
         output_m_smem_layout: cute.ComposedLayout | None,
@@ -335,10 +335,10 @@ class _BlockscaledTma:
 
         reciprocal_outer_k = reciprocal_outer_m = None
         if cutlass.const_expr(is_nvfp4 and do_dim_k):
-            outer_k = _load_plane_scale(mPlaneScaleK, batch_idx)
+            outer_k = _load_outer_scale(mOuterScaleK, batch_idx)
             reciprocal_outer_k = _nvfp4_outer_reciprocal(outer_k)
         if cutlass.const_expr(is_nvfp4 and do_dim_m):
-            outer_m = _load_plane_scale(mPlaneScaleM, batch_idx)
+            outer_m = _load_outer_scale(mOuterScaleM, batch_idx)
             reciprocal_outer_m = _nvfp4_outer_reciprocal(outer_m)
 
         # wait for input data to arrive
@@ -679,8 +679,8 @@ class _BlockscaledTma:
         mScaleK: cute.Tensor | None,
         mOutputM: cute.Tensor | None,
         mScaleM: cute.Tensor | None,
-        mPlaneScaleK: cute.Tensor | None,
-        mPlaneScaleM: cute.Tensor | None,
+        mOuterScaleK: cute.Tensor | None,
+        mOuterScaleM: cute.Tensor | None,
         stream: cuda.CUstream,
         M: cutlass.Int64,
         K: cutlass.Int64,
@@ -1045,8 +1045,8 @@ class _BlockscaledTma:
             output_m_tma_tensor,
             mScaleKLogical,
             mScaleMLogical,
-            mPlaneScaleK,
-            mPlaneScaleM,
+            mOuterScaleK,
+            mOuterScaleM,
             input_smem_layout,
             output_k_smem_layout,
             output_m_smem_layout,
@@ -1148,7 +1148,7 @@ def _blockscaled_tma_compile_log_key(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    plane_scale_rank: int,
+    outer_scale_rank: int,
 ) -> str:
     return (
         f"dtype={input_dtype} orientation={quant_orientation} "
@@ -1156,7 +1156,7 @@ def _blockscaled_tma_compile_log_key(
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
         f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype} "
-        f"plane_scale_rank={plane_scale_rank}"
+        f"outer_scale_rank={outer_scale_rank}"
     )
 
 
@@ -1176,7 +1176,7 @@ def _compile_blockscaled_tma(
     is_batched: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype,
-    plane_scale_rank: int,
+    outer_scale_rank: int,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
     qdata_types = {
@@ -1225,16 +1225,16 @@ def _compile_blockscaled_tma(
     )
     mScaleM = _make_dynamic_scale_fake() if do_dim_m else None
 
-    def plane_scale_fake():
+    def outer_scale_fake():
         return cute.runtime.make_fake_tensor(
             cutlass.Float32,
-            tuple(cute.sym_int32() for _ in range(plane_scale_rank)),
-            stride=tuple(cute.sym_int64() for _ in range(plane_scale_rank)),
+            tuple(cute.sym_int32() for _ in range(outer_scale_rank)),
+            stride=tuple(cute.sym_int64() for _ in range(outer_scale_rank)),
             assumed_align=4,
         )
 
-    mPlaneScaleK = plane_scale_fake() if operation.is_nvfp4 and do_dim_k else None
-    mPlaneScaleM = plane_scale_fake() if operation.is_nvfp4 and do_dim_m else None
+    mOuterScaleK = outer_scale_fake() if operation.is_nvfp4 and do_dim_k else None
+    mOuterScaleM = outer_scale_fake() if operation.is_nvfp4 and do_dim_m else None
     return cute.compile(
         operation,
         mInput,
@@ -1242,8 +1242,8 @@ def _compile_blockscaled_tma(
         mScaleK,
         mOutputM,
         mScaleM,
-        mPlaneScaleK,
-        mPlaneScaleM,
+        mOuterScaleK,
+        mOuterScaleM,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         cutlass.Int64(0),
         cutlass.Int64(0),

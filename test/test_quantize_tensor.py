@@ -412,10 +412,10 @@ def _quantize_nvfp4_reference_nd(input, dim, scale, swizzle_type):
     plane_shape = tuple(
         1 if axis in axes else size for axis, size in enumerate(input.shape)
     )
-    plane_scales = scale.expand(plane_shape).permute(permutation).reshape(-1)
+    outer_scales = scale.expand(plane_shape).permute(permutation).reshape(-1)
     outputs = [
-        to_nvfp4(matrix, plane_scale, swizzle_type)
-        for matrix, plane_scale in zip(matrices, plane_scales)
+        to_nvfp4(matrix, outer_scale, swizzle_type)
+        for matrix, outer_scale in zip(matrices, outer_scales)
     ]
     scales = torch.stack([out[0] for out in outputs])
     qdata = torch.stack([out[1] for out in outputs])
