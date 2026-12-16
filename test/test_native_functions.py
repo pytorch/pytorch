@@ -170,6 +170,14 @@ class TestNativeFunctions(TestCase):
         self.assertEqual(trace_empty(values), values)
         self.assertEqual(trace_list(values, addend + 2), values + addend + 2)
 
+    @skipIfTorchDynamo("Exercises the vmap fallback")
+    def test_optional_tensorlist_vmap_fallback(self):
+        fn = torch._C._nn._test_optional_tensorlist
+        values = torch.ones(2)
+        addends = torch.ones(3, 2)
+        with self.assertRaisesRegex(RuntimeError, "We could not generate a fallback"):
+            torch.vmap(lambda addend: fn(values, [addend]))(addends)
+
     def test_string_defaults(self):
         dummy = torch.rand(1)
         fn = torch._C._nn._test_string_default

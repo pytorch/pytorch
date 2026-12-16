@@ -47,6 +47,7 @@ TORCH_API bool isBatchedAtLevel(const c10::List<std::optional<Tensor>>& maybe_te
 TORCH_API bool isBatchedAtLevel(const Tensor& tensor, int64_t level);
 TORCH_API bool isBatchedAtLevel(const std::optional<Tensor>& maybe_tensor, int64_t level);
 
+// Require an actual optional to avoid ambiguous conversions with ITensorListRef.
 template <typename T>
   requires std::is_same_v<T, TensorList>
 bool isBatchedAtLevel(const std::optional<T>& maybe_tensors, int64_t level) {
