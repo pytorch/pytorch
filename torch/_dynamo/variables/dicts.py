@@ -1007,15 +1007,24 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return value
 
     def _install_popitem_guard(self, tx: "InstructionTranslatorBase") -> None:
-        # The popped entry is chosen by position, not by key, so no key or value
-        # guard covers it; without this, a frame traced on a longer dict is reused
-        # and its replay writes back the stale remaining entries.
+        # popitem() picks its entry by position, so no key or value guard covers it.
         name = strip_local_scope(self.source.name) if self.source else "dict"
+        if self.items:
+            traced = (
+                "removed and returned the entry at a fixed position of the dict "
+                "seen while tracing, so a dict with different keys or key order "
+                "must recompile"
+            )
+        else:
+            traced = (
+                "raised KeyError on the empty dict seen while tracing, so a "
+                "non-empty dict must recompile"
+            )
         self.install_dict_order_guard(
             tx,
             recompile_hint=(
-                f"`{name}.popitem()` removes an entry by position, so the traced "
-                "key set and order must match."
+                f"`{name}.popitem()` {traced}. If the dict's layout varies between "
+                f"calls, use `{name}.pop(key)` with an explicit key instead."
             ),
         )
 
@@ -1028,7 +1037,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         # dict.popitem() takes no args (arity enforced by MethodFlags NOARGS).
-        # OrderedDict.popitem(last=) is handled by OrderedDictVariable.call_method.
+        # OrderedDict.popitem(last=) is handled by OrderedDictVariable.popitem.
         self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
@@ -1527,7 +1536,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+    ) -> VariableTracker | None:
+        if not self.is_mutable():
+            return None
         self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
