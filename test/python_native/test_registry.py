@@ -837,12 +837,13 @@ class TestRegistryRuntime(TestCase):
         )
         impl.assert_not_called()
 
-    def test_compile_session_flag_falls_through_without_recursion(self):
-        """The eager router must not redispatch to its own aten override when
-        compile-session state is set but Dynamo is not actively tracing it.
-        """
+    @parametrize("compile_session", (False, True))
+    def test_eager_preserves_eval_frame_callback(self, compile_session: bool) -> None:
+        """Eager dispatch preserves an inactive callback after Dynamo import."""
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
 
-        def cond(*a, **k):
+        def cond(*a: Any, **k: Any) -> bool:
+            self.assertIsNone(get_eval_frame_callback())
             return False
 
         def impl(a, b):
@@ -855,10 +856,14 @@ class TestRegistryRuntime(TestCase):
 
         a = torch.tensor([2.0, 3.0])
         b = torch.tensor([4.0, 5.0])
-        with torch.compiler._compile_session_context():
+        with (
+            torch.compiler._compile_session_context()
+            if compile_session
+            else contextlib.nullcontext()
+        ):
             out = torch.ops.aten.mul.Tensor(a, b)
 
-        self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
+        self.assertEqual(out, torch.tensor([8.0, 15.0]))
 
     def test_compiled_decline_preserves_cow_inputs(self) -> None:
         """Compiled runtime dispatch preserves COW inputs when the override declines."""
