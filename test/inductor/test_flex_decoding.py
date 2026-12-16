@@ -2552,6 +2552,27 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             self._check_equal(golden_outs, ref_outs, paged_out, fudge_factor, "Out")
 
 
+class TestFlexDecodingIndices(common_utils.TestCase):
+    @unittest.skipIf(not TEST_ON_CUDA, "requires CUDA")
+    def test_block_m_batch_and_kv_head_indices_match_eager(self):
+        # 4 GQA heads fold 64 queries into 2 full BLOCK_M tiles and 100 queries
+        # into 4 (the last one partial), over 3 batches and 4 kv heads, so every
+        # (block_m, batch, kv head) index the decode kernel derives is used.
+        for q_len in (64, 100):
+            torch._dynamo.reset()
+            q = torch.randn(3, 16, q_len, 64, device="cuda", dtype=torch.float16)
+            k = torch.randn(3, 4, 256, 64, device="cuda", dtype=torch.float16)
+            v = torch.randn(3, 4, 256, 64, device="cuda", dtype=torch.float16)
+            compiled = torch.compile(flex_attention, fullgraph=True)
+            out, code = run_and_get_code(compiled, q, k, v, enable_gqa=True)
+            self.assertIn("BLOCK_M_PER_HQ", "\n".join(code))
+            golden = flex_attention(q.double(), k.double(), v.double(), enable_gqa=True)
+            eager = flex_attention(q, k, v, enable_gqa=True)
+            eager_err = (eager.double() - golden).abs().max().item()
+            out_err = (out.double() - golden).abs().max().item()
+            self.assertLessEqual(out_err, 2 * eager_err + 1e-4)
+
+
 class TestGetSplitKDeviceRouting(common_utils.TestCase):
     # Regression guard: get_split_k must query the SM count from the kernel's
     # own device via DeviceInterface, not from ambient backend state.
