@@ -559,20 +559,19 @@ class TestCodegenTriton(InductorTestCase):
             "split_reductions": False,
             "triton.reduction_loop_unroll_factor": 8,
             "triton._reduction_loop_unroll_max_loads": 3,
-            # Two loops over the row, as with online softmax.
-            "online_softmax": True,
         }
     )
     def test_reduction_loop_unroll_max_loads_per_loop(self):
         def fn(x, y):
-            return torch.softmax(x + y, dim=-1)
+            z = x + y
+            return (z - z.amax(dim=1, keepdim=True)).abs().sum(dim=1)
 
-        # Each of the two loops over the row loads x and y, so each loop is
-        # judged by its own two loads rather than four for the kernel.
+        # Each of the two reduction loops over the row loads x and y, so each
+        # loop is judged by its own two loads rather than four for the kernel.
         x = torch.randn(64, 17920, device=GPU_TYPE)
         y = torch.randn(64, 17920, device=GPU_TYPE)
         actual, codes = run_and_get_code(torch.compile(fn), x, y)
-        self.assertEqual(actual, fn(x, y), atol=1e-4, rtol=1e-4)
+        self.assertEqual(actual, fn(x, y), atol=1e-2, rtol=1e-4)
         loop_headers = re.findall(
             r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
         )
@@ -623,20 +622,25 @@ class TestCodegenTriton(InductorTestCase):
         }
     )
     def test_reduction_loop_unroll_welford_factor_per_loop(self):
-        # layer_norm's first loop updates welford accumulators and its second
-        # loop normalizes, so only the first is capped; the cap is a min, so a
+        # Only the loop that updates welford accumulators is capped, whether it
+        # comes before or after a sum or max loop; the cap is a min, so a
         # smaller global factor applies to both loops.
-        def fn(x, w, b):
-            return F.layer_norm(x, x.shape[-1:], w, b)
+        def welford_first(x):
+            return F.layer_norm(x, x.shape[-1:]).abs().sum(dim=1)
+
+        def welford_second(x):
+            return torch.var_mean(x - x.amax(dim=1, keepdim=True), dim=1)
 
         x = torch.randn(64, 17920, device=GPU_TYPE)
-        w = torch.randn(17920, device=GPU_TYPE)
-        b = torch.randn(17920, device=GPU_TYPE)
-        for factor, expected in ((8, ["4", "8"]), (2, ["2", "2"])):
+        for fn, factor, expected in (
+            (welford_first, 8, ["4", "8"]),
+            (welford_second, 8, ["8", "4"]),
+            (welford_second, 2, ["2", "2"]),
+        ):
             torch._dynamo.reset()
             with inductor_config.patch({"triton.reduction_loop_unroll_factor": factor}):
-                actual, codes = run_and_get_code(torch.compile(fn), x, w, b)
-            self.assertEqual(actual, fn(x, w, b), atol=1e-4, rtol=1e-4)
+                actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
             loop_headers = re.findall(
                 r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
             )
@@ -778,6 +782,54 @@ class TestCodegenTriton(InductorTestCase):
         )
         self.assertEqual(len(loop_headers), 1)
         self.assertNotIn("loop_unroll_factor", loop_headers[0])
+
+    @requires_loop_unroll_hint
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton._reduction_loop_unroll_max_loads": 3,
+        }
+    )
+    def test_reduction_loop_unroll_factor_skips_scans(self):
+        def fn(x):
+            return x.cumsum(dim=1)
+
+        # Scans do not reduce: unrolled cummax loops took minutes to compile.
+        x = torch.randn(64, 17920, device=GPU_TYPE)
+        actual, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(actual, fn(x), atol=1e-3, rtol=1e-3)
+        loop_headers = re.findall(
+            r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+        )
+        self.assertEqual(len(loop_headers), 1)
+        self.assertNotIn("loop_unroll_factor", loop_headers[0])
+
+    @requires_loop_unroll_hint
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton._reduction_loop_unroll_max_loads": 3,
+        }
+    )
+    def test_reduction_loop_unroll_factor_skips_loops_without_reduction(self):
+        def fn(x, w, b):
+            return F.layer_norm(x, x.shape[-1:], w, b)
+
+        # layer_norm's second loop loads x, w and b and stores the result
+        # without reducing, so only its first (welford) loop gets the hint.
+        x = torch.randn(64, 17920, device=GPU_TYPE)
+        w = torch.randn(17920, device=GPU_TYPE)
+        b = torch.randn(17920, device=GPU_TYPE)
+        actual, codes = run_and_get_code(torch.compile(fn), x, w, b)
+        self.assertEqual(actual, fn(x, w, b), atol=1e-4, rtol=1e-4)
+        loop_headers = re.findall(
+            r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+        )
+        self.assertEqual(len(loop_headers), 2)
+        self.assertIn("loop_unroll_factor=4 if (17920 % R0_BLOCK", loop_headers[0])
+        self.assertNotIn("loop_unroll_factor", loop_headers[1])
 
     @requires_loop_unroll_hint
     @inductor_config.patch(

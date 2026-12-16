@@ -2622,6 +2622,7 @@ class triton:
     # reductions, for dynamic sizes, for sizes where no such config exists
     # (powers of two, multiples of 1024, sizes below `factor` times twice their
     # largest power-of-two divisor), for loops other than the innermost one,
+    # for loops that do not reduce (a store loop after the reduction, a scan),
     # for loops without loads or with more than
     # _reduction_loop_unroll_max_loads distinct loads, or with Triton < 3.3;
     # loops that update welford accumulators use at most

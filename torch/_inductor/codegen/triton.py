@@ -3651,10 +3651,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._named_constants: dict[str, str] = {}
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
         self.outside_loop_vars = OrderedSet[Any]()
-        # Distinct loads emitted inside the current reduction loop body, and
-        # whether that body updates welford accumulators.
+        # Distinct loads emitted inside the current reduction loop body, whether
+        # that body updates welford accumulators, and whether it reduces at all
+        # (a loop after the reduction may only load, compute and store).
         self.num_loop_loads = 0
         self.loop_has_welford = False
+        self.loop_has_reduction = False
         self.min_elem_per_thread = min_elem_per_thread
         self.block_ptr_id = itertools.count()
         self.block_ptr_to_buffer = dict[str, str]()
@@ -6329,6 +6331,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if cache_key in self.cse.reduction_cache:
             return self.cse.reduction_cache[cache_key]
+        self.loop_has_reduction = True
 
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
@@ -7885,6 +7888,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.compute.clear()
         self.num_loop_loads = 0
         self.loop_has_welford = False
+        self.loop_has_reduction = False
         self.stores.clear()
         self.post_loop_combine.clear()
         self.post_loop_store.clear()
@@ -8095,9 +8099,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         condition is a constexpr, so configs whose block divides the
         size keep LLVM's own unrolling, large tiles, which already issue
         several loads per thread, are left alone, and loops with fewer
-        than `factor` full blocks are not unrolled. Loops without loads
-        or with more than _reduction_loop_unroll_max_loads loads per
-        iteration get no hint, and loops that update welford
+        than `factor` full blocks are not unrolled. Loops that do not
+        reduce (including scans), loops without loads, and loops with more than
+        _reduction_loop_unroll_max_loads loads per iteration get no
+        hint, and loops that update welford
         accumulators use at most _reduction_loop_unroll_welford_factor
         (and so need only that many full blocks), because unrolling them
         further raises register pressure more than it helps.
@@ -8117,6 +8122,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # Without loads there is no load latency for unrolling to hide.
             or self.num_loop_loads == 0
             or self.num_loop_loads > config.triton._reduction_loop_unroll_max_loads
+            # Loops that do not reduce get no hint. On GB200 it slowed the
+            # one-load loop that writes the gradient in a fused cross_entropy
+            # backward, although it sped up the normalize loops of layer_norm
+            # and rms_norm. Scan loops count as not reducing: Triton 3.9 did
+            # not finish compiling an unrolled cummax loop within 300 s.
+            or not self.loop_has_reduction
         ):
             return ""
         if self.loop_has_welford:
