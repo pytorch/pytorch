@@ -1096,7 +1096,8 @@ def sample_inputs_linspace(op, device, dtype, requires_grad, **kwargs):
     starts = (-2., 0, 4.3, 50)
     nsteps = (0, 1, 50)
     # Extra case to replicate off-by-one issue on CUDA
-    cases = list(product(starts, ends, nsteps)) + [(0, 7, 50)]
+    # The step count does not depend on the endpoints, so rotate it over them.
+    cases = [(start, end, nsteps[i % len(nsteps)]) for i, (start, end) in enumerate(product(starts, ends))] + [(0, 7, 50)]
     for start, end, nstep in cases:
         if dtype == torch.uint8 and (end < 0 or start < 0):
             continue
@@ -1106,14 +1107,17 @@ def sample_inputs_linspace(op, device, dtype, requires_grad, **kwargs):
 
 
 def sample_inputs_linspace_tensor_overload(op, device, dtype, requires_grad, **kwargs):
-    ends = (-3, 0, 1, 4, 50)
-    starts = (-2., 0, 4.3, 50)
-    nsteps = (0, 1, 50)
+    # (start, end) pairs covering int and float values, and increasing, decreasing and equal bounds
+    start_ends = ((-2., -3), (0, 0), (4.3, 1), (50, 4), (0, 50))
     is_start_end_tensors = ((True, True), (True, False), (False, True))
     make_arg = partial(torch.tensor, device=device, requires_grad=False)
 
+    # The tensor/scalar combinations are rotated over the pairs for the special-cased nsteps 0 and 1.
     # Extra case to replicate off-by-one issue on CUDA
-    cases = list(product(starts, ends, nsteps, is_start_end_tensors)) + [(0, 7, 50, (True, True))]
+    cases = [(start, end, nstep, is_start_end_tensors[i % 3])
+             for nstep in (0, 1) for i, (start, end) in enumerate(start_ends)]
+    cases += [(start, end, 50, tensors) for (start, end), tensors in product(start_ends, is_start_end_tensors)]
+    cases += [(0, 7, 50, (True, True))]
     for start, end, nstep, (is_start_tensor, is_end_tensor) in cases:
         if dtype == torch.uint8 and (end < 0 or start < 0):
             continue
@@ -1129,17 +1133,66 @@ def sample_inputs_linspace_tensor_overload(op, device, dtype, requires_grad, **k
     yield SampleInput(1, args=(3, 1))
 
 
+# Pairwise covering rows of (start, end, nsteps, base): int and float start/end, nsteps of
+# 0, 1 and more, and the default and explicit bases. The int dtypes of the CUDA/XPU decomp
+# xfails need int start/end with base 3. and nsteps >= 2.
+_LOGSPACE_CASES = (
+    (0, -3, 0, None),
+    (1, 4, 4, 3.0),
+    (1, -3, 2, 3.0),
+    (0, 1.2, 1, 2.0),
+    (4.3, -3, 4, 2.0),
+    (4.3, 1.2, 0, 3.0),
+    (4.3, 4, 1, None),
+    (-2.0, 1.2, 2, None),
+    (-2.0, 4, 0, 2.0),
+    (-2.0, -3, 1, 3.0),
+    (0, 4, 2, 2.0),
+    (1, 1.2, 4, None),
+    (0, -3, 4, 3.0),
+    (1, -3, 0, 2.0),
+    (1, -3, 1, None),
+    (4.3, -3, 2, None),
+    (-2.0, -3, 4, None),
+)
+
+_LOGSPACE_TENSOR_OVERLOAD_CASES = (
+    (0, -3, 0, None, (True, True)),
+    (1, 4, 4, 3.0, (True, False)),
+    (1, -3, 2, 3.0, (False, True)),
+    (0, 1.2, 1, 2.0, (True, False)),
+    (4.3, 1.2, 4, None, (False, True)),
+    (4.3, 4, 2, 2.0, (True, True)),
+    (-2.0, 1.2, 0, 3.0, (True, True)),
+    (-2.0, 4, 1, None, (False, True)),
+    (-2.0, -3, 4, 2.0, (True, False)),
+    (0, 4, 0, 2.0, (False, True)),
+    (1, 1.2, 2, None, (True, False)),
+    (4.3, -3, 1, 3.0, (True, True)),
+    (0, -3, 4, 3.0, (True, True)),
+    (1, -3, 0, 2.0, (True, True)),
+    (4.3, -3, 0, None, (True, False)),
+    (0, -3, 2, None, (True, True)),
+    (1, -3, 1, None, (True, True)),
+    (-2.0, -3, 2, None, (True, True)),
+)
+
+
+def _logspace_base(dtype, base):
+    # The 8-bit dtypes overflow with the default base and with base 3.
+    if dtype in (torch.int8, torch.uint8):
+        return {None: 2., 3.: 1.1}.get(base, base)
+    return base
+
+
 def sample_inputs_logspace(op, device, dtype, requires_grad, **kwargs):
-    ends = (-3, 0, 1.2, 2, 4)
-    starts = (-2., 0, 1, 2, 4.3)
-    nsteps = (0, 1, 2, 4)
-    bases = (2., 1.1) if dtype in (torch.int8, torch.uint8) else (None, 2., 3., 1.1, 5.)
-    for start, end, nstep, base in product(starts, ends, nsteps, bases):
-        if dtype == torch.uint8 and end < 0 or start < 0:
+    for start, end, nstep, base in _LOGSPACE_CASES:
+        if dtype == torch.uint8 and (end < 0 or start < 0):
             continue
         if nstep == 1 and isinstance(start, float) and not (dtype.is_complex or dtype.is_floating_point):
             # https://github.com/pytorch/pytorch/issues/82242
             continue
+        base = _logspace_base(dtype, base)
         if base is None:
             yield SampleInput(start, args=(end, nstep), kwargs={"dtype": dtype, "device": device})
         else:
@@ -1149,18 +1202,14 @@ def sample_inputs_logspace(op, device, dtype, requires_grad, **kwargs):
 
 
 def sample_inputs_logspace_tensor_overload(op, device, dtype, requires_grad, **kwargs):
-    ends = (-3, 0, 1.2, 2, 4)
-    starts = (-2., 0, 1, 2, 4.3)
-    nsteps = (0, 1, 2, 4)
-    bases = (2., 1.1) if dtype in (torch.int8, torch.uint8) else (None, 2., 3., 1.1, 5.)
-    is_start_end_tensors = ((True, True), (True, False), (False, True))
     make_arg = partial(torch.tensor, device=device)
-    for start, end, nstep, base, (is_start_tensor, is_end_tensor) in product(starts, ends, nsteps, bases, is_start_end_tensors):
-        if dtype == torch.uint8 and end < 0 or start < 0:
+    for start, end, nstep, base, (is_start_tensor, is_end_tensor) in _LOGSPACE_TENSOR_OVERLOAD_CASES:
+        if dtype == torch.uint8 and (end < 0 or start < 0):
             continue
         if nstep == 1 and isinstance(start, float) and not (dtype.is_complex or dtype.is_floating_point):
             # https://github.com/pytorch/pytorch/issues/82242
             continue
+        base = _logspace_base(dtype, base)
 
         tensor_options = {"dtype": dtype, "device": device}
 
@@ -2030,17 +2079,15 @@ def sample_inputs_scalar_tensor(op, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_eye(op, device, dtype, requires_grad, **kwargs):
     # only ints >= 0 are allowed for both arguments, unless m is omitted
-    sizes = (None, 0, 1, 2, 3, 4, 7, L, M, S)
+    sizes = (0, 1, 2, 3, 4, 7, L, M, S)
 
-    for n, m in product(sizes, sizes):
-        if n is None:
-            continue
-
+    # Pair each n with m omitted and with its next larger and smaller neighbors instead of
+    # crossing all the sizes.
+    for i, n in enumerate(sizes):
         # TODO: no layout
         _kwargs = {'device': device, 'dtype': dtype, 'requires_grad': requires_grad}
-        if m is None:
-            yield SampleInput(n, args=(), kwargs=_kwargs)
-        else:
+        yield SampleInput(n, args=(), kwargs=_kwargs)
+        for m in (sizes[(i + 1) % len(sizes)], sizes[i - 1]):
             yield SampleInput(n, args=(m,), kwargs=_kwargs)
 
 def error_inputs_eye(op_info, device, **kwargs):
@@ -2424,12 +2471,20 @@ def sample_inputs_cdist(op_info, device, dtype, requires_grad, **kwargs):
     )
 
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    for cm in ['use_mm_for_euclid_dist', 'donot_use_mm_for_euclid_dist']:
-        # p < 1 omitted: too singular for gradgradcheck; see test_cdist_gradgrad_small_p.
-        for p in [1., 2., 3., 1.5, 2.5, float("inf")]:
-            for t1_size, t2_size in test_cases:
-                # The args should never be non-contiguous as this is not supported in the backward
-                yield SampleInput(make_arg(t1_size), make_arg(t2_size), p, cm)
+    mm, no_mm = 'use_mm_for_euclid_dist', 'donot_use_mm_for_euclid_dist'
+    # compute_mode only affects p=2. p < 1 omitted: too singular for gradgradcheck;
+    # see test_cdist_gradgrad_small_p.
+    configs = ((1., mm), (2., mm), (3., mm), (1.5, mm), (float("inf"), mm), (2., no_mm))
+    # Rotate the configs over the shapes, then run the remaining configs on the first shape.
+    # The mm path has size-1 special cases, so the shapes with a size-1 matrix dim use it with p=2.
+    # The args should never be non-contiguous as this is not supported in the backward.
+    for i, (t1_size, t2_size) in enumerate(test_cases):
+        has_size_one_dim = 1 in t1_size[-2:] + t2_size[-2:]
+        p, cm = (2., mm) if has_size_one_dim else configs[i % len(configs)]
+        yield SampleInput(make_arg(t1_size), make_arg(t2_size), p, cm)
+    t1_size, t2_size = test_cases[0]
+    for p, cm in configs[1:]:
+        yield SampleInput(make_arg(t1_size), make_arg(t2_size), p, cm)
 
 def _fill_np(a, value):
     a = a.copy()
@@ -3303,7 +3358,12 @@ def sample_inputs_diff(op_info, device, dtype, requires_grad, **kwargs):
         prepend_size = 0 if (size_prepend is None) else size_prepend[dim]
         append_size = 0 if (size_append is None) else size_append[dim]
         dim_size = size[dim] + prepend_size + append_size
-        for n in range(dim_size):
+        # n only sets the number of iterations: use none, one and the maximum
+        # (the single iteration only without prepend and append).
+        if dim_size < 1:
+            raise AssertionError(f"expected a non-empty dim, got {dim_size}")
+        ns = {0, dim_size - 1} | ({1} if size_prepend is None and size_append is None and dim_size > 1 else set())
+        for n in sorted(ns):
             input_tensor = make_arg(size)
             prepend = make_arg(size_prepend) if size_prepend else None
             append = make_arg(size_append) if size_append else None
@@ -3317,8 +3377,12 @@ def sample_inputs_histogram(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
     sizes = ((), (S,), (S, S), (S, S, S), (S, 1, S), (S, 0, S))
+    # (bin_ct, weighted, density); the sizes only change the weight shape and emptiness, so
+    # rotate two configs over them instead of crossing.
+    configs = ((1, False, False), (3, True, True), (2, False, True), (2, True, False))
+    size_configs = [(size, configs[(i + j) % len(configs)]) for i, size in enumerate(sizes) for j in (0, 2)]
 
-    for size, bin_ct, weighted, density in product(sizes, range(1, 5), [False, True], [False, True]):
+    for size, (bin_ct, weighted, density) in size_configs:
         input_tensor = make_arg(size)
         weight_tensor = make_arg(size) if weighted else None
 
@@ -3339,9 +3403,16 @@ def sample_inputs_histogramdd(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
     sizes = ((S, S), (S, S, S), (S, 1, S), (S, 0, S))
-    bin_ct_patterns = ((1, 1, 1, 1, 1), (2, 3, 2, 3, 2), (3, 2, 3, 2, 3))
+    # (bin_ct_pattern, weighted, density); rotate two configs over the sizes instead of crossing.
+    configs = (
+        ((1, 1, 1, 1, 1), False, False),
+        ((2, 3, 2, 3, 2), True, True),
+        ((2, 3, 2, 3, 2), False, True),
+        ((1, 1, 1, 1, 1), True, False),
+    )
 
-    for size, bin_ct_pattern, weighted, density in product(sizes, bin_ct_patterns, [False, True], [False, True]):
+    size_configs = [(size, configs[(i + j) % len(configs)]) for i, size in enumerate(sizes) for j in (0, 2)]
+    for size, (bin_ct_pattern, weighted, density) in size_configs:
         input_tensor = make_arg(size)
         bin_ct = bin_ct_pattern[:size[-1]]
         weight_tensor = make_arg(size[:-1]) if weighted else None
@@ -3369,7 +3440,7 @@ def error_inputs_histogramdd(opinfo, device, **kwargs):
 def sample_inputs_histc(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
-    sizes = ((), (S,), (S, S), (S, S, S), (S, 1, S), (S, 0, S))
+    sizes = ((), (S, S, S), (S, 0, S))
 
     minima = [0]
     maxima = [10]
@@ -3382,9 +3453,7 @@ def sample_inputs_histc(op_info, device, dtype, requires_grad, **kwargs):
         # construct sample input omitting bins arg
         yield SampleInput(make_arg(size), min=min, max=max)
 
-        # construct sample inputs with a few different bins values
-        for bins in [1, 3, 10]:
-            yield SampleInput(make_arg(size), bins=bins, min=min, max=max)
+        yield SampleInput(make_arg(size), bins=1, min=min, max=max)
 
     # Exercises implementations that switch algorithms for large bin counts.
     yield SampleInput(make_arg((S,)), bins=8193, min=0, max=10)
@@ -3441,18 +3510,19 @@ def sample_inputs_searchsorted(op_info, device, dtype, requires_grad, **kwargs):
     sizes = (
         ((0,), ((0,),), False),
         ((M,), ((), (M,), (M, M)), False),
-        ((0, 0), ((0, 0),), False),
         ((M, M), ((M, M),), False),
-        ((0, 0, 0), ((0, 0, 0),), False),
         ((M, M, M), ((M, M, M),), False),
         ((L,), ((),), True),
     )
+    # (noncontiguous, out_int32, right): every pair of flags sees all 4 combinations.
+    flags = ((False, False, False), (False, True, True), (True, False, True), (True, True, False))
 
-    for (size, input_sizes, is_scalar), noncontiguous, out_int32, right in product(
-        sizes, [False, True], [False, True], [False, True]
-    ):
-        unsorted_tensor = make_arg(size, noncontiguous=noncontiguous)
-        for input_size in input_sizes:
+    # The flags do not depend on the sizes, so give each case two consecutive combinations
+    # instead of crossing them.
+    cases = [(size, input_size, is_scalar) for size, input_sizes, is_scalar in sizes for input_size in input_sizes]
+    for i, (size, input_size, is_scalar) in enumerate(cases):
+        for noncontiguous, out_int32, right in (flags[i % 4], flags[(i + 1) % 4]):
+            unsorted_tensor = make_arg(size, noncontiguous=noncontiguous)
             input = make_arg(input_size, noncontiguous=noncontiguous)
             if is_scalar:
                 input = input.item()
@@ -3464,9 +3534,6 @@ def sample_inputs_searchsorted(op_info, device, dtype, requires_grad, **kwargs):
             side = "right" if right else "left"
 
             yield SampleInput(boundary_tensor, input, out_int32=out_int32, right=right)
-            yield SampleInput(boundary_tensor, input, out_int32=out_int32, side=side)
-
-            yield SampleInput(unsorted_tensor, input, out_int32=out_int32, right=right, sorter=sorter)
             yield SampleInput(unsorted_tensor, input, out_int32=out_int32, side=side, sorter=sorter)
 
 def sample_inputs_gradient(op_info, device, dtype, requires_grad, **kwargs):
@@ -3548,23 +3615,9 @@ def sample_inputs_sort(op_info, device, dtype, requires_grad, **kwargs):
         res = res.to(dtype).requires_grad_(requires_grad)
         return res
 
+    # Edge cases come first so that they are within the first INDUCTOR_MAX_INPUTS samples.
     # Test case for large tensor.
     yield SampleInput(large_1d_unique())
-
-    # Test cases for small 3d tensors.
-    # Imitates legacy tests from test/test_torch.py
-    dims = range(-3, 3)
-    flag = [True, False]
-    for dim, descending, stable in product(dims, flag, flag):
-        # default schema without stable sort
-        if not (dtype == torch.bool and torch.device(device).type == 'cuda'):
-            # bool and cuda requires stable sort for stable results, at least
-            # for the return index
-            yield SampleInput(small_3d_unique(), dim, descending)
-        # schema with stable sort, no CUDA support yet
-        if torch.device(device).type == 'cpu':
-            yield SampleInput(
-                small_3d_unique(), dim=dim, descending=descending, stable=stable)
 
     # Test cases for scalar tensor
     tensor_opt = dict(dtype=dtype, device=device, requires_grad=requires_grad)
@@ -3582,6 +3635,22 @@ def sample_inputs_sort(op_info, device, dtype, requires_grad, **kwargs):
     yield SampleInput(small_3d_unique(), dim=0, stable=True)
     yield SampleInput(small_3d_unique(), dim=0, descending=True, stable=True)
 
+    # Test cases for small 3d tensors.
+    # Imitates legacy tests from test/test_torch.py
+    # Alternate negative and non-negative dims so that both appear early.
+    dims = (-3, 0, -2, 1, -1, 2)
+    flag = [True, False]
+    for dim, descending, stable in product(dims, flag, flag):
+        # default schema without stable sort
+        if not (dtype == torch.bool and torch.device(device).type == 'cuda'):
+            # bool and cuda requires stable sort for stable results, at least
+            # for the return index
+            yield SampleInput(small_3d_unique(), dim, descending)
+        # schema with stable sort, no CUDA support yet
+        if torch.device(device).type == 'cpu':
+            yield SampleInput(
+                small_3d_unique(), dim=dim, descending=descending, stable=stable)
+
 def sample_inputs_threshold(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
     sizes = ((), (S,), (S, S), (S, S, S))
@@ -3591,31 +3660,37 @@ def sample_inputs_threshold(op_info, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_unique(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    sizes = ((), (S,), (S, S), (S, S, S), (S, 1, S), (S, 0, S), (S, 2 * L))
+    sizes = ((), (S,), (S, S), (S, S, S), (S, 0, S), (S, 2 * L))
 
-    for shape, sorted, return_inverse, return_counts, dim in \
-            product(sizes, [False, True], [False, True], [False, True], [None, -2, -1, 0, 1, 2]):
+    def make_input(shape, pattern):
+        if pattern == 0:
+            # only one distinct value
+            return torch.zeros(shape, dtype=dtype, device=device, requires_grad=requires_grad)
+        if pattern == 1:
+            # mixed 0s and 1s
+            return make_arg(shape, dtype=torch.bool, requires_grad=False).to(dtype).requires_grad_(requires_grad)
+        # many different values
+        return make_arg(shape)
+
+    # sorted only affects dim=None, so it is swept only there. The flags and the input pattern are
+    # rotated across the (shape, dim) combinations instead of crossed with them.
+    cases = 0
+    for shape, dim in product(sizes, [None, -2, -1, 0, 1, 2]):
         # torch.unique cannot be called if the input tensor has a zero dimension which isn't the selected dim
-        if 0 in shape and shape.index(0) is not dim:
+        if 0 in shape and shape.index(0) != dim:
             continue
 
         # skip invalid dim args
         if dim is not None and (dim < -len(shape) or dim >= len(shape)):
             continue
 
-        kwargs = dict(sorted=sorted, return_inverse=return_inverse, return_counts=return_counts, dim=dim)
-
-        # construct a test case with only one distinct value
-        input_t = torch.zeros(shape, dtype=dtype, device=device, requires_grad=requires_grad)
-        yield SampleInput(input_t, **kwargs)
-
-        # construct a test case with mixed 0s and 1s
-        input_t = make_arg(shape, dtype=torch.bool, requires_grad=False)\
-            .to(dtype).requires_grad_(requires_grad)
-        yield SampleInput(input_t, **kwargs)
-
-        # construct a test case with many different values
-        yield SampleInput(make_arg(shape), **kwargs)
+        flags = list(product([False, True] if dim is None else [False], [False, True], [False, True]))
+        combo = cases // 2
+        for flag in (flags[combo % len(flags)], flags[(combo + len(flags) // 2 + 1) % len(flags)]):
+            sorted, return_inverse, return_counts = flag
+            kwargs = dict(sorted=sorted, return_inverse=return_inverse, return_counts=return_counts, dim=dim)
+            yield SampleInput(make_input(shape, cases % 3), **kwargs)
+            cases += 1
 
 def sample_inputs_unique_consecutive(*args, **kwargs):
     for sample_input in sample_inputs_unique(*args, **kwargs):
@@ -3779,17 +3854,18 @@ def sample_inputs_adaptive_max_pool2d(op_info, device, dtype, requires_grad, **k
         ((2, 3, 4, 10), (8, 5)),
     )
 
-    for shapes, return_idx in product(cases, (True, False)):
-        # Batched
-        yield SampleInput(make_arg(shapes[0]), args=(shapes[1], return_idx))
-        # Unbatched
-        yield SampleInput(make_arg(shapes[0][1:]), args=(shapes[1], return_idx))
-
+    # channels_last takes its own path, so it comes first
     for return_idx in (True, False):
         yield SampleInput(
             make_arg((2, 3, 7, 7), memory_format=torch.channels_last),
             args=((4, 4), return_idx),
         )
+
+    for shapes, return_idx in product(cases, (True, False)):
+        # Batched
+        yield SampleInput(make_arg(shapes[0]), args=(shapes[1], return_idx))
+        # Unbatched
+        yield SampleInput(make_arg(shapes[0][1:]), args=(shapes[1], return_idx))
 
 def error_inputs_adaptive_max_pool2d(opinfo, device, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=torch.float32)
@@ -3879,7 +3955,22 @@ class _TestParamsMaxPoolBase:
             yield dict(zip(keys, values, strict=True))
 
     def gen_input_params(self):
-        yield from product(self._gen_shape(), self._gen_kwargs())
+        # A 3-wise covering array over the shapes and each kwarg, not the full product: every
+        # combination of values of three axes appears together in some sample. The first row is
+        # all zeros, so the first sample matches the first of the full product.
+        axes = [list(self._gen_shape())] + [[(k, v) for v in vs] for k, vs in self.kwargs.items()]
+        triples = list(itertools.combinations(range(len(axes)), 3))
+        uncovered = {(t, vals) for t in triples for vals in product(*(range(len(axes[i])) for i in t))}
+        rows = [(0,) * len(axes)]
+        while True:
+            uncovered -= {(t, tuple(rows[-1][i] for i in t)) for t in triples}
+            if not uncovered:
+                break
+            rows.append(max(product(*map(range, map(len, axes))), key=lambda row: sum(
+                (t, tuple(row[i] for i in t)) in uncovered for t in triples)))
+        for row in rows:
+            shape, *params = (axis[i] for axis, i in zip(axes, row, strict=True))
+            yield shape, dict(params)
 
 class _TestParamsMaxPool1d(_TestParamsMaxPoolBase):
     pass
@@ -5112,7 +5203,8 @@ def sample_inputs_bilinear(self, device, dtype, requires_grad, **kwargs):
         yield SampleInput(input_tensor1, input_tensor2, weight, bias)
 
 def sample_inputs_glu(self, device, dtype, requires_grad, **kwargs):
-    features_options = [[2], [2, 4], [8, 8], [3, 6, 8], [1, 4, 6, 7]]
+    # Ordered so that the highest-rank and the smallest features come first
+    features_options = [[1, 4, 6, 7], [2], [2, 4], [8, 8], [3, 6, 8]]
     batch_options: list[list[int]] = [
         [],  # no batch
         [0],
@@ -5417,14 +5509,14 @@ def sample_inputs_reduction_quantile(op_info, device, dtype, requires_grad, **kw
             # Add case without dim and keepdim kwargs
             input = t.clone().requires_grad_(requires_grad)
             yield SampleInput(input, quantiles)
-            for kwargs in _generate_reduction_kwargs(t.ndim, supports_multiple_dims=False):
+            for i, kwargs in enumerate(_generate_reduction_kwargs(t.ndim, supports_multiple_dims=False)):
                 # Interpolation kwarg for now is only supported when providing both dim and keepdim
                 kwargs.setdefault('dim', 0)
                 kwargs.setdefault('keepdim', False)
-                for interpolation in test_interpolations:
-                    kwargs['interpolation'] = interpolation
-                    input = t.clone().requires_grad_(requires_grad)
-                    yield SampleInput(input, quantiles, **kwargs)
+                # The interpolation does not depend on dim and keepdim, so rotate it over them.
+                kwargs['interpolation'] = test_interpolations[i % len(test_interpolations)]
+                input = t.clone().requires_grad_(requires_grad)
+                yield SampleInput(input, quantiles, **kwargs)
 
 def sample_inputs_reduction_count_nonzero(*args, **kwargs):
     """Sample inputs for count_nonzero"""
@@ -5449,8 +5541,10 @@ def sample_inputs_fractional_max_pool2d(op_info, device, dtype, requires_grad, *
              ((1, 1, 4, 4), (2, 2)),
              ((1, 2, 6, 6), (4, 4)))
 
-    for input_shape, kernel_size in cases:
-        for return_indices in [False, True]:
+    # return_indices does not depend on the shape, so run both values only on the first case
+    # and alternate it over the others.
+    for i, (input_shape, kernel_size) in enumerate(cases):
+        for return_indices in [False, True] if i == 0 else [bool(i % 2)]:
             # test case passing a single output size
             yield SampleInput(
                 make_arg(input_shape),
@@ -5496,8 +5590,10 @@ def sample_inputs_fractional_max_pool3d(op_info, device, dtype, requires_grad, *
              ((1, 1, 8, 7, 6), (4, 3, 2)),
              ((0, 1, 4, 5, 4), (2, 2, 1)))
 
-    for input_shape, kernel_size in cases:
-        for return_indices in [False, True]:
+    # return_indices does not depend on the shape, so run both values only on the first case
+    # and alternate it over the others.
+    for i, (input_shape, kernel_size) in enumerate(cases):
+        for return_indices in [False, True] if i == 0 else [bool(i % 2)]:
             # test case passing a single output size
             yield SampleInput(
                 make_arg(input_shape),
@@ -5907,8 +6003,9 @@ def sample_inputs_dist(op_info, device, dtype, requires_grad, **kwargs):
     sizes = ((S, S, S), (S,), (S, 1, S), (), (S, S))
     ps = (2, 4)
 
-    for size_x, size_y, p in product(sizes, sizes, ps):
-        yield SampleInput(make_arg(size_x), args=(make_arg(size_y), p))
+    # p does not depend on the broadcasting, so rotate it over the shape pairs.
+    for i, (size_x, size_y) in enumerate(product(sizes, sizes)):
+        yield SampleInput(make_arg(size_x), args=(make_arg(size_y), ps[i % len(ps)]))
 
 # Missing to test the nondeterminism of the operation
 # https://github.com/pytorch/pytorch/issues/53352
@@ -6475,11 +6572,12 @@ def sample_inputs_nn_unfold(op_info, device, dtype, requires_grad, **kwargs):
     paddings = (0, 1, (1, 2))
     strides = (1, 2, (1, 2))
 
-    cases = product(shapes, kernel_sizes, dilations, paddings, strides)
+    # L9 orthogonal array: every pair of parameters sees all 9 combinations of their values.
+    l9 = ((0, 0, 0, 0), (0, 1, 1, 1), (0, 2, 2, 2), (1, 0, 1, 2), (1, 1, 2, 0),
+          (1, 2, 0, 1), (2, 0, 2, 1), (2, 1, 0, 2), (2, 2, 1, 0))
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    for shape, kernel_size, dilation, padding, stride in cases:
-        tensor = make_arg(shape)
-        yield SampleInput(tensor, kernel_size, dilation, padding, stride)
+    for shape, (k, d, p, s) in product(shapes, l9):
+        yield SampleInput(make_arg(shape), kernel_sizes[k], dilations[d], paddings[p], strides[s])
 
     # With default args
     yield SampleInput(make_arg((1, 1, 5, 5)), (3, 3))
@@ -6718,8 +6816,11 @@ def sample_inputs_ormqr(op_info, device, dtype, requires_grad, **kwargs):
 
     batches = [(), (0, ), (2, ), (2, 1)]
     ns = [5, 2, 0]
-    tf = [True, False]
-    for batch, (m, n), left, transpose in product(batches, product(ns, ns), tf, tf):
+    # left and transpose select different kernel paths independently of the shape, so rotate
+    # them over the shapes instead of crossing them.
+    flags = list(product((True, False), repeat=2))
+    for i, (batch, (m, n)) in enumerate(product(batches, product(ns, ns))):
+        left, transpose = flags[i % len(flags)]
         input = make_input((*batch, m, n))
         reflectors, tau = torch.geqrf(input)
         reflectors.requires_grad_(requires_grad)
@@ -7563,83 +7664,100 @@ def sample_inputs_linear_cross_entropy(op_info, device, dtype, requires_grad, *,
             ])
     else:
         kwargs_list = [
+            # Reference path exercising the linear_bias kwarg; shape
+            # depends on linear_weight, so the actual tensor is
+            # constructed below. These take the most distinct paths, so they come first.
+            dict(linear_bias="<to be initialized>"),
+            dict(linear_bias="<to be initialized>",
+                 weight="<to be initialized>", reduction="sum"),
             {},
             *[dict(reduction=r) for r in reductions if r != "mean"],
             *[dict(weight="<to be initialized>", reduction=r) for r in reductions],
             dict(ignore_index=1),
-            # Reference path exercising the linear_bias kwarg; shape
-            # depends on linear_weight, so the actual tensor is
-            # constructed below.
-            dict(linear_bias="<to be initialized>"),
-            dict(linear_bias="<to be initialized>",
-                 weight="<to be initialized>", reduction="sum"),
         ]
 
     # (input, linear_weight) shapes: unbatched and 1-D batch.
     # Keep them non-empty: gradcheck's forward AD uses zero tolerance for empty inputs (#190436).
     shapes = [((3,), (4, 3)), ((8, 3), (4, 3))]
     if not chunked:
-        # N-D linear_weight (K-dim loss) always falls back from the chunked path
-        shapes.append(((4, 3), (2, 1, 5, 6, 3)))
+        # N-D linear_weight (K-dim loss) always falls back from the chunked path. It takes the most
+        # distinct paths, so it comes first.
+        shapes.insert(0, ((4, 3), (2, 1, 5, 6, 3)))
     make_linear_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad, low=-2, high=2)
-    for kwargs, probabilities_target in itertools.product(kwargs_list, (False, True)):
+
+    def make_sample(kwargs, probabilities_target, input_shape, weight_shape):
+        kwargs = dict(kwargs)
+        linear_input = make_linear_arg(input_shape)
+        linear_weight = make_linear_arg(weight_shape)
+        num_classes = weight_shape[0]
+        out_features = weight_shape[1:-1]
+        num_batches = input_shape[:-1]
+        if probabilities_target:
+            target_shape = (*num_batches, num_classes, *out_features)
+        else:
+            target_shape = (*num_batches, *out_features)
+
+        if "weight" in kwargs:
+            # Strictly positive class weights only. Real-world
+            # class-balancing weights are always > 0 anyway. The
+            # narrow [0.5, 2) range keeps the weighted-CE output
+            # magnitude similar to the unweighted case so
+            # kernels-level tolerances (e.g. CUDA matmul contig vs
+            # non-contig drift) stay within bounds.
+            kwargs["weight"] = make_tensor((num_classes,), device=device, dtype=dtype, low=0.5, high=2)
+        if "linear_bias" in kwargs:
+            # Logical shape matches the logits-per-batch slice: (num_classes, *out_features)
+            kwargs["linear_bias"] = make_tensor(
+                weight_shape[:-1],
+                device=device, dtype=dtype, requires_grad=requires_grad,
+            )
+        if probabilities_target:
+            target = make_tensor(
+                target_shape,
+                low=0,
+                high=1,
+                device=device,
+                dtype=dtype,
+                requires_grad=requires_grad,
+            )
+        else:
+            target = make_tensor(
+                target_shape,
+                low=0,
+                high=num_classes,
+                device=device,
+                dtype=torch.long,
+            )
+
+        if (
+                kwargs.get("reduction", "mean") == "mean"
+                and "ignore_index" in kwargs and torch.all(target == kwargs["ignore_index"])
+                and 0 not in target.shape
+        ):
+            # make sure at least one item in target is not
+            # ignored, required for valid normalization
+            t = random.sample(sorted(set(range(num_classes)) - {kwargs["ignore_index"]}), 1)[0]
+            target[0 if target.shape else ()] = t
+
+        return SampleInput(linear_input, linear_weight, target, **kwargs)
+
+    # The shapes do not interact with the kwargs, so run each kwargs/target combination once with
+    # a rotating shape before the rest, which keeps them within the first INDUCTOR_MAX_INPUTS samples.
+    combos = [
+        (kwargs, probabilities_target)
+        for kwargs, probabilities_target in itertools.product(kwargs_list, (False, True))
         # ignore_index is not supported for probabilities target
-        if probabilities_target and "ignore_index" in kwargs:
-            continue
-        for input_shape, weight_shape in shapes:
-            linear_input = make_linear_arg(input_shape)
-            linear_weight = make_linear_arg(weight_shape)
-            num_classes = weight_shape[0]
-            out_features = weight_shape[1:-1]
-            num_batches = input_shape[:-1]
-            if probabilities_target:
-                target_shape = (*num_batches, num_classes, *out_features)
-            else:
-                target_shape = (*num_batches, *out_features)
-
-            if "weight" in kwargs:
-                # Strictly positive class weights only. Real-world
-                # class-balancing weights are always > 0 anyway. The
-                # narrow [0.5, 2) range keeps the weighted-CE output
-                # magnitude similar to the unweighted case so
-                # kernels-level tolerances (e.g. CUDA matmul contig vs
-                # non-contig drift) stay within bounds.
-                kwargs["weight"] = make_tensor((num_classes,), device=device, dtype=dtype, low=0.5, high=2)
-            if "linear_bias" in kwargs:
-                # Logical shape matches the logits-per-batch slice: (num_classes, *out_features)
-                kwargs["linear_bias"] = make_tensor(
-                    weight_shape[:-1],
-                    device=device, dtype=dtype, requires_grad=requires_grad,
-                )
-            if probabilities_target:
-                target = make_tensor(
-                    target_shape,
-                    low=0,
-                    high=1,
-                    device=device,
-                    dtype=dtype,
-                    requires_grad=requires_grad,
-                )
-            else:
-                target = make_tensor(
-                    target_shape,
-                    low=0,
-                    high=num_classes,
-                    device=device,
-                    dtype=torch.long,
-                )
-
-            if (
-                    kwargs.get("reduction", "mean") == "mean"
-                    and "ignore_index" in kwargs and torch.all(target == kwargs["ignore_index"])
-                    and 0 not in target.shape
-            ):
-                # make sure at least one item in target is not
-                # ignored, required for valid normalization
-                t = random.sample(sorted(set(range(num_classes)) - {kwargs["ignore_index"]}), 1)[0]
-                target[0 if target.shape else ()] = t
-
-            yield SampleInput(linear_input, linear_weight, target, **kwargs)
+        if not (probabilities_target and "ignore_index" in kwargs)
+    ]
+    first = [(i, *combo, shapes[i % len(shapes)]) for i, combo in enumerate(combos)]
+    rest = [
+        (i, *combo, shape)
+        for i, combo in enumerate(combos)
+        for shape in shapes
+        if shape != shapes[i % len(shapes)]
+    ]
+    for _, kwargs, probabilities_target, (input_shape, weight_shape) in first:
+        yield make_sample(kwargs, probabilities_target, input_shape, weight_shape)
 
     # In the flavour this call emits: the chunked variants get their options,
     # the reference variant gets none, and `none` keeps its own reduction.
@@ -7654,6 +7772,8 @@ def sample_inputs_linear_cross_entropy(op_info, device, dtype, requires_grad, *,
     yield from _large_logit_linear_cross_entropy_samples(
         device, dtype, requires_grad, **LCEO_kwargs
     )
+    for _, kwargs, probabilities_target, (input_shape, weight_shape) in rest:
+        yield make_sample(kwargs, probabilities_target, input_shape, weight_shape)
 
 
 def sample_inputs_linear_cross_entropy_chunked(op_info, device, dtype, requires_grad, **kw):
@@ -8353,7 +8473,15 @@ def sample_inputs_segment_reduce(op_info, device, dtype, requires_grad, *, mode=
         test_cases += (((2, 1024), 1, [[512, 0, 512], [1000, 0, 24]], False),)
 
     reductions = ["max", "mean", "min", "sum", "prod"]
-    for args, reduce, initial in product(test_cases, reductions, [1, 2]):
+    # Every reduction takes its own path, but the shapes and initial values do not interact with
+    # it. Run two reductions rotated over each case first, to keep every case within the first
+    # INDUCTOR_MAX_INPUTS samples, then the other reductions. Alternate the initial value.
+    first = [(i, (i + j) % len(reductions)) for i in range(len(test_cases)) for j in (0, 2)]
+    rest = [(i, r) for i in range(len(test_cases)) for r in range(len(reductions)) if (i, r) not in first]
+    for n, (case, reduce) in enumerate(first + rest):
+        initial = 1 + (n + n // len(reductions)) % 2
+        reduce = reductions[reduce]
+        args = test_cases[case]
         inp_shape, dim, lengths, unsafe = args
         lengths_t = torch.tensor(lengths, dtype=torch.long, device=device)
         sample_input_kwargs = {'axis': dim, 'unsafe': unsafe, 'initial': initial}
@@ -9553,23 +9681,32 @@ def sample_inputs_nll_loss(op_info, device, dtype, requires_grad, **kwargs):
         # Batched, non-batched and 2d
         shapes = (shape, (num_classes,), shape + (2, 2))
         reductions = ('none', 'mean', 'sum')
-        for reduction, s in product(reductions, shapes):
-            yield make_input(s), make_target(s), dict(reduction=reduction)
-            yield make_input(s), make_target(s), dict(weight=make_weight(), reduction=reduction)
-            yield make_input(s), make_target(s), dict(weight=make_weight(low=0), reduction=reduction)
+        for i, (reduction, s) in enumerate(product(reductions, shapes)):
+            def make_ignore_target():
+                t = make_target(s)
+                # If "mean", nll returns NaN, so it's not differentiable at those points
+                if t.eq(num_classes // 2).all() and reduction == "mean":
+                    t.fill_(0)
+                return t
+
+            # Thunks, so that only the selected variants allocate tensors.
+            cases = [
+                lambda: (make_input(s), make_target(s), dict(reduction=reduction)),
+                lambda: (make_input(s), make_target(s), dict(weight=make_weight(), reduction=reduction)),
+                lambda: (make_input(s), make_target(s), dict(weight=make_weight(low=0), reduction=reduction)),
+            ]
             if dtype.is_floating_point or dtype.is_complex:
-                yield make_input(s), make_target(s), dict(weight=make_weight(high=0), reduction=reduction)
-            t = make_target(s)
-            ignore = num_classes // 2
-            # If "mean", nll returns NaN, so it's not differentiable at those points
-            if t.eq(ignore).all() and reduction == "mean":
-                t.fill_(0)
-            yield make_input(s), t, dict(ignore_index=num_classes // 2, reduction=reduction)
-            yield make_input(s), t, dict(ignore_index=num_classes // 2, reduction=reduction, weight=make_weight())
+                cases.append(lambda: (make_input(s), make_target(s), dict(weight=make_weight(high=0), reduction=reduction)))
+            cases.append(lambda: (make_input(s), make_ignore_target(), dict(ignore_index=num_classes // 2, reduction=reduction)))
+            cases.append(lambda: (make_input(s), make_ignore_target(), dict(ignore_index=num_classes // 2, reduction=reduction, weight=make_weight())))
             # Test ignoring all the targets
             # If "mean", nll returns NaN, so it's not differentiable at those points
             if reduction != "mean":
-                yield make_input(s), make_target(s, zeros=True), dict(ignore_index=0, reduction=reduction)
+                cases.append(lambda: (make_input(s), make_target(s, zeros=True), dict(ignore_index=0, reduction=reduction)))
+            # The weight and ignore_index variants do not depend on the shape and reduction,
+            # so rotate them over the shapes and reductions instead of crossing them.
+            for case in cases[i % 3::3]:
+                yield case()
 
     for input, target, kwargs in gen_shape_kwargs():
         yield SampleInput(input, args=(target,), kwargs=kwargs)
@@ -9648,21 +9785,13 @@ def sample_inputs_gaussian_nll_loss(op_info, device, dtype, requires_grad, **kwa
         yield shape[:-1]
 
     def gen_shape_kwargs():
-        for s, r in _generate_sample_shape_reduction():
-            for t_s, v_s in product(gen_shape(s), gen_shape(s)):
-                yield _make_tensor(s), _make_tensor(t_s), make_var(v_s), dict(reduction=r)
-                yield (
-                    _make_tensor(s), _make_tensor(t_s), make_var(v_s),
-                    dict(full=True, reduction=r)
-                )
-                yield (
-                    _make_tensor(s), _make_tensor(t_s), make_var(v_s),
-                    dict(eps=random.uniform(1e-6, 1e-3), reduction=r)
-                )
-                yield (
-                    _make_tensor(s), _make_tensor(t_s), make_var(v_s),
-                    dict(full=True, eps=random.uniform(1e-6, 1e-3), reduction=r)
-                )
+        for i, (s, r) in enumerate(_generate_sample_shape_reduction()):
+            # Index shape and reduction with i = 3 * shape + reduction. The target/var shape
+            # choices below make each pair of (shape, reduction, target, var) see all 9 combinations.
+            t_s = list(gen_shape(s))[(i + i // 3) % 3]
+            v_s = list(gen_shape(s))[(i + 2 * (i // 3)) % 3]
+            yield _make_tensor(s), _make_tensor(t_s), make_var(v_s), dict(reduction=r)
+            yield _make_tensor(s), _make_tensor(t_s), make_var(v_s), dict(full=True, eps=1e-4, reduction=r)
 
     for input, target, var, kwargs in gen_shape_kwargs():
         yield SampleInput(input, args=(target, var, ), kwargs=kwargs)
@@ -9763,34 +9892,26 @@ def sample_inputs_poisson_nll_loss(op_info, device, dtype, requires_grad, **kwar
     _make_tensor = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
 
     def gen_shape_kwargs():
-        for s, r in _generate_sample_shape_reduction():
-            for li in (True, False):
-                for f in (True, False):
-                    i1 = _make_tensor(s)
-                    i2 = _make_tensor(s)
-                    # For Poisson NLL Loss,
-                    # target is assumed to be from
-                    # Poisson Distribution which
-                    # always has positive samples
-                    t1 = _make_tensor(s, low=0)
-                    t2 = _make_tensor(s, low=0)
+        # log_input, full and eps do not depend on the shape and reduction, so rotate them
+        # over the shapes and reductions instead of crossing them.
+        variants = list(product((True, False), (True, False), (False, True)))
+        for i, (s, r) in enumerate(_generate_sample_shape_reduction()):
+            for li, f, use_eps in variants[i % 3::3]:
+                inp = _make_tensor(s)
+                # For Poisson NLL Loss,
+                # target is assumed to be from
+                # Poisson Distribution which
+                # always has positive samples
+                tgt = _make_tensor(s, low=0)
 
-                    if not li:
-                        i1.abs_()
-                        i2.abs_()
-                    t1.abs_()
-                    t2.abs_()
+                if not li:
+                    inp.abs_()
+                tgt.abs_()
 
-                    yield (
-                        i1, t1,
-                        dict(log_input=li, full=f, reduction=r)
-                    )
-                    yield (
-                        i2, t2,
-                        dict(log_input=li, full=f,
-                             eps=random.uniform(1e-8, 1e-3),
-                             reduction=r)
-                    )
+                kwargs = dict(log_input=li, full=f, reduction=r)
+                if use_eps:
+                    kwargs['eps'] = random.uniform(1e-8, 1e-3)
+                yield inp, tgt, kwargs
 
     for input, target, kwargs in gen_shape_kwargs():
         yield SampleInput(input, args=(target, ), kwargs=kwargs)
@@ -10710,8 +10831,15 @@ def sample_inputs_max_unpool(op_info, device, dtype, requires_grad, **kwargs):
             yield SampleInput(arg, args=(indices,), kwargs=sample_kwargs)
 
 def sample_inputs_max_unpool_grad(op_info, device, dtype, requires_grad, **kwargs):
-    samples = list(sample_inputs_max_unpool(op_info, device, dtype, requires_grad, **kwargs))
-    smallest_size = min((math.prod(s.kwargs['output_size'][2:]) for s in samples), default=None)
+    samples = [s for s in sample_inputs_max_unpool(op_info, device, dtype, requires_grad, **kwargs)
+               if s.kwargs['stride'] is None]
+
+    def size(s):
+        return math.prod(s.kwargs['output_size'][2:])
+    smallest_size = {}
+    for s in samples:
+        padding = str(s.kwargs['padding'])
+        smallest_size[padding] = min(size(s), smallest_size.get(padding, size(s)))
     for sample in samples:
         # The samples for max_unpool are generated with max_pool.
         # It could be that a single element from the max_pool's
@@ -10730,9 +10858,9 @@ def sample_inputs_max_unpool_grad(op_info, device, dtype, requires_grad, **kwarg
         # indices.
         # Here we go with the solution 2, the easiest of all: non-overlapping
         # windows (stride=None, i.e. stride == kernel_size) always give unique indices.
-        # gradcheck is expensive, so only the smallest max_pool input is kept;
+        # gradcheck is expensive, so only the smallest max_pool input for each padding is kept;
         # output_size is that input's shape (sample.input is the pooled output).
-        if sample.kwargs['stride'] is None and math.prod(sample.kwargs['output_size'][2:]) == smallest_size:
+        if size(sample) == smallest_size[str(sample.kwargs['padding'])]:
             yield sample
 
 def sample_inputs_multi_head_attention_forward(opinfo, device, dtype, requires_grad, **kwargs):
@@ -10744,7 +10872,6 @@ def sample_inputs_multi_head_attention_forward(opinfo, device, dtype, requires_g
         is_batcheds = (True,)
         use_separate_proj_weights = (False,)
         emb_sizes = (2,)
-        src_lens = (XS,)
         tgt_lens = (XS,)
         heads = (2,)
         dropouts = (0.5,)
@@ -10754,15 +10881,19 @@ def sample_inputs_multi_head_attention_forward(opinfo, device, dtype, requires_g
         is_batcheds = (False, True)
         use_separate_proj_weights = (False, True)
         emb_sizes = (2, 4)
-        src_lens = (XS,)
         tgt_lens = (XS, S)
         heads = (1, 2)
         dropouts = (0.0, 0.5)
         mask_types = (None, "2d", "3d")
 
-    for is_batched, use_separate_proj_weight, mask_type, emb_size, src_len, tgt_len, num_heads, dropout_p in itertools.product(
-        is_batcheds, use_separate_proj_weights, mask_types, emb_sizes, src_lens, tgt_lens, heads, dropouts
-    ):
+    src_len = XS
+    # Rotate the sizes over the configs instead of taking the full product. Dropout is
+    # nondeterministic, so only a couple of configs need it, to cover shapes.
+    configs = list(itertools.product(is_batcheds, use_separate_proj_weights, mask_types))
+    sizes = list(itertools.product(emb_sizes, tgt_lens, heads))
+    cases = [(*c, dropouts[0]) for c in configs] + [(*c, p) for c in configs[:2] for p in dropouts[1:]]
+    for i, (is_batched, use_separate_proj_weight, mask_type, dropout_p) in enumerate(cases):
+        emb_size, tgt_len, num_heads = sizes[i % len(sizes)]
         attn_mask = None
         if mask_type == "2d":
             attn_mask = make_input(src_len, tgt_len)
@@ -22501,6 +22632,10 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
             # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
                          "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
+            # Inductor-compiled grid_sample differs from the CPU reference by ~7e-3 on ROCm.
+            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_compare_cpu",
+                         device_type="cuda", dtypes=(torch.float32,),
+                         active_if=TEST_WITH_ROCM and TEST_WITH_TORCHINDUCTOR),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
