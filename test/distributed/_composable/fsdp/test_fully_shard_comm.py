@@ -44,6 +44,8 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     _get_gradient_divide_factors,
     _grad_free_errors,
     _hand_over_grad,
+    _raise_if_grad_free_failed,
+    _record_grad_free_error,
     DefaultAllGather,
     DefaultAllReduce,
     DefaultReduceScatter,
@@ -4047,6 +4049,47 @@ class TestFullyShardGradReleaseContinuous(FSDPTestContinuous):
                 handle.remove()
             model(torch.randn(8, 256, device=device)).sum().backward()
             self.assertEqual(hand_over_grad.call_count, len(list(model.parameters())))
+
+    @skip_if_lt_x_gpu(2)
+    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/173761")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_user_allocated_grads_are_not_guarded(self):
+        # Gradients that user code allocated (e.g. static buffers for CUDA
+        # graphs) and FSDP accumulates into stay the user's: FSDP must not guard
+        # them as allocated on its post-reduce stream, or freeing them in a
+        # capture on the stream that allocated them would raise.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(256, 256, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 256, device=device)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for param in model.parameters():
+                param.grad = torch.zeros_like(param)
+            model(inp).sum().backward()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            model.zero_grad()
+        model(inp).sum().backward()
+
+    @skip_if_lt_x_gpu(2)
+    def test_free_error_matches_stream_by_id(self):
+        # A device stream and a generic torch.Stream for the same stream compare
+        # unequal and hash differently, so a recorded error must be found by
+        # the stream's id, whichever wrapper the next reduction passes.
+        stream = device_module.Stream()
+        with device_module.stream(stream):
+            generic_stream = torch.accelerator.current_stream()
+        _record_grad_free_error(stream, "recorded error")
+        with self.assertRaisesRegex(RuntimeError, "recorded error"):
+            _raise_if_grad_free_failed(device, generic_stream)
 
     @skip_if_lt_x_gpu(2)
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/173761")
