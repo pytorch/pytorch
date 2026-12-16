@@ -222,16 +222,17 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
         dst, value = int(p.dst), int(p.value) & 0xFF
         device = int(_check_cuda_bindings(rt.cudaPointerGetAttributes(dst)).device)
         fill_func = _get_graph_fill_kernel(device)
+        block_x = torch._C._cuda_graph_fill_block_size
         prefix = (16 - (dst & 15)) & 15
         nvec = max(0, nbytes - prefix) >> 4
-        grid_x = max(1, min((nvec + 127) // 128, 0x7FFFFFFF))
+        grid_x = max(1, min((nvec + block_x - 1) // block_x, 0x7FFFFFFF))
         arg_bufs: list[ctypes._SimpleCData] = [
             ctypes.c_uint64(dst),
             ctypes.c_uint8(value),
             ctypes.c_uint64(nbytes),
         ]
         _replace_node_with_kernel(
-            raw, node, fill_func, grid_x, 128, arg_bufs, carry_annotations
+            raw, node, fill_func, grid_x, block_x, arg_bufs, carry_annotations
         )
         rewritten += 1
     return rewritten
