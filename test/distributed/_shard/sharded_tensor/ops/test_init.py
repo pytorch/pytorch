@@ -6,6 +6,7 @@ import torch
 from torch.distributed._shard import sharded_tensor
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -31,6 +32,7 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
     def test_init_sharded_tensor_with_uniform(self, device):
         """Test torch.nn.init.uniform_(ShardedTensor, a, b)"""
         device_type = torch.device(device).type
@@ -63,6 +65,7 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
         self.assertEqual(local_tensor_clone, st.local_shards()[0].tensor)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
     def test_init_sharded_tensor_with_normal(self, device):
         """Test torch.nn.init.normal_(ShardedTensor, mean, std)"""
         device_type = torch.device(device).type
@@ -95,6 +98,7 @@ class TestShardedTensorNNInit(ShardedTensorTestBase):
         self.assertEqual(local_tensor_clone, st.local_shards()[0].tensor)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(4)
     def test_init_sharded_tensor_with_kaiming_uniform(self, device):
         """Test torch.nn.init.kaiming_uniform_(ShardedTensor, a, mode, nonlinearity)"""
         device_type = torch.device(device).type
