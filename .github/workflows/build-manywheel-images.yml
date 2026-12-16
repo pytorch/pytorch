@@ -75,8 +75,8 @@ jobs:
           DOCKER_ID: ${{ secrets.DOCKER_ID }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-      # A later job container is pulled before any step can log in to ECR, so
-      # ciflow/docker ROCm builders are copied to the public ci-image package.
+      # ciflow/docker publishes the ROCm builder to ECR only. Copy that tag to
+      # public ghcr.io/pytorch/ci-image so it can be pulled with no registry login.
       - name: Login to GHCR
         if: startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
