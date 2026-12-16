@@ -214,10 +214,30 @@ def _probe(
             check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
-def _scalar(device: str, op: str, dtype: str, kind: str, case: str = "dense") -> None:
-    from python_native.test_pointwise_kernel import _check_scalar_capture
+def _scalar(
+    device: str,
+    op: str,
+    dtype: str,
+    kind: str,
+    case: str = "dense",
+    exponent: float | None = None,
+) -> None:
+    from python_native.test_pointwise_kernel import (
+        _check_cpu_power,
+        _check_scalar_capture,
+    )
 
-    _check_scalar_capture(device, getattr(torch, dtype), op, kind, case)
+    if exponent is not None:
+        _check_cpu_power(
+            TestCase(),
+            device,
+            getattr(torch, dtype),
+            case == "strided",
+            exponent,
+            torch.pow,
+        )
+    else:
+        _check_scalar_capture(device, getattr(torch, dtype), op, kind, case)
 
 
 def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
@@ -375,16 +395,19 @@ def _rng_state(
     )
     from torch.profiler import profile, ProfilerActivity
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        check._check_draws(device, 4096, case)
-        torch.cuda.synchronize()
-    check.assertTrue(
-        any(
-            "Distribution" in e.name
-            for e in prof.events()
-            if e.device_type.name == "CUDA"
-        )
-    )
+    def replay(graph: torch.cuda.CUDAGraph) -> None:
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            graph.replay()
+            torch.cuda.synchronize()
+        check.assertTrue(any("Distribution" in e.name for e in prof.events()))
+
+    if capture:
+        check._check_draws(device, 4096, case, replay=replay)
+    else:
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            check._check_draws(device, 4096, case)
+            torch.cuda.synchronize()
+        check.assertTrue(any("Distribution" in e.name for e in prof.events()))
 
 
 @unittest.skipUnless(TEST_CUDA, "CUDA required")
@@ -482,25 +505,36 @@ class TestPointwiseAot(TestCase):
         )
 
     @parametrize(
-        "op,kind,case",
+        "op,kind,case,exponent",
         [
-            (op, kind, case)
+            (op, kind, case, None)
             for op in ("add.Tensor", "div.Tensor")
             for kind, case in SCALAR_CAPTURE_CASES
         ]
-        + [("rsub.Tensor", "cpu", "dense")]
+        + [("rsub.Tensor", "cpu", "dense", None)]
         + [
-            (op, "cpu", case)
+            (op, "cpu", case, None)
             for op in ("sub.Tensor", "rsub.Tensor")
             for case in ("bool", "bool_left")
+        ]
+        + [
+            ("pow.Tensor_Tensor", "cpu", case, exponent)
+            for case in ("dense", "strided")
+            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.0039063)
         ],
     )
     @parametrize("dtype_name", ("float32", "bfloat16"))
     def test_scalar_values_and_capture(
-        self, device: str, op: str, dtype_name: str, kind: str, case: str
+        self,
+        device: str,
+        op: str,
+        dtype_name: str,
+        kind: str,
+        case: str,
+        exponent: float | None,
     ) -> None:
         self._require_coverage(op, device)
-        self._run_probe("_scalar", device, op, dtype_name, kind, case)
+        self._run_probe("_scalar", device, op, dtype_name, kind, case, exponent)
 
     @skipIfNoCuteDSL
     @parametrize("dtype_name", ("float32", "bfloat16"))

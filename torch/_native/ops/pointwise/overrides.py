@@ -361,6 +361,7 @@ def _make_impl(
                 out=targets,
                 input_casts=casts,
                 result_dtypes=signature.results,
+                preset=fn.preset or row.aten,
             )
 
     def _targets(

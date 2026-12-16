@@ -6,6 +6,7 @@ from typing import NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
 import re
@@ -71,7 +72,12 @@ class TestCuTeDSLRng(TestCase):
         self.gen = torch.cuda.default_generators[torch.cuda.current_device()]
 
     def _draw_sequence(
-        self, device: str, n: int, case: _DrawCase, native: bool
+        self,
+        device: str,
+        n: int,
+        case: _DrawCase,
+        native: bool,
+        replay: Callable[[torch.cuda.CUDAGraph], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with _disabled() if native else nullcontext():
             self.gen.manual_seed(case.seed)
@@ -128,7 +134,10 @@ class TestCuTeDSLRng(TestCase):
                 if graph is None:
                     fill()
                 else:
-                    graph.replay()
+                    if replay is None:
+                        graph.replay()
+                    else:
+                        replay(graph)
                 values.append(out.clone())
             return torch.stack(values), self.gen.get_state()
 
@@ -199,12 +208,18 @@ class TestCuTeDSLRng(TestCase):
         for n in case.sizes:
             self._check_draws(device, n, case)
 
-    def _check_draws(self, device: str, n: int, case: _DrawCase) -> None:
+    def _check_draws(
+        self,
+        device: str,
+        n: int,
+        case: _DrawCase,
+        replay: Callable[[torch.cuda.CUDAGraph], None] | None = None,
+    ) -> None:
         default = torch.cuda.default_generators[torch.cuda.current_device()]
         default_state = default.get_state() if case.explicit_generator else None
         if case.explicit_generator:
             self.gen = torch.Generator(device=device)
-        actual, state = self._draw_sequence(device, n, case, False)
+        actual, state = self._draw_sequence(device, n, case, False, replay)
         if default_state is not None:
             self.assertEqual(default.get_state(), default_state)
         expected, native_state = self._draw_sequence(device, n, case, True)
