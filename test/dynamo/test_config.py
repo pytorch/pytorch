@@ -1,12 +1,17 @@
 # Owner(s): ["module: dynamo"]
 
+import contextlib
 import importlib.util
 import sys
 import tempfile
+from unittest.mock import patch
 
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
+import torch._functorch.config
+import torch._inductor.config
+import torch.compiler.config
 from torch._dynamo.utils import disable_cache_limit
 from torch.testing._internal import (
     fake_config_module_with_implications as implied_config,
@@ -250,6 +255,50 @@ class ConfigTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(fn(x), (x + 1, x + 3))
             self.assertEqual(fn(x), (x + 2, x + 2))
             self.assertEqual(counter.frame_count, 2)
+
+    @parametrize(
+        "backend,requires_grad,backward",
+        [
+            ("eager", False, False),
+            ("aot_eager", False, False),
+            ("aot_eager", True, False),
+            ("aot_eager", True, True),
+        ],
+    )
+    def test_warm_compiled_call_avoids_slow_config_reads(
+        self, backend, requires_grad, backward
+    ):
+        # Mirrors the runtime_overhead benchmarks. A config read that reaches the
+        # module's __getattr__ is the slow path; hot configs should hit descriptors.
+        fn = torch.compile(lambda a: a + 1, backend=backend, fullgraph=True)
+        x = torch.ones(2, requires_grad=requires_grad)
+
+        def run():
+            out = fn(x)
+            if backward:
+                out.sum().backward()
+
+        for _ in range(3):
+            run()
+        slow = []
+        config_modules = (
+            torch._dynamo.config,
+            torch._functorch.config,
+            torch._inductor.config,
+            torch.compiler.config,
+        )
+        with contextlib.ExitStack() as stack:
+            for module in config_modules:
+
+                def record(name, module=module, resolve=module._resolve_attr):
+                    slow.append(f"{module.__name__}.{name}")
+                    return resolve(name)
+
+                stack.enter_context(
+                    patch.dict(module.__dict__, {"__getattr__": record})
+                )
+            run()
+        self.assertEqual(slow, [])
 
 
 if __name__ == "__main__":
