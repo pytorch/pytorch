@@ -135,7 +135,7 @@ class _DataIBVerbs(_FakeIBVerbs):
     def __init__(self, *, max_qp_rd_atom: int = 16, max_cqe: int = 4096) -> None:
         super().__init__(max_qp_rd_atom=max_qp_rd_atom, max_cqe=max_cqe)
         self.device = _DataDevice(
-            "mlx5_0", self, max_qp_rd_atom=max_qp_rd_atom, max_cqe=max_cqe
+            "fake_hca0", self, max_qp_rd_atom=max_qp_rd_atom, max_cqe=max_cqe
         )
         self.next_wc_status = 0
 
@@ -211,7 +211,7 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
 
         seen_devices: list[torch.device | None] = []
 
-        def fake_select(devices: Any, device: torch.device | None) -> Any:
+        def fake_select(devices: Any, device: Any, *, port: int = 1) -> Any:
             seen_devices.append(device)
             return devices[0]
 
