@@ -351,6 +351,8 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS = 64
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
+    CUDA_NARROW_MAX_COLS = 128
+    CUDA_NARROW_MAX_ROWS = 2**20
 
     @staticmethod
     def _split_origins(
@@ -706,7 +708,7 @@ class MixOrderReduction:
         common_reads: list[str],
     ) -> bool:
         """Return whether row_node and outer_node, reductions in mixed order, fuse."""
-        if not cls._within_size_thresholds(row_node):
+        if not cls._within_mixed_order_size_thresholds(row_node):
             return False
 
         # Equal groups can be true square inner+outer reductions, but also
@@ -722,6 +724,20 @@ class MixOrderReduction:
             return False
 
         return cls.fits_mix_order_kernel(row_node, outer_node)
+
+    @classmethod
+    def _within_mixed_order_size_thresholds(cls, row_node: BaseSchedulerNode) -> bool:
+        """Apply strict-mode profitability limits for mixed-order fusion."""
+        if config.triton.mix_order_reduction_non_strict_mode:
+            return True
+        if not cls._within_size_thresholds(row_node):
+            return False
+        if row_node.get_device().type != "cuda":
+            return True
+        nrow, ncol = cls.get_numel_rnumel(row_node)
+        if V.graph.sizevars.guard_or_false(sympy.Gt(ncol, cls.CUDA_NARROW_MAX_COLS)):
+            return True
+        return V.graph.sizevars.guard_or_false(sympy.Le(nrow, cls.CUDA_NARROW_MAX_ROWS))
 
     @classmethod
     def _within_size_thresholds(cls, row_node: BaseSchedulerNode) -> bool:
