@@ -2453,9 +2453,27 @@ class DunderDictVariable(ConstDictVariable):
             source=None,
         )
 
+    def dict_popitem(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # SideEffectsProxyDict iterates pending mutations first, so it does not
+        # know which entry CPython's popitem() removes, and __dict__ installs no
+        # key guards that would pin the traced order.
+        unimplemented(
+            gb_type="object __dict__ popitem",
+            context=f"{self.source.name if self.source else '__dict__'}.popitem()",
+            explanation="Dynamo does not track the insertion order of an object's "
+            "__dict__, so it cannot tell which entry popitem() removes.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
         "copy": Method(dict_copy),
+        "popitem": Method(dict_popitem),
     }
 
     # Mutations to __dict__ are tracked through side effects (SideEffectsProxyDict),

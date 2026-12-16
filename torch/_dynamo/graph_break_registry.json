@@ -5202,6 +5202,16 @@
       ]
     }
   ],
+  "GB0931": [
+    {
+      "Gb_type": "object __dict__ popitem",
+      "Context": "{self.source.name if self.source else '__dict__'}.popitem()",
+      "Explanation": "Dynamo does not track the insertion order of an object's __dict__, so it cannot tell which entry popitem() removes.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0267": [
     {
       "Gb_type": "Attempted to access non-callable attribute of TorchScript object",

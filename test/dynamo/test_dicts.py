@@ -878,6 +878,31 @@ class DictTests(torch._dynamo.test_case.TestCase):
         )
         self.assertNotIn("a", obj.__dict__)
 
+    @parametrize("mutate_first", [False, True])
+    def test_dunder_dict_popitem_matches_eager(self, mutate_first):
+        # https://github.com/pytorch/pytorch/issues/209575
+        class Obj:
+            def __init__(self, keys):
+                for k in keys:
+                    setattr(self, k, ord(k))
+
+        def fn(x, obj):
+            if mutate_first:
+                # Updating an existing attribute keeps its position in __dict__.
+                obj.a = 0
+            return x + 1, obj.__dict__.popitem()
+
+        opt_fn = torch.compile(fn, backend="eager")
+        x = torch.ones(1)
+        for keys in ("ab", "ba", "abc"):
+            ref, res = Obj(keys), Obj(keys)
+            self.assertEqual(opt_fn(x, res), fn(x, ref))
+            self.assertEqual(list(res.__dict__.items()), list(ref.__dict__.items()))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "object __dict__ popitem"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, Obj("ab"))
+
     @parametrize("present", [False, True])
     def test_ordered_dict_subclass_setdefault_dispatch(self, present):
         class Mapping(OrderedDict):
