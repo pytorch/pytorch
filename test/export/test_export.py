@@ -19806,6 +19806,8 @@ class TestExportTriton(TorchTestCase):
     def test_export_raw_triton_kernel_non_strict_error(self, device):
         if triton is None:
             self.skipTest("triton is not installed")
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
 
         from torch.testing._internal.triton_utils import add_kernel
 
