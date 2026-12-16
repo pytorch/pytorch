@@ -386,9 +386,11 @@ jobs:
           # PR carrying it and the re-review guard never fired.
           HAS_LABEL=$(jq -r --arg l "$REVIEW_LABEL" \
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
-          # The terminal marker, also from the API. Mirrors Stage 1's exclusion,
-          # including its asymmetry: a `labeled` trigger is a maintainer asking
-          # for another review and overrides the marker, anything else does not.
+          # The terminal marker, also from the API. Mirrors Stage 1's exclusion:
+          # `ready for review` stops review on every trigger, including `labeled`
+          # (when prStatusBot adds `in progress` before removing `ready for review`
+          # after a maintainer requests changes). `@pytorchbot review` only runs
+          # once `ready for review` has been removed.
           IS_DONE=$(jq -r --arg l "$DONE_LABEL" \
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
           # The opt-out, read now rather than trusted from Stage 1, so a label
@@ -399,7 +401,7 @@ jobs:
                         'if any(.labels[]?.name; ascii_downcase == ($l | ascii_downcase)) then "true" else "false" end' <<<"$PR_JSON")
           if [ "$IS_DRAFT" != "false" ] || [ "$HAS_LABEL" != "true" ] \
              || [ "$OPTED_OUT" != "false" ] || [ "$TRIGGER_LABEL" != "$REVIEW_LABEL" ] \
-             || { [ "$IS_DONE" = "true" ] && [ "$TRIGGER_EVENT" != "labeled" ]; }; then
+             || [ "$IS_DONE" = "true" ]; then
             echo "::notice::PR #${PR_NUMBER} is not eligible (draft=${IS_DRAFT}, labelled=${HAS_LABEL}, opted_out=${OPTED_OUT}, done=${IS_DONE}, trigger=${TRIGGER_EVENT}, trigger_label=${TRIGGER_LABEL}); no review, no rows"
             echo "eligible=false" >> "$GITHUB_OUTPUT"
             exit 0
