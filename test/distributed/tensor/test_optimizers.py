@@ -752,11 +752,11 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
         # (or one row of the mesh) holds, every rank must skip the step.
         mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
         mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
-        for mesh, placements in [
-            (mesh_1d, [Shard(0)]),
-            (mesh_2d, [Shard(0), Replicate()]),
-            (mesh_2d, [Replicate(), Shard(0)]),
-        ]:
+        cases = [(mesh_1d, [Shard(0)]), (mesh_2d, [Shard(0), Replicate()])]
+        # with fewer than 4 ranks, mesh dim 1 has size 1 and every rank holds the inf
+        if self.world_size >= 4:
+            cases.append((mesh_2d, [Replicate(), Shard(0)]))
+        for mesh, placements in cases:
             size = (self.world_size, 4)
             weight_grad = torch.ones(size, device=self.device_type)
             weight_grad[-1, 0] = float("inf")
@@ -766,6 +766,29 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             self.assertEqual(self._grad_scaler_step([bias, weight]), 1.0)
             self.assertEqual(bias.to_local(), torch.ones(4))
             self.assertEqual(weight.full_tensor(), torch.ones(size))
+
+    @with_comms
+    @parametrize("has_inf", [True, False])
+    def test_grad_scaler_plain_scalar_first_grad(self, has_inf):
+        # a plain scalar param registered before the DTensor params comes first in
+        # the grads list; the inf (if any) is in a sharded grad that one rank holds
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        size = (self.world_size, 4)
+        weight_grad = torch.ones(size, device=self.device_type)
+        if has_inf:
+            weight_grad[-1, 0] = float("inf")
+        params = [
+            self._ones_param(()),
+            self._ones_param(4, mesh, [Replicate()]),
+            self._ones_param(size, mesh, [Shard(0)], grad=weight_grad),
+        ]
+
+        self.assertEqual(self._grad_scaler_step(params), 1.0 if has_inf else 2.0)
+        # without an inf, the unscaled grads are 0.5 and SGD with lr 0.5 subtracts 0.25
+        expected = 1.0 if has_inf else 0.75
+        for param in params:
+            full = param.full_tensor() if isinstance(param, DTensor) else param
+            self.assertEqual(full, torch.full(param.shape, expected))
 
     @with_comms
     def test_grad_scaler_finite_grads_mixed_meshes(self):

@@ -165,10 +165,12 @@ def found_inf_reduce_handler(
     local_tensor_args = cast(tuple[object, ...], local_tensor_args)
     op_call(*local_tensor_args, **op_info.local_kwargs)
 
-    grads = cast(list[dtensor.DTensor], args[0])
-    mesh = grads[0].device_mesh
+    grads = cast(list[torch.Tensor], args[0])
+    # the first DTensor grad's mesh (a plain scalar grad can come first)
+    mesh = op_info.compute_mesh
     # GradScaler passes every grad of one device and dtype in a single call, so
     # reduce over each mesh dim on which some grad on this mesh is not Replicate
+    # TODO(#209801): grads on other meshes (e.g. a sub-mesh) are not reduced here
     same_mesh = [
         g for g in grads if isinstance(g, dtensor.DTensor) and g.device_mesh == mesh
     ]
