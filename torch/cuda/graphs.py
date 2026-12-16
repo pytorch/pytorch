@@ -134,7 +134,7 @@ _graph_fill_kernel_lock = threading.Lock()
 _graph_memcpy_kernels_cache: dict[int, tuple[int, int, int]] = {}
 _graph_memcpy_kernels_lock = threading.Lock()
 
-# Workaround for cuda-bindings <= 13.4 bugs (fixed in 13.5.1):
+# Workaround for cuda-bindings <= 13.4.2 bugs (fixed in 13.4.3):
 # drv.cuPointerGetAttribute returns 0 for DEVICE_ORDINAL on non-zero GPUs and
 # raises TypeError on MAPPING_BASE_ADDR/MAPPING_SIZE, and
 # drv.cuMemPoolGetAttribute raises TypeError on LOCATION_TYPE/LOCATION_ID.
@@ -285,16 +285,17 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
         dst, value = int(p.dst), int(p.value) & 0xFF
         device = int(_check_cuda_bindings(rt.cudaPointerGetAttributes(dst)).device)
         fill_func = _get_graph_fill_kernel(device)
+        block_x = torch._C._cuda_graph_fill_block_size
         prefix = (16 - (dst & 15)) & 15
         nvec = max(0, nbytes - prefix) >> 4
-        grid_x = max(1, min((nvec + 127) // 128, 0x7FFFFFFF))
+        grid_x = max(1, min((nvec + block_x - 1) // block_x, 0x7FFFFFFF))
         arg_bufs: list[ctypes._SimpleCData] = [
             ctypes.c_uint64(dst),
             ctypes.c_uint8(value),
             ctypes.c_uint64(nbytes),
         ]
         _replace_node_with_kernel(
-            raw, node, fill_func, grid_x, 128, arg_bufs, carry_annotations
+            raw, node, fill_func, grid_x, block_x, arg_bufs, carry_annotations
         )
         rewritten += 1
     return rewritten
@@ -428,13 +429,6 @@ def _is_local_gpu_segment(
         finally:
             drv.cuMemRelease(hdl)
 
-    # Fast path: locally created exportable VMM/mempool (e.g. expandable_segments).
-    if _query_ptr_attr(
-        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, cur, ctypes.c_uint64
-    ):
-        cache[cache_key] = True
-        return True, seg_end
-
     # Mempool allocations (cudaMallocAsync, local/self-imported vs remote pools).
     mp = _query_ptr_attr(
         raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, cur, ctypes.c_void_p
@@ -457,9 +451,12 @@ def _is_local_gpu_segment(
         cache[cache_key] = is_local
         return is_local, seg_end
 
-    # Remaining ALLOWED_HANDLE_TYPES == 0 pointers: 1-page DMA_BUF_FD succeeds
-    # for local physical pages (including self-imported FABRIC VMM) and fails
-    # for cross-host MNNVL GPU-0 imports and multicast mappings.
+    # All non-mempool allocations (cudaMalloc, expandable segments, local/self-
+    # imported VMM, creator-side or imported multicast, cross-host MNNVL peer
+    # imports): 1-page DMA_BUF_FD succeeds only for local physical pages on this
+    # host and rejects cross-host fabric imports and multicast mappings (even
+    # creator-side exportable multicast objects that report nonzero
+    # ALLOWED_HANDLE_TYPES and DEVICE/0).
     err, fd = drv.cuMemGetHandleForAddressRange(
         cur & ~(page_size - 1),
         page_size,

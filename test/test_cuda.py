@@ -4874,17 +4874,50 @@ torch.cuda.synchronize()
         # graph itself in test_graph_rewrite_small_memsets_cross_stream_dependencies.
         hook = self._memset_rewrite_hook()
         bufs = [torch.ones(152, device="cuda") for _ in range(4)]  # 608 B each
-        # A misaligned, non-16-byte-multiple destination: a different cache key and the
-        # non-vectorized fill_ path.
-        backing = torch.ones(640, device="cuda", dtype=torch.uint8)
-        bufs.append(backing[3:608])  # 605 B at a 3-byte offset
+        # Cover misaligned prefix-only (nbytes <= prefix), prefix+vector+tail, and
+        # multi-block slices with guard bytes on both sides.
+        slices = [(3, 5), (3, 607), (5, 4099)]
+        backings = [
+            torch.ones(off + sz + 16, device="cuda", dtype=torch.uint8)
+            for off, sz in slices
+        ]
+        for b, (off, sz) in zip(backings, slices):
+            bufs.append(b[off : off + sz])
         large = torch.ones(1 << 16, device="cuda")  # 256 KiB, above the threshold
 
         g = self._capture_zeroing_graph(bufs, hook, add_one=True, keep_graph=keep_graph)
         self._assert_replay_fills(g, bufs, 1)
-        # The fill wrote exactly the slice: the bytes around it keep their value.
-        self.assertEqual(backing[:3], torch.ones_like(backing[:3]))
-        self.assertEqual(backing[608:], torch.ones_like(backing[608:]))
+        # Each fill wrote only its slice: the guard bytes around it keep their value.
+        for b, (off, sz) in zip(backings, slices):
+            self.assertEqual(b[:off], torch.ones_like(b[:off]))
+            self.assertEqual(b[off + sz :], torch.ones_like(b[off + sz :]))
+
+        # Non-zero byte fill value (cudaMemsetAsync with 0xAB) on a misaligned slice.
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        nz_back = torch.full((4128,), 0x55, device="cuda", dtype=torch.uint8)
+        nz_slice = nz_back[5 : 5 + 4099]
+        g_nz = torch.cuda.CUDAGraph(keep_graph=True)
+        g_nz.register_capture_end_hook(hook)
+        s_nz = torch.cuda.Stream()
+        with torch.cuda.graph(g_nz, stream=s_nz):
+            _check_cuda_bindings(
+                rt.cudaMemsetAsync(nz_slice.data_ptr(), 0xAB, 4099, s_nz.cuda_stream)
+            )
+        self.assertEqual(self._memset_node_count(g_nz), 0)
+        nz_back.fill_(0x55)
+        g_nz.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(nz_slice, torch.full_like(nz_slice, 0xAB))
+        self.assertEqual(
+            nz_back[:5], torch.full((5,), 0x55, device="cuda", dtype=torch.uint8)
+        )
+        self.assertEqual(
+            nz_back[5 + 4099 :],
+            torch.full((24,), 0x55, device="cuda", dtype=torch.uint8),
+        )
         # A buffer above the threshold keeps its memset node.
         g_large = self._capture_zeroing_graph([large], hook, add_one=True)
         self.assertEqual(self._memset_node_count(g_large), 1)
@@ -4975,8 +5008,8 @@ torch.cuda.synchronize()
     )
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_graph_rewrite_small_memsets_second_device(self):
-        # The fill-kernel cache is keyed by device: a capture on cuda:1 must not reuse the
-        # kernel captured for cuda:0, and its side capture must run on cuda:1.
+        # The fill-kernel cache is keyed by device: each device resolves its own
+        # CUfunction handle.
         hook = self._memset_rewrite_hook()
 
         def capture(dev):
@@ -5378,6 +5411,72 @@ torch.cuda.synchronize()
                     for h in hdls:
                         drv.cuMemRelease(h)
                     drv.cuMemAddressFree(va, 2 * seg_sz)
+
+            # Creator-side exportable multicast mapping (reports nonzero
+            # ALLOWED_HANDLE_TYPES and DEVICE/0) must stay on a memcpy node.
+            e_mc, mc_sup = drv.cuDeviceGetAttribute(
+                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, 0
+            )
+            if e_mc == drv.CUresult.CUDA_SUCCESS and mc_sup:
+                fab_mc = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+                mc_prop = drv.CUmulticastObjectProp()
+                mc_prop.numDevices, mc_prop.size = 2, seg_sz
+                mc_prop.handleTypes, mc_prop.flags = fab_mc, 0
+                e_g, gran = drv.cuMulticastGetGranularity(
+                    mc_prop,
+                    drv.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_MINIMUM,
+                )
+                if e_g == drv.CUresult.CUDA_SUCCESS:
+                    mc_sz = ((seg_sz + int(gran) - 1) // int(gran)) * int(gran)
+                    mc_prop.size = mc_sz
+                    e_cr, mc_h = drv.cuMulticastCreate(mc_prop)
+                    if e_cr == drv.CUresult.CUDA_SUCCESS:
+                        mc_va, mc_mapped, mem_hs, bound = None, False, [], []
+                        try:
+                            for dev in (0, 1):
+                                _check_cuda_bindings(
+                                    drv.cuMulticastAddDevice(mc_h, dev)
+                                )
+                            for dev in (0, 1):
+                                ap = drv.CUmemAllocationProp()
+                                ap.type, ap.requestedHandleTypes = pinned, fab_mc
+                                ap.location.type, ap.location.id = loc_dev, dev
+                                mh = _check_cuda_bindings(drv.cuMemCreate(mc_sz, ap, 0))
+                                mem_hs.append(mh)
+                                _check_cuda_bindings(
+                                    drv.cuMulticastBindMem(mc_h, 0, mh, 0, mc_sz, 0)
+                                )
+                                bound.append(dev)
+                            mc_va = _check_cuda_bindings(
+                                drv.cuMemAddressReserve(mc_sz, int(gran), 0, 0)
+                            )
+                            _check_cuda_bindings(drv.cuMemMap(mc_va, mc_sz, 0, mc_h, 0))
+                            mc_mapped = True
+                            set_rw_dev0(mc_va, mc_sz)
+                            g_mc = torch.cuda.CUDAGraph(keep_graph=True)
+                            g_mc.register_capture_end_hook(hook)
+                            s_mc = torch.cuda.Stream()
+                            with torch.cuda.graph(g_mc, stream=s_mc):
+                                _check_cuda_bindings(
+                                    rt.cudaMemcpyAsync(
+                                        int(mc_va),
+                                        gpu_buf.data_ptr(),
+                                        4096,
+                                        d2d,
+                                        s_mc.cuda_stream,
+                                    )
+                                )
+                            self.assertEqual(self._memcpy_node_count(g_mc), 1)
+                        finally:
+                            if mc_mapped and mc_va is not None:
+                                drv.cuMemUnmap(mc_va, mc_sz)
+                            if mc_va is not None:
+                                drv.cuMemAddressFree(mc_va, mc_sz)
+                            for dev in bound:
+                                drv.cuMulticastUnbind(mc_h, dev, 0, mc_sz)
+                            for mh in mem_hs:
+                                drv.cuMemRelease(mh)
+                            drv.cuMemRelease(mc_h)
 
         # 4. Self-imported FABRIC VMM (ALLOWED_HANDLE_TYPES == 0) is rewritten.
         fab = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC

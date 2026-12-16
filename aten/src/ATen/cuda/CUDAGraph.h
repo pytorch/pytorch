@@ -7,7 +7,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
-#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -34,20 +33,24 @@ namespace cuda {
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 
-// Raw CUfunction handle (as uintptr_t) for the graph fill kernel in `device`'s
-// primary context, resolved via cudaGetFuncBySymbol.
-TORCH_CUDA_CPP_API uintptr_t get_graph_fill_kernel(c10::DeviceIndex device);
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
 
-// Raw CUfunction handles (as uintptr_t) for the intra-device D2D graph memcpy
-// kernels in `device`'s primary context, resolved via cudaGetFuncBySymbol.
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
 struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
-  uintptr_t small = 0;
-  uintptr_t aligned = 0;
-  uintptr_t misaligned = 0;
+  cudaFunction_t small = nullptr;
+  cudaFunction_t aligned = nullptr;
+  cudaFunction_t misaligned = nullptr;
 };
 
 TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
 get_graph_memcpy_kernels(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
 
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling

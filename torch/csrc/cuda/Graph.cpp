@@ -24,16 +24,39 @@ void THCPGraph_init(PyObject* module) {
   auto torch_C_m = py::handle(module).cast<py::module>();
 
   torch_C_m.def("_graph_pool_handle", &::at::cuda::graph_pool_handle);
+#if !defined(USE_ROCM)
+  torch_C_m.attr("_cuda_graph_fill_block_size") =
+      ::at::cuda::kGraphFillBlockSize;
+#endif
   torch_C_m.def(
       "_cuda_get_graph_fill_kernel",
-      &::at::cuda::get_graph_fill_kernel,
+      [](c10::DeviceIndex device) -> uintptr_t {
+#if !defined(USE_ROCM)
+        return reinterpret_cast<uintptr_t>(
+            ::at::cuda::get_graph_fill_kernel(device));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_fill_kernel is only supported on Nvidia CUDA");
+#endif
+      },
       py::arg("device"),
       py::call_guard<py::gil_scoped_release>());
   torch_C_m.def(
       "_cuda_get_graph_memcpy_kernels",
-      [](c10::DeviceIndex device) {
+      [](c10::DeviceIndex device)
+          -> std::tuple<uintptr_t, uintptr_t, uintptr_t> {
+#if !defined(USE_ROCM)
         auto k = ::at::cuda::get_graph_memcpy_kernels(device);
-        return std::make_tuple(k.small, k.aligned, k.misaligned);
+        return std::make_tuple(
+            reinterpret_cast<uintptr_t>(k.small),
+            reinterpret_cast<uintptr_t>(k.aligned),
+            reinterpret_cast<uintptr_t>(k.misaligned));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_memcpy_kernels is only supported on Nvidia CUDA");
+#endif
       },
       py::arg("device"),
       py::call_guard<py::gil_scoped_release>());

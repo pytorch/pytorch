@@ -17,7 +17,7 @@ __global__ void set_conditional_handle_kernel(
 #if !defined(USE_ROCM)
 
 // Byte-granular fill kernel used by rewrite_small_memsets.
-__global__ __launch_bounds__(128, 8) void graph_fill_kernel(
+__global__ __launch_bounds__(kGraphFillBlockSize, 8) void graph_fill_kernel(
     uint8_t* __restrict__ dst,
     uint8_t value,
     uint64_t nbytes) {
@@ -311,34 +311,27 @@ void CUDAGraph::set_conditional_handle(
 #endif
 }
 
-uintptr_t get_graph_fill_kernel(c10::DeviceIndex device) {
 #if !defined(USE_ROCM)
+cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device) {
   CUDAGuard device_guard(device);
   cudaFunction_t fn = nullptr;
   C10_CUDA_CHECK(cudaGetFuncBySymbol(
       &fn, reinterpret_cast<const void*>(&graph_fill_kernel)));
-  return reinterpret_cast<uintptr_t>(fn);
-#else
-  TORCH_CHECK(false, "get_graph_fill_kernel is only supported on Nvidia CUDA");
-#endif
+  return fn;
 }
 
 CUDAGraphMemcpyKernels get_graph_memcpy_kernels(c10::DeviceIndex device) {
-#if !defined(USE_ROCM)
   CUDAGuard device_guard(device);
-  auto resolve = [](const void* sym) -> uintptr_t {
+  auto resolve = [](const void* sym) -> cudaFunction_t {
     cudaFunction_t fn = nullptr;
     C10_CUDA_CHECK(cudaGetFuncBySymbol(&fn, sym));
-    return reinterpret_cast<uintptr_t>(fn);
+    return fn;
   };
   return {
       resolve(reinterpret_cast<const void*>(&graph_memcpy_small_kernel)),
       resolve(reinterpret_cast<const void*>(&graph_memcpy_aligned_kernel)),
       resolve(reinterpret_cast<const void*>(&graph_memcpy_misaligned_kernel))};
-#else
-  TORCH_CHECK(
-      false, "get_graph_memcpy_kernels is only supported on Nvidia CUDA");
-#endif
 }
+#endif // !defined(USE_ROCM)
 
 } // namespace at::cuda
