@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import uuid
@@ -1142,6 +1143,54 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
         ):
             self.check_model(Model(self.device), example_inputs)
+
+    def test_const_graph_autotune_opt_in(self):
+        # The constant-folding graph runs once at model load, so by default
+        # it must not inherit the slow global tuning passes (max-autotune,
+        # combo-kernel benchmarking), while the main graph keeps them and
+        # default autotuning stays on for both. Setting
+        # `aot_inductor.autotune_const_graph` opts back into tuning it.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        tuning_seen = {}
+        orig_codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def spy(graph, *args, **kwargs):
+            tuning_seen["const" if graph.is_const_graph else "main"] = (
+                config.max_autotune,
+                config.combo_kernels_autotune,
+            )
+            return orig_codegen(graph, *args, **kwargs)
+
+        autotune_patch = {
+            "max_autotune": True,
+            "coordinate_descent_tuning": True,
+            "aot_inductor.use_runtime_constant_folding": True,
+        }
+        with patch.object(GraphLowering, "codegen_with_cpp_wrapper", spy):
+            with config.patch(autotune_patch):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (False, 0))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
+            tuning_seen.clear()
+            with config.patch(
+                {**autotune_patch, "aot_inductor.autotune_const_graph": True}
+            ):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (True, 1))
+            self.assertEqual(tuning_seen["main"], (True, 1))
 
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
@@ -6609,6 +6658,60 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         }
         self.assertEqual(expected_dtypes, runner.get_constant_names_to_dtypes())
 
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_constants_info_table(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.layers = nn.ModuleList(
+                    nn.Linear(8, 8, device=device) for _ in range(8)
+                )
+                self.w_pre = nn.Buffer(torch.randn(8, 8, device=device))
+                self.scale = nn.Buffer(torch.rand(8, device=device).half())
+                self.gate = nn.Buffer(torch.rand(8, device=device).bfloat16())
+                self.index = nn.Buffer(torch.randperm(8, device=device))
+                self.weight_t = nn.Buffer(torch.randn(16, 8, device=device).t())
+                self.shift = nn.Buffer(torch.randn(24, device=device)[16:])
+                self.bias = nn.Buffer(torch.tensor(0.5, device=device))
+
+            def forward(self, x):
+                x = x @ (torch.relu(self.w_pre.t()) + 1)
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
+                x = x[:, self.index] * self.scale * self.gate + self.shift
+                return x @ self.weight_t + self.bias
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(4, 8, device=self.device),)
+        package_path, code = run_and_get_cpp_code(
+            AOTIRunnerUtil.compile,
+            model,
+            example_inputs,
+            inductor_configs={
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding,
+            },
+        )
+        FileCheck().check("static constexpr ConstantEntry constants[] = {").run(code)
+        FileCheck().check_not("constants_info_[0].name").run(code)
+
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
+        state = model.state_dict()
+        fqns = set(compiled.get_constant_fqns())
+        folded = {fqn for fqn in fqns if fqn.startswith("_FOLDED_CONST_")}
+        self.assertEqual(fqns - folded, set(state))
+        self.assertEqual(bool(folded), runtime_constant_folding)
+
+        new_state = {
+            fqn: t.flip(0) if fqn == "index" else torch.randn_like(t)
+            for fqn, t in state.items()
+        }
+        compiled.load_constants(new_state, check_full_update=False, user_managed=True)
+        model.load_state_dict(new_state)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
             def __init__(self) -> None:
@@ -11111,6 +11214,29 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 dynamic_shapes=dynamic_shapes,
             )
 
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
+
     def test__int_mm(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -13709,6 +13835,75 @@ class AOTInductorTestABICompatibleCpu(TestCase):
     code_check_count = code_check_count
     allow_stack_allocation = False
     use_minimal_arrayref_interface = False
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows OpenMP DLL lifetime")
+    def test_windows_openmp_runtime_unload(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1,)
+
+        size = 65536
+        inputs = (torch.randn(size),)
+        exported = torch.export.export(Model(), inputs)
+        model_path = torch._inductor.aot_compile(
+            exported.module(),
+            inputs,
+            options={"cpp.threads": 2, "cpp.min_chunk_size": 4096},
+        )
+        source = textwrap.dedent(
+            """
+            import ctypes, gc, os, shutil, sys, tempfile
+            import torch
+
+            model_path, size = sys.argv[1], int(sys.argv[2])
+            torch.set_num_threads(2)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            results = []
+            for index in range(8):
+                x = torch.full((size,), float(index))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "model.dll")
+                    shutil.copyfile(model_path, path)
+                    assert kernel32.GetModuleHandleW(path) is None
+                    runner = torch._C._aoti.AOTIModelContainerRunnerCpu(path, 1)
+                    assert kernel32.GetModuleHandleW(path) is not None
+                    output = runner.run([x])[0]
+                    del runner
+                    gc.collect()
+                    assert kernel32.GetModuleHandleW(path) is None
+                    os.remove(path)
+                    results.append((output, x + 1))
+            for output, expected in results:
+                assert torch.equal(output, expected)
+            """
+        )
+        env = {**os.environ, "OMP_NUM_THREADS": "2", "OMP_DYNAMIC": "FALSE"}
+        env.pop("OMP_WAIT_POLICY", None)
+        env.pop("KMP_BLOCKTIME", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Child return code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
 
 
 copy_tests(

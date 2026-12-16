@@ -226,6 +226,12 @@ if [[ -d "${HF_CACHE}" ]]; then
   export HF_HOME="${HF_CACHE}"
 fi
 
+if [[ "$TEST_CONFIG" == 'inductor' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+  # Same cap as the aarch64 CUDA (GB300) default jobs below: the nested test container
+  # sees 140 CPUs on a 16-core pod, so uncapped Inductor compile pools oversubscribe it.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+fi
+
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
@@ -289,6 +295,8 @@ elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   export PYTHON_TEST_EXTRA_OPTION="--xpu"
   # disable timeout due to shard not balance for xpu
   export NO_TEST_TIMEOUT=True
+  # The XPU test container has no S3 write credentials for gha-artifacts
+  export PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING=1
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="tpu"
 fi
@@ -2100,6 +2108,9 @@ test_libtorch_profiler() {
   # Tests for MTIA profiler activity filtering.
   python test/run_test.py --cpp --verbose -i cpp/test_mtia_activity_filter
 
+  # Tests for XPU profiler activity filtering.
+  python test/run_test.py --cpp --verbose -i cpp/test_xpu_activity_filter
+
   # Tests for torch/csrc/profiler/util.h GlobalStateManager.
   python test/run_test.py --cpp --verbose -i cpp/test_global_state_manager
 
@@ -2928,9 +2939,7 @@ elif [[ "${TEST_CONFIG}" == *operator_microbenchmark* ]]; then
     # Derive the nightly wheel channel from BUILD_ENVIRONMENT so baseline matches the PR
     # build's CUDA/ROCm toolchain. Override by setting BASELINE_INDEX_URL in the workflow.
     if [[ -z "${BASELINE_INDEX_URL:-}" ]]; then
-      if [[ "${BUILD_ENVIRONMENT}" == *cuda12.8* ]]; then
-        BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu128"
-      elif [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
+      if [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
         BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132"
       elif [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
         # Keep in sync with the ROCm version in the benchmarks docker image
