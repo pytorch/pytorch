@@ -2,6 +2,7 @@
 
 """Tests for CUDA graph utilities: kernel annotations and graph introspection."""
 
+import sys
 import unittest
 import unittest.mock
 
@@ -267,8 +268,14 @@ class TestMarkKernels(TestCase):
         from torch.cuda import _graph_annotations
         from torch.cuda._graph_annotations import _get_graph_nodes
 
-        if torch.version.hip is not None or not torch.cuda._utils._HAS_CUDA_BINDINGS:
-            self.skipTest("rewrite_d2d_memcpys needs a CUDA build with cuda-bindings")
+        if (
+            torch.version.hip is not None
+            or sys.platform == "win32"
+            or not torch.cuda._utils._HAS_CUDA_BINDINGS
+        ):
+            self.skipTest(
+                "rewrite_d2d_memcpys needs a Linux CUDA build with cuda-bindings"
+            )
         from torch.cuda._utils import _ensure_cuda_version
 
         try:
@@ -277,6 +284,11 @@ class TestMarkKernels(TestCase):
             self.skipTest(
                 "rewrite_d2d_memcpys needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
             )
+        err, supported = driver.cuDeviceGetAttribute(
+            driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, 0
+        )
+        if err != driver.CUresult.CUDA_SUCCESS or not supported:
+            self.skipTest("rewrite_d2d_memcpys needs DMA-BUF support")
         hook = torch.cuda.graphs.rewrite_d2d_memcpys()
         memcpy_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
         srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]

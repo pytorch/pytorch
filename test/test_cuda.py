@@ -4793,11 +4793,9 @@ torch.cuda.synchronize()
         g.instantiate()
         self.assertEqual(len(instantiated), 2)
 
-    def _memset_rewrite_hook(self, max_bytes=8192):
-        # Skip only where the hook is documented not to exist; anything else the
-        # factory raises is a failure.
+    def _require_graph_rewrite_env(self, name):
         if TEST_WITH_ROCM:
-            raise unittest.SkipTest("rewrite_small_memsets is CUDA-only")
+            raise unittest.SkipTest(f"{name} is CUDA-only")
         if not torch.cuda._utils._HAS_CUDA_BINDINGS:
             raise unittest.SkipTest("cuda-bindings is not installed")
         from torch.cuda._utils import _ensure_cuda_version
@@ -4806,8 +4804,40 @@ torch.cuda.synchronize()
             _ensure_cuda_version(13020, "")
         except RuntimeError:
             raise unittest.SkipTest(
-                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+                f"{name} needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
             ) from None
+
+    def _graph_node_neighbours(self, node):
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+        deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
+        _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+        outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
+        return {int(d) for d in deps}, {int(o) for o in outs}
+
+    def _add_graph_mem_alloc_node(self, g, device):
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        params = rt.cudaMemAllocNodeParams()
+        params.poolProps.allocType = (
+            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
+        )
+        params.poolProps.location.type = (
+            rt.cudaMemLocationType.cudaMemLocationTypeDevice
+        )
+        params.poolProps.location.id = device
+        params.bytesize = 4096
+        _check_cuda_bindings(
+            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
+        )
+
+    def _memset_rewrite_hook(self, max_bytes=8192):
+        self._require_graph_rewrite_env("rewrite_small_memsets")
         hook = torch.cuda.graphs.rewrite_small_memsets(max_bytes=max_bytes)
         patcher = patch.dict(torch.cuda.graphs._graph_fill_kernel_cache, clear=True)
         patcher.start()
@@ -4949,14 +4979,6 @@ torch.cuda.synchronize()
         from cuda.bindings import driver as drv
 
         from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
-        from torch.cuda._utils import _check_cuda_bindings
-
-        def neighbours(node):
-            _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
-            deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
-            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-            outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
-            return {int(d) for d in deps}, {int(o) for o in outs}
 
         src = torch.ones(152, device="cuda")
         buf = torch.ones(152, device="cuda")
@@ -4983,7 +5005,7 @@ torch.cuda.synchronize()
             if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
         ]
         self.assertEqual(len(memsets), 1)
-        deps, outs = neighbours(memsets[0])
+        deps, outs = self._graph_node_neighbours(memsets[0])
         self.assertTrue(deps, "the memset node should depend on the producer")
         self.assertTrue(outs, "the consumer should depend on the memset node")
 
@@ -4995,7 +5017,7 @@ torch.cuda.synchronize()
         self.assertEqual(
             _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
         )
-        self.assertEqual(neighbours(added[0]), (deps, outs))
+        self.assertEqual(self._graph_node_neighbours(added[0]), (deps, outs))
 
         src.fill_(1)
         buf.fill_(5)
@@ -5067,27 +5089,16 @@ torch.cuda.synchronize()
         # A graph that holds a memory-allocation node does not allow nodes to be
         # destroyed, so the memset node cannot be replaced: the hook raises.
         hook = self._memset_rewrite_hook()
-        from cuda.bindings import runtime as rt
-
-        from torch.cuda._utils import _check_cuda_bindings
+        from torch.cuda._graph_annotations import _get_graph_nodes
 
         bufs = [torch.ones(152, device="cuda") for _ in range(2)]
         g = self._capture_zeroing_graph(bufs)
-        params = rt.cudaMemAllocNodeParams()
-        params.poolProps.allocType = (
-            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
-        )
-        params.poolProps.location.type = (
-            rt.cudaMemLocationType.cudaMemLocationTypeDevice
-        )
-        params.poolProps.location.id = bufs[0].get_device()
-        params.bytesize = 4096
-        _check_cuda_bindings(
-            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
-        )
-        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+        self._add_graph_mem_alloc_node(g, bufs[0].get_device())
+        nodes_before = len(_get_graph_nodes(g.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
             hook(g)
-        self.assertEqual(self._memset_node_count(g), 2)  # no memset node was removed
+        self.assertEqual(self._memset_node_count(g), 2)
+        self.assertEqual(len(_get_graph_nodes(g.raw_cuda_graph())), nodes_before)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -5107,18 +5118,16 @@ torch.cuda.synchronize()
             torch.cuda.graphs.rewrite_small_memsets(max_bytes=0)
 
     def _memcpy_rewrite_hook(self):
-        if TEST_WITH_ROCM:
-            raise unittest.SkipTest("rewrite_d2d_memcpys is CUDA-only")
-        if not torch.cuda._utils._HAS_CUDA_BINDINGS:
-            raise unittest.SkipTest("cuda-bindings is not installed")
-        from torch.cuda._utils import _ensure_cuda_version
+        if sys.platform == "win32":
+            raise unittest.SkipTest("rewrite_d2d_memcpys is not supported on Windows")
+        self._require_graph_rewrite_env("rewrite_d2d_memcpys")
+        from cuda.bindings import driver as drv
 
-        try:
-            _ensure_cuda_version(13020, "")
-        except RuntimeError:
-            raise unittest.SkipTest(
-                "rewrite_d2d_memcpys needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
-            ) from None
+        err, supported = drv.cuDeviceGetAttribute(
+            drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, 0
+        )
+        if err != drv.CUresult.CUDA_SUCCESS or not supported:
+            raise unittest.SkipTest("rewrite_d2d_memcpys needs DMA-BUF support")
         hook = torch.cuda.graphs.rewrite_d2d_memcpys()
         patcher = patch.dict(torch.cuda.graphs._graph_memcpy_kernels_cache, clear=True)
         patcher.start()
@@ -5232,14 +5241,6 @@ torch.cuda.synchronize()
         from cuda.bindings import driver as drv
 
         from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
-        from torch.cuda._utils import _check_cuda_bindings
-
-        def neighbours(node):
-            _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
-            deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
-            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-            outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
-            return {int(d) for d in deps}, {int(o) for o in outs}
 
         src, mid, out = [torch.ones(1024, device="cuda") for _ in range(3)]
         g = torch.cuda.CUDAGraph(keep_graph=True)
@@ -5262,7 +5263,7 @@ torch.cuda.synchronize()
             if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
         ]
         self.assertEqual(len(memcpys), 1)
-        deps, outs = neighbours(memcpys[0])
+        deps, outs = self._graph_node_neighbours(memcpys[0])
         self.assertTrue(deps and outs)
 
         hook(g)
@@ -5273,7 +5274,7 @@ torch.cuda.synchronize()
         self.assertEqual(
             _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
         )
-        self.assertEqual(neighbours(added[0]), (deps, outs))
+        self.assertEqual(self._graph_node_neighbours(added[0]), (deps, outs))
 
         src.fill_(3)
         mid.zero_()
@@ -5587,30 +5588,19 @@ torch.cuda.synchronize()
     )
     def test_graph_rewrite_d2d_memcpys_raises_with_mem_alloc_node(self):
         hook = self._memcpy_rewrite_hook()
-        from cuda.bindings import runtime as rt
-
-        from torch.cuda._utils import _check_cuda_bindings
+        from torch.cuda._graph_annotations import _get_graph_nodes
 
         src = torch.ones(4096, dtype=torch.uint8, device="cuda")
         dst = torch.zeros(4096, dtype=torch.uint8, device="cuda")
         g = torch.cuda.CUDAGraph(keep_graph=True)
         with torch.cuda.graph(g):
             dst.copy_(src)
-        params = rt.cudaMemAllocNodeParams()
-        params.poolProps.allocType = (
-            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
-        )
-        params.poolProps.location.type = (
-            rt.cudaMemLocationType.cudaMemLocationTypeDevice
-        )
-        params.poolProps.location.id = dst.get_device()
-        params.bytesize = 4096
-        _check_cuda_bindings(
-            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
-        )
-        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+        self._add_graph_mem_alloc_node(g, dst.get_device())
+        nodes_before = len(_get_graph_nodes(g.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
             hook(g)
         self.assertEqual(self._memcpy_node_count(g), 1)
+        self.assertEqual(len(_get_graph_nodes(g.raw_cuda_graph())), nodes_before)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -5619,6 +5609,11 @@ torch.cuda.synchronize()
         if torch.version.hip is not None:
             with self.assertRaisesRegex(RuntimeError, "only supported on Nvidia CUDA"):
                 torch.cuda.graphs.rewrite_d2d_memcpys()
+            return
+        with patch.object(sys, "platform", "win32"):
+            with self.assertRaisesRegex(RuntimeError, "not supported on Windows"):
+                torch.cuda.graphs.rewrite_d2d_memcpys()
+        if sys.platform == "win32":
             return
         with patch.object(torch.cuda.graphs, "_cuda_runtime", None):
             with self.assertRaisesRegex(RuntimeError, "cuda-bindings"):

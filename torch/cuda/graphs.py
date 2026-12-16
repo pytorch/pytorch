@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import os
+import sys
 import threading
 import typing
 import warnings
@@ -244,13 +245,44 @@ def _replace_node_with_kernel(
         _check_cuda_bindings(
             drv.cuGraphAddDependencies(raw, [kernel_node] * no, outs, out_edges, no)
         )
-    if carry_annotations:
+    old_tools_id = (
+        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
+        if carry_annotations
+        else None
+    )
+    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
+    if old_tools_id is not None:
         transfer_node_annotation(
-            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node)),
+            old_tools_id,
             _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kernel_node)),
         )
-    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
     return kernel_node
+
+
+def _get_rewritable_graph_nodes(raw: Any, target_type: Any) -> list[Any]:
+    """Return nodes of ``target_type`` in ``raw``, raising before any mutation if
+    the graph contains memory allocation/free nodes (which forbid node destruction)."""
+    from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+    drv: Any = _cuda_driver
+    mem_types = (
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_ALLOC,
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_FREE,
+    )
+    matches = []
+    has_mem_node = False
+    for node in _get_graph_nodes(raw):
+        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
+        ntype = _get_node_type(node)
+        if ntype == target_type:
+            matches.append(node)
+        elif ntype in mem_types:
+            has_mem_node = True
+    if matches and has_mem_node:
+        raise RuntimeError(
+            "cannot rewrite nodes in a graph containing memory allocation or free nodes"
+        )
+    return matches
 
 
 def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
@@ -258,24 +290,18 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
     ``cudaGraph_t`` with fill-kernel nodes; returns the number of nodes rewritten. See
     :func:`rewrite_small_memsets`."""
     from torch.cuda import _graph_annotations
-    from torch.cuda._graph_annotations import (
-        _get_graph_nodes,
-        _get_node_type,
-        _is_tools_id_unavailable,
-    )
+    from torch.cuda._graph_annotations import _is_tools_id_unavailable
 
     drv: Any = _cuda_driver
     rt: Any = _cuda_runtime
     raw = graph.raw_cuda_graph()
-    memset_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
     carry_annotations = (
         _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
     )
     rewritten = 0
-    for node in _get_graph_nodes(raw):
-        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
-        if _get_node_type(node) != memset_type:
-            continue
+    for node in _get_rewritable_graph_nodes(
+        raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+    ):
         p = _check_cuda_bindings(rt.cudaGraphMemsetNodeGetParams(node))
         if int(p.height) != 1 or int(p.elementSize) != 1:
             continue
@@ -492,11 +518,7 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     """Replace intra-device 1-D D2D memcpy nodes in ``graph``'s captured
     ``cudaGraph_t`` with single-kernel copy nodes; returns the count rewritten."""
     from torch.cuda import _graph_annotations
-    from torch.cuda._graph_annotations import (
-        _get_graph_nodes,
-        _get_node_type,
-        _is_tools_id_unavailable,
-    )
+    from torch.cuda._graph_annotations import _is_tools_id_unavailable
 
     drv: Any = _cuda_driver
     rt: Any = _cuda_runtime
@@ -504,7 +526,6 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     if not raw_ptr_fn:
         return 0
     raw = graph.raw_cuda_graph()
-    memcpy_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
     d2d_kinds = (
         rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
         rt.cudaMemcpyKind.cudaMemcpyDefault,
@@ -517,9 +538,9 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     seg_cache: dict[tuple[int, int], bool] = {}
 
     rewritten = 0
-    for node in _get_graph_nodes(raw):
-        if _get_node_type(node) != memcpy_type:
-            continue
+    for node in _get_rewritable_graph_nodes(
+        raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+    ):
         p = _check_cuda_bindings(rt.cudaGraphMemcpyNodeGetParams(node))
         if p.kind not in d2d_kinds or int(p.srcArray) != 0 or int(p.dstArray) != 0:
             continue
@@ -631,20 +652,24 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
         g = torch.cuda.CUDAGraph()
         g.register_capture_end_hook(torch.cuda.graphs.rewrite_d2d_memcpys())
 
-    Nodes inside child or conditional graphs are left alone. A node that cannot be
-    rewritten raises (for example, a graph holding memory allocation or free nodes
-    forbids node destruction). Annotations are carried over when captured with
-    ``enable_annotations=True``. Memcpy nodes captured on a green-context stream are
-    neither detected nor supported.
+    Nodes inside child or conditional graphs are left alone. Ineligible copies (host,
+    peer-to-peer, multicast, overlapping, or 2-D/3-D) are left on the original memcpy
+    nodes; an eligible node that cannot be rewritten raises (for example, a graph
+    holding memory allocation or free nodes forbids node destruction). Annotations are
+    carried over when captured with ``enable_annotations=True``. Memcpy nodes captured
+    on a green-context stream are neither detected nor supported.
 
-    Requires the cuda-bindings package (13.2 or newer) and a CUDA 13.2 or newer driver;
-    raises :class:`RuntimeError` otherwise.
+    Requires Linux with DMA-BUF support (``CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED``),
+    the cuda-bindings package (13.2 or newer), and a CUDA 13.2 or newer driver; raises
+    :class:`RuntimeError` otherwise.
 
     .. warning::
         This API is in beta and may change in future releases.
     """
     if torch.version.cuda is None or torch.version.hip is not None:
         raise RuntimeError("rewrite_d2d_memcpys is only supported on Nvidia CUDA")
+    if sys.platform == "win32":
+        raise RuntimeError("rewrite_d2d_memcpys is not supported on Windows")
     _require_cuda_bindings()
     from torch.cuda._utils import _ensure_cuda_version
 
@@ -652,6 +677,17 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
         13020,
         "rewrite_d2d_memcpys requires a CUDA 13.2+ driver and cuda-bindings 13.2+",
     )
+    drv: Any = _cuda_driver
+    attr = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
+    err, supported = drv.cuDeviceGetAttribute(attr, 0)
+    if err == drv.CUresult.CUDA_ERROR_NOT_INITIALIZED:
+        drv.cuInit(0)
+        err, supported = drv.cuDeviceGetAttribute(attr, 0)
+    if err != drv.CUresult.CUDA_SUCCESS or not supported:
+        raise RuntimeError(
+            "rewrite_d2d_memcpys requires DMA-BUF support "
+            "(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)"
+        )
 
     def _hook(cuda_graph: CUDAGraph) -> None:
         _rewrite_d2d_memcpy_nodes(cuda_graph)
