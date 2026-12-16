@@ -389,6 +389,42 @@ class TestGlobals(torch._dynamo.test_case.TestCase):
             mock_module.__dict__.pop("list", None)
             globals().pop("list", None)
 
+    def test_store_delete_global_builtin_crossfile_inline(self):
+        try:
+            from . import mock_store_global_crossfile_inline as mock_module
+        except ImportError:
+            import mock_store_global_crossfile_inline as mock_module
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            return mock_module.store_delete_read_builtin(x)
+
+        x = torch.randn(4, 4)
+        self.assertNotIn("list", mock_module.__dict__)
+        try:
+            self.assertTrue(same(fn(x), x + 2))
+            self.assertNotIn("list", mock_module.__dict__)
+        finally:
+            mock_module.__dict__.pop("list", None)
+
+    def test_store_delete_global_nonbuiltin_crossfile_inline(self):
+        try:
+            from . import mock_store_global_crossfile_inline as mock_module
+        except ImportError:
+            import mock_store_global_crossfile_inline as mock_module
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            return mock_module.store_delete_read_nonbuiltin(x)
+
+        x = torch.randn(4, 4)
+        self.assertNotIn("deleted_global_for_test", mock_module.__dict__)
+        try:
+            self.assertTrue(same(fn(x), x + 1))
+            self.assertNotIn("deleted_global_for_test", mock_module.__dict__)
+        finally:
+            mock_module.__dict__.pop("deleted_global_for_test", None)
+
     def test_store_global_builtin_shadow_same_module_inline(self):
         def helper(x):
             global list

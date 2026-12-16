@@ -6690,7 +6690,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 side_effects = self.output.side_effects
                 if module in side_effects:
                     fglobals_vt = side_effects[module]
-                    if side_effects.has_pending_mutation_of_attr(fglobals_vt, name):
+                    if side_effects.has_pending_mutation_of_attr(
+                        fglobals_vt, name
+                    ) and not self._global_deleted_in_trace(fglobals_vt, name):
                         self.push(side_effects.load_attr(fglobals_vt, name))
                         return
                 return self.load_builtin(inst)

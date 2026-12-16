@@ -87,3 +87,21 @@ def builtin_only(x):
 
 def read_global_flag(x):
     return x + global_flag
+
+
+def store_delete_read_builtin(x):
+    global list
+    list = x
+    del list
+    return x + len(list((1, 2)))  # noqa: F821
+
+
+def store_delete_read_nonbuiltin(x):
+    global deleted_global_for_test
+    deleted_global_for_test = x
+    del deleted_global_for_test
+
+    try:
+        return deleted_global_for_test
+    except NameError:
+        return x + 1
