@@ -4786,10 +4786,13 @@ class CPUReproTests(TestCase):
         for simdlen in simd_lengths_to_test():
             with config.patch({"cpp.simdlen": simdlen}):
                 torch._dynamo.reset()
+                metrics.reset()
                 compiled = torch.compile(
                     fn, backend="inductor", fullgraph=True, dynamic=True
                 )
                 self.assertEqual(compiled(x), fn(x))
+                # Both reductions fuse into one vectorized kernel.
+                check_metrics_vec_kernel_count(1)
 
     @requires_vectorization
     def test_argmax_argmin_cpptile2d_2d_input(self):
