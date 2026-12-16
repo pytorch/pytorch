@@ -96,7 +96,10 @@ TEST(ParseTest, ActivityTypes) {
            ActivityType::MTIA_RUNTIME,
            ActivityType::MTIA_INSIGHT,
            ActivityType::MTIA_CCP_EVENTS,
-           ActivityType::MTIA_COUNTERS}));
+           ActivityType::MTIA_COUNTERS,
+           ActivityType::XPU_RUNTIME,
+           ActivityType::XPU_DRIVER,
+           ActivityType::XPU_SYNC}));
 
   Config cfg2;
   EXPECT_TRUE(cfg2.parse("ACTIVITY_TYPES=gpu_memcpy,gpu_MeMsEt,kernel"));

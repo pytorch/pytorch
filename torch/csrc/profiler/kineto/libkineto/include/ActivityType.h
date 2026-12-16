@@ -66,8 +66,16 @@ enum class ActivityType {
 
 // Return an array of all activity types except COUNT
 constexpr int activityTypeCount = (int)ActivityType::ENUM_COUNT;
+
+// Optional types on by default like their CUDA counterparts: PTI links XPU
+// kernels to CPU ops only through XPU runtime/driver records.
+inline constexpr std::array<ActivityType, 3> kDefaultOptionalActivityTypes{
+    ActivityType::XPU_RUNTIME,
+    ActivityType::XPU_DRIVER,
+    ActivityType::XPU_SYNC};
 constexpr int defaultActivityTypeCount =
-    (int)ActivityType::OPTIONAL_ACTIVITY_TYPE_START;
+    (int)ActivityType::OPTIONAL_ACTIVITY_TYPE_START +
+    (int)kDefaultOptionalActivityTypes.size();
 
 // These definitions are not part of the public Kineto API. They are inlined
 // here because some build configurations include this header
