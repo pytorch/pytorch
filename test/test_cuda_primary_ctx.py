@@ -87,6 +87,17 @@ if torch._C._cuda_hasPrimaryContext(0):
             # CUDA 12, and in ROCm 7.14+ which matches the eager behavior.
             self.assertTrue(torch._C._cuda_hasPrimaryContext(0))
 
+    @unittest.skipIf(
+        torch.version.cuda is None or int(torch.version.cuda.split(".")[0]) < 12,
+        "requires CUDA 12 or newer",
+    )
+    def test_exchange_current_device_initializes_context(self):
+        device = torch.cuda.current_device()
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(device))
+        self.assertEqual(torch.cuda._exchange_device(device), device)
+        self.assertEqual(torch.cuda.current_device(), device)
+        self.assertTrue(torch._C._cuda_hasPrimaryContext(device))
+
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_stream_context_does_not_initialize_previous_device(self):
         stream = torch.Stream(device="cuda:1")
