@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import enum
+import sys
 
 import torch
 import torch._dynamo.test_case
@@ -217,7 +218,18 @@ class TestNbPower(torch._dynamo.test_case.TestCase):
 
     @make_dynamo_test
     def test_three_arg_pow_int_enum(self):
+        # With constant operands, Dynamo can fold pow() instead of recursing.
         self.assertEqual(pow(Level.HIGH, 2, 7), 2)
+
+    @make_dynamo_test
+    def test_three_arg_pow_missing_pow(self):
+        class OnlyRpow:
+            def __rpow__(self, other, mod=None):
+                return 42
+
+        error = AttributeError if sys.version_info < (3, 14) else TypeError
+        with self.assertRaises(error):
+            pow(OnlyRpow(), 2, 7)
 
     @make_dynamo_test
     def test_three_arg_pow_user_defined(self):

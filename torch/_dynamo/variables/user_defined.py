@@ -3544,11 +3544,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Objects/typeobject.c#L10319-L10322
         if z is not None:
-            # Ternary pow(x, y, mod): __rpow__ is never called for 3-arg pow.
             if self.inherits_base_slot("__pow__"):
                 return super().nb_power_impl(tx, other, z, reverse)
             base, exp = (other, self) if reverse else (self, other)
             if isinstance(base, UserDefinedObjectVariable):
+                # Unmodeled C slots raise Unsupported so constant pow() can still fold.
+                # Before 3.14, ternary pow requires __pow__ and never tries __rpow__.
+                if sys.version_info < (3, 14):
+                    return base._vectorcall_method(tx, "__pow__", [exp, z], {})
                 return base._vectorcall_maybe(tx, "__pow__", [exp, z])
             return base.call_method(tx, "__pow__", [exp, z], {})
         return self.SLOT1BIN(
