@@ -24,12 +24,13 @@ aten = torch.ops.aten
 def convert_element_type_impl(
     x: ComplexTensor | torch.Tensor, dtype: torch.dtype
 ) -> ComplexTensor | torch.Tensor:
-    if not isinstance(x, ComplexTensor):
+    if not x.dtype.is_complex:
         if not dtype.is_complex:
             return prims.convert_element_type(x, dtype)
         re = prims.convert_element_type(x, complex_to_real_dtype(dtype))
         return ComplexTensor(re, torch.zeros_like(re))
 
+    # pyrefly: ignore[bad-argument-type]
     u, v = split_complex_tensor(x)
     if dtype == torch.bool:
         return u.to(torch.bool) | v.to(torch.bool)

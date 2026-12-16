@@ -141,6 +141,17 @@ class ComplexTests(ComplexDynamoTestCase):
         self.assertEqual(fn_c(a_test, b), f(a_ref, b))
         self.assertEqual(a_test, a_ref)
 
+    @parametrize("dtype", [torch.complex128, torch.float32, torch.bool])
+    def test_cast_mutated_complex_input(self, dtype):
+        def f(x):
+            x.mul_(2)
+            return x.to(dtype)
+
+        x = torch.randn(4, dtype=torch.complex64)
+        x_c = x.clone()
+        self.assertEqual(torch.compile(f, fullgraph=True)(x_c), f(x))  # noqa: UNSPECIFIED_BACKEND
+        self.assertEqual(x_c, x)
+
     @parametrize("backend", ["aot_eager", "inductor"])
     def test_complex_input_mutation_through_view(self, backend):
         def f(a, b):
