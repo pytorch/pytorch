@@ -824,11 +824,12 @@ class _FakeClock:
 
 class _FakeWorker:
     # Stands in for a worker process. Joining a live one uses up the whole
-    # timeout on the fake clock.
+    # timeout on the fake clock. If join_error is set, the next join() raises it.
     def __init__(self, clock, ignores_sigterm=False, signal_error=None):
         self.clock = clock
         self.ignores_sigterm = ignores_sigterm
         self.signal_error = signal_error
+        self.join_error = None
         self.alive = True
         self.calls = []
 
@@ -847,6 +848,9 @@ class _FakeWorker:
 
     def join(self, timeout=None):
         self.calls.append("join")
+        if self.join_error is not None:
+            error, self.join_error = self.join_error, None
+            raise error
         if self.alive:
             self.clock.now += timeout
 
@@ -3748,13 +3752,6 @@ class TestDataLoaderMultiProcessing(TestCase):
                 worker.kill()
                 worker.join(JOIN_TIMEOUT)
 
-    def test_join_all_shares_one_timeout(self):
-        clock = _FakeClock()
-        workers = [_FakeWorker(clock) for _ in range(3)]
-        with mock.patch.object(dataloader, "time", clock):
-            dataloader._join_all(workers, 5.0)
-        self.assertEqual(clock.now, 5.0)
-
     def test_terminate_then_kill_shares_waits(self):
         clock = _FakeClock()
         stuck = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(3)]
@@ -3782,6 +3779,21 @@ class TestDataLoaderMultiProcessing(TestCase):
         self.assertEqual(stuck.calls, ["terminate", "join", "kill", "join"])
         self.assertEqual(failing.calls, ["terminate", "kill", "join"])
         self.assertFalse(stuck.is_alive() or failing.is_alive())
+
+    def test_terminate_then_kill_continues_after_a_join_error(self):
+        # E.g., the SIGCHLD handler raises in join() when a worker of another
+        # DataLoader fails while this one waits after SIGTERM.
+        clock = _FakeClock()
+        workers = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(2)]
+        workers[0].join_error = RuntimeError("injected")
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                dataloader._terminate_then_kill(workers, 5.0)
+        # The other join and the SIGKILL step still run, within the same waits.
+        for w in workers:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+            self.assertFalse(w.is_alive())
+        self.assertEqual(clock.now, 5.0)
 
     @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
     def test_shutdown_stuck_workers_escalate_together(self):

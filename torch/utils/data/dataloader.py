@@ -791,19 +791,14 @@ class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
         return data
 
 
-def _join_all(processes: list[Any], timeout: float) -> None:
-    # Join all processes within one shared timeout.
-    deadline = time.monotonic() + timeout
-    for p in processes:
-        p.join(timeout=max(0.0, deadline - time.monotonic()))
-
-
 def _terminate_then_kill(processes: list[Any], timeout: float) -> None:
     # Terminate every live process and wait for all of them within one shared
     # timeout, then do the same with kill() for the ones still alive. Checking
     # each process right before signaling it keeps the window for PID reuse
-    # small. An error signaling one process does not stop the cleanup of the
-    # others; the first error is raised at the end.
+    # small. An error from one process, while signaling it or waiting for it,
+    # does not stop the cleanup of the others; the first error is raised at the
+    # end. For example, the SIGCHLD handler can raise in join() when a worker of
+    # another DataLoader fails.
     first_error: Exception | None = None
     for send in (lambda p: p.terminate(), lambda p: p.kill()):
         signaled = []
@@ -815,7 +810,13 @@ def _terminate_then_kill(processes: list[Any], timeout: float) -> None:
             except Exception as e:
                 if first_error is None:
                     first_error = e
-        _join_all(signaled, timeout)
+        deadline = time.monotonic() + timeout
+        for p in signaled:
+            try:
+                p.join(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
     if first_error is not None:
         raise first_error
 
