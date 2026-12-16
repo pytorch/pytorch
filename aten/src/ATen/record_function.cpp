@@ -55,6 +55,20 @@ std::optional<RecordFunctionCallback> extractCallback(
   return out;
 }
 
+// Callback handles are unique, so equal handles imply equal callbacks.
+bool sameCallbacks(const RecordFunctionTLS& a, const RecordFunctionTLS& b) {
+  auto same_entry = [](const auto& x, const auto& y) {
+    return x.handle_ == y.handle_ && x.enabled_ == y.enabled_;
+  };
+  return a.tls_record_function_enabled_ == b.tls_record_function_enabled_ &&
+      std::equal(
+             a.sorted_tls_callbacks_.begin(),
+             a.sorted_tls_callbacks_.end(),
+             b.sorted_tls_callbacks_.begin(),
+             b.sorted_tls_callbacks_.end(),
+             same_entry);
+}
+
 // ============================================================================
 // == Callback manager ========================================================
 // ============================================================================
@@ -392,8 +406,13 @@ int CacheEntry::sampleTries(double p) const {
 
 // Set when this thread's LocalCallbackManager is destroyed. A thread_local
 // destroyed after it, such as a profiler's state in ThreadLocalDebugInfo, can
-// still remove or toggle the callbacks it added; those calls must not reach the
-// destroyed manager. Trivially destructible, so it outlives every thread_local.
+// still call in here, e.g. to remove or toggle the callbacks it added or to
+// restore the thread's state. Calls that add, remove or toggle callbacks,
+// clear or replace the thread's callbacks, or toggle RecordFunction skip the
+// destroyed manager. Others, such as the per-call lookups, still read and
+// write it, undefined behavior left as it was, but don't change the callback
+// count. (With C10_PREFER_CUSTOM_THREAD_LOCAL_STORAGE, get() builds them a new
+// manager instead.) Trivially destructible, so it outlives every thread_local.
 thread_local bool local_callback_manager_destroyed = false;
 
 LocalCallbackManager& LocalCallbackManager::get() {
@@ -460,6 +479,10 @@ bool LocalCallbackManager::hasCallbacks(const RecordScope scope) {
 }
 
 void LocalCallbackManager::setTLS(const RecordFunctionTLS& tls) {
+  if (sameCallbacks(registered_callbacks_, tls)) {
+    rebuildActiveCallbacksIfNeeded();
+    return;
+  }
   registered_callbacks_ = tls;
   updateCallbackSourceCount();
   rebuild_all(GlobalCallbackManager::get().getSnapshot());
@@ -709,7 +732,9 @@ const RecordFunctionTLS& get_record_function_tls_() {
 }
 
 void set_record_function_tls_(const RecordFunctionTLS& tls) {
-  LocalCallbackManager::get().setTLS(tls);
+  if (!local_callback_manager_destroyed) {
+    LocalCallbackManager::get().setTLS(tls);
+  }
 }
 
 namespace {
@@ -733,15 +758,16 @@ bool hasThreadLocalCallbacks() {
 }
 
 CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb) {
+  // Not added: only the destroyed manager could hold it.
+  if (local_callback_manager_destroyed) {
+    return next_unique_callback_handle();
+  }
   return LocalCallbackManager::get().addCallback(cb);
 }
 
 CallbackHandle addGlobalCallback(RecordFunctionCallback cb) {
   return GlobalCallbackManager::get().addCallback(cb);
 }
-
-// Once this thread's LocalCallbackManager is gone, so are its thread-local
-// callbacks; only global ones are left to act on.
 
 void removeCallback(CallbackHandle handle) {
   if (local_callback_manager_destroyed ||
@@ -769,7 +795,9 @@ void clearGlobalCallbacks() {
 }
 
 void clearThreadLocalCallbacks() {
-  LocalCallbackManager::get().clearCallbacks();
+  if (!local_callback_manager_destroyed) {
+    LocalCallbackManager::get().clearCallbacks();
+  }
 }
 
 void clearCallbacks() {
@@ -782,6 +810,9 @@ bool isRecordFunctionEnabled() {
 }
 
 void enableRecordFunction(bool enable) {
+  if (local_callback_manager_destroyed) {
+    return;
+  }
   auto tls = LocalCallbackManager::get().getTLS();
   if (tls.tls_record_function_enabled_ != enable) {
     tls.tls_record_function_enabled_ = enable;
