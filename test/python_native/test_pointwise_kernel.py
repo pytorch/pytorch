@@ -28,9 +28,67 @@ from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from torch._native.cutedsl.types import MathFn, NumericType, Scalar
+
+
+def _check_cpu_power(
+    check: TestCase,
+    device: str,
+    dtype: torch.dtype,
+    strided: bool,
+    exponent: float,
+    power: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> None:
+    with torch.backends.python_native.cutedsl.disabled():
+        x = torch.tensor(
+            [
+                -float("inf"),
+                -0.0,
+                0.0,
+                float("inf"),
+                float("nan"),
+                -2.0,
+                2.0,
+                torch.finfo(dtype).tiny / 2,
+                1.017578125,
+                1.1015625,
+                -4.0,
+                4.0,
+                0.5,
+                -0.5,
+                1.0,
+                -1.0,
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        if strided:
+            x = x.repeat_interleave(2)[::2]
+        y = torch.tensor(exponent, dtype=torch.float64)
+        expected = torch.pow(x, y)
+    from torch.profiler import profile, ProfilerActivity
+
+    actual = power(x, y)
+    check.assertEqual(
+        actual, expected, **({"atol": 0, "rtol": 0} if exponent in (2, 3, -2) else {})
+    )
+    mask = (expected == 0) | expected.isinf()
+    check.assertEqual(actual.signbit()[mask], expected.signbit()[mask])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = power(x, y)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        graph.replay()
+        torch.cuda.synchronize()
+    check.assertTrue(
+        any(
+            "Elementwise" in e.name or "RuntimeStrided" in e.name for e in prof.events()
+        )
+    )
+    check.assertEqual(captured, expected)
+    check.assertEqual(captured.signbit()[mask], expected.signbit()[mask])
 
 
 @instantiate_parametrized_tests
@@ -892,11 +950,35 @@ class TestPointwiseKernel(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     @parametrize("strided", (False, True))
-    def test_bfloat16_power_bounded_error(self, device: str, strided: bool) -> None:
+    @parametrize(
+        "dtype,exponent",
+        [(torch.bfloat16, None)]
+        + [
+            (dtype, exponent)
+            for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.0039063)
+        ],
+    )
+    def test_power_matches_native(
+        self, device: str, strided: bool, dtype: torch.dtype, exponent: float | None
+    ) -> None:
         import cutlass
 
-        from torch._native.ops.pointwise import ops
+        from torch._native.ops.pointwise import ops, overrides, table
 
+        if exponent is not None:
+            row = next(
+                r for r in table.POINTWISE_DEF_TABLE if r.aten == "pow.Tensor_Tensor"
+            )
+            _check_cpu_power(
+                self,
+                device,
+                dtype,
+                strided,
+                exponent,
+                overrides._make_impl(row, "functional"),
+            )
+            return
         with torch.backends.python_native.cutedsl.disabled():
             x = torch.tensor(
                 [4.5917748078995606e-40, 7.346839692639297e-40, 1.0101904577379033e-39],
@@ -919,6 +1001,7 @@ class TestPointwiseKernel(TestCase):
             (x.dtype,),
             input_casts=(x.dtype, y.dtype),
             load="direct",
+            preset="pow",
         )
         with torch.backends.python_native.cutedsl.disabled():
             delta = (
@@ -1116,6 +1199,7 @@ class TestPointwiseKernel(TestCase):
                     ct,
                     inputs,
                     (dtype,),
+                    preset=name,
                 )
                 self.assertEqual(actual.shape, expected.shape)
                 self.assertEqual(actual, expected)
@@ -1147,6 +1231,7 @@ class TestPointwiseKernel(TestCase):
                 [x, y],
                 (x.dtype,),
                 consts=(cutlass.Float32(1),),
+                preset="add",
             )
             self.assertEqual(actual, expected)
 

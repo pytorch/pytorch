@@ -124,3 +124,4 @@ class Functor(NamedTuple):
     name: str
     cpu_rhs: Functor | None = None
     reciprocal_rhs: bool = False
+    preset: str | None = None
