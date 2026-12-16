@@ -45,6 +45,7 @@ from torch.testing._internal.common_distributed import (
     requires_nccl,
     skip_if_lt_x_gpu,
     spawn_threads_and_init_comms,
+    TEST_SKIPS,
     tp_transports,
 )
 from torch.testing._internal.common_utils import (
@@ -70,6 +71,22 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+class _ShardedTensorBackendCheckBase(ShardedTensorTestBase):
+    def setUp(self):
+        # Skip before the workers are spawned when this variant's default c10d
+        # backend is not built, e.g. a CUDA build without NCCL; that is the skip
+        # the removed @requires_nccl() used to provide.
+        # TODO(#208727): drop this base once the shared with_comms fixture
+        # performs the availability check and skip.
+        try:
+            backend = self.backend(self.device_type)
+        except ValueError:
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
+        if not dist.is_backend_available(backend):
+            self.skipTest(TEST_SKIPS["backend_unavailable"].message)
+        super().setUp()
 
 
 class TestShardedTensorMetadata(TestCase):
@@ -215,7 +232,7 @@ class TestCreateTensorFromParams(TestCase):
         self.assertEqual(False, local_tensor.requires_grad)
 
 
-class TestShardParameter(ShardedTensorTestBase):
+class TestShardParameter(_ShardedTensorBackendCheckBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
@@ -311,7 +328,7 @@ class TestShardParameter(ShardedTensorTestBase):
             shard_parameter(fc, "weight", spec)
 
 
-class TestShardTensor(ShardedTensorTestBase):
+class TestShardTensor(_ShardedTensorBackendCheckBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
@@ -422,7 +439,7 @@ class TestShardTensor(ShardedTensorTestBase):
             _shard_tensor(tensor, spec)
 
 
-class TestModuleHookApi(ShardedTensorTestBase):
+class TestModuleHookApi(_ShardedTensorBackendCheckBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     class DummyNNModule(torch.nn.Module):
@@ -477,7 +494,7 @@ class TestModuleHookApi(ShardedTensorTestBase):
         self.assertEqual(local_shard, output)
 
 
-class TestLocalTensor(ShardedTensorTestBase):
+class TestLocalTensor(_ShardedTensorBackendCheckBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
