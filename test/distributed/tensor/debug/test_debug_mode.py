@@ -6,6 +6,7 @@ import math
 import os
 import tempfile
 import unittest
+import weakref
 
 import torch
 import torch._dynamo.config
@@ -1405,6 +1406,14 @@ class TestDebugModeUtils(TestCase):
         self.assertTrue(isinstance(out, torch.Tensor))
         out = torch.utils._debug_mode.hash_tensor_fn(t, use_scalar=True)
         self.assertTrue(isinstance(out, int))
+
+    def test_record_ids_registers_one_finalizer_per_tensor(self):
+        x = torch.randn(4)
+        with DebugMode(record_ids=True):
+            before = len(weakref.finalize._registry)
+            for _ in range(10):
+                x.add_(1)
+            self.assertEqual(len(weakref.finalize._registry) - before, 1)
 
 
 class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):

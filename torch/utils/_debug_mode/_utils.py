@@ -82,8 +82,8 @@ class TensorIdTracker:
             def del_memo() -> None:
                 self.tensor_memo.pop(o, None)
 
-            weakref.finalize(tensor, del_memo)
             if o not in self.tensor_memo:
+                weakref.finalize(tensor, del_memo)
                 self.tensor_memo[o] = self.next_tensor_id
                 self.next_tensor_id += 1
             return self.tensor_memo[o]
