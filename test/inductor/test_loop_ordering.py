@@ -117,7 +117,9 @@ class GetPwRedSplitsTest(MockSchedulerTest):
         )
         self.assertIsNone(
             get_pw_red_splits(
-                node, sympy.Integer(4096), sympy.Integer(16384),
+                node,
+                sympy.Integer(4096),
+                sympy.Integer(16384),
                 none_if_not_divisible=True,
             )
         )
