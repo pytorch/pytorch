@@ -368,9 +368,17 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
   int color = ONECCL_SPLIT_NOCOLOR;
   int newRank = -1;
   auto it = std::find(ranks.begin(), ranks.end(), getRank());
+  // onecclCommSplit ignores `key` and orders the child by parent rank, so for
+  // a non-ascending `ranks` the members still join the parent-wide split (as
+  // NOCOLOR, to keep the parent in sync with non-members) but then bootstrap
+  // the child through the store with their user-ordered rank instead.
+  // TODO: drop once oneCCL honors the split key.
+  const bool bootstrapChild = !std::is_sorted(ranks.begin(), ranks.end());
   if (it != ranks.end()) {
-    color = *std::min_element(ranks.begin(), ranks.end());
     newRank = static_cast<int>(std::distance(ranks.begin(), it));
+    if (!bootstrapChild) {
+      color = *std::min_element(ranks.begin(), ranks.end());
+    }
   }
 
   onecclConfig_t config = ONECCL_CONFIG_INITIALIZER;
@@ -434,13 +442,20 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
         store, newRank, static_cast<int>(ranks.size()), childOpts);
   } catch (...) {
     // oneCCL has no abort, so destroy the child communicator instead.
-    XCCL_CHECK_IGNORE(
-        xccl_api_,
-        xccl_api_->commDestroy(new_comm),
-        "XCCL commDestroy of split child failed");
+    if (new_comm) {
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->commDestroy(new_comm),
+          "XCCL commDestroy of split child failed");
+    }
     throw;
   }
-  child->initFromComm(new_comm, device_, xccl_api_);
+  if (bootstrapChild) {
+    child->xccl_api_ = xccl_api_;
+    child->init(device_);
+  } else {
+    child->initFromComm(new_comm, device_, xccl_api_);
+  }
   return c10::static_intrusive_pointer_cast<::c10d::Backend>(child);
 }
 
