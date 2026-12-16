@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypeGuard
 
 from .._work import _validate_timeout
 from ._memory import _PeerUrl
@@ -23,6 +23,23 @@ if TYPE_CHECKING:
 _FRAME_HEADER = struct.Struct("!I")
 _MAX_FRAME_BYTES = 64 * 1024
 _MAX_CONCURRENT_HANDSHAKES = 64
+
+
+def _is_positive_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_protocol_v1(frame: dict[str, Any]) -> bool:
+    version = frame.get("v")
+    return type(version) is int and version == 1
+
+
+def _close_peer_quietly(peer: _Peer | None) -> None:
+    if peer is not None:
+        try:
+            peer.close()
+        except Exception:
+            pass
 
 
 def _apply_socket_deadline(sock: socket.socket, deadline: float | None) -> None:
@@ -207,11 +224,20 @@ def _connect_rc_qp(
 class _Peer:
     """Single-QP per-peer RC connection."""
 
-    def __init__(self, engine_id: str, qp: Any, send_cq: Any, recv_cq: Any) -> None:
+    def __init__(
+        self,
+        engine_id: str,
+        qp: Any,
+        send_cq: Any,
+        recv_cq: Any,
+        *,
+        token: int = 0,
+    ) -> None:
         self.engine_id = engine_id
         self.qp: Any = qp
         self.send_cq: Any = send_cq
         self.recv_cq: Any = recv_cq
+        self.token = token
         self.failed = False
         self.error: Exception | None = None
         self.closed = False
@@ -295,8 +321,10 @@ class _ConnectionManager:
         self.lock = threading.RLock() if lock is None else lock
         self._peer_cv = threading.Condition(self.lock)
         self._peers: dict[str, _Peer] = {}
+        self._next_peer_token = 0
         self._connecting: set[str] = set()
         self._inbound_connecting: set[str] = set()
+        self._outbound_committing: set[str] = set()
         self._handshake_threads: set[threading.Thread] = set()
         self._handshake_socks: set[socket.socket] = set()
         self._bound_url: bytes | None = None
@@ -332,7 +360,8 @@ class _ConnectionManager:
                 not self._closed
                 and not self._closing
                 and any(
-                    peer_id not in self._inbound_connecting for peer_id in self._peers
+                    not peer.failed and peer_id not in self._inbound_connecting
+                    for peer_id, peer in self._peers.items()
                 )
             )
 
@@ -430,13 +459,17 @@ class _ConnectionManager:
                     req_id = req.get("engine_id")
                     remote_rd_atomic = req.get("max_rd_atomic", 1)
                     qp_b64 = req.get("qp")
+                    replace_token = req.get("replace_token")
                     if (
-                        req.get("v") != 1
+                        not _is_protocol_v1(req)
                         or not isinstance(req_id, str)
                         or not req_id
-                        or not isinstance(remote_rd_atomic, int)
-                        or remote_rd_atomic <= 0
+                        or not _is_positive_int(remote_rd_atomic)
                         or not isinstance(qp_b64, str)
+                        or (
+                            replace_token is not None
+                            and not _is_positive_int(replace_token)
+                        )
                     ):
                         _send_frame(
                             conn,
@@ -461,17 +494,29 @@ class _ConnectionManager:
                     reject: dict[str, Any] | None = None
                     local_info: Any = None
                     with self.lock:
+                        existing = self._peers.get(remote_id)
                         if self._closing or self._closed:
                             reject = {"v": 1, "error": "peer transport is closed"}
-                        elif remote_id in self._peers:
-                            reject = {"v": 1, "status": "already_connected"}
+                        elif (
+                            remote_id in self._inbound_connecting
+                            or remote_id in self._outbound_committing
+                        ):
+                            reject = {"v": 1, "status": "busy"}
+                        elif (
+                            existing is not None
+                            and not existing.failed
+                            and existing.token != replace_token
+                        ):
+                            reject = {
+                                "v": 1,
+                                "status": "already_connected",
+                                "peer_token": existing.token,
+                            }
                         elif (
                             remote_id in self._connecting
                             and self._engine_id < remote_id
                         ):
                             reject = {"v": 1, "status": "yield"}
-                        elif remote_id in self._inbound_connecting:
-                            reject = {"v": 1, "status": "busy"}
                         else:
                             self._inbound_connecting.add(remote_id)
                             tracked_inbound = True
@@ -501,32 +546,66 @@ class _ConnectionManager:
                         },
                         deadline=deadline,
                     )
-                    ack = _recv_frame(conn, deadline=deadline)
-                    if ack.get("v") != 1 or ack.get("status") != "ready":
+                    ready = _recv_frame(conn, deadline=deadline)
+                    if not _is_protocol_v1(ready) or ready.get("status") != "ready":
                         return
-                    peer = _Peer(remote_id, qp, send_cq, recv_cq)
-                    final_reply: dict[str, Any]
+                    ready_reply: dict[str, Any]
                     with self.lock:
+                        existing = self._peers.get(remote_id)
+                        if self._closing or self._closed:
+                            ready_reply = {"v": 1, "error": "peer transport is closed"}
+                        elif (
+                            existing is not None
+                            and not existing.failed
+                            and existing.token != replace_token
+                        ):
+                            ready_reply = {
+                                "v": 1,
+                                "status": "already_connected",
+                                "peer_token": existing.token,
+                            }
+                        else:
+                            ready_reply = {"v": 1, "status": "ok"}
+                    _send_frame(conn, ready_reply, deadline=deadline)
+                    if ready_reply.get("status") != "ok":
+                        return
+                    commit = _recv_frame(conn, deadline=deadline)
+                    if not _is_protocol_v1(commit) or commit.get("status") != "ack":
+                        return
+                    final_reply: dict[str, Any]
+                    replaced: _Peer | None = None
+                    with self.lock:
+                        existing = self._peers.get(remote_id)
                         if self._closing or self._closed:
                             final_reply = {"v": 1, "error": "peer transport is closed"}
-                        elif remote_id in self._peers:
-                            final_reply = {"v": 1, "status": "already_connected"}
+                        elif (
+                            existing is not None
+                            and not existing.failed
+                            and existing.token != replace_token
+                        ):
+                            final_reply = {
+                                "v": 1,
+                                "status": "already_connected",
+                                "peer_token": existing.token,
+                            }
                         else:
+                            self._next_peer_token += 1
+                            peer = _Peer(
+                                remote_id,
+                                qp,
+                                send_cq,
+                                recv_cq,
+                                token=self._next_peer_token,
+                            )
+                            replaced = existing
                             self._peers[remote_id] = peer
                             installed = True
-                            final_reply = {"v": 1, "status": "ok"}
-                    try:
-                        _send_frame(conn, final_reply, deadline=deadline)
-                    except Exception:
-                        if installed:
-                            with self.lock:
-                                if self._peers.get(remote_id) is peer:
-                                    del self._peers[remote_id]
-                            try:
-                                peer.close()
-                            except Exception:
-                                pass
-                        raise
+                            self._inbound_connecting.discard(remote_id)
+                            tracked_inbound = False
+                            self._peer_cv.notify_all()
+                            final_reply = {"v": 1, "status": "committed"}
+                    _close_peer_quietly(replaced)
+                    _send_frame(conn, final_reply, deadline=deadline)
                 except Exception as error:
                     try:
                         _send_frame(
@@ -544,9 +623,10 @@ class _ConnectionManager:
                 self._handshake_threads.discard(threading.current_thread())
                 self._peer_cv.notify_all()
 
-    def _connect_self_locked(self) -> int:
-        if self._engine_id in self._peers:
-            return 0
+    def _connect_self_locked(self) -> _Peer | None:
+        existing = self._peers.get(self._engine_id)
+        if existing is not None and not existing.failed:
+            return None
         qp, send_cq, recv_cq, info = _create_rc_qp(
             self._ib, self._context, self._pd, self._caps
         )
@@ -561,12 +641,22 @@ class _ConnectionManager:
         except Exception:
             _close_qp_handles(qp, send_cq, recv_cq)
             raise
-        self._peers[self._engine_id] = _Peer(self._engine_id, qp, send_cq, recv_cq)
+        self._next_peer_token += 1
+        self._peers[self._engine_id] = _Peer(
+            self._engine_id, qp, send_cq, recv_cq, token=self._next_peer_token
+        )
         self._peer_cv.notify_all()
-        return 0
+        return existing
 
     def _wait_for_peer_locked(self, remote_id: str, deadline: float) -> None:
-        while remote_id not in self._peers or remote_id in self._inbound_connecting:
+        while True:
+            peer = self._peers.get(remote_id)
+            if (
+                peer is not None
+                and not peer.failed
+                and remote_id not in self._inbound_connecting
+            ):
+                return
             self._ensure_open()
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -577,28 +667,39 @@ class _ConnectionManager:
         _validate_timeout(timeout)
         timeout = self._timeout if timeout is None else timeout
         deadline = time.monotonic() + timeout
+        replaced_self: _Peer | None = None
+        is_self = False
         with self._locked(timeout):
             self._ensure_open()
             parsed = _PeerUrl.deserialize(peer_url)
             remote_id = parsed.engine_id
             if remote_id == self._engine_id:
-                return self._connect_self_locked()
-            while (
-                remote_id in self._connecting or remote_id in self._inbound_connecting
-            ):
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("timed out waiting for peer connection")
-                self._peer_cv.wait(timeout=rem)
-                self._ensure_open()
-            if remote_id in self._peers:
-                return 0
-            self._connecting.add(remote_id)
+                replaced_self = self._connect_self_locked()
+                is_self = True
+            else:
+                while (
+                    remote_id in self._connecting
+                    or remote_id in self._inbound_connecting
+                ):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("timed out waiting for peer connection")
+                    self._peer_cv.wait(timeout=rem)
+                    self._ensure_open()
+                existing = self._peers.get(remote_id)
+                if existing is not None and not existing.failed:
+                    return 0
+                self._connecting.add(remote_id)
+        if is_self:
+            _close_peer_quietly(replaced_self)
+            return 0
 
         qp = send_cq = recv_cq = None
         sock: socket.socket | None = None
         installed = False
         wait_inbound = False
+        replace_token: int | None = None
+        tried_tokens: set[int] = set()
 
         def track_sock(candidate: socket.socket, add: bool) -> None:
             with self.lock:
@@ -612,8 +713,10 @@ class _ConnectionManager:
             while True:
                 with self.lock:
                     self._ensure_open()
+                    existing = self._peers.get(remote_id)
                     if (
-                        remote_id in self._peers
+                        existing is not None
+                        and not existing.failed
                         and remote_id not in self._inbound_connecting
                     ):
                         return 0
@@ -621,6 +724,35 @@ class _ConnectionManager:
                         self._ib, self._context, self._pd, self._caps
                     )
                 retry_busy = False
+                retry_replace = False
+                retry_inbound = False
+                committing_outbound = False
+
+                def handle_already_connected(frame: dict[str, Any]) -> None:
+                    nonlocal wait_inbound, retry_inbound, replace_token, retry_replace
+                    with self.lock:
+                        cur = self._peers.get(remote_id)
+                        if (
+                            cur is not None
+                            and not cur.failed
+                            and remote_id not in self._inbound_connecting
+                        ):
+                            wait_inbound = True
+                            return
+                        if remote_id in self._inbound_connecting:
+                            retry_inbound = True
+                            return
+                    peer_token = frame.get("peer_token")
+                    if (
+                        not _is_positive_int(peer_token)
+                        or peer_token in tried_tokens
+                        or len(tried_tokens) >= 2
+                    ):
+                        raise RuntimeError("peer rejected handshake reconnect")
+                    tried_tokens.add(peer_token)
+                    replace_token = peer_token
+                    retry_replace = True
+
                 try:
                     with _connect_tcp_socket(
                         parsed.host,
@@ -629,26 +761,27 @@ class _ConnectionManager:
                         on_socket=track_sock,
                     ) as conn_sock:
                         sock = conn_sock
-                        _send_frame(
-                            conn_sock,
-                            {
-                                "v": 1,
-                                "engine_id": self._engine_id,
-                                "max_rd_atomic": self._caps.max_rd_atomic,
-                                "qp": base64.b64encode(local_info.to_bytes()).decode(
-                                    "ascii"
-                                ),
-                            },
-                            deadline=deadline,
-                        )
+                        req_payload: dict[str, Any] = {
+                            "v": 1,
+                            "engine_id": self._engine_id,
+                            "max_rd_atomic": self._caps.max_rd_atomic,
+                            "qp": base64.b64encode(local_info.to_bytes()).decode(
+                                "ascii"
+                            ),
+                        }
+                        if replace_token is not None:
+                            req_payload["replace_token"] = replace_token
+                        _send_frame(conn_sock, req_payload, deadline=deadline)
                         resp = _recv_frame(conn_sock, deadline=deadline)
-                        if resp.get("v") != 1:
+                        if not _is_protocol_v1(resp):
                             raise RuntimeError("unsupported handshake protocol version")
                         status = resp.get("status")
                         if status == "busy":
                             retry_busy = True
-                        elif status in ("already_connected", "yield"):
+                        elif status == "yield":
                             wait_inbound = True
+                        elif status == "already_connected":
+                            handle_already_connected(resp)
                         else:
                             if "error" in resp:
                                 raise RuntimeError(
@@ -660,10 +793,8 @@ class _ConnectionManager:
                                 )
                             resp_rd_atomic = resp.get("max_rd_atomic", 1)
                             qp_b64 = resp.get("qp")
-                            if (
-                                not isinstance(resp_rd_atomic, int)
-                                or resp_rd_atomic <= 0
-                                or not isinstance(qp_b64, str)
+                            if not _is_positive_int(resp_rd_atomic) or not isinstance(
+                                qp_b64, str
                             ):
                                 raise RuntimeError("invalid handshake response")
                             eff_rd_atomic = max(
@@ -684,50 +815,105 @@ class _ConnectionManager:
                                 {"v": 1, "status": "ready"},
                                 deadline=deadline,
                             )
-                            done = _recv_frame(conn_sock, deadline=deadline)
-                            if done.get("v") != 1:
+                            ready = _recv_frame(conn_sock, deadline=deadline)
+                            if not _is_protocol_v1(ready):
                                 raise RuntimeError(
                                     "unsupported handshake protocol version"
                                 )
-                            done_status = done.get("status")
-                            if done_status == "already_connected":
-                                wait_inbound = True
-                            elif done_status != "ok":
+                            ready_status = ready.get("status")
+                            if ready_status == "already_connected":
+                                handle_already_connected(ready)
+                            elif ready_status != "ok":
                                 raise RuntimeError(
-                                    done.get(
+                                    ready.get(
                                         "error", "peer failed to finalize handshake"
                                     )
                                 )
                             else:
-                                peer = _Peer(remote_id, qp, send_cq, recv_cq)
-                                replaced: _Peer | None = None
                                 with self.lock:
                                     self._ensure_open()
-                                    replaced = self._peers.get(remote_id)
-                                    self._peers[remote_id] = peer
-                                    installed = True
-                                    self._peer_cv.notify_all()
-                                if replaced is not None:
-                                    try:
-                                        replaced.close()
-                                    except Exception:
-                                        pass
+                                    cur = self._peers.get(remote_id)
+                                    if (
+                                        cur is not None
+                                        and not cur.failed
+                                        and remote_id not in self._inbound_connecting
+                                    ):
+                                        return 0
+                                    if remote_id in self._inbound_connecting:
+                                        retry_inbound = True
+                                    else:
+                                        self._outbound_committing.add(remote_id)
+                                        committing_outbound = True
+                                if not retry_inbound:
+                                    _send_frame(
+                                        conn_sock,
+                                        {"v": 1, "status": "ack"},
+                                        deadline=deadline,
+                                    )
+                                    done = _recv_frame(conn_sock, deadline=deadline)
+                                    if not _is_protocol_v1(done):
+                                        raise RuntimeError(
+                                            "unsupported handshake protocol version"
+                                        )
+                                    done_status = done.get("status")
+                                    if done_status == "already_connected":
+                                        handle_already_connected(done)
+                                    elif done_status != "committed":
+                                        raise RuntimeError(
+                                            done.get(
+                                                "error",
+                                                "peer failed to finalize handshake",
+                                            )
+                                        )
+                                    else:
+                                        replaced: _Peer | None = None
+                                        with self.lock:
+                                            self._ensure_open()
+                                            self._next_peer_token += 1
+                                            peer = _Peer(
+                                                remote_id,
+                                                qp,
+                                                send_cq,
+                                                recv_cq,
+                                                token=self._next_peer_token,
+                                            )
+                                            replaced = self._peers.get(remote_id)
+                                            self._peers[remote_id] = peer
+                                            installed = True
+                                            self._peer_cv.notify_all()
+                                        _close_peer_quietly(replaced)
                 except OSError as error:
                     if self._closing or self._closed:
                         raise RuntimeError("transport is closed") from error
                     raise
                 finally:
+                    if committing_outbound:
+                        with self.lock:
+                            self._outbound_committing.discard(remote_id)
+                            self._peer_cv.notify_all()
                     if sock is not None:
                         track_sock(sock, False)
                         sock = None
-                if not retry_busy:
+                if not retry_busy and not retry_replace and not retry_inbound:
                     break
                 _close_qp_handles(qp, send_cq, recv_cq)
                 qp = send_cq = recv_cq = None
+                if retry_inbound:
+                    with self.lock:
+                        while remote_id in self._inbound_connecting:
+                            self._ensure_open()
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                raise TimeoutError(
+                                    "timed out waiting for peer connection"
+                                )
+                            self._peer_cv.wait(timeout=rem)
+                    continue
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("handshake timed out")
-                time.sleep(min(0.01, rem))
+                if retry_busy:
+                    time.sleep(min(0.01, rem))
             if wait_inbound:
                 with self.lock:
                     self._wait_for_peer_locked(remote_id, deadline)
