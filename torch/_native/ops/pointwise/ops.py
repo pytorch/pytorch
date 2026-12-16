@@ -14,6 +14,7 @@ from cutlass import (
     Float64,
     Int32,
     Int64,
+    Integer,
 )
 from cutlass._mlir.dialects import arith
 
@@ -452,22 +453,30 @@ def _floor_floating(
 
 @cute.jit
 def _floor_divide(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _floor_divide_int(x, y)
     return _floor_floating(_opmath(x), _opmath(y), x.__class__, False)
 
 
 @cute.jit
 def _floor_divide_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _floor_divide_int(x, y)
     return _floor_floating(_opmath(x), y, x.__class__, True)
 
 
 @cute.jit
 def _div_trunc(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _div_trunc_int(x, y)
     value = x.__class__(_math.divide_rn(_opmath(x), _opmath(y)))
     return x.__class__(cute.math.trunc(_opmath(value)))
 
 
 @cute.jit
 def _div_trunc_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _div_trunc_int(x, y)
     value = _opmath(x) * _math.divide_rn(y.__class__(1), y)
     return x.__class__(cute.math.trunc(value))
 
