@@ -1313,13 +1313,11 @@ def _foreach_lerp_scalarlist(
 
 
 @functools.cache
-def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
+def fast_random_decomps() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
 
 
-# TODO(aakhundov): replace this (and the above) Any by more
-# specific type and fix all the cascading mypy errors
-def select_decomp_table() -> dict[Any, Callable[..., Any]]:
+def select_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
         return decompositions
