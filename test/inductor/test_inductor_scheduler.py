@@ -35,6 +35,7 @@ from torch._inductor.ir import GraphPartitionSignature
 from torch._inductor.loop_body import LoopBody, MemoryEntry, MemoryUsageType
 from torch._inductor.scheduler import (
     _get_benchmarkable_extern_fn,
+    _order_reduction_epilogue_candidates,
     _producer_fusion_enabled_inputs,
     BaseSchedulerNode,
     ExternKernelSchedulerNode,
@@ -869,6 +870,32 @@ class TestScheduler(TestCase):
         self.assertGreater(max(sizes_before_clear, default=0), 0)
         self.assertEqual(SIMDScheduling.candidate_tilings.cache_info().currsize, 0)
 
+    def test_is_native_matmul_template(self):
+        """A fused group holding a template (e.g. one with a reduction
+        epilogue) is asked is_native_matmul when it fuses with a reduction."""
+        template, matmul = object.__new__(SchedulerNode), object.__new__(SchedulerNode)
+        template.node = Mock(spec=ir.TemplateBuffer)
+        matmul.node = Mock(spec=ir.ComputedBuffer)
+        matmul.node.get_reduction_type.return_value = "dot"
+        self.assertFalse(template.is_native_matmul())
+        self.assertTrue(matmul.is_native_matmul())
+
+    def test_config_supports_reduction_epilogue(self):
+        """Template configs that partition data, run as a 2CTA cluster, or
+        flatten the bmm output to rank 2 don't host a reduction epilogue."""
+
+        def supports(**meta):
+            kernel = SimpleNamespace(meta=meta)
+            return TritonTemplateKernel._config_supports_reduction_epilogue(kernel)
+
+        self.assertTrue(supports())
+        self.assertTrue(
+            supports(DATA_PARTITION_FACTOR=1, TWO_CTAS=False, FLATTEN_OUTPUT=False)
+        )
+        self.assertFalse(supports(DATA_PARTITION_FACTOR=2))
+        self.assertFalse(supports(TWO_CTAS=True))
+        self.assertFalse(supports(FLATTEN_OUTPUT=True))
+
     def test_stable_topological_sort_schedule(self):
         consumer = self._mock_base_snode("consumer")
         independent = self._mock_base_snode("independent")
@@ -1348,6 +1375,52 @@ class TestScheduler(TestCase):
         graph = Mock(sizevars=SizeVarAllocator())
         with V.set_graph_handler(graph):
             self.assertEqual(Scheduler.deps_match_normalized(dep1, dep2), expected)
+
+    def test_order_reduction_epilogue_candidates(self):
+        """The choice fusion-benchmarked first for a row reduction epilogue: the
+        fastest one whose tile spans N, if within the tie of the fastest host."""
+
+        def choice(name, cols):
+            c = ir.TritonTemplateCallerBase(name, [], Mock(), "")
+            c.output_tile = (128, cols, 1)
+            return c
+
+        n = sympy.Integer(128)
+        narrow = choice("narrow", 64)
+        wide = choice("wide", 128)
+        wide_slow = choice("wide_slow", 128)
+        extern = ir.ChoiceCaller("extern", [], Mock(), "")
+
+        def order(timings, hosts=lambda c: True):
+            with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
+                ordered, first = _order_reduction_epilogue_candidates(timings, n, hosts)
+            names = [c.name for c, _ in ordered]
+            # The choice moved first is reported, so it bypasses the early-out.
+            self.assertIs(first is None, names == [c.name for c, _ in timings])
+            return names
+
+        def triton_only(c):
+            return isinstance(c, ir.TritonTemplateCallerBase)
+
+        # A spanning choice within the tie goes first, past a faster choice
+        # that can't host the epilogue.
+        self.assertEqual(
+            order([(extern, 0.9), (narrow, 1.0), (wide, 1.1)], triton_only),
+            ["wide", "extern", "narrow"],
+        )
+        # Another backend's fastest host keeps its place.
+        timings = [(extern, 0.9), (narrow, 1.0), (wide, 1.1)]
+        self.assertEqual(order(timings), ["extern", "narrow", "wide"])
+        # Past the tie, or with a spanning fastest host, the order is kept.
+        timings = [(narrow, 1.0), (wide, 1.2)]
+        self.assertEqual(order(timings), ["narrow", "wide"])
+        timings = [(wide, 1.0), (narrow, 1.1), (wide_slow, 1.2)]
+        self.assertEqual(order(timings), ["wide", "narrow", "wide_slow"])
+        # Choices that can't host the epilogue are never moved first.
+        timings = [(narrow, 1.0), (wide, 1.01)]
+        self.assertEqual(
+            order(timings, hosts=lambda c: c is not wide), ["narrow", "wide"]
+        )
 
     def test_get_benchmarkable_extern_fn_uses_op_overload(self):
         self.assertIsNone(_get_benchmarkable_extern_fn(Mock(spec=BaseSchedulerNode)))
@@ -2122,7 +2195,7 @@ class TestScheduler(TestCase):
                 ir.FlexibleLayout.contiguous_strides(size),
             )
             kernel = Mock(
-                _tile_tma_store_ctx=((x, r), [cm, cn], (128, 128)),
+                _tile_tma_store_ctx=((x, r), [cm, cn], (128, 128), None),
                 tma_store_epilogue_outputs={"buf1"},
                 range_tree_nodes={},
                 prologue_cache={},
