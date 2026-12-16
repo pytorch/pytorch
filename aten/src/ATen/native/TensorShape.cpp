@@ -1886,24 +1886,36 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
       padded_size.end(), self.sizes().begin(), self.sizes().end());
   DimVector target_size(repeats.size());
   bool zero_tensor = false;
-  at::check_size_nonnegative(repeats);
   for (const auto idx : c10::irange(repeats.size())) {
     if (repeats[idx] == 0) {
       zero_tensor = true;
     }
 
     int64_t dim_size;
-    TORCH_CHECK(
-        !c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size),
-        "repeat: repeats[",
-        idx,
-        "] (",
-        repeats[idx],
-        ") overflows for input size (",
-        padded_size[idx],
-        ") at that index.");
+    if (c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size)) {
+      TORCH_CHECK(
+          repeats[idx] >= 0,
+          "Trying to create tensor with negative dimension: repeats[",
+          idx,
+          "] (",
+          repeats[idx],
+          ") with input size (",
+          padded_size[idx],
+          ")");
+      TORCH_CHECK(
+          false,
+          "repeat: repeats[",
+          idx,
+          "] (",
+          repeats[idx],
+          ") overflows for input size (",
+          padded_size[idx],
+          ") at that index.");
+    }
     target_size[idx] = dim_size;
   }
+
+  at::check_size_nonnegative(target_size);
 
   uint64_t numel;
   bool overflowed = c10::safe_multiplies_u64(target_size, &numel);

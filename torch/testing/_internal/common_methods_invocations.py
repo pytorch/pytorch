@@ -6285,11 +6285,9 @@ def sample_repeat_error(op_info, device, **kwargs):
         67,
     ]
     yield ErrorInput(
-        SampleInput(
-            torch.tensor(erb_indices, device=device, dtype=torch.int).reciprocal(),
-            error_regex="has too many elements",
-            error_type=RuntimeError,
-        )
+        SampleInput(torch.tensor(erb_indices, device=device, dtype=torch.int).reciprocal(), erb_indices),
+        error_regex="has too many elements",
+        error_type=RuntimeError,
     )
 
 def sample_inputs_narrow_narrow_copy(op_info, device, dtype, requires_grad, *, is_narrow, **kwargs):
