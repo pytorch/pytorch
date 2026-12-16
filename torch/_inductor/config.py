@@ -35,6 +35,13 @@ def vec_isa_ok_default() -> bool | None:
     return None
 
 
+def _deterministic_disables_implicit_fma_default() -> bool:
+    env = os.environ.get("TORCHINDUCTOR_DETERMINISTIC_DISABLES_IMPLICIT_FMA")
+    if env is None:
+        return not is_fbcode()
+    return env == "1"
+
+
 def autotune_remote_cache_default() -> bool | None:
     return get_tristate_env("TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE")
 
@@ -1341,8 +1348,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and turns off Triton's implicit FMA
+# contraction (see triton.deterministic_disables_implicit_fma). False does not
+# opt out when deterministic algorithms are enabled for this thread. WARNING:
+# Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2594,10 +2603,25 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except when deterministic_disables_implicit_fma
+    #     applies.
+    #   True / False: always / never contract.
+    # emulate_precision_casts turns contraction off regardless.
+    # TORCHINDUCTOR_ENABLE_FP_FUSION=1/0 selects True/False.
+    enable_fp_fusion: bool | None = get_tristate_env("TORCHINDUCTOR_ENABLE_FP_FUSION")
+
+    # In deterministic and batch-invariant mode, turn off Triton's implicit FMA
+    # contraction (unless enable_fp_fusion is set) and have the welford,
+    # online-softmax and rand triton_helpers use explicit tl.fma, so results don't
+    # depend on the config autotuning picks. False leaves deterministic mode's
+    # floating-point math as it was before this existed. fbcode defaults to False
+    # until internal deterministic-mode baselines move.
+    # TORCHINDUCTOR_DETERMINISTIC_DISABLES_IMPLICIT_FMA=1/0 overrides the default.
+    deterministic_disables_implicit_fma: bool = (
+        _deterministic_disables_implicit_fma_default()
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
