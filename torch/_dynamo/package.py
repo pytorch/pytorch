@@ -198,6 +198,10 @@ def load_guard_manager(
         shape_code_parts=guards_state.shape_code_parts,
         runtime_global_scope=runtime_global_scope,
         guard_build_local_state=getattr(guards_state, "local_state", None),
+        # Serialized guards were already filtered/validated before saving;
+        # skip re-applying the caching_precompile filter to avoid a redundant
+        # build_guards pass on restore.
+        apply_caching_precompile_filter=False,
     ).guard_manager
 
 
