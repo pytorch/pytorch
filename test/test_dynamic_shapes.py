@@ -4708,13 +4708,21 @@ class TestUnbacked(TestCase):
             ):
                 func(torch.tensor(bad), b)
 
-    def test_deferred_and_assert_returns_false_without_state(self):
-        # A checked And stays one runtime assert, so an And that is known to be False
-        # returns False before anything is deferred or replaced.
+    def test_deferred_and_assert_axioms_and_false_state(self):
+        # A checked And stays one runtime assert, and each conjunct becomes a fact.
         shape_env = ShapeEnv()
-        i0, i1 = (shape_env.create_unbacked_symint() for _ in range(2))
+        i0, i1, i2, i3 = (shape_env.create_unbacked_symint() for _ in range(4))
+        u0, u1, u2, u3 = (i.node.expr for i in (i0, i1, i2, i3))
+        num_asserts = shape_env.num_deferred_runtime_asserts
+        both = sympy.And(sympy.Eq(u0, u1), sympy.Eq(u2, u3))
+        self.assertTrue(shape_env.guard_or_defer_runtime_assert(both, "test"))
+        self.assertEqual(shape_env.num_deferred_runtime_asserts, num_asserts + 1)
+        for conjunct in (sympy.Eq(u0, u1), sympy.Eq(u3, u2)):
+            self.assertEqual(shape_env._maybe_evaluate_static(conjunct), sympy.true)
+
+        # An And that is known to be False returns False before anything is deferred
+        # or replaced.
         torch._check(i1 >= 0)
-        u0, u1 = i0.node.expr, i1.node.expr
         p = sympy.And(sympy.Ne(u0, 0), sympy.Ne(u1, 0))
         shape_env.guard_or_defer_runtime_assert(sympy.Not(p), "setup")
 
