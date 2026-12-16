@@ -23,6 +23,7 @@ from ...cutedsl.config import (
     POINTWISE_ARCH_MAJORS,
     POINTWISE_HOST_CACHE_LIMIT,
     POINTWISE_PADDED_TMA_MIN,
+    pointwise_preset_name,
     pointwise_presets,
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
     POINTWISE_TMA_SHAPES,
@@ -656,6 +657,7 @@ def _build_plan(
     with_index: bool = False,
     input_casts: DTypes | None = None,
     result_dtypes: DTypes | None = None,
+    preset: str = "",
 ) -> _Plan:
     ref, shape = _validate_operands(
         nin, nout, inputs, out_dtypes, out_refs, input_casts, result_dtypes
@@ -679,7 +681,7 @@ def _build_plan(
     memory_inputs = len(streaming_inputs)
     vector_storage_bits = max(storage_bits, output_bits)
     preset_dtype = streaming_inputs[0].dtype if streaming_inputs else out_dtypes[0]
-    preset_name = op_name.removeprefix("aten::")
+    preset_name = pointwise_preset_name(preset)
     cfg = _choose_config(
         math.prod(shape),
         compute.width,
@@ -809,7 +811,7 @@ def _build_plan(
             tma,
             input_types,
             result_types=result_types,
-            adaptive_groups=preset_name == "pow.Tensor_Tensor"
+            adaptive_groups=preset_name == "pow"
             and torch2cute[storage] is cutlass.BFloat16,
         )
         cin, cout = op.fake_args(
@@ -961,9 +963,10 @@ def run(
     result_dtypes: DTypes | None = None,
     *,
     load: Load | None = None,
+    preset: str = "",
     _index_metadata: tuple[int, Shape, Shape] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    r"""Run broadcast outputs; callers validate aliases.
+    r"""Run broadcast outputs; callers validate aliases. preset selects tuning independently of key.
     Default casts use common dtype; CPU scalars and promoted integers use compute dtype.
     work_per_thread counts vectors or strided elements; vec_bits sets logical vector bits.
     load=None is automatic, 'direct' disables TMA, and 'tma' requests it with fallback."""
@@ -1010,6 +1013,7 @@ def run(
                 input_casts,
                 result_dtypes,
                 load="direct",
+                preset=preset,
                 _index_metadata=_logical_index_metadata(outs[0], chunk.output_offset)
                 if with_index
                 else None,
@@ -1049,6 +1053,7 @@ def run(
         aliases,
         input_casts,
         result_dtypes,
+        preset,
     )
     with _PLAN_LOCK:
         plan = cached_plan(
@@ -1071,6 +1076,7 @@ def run(
                 with_index,
                 input_casts,
                 result_dtypes,
+                preset,
             ),
         )
         if len(_PLAN) > POINTWISE_HOST_CACHE_LIMIT:
