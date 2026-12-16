@@ -4621,6 +4621,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 super().__init__()
                 self.cache = torch.nn.Buffer(torch.zeros(4, 8))
                 self.steps = torch.nn.Buffer(torch.zeros(8))
+                self.weight = torch.nn.Buffer(torch.ones(4, 8))
 
             def forward(self, x, idx):
                 # Reads of both buffers before and after their in-place
@@ -4628,7 +4629,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 before = self.steps * 2
                 self.steps.add_(1)
                 self.cache[idx] = x
-                return self.cache * 2 + before + self.steps
+                # Computed only from a constant, but then written in place.
+                scratch = self.weight * 2
+                scratch[idx] = x
+                return self.cache * 2 + before + self.steps + scratch
 
         device = self.device
         list_example_inputs = [

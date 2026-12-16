@@ -15,11 +15,7 @@ from torch._dynamo.utils import counters
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
-from torch._inductor.fx_utils import (
-    get_node_storage,
-    rank_agnostic_device,
-    rank_agnostic_passes,
-)
+from torch._inductor.fx_utils import rank_agnostic_device, rank_agnostic_passes
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -409,10 +405,6 @@ class UniformValueConstantFolder(ConstantFolder):
             )
             self.add_node_replacement(op, t)
 
-    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
-        storage = get_node_storage(node)
-        return storage is not None and storage in self.mutated_storages
-
     def _support_dynamic_shape(self):
         return True
 
@@ -438,11 +430,6 @@ class UniformValueConstantFolder(ConstantFolder):
         # 3. for pointwise ops, run node to get the substitute value
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
-
-        # Values read from a mutated storage must remain runtime reads. Folding
-        # them would make later calls reuse the compile-time value.
-        if self._aliases_mutated_storage(node):
-            return self.unknown_value
 
         # TODO: cat, more indexing
         # TODO - do on cpu to avoid syncs

@@ -84,8 +84,9 @@ def is_const_source(
 
 class ConstantFolder(torch.fx.Interpreter):
     """
-    Interprets gm to find the nodes computed only from constants. node_replacements
-    maps each of them to its value, or to a deferred value for lifted constants.
+    Interprets gm to find the values that depend only on constants and records the
+    nodes to fold in node_replacements. A value whose storage the graph writes in
+    place is unknown, and so is everything computed from it.
     """
 
     def __init__(
@@ -107,15 +108,7 @@ class ConstantFolder(torch.fx.Interpreter):
         self.lifted_constant_names = lifted_constant_names
         self.deferred_value = object()
         self.skip_folding_node_fn = skip_folding_node_fn
-        # A constant the graph writes in place, directly or through a view,
-        # changes at run time, so nothing computed from it can be folded.
         self.mutated_storages = get_mutated_storages(gm)
-        self.mutated_const_sources = OrderedSet(
-            node
-            for node in gm.graph.nodes
-            if is_const_source(node, lifted_constant_names)
-            and get_node_storage(node) in self.mutated_storages
-        )
 
     def _support_dynamic_shape(self) -> bool:
         # ConstantFolder not support dynamic shape now
@@ -219,7 +212,7 @@ class ConstantFolder(torch.fx.Interpreter):
             pytree.tree_map_only_(torch.fx.Node, set_env, node.args)
             return super().run_node(node)
 
-        if node in self.mutated_const_sources:
+        if self._aliases_mutated_storage(node):
             return self.unknown_value
 
         args, kwargs = self.fetch_args_kwargs_from_env(node)
@@ -314,6 +307,12 @@ class ConstantFolder(torch.fx.Interpreter):
 
         return out
 
+    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
+        # The graph writes this storage in place, directly or through a view, so
+        # its value changes at run time and must not be folded.
+        storage = get_node_storage(node)
+        return storage is not None and storage in self.mutated_storages
+
     def insertable_tensor_check(self, tensor: torch.Tensor) -> bool:
         return True
 
@@ -328,13 +327,11 @@ class ConstantFolder(torch.fx.Interpreter):
     def insert_placerholder_values(self, env: dict[torch.fx.Node, Any]) -> None:
         for n in self.module.graph.find_nodes(op="placeholder"):  # type: ignore[operator, union-attr]
             env[n] = self.unknown_value  # type: ignore[assignment]
-        if self.lifted_constant_names is None:
+        names = self.lifted_constant_names
+        if names is None:
             return
         for n in self.module.graph.nodes:  # type: ignore[union-attr]
-            if (
-                n.name in (self.lifted_constant_names or ())
-                and n not in self.mutated_const_sources
-            ):
+            if n.name in names and not self._aliases_mutated_storage(n):
                 env[n] = self.deferred_value
 
 
