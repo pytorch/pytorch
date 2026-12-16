@@ -15,17 +15,16 @@ It is not called for cooperative reductions, combo kernels, fixed-config
 kernels or native matmul. Configs that cannot launch on the kernel's size hints
 are dropped.
 
-The configs are added to the ones Inductor generates. To use them instead, set
-"replace" on the rule or override InductorChoices.should_replace_kernel_configs.
-If none of them fits the kernel's size hints, the generated configs are kept;
-if none of them compiles (e.g. for lack of registers or shared memory), the
-kernel fails to compile. Deterministic mode ignores them either way.
+The configs are added to the ones Inductor generates. If one of the configs
+that can launch has replace set (as the configs of a rule with "replace" do),
+they are used instead of the generated ones, and the kernel fails to compile if
+none of them compiles (e.g. for lack of registers or shared memory).
+Deterministic mode ignores them either way.
 
 The fields of KernelDescriptor and KernelConfig are BC surface. Adding a field
 is not a break; changing or removing one bumps KERNEL_CONFIG_API_VERSION.
-Subclasses overriding extra_kernel_configs or should_replace_kernel_configs
-must set kernel_config_api_version to the version they target, and are ignored
-with a warning otherwise.
+Subclasses overriding extra_kernel_configs must set kernel_config_api_version
+to the version they target, and are ignored with a warning otherwise.
 """
 
 from __future__ import annotations
@@ -96,6 +95,9 @@ class KernelConfig:
     # ROCm only: Triton's waves_per_eu occupancy hint, as set by Inductor's own
     # ROCm heuristics (0 leaves it to the compiler). Ignored on other devices.
     waves_per_eu: int | None = None
+    # Autotune over the extra configs alone, without the generated ones, if
+    # this config can launch on the kernel's size hints.
+    replace: bool = False
 
     def __post_init__(self) -> None:
         for prefix, size in self.block.items():
@@ -115,12 +117,14 @@ class KernelConfig:
             raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
         if self.waves_per_eu is not None and self.waves_per_eu < 0:
             raise ValueError(f"waves_per_eu must be >= 0, got {self.waves_per_eu}")
+        if not isinstance(self.replace, bool):
+            raise TypeError(f"replace must be a bool, got {self.replace!r}")
 
 
 @dataclasses.dataclass(frozen=True)
 class KernelConfigRule:
     """Configs to add for every kernel matching kind, and hint/ndim/device_cc
-    where set. With replace, such kernels use only the added configs."""
+    where set."""
 
     kind: KernelKind
     configs: tuple[KernelConfig, ...]
@@ -129,7 +133,6 @@ class KernelConfigRule:
     # DeviceProperties.cc values: the compute capability on CUDA (e.g. 103), the
     # architecture name on ROCm (e.g. "gfx950").
     device_cc: tuple[int | str, ...] | None = None
-    replace: bool = False
 
     def matches(self, kernel: KernelDescriptor) -> bool:
         return (
@@ -169,9 +172,8 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
             ],
         }
 
-    A kernel that gets configs from a rule with "replace" uses only the added
-    configs. Rules written for another KERNEL_CONFIG_API_VERSION are ignored with
-    a warning.
+    The configs of a rule with "replace" set KernelConfig.replace. Rules written
+    for another KERNEL_CONFIG_API_VERSION are ignored with a warning.
     """
     if not spec:
         return ()
@@ -198,10 +200,11 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                 raise ValueError(f"unknown kernel config fields {sorted(unknown)}")
             configs.append(
                 KernelConfig(
-                    dict(c["block"]),
-                    c["num_warps"],
-                    c.get("num_stages", 1),
-                    c.get("waves_per_eu"),
+                    block=dict(c["block"]),
+                    num_warps=c["num_warps"],
+                    num_stages=c.get("num_stages", 1),
+                    waves_per_eu=c.get("waves_per_eu"),
+                    replace=entry.get("replace", False),
                 )
             )
         kind = KernelKind[entry["kind"]]
@@ -214,16 +217,12 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
             raise TypeError(
                 f"device_cc must be a list of compute capabilities, got {device_cc!r}"
             )
-        replace = entry.get("replace", False)
-        if not isinstance(replace, bool):
-            raise TypeError(f"replace must be a bool, got {replace!r}")
         rules.append(
             KernelConfigRule(
                 kind=kind,
                 hint=hint,
                 ndim=entry.get("ndim"),
                 device_cc=tuple(device_cc) if device_cc is not None else None,
-                replace=replace,
                 configs=tuple(configs),
             )
         )
@@ -241,13 +240,3 @@ def lookup_kernel_configs(
                 if frozenset(c.block) == kernel.block_prefixes:
                     result.append(c)
     return result
-
-
-def lookup_replace(rules: Sequence[KernelConfigRule], kernel: KernelDescriptor) -> bool:
-    """Whether a matching rule that sets replace has configs that fit the kernel."""
-    return any(
-        rule.replace
-        and rule.matches(kernel)
-        and any(frozenset(c.block) == kernel.block_prefixes for c in rule.configs)
-        for rule in rules
-    )

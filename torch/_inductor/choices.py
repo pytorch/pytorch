@@ -28,7 +28,7 @@ from .heuristics.template.triton import (
     ROCmConfigHeuristic,
     XPUConfigHeuristic,
 )
-from .kernel_configs import kernel_config_rules, lookup_kernel_configs, lookup_replace
+from .kernel_configs import kernel_config_rules, lookup_kernel_configs
 from .kernel_inputs import KernelInputs, MMKernelInputs
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
@@ -187,9 +187,8 @@ class InductorChoices:
     are configured, the first handler that overrides each method is used.
     """
 
-    # Version of the torch._inductor.kernel_configs API that overrides of
-    # extra_kernel_configs and should_replace_kernel_configs target. Overrides
-    # must set it; a mismatch disables them.
+    # Version of the torch._inductor.kernel_configs API that an override of
+    # extra_kernel_configs targets. Overrides must set it; a mismatch disables them.
     kernel_config_api_version: int | None = None
 
     def get_config_heuristics(
@@ -589,13 +588,6 @@ class InductorChoices:
         per kernel at codegen; see torch._inductor.kernel_configs."""
         rules = kernel_config_rules(config.triton.extra_kernel_configs)
         return lookup_kernel_configs(rules, kernel)
-
-    def should_replace_kernel_configs(self, kernel: KernelDescriptor) -> bool:
-        """Hook to autotune a kernel over the configs from extra_kernel_configs
-        alone, instead of adding them to the generated ones. Called at codegen for
-        kernels that got extra configs; see torch._inductor.kernel_configs."""
-        rules = kernel_config_rules(config.triton.extra_kernel_configs)
-        return lookup_replace(rules, kernel)
 
     def override_best_choice(
         self,

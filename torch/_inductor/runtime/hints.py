@@ -403,9 +403,6 @@ class InductorMeta(typing.TypedDict, total=False):
     # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
     # runtime heuristics.
     extra_autotune_configs: list[dict[str, int]]
-    # Autotune over extra_autotune_configs instead of the generated configs
-    # (InductorChoices.should_replace_kernel_configs).
-    replace_autotune_configs: bool
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None

@@ -2985,8 +2985,7 @@ class triton:
 
     # Extra autotuning configs for generated Triton kernels, as plain data rules
     # parsed by torch._inductor.kernel_configs.kernel_config_rules and read by the
-    # default InductorChoices.extra_kernel_configs and
-    # should_replace_kernel_configs.
+    # default InductorChoices.extra_kernel_configs.
     #
     # Recommended setting for B300/GB300 (compute capability 10.3), derived from
     # comprehensively benchmarking the inductor kernels of 13 top internal Ads
@@ -3028,9 +3027,8 @@ class triton:
     #           {"block": {"x": 64, "y": 16}, "num_warps": 4}]},
     #   ]}
     extra_kernel_configs: dict[str, Any] = {}
-    # Raise instead of warning when extra_kernel_configs or an override of
-    # InductorChoices.extra_kernel_configs or should_replace_kernel_configs
-    # targets another API version.
+    # Raise instead of warning when extra_kernel_configs or an
+    # InductorChoices.extra_kernel_configs override targets another API version.
     strict_kernel_config_version: bool = False
 
 
