@@ -105,6 +105,7 @@ TEST_SKIPS = {
     ),
     "importerror": TestSkip(88, "Test skipped due to missing import"),
     "no_accelerator": TestSkip(89, "accelerator is not available."),
+    "single_node": TestSkip(90, "Skipped because the world spans multiple nodes."),
 }
 
 
@@ -269,6 +270,16 @@ def requires_world_size(n: int):
         )(func)
 
     return decorator
+
+
+def requires_single_node(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        if self.world_size != self.local_world_size:
+            sys.exit(TEST_SKIPS["single_node"].exit_code)
+        return func(self, *args, **kwargs)
+
+    return wrapper
 
 
 def get_required_world_size(obj: Any, default: int) -> int:

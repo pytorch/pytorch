@@ -959,7 +959,6 @@ def _key_accepted() -> Iterator[None]:
         raise
 
 
-@unittest.skipIf(TEST_WITH_ROCM, "ncclSetEncryption is not supported on ROCm")
 @requires_nccl_version((2, 32, 3), "Need NCCL 2.32.3+ for ncclSetEncryption")
 class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
     """The key is process-global, so each test needs fresh workers."""

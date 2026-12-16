@@ -2743,6 +2743,45 @@ graph():
         y = torch.tensor([5, 10])
         self.assertTrue(torch.allclose(ep.module()(y), m(y)))
 
+    def test_strict_export_keeps_kernel_side_table(self):
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        kernel = object()
+        kernel_idx = kernel_side_table.add_kernel(kernel)
+        constant_args_idx = kernel_side_table.add_constant_args({"BLOCK_SIZE": 16})
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x.sin()
+
+        torch.export.export(M(), (torch.randn(3),), strict=True)
+        self.assertIs(kernel_side_table.get_kernel(kernel_idx), kernel)
+        self.assertEqual(
+            kernel_side_table.get_constant_args(constant_args_idx), {"BLOCK_SIZE": 16}
+        )
+
+    @requires_gpu_and_triton
+    def test_strict_export_keeps_earlier_programs_triton_kernels(self):
+        from torch.testing._internal.triton_utils import add_kernel, mul2_kernel
+
+        class Add(torch.nn.Module):
+            def forward(self, x, y):
+                out = torch.empty_like(x)
+                add_kernel[(1,)](x, y, out, x.numel(), BLOCK_SIZE=16)
+                return out
+
+        class Mul2(torch.nn.Module):
+            def forward(self, x):
+                out = torch.empty_like(x)
+                mul2_kernel[(1,)](x, out, x.numel(), BLOCK_SIZE=16)
+                return out
+
+        x = torch.randn(16, device=GPU_TYPE)
+        y = torch.randn(16, device=GPU_TYPE)
+        ep = torch.export.export(Add(), (x, y), strict=True)
+        torch.export.export(Mul2(), (x,), strict=True)
+        self.assertEqual(ep.module()(x, y), x + y)
+
     @requires_gpu
     def test_export_custom_triton_kernel(self):
         @triton.jit

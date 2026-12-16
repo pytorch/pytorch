@@ -617,9 +617,9 @@
 #
 # [backend_cuda]
 # label: module: cuda
-# owner: @Aidyn-A @eqy @syed-ahmed
-/aten/src/ATen/cuda/ @eqy @syed-ahmed @Aidyn-A
-/aten/src/ATen/native/cuda/ @eqy @syed-ahmed @Aidyn-A
+# owner: @Aidyn-A @eqy @syed-ahmed @galv
+/aten/src/ATen/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
+/aten/src/ATen/native/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
 # /test/test_cow.py
 # /test/test_cuda.py
 # /test/test_cuda_compatibility.py
@@ -629,11 +629,11 @@
 # /test/test_cuda_nvml_based_avail.py
 # /test/test_cuda_primary_ctx.py
 # /test/test_cuda_sanitizer.py
-/torch/backends/cuda/ @eqy @syed-ahmed @Aidyn-A
+/torch/backends/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
 # /torch/backends/cusparselt/
-/torch/csrc/cuda/ @eqy @syed-ahmed @Aidyn-A
-/torch/cuda/ @eqy @syed-ahmed @Aidyn-A
-/c10/cuda/ @eqy @syed-ahmed @Aidyn-A
+/torch/csrc/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
+/torch/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
+/c10/cuda/ @eqy @syed-ahmed @Aidyn-A @galv
 # label: module: cuda, module: cublas
 # owner: @drisspg @slayton58
 /aten/src/ATen/native/cuda/Blas.cpp @drisspg @slayton58
