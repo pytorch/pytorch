@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import cProfile
 import dataclasses
 import dis
 import functools
@@ -35,23 +34,19 @@ import inspect
 import itertools
 import logging
 import os
-import pstats
 import random  # noqa: F401 -- eval_frame_cpp.cpp imports random at runtime; torch.package needs this to detect the dependency
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
 import types
 import typing
+import unittest
 import unittest.mock as mock
 import weakref
 from dataclasses import dataclass
-from pathlib import Path
-from types import CellType, CodeType, FunctionType, ModuleType
-from typing import Any, cast, NoReturn, TypeVar
-from typing_extensions import ParamSpec
+from types import CellType, CodeType, FunctionType
+from typing import Any, cast, NoReturn
 from weakref import ReferenceType
 
 import torch
@@ -63,17 +58,13 @@ from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch._higher_order_ops.utils import _in_hop_compile
 from torch._logging import structured
-from torch._utils_internal import (
-    compile_time_strobelight_meta,
-    maybe_upload_prof_stats_to_manifold,
-    signpost_event,
-)
+from torch._utils import normalize_path_separator
+from torch._utils_internal import compile_time_strobelight_meta, signpost_event
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 from torch.fx.experimental.symbolic_shapes import (
     ConstraintViolationError,
     GuardOnDataDependentSymNode,
 )
-from torch.fx.graph_module import _forward_from_src as original_forward_from_src
 from torch.monitor import _WaitCounter
 from torch.nn.parallel.distributed import DistributedDataParallel
 from torch.utils._python_dispatch import (
@@ -83,10 +74,15 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
 )
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
+from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
+from ._cprofile import maybe_cprofile
+from ._has_tensor_in_frame import has_tensor_in_frame
+from ._preserve_global_state import preserve_global_state
+from ._recompile_reasons import get_and_maybe_log_recompilation_reasons
 from .backends.registry import _is_registered_backend
-from .bytecode_analysis import remove_dead_code, remove_pointless_jumps
+from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
     check_inst_exn_tab_entries_valid,
     Instruction,
@@ -105,19 +101,18 @@ from .eval_frame import (
     _get_cache_entries_for_region,
     _get_total_cache_entry_count,
     add_skip_reason,
-    always_optimize_code_objects,
     Constraint,
     dynamo_tls,
     get_eval_frame_isolate_recompiles_id,
     innermost_backend,
-    skip_code,
-    TorchPatcher,
 )
 from .exc import (
     augment_exc_message,
     BackendCompilerFailed,
+    CompileOnOneRankUnsupported,
     FailOnRecompileLimitHit,
     format_error_msg,
+    format_user_stack,
     InternalTorchDynamoError,
     PackageError,
     ResumePrologueTracingError,
@@ -128,12 +123,8 @@ from .exc import (
     Unsupported,
     UserError,
 )
-from .graph_bytecode_inputs import reset_user_object_tracking
-from .guards import (
-    CheckFunctionManager,
-    get_and_maybe_log_recompilation_reasons,
-    GuardedCode,
-)
+from .graph_bytecode_inputs import install_captured_registry
+from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
 from .pgo import (
@@ -150,7 +141,6 @@ from .symbolic_convert import (
     LocalState,
     SpeculationLog,
 )
-from .trace_rules import is_numpy
 from .types import ConvertFrameReturn, FrameAction, FrameExecStrategy, wrap_guarded_code
 from .utils import (
     _get_error_on_graph_break,
@@ -158,32 +148,21 @@ from .utils import (
     CleanupManager,
     CompileTimeInstructionCounter,
     counters,
+    deferred_full_gc,
     dynamo_timed,
     format_bytecode,
     gen_record_file_name,
     get_hook_for_recompile_user_context,
     get_metrics_context,
     increment_frame,
-    is_namedtuple,
-    istype,
     LazyString,
-    maybe_disable_inference_mode,
-    maybe_disable_inference_mode_for_fake_prop,
     orig_code_map,
     reset_graph_break_dup_checker,
-    setup_compile_debug,
     to_int_us,
     troubleshooting_url,
     write_record_to_file,
 )
 from .variables.torch_function import torch_function_mode_stack_state_mgr
-
-
-np: ModuleType | None
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    np = None
 
 
 if typing.TYPE_CHECKING:
@@ -205,16 +184,15 @@ graph_break_log = torch._logging.getArtifactLogger(__name__, "graph_breaks")
 
 compile_lock = threading.RLock()
 
-_T = TypeVar("_T")
-_P = ParamSpec("_P")
-
 
 class TODO_UNKNOWN:
     pass
 
 
 def _clear_fake_mode_weakrefs(
-    fake_mode: torch._subclasses.fake_tensor.FakeTensorMode | None,
+    fake_mode: torch._subclasses.fake_tensor.FakeTensorMode
+    | torch._subclasses.fake_tensor.CppFakeTensorMode
+    | None,
 ) -> None:
     """Clear WeakIdRef entries from a FakeTensorMode's describer."""
     if fake_mode is None:
@@ -228,7 +206,7 @@ def clear_compile_context_weakrefs(
     tracer_output: DynamoTracerOutput | None,
     compiler_fn: CompilerFn,
 ) -> None:
-    """Clear WeakIdRef entries that can block swap_tensors after compile."""
+    """Clear compile-context references that can retain tensors after compile."""
     should_clear = config.invalidate_compile_context_weakrefs
     if should_clear is None:
         should_clear = _is_registered_backend(innermost_backend(compiler_fn))
@@ -244,6 +222,7 @@ def clear_compile_context_weakrefs(
     _clear_fake_mode_weakrefs(tc.fake_mode)
     if hasattr(output_graph, "_old_fake_mode"):
         _clear_fake_mode_weakrefs(output_graph._old_fake_mode)
+    output_graph.tracked_fakes.clear()
 
 
 class Tracker:
@@ -270,17 +249,6 @@ input_codes = Tracker()
 output_codes = Tracker()
 
 initial_global_state: GlobalStateGuard | None = None
-
-
-@functools.wraps(original_forward_from_src)
-def fx_forward_from_src_skip_result(
-    src: str, globals: dict[str, Any], co_fields: dict[str, str] | None = None
-) -> FunctionType:
-    # we monkey patch FX to prevent infinite loop of trying to convert
-    # our generated code
-    result = original_forward_from_src(src, globals, co_fields)
-    skip_code(result.__code__)
-    return result
 
 
 def log_dynamo_start(code: CodeType, skip: int = 0) -> list[str]:
@@ -317,156 +285,21 @@ def log_dynamo_start(code: CodeType, skip: int = 0) -> list[str]:
     return stack_strings
 
 
-def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+def nonrecursive_disable_skip(
+    caller: types.FrameType | None,
+) -> ConvertFrameReturn | None:
+    """How to skip a frame whose caller is a disable(recursive=False) wrapper.
+
+    Only that frame is skipped; its callees are still offered to the callback.
     """
-    Context manager to:
-        1) Save/restore torch.is_grad_enabled() state
-        2) Save/restore torch random state
-        3) Monkey patch torch.fx.graph_module._forward_from_src
-
-    NOTE: Python random state is preserved in eval_frame_cpp.cpp instead,
-    so that it wraps more of the compilation pipeline.
-    """
-
-    @functools.wraps(fn)
-    def _fn(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        guards = GlobalStateGuard()
-        prior_grad_mode = torch.is_grad_enabled()
-
-        # Just in case we get left in a bad dispatch state we want to restore
-        # it. This can happen because the dispatch bits aren't a true
-        # stack/counter - so we can't just increment/decrement them as we enter
-        # and leave.
-        with (
-            torch._C._PreserveDispatchKeyGuard(),
-            maybe_disable_inference_mode(),
-            maybe_disable_inference_mode_for_fake_prop(),
-        ):
-            prior_inference_mode = torch.is_inference_mode_enabled()
-            prior_deterministic = torch.are_deterministic_algorithms_enabled()
-            prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-            prior_mobile_allocator_state = (
-                torch._C._is_default_mobile_cpu_allocator_set()
-            )
-            prior_dtype = torch.get_default_dtype()
-            torch_rng_state = torch.random.get_rng_state()
-            cuda_rng_state = None
-            if torch.cuda.is_available():
-                with torch._C.DisableTorchFunction():
-                    cuda_rng_state = torch.cuda.get_rng_state()
-            cuda_matmul_fp32_prec = torch._C._get_fp32_precision_getter(
-                "cuda", "matmul"
-            )
-            prior_fwd_from_src = torch.fx.graph_module._forward_from_src
-            torch.fx.graph_module._forward_from_src = fx_forward_from_src_skip_result
-            cleanup = setup_compile_debug()
-            exit_stack = contextlib.ExitStack()
-            exit_stack.enter_context(
-                torch.fx._symbolic_trace._maybe_revert_all_patches()
-            )
-            reset_user_object_tracking()
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                cleanup.close()
-                exit_stack.close()
-                torch._C._set_grad_enabled(prior_grad_mode)
-                torch.autograd.grad_mode._enter_inference_mode(prior_inference_mode)
-                torch.use_deterministic_algorithms(
-                    prior_deterministic, warn_only=prior_warn_only
-                )
-                torch.random.set_rng_state(torch_rng_state)
-                torch.set_default_dtype(prior_dtype)
-                curr_mobile_allocator_state = (
-                    torch._C._is_default_mobile_cpu_allocator_set()
-                )
-                if prior_mobile_allocator_state != curr_mobile_allocator_state:
-                    torch._C._unset_default_mobile_cpu_allocator()
-                if cuda_rng_state is not None:
-                    with torch._C.DisableTorchFunction():
-                        torch.cuda.set_rng_state(cuda_rng_state)
-                torch._C._set_fp32_precision_setter(
-                    "cuda", "matmul", cuda_matmul_fp32_prec
-                )
-                torch.fx.graph_module._forward_from_src = prior_fwd_from_src
-                if not guards.check():
-                    raise AssertionError(
-                        f"Global {guards.reason()}state changed while dynamo tracing, please report a bug"
-                    )
-
-    _fn._torchdynamo_orig_backend = fn  # type: ignore[attr-defined]
-    return _fn
-
-
-@TorchPatcher.suppress_torch_distributed_warnings
-def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
-    """Check if the frame has torch.* related bits"""
-    # Check if the function was decorated using torch._dynamo.optimize
-    if frame.f_code in always_optimize_code_objects:
-        return True
-
-    # Check if there is global import of torch.*
-    for co_name in frame.f_code.co_names:
-        if co_name in frame.f_globals:
-            obj = frame.f_globals[co_name]
-            if isinstance(obj, ModuleType) and (
-                obj.__name__.startswith("torch.") or obj is torch
-            ):
-                return True
-            # ... or a global import of numpy.*
-            if np and config.trace_numpy and (obj is np or is_numpy(obj)):
-                return True
-
-    seen_ids: dict[int, bool] = {}
-
-    def has_tensor(obj: object) -> bool:
-        """Recursively check if the obj has a tensor"""
-        obj_id = id(obj)
-        if obj_id in seen_ids:
-            return seen_ids[obj_id]
-        seen_ids[obj_id] = False
-
-        if isinstance(obj, (torch.Tensor, torch.nn.Module)) or (
-            istype(obj, type) and issubclass(obj, torch.nn.Module)
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif (
-            config.trace_numpy
-            and np
-            and (istype(obj, np.ndarray) or isinstance(obj, np.generic))
-        ):
-            seen_ids[obj_id] = True
-            return seen_ids[obj_id]
-        elif istype(obj, (list, tuple)):
-            seen_ids[obj_id] = any(has_tensor(v) for v in obj)
-            return seen_ids[obj_id]
-        elif istype(obj, dict):
-            # Some packages like pytest can be updated during runtime. So, make a
-            # copy of values to avoid issues like "RuntimeError: dictionary
-            # changed size during iteration"
-            values = list(obj.values())
-            seen_ids[obj_id] = any(has_tensor(v) for v in values)
-            return seen_ids[obj_id]
-        elif istype(obj, (str, int, float, type(None), bool)):
-            seen_ids[obj_id] = False
-            return seen_ids[obj_id]
-        elif is_namedtuple(obj) and hasattr(obj, "_fields"):
-            seen_ids[obj_id] = any(has_tensor(getattr(obj, v)) for v in obj._fields)
-            return seen_ids[obj_id]
-        else:
-            # if config.debug:
-            #     print(
-            #         f"Assuming that object of type {type(obj)} does not have a tensor"
-            #     )
-            return False
-
-    # Check if the passed arguments are of type Tensor
-    for value in frame.f_locals.values():
-        if has_tensor(value):
-            return True
-
-    return False
+    if caller is not None and (
+        caller.f_code is decorators._nonrecursive_disable_wrapper_code
+    ):
+        return ConvertFrameReturn(
+            apply_to_code=False,
+            skip_reason="tracing is non-recursively disabled for this frame",
+        )
+    return None
 
 
 def exception_handler(
@@ -486,88 +319,6 @@ def exception_handler(
 
 FRAME_COUNTER = 0
 FRAME_COMPILE_COUNTER: typing.Counter[int | FrameStateSizeEntry] = collections.Counter()
-
-
-def maybe_cprofile(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    if config.cprofile:
-        return cprofile_wrapper(func)
-    return func
-
-
-def cprofile_wrapper(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    @functools.wraps(func)
-    def profile_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        trace_id = CompileContext.current_trace_id()
-        if not trace_id:
-            raise AssertionError("Trace id is None")
-        profile_path = Path(
-            os.path.join(
-                tempfile.gettempdir(),
-                f"{func.__name__}_{str(trace_id).replace('/', '_')}.profile",
-            )
-        )
-        prof = cProfile.Profile()
-        try:
-            start_ts = time.time()
-            # runcall calls prof.enable() and prof.disable(), so do NOT call
-            # enable outside. This leads to issues like
-            # ValueError: Another profiling tool is already active
-            # pyrefly: ignore [bad-argument-type]
-            retval = prof.runcall(func, *args, **kwargs)
-            profile_latency = time.time() - start_ts
-        except ValueError:
-            log.exception("failed to enable cProfile")
-            profile_latency = 0
-            retval = func(*args, **kwargs)
-        log.warning(
-            "### Cprofile for %s trace id [%s] took %.3f seconds ###",
-            func.__name__,
-            trace_id,
-            profile_latency,
-        )
-        ps = pstats.Stats(prof)
-        try:
-            prof.dump_stats(profile_path)
-        except OSError:
-            log.exception("Cannot write to %s", profile_path)
-        log.warning("Raw profile at %s", profile_path)
-        svg_path = profile_path.with_suffix(".svg")
-        try:
-            with subprocess.Popen(
-                [
-                    "gprof2dot",
-                    "-f",
-                    "pstats",
-                    "--node-label=total-time-percentage",
-                    "--node-label=self-time-percentage",
-                    "--node-label=total-time",
-                    str(profile_path),
-                ],
-                stdout=subprocess.PIPE,
-            ) as gprof2dot_process:
-                subprocess.check_call(
-                    ["dot", "-Tsvg", "-o", str(svg_path)],
-                    stdin=gprof2dot_process.stdout,
-                )
-                log.warning("Generated SVG from profile at %s", svg_path)
-        except FileNotFoundError:
-            log.warning(
-                "Failed to generate SVG from profile -- dumping stats instead."
-                "Try installing gprof2dot and dot for a better visualization"
-            )
-            ps.sort_stats(pstats.SortKey.TIME).print_stats(20)
-            ps.sort_stats(pstats.SortKey.CUMULATIVE).print_stats(20)
-
-        if manifold_link := maybe_upload_prof_stats_to_manifold(
-            str(profile_path)
-        ):  # fb-only
-            torch._logging.trace_structured(
-                "link",
-                lambda: {"name": "cprofile_manifold_url", "url": manifold_link},
-            )
-        return retval
-
-    return profile_wrapper
 
 
 @dataclass
@@ -722,19 +473,10 @@ class ConvertFrameAssert:
         # detect if the previous frame (non-convert_frame) is a non-recursive disable wrapper
         prev_frame = sys._getframe()
         # pyrefly: ignore [bad-assignment]
-        while (
-            prev_frame
-            and "torch/_dynamo/convert_frame.py" in prev_frame.f_code.co_filename
-        ):
+        while prev_frame and prev_frame.f_code.co_filename == __file__:
             prev_frame = prev_frame.f_back  # type: ignore[assignment]
-        if (
-            prev_frame
-            and prev_frame.f_code is decorators._nonrecursive_disable_wrapper_code
-        ):
-            return ConvertFrameReturn(
-                apply_to_code=False,
-                skip_reason="tracing is non-recursively disabled for this frame",
-            )
+        if (disabled := nonrecursive_disable_skip(prev_frame)) is not None:
+            return disabled
 
         global initial_global_state
         # Save the previous initial_global_state to handle nested compilations
@@ -907,16 +649,16 @@ def trace_frame(
 ) -> DynamoTracerOutput:
     from torch.fx.experimental.validator import bisect, translation_validation_enabled
 
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
     if (
-        torch.cuda.is_available()
-        and hasattr(torch._C, "_cuda_isCurrentStreamCapturing")
-        and not isinstance(torch._C._cuda_isCurrentStreamCapturing, type)
-        and torch.cuda.is_current_stream_capturing()
+        accelerator is not None
+        and torch.accelerator.current_stream().is_capturing()
         and not _in_hop_compile()
     ):
+        device_type = accelerator.type.upper()
         raise exc.TorchRuntimeError(
-            "torch.compile cannot JIT compile during CUDA graph capture. "
-            "Execute warmup iterations outside of CUDA graph capture to trigger "
+            f"torch.compile cannot JIT compile during {device_type} graph capture. "
+            f"Execute warmup iterations outside of {device_type} graph capture to trigger "
             "compilation, then capture the graph after compilation has completed."
         )
 
@@ -945,7 +687,20 @@ def trace_frame(
     def run_tracer() -> None:
         try:
             tracer.output.mark_bytecode_tracing_start()
-            with tracing(tracer.output.tracing_context), tracer.set_current_tx():
+            # An fx annotation active when this frame starts (e.g. an annotated
+            # caller that graph-broke into this frame) applies to every node it
+            # traces. OutputGraph guards on it, so the graph is not reused under
+            # a different annotation.
+            preserve_ambient_annotation = (
+                torch.fx.traceback.preserve_node_meta()
+                if tracer.output.fx_annotation
+                else contextlib.nullcontext()
+            )
+            with (
+                tracing(tracer.output.tracing_context),
+                tracer.set_current_tx(),
+                preserve_ambient_annotation,
+            ):
                 tracer.run()
         except exc.UnspecializeRestartAnalysis:
             speculation_log.clear()  # type: ignore[has-type]
@@ -961,6 +716,10 @@ def trace_frame(
                 bisect(tracer.output.shape_env)
             raise
         finally:
+            # Normally a no-op: tracer.run() already stopped bytecode tracing. If
+            # something raised before that, this ends the bytecode_tracing span
+            # and restores the enclosing bytecode_tracing_timed timings.
+            tracer.output.compiler_trace_stack.close()
             tracer.output.call_cleanup_hooks()
             tracer.f_locals = {}
 
@@ -976,7 +735,7 @@ def trace_frame(
         code_options.update(output.code_options)
         propagate_inst_exn_table_entries(instructions)
         check_inst_exn_tab_entries_valid(instructions)
-        instructions[:] = remove_pointless_jumps(remove_dead_code(instructions))
+        instructions[:] = remove_dead_code(instructions)
     except Exception as e:
         e._torch_dynamo_tracer_output = DynamoTracerOutput(tracer, error=True)  # type: ignore[attr-defined]
         raise
@@ -1010,6 +769,44 @@ class DynamoOutput:
         output_graph = self.tracer_output.output_graph
         if output_graph is None:
             raise AssertionError("output_graph must not be None when building guards")
+        # Translation validation runs when guards are produced, which is after
+        # tracing, so a contradiction found here would otherwise be reported
+        # without the bisection that says which node introduced it. Same
+        # treatment as the tracing side.
+        #
+        # Only for a validation failure, and only when validation is on. The
+        # tracing side can afford to bisect on any exception; here it cannot.
+        # bisect replays the recorded events and produces guards again, which
+        # overwrites shape env state the original error still needs - an
+        # unrelated exception escaping this call, such as export's constraint
+        # violation, would come out having lost its suggested fixes. The config
+        # is read directly to keep validator, and so z3, off the common path.
+        from torch.fx.experimental import _config as fx_experimental_config
+
+        if not fx_experimental_config.translation_validation:
+            return self._build_guards(
+                code, output_graph, cache_entries, hooks, save, strict_error
+            )
+
+        from torch.fx.experimental.validator import bisect, ValidationException
+
+        try:
+            return self._build_guards(
+                code, output_graph, cache_entries, hooks, save, strict_error
+            )
+        except ValidationException:
+            bisect(output_graph.shape_env)
+            raise
+
+    def _build_guards(
+        self,
+        code: types.CodeType,
+        output_graph: Any,
+        cache_entries: list[CacheEntry] | None,
+        hooks: Hooks | None,
+        save: bool,
+        strict_error: bool,
+    ) -> CheckFunctionManager:
         return CheckFunctionManager(
             code,
             output_graph,
@@ -1022,8 +819,8 @@ class DynamoOutput:
 
     def graph_capture_output(
         self,
-        argdefs: tuple[Any, ...] | None = None,
-        kwdefaults: dict[str, Any] | None = None,
+        argdefs: tuple[object, ...] | None = None,
+        kwdefaults: dict[str, object] | None = None,
     ) -> GraphCaptureOutput:
         output_graph = self.tracer_output.output_graph
         if output_graph is None:
@@ -1063,7 +860,10 @@ class BackendInput:
     backend_id: str
     graph_module: torch.fx.GraphModule
     example_inputs: Any
-    fake_mode: torch._subclasses.fake_tensor.FakeTensorMode
+    fake_mode: (
+        torch._subclasses.fake_tensor.FakeTensorMode
+        | torch._subclasses.fake_tensor.CppFakeTensorMode
+    )
     tensor_to_context: WeakIdKeyDictionary
 
 
@@ -1072,10 +872,10 @@ class GraphRuntimeEnv:
     bytecode: types.CodeType
     pycode: list[list[str] | None]
     import_sources: dict[str, str]
-    used_globals: dict[str, Any]
+    used_globals: dict[str, object]
     closure: tuple[Any, ...] | None
-    argdefs: tuple[Any, ...] | None
-    kwdefaults: dict[str, Any] | None = None
+    argdefs: tuple[object, ...] | None
+    kwdefaults: dict[str, object] | None = None
     external_refs: set[str] = dataclasses.field(default_factory=set)
 
     def forward_callable(
@@ -1083,7 +883,7 @@ class GraphRuntimeEnv:
         backend_id: str,
         compiled_fn: Callable[..., Any],
         *,
-        extra_globals: dict[str, Any] | None = None,
+        extra_globals: dict[str, object] | None = None,
         use_python_codegen: bool = False,
     ) -> Callable[..., Any]:
         import_sources = {
@@ -1189,8 +989,8 @@ class GraphCaptureOutput:
     bytecode: CodeType
     pycode: list[list[str] | None]
     closure: tuple[Any, ...] | None
-    argdefs: tuple[Any, ...] | None
-    kwdefaults: dict[str, Any] | None
+    argdefs: tuple[object, ...] | None
+    kwdefaults: dict[str, object] | None
     f_globals: dict[str, Any]
 
     def build_guards(
@@ -1289,7 +1089,7 @@ class CaptureOutput:
         self,
         *,
         compiled_fn: Callable[..., Any] | None = None,
-        extra_globals: dict[str, Any] | None = None,
+        extra_globals: dict[str, object] | None = None,
         use_python_codegen: bool = False,
     ) -> Callable[..., Any]:
         runtime_env = self.graph_capture_output.get_runtime_env()
@@ -1447,8 +1247,8 @@ class FrameInfo:
     locals: dict[str, object]
     builtins: dict[str, object]
     closure: tuple[CellType]
-    argdefs: tuple[Any, ...] | None
-    kwdefaults: dict[str, Any] | None
+    argdefs: tuple[object, ...] | None
+    kwdefaults: dict[str, object] | None
 
 
 def _fullgraph_capture_frame(
@@ -1506,10 +1306,14 @@ def _fullgraph_capture_frame(
 
         raise e.with_traceback(None) from e.__cause__  # User compiler error
 
-    return CaptureOutput(
-        dynamo_output.graph_capture_output(frame.argdefs, frame.kwdefaults),
-        backend_input,
+    graph_capture_output = dynamo_output.graph_capture_output(
+        frame.argdefs, frame.kwdefaults
     )
+    # Callers run the captured graph without the pre-graph bytecode that fills
+    # the user object table, which compilation has just reset.
+    output_graph = not_none(dynamo_output.tracer_output.output_graph)
+    install_captured_registry(output_graph.user_objects)
+    return CaptureOutput(graph_capture_output, backend_input)
 
 
 # Called by eval_frame_cpp.cpp in order to raise an error if Dynamo attempts to compile_frame
@@ -1669,28 +1473,34 @@ def _compile(
     # in the case of normal and exception code paths
     convert_frame_box: ConvertFrameBox | None = None,
 ) -> ConvertFrameReturn:
+    from torch.compiler._no_compile import check_compilation_allowed
     from torch.fx.experimental.validator import (
         BisectValidationException,
         ValidationException,
     )
 
+    check_compilation_allowed("Dynamo graph compilation")
+
     # Only nonlocal defs here please!
     # Time spent compiling this frame before restarting or failing analysis
     dynamo_time_before_restart: float = 0.0
+    tracer_output_for_cleanup: DynamoTracerOutput | None = None
 
     @compile_time_strobelight_meta(phase_name="compile_inner")
     def compile_inner(
         code: CodeType, one_graph: bool, hooks: Hooks
     ) -> tuple[ConvertFrameReturn, DynamoTracerOutput | None]:
         with contextlib.ExitStack() as stack:
-            # Hold _is_compiling_flag True for the duration of compilation so
-            # torch.compiler.is_compiling() is observable in code that runs
-            # during the compile session but is not directly Dynamo-traced
-            # (wrapper-subclass __torch_dispatch__ invoked by AOTAutograd,
-            # make_fx invoked from a custom backend, etc.). Export sets the
-            # flag itself via _compiling_state_context, so skip there.
+            # Hold the current thread's is_compiling flag True for the
+            # duration of compilation so torch.compiler.is_compiling() is
+            # observable in code that runs during the compile session in this
+            # thread but is not directly Dynamo-traced (wrapper-subclass
+            # __torch_dispatch__ invoked by AOTAutograd, make_fx invoked from
+            # a custom backend, etc.). Export sets the flag itself via
+            # _compiling_state_context, so skip there.
             if not export:
                 stack.enter_context(torch.compiler._compile_session_context())
+            stack.enter_context(deferred_full_gc())
             stack.enter_context(
                 torch._dynamo.callback_handler.install_callbacks(
                     CallbackTrigger.DYNAMO, str(CompileContext.current_compile_id())
@@ -1716,7 +1526,7 @@ def _compile(
         one_graph: bool,
         hooks: Hooks,
     ) -> tuple[ConvertFrameReturn, DynamoTracerOutput]:
-        nonlocal dynamo_time_before_restart
+        nonlocal dynamo_time_before_restart, tracer_output_for_cleanup
         last_attempt_start_time = start_time = time.time()
 
         def log_bytecode(
@@ -1774,6 +1584,9 @@ def _compile(
                     package=package,
                 )
         except exc.SkipFrame as e:
+            if package is not None:
+                # Dynamo runs this frame eagerly from now on, so a load does too.
+                package.record_eager_fallback(code)
             if one_graph:
                 log.debug("No graph captured with export/fullgraph=True")
             if e._torch_dynamo_tracer_output is None:
@@ -1787,12 +1600,13 @@ def _compile(
                 e._torch_dynamo_tracer_output,
             )
 
+        tracer_output = dynamo_output.tracer_output
+        tracer_output_for_cleanup = tracer_output
         if distributed_state is not None and distributed_state.all_states is None:  # type: ignore[has-type]
             raise AssertionError(
                 "compiler collective wasn't run before compilation completed"
             )
         out_code = dynamo_output.bytecode
-        tracer_output = dynamo_output.tracer_output
         if dynamo_output.last_attempt_start_time is not None:
             last_attempt_start_time = dynamo_output.last_attempt_start_time
 
@@ -1895,6 +1709,8 @@ def _compile(
         # are extra graphs now.
 
         if output.export and output.is_empty_graph():
+            tracer_output._cleanup_output_graph()
+            tracer_output_for_cleanup = None
             return (
                 ConvertFrameReturn(skip_reason="export mode produced an empty graph"),
                 tracer_output,
@@ -1903,6 +1719,7 @@ def _compile(
         if output.guards is None:
             raise AssertionError("output.guards must not be None")
         CleanupManager.instance[out_code] = output.cleanups
+        tracer_output_for_cleanup = None
         nonlocal cache_entry
         # Temporarily restore the mode stack so guard expressions that
         # reference modes can evaluate.  DisableTorchFunction prevents
@@ -1917,16 +1734,21 @@ def _compile(
             check_fn = dynamo_output.build_guards(
                 code,
                 hooks=hooks,
-                save=package is not None,
+                save=output.package is not None,
                 cache_entries=cache_entries,
             )
 
-        if package is not None:
+        # bypass_package sets output.package to None when this compile cannot be
+        # packaged (the local `package` still holds the object). Skip the whole
+        # block in that case: a bypassed compile contributes none of its guards,
+        # inlined source, or device type to the package.
+        if output.package is not None:
             if check_fn.guards_state is None:
                 raise AssertionError("check_fn.guards_state must not be None")
-            package.add_guarded_code(check_fn.guards_state, out_code)
-            package.add_inlined_source(output.tracing_context.traced_code)
-            package.update_device_type(output.current_tracer.graph)
+            coor = output.compile_on_one_rank
+            output.package.add_guarded_code(check_fn.guards_state, out_code, coor)
+            output.package.add_inlined_source(output.tracing_context.traced_code)
+            output.package.update_device_type(output.current_tracer.graph)
 
         compile_id_str = str(compile_id) if compile_id is not None else "Unknown"
         annotation_str = "Torch-Compiled Region: " + compile_id_str
@@ -1949,7 +1771,9 @@ def _compile(
 
     metrics_context = get_metrics_context()
     package_code_context = (
-        package.code_context(code) if package is not None else contextlib.nullcontext()
+        package.code_context(code, globals)
+        if package is not None
+        else contextlib.nullcontext()
     )
     with (
         _use_lazy_graph_module(config.use_lazy_graph_module),
@@ -2079,7 +1903,7 @@ def _compile(
         # torch/_logging/_internal.py:1064 in trace_structured
         # torch/_dynamo/convert_frame.py:780 in <lambda>
         stack_trace = log_dynamo_start(code, skip)
-        start_time_ns = time.time_ns()
+        start_time_ns = time.perf_counter_ns()
         fail_type: str | None = None
         fail_reason: str | None = None
         exception_stack_trace: list[str] | None = None
@@ -2156,7 +1980,16 @@ def _compile(
             fail_user_frame_filename, fail_user_frame_lineno = exc.get_exc_message(
                 e, compile_id
             )
-            tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+            error_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+            tracer_output = tracer_output_for_cleanup or error_tracer_output
+            if tracer_output_for_cleanup is not None:
+                tracer_output_for_cleanup._cleanup_output_graph()
+            if (
+                error_tracer_output is not None
+                and error_tracer_output is not tracer_output_for_cleanup
+            ):
+                error_tracer_output._cleanup_output_graph()
+            tracer_output_for_cleanup = None
             if isinstance(
                 e,
                 (
@@ -2174,6 +2007,8 @@ def _compile(
                     ShortenTraceback,
                     PackageError,
                     ResumePrologueTracingError,
+                    CompileOnOneRankUnsupported,
+                    unittest.SkipTest,
                 ),
             ):
                 raise
@@ -2187,11 +2022,6 @@ def _compile(
             # If you commit a bug here, it will suppress writing to
             # dynamo_compile table, and we will not have telemetry.
             # Be extra careful when making changes here!
-
-            if torch._dynamo.config.run_gc_after_compile:
-                with dynamo_timed("gc", dynamo_compile_column_us="gc_time_us"):
-                    log.info("run_gc_after_compile: running gc")
-                    gc.collect(1)
 
             output = None
             if tracer_output:
@@ -2231,7 +2061,9 @@ def _compile(
                 compliant_custom_ops = set({})
                 restart_reasons = set()
                 # If compilation failed, the entire time is wasted
-                dynamo_time_before_restart = (time.time_ns() - start_time_ns) / 1e9
+                dynamo_time_before_restart = (
+                    time.perf_counter_ns() - start_time_ns
+                ) / 1e9
 
             metrics = {
                 "frame_key": frame_key,
@@ -2290,6 +2122,17 @@ def _compile(
                 tracer_output.output_graph.tracing_context.guards_context.dynamo_guards.clear()
 
             clear_compile_context_weakrefs(tracer_output, compiler_fn)
+
+            # Collect only after dropping this frame's references to the tracing state.
+            # Collected while still referenced, the OutputGraph / SideEffects cycle (which
+            # holds the frame's real inputs via local_scope and LazyCache.value) survives
+            # into the oldest generation, which gc.collect(1) never scans again, so it
+            # pins those tensors until a full collection.
+            if torch._dynamo.config.run_gc_after_compile:
+                tracer_output = output = output_graph = tracer = None
+                with dynamo_timed("gc", dynamo_compile_column_us="gc_time_us"):
+                    log.info("run_gc_after_compile: running gc")
+                    gc.collect(1)
 
 
 class ConvertFrame:
@@ -2353,6 +2196,15 @@ class ConvertFrame:
                 # as an observed exception - we don't expect that exception to be suppressed.
                 raise
 
+            from torch._precompile import PrecompileError
+
+            # no_compilation() violations must surface even under
+            # suppress_errors, including one Inductor raised inside a backend.
+            if isinstance(e, PrecompileError) or isinstance(
+                getattr(e, "inner_exception", None), PrecompileError
+            ):
+                raise
+
             # These two exception types are "soft" failure, in the sense that
             # we know this is due to something we didn't implement all the
             # way, scare the user less about it.  That being said, if you
@@ -2367,7 +2219,9 @@ class ConvertFrame:
             # need to make these exceptions not get wrapped
 
             # We intentionally don't want to suppress error here.
-            if isinstance(e, UncapturedHigherOrderOpError):
+            if isinstance(
+                e, (UncapturedHigherOrderOpError, CompileOnOneRankUnsupported)
+            ):
                 raise
 
             soft_fail = isinstance(e, (Unsupported, UserError))
@@ -2388,9 +2242,7 @@ class ConvertFrame:
                 if hasattr(e, "compile_id") and hasattr(e, "real_stack"):
                     with compile_context(CompileContext(e.compile_id)):  # type: ignore[attr-defined]
                         user_stack = e.real_stack
-                        user_stack_formatted = "".join(
-                            traceback.format_list(user_stack)
-                        )
+                        user_stack_formatted = format_user_stack(user_stack)
                         frame_info = exc.format_frame_info(code)
                         user_stack_trace = (
                             "Graph break: torch.compile cannot properly resume from this graph break, which results in a skip.\n"
@@ -2415,6 +2267,19 @@ class ConvertFrame:
             if not config.suppress_errors and not soft_fail:
                 raise
 
+            package = self._inner_convert._package
+            if (
+                package is not None
+                and isinstance(e, (Unsupported, UserError))
+                and e.frame_exec_strategy is None
+                and e.apply_to_code
+            ):
+                # Dynamo gave up on the frame and skips it from now on, so a load
+                # runs it eagerly too. A recompile limit hit sets RUN_ONLY instead
+                # and stays a coverage gap. These are exactly the soft failures
+                # Dynamo skips the frame for whatever suppress_errors says.
+                package.record_eager_fallback(code)
+
             # Suppress the error.  NB: It's very important to do the
             # suppression logging HERE, where the actual suppression
             # happens. Previously it was somewhere else and so it was
@@ -2428,14 +2293,15 @@ class ConvertFrame:
             else:
                 log.warning(error_msg, exc_info=True)
 
-            # Check if the exception has a specific frame execution strategy
-            if (
-                isinstance(e, exc.TorchDynamoException)
-                and e.frame_exec_strategy is not None
+            # Check if the exception overrides the default frame execution behavior.
+            if isinstance(e, exc.TorchDynamoException) and (
+                e.frame_exec_strategy is not None or not e.apply_to_code
             ):
                 return ConvertFrameReturn(
-                    frame_exec_strategy=e.frame_exec_strategy,
-                    skip_reason="compilation failed with a custom frame execution strategy",
+                    frame_exec_strategy=e.frame_exec_strategy
+                    or FrameExecStrategy(FrameAction.SKIP, FrameAction.DEFAULT),
+                    apply_to_code=e.apply_to_code,
+                    skip_reason="compilation failed with exception-directed frame execution",
                 )
 
         return ConvertFrameReturn(
@@ -2494,8 +2360,6 @@ def replay(filename: str) -> None:
 
 
 def first_real_inst_idx(code: CodeType) -> int:
-    if sys.version_info < (3, 11):
-        return 0
     for inst in dis.get_instructions(code):
         if inst.opname == "RESUME":
             return inst.offset // 2
@@ -2570,6 +2434,7 @@ class CatchErrorsWrapper:
                 and not getattr(self._torchdynamo_orig_backend, "_export", False)
             )
         ):
+            apply_to_code = True
             if has_started_execution:
                 skip_reason = "frame has already started executing"
             elif is_skipfile:
@@ -2581,12 +2446,20 @@ class CatchErrorsWrapper:
                     "non-infra torch dispatch mode present, this is not"
                     " supported today in torch.compile"
                 )
-            return self._handle_skip(ConvertFrameReturn(skip_reason=skip_reason), frame)
+                apply_to_code = False
+            return self._handle_skip(
+                ConvertFrameReturn(
+                    apply_to_code=apply_to_code, skip_reason=skip_reason
+                ),
+                frame,
+            )
 
         if (
             frame.f_code.co_filename == "<string>" and frame.f_code.co_name == "__new__"
         ) or (
-            frame.f_code.co_filename.endswith("collections/__init__.py")
+            normalize_path_separator(frame.f_code.co_filename).endswith(
+                "collections/__init__.py"
+            )
             and frame.f_code.co_name == "_make"
         ):
             return self._handle_skip(

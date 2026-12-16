@@ -10,6 +10,8 @@ import torch
 import torch._prims_common as utils
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
+from torch._functorch.vmap import unwrap_batched, wrap_batched
+from torch._guards import detect_fake_mode
 from torch._higher_order_ops.auto_functionalize import (
     can_auto_functionalize,
     do_auto_functionalize_v2,
@@ -20,7 +22,12 @@ from torch._higher_order_ops.partitioner import (
     HopPartitionedGraph,
 )
 from torch._higher_order_ops.utils import (
+    _batch_dims_as_last_for_scan,
+    _fake_mode_handler,
     _maybe_compile_and_run_fn,
+    _maybe_run_with_interpreter,
+    _move_batch_dims_to_last_for_scan,
+    _VmapCombineFnWrapper,
     check_meta_consistency,
     fill_none_with_masks,
     filter_with_masks,
@@ -36,17 +43,35 @@ from torch._higher_order_ops.utils import (
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_clear_fake_constant,
+    maybe_set_real_tensor,
+)
 from torch.fx.experimental.proxy_tensor import (
+    _unwrap_functorch,
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
     track_tensor_tree,
 )
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 
 logger: logging.Logger = logging.getLogger(__name__)
 aten = torch._ops.ops.aten
+
+
+def _node_storage(node: torch.fx.Node) -> StorageWeakRef | None:
+    """Storage of the tensor a node holds in ``meta['val']``, if any.
+
+    Shared by the forward and backward alias checks so they cannot drift apart.
+    """
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor) and val.layout == torch.strided:
+        return StorageWeakRef(val._typed_storage())
+    return None
 
 
 def wrap_combine_fn_flat(
@@ -108,6 +133,31 @@ def call_operator(operator, *args):
     return pytree.tree_leaves(operator(*args))
 
 
+def _build_empty_output_for_length_zero(
+    combine_fn: Callable, init: pytree.PyTree
+) -> pytree.PyTree:
+    """Probe combine_fn(init, None) to learn the output structure for length==0."""
+    leaves = pytree.tree_leaves(init)
+    fake_mode = detect_fake_mode(leaves) or FakeTensorMode()
+    with fake_mode:
+        fake_init = pytree.tree_map(
+            lambda t: fake_mode.from_tensor(t)
+            if isinstance(t, torch.Tensor) and not is_fake_tensor(t)
+            else t,
+            init,
+        )
+        _, sample_y = combine_fn(fake_init, None)
+
+    def _empty_or_passthrough(l):
+        if isinstance(l, torch.Tensor):
+            return torch.empty([0] + list(l.shape), dtype=l.dtype, device=l.device)
+        if l is not None:
+            raise AssertionError(f"Expected leaf to be a Tensor or None, got {type(l)}")
+        return l
+
+    return pytree.tree_map(_empty_or_passthrough, sample_y)
+
+
 def scan(
     combine_fn: Callable[
         [pytree.PyTree, pytree.PyTree], tuple[pytree.PyTree, pytree.PyTree]
@@ -117,6 +167,7 @@ def scan(
     *,
     dim: int = 0,
     reverse: bool = False,
+    length: int | None = None,
 ) -> tuple[pytree.PyTree, pytree.PyTree]:
     r"""
     Performs an inclusive scan with a combine function.
@@ -140,11 +191,20 @@ def scan(
             May be ``None`` (or a pytree containing ``None`` leaves) to indicate no recurrent
             state.  The ``init`` is expected to have the same pytree structure as the first
             output element (i.e. carry) of ``combine_fn``.
-        xs (torch.Tensor or pytree with tensor leaves): The input tensor, or nested pytree of tensors.
+        xs (torch.Tensor or pytree with tensor leaves or None): The input tensor, or nested pytree of tensors.
+            May be ``None`` when ``length`` is provided, in which case ``combine_fn`` receives ``None`` as ``x``
+            each step (counter-loop mode).
 
-    Kwargs:
+    Keyword Args:
         dim (int): the dimension to scan over, default 0.
         reverse (bool): A boolean stating if the scan should be reversed with respect to ``dim``, default ``False``.
+        length (int or None): Optional number of scan iterations, default ``None``.
+            When ``xs`` has tensor leaves, ``length`` is optional; if given it must equal
+            ``xs.shape[dim]`` and serves only as a consistency check (no constraint when
+            ``length`` is ``None``). When ``xs`` has no leaves (``None`` or empty pytree),
+            ``length`` drives the number of iterations and ``combine_fn`` receives
+            ``x=None`` each step. ``length=0`` with no xs tensors is supported in
+            eager mode only; it is not supported under ``torch.compile``.
 
     Returns:
         final_carry (torch.Tensor or pytree with tensor leaves, or None),
@@ -154,10 +214,14 @@ def scan(
             each tensor leaf is a stacked output along first dim, where each slice is the output
             of a scan iteration.  ``None`` leaves in the body's output pytree are passed through
             as ``None`` in the stacked output (i.e. nothing is stacked for them).
+            If the scan dimension has size 0, ``final_carry`` equals ``init`` unchanged and each output leaf has
+            size 0 along ``dim``. The gradient of ``final_carry`` with respect to ``init`` is the identity
+            (not zero), since the body is never called and the carry passes through untouched.
 
     Restrictions:
-        - The combine_fn shouldn't have any aliasing between input-input, input-output, and output-output. E.g. return a view
+        - The combine_fn shouldn't have any aliasing between input-output and output-output. E.g. return a view
             or the same tensor as input is not supported. As a workaround, can clone the output to avoid aliasing.
+            Inputs may share storage (e.g. views of one tensor), as long as none of them is mutated.
 
         - The combine_fn shouldn't mutate any inputs. We'll remove the mutation restriction for inference soon. Please file an issue
             if you input mutation support for training is needed.
@@ -181,15 +245,41 @@ def scan(
     """
     # The reason we flatten init and xs before calling into dynamo is that
     # we want to create a consistent input ordering for combine_fn
-    # and we also want to the input ordering matches the output ordering.
+    # and we also want the input ordering to match the output ordering.
     leaves_init, spec_init = pytree.tree_flatten(init)
     leaves_xs_orig, spec_xs = pytree.tree_flatten(xs)
 
-    # Shortcut if no xs is provided
-    if len(leaves_xs_orig) == 0:
+    # Determine whether xs carries any tensor data.
+    xs_has_tensors = any(isinstance(l, torch.Tensor) for l in leaves_xs_orig)
+
+    # short-cuts
+    if length is not None:
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            raise RuntimeError(
+                f"scan() length must be a non-negative integer, got {length!r}"
+            )
+
+        if not xs_has_tensors:
+            if length == 0:
+                if torch.compiler.is_dynamo_compiling():
+                    # TODO: Resolve this in a follow-up PR
+                    raise RuntimeError(
+                        "scan() with length=0 and no xs tensors is not supported under torch.compile"
+                    )
+                return init, _build_empty_output_for_length_zero(combine_fn, init)
+
+            # No real xs: fabricate a length-N dummy purely as an iteration counter.
+            # the wrapped combine_fn below discards each slice and passes x=None to the body.
+            leaves_xs_orig = [torch.zeros(length, dtype=torch.int64)]
+            spec_xs = pytree.tree_structure(None)
+            _user_combine_fn = combine_fn
+
+            def combine_fn(carry, _ignored):  # noqa: E306
+                return _user_combine_fn(carry, None)
+    elif not xs_has_tensors:
         return init, []
 
-    def _validate_input(cfn, lxs, linit, d, r):
+    def _validate_input(cfn, lxs, linit, d, r, l):
         # Basic arguments check
         if not callable(cfn):
             raise RuntimeError(f"Combine_fn must be a callable, but got {cfn}")
@@ -197,6 +287,12 @@ def scan(
             raise RuntimeError("Dim must be an int, but got " + str(type(d)))
         if not isinstance(r, bool):
             raise RuntimeError("Reverse must be a bool, but got " + str(type(r)))
+
+        if l is not None and xs_has_tensors and lxs[0].shape[d] != l:
+            raise RuntimeError(
+                f"scan() length={l} does not match xs size along dim={d}: "
+                f"{lxs[0].shape[d]}"
+            )
 
         # Checks for init: leaves must be Tensors or None.
         for x in linit:
@@ -210,18 +306,14 @@ def scan(
             if not isinstance(x, torch.Tensor):
                 raise RuntimeError(f"All xs leaves must be a Tensor but got {x}")
         if any(x.ndim <= d for x in lxs):
-            raise RuntimeError(
-                "All xs leaves must at least have 'dim' number of dimensions and scan dimension > 0"
-            )
-        if any(x.shape[d] == 0 for x in lxs):
-            raise RuntimeError(
-                "All xs leaves must at least have 'dim' number of dimensions and scan dimension > 0"
-            )
+            raise RuntimeError("All xs leaves must have at least 'dim + 1' dimensions")
+        if any(x.shape[d] != lxs[0].shape[d] for x in lxs[1:]):
+            raise RuntimeError("All xs leaves must have the same scan dimension size")
 
     ndim = leaves_xs_orig[0].ndim
     dim = utils.canonicalize_dim(ndim, dim)
 
-    _validate_input(combine_fn, leaves_xs_orig, leaves_init, dim, reverse)
+    _validate_input(combine_fn, leaves_xs_orig, leaves_init, dim, reverse, length)
 
     # Move scan dim to 0 and always perform scan on dim 0
     leaves_xs = []
@@ -392,6 +484,8 @@ def generic_scan(operator, init, xs, dim=0, additional_inputs=()):
         num_elems = xs[0].shape[dim]
         num_init_leaves = len(init)
 
+        proto_xs = [first_slice_copy(x, dim) for x in xs]
+
         # Process element 0 to infer output shapes for pre-allocation
         # AND produce the first real result in a single call.  The previous
         # approach used first_slice_copy() for shape inference and then
@@ -402,7 +496,7 @@ def generic_scan(operator, init, xs, dim=0, additional_inputs=()):
             call_operator(
                 operator,
                 *carry,
-                *[elem.select(dim, 0) for elem in xs],
+                *proto_xs,
                 *additional_inputs,
             ),
             num_init_leaves,
@@ -427,6 +521,12 @@ def generic_scan(operator, init, xs, dim=0, additional_inputs=()):
         idxs = [
             torch.ones_like(e, dtype=torch.int64).unsqueeze(0) for e in out_0_masked
         ]
+
+        if num_elems == 0:
+            outs_expanded = [
+                outs.pop(0) if out_m else None for out_m in out_tensor_mask
+            ]
+            return (*init, *outs_expanded)
 
         def store_out_in_outs(out, ind):
             # Store the intermediate out in the outs matrix
@@ -462,6 +562,20 @@ def generic_scan(operator, init, xs, dim=0, additional_inputs=()):
     return scans
 
 
+def _scan_output_value(node: Any, value: Any) -> Any:
+    # Inside vmap, meta["val"] holds a plain fake tensor, while the output
+    # of scan must keep the functorch wrapper that the combine function returned.
+    # Otherwise meta["val"] is the value to use. Either way, the output holds no
+    # constant or real tensor from the one step that tracing ran.
+    if isinstance(value, torch.Tensor) and _unwrap_functorch(value) is not value:
+        value = value.detach()
+        inner = _unwrap_functorch(value)
+        maybe_clear_fake_constant(inner)
+        maybe_set_real_tensor(inner, None)
+        return value
+    return node.meta["val"] if node is not None else None
+
+
 def trace_scan(
     proxy_mode,
     func_overload,
@@ -480,7 +594,16 @@ def trace_scan(
             clone_input(x) if isinstance(x, torch.Tensor) else x
             for x in additional_inputs
         ]
-        combine_graph = reenter_make_fx(combine_fn)(
+        # Inside vmap, meta["val"] holds no functorch wrapper, so
+        # _scan_output_value reads the values the combine function returns.
+        combine_outs: list[Any] = []
+        run_combine = _maybe_run_with_interpreter(combine_fn)
+
+        def combine_and_keep_outs(*args):
+            combine_outs.append(run_combine(*args))
+            return combine_outs[-1]
+
+        combine_graph = reenter_make_fx(combine_and_keep_outs)(
             *sample_inits, *sample_inputs, *sample_additional_inputs
         )
 
@@ -497,20 +620,21 @@ def trace_scan(
 
     if outputs is None:
         raise AssertionError("no output node found in combine_graph")
+    if len(combine_outs) != 1:
+        raise AssertionError(
+            "expected the combine function to be traced once, but it ran "
+            f"{len(combine_outs)} times"
+        )
 
     carry, output = _extract_carry_and_out(outputs, len(init))
     init_fake_tensors: list[torch.Tensor | torch.SymInt | int] = [
-        i.clone() if isinstance(i, torch.Tensor) else i for i in init
+        i.clone() for i in init
     ]
     carry_fake_tensors: list[torch.Tensor | torch.SymInt | int] = [
         c.meta["val"] for c in carry
     ]
     check_meta_consistency(
-        init_fake_tensors,
-        carry_fake_tensors,
-        "init",
-        "carry",
-        include_contiguity=False,
+        init_fake_tensors, carry_fake_tensors, "init", "carry", include_contiguity=False
     )
 
     _, combine_graph_name = unique_graph_id(proxy_mode, prefix="scan_combine_graph")
@@ -530,11 +654,23 @@ def trace_scan(
     with disable_proxy_modes_tracing():
         scan_length = xs[0].shape[0]
         fake_carry, fake_outputs = _extract_carry_and_out(
-            [o.meta["val"] if o is not None else None for o in outputs], len(init)
+            [
+                _scan_output_value(o, v)
+                for o, v in zip(outputs, combine_outs[0], strict=True)
+            ],
+            len(init),
         )
+        for t in fake_outputs:
+            if not isinstance(t, torch.Tensor) and t is not None:
+                raise AssertionError(
+                    f"Expected leaf to be a Tensor or None, got {type(t)}"
+                )
         out = (
             *fake_carry,
-            *(stack_y(t, scan_length) if t is not None else None for t in fake_outputs),
+            *(
+                stack_y(t, scan_length) if isinstance(t, torch.Tensor) else t
+                for t in fake_outputs
+            ),
         )
 
     return track_tensor_tree(out, out_proxy, constant=None, tracer=proxy_mode.tracer)
@@ -598,9 +734,12 @@ class ScanForwardIntermediatesHandlingPolicy(enum.Enum):
     These intermediates fall into 4 categories and we want to have different policies for handling them by
     modifying the graph:
 
-    CLONE: we clone the intermediate when it is a carried input (i.e. init). In this case, this carry will be
-        replaced with new values at each forward step so we need to clone the carry as part of return (i.e. ys)
-        so as to remove the aliasing and that each step's intermediate will be stacked together and saved in backward.
+    CLONE: we clone the intermediate. This happens when the intermediate is a carried input (i.e. init): this
+        carry will be replaced with new values at each forward step so we need to clone the carry as part of
+        return (i.e. ys) so as to remove the aliasing and that each step's intermediate will be stacked together
+        and saved in backward. It also happens when the intermediate is a forward output or shares storage with
+        one, e.g. tanh saves its output for backward and that output is also the scan carry: the saved
+        intermediate must not alias the forward output.
 
     REMOVE_XS: we remove the intermediate from output when it is part of xs. Since xs is read-only, in this case,
         we can directly save them for backward to use.
@@ -671,8 +810,6 @@ class ScanAutogradImpl:
         dynamo. Clone bw_gm outputs that are direct placeholders or whose
         ``meta['val']`` shares storage with any placeholder.
         """
-        from torch.multiprocessing.reductions import StorageWeakRef
-
         bw_gm = self.hop_partitioned_graph.bw_gm
         bw_output_node = next(iter(bw_gm.graph.find_nodes(op="output")))
         if len(bw_output_node.args) != 1:
@@ -681,19 +818,17 @@ class ScanAutogradImpl:
             )
         bw_outputs = bw_output_node.args[0]
 
-        ph_storages: set = set()
-        for ph in bw_gm.graph.find_nodes(op="placeholder"):
-            val = ph.meta.get("val", None) if hasattr(ph, "meta") else None
-            if isinstance(val, torch.Tensor):
-                ph_storages.add(StorageWeakRef(val._typed_storage()))
+        ph_storages = {
+            storage
+            for ph in bw_gm.graph.find_nodes(op="placeholder")
+            if (storage := _node_storage(ph)) is not None
+        }
 
         def _aliases_placeholder(node: torch.fx.Node) -> bool:
             if node.op == "placeholder":
                 return True
-            val = node.meta.get("val", None) if hasattr(node, "meta") else None
-            if isinstance(val, torch.Tensor):
-                return StorageWeakRef(val._typed_storage()) in ph_storages
-            return False
+            storage = _node_storage(node)
+            return storage is not None and storage in ph_storages
 
         new_bw_outputs = []
         rewrote = False
@@ -735,6 +870,12 @@ class ScanAutogradImpl:
             set(additional_inputs_phs),
         )
 
+        # A saved intermediate must not alias any forward output, no matter
+        # whether it is the exact output node or a view of one.
+        fw_output_storages = {
+            storage for out in fw_outputs if (storage := _node_storage(out)) is not None
+        }
+
         if len(self.forward_intermediates_handling_policies) != 0:
             raise AssertionError(
                 "forward_intermediates_handling_policies should be empty"
@@ -762,9 +903,22 @@ class ScanAutogradImpl:
                 )
                 intermediate_idx_to_ph_idx[i] = ph_idx[out]
             else:
-                self.forward_intermediates_handling_policies.append(
-                    ScanForwardIntermediatesHandlingPolicy.KEEP
-                )
+                storage = _node_storage(out)
+                if storage is not None and storage in fw_output_storages:
+                    # The intermediate is a forward output or shares storage
+                    # with one (e.g. the carry is the output of tanh, which
+                    # saves it for backward, or a ys value is also needed by
+                    # the backward).  scan_op requires its outputs and saved
+                    # intermediates to be alias free, so save a copy.  This
+                    # copies the data twice when out is a ys value, but
+                    # correctness needs the clone.
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.CLONE
+                    )
+                else:
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.KEEP
+                    )
 
         new_output_node = []
         real_graph_inputs = (
@@ -908,7 +1062,8 @@ class ScanAutogradImpl:
 
             grad_fw_outputs = (*grad_carry, *grad_y)
 
-            flat_out = self.hop_partitioned_graph.bw_gm(
+            # Interpret bw_gm so the nodes traced from it keep their meta.
+            flat_out = _maybe_run_with_interpreter(self.hop_partitioned_graph.bw_gm)(
                 *fw_intermediates,
                 *grad_fw_outputs,
             )
@@ -936,7 +1091,7 @@ class ScanAutogradImpl:
             )
             return flat_grads
 
-        single_step_bw_xs = pytree.tree_map(lambda t: t[0], bw_xs)
+        single_step_bw_xs = pytree.tree_map(first_slice_copy, bw_xs)
         bw_single_step_gm = materialize_as_graph(
             bw_single_step_wrapper,
             tuple(
@@ -979,9 +1134,7 @@ def scan_autograd(combine_fn, init, xs, additional_inputs, mutated_arg_indices="
         flipped = [
             t
             for t in init
-            if isinstance(t, torch.Tensor)
-            and (t.dtype.is_floating_point or t.dtype.is_complex)
-            and not t.requires_grad
+            if (t.dtype.is_floating_point or t.dtype.is_complex) and not t.requires_grad
         ]
         try:
             for t in flipped:
@@ -989,7 +1142,7 @@ def scan_autograd(combine_fn, init, xs, additional_inputs, mutated_arg_indices="
             hop_partitioned_graph: HopPartitionedGraph = (
                 HopGraphMinCutPartitioner.create_partitioned_graph(
                     combine_fn,
-                    (*init, *[x[0] for x in xs], *additional_inputs),
+                    (*init, *[first_slice_copy(x) for x in xs], *additional_inputs),
                     always_recompute_complex_exprs=True,
                 )
             )
@@ -1037,11 +1190,22 @@ def scan_fake_tensor_mode(
             ),
             len(init),
         )
+        for t in outputs:
+            if not isinstance(t, torch.Tensor) and t is not None:
+                raise AssertionError(
+                    f"Expected leaf to be a Tensor or None, got {type(t)}"
+                )
         out = (
             *carry,
-            *(stack_y(t, scan_length) if t is not None else None for t in outputs),
+            *(
+                stack_y(t, scan_length) if isinstance(t, torch.Tensor) else t
+                for t in outputs
+            ),
         )
         return out
+
+
+scan_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(scan_fake_tensor_mode))
 
 
 @scan_op.py_functionalize_impl
@@ -1062,6 +1226,8 @@ def scan_functionalize(
             additional_inputs,
             mutated_arg_indices=mutated_arg_indices,
         )
+        # mutated_arg_indices is only set by Dynamo, which rejects mutating an
+        # input that aliases another input, so auto_functionalize never sees one.
         if can_auto_functionalize(hop_instance):
             return do_auto_functionalize_v2(
                 ctx.mode,
@@ -1080,7 +1246,11 @@ def scan_functionalize(
         functional_combine_fn = ctx.functionalize(
             _maybe_run_with_interpreter(combine_fn)
         )
-        sample_unwrapped_xs_sliced = [first_slice_copy(inp) for inp in unwrapped_xs]
+        sample_unwrapped_xs_sliced = (
+            [first_slice_copy(inp) for inp in unwrapped_xs]
+            if len(unwrapped_xs) > 0
+            else [None]
+        )
         sample_inputs = list(
             itertools.chain(
                 unwrapped_init,
@@ -1089,7 +1259,13 @@ def scan_functionalize(
             )
         )
         pre_dispatch = hasattr(ctx, "mode") and ctx.mode.pre_dispatch
-        _check_alias_and_mutation(combine_fn, sample_inputs, "scan", pre_dispatch)
+        _check_alias_and_mutation(
+            combine_fn,
+            sample_inputs,
+            "scan",
+            pre_dispatch,
+            allow_input_input_aliasing=True,
+        )
         ret = scan_op(
             functional_combine_fn,
             unwrapped_init,
@@ -1104,53 +1280,23 @@ def scan_functionalize(
 def scan_batch_rule(
     interpreter, combine_fn, init, xs, additional_inputs, mutated_arg_indices=""
 ):
-    from torch._functorch.vmap import restore_vmap, unwrap_batched, wrap_batched
-
     unbatched_args, in_dims = unwrap_batched(
         (init, xs, additional_inputs), interpreter.level()
     )
     # move to last dim to not interfere with scan's batching
-    unbatched_init, unbatched_xs, unbatched_additional_inputs = pytree.tree_map(
-        lambda x, bdim: x.movedim(bdim, -1) if bdim is not None else x,
-        unbatched_args,
-        in_dims,
+    unbatched_init, unbatched_xs, unbatched_additional_inputs = (
+        _move_batch_dims_to_last_for_scan(unbatched_args, in_dims)
     )
-    after_move_dims = tuple(
-        pytree.tree_flatten(
-            pytree.tree_map(lambda x: -1 if x is not None else None, in_dims)
-        )[0]
-    )
+    after_move_dims = _batch_dims_as_last_for_scan(in_dims)
 
     with interpreter.lower():
-        out_dims = None
-
-        def wrapper(*args):
-            nonlocal out_dims
-            outputs, per_slice_out_dims = restore_vmap(
-                combine_fn,
-                after_move_dims,
-                interpreter.batch_size(),
-                interpreter.randomness(),
-            )(*args)
-            # Note: outputs are not batched, we just move the batch dim to the end
-            # this is to avoid it interfering with scan's batching
-            outputs = tuple(
-                pytree.tree_map(
-                    lambda out, out_bdim: out.movedim(out_bdim, -1)
-                    if out_bdim is not None
-                    else out,
-                    outputs,
-                    per_slice_out_dims,
-                )
-            )
-            out_dims = tuple(
-                pytree.tree_map(
-                    lambda out_bdim: -1 if out_bdim is not None else None,
-                    per_slice_out_dims,
-                )
-            )
-            return outputs
-
+        wrapper = _VmapCombineFnWrapper(
+            combine_fn,
+            after_move_dims,
+            interpreter.batch_size(),
+            interpreter.randomness(),
+            op_name="scan",
+        )
         op_kwargs = {}
         if mutated_arg_indices:
             op_kwargs["mutated_arg_indices"] = mutated_arg_indices
@@ -1162,73 +1308,81 @@ def scan_batch_rule(
             **op_kwargs,
         )
 
-    if out_dims is None:
+    if wrapper.out_dims is None:
         raise AssertionError("out_dims must not be None after scan_op")
-    batched_out = wrap_batched(unwrapped_out, out_dims, interpreter.level())
+    # wrap_batched matches bdims against the output container; normalize to a
+    # tuple to align with the tuple out_dims (as in associative_scan_batch_rule).
+    batched_out = wrap_batched(
+        tuple(unwrapped_out), wrapper.out_dims, interpreter.level()
+    )
     return batched_out
 
 
 # dense implementation for scan. Used for testing only.
-def _fake_scan(combine_fn, init, xs=None, dim=0, reverse=False):
+def _fake_scan(combine_fn, init, xs=None, dim=0, reverse=False, length=None):
     carry_leaves, carry_spec = pytree.tree_flatten(init)
     inp_leaves, inp_spec = pytree.tree_flatten(xs)
-    if xs is None or len(inp_leaves) == 0:
+    xs_has_tensors = any(isinstance(l, torch.Tensor) for l in inp_leaves)
+
+    if length is not None and not xs_has_tensors:
+        if length == 0:
+            return init, _build_empty_output_for_length_zero(combine_fn, init)
+
+        _user_combine_fn = combine_fn
+
+        def combine_fn(carry, _ignored):
+            return _user_combine_fn(carry, None)
+
+        # Dummy length-N iteration counter; the wrapped combine_fn passes x=None.
+        inp_leaves = [torch.zeros(length, dtype=torch.int64)]
+        inp_spec = pytree.tree_structure(None)
+        xs_has_tensors = True
+
+    if not xs_has_tensors:
         return init, []
-
-    init_tensor_mask = get_tensor_mask(carry_leaves)
-    carry_tensors = filter_with_masks(carry_leaves, init_tensor_mask)
-
+    result_flat = []
+    carry = carry_leaves
     op = reversed if reverse else lambda x: x
 
-    y_tensor_mask = None
-    y_spec = None
-    result_flat = []
+    _, dummy_out = combine_fn(
+        pytree.tree_unflatten(carry, carry_spec),
+        pytree.tree_unflatten(
+            [first_slice_copy(elem, dim) for elem in inp_leaves],
+            inp_spec,
+        ),
+    )
+    dummy_out_leaves, dummy_out_spec = pytree.tree_flatten(dummy_out)
+
     for ind in op(range(inp_leaves[0].size(dim))):
-        x_slice = [elem.select(dim, ind) for elem in inp_leaves]
+        xs = [elem.select(dim, ind) for elem in inp_leaves]
 
-        carry_pytree, y = combine_fn(
-            pytree.tree_unflatten(
-                fill_none_with_masks(carry_tensors, init_tensor_mask), carry_spec
-            ),
-            pytree.tree_unflatten(x_slice, inp_spec),
+        carry, y = combine_fn(
+            pytree.tree_unflatten(carry, carry_spec),
+            pytree.tree_unflatten(xs, inp_spec),
         )
-        carry_all = pytree.tree_leaves(carry_pytree)
-        new_carry_mask = get_tensor_mask(carry_all)
-        if new_carry_mask != init_tensor_mask:
-            raise RuntimeError(
-                f"combine_fn returned a carry whose None/Tensor structure differs from init. "
-                f"Expected mask {init_tensor_mask} but got {new_carry_mask} at step {ind}."
+        carry, _ = pytree.tree_flatten(carry)
+        y, _ = pytree.tree_flatten(y)
+        result_flat.append(y)
+
+    results: list[torch.Tensor | None] = []
+    for leaf_idx, leaf in enumerate(dummy_out_leaves):
+        if isinstance(leaf, torch.Tensor):
+            if len(result_flat) == 0:
+                stacked = torch.empty(
+                    [0] + list(leaf.shape), dtype=leaf.dtype, device=leaf.device
+                )
+            else:
+                stacked = torch.stack([e[leaf_idx] for e in op(result_flat)])
+            results.append(
+                torch.movedim(stacked, 0, dim) if dim < stacked.ndim else stacked
             )
-        carry_tensors = filter_with_masks(carry_all, init_tensor_mask)
-
-        y_leaves, cur_y_spec = pytree.tree_flatten(y)
-        cur_y_mask = get_tensor_mask(y_leaves)
-        if y_tensor_mask is None:
-            y_tensor_mask = cur_y_mask
-            y_spec = cur_y_spec
-        elif y_tensor_mask != cur_y_mask:
-            raise RuntimeError(
-                f"combine_fn returned a y whose None/Tensor structure changed between iterations. "
-                f"Expected mask {y_tensor_mask} but got {cur_y_mask} at step {ind}."
-            )
-        result_flat.append(filter_with_masks(y_leaves, cur_y_mask))
-
-    if y_tensor_mask is None or y_spec is None:
-        raise AssertionError("y structure was not captured; the scan loop was empty")
-
-    stacked_tensors = [
-        torch.movedim(t, 0, dim) if dim < t.ndim else t
-        for t in (
-            torch.stack([step[i] for step in op(result_flat)])
-            for i in range(len(result_flat[0]))
-        )
-    ]
-
+        else:
+            if leaf is not None:
+                raise AssertionError(
+                    f"Expected leaf to be a Tensor or None, got {type(leaf)}"
+                )
+            results.append(leaf)
     return (
-        pytree.tree_unflatten(
-            fill_none_with_masks(carry_tensors, init_tensor_mask), carry_spec
-        ),
-        pytree.tree_unflatten(
-            fill_none_with_masks(stacked_tensors, y_tensor_mask), y_spec
-        ),
+        pytree.tree_unflatten(carry, carry_spec),
+        pytree.tree_unflatten(results, dummy_out_spec),
     )

@@ -6,6 +6,7 @@
 #include <c10/core/Device.h>
 #include <c10/core/DispatchKeySet.h>
 #include <c10/core/TensorImpl.h>
+#include <c10/core/impl/PyObjectSlot.h>
 #include <c10/macros/Export.h>
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/python_stub.h>
@@ -77,6 +78,15 @@ struct C10_API GeneratorImpl : public c10::intrusive_ptr_target {
   virtual void graphsafe_set_state(
       const c10::intrusive_ptr<c10::GeneratorImpl>& new_state);
   virtual c10::intrusive_ptr<c10::GeneratorImpl> graphsafe_get_state() const;
+  // Reserves `increment` Philox outputs and writes 1-element int64 tensors
+  // (seed, offset, intragraph_offset); the values a kernel launched now should
+  // consume are (seed, offset + intragraph_offset), with the uint64 seed and
+  // offset reinterpreted as int64. Only supported by Philox-based generators.
+  virtual void philox_state(
+      uint64_t increment,
+      at::Tensor& seed,
+      at::Tensor& offset,
+      at::Tensor& intragraph_offset);
   Device device() const;
 
   // See Note [Acquire lock when using random generators]
@@ -86,18 +96,27 @@ struct C10_API GeneratorImpl : public c10::intrusive_ptr_target {
     return key_set_;
   }
 
-  inline void set_pyobj(PyObject* pyobj) noexcept {
-    pyobj_ = pyobj;
+  // Borrowed pointer to this generator's Python object, or nullptr.
+  inline PyObject* pyobj() const noexcept {
+    return pyobj_slot_.load_pyobj();
   }
 
-  inline PyObject* pyobj() const noexcept {
-    return pyobj_;
+  impl::PyObjectSlot* pyobj_slot() {
+    return &pyobj_slot_;
   }
+
+  const impl::PyObjectSlot* pyobj_slot() const {
+    return &pyobj_slot_;
+  }
+
+  void incref_pyobject() const noexcept final;
+  void decref_pyobject() const noexcept final;
+  bool try_incref_pyobject() const noexcept final;
 
  protected:
   Device device_;
   DispatchKeySet key_set_;
-  PyObject* pyobj_ = nullptr;
+  impl::PyObjectSlot pyobj_slot_;
 
   virtual GeneratorImpl* clone_impl() const = 0;
 };
@@ -105,6 +124,15 @@ struct C10_API GeneratorImpl : public c10::intrusive_ptr_target {
 namespace detail {
 
 C10_API uint64_t getNonDeterministicRandom(bool is_cuda = false);
+
+// Enable Python-wrapper preservation for GeneratorImpl and its derived types.
+template <class T>
+struct TargetTraits<
+    T,
+    std::enable_if_t<
+        std::is_base_of_v<c10::GeneratorImpl, std::remove_cv_t<T>>>> {
+  static constexpr bool can_have_pyobject = true;
+};
 
 } // namespace detail
 

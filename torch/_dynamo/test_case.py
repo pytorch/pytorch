@@ -23,14 +23,20 @@ import torch
 import torch.testing
 from torch._dynamo import polyfills
 from torch._logging._internal import trace_log
+from torch.amp.autocast_mode import (
+    _autocast_state_specs,
+    _restore_autocast_state,
+    _snapshot_autocast_state,
+)
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
+    HardwareClassification,
     IS_WINDOWS,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
     TestCase as TorchTestCase,
 )
 
-from . import config, reset, utils
+from . import config, utils
 
 
 log = logging.getLogger(__name__)
@@ -69,7 +75,9 @@ class TestCase(TorchTestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls._exit_stack.close()
+        # absent when MRO resolves setUpClass elsewhere (e.g. to a device base)
+        if "_exit_stack" in cls.__dict__:
+            cls._exit_stack.close()
         super().tearDownClass()
 
     @classmethod
@@ -87,29 +95,49 @@ class TestCase(TorchTestCase):
 
     def setUp(self) -> None:
         self._prior_is_grad_enabled = torch.is_grad_enabled()
-        self._prior_nested_graph_breaks = config.nested_graph_breaks
-        config.nested_graph_breaks = True
+        self._prior_autocast_state = _snapshot_autocast_state()
         super().setUp()
-        reset()
         utils.counters.clear()
         self.handler = logging.NullHandler()
         trace_log.addHandler(self.handler)
+
+    def _restore_prior_autocast_state(self) -> None:
+        current_autocast_state = _snapshot_autocast_state()
+        if current_autocast_state != self._prior_autocast_state:
+            specs = _autocast_state_specs()
+            mismatches = [
+                f"  {label}: was {prior!r}, became {current!r}"
+                for (label, _, _), prior, current in zip(
+                    specs, self._prior_autocast_state, current_autocast_state
+                )
+                if prior != current
+            ]
+            log.warning(
+                "Running test %s changed autocast state:\n%s",
+                self.id(),
+                "\n".join(mismatches),
+            )
+            _restore_autocast_state(self._prior_autocast_state)
+
+    def _restore_prior_test_state(self) -> None:
+        if self._prior_is_grad_enabled is not torch.is_grad_enabled():
+            log.warning("Running test %s changed grad mode", self.id())
+            torch.set_grad_enabled(self._prior_is_grad_enabled)
+        self._restore_prior_autocast_state()
 
     def tearDown(self) -> None:
         trace_log.removeHandler(self.handler)
         for k, v in utils.counters.items():
             log.debug("%s %s", k, v.most_common())
-        reset()
         utils.counters.clear()
         torch._C._autograd._saved_tensors_hooks_enable()
-        super().tearDown()
-        if self._prior_is_grad_enabled is not torch.is_grad_enabled():
-            log.warning("Running test changed grad mode")
-            torch.set_grad_enabled(self._prior_is_grad_enabled)
-        config.nested_graph_breaks = self._prior_nested_graph_breaks
+        try:
+            super().tearDown()
+        finally:
+            self._restore_prior_test_state()
 
     def before_cuda_memory_leak_check(self) -> None:
-        reset()
+        super().before_cuda_memory_leak_check()
         utils.counters.clear()
 
     def assertEqual(self, x: Any, y: Any, *args: Any, **kwargs: Any) -> None:  # type: ignore[override]
@@ -143,6 +171,7 @@ class CPythonTestCase(TestCase):
     tracing through unittest methods.
     """
 
+    hw_classification = HardwareClassification.GENERIC
     _stack: contextlib.ExitStack
     dynamo_strict_nopython = True
 
@@ -168,8 +197,8 @@ class CPythonTestCase(TestCase):
     assertRegex = unittest.TestCase.assertRegex
     assertNotRegex = unittest.TestCase.assertNotRegex
     assertCountEqual = unittest.TestCase.assertCountEqual
-    assertMultiLineEqual = polyfills.assert_multi_line_equal
-    assertSequenceEqual = polyfills.assert_sequence_equal
+    assertMultiLineEqual = unittest.TestCase.assertMultiLineEqual
+    assertSequenceEqual = unittest.TestCase.assertSequenceEqual
     assertListEqual = unittest.TestCase.assertListEqual
     assertTupleEqual = unittest.TestCase.assertTupleEqual
     assertSetEqual = unittest.TestCase.assertSetEqual
@@ -213,7 +242,8 @@ class CPythonTestCase(TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls._stack.close()
+        if "_stack" in cls.__dict__:
+            cls._stack.close()
         super().tearDownClass()
 
     @classmethod

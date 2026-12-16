@@ -10,6 +10,7 @@
 #include <ATen/native/cpu/utils.h>
 #include <cmath>
 #include <c10/util/Unroll.h>
+#include <c10/util/bit_cast.h>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -476,7 +477,7 @@ inline void tinygemm_kernel(
     int BLOCK_K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, ScaleAndZeros, C, lda, ldb, ldc, K, BLOCK_K);
 }
-#endif
+#else
 
 template<int BLOCK_N>
 inline float convert_int4_to_float(const uint8_t* b, int n) {
@@ -550,6 +551,7 @@ inline void tinygemm_kernel(
     }
   }
 }
+#endif // !defined(C10_MOBILE) && defined(__aarch64__)
 
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
@@ -810,16 +812,12 @@ static void ref_dyn_quant_matmul_4bit_channelwise_kernel_bf16(
   // Cast bfloat16 to float32 inline
   auto cast_bf16_to_f32 = [](uint16_t bf16_val) {
     uint32_t tmp = static_cast<uint32_t>(bf16_val) << 16;
-    float f;
-    std::memcpy(&f, &tmp, sizeof(f));
-    return f;
+    return c10::bit_cast<float>(tmp);
   };
 
   // Cast float32 to bfloat16 inline
   auto cast_f32_to_bf16 = [](float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, sizeof(bits));
-    return static_cast<uint16_t>(bits >> 16);
+    return static_cast<uint16_t>(c10::bit_cast<uint32_t>(f) >> 16);
   };
 
   // Quantization pack lambda (channelwise QA8DX)

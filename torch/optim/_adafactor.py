@@ -1,12 +1,13 @@
 # mypy: allow-untyped-decorators
 # mypy: allow-untyped-defs
-from typing import cast, TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch import Tensor
 
 from .optimizer import (
     _disable_dynamo_if_unsupported,
+    _functional_api_doc,
     _get_scalar_dtype,
     _maximize_doc,
     _params_doc,
@@ -235,10 +236,12 @@ Adafactor.__doc__ = (
         beta2_decay (float, optional): the decay rate of beta2. beta2 standardly refers
             to the coefficient used for computing the running average of the gradient
             squared. (default: -0.8)
-        eps (Tuple[float, float], optional): epsilon1 is the term added to the denominator
-            of the update calculation to improve numerical stability. This use of epsilon1
-            deviates from the algorithm written in the paper! See note below for more details.
-            epsilon2 is the term used to avoid having too small a weight update when applying
+        eps (Tuple[Optional[float], float], optional): epsilon1 is the term added
+            to the denominator of the update calculation to improve numerical
+            stability. This use of epsilon1 deviates from the algorithm written in
+            the paper! See note below for more details. If epsilon1 is None, it is
+            ``torch.finfo(param.dtype).eps`` for each parameter. epsilon2 is the
+            term used to avoid having too small a weight update when applying
             parameter scaling. (default: (None, 1e-3))
         d (float, optional): the clipping threshold, used to avoid larger-than-desired
             updates.
@@ -369,8 +372,7 @@ def _single_tensor_adafactor(
         row_var = row_vars[i]
         col_var = col_vars[i]
         variance = variances[i]
-        if eps1 is None:
-            eps1 = torch.finfo(param.dtype).eps
+        eps1_i = torch.finfo(param.dtype).eps if eps1 is None else eps1
 
         # update step
         step_t += 1
@@ -391,16 +393,20 @@ def _single_tensor_adafactor(
                 )
             # same as (g * g).mean(dim=-1) w/o materializing an intermediate size g
             row_mean = (
-                torch.norm(grad, dim=-1, keepdim=True).square_().div_(grad.size(-1))
+                torch.linalg.vector_norm(grad, dim=-1, keepdim=True)
+                .square_()
+                .div_(grad.size(-1))
             )
             row_var.lerp_(row_mean, one_minus_beta2_t)
             # same as (g * g).mean(dim=-2) w/o materializing an intermediate size g
             col_mean = (
-                torch.norm(grad, dim=-2, keepdim=True).square_().div_(grad.size(-2))
+                torch.linalg.vector_norm(grad, dim=-2, keepdim=True)
+                .square_()
+                .div_(grad.size(-2))
             )
             col_var.lerp_(col_mean, one_minus_beta2_t)
             var_estimate = row_var @ col_var
-            var_estimate.div_(row_var.mean(dim=-2, keepdim=True).clamp_(min=eps1))
+            var_estimate.div_(row_var.mean(dim=-2, keepdim=True).clamp_(min=eps1_i))
         else:
             if variance is None:
                 raise AssertionError("variance should be defined when grad is a vector")
@@ -410,10 +416,10 @@ def _single_tensor_adafactor(
             var_estimate = variance.clone()
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        update = var_estimate.clamp_(min=eps1 * eps1).rsqrt_()
+        update = var_estimate.clamp_(min=eps1_i * eps1_i).rsqrt_()
         update.mul_(grad)
         denom = max(1.0, update.norm(2).item() / ((update.numel() ** 0.5) * d))
-        param.add_(update, alpha=-alpha / denom)
+        param.add_(update, alpha=-alpha / denom)  # type: ignore[arg-type]
 
 
 def _group_tensors_by_device_dtype_and_is_multidim(
@@ -498,12 +504,19 @@ def _multi_tensor_adafactor(
         device_params = cast(list[Tensor], device_params_)
         device_grads = cast(list[Tensor], device_grads_)
         device_state_steps = cast(list[Tensor], device_state_steps_)
-        if eps1 is None:
-            eps_dtype = dtype if dtype is not None else device_params[0].dtype
-            eps1 = torch.finfo(eps_dtype).eps
-
-        if TYPE_CHECKING:
-            assert device_state_steps[0] is not None
+        # When dtype grouping is deferred, resolve the default epsilon per tensor.
+        clamp_eps1: float | list[float]
+        clamp_eps1_sq: float | list[float]
+        if eps1 is not None:
+            clamp_eps1 = eps1
+            clamp_eps1_sq = eps1 * eps1
+        elif dtype is None:
+            clamp_eps1 = [torch.finfo(p.dtype).eps for p in device_params]
+            clamp_eps1_sq = [e * e for e in clamp_eps1]
+        else:
+            dtype_eps1 = torch.finfo(dtype).eps
+            clamp_eps1 = dtype_eps1
+            clamp_eps1_sq = dtype_eps1 * dtype_eps1
 
         if maximize:
             device_grads = torch._foreach_neg(device_grads)  # type: ignore[assignment]
@@ -545,7 +558,8 @@ def _multi_tensor_adafactor(
                 )
             # same as (g * g).mean(dim=-1) w/o materializing an intermediate size g
             row_means = [
-                torch.norm(grad, dim=-1, keepdim=True) for grad in device_grads
+                torch.linalg.vector_norm(grad, dim=-1, keepdim=True)
+                for grad in device_grads
             ]
             torch._foreach_mul_(row_means, row_means)
             torch._foreach_div_(row_means, [grad.size(-1) for grad in device_grads])
@@ -554,7 +568,8 @@ def _multi_tensor_adafactor(
 
             # same as (g * g).mean(dim=-2) w/o materializing an intermediate size g
             col_means = [
-                torch.norm(grad, dim=-2, keepdim=True) for grad in device_grads
+                torch.linalg.vector_norm(grad, dim=-2, keepdim=True)
+                for grad in device_grads
             ]
             torch._foreach_mul_(col_means, col_means)
             torch._foreach_div_(col_means, [grad.size(-2) for grad in device_grads])
@@ -570,7 +585,7 @@ def _multi_tensor_adafactor(
             row_var_means = [
                 row_var.mean(dim=-2, keepdim=True) for row_var in device_row_vars
             ]
-            torch._foreach_clamp_min_(row_var_means, eps1)
+            torch._foreach_clamp_min_(row_var_means, clamp_eps1)
             torch._foreach_div_(var_estimates, row_var_means)
             del row_var_means
         else:
@@ -586,7 +601,7 @@ def _multi_tensor_adafactor(
             var_estimates = [v.clone() for v in device_variances]
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        torch._foreach_clamp_min_(var_estimates, eps1 * eps1)
+        torch._foreach_clamp_min_(var_estimates, clamp_eps1_sq)
         torch._foreach_rsqrt_(var_estimates)
         torch._foreach_mul_(var_estimates, device_grads)
         updates = var_estimates
@@ -595,7 +610,7 @@ def _multi_tensor_adafactor(
             -a / (max(1.0, update.norm(2).item() / ((update.numel() ** 0.5) * d)))
             for a, update in zip(alphas, updates, strict=True)
         ]
-        torch._foreach_mul_(updates, alphas)
+        torch._foreach_mul_(updates, alphas)  # type: ignore[arg-type]
         torch._foreach_add_(device_params, updates)
 
 
@@ -622,10 +637,6 @@ def adafactor(
     eps2: float,
     maximize: bool,
 ) -> None:
-    r"""Functional API that performs Adafactor algorithm computation.
-
-    See :class:`~torch.optim.Adafactor` for details.
-    """
     if not torch.compiler.is_compiling() and not all(
         isinstance(t, torch.Tensor) for t in state_steps
     ):
@@ -656,3 +667,6 @@ def adafactor(
         found_inf=found_inf,
         has_complex=has_complex,
     )
+
+
+adafactor.__doc__ = _functional_api_doc.format(optimizer="Adafactor")

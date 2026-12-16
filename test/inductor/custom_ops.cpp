@@ -1,5 +1,7 @@
 #include <torch/csrc/api/include/torch/types.h>  // @manual=fbcode//caffe2:libtorch
 
+#include <ATen/core/dispatch/Dispatcher.h> // @manual
+
 #include <torch/csrc/inductor/aoti_torch/c/shim.h> // @manual
 #include <torch/csrc/inductor/aoti_torch/utils.h> // @manual
 
@@ -374,12 +376,74 @@ void fn_out_variant_without_return_meta(
     Tensor& out) {
 }
 
+Tensor fn_with_scalar_list_impl(const Tensor& x, at::ArrayRef<at::Scalar> scalars) {
+  double total = 0;
+  for (const auto& scalar : scalars) {
+    total += scalar.toDouble();
+  }
+  return x + total;
+}
+
+Tensor fn_with_scalar_list_meta(const Tensor& x, at::ArrayRef<at::Scalar> /*scalars*/) {
+  return at::empty_like(x);
+}
+
+Tensor fn_with_optional_scalar_list_impl(
+    const Tensor& x,
+    const c10::List<std::optional<at::Scalar>>& scalars) {
+  double total = 0;
+  for (const std::optional<at::Scalar> scalar : scalars) {
+    total += scalar.value_or(0).toDouble();
+  }
+  return x + total;
+}
+
+Tensor fn_with_optional_scalar_list_meta(
+    const Tensor& x,
+    const c10::List<std::optional<at::Scalar>>& /*scalars*/) {
+  return at::empty_like(x);
+}
+
 Tensor fn_square_impl(const Tensor& tensor) {
   return tensor * tensor;
 }
 
 Tensor fn_square_meta(const Tensor& tensor) {
   return at::empty_like(tensor);
+}
+
+Tensor forward_maybe_weighted_impl(
+    const Tensor& x,
+    const Tensor& weight,
+    c10::SymInt /*n*/) {
+  // weight is undefined in the "unweighted" case, mirroring fbgemm TBE's
+  // indice_weights.  Boxed dispatch must hand us an undefined tensor here, not
+  // None.
+  if (weight.defined()) {
+    return x + weight;
+  }
+  return x.clone();
+}
+
+Tensor forward_maybe_weighted_meta(
+    const Tensor& x,
+    const Tensor& /*weight*/,
+    c10::SymInt /*n*/) {
+  return at::empty_like(x);
+}
+
+Tensor maybe_weighted_impl(
+    const Tensor& x,
+    const std::optional<Tensor>& weight,
+    c10::SymInt n) {
+  // Mirror fbgemm's autograd wrapper: materialize an undefined tensor from the
+  // absent optional via value_or(Tensor()), then dispatch the inner op so it
+  // (and its undefined non-optional Tensor arg) lands in the traced graph.
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("aoti_custom_ops::forward_maybe_weighted", "")
+          .typed<Tensor(const Tensor&, const Tensor&, c10::SymInt)>();
+  return op.call(x, weight.value_or(at::Tensor()), n);
 }
 } // namespace at
 
@@ -466,6 +530,10 @@ TORCH_LIBRARY(aoti_custom_ops, m) {
 
   m.def("fn_out_variant_without_return(Tensor x, Tensor(a!) out) -> ()");
   m.def("fn_square(Tensor x) -> Tensor");
+  m.def("fn_with_scalar_list(Tensor x, Scalar[] scalars) -> Tensor");
+  m.def("fn_with_optional_scalar_list(Tensor x, Scalar?[] scalars) -> Tensor");
+  m.def("forward_maybe_weighted(Tensor x, Tensor weight, SymInt n) -> Tensor");
+  m.def("maybe_weighted(Tensor x, Tensor? weight, SymInt n) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(aoti_custom_ops, CompositeExplicitAutograd, m) {
@@ -482,6 +550,13 @@ TORCH_LIBRARY_IMPL(aoti_custom_ops, CompositeExplicitAutograd, m) {
   m.impl("fn_with_input_mutation", at::fn_with_input_mutation_impl);
   m.impl("fn_out_variant_without_return", at::fn_out_variant_without_return_impl);
   m.impl("fn_square", at::fn_square_impl);
+  m.impl("fn_with_scalar_list", at::fn_with_scalar_list_impl);
+  m.impl("fn_with_optional_scalar_list", at::fn_with_optional_scalar_list_impl);
+  m.impl("forward_maybe_weighted", at::forward_maybe_weighted_impl);
+}
+
+TORCH_LIBRARY_IMPL(aoti_custom_ops, CompositeImplicitAutograd, m) {
+  m.impl("maybe_weighted", at::maybe_weighted_impl);
 }
 
 TORCH_LIBRARY_IMPL(aoti_custom_ops, Meta, m) {
@@ -497,4 +572,7 @@ TORCH_LIBRARY_IMPL(aoti_custom_ops, Meta, m) {
   m.impl("fn_with_input_mutation", at::fn_with_input_mutation_meta);
   m.impl("fn_out_variant_without_return", at::fn_out_variant_without_return_meta);
   m.impl("fn_square", at::fn_square_meta);
+  m.impl("fn_with_scalar_list", at::fn_with_scalar_list_meta);
+  m.impl("fn_with_optional_scalar_list", at::fn_with_optional_scalar_list_meta);
+  m.impl("forward_maybe_weighted", at::forward_maybe_weighted_meta);
 }

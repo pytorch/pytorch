@@ -334,21 +334,13 @@ class Vectorized<c10::complex<double>> {
     return _mm256_cmp_pd(values, other.values, _CMP_NEQ_UQ);
   }
   Vectorized<c10::complex<double>> operator<(
-      const Vectorized<c10::complex<double>>& /*unused*/) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator<=(
-      const Vectorized<c10::complex<double>>& /*unused*/) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator>(
-      const Vectorized<c10::complex<double>>& /*unused*/) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
   Vectorized<c10::complex<double>> operator>=(
-      const Vectorized<c10::complex<double>>& /*unused*/) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+      const Vectorized<c10::complex<double>>&) const = delete;
 
   Vectorized<c10::complex<double>> eq(
       const Vectorized<c10::complex<double>>& other) const;

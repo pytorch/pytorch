@@ -14,7 +14,7 @@ import pstats
 import shutil
 import tempfile
 import traceback
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, IO
 from unittest.mock import patch
 
@@ -33,9 +33,11 @@ from torch.fx.passes.shape_prop import _extract_tensor_metadata, TensorMetadata
 from torch.fx.passes.tools_common import legalize_graph
 from torch.types import FileLike
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._pytree import tree_map
+from torch.utils._pytree import tree_leaves, tree_map
 
 from . import config, ir
+from .freezing_utils import is_frozen_param
+from .fx_passes.graph_view import _clean_stack_name, _get_module_stack
 from .ir import ExternKernel
 from .scheduler import (
     BaseSchedulerNode,
@@ -355,18 +357,74 @@ _inductor_triton_kernel_to_post_grad_node_info: dict[str, list[str]] = {}
 _pre_grad_graph_id: int | None = None
 _inductor_pre_grad_node_stack_trace: dict[str, str] = {}
 _inductor_kernel_stack_trace: dict[str, list[str]] = {}
+_inductor_kernel_module_fqn: dict[str, list[str]] = {}
+_inductor_kernel_weight_fqn: dict[str, list[str]] = {}
 _kernel_information_jsons: dict[str, dict[str, Any]] = {}
 _inductor_kernel_provenance_debug_handle: int = 0
+
+
+@dataclasses.dataclass
+class _KernelExternInfo:
+    is_extern: bool = False
+    semantic_key: str | None = None
+    shapes: dict[str, Any] | None = None
+
+
+_inductor_kernel_extern_info: dict[str, _KernelExternInfo] = {}
 
 
 def get_kernel_information_jsons() -> dict[str, dict[str, Any]]:
     return _kernel_information_jsons
 
 
+def innermost_module_fqn(node: fx.Node) -> str | None:
+    """FQN of the innermost module owning `node`; None for the compiled module."""
+    stack = _get_module_stack(node)
+    if not stack:
+        return None
+    return _clean_stack_name(stack[-1][0]) or None
+
+
+def owning_module_fqns(origins: Iterable[fx.Node]) -> OrderedSet[str]:
+    """FQNs of the modules owning `origins`, in first-seen order."""
+    return OrderedSet(fqn for fqn in map(innermost_module_fqn, origins) if fqn)
+
+
+def read_weight_fqns(buffer_names: Iterable[str]) -> OrderedSet[str]:
+    """FQNs of the parameters and buffers among `buffer_names`; empty outside AOTI."""
+    graph = V.graph
+    fqns: OrderedSet[str] = OrderedSet()
+    for name in buffer_names:
+        fqn = graph.allocated_constant_name.get(name)
+        # Lifted constants are buffers of the unlifted module; AOTI's
+        # ConstantType also tells them apart by name.
+        if fqn is None or fqn.startswith("_tensor_constant"):
+            continue
+        if name in graph.folded_constants:
+            continue
+        for get_state in (graph.orig_gm.get_parameter, graph.orig_gm.get_buffer):
+            try:
+                tensor = get_state(fqn)
+            except AttributeError:
+                continue
+            if not is_frozen_param(tensor):
+                fqns.add(fqn)
+            break
+    return fqns
+
+
 def alias_kernel_provenance(original_kernel_name: str, alias_kernel_name: str) -> None:
     """Expose existing kernel provenance under an additional generated name."""
     if original_kernel_name in _inductor_kernel_stack_trace:
         _inductor_kernel_stack_trace[alias_kernel_name] = _inductor_kernel_stack_trace[
+            original_kernel_name
+        ]
+    if original_kernel_name in _inductor_kernel_module_fqn:
+        _inductor_kernel_module_fqn[alias_kernel_name] = _inductor_kernel_module_fqn[
+            original_kernel_name
+        ]
+    if original_kernel_name in _inductor_kernel_weight_fqn:
+        _inductor_kernel_weight_fqn[alias_kernel_name] = _inductor_kernel_weight_fqn[
             original_kernel_name
         ]
     if original_kernel_name in _inductor_triton_kernel_to_post_grad_node_info:
@@ -389,7 +447,10 @@ def reset_provenance_globals() -> Iterator[None]:
     global _inductor_triton_kernel_to_post_grad_node_info
     global _inductor_pre_grad_node_stack_trace
     global _inductor_kernel_stack_trace
+    global _inductor_kernel_module_fqn
+    global _inductor_kernel_weight_fqn
     global _inductor_kernel_provenance_debug_handle
+    global _inductor_kernel_extern_info
 
     # Store original values
     original_pre_grad_graph_id = _pre_grad_graph_id
@@ -401,9 +462,12 @@ def reset_provenance_globals() -> Iterator[None]:
         _inductor_pre_grad_node_stack_trace.copy()
     )
     original_inductor_kernel_stack_trace = _inductor_kernel_stack_trace.copy()
+    original_inductor_kernel_module_fqn = _inductor_kernel_module_fqn.copy()
+    original_inductor_kernel_weight_fqn = _inductor_kernel_weight_fqn.copy()
     original_inductor_kernel_provenance_debug_handle = (
         _inductor_kernel_provenance_debug_handle
     )
+    original_inductor_kernel_extern_info = dict(_inductor_kernel_extern_info)
 
     # Reset to default values
     _pre_grad_graph_id = -1
@@ -411,10 +475,13 @@ def reset_provenance_globals() -> Iterator[None]:
     _inductor_triton_kernel_to_post_grad_node_info = {}
     _inductor_pre_grad_node_stack_trace = {}
     _inductor_kernel_stack_trace = {}
+    _inductor_kernel_module_fqn = {}
+    _inductor_kernel_weight_fqn = {}
     # Kernel timeline information is populated from compile_fx_inner while this
     # context is active.  It must outlive the reset scope so the profiler can
     # consume it during export_chrome_trace, which then clears it.
     _inductor_kernel_provenance_debug_handle = 0
+    _inductor_kernel_extern_info = {}
 
     try:
         yield
@@ -426,12 +493,15 @@ def reset_provenance_globals() -> Iterator[None]:
             original_triton_kernel_to_post_grad_node_info
         )
         _inductor_kernel_stack_trace = original_inductor_kernel_stack_trace
+        _inductor_kernel_module_fqn = original_inductor_kernel_module_fqn
+        _inductor_kernel_weight_fqn = original_inductor_kernel_weight_fqn
         _inductor_pre_grad_node_stack_trace = (
             original_inductor_pre_grad_node_stack_trace
         )
         _inductor_kernel_provenance_debug_handle = (
             original_inductor_kernel_provenance_debug_handle
         )
+        _inductor_kernel_extern_info = original_inductor_kernel_extern_info
 
 
 class DebugContext:
@@ -611,6 +681,8 @@ class DebugFormatter:
         self,
         gm: torch.fx.GraphModule,
         inputs: list[torch.Tensor],
+        *,
+        is_inference: bool = False,
     ) -> None:
         with self.fopen("fx_graph_runnable.py") as fd:
             save_dir = None
@@ -632,6 +704,7 @@ class DebugFormatter:
                     "inductor",
                     save_dir=save_dir,
                     stable_hash=stable_hash,
+                    is_inference=is_inference,
                 )
 
         with self.fopen("fx_graph_readable.py") as fd:
@@ -826,7 +899,7 @@ def log_runtime_and_tensor_meta(node_runtimes: Sequence[tuple[Any, float]]) -> N
         def to_list(x: Sequence[Any] | None) -> list[Any]:
             return list(to_optimization_hints(x)) if x is not None else []
 
-        def dtype_to_str(dtype: Any) -> str | None:
+        def dtype_to_str(dtype: torch.dtype | None) -> str | None:
             if dtype is None:
                 return None
             s = str(dtype)
@@ -946,7 +1019,9 @@ def create_mapping_pre_post_grad_nodes(
     }
 
     if not isinstance(post_to_pre_grad_nodes_json, dict):
-        log.error("Provenance tacking error: post_to_pre_grad_nodes_json is not a dict")
+        log.error(
+            "Provenance tracking error: post_to_pre_grad_nodes_json is not a dict"
+        )
         return empty_return
 
     if not isinstance(pre_grad_graph_id, int):
@@ -962,12 +1037,12 @@ def create_mapping_pre_post_grad_nodes(
         def check_format(node: dict[str, Any]) -> bool:
             if not isinstance(node, dict):
                 log.error(
-                    "Provenance tacking error: node provenance in post_to_pre_grad_nodes_json is not a dict"
+                    "Provenance tracking error: node provenance in post_to_pre_grad_nodes_json is not a dict"
                 )
                 return False
             if "graph_id" not in node or "name" not in node or "from_node" not in node:
                 log.error(
-                    "Provenance tacking error: node provenance in post_to_pre_grad_nodes_json has wrong format"
+                    "Provenance tracking error: node provenance in post_to_pre_grad_nodes_json has wrong format"
                 )
                 return False
             return True
@@ -975,7 +1050,7 @@ def create_mapping_pre_post_grad_nodes(
         for outer_key, node_array in post_to_pre_grad_nodes_json.items():
             if not isinstance(node_array, list):
                 log.error(
-                    "Provenance tacking error: post_to_pre_grad_nodes_json value is not a list"
+                    "Provenance tracking error: post_to_pre_grad_nodes_json value is not a list"
                 )
                 return empty_return
             for node in node_array:
@@ -1043,7 +1118,7 @@ def create_node_mapping_kernel_to_post_grad(
 
     if not isinstance(triton_kernel_to_post_grad_json, dict):
         log.error(
-            "Provenance tacking error: triton_kernel_to_post_grad_json is not a dict"
+            "Provenance tracking error: triton_kernel_to_post_grad_json is not a dict"
         )
         return empty_return
 
@@ -1053,7 +1128,7 @@ def create_node_mapping_kernel_to_post_grad(
         for outer_key, node_array in triton_kernel_to_post_grad_json.items():
             if not isinstance(node_array, list):
                 log.error(
-                    "Provenance tacking error: triton_kernel_to_post_grad_json value is not a list"
+                    "Provenance tracking error: triton_kernel_to_post_grad_json value is not a list"
                 )
                 return empty_return
             for curr_node in node_array:
@@ -1126,12 +1201,37 @@ def dump_inductor_provenance_info() -> dict[str, Any]:
         return {}
 
 
-def create_kernel_information_json() -> dict[str, dict[str, list[str]]]:
-    """Create kernel information JSON"""
+def _serialize_provenance_shape(size: Sequence[Any]) -> list[int | str]:
+    shape: list[int | str] = []
+    for dim in size:
+        if ir._is_static(dim):
+            shape.append(int(dim))
+        else:
+            shape.append(str(dim))
+    return shape
+
+
+def _get_tensor_metadata(node: ir.IRNode) -> tuple[list[int | str], str] | None:
+    if not node.has_tensor_output():
+        return None
+
+    size = node.maybe_get_size()
+    dtype = node.maybe_get_dtype()
+    if size is None or dtype is None:
+        return None
+
+    return _serialize_provenance_shape(size), str(dtype)
+
+
+def create_kernel_information_json() -> dict[str, dict[str, Any]]:
+    """Create kernel information JSON with extended metadata for cross-hardware comparison."""
     try:
         global _inductor_post_to_pre_grad_nodes
         global _inductor_kernel_stack_trace
+        global _inductor_kernel_module_fqn
+        global _inductor_kernel_weight_fqn
         global _inductor_triton_kernel_to_post_grad_node_info
+        global _inductor_kernel_extern_info
 
         post_to_pre = _inductor_post_to_pre_grad_nodes.get("postToPre", {})
         all_kernels = OrderedSet(_inductor_kernel_stack_trace.keys()) | OrderedSet(
@@ -1139,20 +1239,42 @@ def create_kernel_information_json() -> dict[str, dict[str, list[str]]]:
         )
 
         result = {}
-        for kernel_name in all_kernels:
+        for kernel_key in all_kernels:
             post_grad_nodes = _inductor_triton_kernel_to_post_grad_node_info.get(
-                kernel_name, []
+                kernel_key, []
             )
 
             pre_grad_nodes: OrderedSet[str] = OrderedSet()
             for post_node in post_grad_nodes:
                 pre_grad_nodes.update(post_to_pre.get(post_node, []))
 
-            result[kernel_name] = {
-                "stack_traces": _inductor_kernel_stack_trace.get(kernel_name, []),
+            stack_traces = _inductor_kernel_stack_trace.get(kernel_key, [])
+            pre_grad_list = list(pre_grad_nodes)
+
+            # extern_semantic_key precedence:
+            # 1. Explicit annotation (e.g., FP8 bridge) — highest priority
+            # 2. Single-element pre_grad_nodes for externs — derived identity
+            # 3. None
+            info = _inductor_kernel_extern_info.get(kernel_key)
+            if info is not None and info.semantic_key is not None:
+                extern_semantic_key = info.semantic_key
+            elif info is not None and info.is_extern and len(pre_grad_list) == 1:
+                extern_semantic_key = pre_grad_list[0]
+            else:
+                extern_semantic_key = None
+
+            result[kernel_key] = {
+                "stack_traces": stack_traces,
                 "post_grad_nodes": post_grad_nodes,
-                "pre_grad_nodes": list(pre_grad_nodes),
+                "pre_grad_nodes": pre_grad_list,
+                "extern_semantic_key": extern_semantic_key,
+                "module_fqns": _inductor_kernel_module_fqn.get(kernel_key, []),
+                "weight_fqns": _inductor_kernel_weight_fqn.get(kernel_key, []),
             }
+
+            # Merge shape metadata if available (extern ops only)
+            if info is not None and info.shapes:
+                result[kernel_key].update(info.shapes)
 
         return result
     except Exception as e:
@@ -1165,6 +1287,7 @@ def create_kernel_information_json() -> dict[str, dict[str, list[str]]]:
                 "stack_trace": traceback.format_exc(),
             },
         )
+        log.warning("create_kernel_information_json: exception: %s", e)
         return {}
 
 
@@ -1187,16 +1310,25 @@ def set_kernel_post_grad_provenance_tracing(
 
         global _inductor_triton_kernel_to_post_grad_node_info
         global _inductor_kernel_stack_trace
+        global _inductor_kernel_module_fqn
+        global _inductor_kernel_weight_fqn
         global _inductor_kernel_provenance_debug_handle
+        global _inductor_kernel_extern_info
 
         _inductor_kernel_provenance_debug_handle += 1
         stack_traces: list[str] = []
+        module_fqns: OrderedSet[str] = OrderedSet()
+        weight_fqns: OrderedSet[str] = OrderedSet()
         kernel_name = f"{kernel_name}:{_inductor_kernel_provenance_debug_handle}"
         if is_extern:
             if not isinstance(node_schedule, ExternKernel):
                 raise AssertionError(
                     f"expected ExternKernel, got {type(node_schedule)}"
                 )
+            extern_info = _inductor_kernel_extern_info.setdefault(
+                kernel_name, _KernelExternInfo()
+            )
+            extern_info.is_extern = True
             curr_node_info = _inductor_triton_kernel_to_post_grad_node_info.setdefault(
                 kernel_name, []
             )
@@ -1213,7 +1345,58 @@ def set_kernel_post_grad_provenance_tracing(
                     for origin in node_schedule.origins
                     if origin.name not in curr_node_info
                 )
+            # Extract extern_semantic_key if stamped by a transform pass (e.g., FP8)
+            if node_schedule.origin_node and "extern_semantic_key" in getattr(
+                node_schedule.origin_node, "meta", {}
+            ):
+                extern_info.semantic_key = node_schedule.origin_node.meta[
+                    "extern_semantic_key"
+                ]
+            else:
+                for origin in node_schedule.origins:
+                    if "extern_semantic_key" in getattr(origin, "meta", {}):
+                        extern_info.semantic_key = origin.meta["extern_semantic_key"]
+                        break
+            # Extract input/output shapes and dtypes for extern ops
+            try:
+                input_shapes: list[list[int | str]] = []
+                input_dtypes: list[str] = []
+                for inp in tree_leaves(node_schedule.inputs):
+                    if isinstance(inp, ir.IRNode):
+                        metadata = _get_tensor_metadata(inp)
+                        if metadata is None:
+                            continue
+                        shape, dtype = metadata
+                        input_shapes.append(shape)
+                        input_dtypes.append(dtype)
+
+                shape_metadata: dict[str, Any] = {
+                    "input_shapes": input_shapes,
+                    "input_dtypes": input_dtypes,
+                }
+                output_metadata = _get_tensor_metadata(node_schedule)
+                if output_metadata is not None:
+                    output_shape, output_dtype = output_metadata
+                    shape_metadata.update(
+                        {
+                            "output_shape": output_shape,
+                            "output_dtype": output_dtype,
+                        }
+                    )
+                extern_info.shapes = shape_metadata
+            except Exception as e:
+                log.debug("Shape extraction failed for %s: %s", kernel_name, e)
             stack_traces = list(node_schedule.get_stack_traces())
+            # Prefer origin_node over origins, as get_stack_traces does.
+            module_fqns.update(
+                owning_module_fqns(
+                    [node_schedule.origin_node]
+                    if node_schedule.origin_node
+                    else node_schedule.origins
+                )
+            )
+            reads = node_schedule.get_reads()
+            weight_fqns.update(read_weight_fqns(dep.name for dep in reads))
         else:
             if not isinstance(node_schedule, list):
                 raise AssertionError(f"expected list, got {type(node_schedule)}")
@@ -1234,8 +1417,16 @@ def set_kernel_post_grad_provenance_tracing(
                             for origin in snode.node.origins
                             if origin.name not in curr_node_info
                         )
+                        # pyrefly: ignore [missing-attribute]
+                        module_fqns.update(owning_module_fqns(snode.node.origins))
+                        reads = snode.read_writes.reads
+                        weight_fqns.update(read_weight_fqns(dep.name for dep in reads))
             stack_traces = list(stack_traces_set)
         _inductor_kernel_stack_trace.setdefault(kernel_name, []).extend(stack_traces)
+        if module_fqns:
+            _inductor_kernel_module_fqn.setdefault(kernel_name, []).extend(module_fqns)
+        if weight_fqns:
+            _inductor_kernel_weight_fqn.setdefault(kernel_name, []).extend(weight_fqns)
         return _inductor_kernel_provenance_debug_handle
     except Exception as e:
         # Since this is just debugging, it should never interfere with regular
@@ -1263,7 +1454,7 @@ def save_args_for_compile_fx_inner(*args: Any, **kwargs: Any) -> None:
     if not os.path.exists(folder):
         os.mkdir(folder)
 
-    def python_value(value: Any) -> int | float | bool | None:
+    def python_value(value: object) -> int | float | bool | None:
         if value is None:
             return None
         if isinstance(value, bool):
@@ -1272,11 +1463,11 @@ def save_args_for_compile_fx_inner(*args: Any, **kwargs: Any) -> None:
             return value
         # SymPy numbers expose is_integer as a tri-state property.
         if getattr(value, "is_integer", None) is False:
-            return float(value)
+            return float(value)  # pyrefly: ignore[bad-argument-type]
         try:
-            return int(value)
+            return int(value)  # pyrefly: ignore[bad-argument-type]
         except (TypeError, ValueError):
-            return float(value)
+            return float(value)  # pyrefly: ignore[bad-argument-type]
 
     def handle_sym_expr(x: Any, pytype: str) -> SymExprMetadataHolder:
         node = x.node

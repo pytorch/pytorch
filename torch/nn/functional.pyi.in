@@ -2,8 +2,8 @@
 # mypy: allow-untyped-defs
 
 from collections.abc import Callable, Sequence
-from enum import Enum
-from typing import Any, Literal, overload, TypeAlias
+from enum import Enum, IntEnum
+from typing import Any, Literal, overload, TypeAlias, TypedDict, TypeVar
 
 from torch import Tensor
 from torch.types import _dtype, _int, _size
@@ -26,7 +26,7 @@ __all__ = [
 ]
 
 # 'TypedDict' is a new accepted type that represents a dictionary with a fixed set of allowed keys.
-# It is standards-track but not in `typing` yet. We leave this hear to be uncommented once the feature
+# It is standards-track but not in `typing` yet. We leave this here to be uncommented once the feature
 # is wide-spread.
 
 # from mypy_extensions import TypedDict
@@ -43,7 +43,7 @@ GRID_SAMPLE_PADDING_MODES: TypeAlias = dict[str, int]
 # This was necessary since the JIT uses BroadcastingList* types but static checking with mypy etc requires a `Sequence`
 # type. There is no way to express the expected lengths of these lists in the current Python typing system.
 #
-# Functions created via `_add_docstr` in `functional.py` where merely typed as `Any` by `stubgen`, so those were
+# Functions created via `_add_docstr` in `functional.py` were merely typed as `Any` by `stubgen`, so those were
 # deleted from the stub and replaced by generated declarations. See `gen_pyi` for the implementation of the code
 # generation logic for those functions. In the future, it might be worth looking into using the mypy plugin system
 # to encode the type semantics of `_add_docstr`, should that system ever become widespread.
@@ -603,6 +603,7 @@ def mse_loss(
     size_average: bool | None = ...,
     reduce: bool | None = ...,
     reduction: str = ...,
+    weight: Tensor | None = ...,
 ) -> Tensor: ...
 
 __all__ += ["mse_loss"]
@@ -686,7 +687,7 @@ __all__ += ["nll_loss"]
 def normalize(
     input: Tensor,
     p: float = ...,
-    dim: int = ...,
+    dim: int | _size = ...,
     eps: float = ...,
     out: Tensor | None = ...,
 ) -> Tensor: ...
@@ -705,6 +706,32 @@ def poisson_nll_loss(
 ) -> Tensor: ...
 
 __all__ += ["poisson_nll_loss"]
+
+def quantize_tensor(
+    input: Tensor,
+    *,
+    dim: tuple[int, int],
+    scaling_type: ScalingType,
+    qdata_dtype: _dtype,
+    scaling_algorithm: ScalingAlgorithm,
+    swizzle_type: SwizzleType,
+    scaling_type_use_square_block_size: bool = False,
+) -> tuple[Tensor, Tensor]: ...
+
+__all__ += ["quantize_tensor"]
+
+def quantize_tensor_dual(
+    input: Tensor,
+    *,
+    dim: tuple[int, int],
+    scaling_type: ScalingType,
+    qdata_dtype: _dtype,
+    scaling_algorithm: ScalingAlgorithm,
+    swizzle_type: SwizzleType,
+    scaling_type_use_square_block_size: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
+
+__all__ += ["quantize_tensor_dual"]
 
 def relu(input: Tensor, inplace: bool = ...) -> Tensor: ...
 
@@ -750,6 +777,44 @@ def scaled_mm(
 
 __all__ += ["scaled_mm"]
 
+def scaled_addmm(
+    input: Tensor,
+    mat1: Tensor,
+    mat2: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    contraction_dim: list[int] | tuple[int, ...] = (),
+    use_fast_accum: bool = False,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+) -> Tensor: ...
+
+__all__ += ["scaled_addmm"]
+
+def scaled_addmm_(
+    input: Tensor,
+    mat1: Tensor,
+    mat2: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    contraction_dim: list[int] | tuple[int, ...] = (),
+    use_fast_accum: bool = False,
+    *,
+    beta: float = 1.0,
+    alpha: float = 1.0,
+) -> Tensor: ...
+
+__all__ += ["scaled_addmm_"]
+
 def grouped_mm(
     mat_a: Tensor,
     mat_b: Tensor,
@@ -761,9 +826,70 @@ def grouped_mm(
 
 __all__ += ["grouped_mm"]
 
+_T_flex_gemm = TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
+
+class FlexGemmKernelOptions(TypedDict, total=False):
+    backend: Literal["AUTO", "QUACK", "TRITON"]
+    autotune: bool
+    fast_math: bool
+    config: dict[str, Any]
+
+__all__ += ["FlexGemmKernelOptions"]
+
+def flex_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_mm"]
+
+def flex_bmm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_bmm"]
+
+def flex_scaled_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    output_dtype: _dtype = ...,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_scaled_mm"]
+
+def flex_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    offs: Tensor,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_grouped_mm"]
+
 class SwizzleType(Enum):
     NO_SWIZZLE = 0
     SWIZZLE_32_4_4 = 1
+    SWIZZLE_32_8 = 2
+    SWIZZLE_MN_K4 = 3
+    SWIZZLE_128 = 4
 
 __all__ += ["SwizzleType"]
 
@@ -776,6 +902,11 @@ class ScalingType(Enum):
     BlockWise128x128 = 5
 
 __all__ += ["ScalingType"]
+
+class ScalingAlgorithm(IntEnum):
+    MXFP_E8M0_RU = 0
+
+__all__ += ["ScalingAlgorithm"]
 
 def selu(input: Tensor, inplace: bool = ...) -> Tensor: ...
 

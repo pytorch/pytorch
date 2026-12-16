@@ -6,13 +6,15 @@ Python polyfills for common builtins.
 #       2. While adding a new polyfill module, also add it to POLYFILLED_MODULE_NAMES in loader.py.
 #          Add it in the TYPE_CHECKING block below as well.
 
+from __future__ import annotations
+
+import importlib
+import sys as py_sys
 import types
-from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import repeat as _repeat
-from operator import eq, ge, gt, le, lt, ne
-from typing import Any, TYPE_CHECKING, TypeGuard, TypeVar
-from typing_extensions import TypeIs
+from operator import eq, ge, gt, index as _operator_index, le, lt, ne
+from typing import Any, TYPE_CHECKING, TypeVar
 
 import torch
 
@@ -23,6 +25,9 @@ C = TypeVar("C")
 
 
 if TYPE_CHECKING:
+    import re
+    from types import ModuleType
+
     from ..utils import dict_keys
 
     # Load by torch._dynamo.polyfills.loader
@@ -30,8 +35,11 @@ if TYPE_CHECKING:
     # Put the submodules here to avoid circular imports
     from . import (
         _collections as _collections,
+        _string as _string,
         builtins as builtins,
         functools as functools,
+        heapq as heapq,
+        io as io,
         itertools as itertools,
         operator as operator,
         os as os,
@@ -73,16 +81,73 @@ def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T
         return fn(*args, **kwargs)
 
 
-def index(
-    iterator: Iterator[T], item: T, start: int = 0, end: int | None = None
-) -> int:
-    from itertools import islice
+# Pattern.sub/subn with a callable repl: the C regex engine cannot call a
+# traced function, so rebuild the result from finditer like pattern_subx in
+# Modules/_sre/sre.c.
+def pattern_subn(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> tuple[Any, int]:
+    count = _operator_index(count)
+    pieces = []
+    last = n = 0
+    for m in pattern.finditer(string):
+        if count and n >= count:
+            break
+        start, end = m.span()
+        if last < start:
+            pieces.append(string[last:start])
+        item = repl(m)
+        if item is not None:
+            pieces.append(item)
+        last = end
+        n += 1
+    if last < len(string):
+        pieces.append(string[last:])
+    joiner = "" if isinstance(string, str) else b""
+    return joiner.join(pieces), n
 
-    for i, elem in islice(enumerate(iterator), start, end):
-        if elem is item or elem == item:
-            return i
-    # This will not run in dynamo
-    raise ValueError(f"{item} is not in {type(iterator)}")
+
+def pattern_sub(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> Any:
+    return pattern_subn(pattern, repl, string, count)[0]
+
+
+def index(
+    seq: Sequence[T],
+    item: T,
+    *bounds: object,
+    not_found_msg: str = "{!r} is not in list",
+) -> int:
+    if not bounds:
+        for i, elem in enumerate(seq):
+            if elem is item or elem == item:
+                return i
+    else:
+        if len(bounds) > 2:
+            raise TypeError(
+                f"index expected at most 3 arguments, got {len(bounds) + 1}"
+            )
+        start, stop = (*bounds, py_sys.maxsize)[:2]
+        try:
+            start, stop = _operator_index(start), _operator_index(stop)  # type: ignore[call-overload]
+        except TypeError:
+            raise TypeError(
+                "slice indices must be integers or have an __index__ method"
+            ) from None
+        if start < 0:
+            start = max(start + len(seq), 0)
+        if stop < 0:
+            stop = max(stop + len(seq), 0)
+        i = start
+        while i < stop and i < len(seq):
+            elem = seq[i]
+            if elem is item or elem == item:
+                return i
+            i += 1
+    # Callers pass the message their sequence type raises in CPython, which is
+    # not uniform: list/deque repr the value, tuple ignores it.
+    raise ValueError(not_found_msg.format(item))
 
 
 def repeat(item: T, count: int) -> Iterator[T]:
@@ -96,12 +161,86 @@ def radians(x: float) -> float:
     return math.pi / 180.0 * x
 
 
-def impl_IS_MAPPING(a: object) -> TypeIs[Mapping[Any, Any]]:
-    return isinstance(a, Mapping)
+def _sumprod_pairs(p: Iterable[Any], q: Iterable[Any]) -> Iterator[tuple[Any, Any]]:
+    # Advance p and q in lockstep like CPython's math_sumprod_impl.
+    p_it = iter(p)
+    q_it = iter(q)
+    while True:
+        try:
+            p_i = next(p_it)
+        except StopIteration:
+            try:
+                next(q_it)
+            except StopIteration:
+                return
+            raise ValueError("Inputs are not the same length") from None
+        try:
+            q_i = next(q_it)
+        except StopIteration:
+            raise ValueError("Inputs are not the same length") from None
+        yield p_i, q_i
 
 
-def impl_MATCH_SEQUENCE(a: object) -> TypeGuard[Sequence[Any]]:
-    return isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
+def sumprod(p: Iterable[Any], q: Iterable[Any], /) -> Any:
+    # Materialize arbitrary iterables and call math.sumprod again on the lists.
+    # Lists of constants are constant-folded, which keeps CPython's
+    # extended-precision float accumulation; anything else goes to
+    # sumprod_generic.
+    import math
+
+    # Narrows math for mypy on <3.12 stubs; the handler only dispatches here on 3.12+.
+    if not hasattr(math, "sumprod"):
+        raise NotImplementedError("math.sumprod requires Python 3.12+")
+    ps: list[Any] = []
+    qs: list[Any] = []
+    for p_i, q_i in _sumprod_pairs(p, q):
+        ps.append(p_i)
+        qs.append(q_i)
+    return math.sumprod(ps, qs)
+
+
+def sumprod_generic(p: Iterable[Any], q: Iterable[Any], /) -> Any:
+    # Generic path of CPython's math_sumprod_impl, without the float fast path.
+    # Used for any list containing a non-constant element, so float constants
+    # in that list are accumulated plainly too, like the sum polyfill in
+    # polyfills/builtins.py.
+    total = 0
+    for p_i, q_i in _sumprod_pairs(p, q):
+        total = total + p_i * q_i
+    return total
+
+
+def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Keep this in sync with torch._subclasses.fake_impls.infer_size and
+    # aten/src/ATen/ExpandUtils.cpp::infer_size_impl.  In particular, check the
+    # broadcasting cases before size equality: the former are often statically
+    # known, while the latter may need to become a deferred runtime assertion.
+    dims_a = len(a)
+    dims_b = len(b)
+    ndim = max(dims_a, dims_b)
+    expanded_sizes = [0] * ndim
+
+    for i in range(ndim - 1, -1, -1):
+        offset = ndim - 1 - i
+        dim_a = dims_a - 1 - offset
+        dim_b = dims_b - 1 - offset
+        size_a = a[dim_a] if dim_a >= 0 else 1
+        size_b = b[dim_b] if dim_b >= 0 else 1
+
+        # Dynamo requires torch._check message closures to capture only Python
+        # constants, so report the static dimension without capturing sizes.
+        error_message = f"invalid broadcast shape at dimension {i}"
+        torch._check(
+            guard_or_false(size_a == 1)
+            or guard_or_false(size_b == 1)
+            or size_a == size_b,
+            lambda: error_message,
+        )
+        expanded_sizes[i] = size_b if guard_or_false(size_a == 1) else size_a
+
+    return torch.Size(expanded_sizes)
 
 
 def _match_class_attr(obj: object, name: str, seen: set[str]) -> object:
@@ -179,14 +318,15 @@ def impl_CONTAINS_OP_fallback(a: T, b: Iterable[T]) -> bool:
     # PyObject_GetIter itself falls back to PySequence_GetItem when tp_iter is NULL.
     if hasattr(b, "__iter__"):
         for x in b:
-            if x == a:
+            if x is a or x == a:
                 return True
         return False
     if hasattr(b, "__getitem__"):
         i = 0
         while True:
             try:
-                if b.__getitem__(i) == a:
+                item = b.__getitem__(i)
+                if item is a or item == a:
                     return True
                 i += 1
             except IndexError:
@@ -267,17 +407,18 @@ def list_cmp(
 
 
 def dict___eq__(d: dict[T, U], other: dict[T, U]) -> bool:
-    if (len(d) != len(other)) or (d.keys() != other.keys()):
+    # dict_equal reads the C struct (ma_used, dk_entries, _Py_dict_lookup), so
+    # every access below goes through the unbound dict methods -- a dict
+    # subclass overriding __len__ / keys / __getitem__ must not be consulted.
+    # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L4125-L4185
+    if (dict.__len__(d) != dict.__len__(other)) or (dict.keys(d) != dict.keys(other)):
         return False
-
-    if all(isinstance(a, OrderedDict) for a in (d, other)):
-        return list(d.items()) == list(other.items())
 
     # CPython's dict_equal uses PyObject_RichCompareBool for value
     # comparison, which has an identity shortcut (if v is w, eq is True).
     # This matters for NaN: {k: nan} == {k: nan} is True when same nan.
-    for k, v in d.items():
-        ov = other[k]
+    for k, v in dict.items(d):
+        ov = dict.__getitem__(other, k)
         if v is not ov and v != ov:
             return False
 
@@ -321,27 +462,61 @@ def dictview_richcompare(
     return all(item in self for item in other)
 
 
+_dict_view_set_types = (type({}.keys()), type({}.items()))
+
+
+# The dict view number slots are called with the operands in source order, so
+# `left` is the left operand even when only the right one is a dict view.
+# https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5995-L6260
+def dictview_or(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.update(right)
+    return result
+
+
+def dictview_sub(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.difference_update(right)
+    return result
+
+
+def dictview_xor(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    # Skips dictitems_xor, CPython's items ^ items path, which compares values
+    # instead of hashing pairs. The results differ only when a value is
+    # unhashable: CPython can cancel such a pair, set(left) raises TypeError.
+    result = set(left)
+    result.symmetric_difference_update(right)
+    return result
+
+
+def dictview_and(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    """Mirrors _PyDictView_Intersect, which picks the operand to iterate.
+
+    The result holds the iterated operand's elements, so which side wins
+    decides e.g. whether `{True: 0}.keys() & [1]` is `{1}` or `{True}`.
+    """
+    view, other = (
+        (left, right) if isinstance(left, _dict_view_set_types) else (right, left)
+    )
+    if type(other) is set and len(view) <= len(other):  # type: ignore[arg-type]
+        # CPython returns other.intersection(view), which iterates view.
+        return {item for item in view if item in other}
+    if isinstance(other, _dict_view_set_types) and len(other) > len(view):  # type: ignore[arg-type]
+        view, other = other, view
+    return {item for item in other if item in view}
+
+
+def dictview_isdisjoint(self: Iterable[T], other: Iterable[T]) -> bool:
+    """Mirrors dictviews_isdisjoint in Objects/dictobject.c, without its
+    iterate-the-shorter-operand optimization, which does not change the result.
+    """
+    return not any(item in self for item in other)
+
+
 def assert_dict_equal(
     self_: Any, d1: dict[T, U], d2: dict[T, U], msg: str | None = None
 ) -> None:
     self_.assertTrue(d1 == d2, msg)
-
-
-def assert_multi_line_equal(
-    self_: Any, first: T, second: T, msg: str | None = None
-) -> None:
-    return self_.assertTrue(first == second, msg)
-
-
-# The original impl. uses difflib
-def assert_sequence_equal(
-    self_: Any,
-    seq1: Sequence[T],
-    seq2: Sequence[T],
-    msg: str | None = None,
-    seq_type: type[Any] | None = None,
-) -> None:
-    return self_.assertTrue(seq1 == seq2, msg)
 
 
 def getattr_and_trace(*args: Any, **kwargs: Any) -> Any:
@@ -356,11 +531,17 @@ def getattr_and_trace_no_nested_graph_breaks(*args: Any, **kwargs: Any) -> Any:
         return getattr_and_trace(*args, **kwargs)
 
 
-def mapping_get(obj: Mapping[T, U], key: T, value: U | None = None, /) -> U | None:
-    try:
-        return obj.__getitem__(key)
-    except KeyError:
-        return value
+def unpack_mapping_keys_and_values(
+    mapping: Mapping[T, U],
+) -> tuple[tuple[T, ...], tuple[U, ...]]:
+    # Snapshot `items()` once to keep keys and values aligned, including overrides.
+    items = list(mapping.items())
+    keys: list[T] = []
+    values: list[U] = []
+    for key, value in items:
+        keys.append(key)
+        values.append(value)
+    return tuple(keys), tuple(values)
 
 
 def instantiate_user_defined_class_object(
@@ -374,7 +555,11 @@ def instantiate_user_defined_class_object(
     # for classes with custom __instancecheck__ (e.g. torch.ByteStorage).
     # Reference: https://github.com/python/cpython/blob/3.12/Objects/typeobject.c#L1670-L1673
     if issubclass(type(obj), cls):
-        obj.__init__(*args, **kwargs)
+        init_result = obj.__init__(*args, **kwargs)
+        if init_result is not None:
+            raise TypeError(
+                f"__init__() should return None, not {type(init_result).__name__!r}"
+            )
     return obj
 
 
@@ -388,7 +573,7 @@ def mutable_mapping_update(
         # Merge standard mapping with PyMapping_Items
         for key, value in data.items():
             self[key] = value
-    # FIXME: Enabling the `elif`-branch below needs too many `VariableClass.call_obj_hasattr` changes.
+    # FIXME: Enabling the `elif`-branch below needs too many `tp_getattro_impl` changes.
     #   >>> class Foo:
     #   ...     def __init__(self):
     #   ...         self.keys = lambda: ['a', 'b', 'c']  # not required to be a method
@@ -429,6 +614,14 @@ def construct_dict(
     return self
 
 
+def dict_fromkeys(cls: Any, /, iterable: Iterable[Any], value: Any = None) -> Any:
+    # Mirrors the subclass path in CPython's _PyDict_FromKeys.
+    result = cls()
+    for key in iterable:
+        result[key] = value
+    return result
+
+
 def foreach_map_fn(*args: Any) -> Any:
     op = args[0]
     new_args: list[Any] = []
@@ -455,7 +648,7 @@ def foreach_lerp_inplace(
     self,
     end: list[torch.Tensor] | tuple[torch.Tensor, ...],
     weight: float | int | torch.Tensor,
-) -> None:
+) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
     # Decompose lerp via addcmul_ for FMA.  Uses the same dual-formula
     # approach as CUDA's native lerp to get bitwise identical results:
     #   |w| <  0.5  (low):  fma(w, diff, start)
@@ -566,3 +759,36 @@ def group_tensors_by_device_and_dtype(
             indices.append(idx)
 
     return result
+
+
+# Partially copied from CPython test/support/import_helper.py
+# https://github.com/python/cpython/blob/bb8791c0b75b5970d109e5557bfcca8a578a02af/Lib/test/support/import_helper.py
+def _save_and_remove_modules(names: set[str]) -> dict[str, ModuleType]:
+    orig_modules = {}
+    prefixes = tuple(name + "." for name in names)
+    for modname in list(py_sys.modules):
+        if modname in names or modname.startswith(prefixes):
+            orig_modules[modname] = py_sys.modules.pop(modname)
+    return orig_modules
+
+
+def import_fresh_module(name: str, blocked: list[str]) -> ModuleType:
+    # Keep track of modules saved for later restoration as well
+    # as those which just need a blocking entry removed
+    names = {name, *blocked}
+    orig_modules = _save_and_remove_modules(names)
+    for modname in blocked:
+        py_sys.modules[modname] = None  # type: ignore[assignment]
+
+    try:
+        return importlib.import_module(name)
+    finally:
+        _save_and_remove_modules(names)
+        py_sys.modules.update(orig_modules)
+
+
+def property_isabstractmethod(prop: property) -> bool:
+    for accessor in (prop.fget, prop.fset, prop.fdel):
+        if getattr(accessor, "__isabstractmethod__", False):
+            return True
+    return False

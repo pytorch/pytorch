@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import dataclasses
+import gc
 import json
 import os
 import pprint
@@ -14,10 +15,17 @@ import torch._inductor.config as inductor_config
 import torch.compiler.config as compiler_config
 from torch._dynamo import utils
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    preserves_device_selection,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
     IS_LINUX,
     IS_MACOS,
+    parametrize,
     TEST_WITH_ASAN,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
@@ -27,7 +35,148 @@ from torch.testing._internal.common_utils import (
 _IS_WINDOWS = sys.platform == "win32"
 
 
+@instantiate_parametrized_tests
 class TestUtils(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_is_function_ignores_instance_class_property(self):
+        class ClassHook:
+            @property
+            def __class__(self):
+                raise AssertionError("is_function should use the object's actual type")
+
+        self.assertFalse(utils.is_function(ClassHook()))
+
+    @parametrize(
+        "fn",
+        (lambda: None, len, str.strip, object.__str__),
+        name_fn=lambda fn: type(fn).__name__,
+    )
+    def test_is_function_recognizes_function_types(self, fn):
+        self.assertTrue(utils.is_function(fn))
+
+    def test_preserve_rng_state_explicit_accelerator(self):
+        device_state = torch.tensor([1], dtype=torch.uint8)
+        device_module = mock.Mock()
+        device_module.is_available.return_value = True
+        device_module.get_rng_state.return_value = device_state
+
+        with (
+            mock.patch.object(
+                torch, "get_device_module", return_value=device_module
+            ) as get_device_module,
+            utils.preserve_rng_state("privateuseone", 3),
+        ):
+            pass
+
+        get_device_module.assert_called_once_with("privateuseone")
+        device_module.get_rng_state.assert_called_once_with(3)
+        restored_state, device = device_module.set_rng_state.call_args.args
+        self.assertEqual(restored_state, device_state)
+        self.assertEqual(device, 3)
+
+    def test_cleanup_hook_tolerates_missing_name(self):
+        # During interpreter shutdown the scope's module __dict__ may already be
+        # cleared before the weakref callback fires the hook. The hook must not
+        # raise KeyError (which would surface as an "Exception ignored in
+        # weakref callback").
+        scope = {}
+        hook = utils.CleanupHook.create(scope, "myglobal", object())
+        del scope["myglobal"]
+        hook()
+
+        # The normal path still removes the installed global.
+        hook2 = utils.CleanupHook.create(scope, "myglobal", object())
+        hook2()
+        self.assertNotIn("myglobal", scope)
+
+    def test_tabulate_no_deferred_import(self):
+        # Ensure tabulate does not attempt deferred imports during shutdown or execution
+        # (issue #201962).
+        import builtins
+
+        real_import = builtins.__import__
+        imported = []
+
+        def tracking_import(name, *args, **kwargs):
+            if name == "tabulate":
+                imported.append(name)
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=tracking_import):
+            res = utils.tabulate([("metric", 1.23)], ("header1", "header2"))
+            self.assertIsInstance(res, str)
+            self.assertEqual(
+                imported, [], "tabulate() attempted deferred import of tabulate"
+            )
+
+    def test_tabulate_with_and_without_package(self):
+        rows = [("metric1", 1.0), ("metric2", 2.0)]
+        headers = ("Metric", "Value")
+
+        # Test fallback format when tabulate is not available
+        with mock.patch.object(utils, "_tabulate", None):
+            res = utils.tabulate(rows, headers)
+            self.assertEqual(res, "Metric, Value\nmetric1, 1.0\nmetric2, 2.0")
+
+        # Test delegating to tabulate when available
+        mock_tab = mock.MagicMock()
+        mock_tab.tabulate.return_value = "formatted table"
+        with mock.patch.object(utils, "_tabulate", mock_tab):
+            res = utils.tabulate(rows, headers)
+            self.assertEqual(res, "formatted table")
+            mock_tab.tabulate.assert_called_once_with(rows, headers=headers)
+
+    @dynamo_config.patch(gc_gen2_threshold_during_compile=12345)
+    def test_deferred_full_gc(self):
+        saved = gc.get_threshold()
+        try:
+            with utils.deferred_full_gc():
+                self.assertEqual(gc.get_threshold()[2], 12345)
+                # Nested compiles share the outermost adjustment.
+                with utils.deferred_full_gc():
+                    self.assertEqual(gc.get_threshold()[2], 12345)
+                self.assertEqual(gc.get_threshold()[2], 12345)
+            self.assertEqual(gc.get_threshold(), saved)
+            # gen0 and gen1 are left alone, so they keep collecting.
+            self.assertEqual(gc.get_threshold()[:2], saved[:2])
+        finally:
+            gc.set_threshold(*saved)
+
+    @dynamo_config.patch(gc_gen2_threshold_during_compile=12345)
+    def test_deferred_full_gc_restores_on_exception(self):
+        # A depth counter left above zero would silently turn the feature into a
+        # no-op for the rest of the process and pin the raised threshold.
+        saved = gc.get_threshold()
+        try:
+            with self.assertRaises(RuntimeError):
+                with utils.deferred_full_gc():
+                    raise RuntimeError("boom")
+            self.assertEqual(gc.get_threshold(), saved)
+            self.assertEqual(utils._gc_threshold_depth, 0)
+            # The next one still installs the threshold.
+            with utils.deferred_full_gc():
+                self.assertEqual(gc.get_threshold()[2], 12345)
+        finally:
+            gc.set_threshold(*saved)
+
+    @dynamo_config.patch(gc_gen2_threshold_during_compile=None)
+    def test_deferred_full_gc_disabled(self):
+        saved = gc.get_threshold()
+        with utils.deferred_full_gc():
+            self.assertEqual(gc.get_threshold(), saved)
+
+    @dynamo_config.patch(gc_gen2_threshold_during_compile=100)
+    def test_deferred_full_gc_does_not_lower_threshold(self):
+        saved = gc.get_threshold()
+        try:
+            gc.set_threshold(saved[0], saved[1], 5000)
+            with utils.deferred_full_gc():
+                self.assertEqual(gc.get_threshold()[2], 5000)
+            self.assertEqual(gc.get_threshold()[2], 5000)
+        finally:
+            gc.set_threshold(*saved)
+
     def test_nan(self):
         a = torch.Tensor([float("nan")])
         b = torch.Tensor([float("nan")])
@@ -48,18 +197,18 @@ class TestUtils(TestCase):
 
     def test_larger_multiplier_for_smaller_tensor(self):
         """
-        Tensor numel between (10, 500]
+        Tensor numel between (10, 1000)
         """
-        N = 100
+        N = 512
         fp64_ref = torch.full([N], 0.0, dtype=torch.double)
         a = torch.full([N], 1.0)
-        tol = 4 * 1e-2
+        tol = 1e-3
         self.assertTrue(utils.same(a, a * 2, fp64_ref=fp64_ref, tol=tol))
-        self.assertFalse(utils.same(a, a * 4, fp64_ref=fp64_ref, tol=tol))
+        self.assertFalse(utils.same(a, a * 7.57, fp64_ref=fp64_ref, tol=tol))
         self.assertTrue(
             utils.same(
                 a,
-                a * 4,
+                a * 7.57,
                 fp64_ref=fp64_ref,
                 use_larger_multiplier_for_smaller_tensor=True,
                 tol=tol,
@@ -115,7 +264,7 @@ class TestUtils(TestCase):
         """
 
         def run_forward_backward():
-            model = torch.compile(TestModel())
+            model = torch.compile(TestModel())  # noqa: UNSPECIFIED_BACKEND
             x = torch.rand([3], requires_grad=True)
             output = model(x)
             loss_fn = torch.nn.MSELoss()
@@ -187,8 +336,6 @@ class TestUtils(TestCase):
             nonlocal traced_code_lists
             traced_code_lists.append(get_traced_code())
             return gm.forward
-
-        utils_path = os.path.join(os.path.dirname(__file__), "utils.py")
 
         # === no inlining ===
         @torch.compile(backend=my_backend)
@@ -282,12 +429,12 @@ class TestUtils(TestCase):
         self.assertIn(
             expected_tensor_key,
             ReinplaceCounters._values,
-            f"Expected key {expected_tensor_key} not found",
+            lambda msg: f"{msg}\nExpected key {expected_tensor_key} not found",
         )
         self.assertIn(
             expected_bytes_key,
             ReinplaceCounters._values,
-            f"Expected key {expected_bytes_key} not found",
+            lambda msg: f"{msg}\nExpected key {expected_bytes_key} not found",
         )
 
         # Verify the values are correct
@@ -305,7 +452,7 @@ class TestUtils(TestCase):
         self.assertIn(
             expected_key2,
             ReinplaceCounters._values,
-            f"Expected key {expected_key2} not found",
+            lambda msg: f"{msg}\nExpected key {expected_key2} not found",
         )
         self.assertEqual(ReinplaceCounters._values[expected_key2], 3)
 
@@ -328,6 +475,24 @@ class TestUtils(TestCase):
         self.assertIsInstance(parsed, dict)
         self.assertNotIn("ignore_logging_functions", parsed)
 
+    def test_enumerate_items_with_dict_position_snapshots(self):
+        # VariableBuilder wraps a dict by consuming this generator lazily inside
+        # dict(...). When the dict is a frame-globals dict, Dynamo can add or
+        # drop generated globals (e.g. __resume_at removed by a CleanupHook) on
+        # it mid-iteration. A live items view would raise "dictionary changed
+        # size during iteration"; the snapshot must tolerate the mutation.
+        d = {f"k{i}": i for i in range(8)}
+        d["__resume_at_stale"] = -1
+
+        out = {}
+        for idx, (_, k, v) in enumerate(utils.enumerate_items_with_dict_position(d)):
+            if idx == 1:
+                del d["__resume_at_stale"]
+            out[k] = v
+
+        self.assertEqual(out["k0"], 0)
+        self.assertEqual(len(out), 9)
+
 
 class TestModel(torch.nn.Module):
     def __init__(self):
@@ -343,13 +508,15 @@ class TestDynamoTimed(TestCase):
     Test utilities surrounding dynamo_timed.
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         if hasattr(torch._dynamo, "reset_recompile_user_contexts"):
             torch._dynamo.reset_recompile_user_contexts()
 
     def run_forward_backward(self):
-        model = torch.compile(TestModel())
+        model = torch.compile(TestModel())  # noqa: UNSPECIFIED_BACKEND
         x = torch.rand([3], requires_grad=True)
         output = model(x)
         loss_fn = torch.nn.MSELoss()
@@ -406,8 +573,8 @@ class TestDynamoTimed(TestCase):
 
         self.assertEqual(
             compilation_events[0].graph_node_shapes,
-            "{'l_self_modules_linear_parameters_weight_': [1, 3], "
-            "'l_self_modules_linear_parameters_bias_': [1], "
+            "{'l_self_modules_linear_parameters_bias_': [1], "
+            "'l_self_modules_linear_parameters_weight_': [1, 3], "
             "'l_x_': [3], 'linear': [1]}",
         )
 
@@ -489,9 +656,15 @@ class TestDynamoTimed(TestCase):
         }
     )
     # We can't easily test that timing is actually accurate. Mock time to always
-    # return the same value; all durations will be zero.
+    # return the same value; all durations will be zero. bytecode_tracing_timed
+    # reads a C++ clock the mock can't reach, so drop its timers instead (with
+    # zero durations they wouldn't be reported).
     @mock.patch("time.time", return_value=0.001)
     @mock.patch("time.time_ns", return_value=100000)
+    @mock.patch(
+        "torch._dynamo.output_graph.BytecodeTracingTimings.report_and_reset",
+        lambda self: self.c_timings.flush(),
+    )
     @dynamo_config.patch(specialize_float=False)
     def test_dynamo_timed(self, mock_time, mock_time_ns):
         """
@@ -541,7 +714,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -576,6 +753,7 @@ class TestDynamoTimed(TestCase):
  'pass.post_grad_passes.remove_noop_ops': [0.0, 0.0],
  'pass.post_grad_passes.remove_profiler_ops': [0.0, 0.0],
  'pass.post_grad_passes.stable_sort': [0.0, 0.0],
+ 'pass.post_grad_passes.strided_mm_to_bmm': [0.0, 0.0],
  'pass.pre_grad_passes.apply_gumbel_max_trick_pass': [0.0],
  'pass.pre_grad_passes.efficient_conv_bn_eval_pass': [0.0],
  'pass.pre_grad_passes.group_batch_fusion_passes': [0.0]}"""
@@ -597,7 +775,11 @@ class TestDynamoTimed(TestCase):
  '_recursive_post_grad_passes': [0.0, 0.0],
  '_recursive_pre_grad_passes': [0.0],
  'additional_fake_tensor_prop': [0.0, 0.0],
+ 'aot_call_fw_compiler': [0.0],
  'aot_collect_metadata': [0.0],
+ 'aot_partition': [0.0],
+ 'aot_stage1_graph_capture': [0.0],
+ 'aot_stage2_compile': [0.0],
  'aot_trace_joint_graph': [0.0],
  'async_compile.wait': [0.0, 0.0],
  'backward._backward_impl': [0.0],
@@ -632,6 +814,7 @@ class TestDynamoTimed(TestCase):
  'pass.post_grad_passes.remove_noop_ops': [0.0, 0.0],
  'pass.post_grad_passes.remove_profiler_ops': [0.0, 0.0],
  'pass.post_grad_passes.stable_sort': [0.0, 0.0],
+ 'pass.post_grad_passes.strided_mm_to_bmm': [0.0, 0.0],
  'pass.pre_grad_passes.apply_gumbel_max_trick_pass': [0.0],
  'pass.pre_grad_passes.efficient_conv_bn_eval_pass': [0.0],
  'pass.pre_grad_passes.group_batch_fusion_passes': [0.0]}"""
@@ -1100,6 +1283,159 @@ class TestDynamoTimed(TestCase):
             ),
         )
 
+    def test_compile_phase_timers(self):
+        """
+        AOTAutograd's stage timers and the bytecode_tracing accumulators for
+        guard installation and inline-tracer setup land in
+        compilation_time_metrics, nested inside their parents.
+        """
+
+        def helper(x):
+            return x.sin()
+
+        def fn(model, x):
+            return helper(model(x)) + 1
+
+        utils.compilation_time_metrics.clear()
+        with torch.no_grad():
+            torch.compile(fn, backend="aot_eager")(TestModel(), torch.rand([3]))
+        metrics = {k: sum(v) for k, v in utils.compilation_time_metrics.items()}
+
+        for key in (
+            "aot_stage1_graph_capture",
+            "aot_trace_base_graph",
+            "aot_stage2_compile",
+            "aot_call_fw_compiler",
+            "install_guard",
+            "variable_builder_install_guard",
+            "inline_tracer_setup",
+        ):
+            self.assertIn(key, metrics)
+        # An inference graph: no joint graph, no partitioning.
+        self.assertNotIn("aot_trace_joint_graph", metrics)
+        self.assertNotIn("aot_partition", metrics)
+
+        self.assertLessEqual(
+            metrics["aot_collect_metadata"]
+            + metrics["aot_stage1_graph_capture"]
+            + metrics["aot_stage2_compile"],
+            metrics["create_aot_dispatcher_function"],
+        )
+        self.assertLessEqual(
+            metrics["aot_trace_base_graph"], metrics["aot_stage1_graph_capture"]
+        )
+        self.assertLessEqual(
+            metrics["aot_call_fw_compiler"], metrics["aot_stage2_compile"]
+        )
+        self.assertLessEqual(
+            metrics["variable_builder_install_guard"],
+            metrics["variable_builder_call"],
+        )
+        # install_guard leaves out guards installed inside VariableBuilder
+        # (name_inside), and inline_tracer_setup leaves out the timed calls nested
+        # in it (exclusive), so these two don't overlap. (variable_builder_call
+        # can: it nests inside itself and around inline_tracer_setup.)
+        self.assertLessEqual(
+            metrics["install_guard"] + metrics["inline_tracer_setup"],
+            metrics["bytecode_tracing"],
+        )
+
+    def test_bytecode_tracing_timed(self):
+        """
+        The C wrapper behind utils.bytecode_tracing_timed: totals go to the
+        active Timings only, exclusive= and name_inside= follow the nesting,
+        exceptions and methods work, and set_active restores the enclosing
+        Timings of a nested tracing pass.
+        """
+        import time
+
+        from torch._C._dynamo import bytecode_tracing_timed as btt
+
+        sleep_s = 0.01
+        # Every timed body sleeps, so no total rounds to 0 on a coarse clock
+        # (flush() leaves out zero totals).
+        short_s = 0.001
+
+        @utils.bytecode_tracing_timed("test_btt_leaf")
+        def leaf():
+            time.sleep(sleep_s)
+
+        @utils.bytecode_tracing_timed(
+            "test_btt_guard", name_inside={"test_btt_builder": "test_btt_in_builder"}
+        )
+        def guard():
+            time.sleep(short_s)
+
+        @utils.bytecode_tracing_timed("test_btt_builder")
+        def builder():
+            guard()
+
+        @utils.bytecode_tracing_timed("test_btt_setup", exclusive=True)
+        def setup():
+            leaf()
+            builder()
+
+        @utils.bytecode_tracing_timed("test_btt_raises")
+        def raises():
+            time.sleep(short_s)
+            raise ValueError("boom")
+
+        class C:
+            @utils.bytecode_tracing_timed("test_btt_method")
+            def method(self, x, *, k=0):
+                time.sleep(short_s)
+                return self, x, k
+
+        self.assertEqual(leaf.__name__, "leaf")
+        self.assertIs(type(leaf.__wrapped__), type(lambda: None))
+
+        self.assertIsNone(btt.get_active())
+        outer = btt.Timings()
+        prev = btt.set_active(outer)
+        try:
+            self.assertIsNone(prev)
+            # Not tracing: calls made while no Timings is active aren't recorded.
+            self.assertIs(btt.set_active(None), outer)
+            setup()
+            self.assertIsNone(btt.set_active(outer))
+            self.assertEqual(outer.flush(), {})
+
+            setup()
+            guard()
+            with self.assertRaises(ValueError):
+                raises()
+            c = C()
+            self.assertEqual(c.method(1, k=2), (c, 1, 2))
+            self.assertEqual(C.method(c, 3), (c, 3, 0))
+
+            # A nested tracing pass records into its own Timings, then the
+            # enclosing one is restored.
+            inner = btt.Timings()
+            self.assertIs(btt.set_active(inner), outer)
+            leaf()
+            self.assertIs(btt.set_active(outer), inner)
+            self.assertEqual(set(inner.flush()), {"test_btt_leaf"})
+        finally:
+            btt.set_active(prev)
+
+        totals = outer.flush()
+        self.assertEqual(
+            set(totals),
+            {
+                "test_btt_leaf",
+                "test_btt_builder",
+                "test_btt_in_builder",
+                "test_btt_guard",
+                "test_btt_setup",
+                "test_btt_raises",
+                "test_btt_method",
+            },
+        )
+        self.assertGreaterEqual(totals["test_btt_leaf"], sleep_s * 1e9)
+        # exclusive: setup leaves out the time of leaf() and builder().
+        self.assertLess(totals["test_btt_setup"], sleep_s * 1e9 / 2)
+        self.assertEqual(outer.flush(), {})
+
     @dynamo_config.patch(
         {
             "log_compilation_metrics": True,
@@ -1112,7 +1448,7 @@ class TestDynamoTimed(TestCase):
 
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(test1)(torch.randn(1))
+            torch.compile(test1)(torch.randn(1))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertIn(
             '"job_id": "test_job_id"',
@@ -1127,14 +1463,14 @@ class TestDynamoTimed(TestCase):
     def test_ir_count(self):
         # Different python versions have different potential IR counts.
         version = (sys.version_info[0], sys.version_info[1])
-        self.assertIn(version, ((3, 9), (3, 10), (3, 11), (3, 12), (3, 13), (3, 14)))
+        self.assertIn(version, ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14), (3, 15)))
         first, second = {
-            (3, 9): (10, 6),
             (3, 10): (10, 6),
             (3, 11): (11, 7),
             (3, 12): (11, 7),
             (3, 13): (11, 7),
             (3, 14): (11, 7),
+            (3, 15): (11, 7),
         }[version]
 
         def test1(x):
@@ -1144,7 +1480,7 @@ class TestDynamoTimed(TestCase):
 
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(test1)(torch.randn(10, 10))
+            torch.compile(test1)(torch.randn(10, 10))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].ir_count, first)
 
@@ -1154,7 +1490,7 @@ class TestDynamoTimed(TestCase):
 
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(test2)(torch.randn(10, 10))
+            torch.compile(test2)(torch.randn(10, 10))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].ir_count, second)
 
@@ -1172,7 +1508,7 @@ class TestDynamoTimed(TestCase):
 
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(graph_module)(torch.randn(6, 6))
+            torch.compile(graph_module)(torch.randn(6, 6))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(
             compilation_events[0].inductor_provenance,
@@ -1185,7 +1521,7 @@ class TestDynamoTimed(TestCase):
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
 
-            @torch.compile()
+            @torch.compile()  # noqa: UNSPECIFIED_BACKEND
             def f(x):
                 return x * x
 
@@ -1204,7 +1540,7 @@ class TestDynamoTimed(TestCase):
             mock.patch("torch._dynamo.utils.log_compilation_event") as log_event,
         ):
 
-            @torch.compile()
+            @torch.compile()  # noqa: UNSPECIFIED_BACKEND
             def f(x):
                 return x * x
 
@@ -1235,7 +1571,7 @@ class TestDynamoTimed(TestCase):
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
             m = ModelSimple()
-            torch.compile(m)(torch.randn(1, 10, 10))
+            torch.compile(m)(torch.randn(1, 10, 10))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].param_numel, 520)
         self.assertEqual(compilation_events[0].param_bytes, 4 * 520)
@@ -1253,7 +1589,7 @@ class TestDynamoTimed(TestCase):
         compilation_events = []
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
             m = ModelWrapped()
-            torch.compile(m)(torch.randn(1, 10, 10))
+            torch.compile(m)(torch.randn(1, 10, 10))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].param_numel, 1040)
         self.assertEqual(compilation_events[0].param_bytes, 4 * 1040)
@@ -1265,7 +1601,7 @@ class TestDynamoTimed(TestCase):
         m = nn.Sequential(l1, nn.Sequential(l1, l2))
         self.assertEqual([x.numel() for x in m.parameters()], [16, 4, 16, 4])
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(m)(torch.randn(4, 4))
+            torch.compile(m)(torch.randn(4, 4))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].param_numel, 40)
         self.assertEqual(compilation_events[0].param_bytes, 4 * 40)
@@ -1278,7 +1614,7 @@ class TestDynamoTimed(TestCase):
         m = nn.Sequential(l1, nn.Sequential(l2))
         self.assertEqual([x.numel() for x in m.parameters()], [16, 4, 4])
         with mock.patch("torch._dynamo.utils.log_compilation_event") as log_event:
-            torch.compile(m)(torch.randn(4, 4))
+            torch.compile(m)(torch.randn(4, 4))  # noqa: UNSPECIFIED_BACKEND
             compilation_events = [arg[0][0] for arg in log_event.call_args_list]
         self.assertEqual(compilation_events[0].param_numel, 24)
         self.assertEqual(compilation_events[0].param_bytes, 4 * 24)
@@ -1286,10 +1622,12 @@ class TestDynamoTimed(TestCase):
 
 
 class TestTimedSync(TestCase):
-    def test_timed_syncs_on_accelerator(self, device):
-        if torch.device(device).type == "cpu":
-            self.skipTest("sync only triggered for non-CPU devices")
+    hw_classification = HardwareClassification.ACCELERATOR
+    setUp = preserves_device_selection(TestCase.setUp)
+    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
 
+    @onlyAccelerator
+    def test_timed_syncs_on_accelerator(self, device):
         from torch._dynamo.utils import timed
 
         called = []
@@ -1312,6 +1650,8 @@ class TestInductorConfigParsingForLogging(TestCase):
     """
     Test for parsing inductor config for logging in CompilationMetrics.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     class TestObject:
         def __init__(self, a, b):
@@ -1358,27 +1698,54 @@ class TestInductorConfigParsingForLogging(TestCase):
             """"name": "Value is not JSON serializable", "some": true}, """
             """"some": {"name": "Value is not JSON serializable", "some": true}}"""
         )
-        mocked_inductor_config.get_config_copy.return_value = test_mock_config
+        get_copy = mocked_inductor_config.get_serializable_config_copy
+        get_copy.return_value = test_mock_config
         inductor_config_json = utils._scrubbed_inductor_config_for_logging()
         self.assertEqual(inductor_config_json, expected)
 
         expected = "{}"
-        mocked_inductor_config.get_config_copy.return_value = {obj: obj}
+        get_copy.return_value = {obj: obj}
         inductor_config_json = utils._scrubbed_inductor_config_for_logging()
         self.assertEqual(inductor_config_json, expected)
 
         expected = "Inductor Config is not JSON serializable"
-        mocked_inductor_config.get_config_copy.return_value = obj
+        get_copy.return_value = obj
         inductor_config_json = utils._scrubbed_inductor_config_for_logging()
         self.assertEqual(inductor_config_json, expected)
 
         expected = None
-        mocked_inductor_config.get_config_copy.return_value = None
+        get_copy.return_value = None
         inductor_config_json = utils._scrubbed_inductor_config_for_logging()
         self.assertEqual(inductor_config_json, expected)
 
+    def test_inductor_config_logging_does_not_copy_custom_passes(self):
+        # Custom passes can hold arbitrary objects, such as FX graphs and the fake
+        # tensors in their metadata. Logging only serializes the config, so it
+        # must not deep-copy them.
+        from torch._inductor.custom_graph_pass import CustomGraphPass
+
+        copied = []
+
+        class RecordingPass(CustomGraphPass):
+            def __call__(self, graph):
+                pass
+
+            def uuid(self):
+                return None
+
+            def __deepcopy__(self, memo):
+                copied.append(self)
+                return self
+
+        with inductor_config.patch(post_grad_custom_pre_pass=RecordingPass()):
+            inductor_config_json = utils._scrubbed_inductor_config_for_logging()
+        self.assertEqual(copied, [])
+        self.assertNotIn("post_grad_custom_pre_pass", json.loads(inductor_config_json))
+
 
 class TestFunctorchConfigParsingForLogging(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_functorch_config_jsonify(self):
         functorch_config_json = utils._functorch_config_for_logging()
         self.assertIsInstance(functorch_config_json, str)
@@ -1392,15 +1759,31 @@ class TestFunctorchConfigParsingForLogging(TestCase):
         self.assertNotIn("TYPE_CHECKING", parsed)
         self.assertNotIn("_save_config_ignore", parsed)
 
+    def test_functorch_config_logging_does_not_copy_joint_custom_pass(self):
+        copied = []
+
+        class RecordingPass:
+            def __call__(self, graph, joint_inputs):
+                return graph
+
+            def __deepcopy__(self, memo):
+                copied.append(self)
+                return self
+
+        with torch._functorch.config.patch(joint_custom_pass=RecordingPass()):
+            functorch_config_json = utils._functorch_config_for_logging()
+        self.assertEqual(copied, [])
+        self.assertNotIn("joint_custom_pass", json.loads(functorch_config_json))
+
     @mock.patch("torch._dynamo.utils.torch._functorch.config")
     def test_functorch_config_none(self, mocked_config):
-        mocked_config.get_config_copy.side_effect = AttributeError
+        mocked_config.get_serializable_config_copy.side_effect = AttributeError
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
 
     @mock.patch("torch._dynamo.utils.torch._functorch.config")
     def test_functorch_config_runtime_error(self, mocked_config):
-        mocked_config.get_config_copy.side_effect = RuntimeError
+        mocked_config.get_serializable_config_copy.side_effect = RuntimeError
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
 

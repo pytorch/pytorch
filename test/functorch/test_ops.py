@@ -44,6 +44,8 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    IS_CPU_CAPABILITY_ZVECTOR,
     is_iterable_of_tensors,
     noncontiguous_like,
     parametrize,
@@ -352,6 +354,14 @@ def is_inplace(op, variant):
     return variant is op.get_inplace()
 
 
+_all_ops = op_db + additional_op_db + autograd_function_db
+_autograd_ops = [op for op in _all_ops if op.supports_autograd]
+_outplace_autograd_ops = [op for op in _autograd_ops if not is_inplace(op, op.get_op())]
+_forward_ad_ops = [op for op in _all_ops if op.supports_forward_ad]
+_outplace_ops = [op for op in _all_ops if not is_inplace(op, op.get_op())]
+_gradgrad_ops = [op for op in _autograd_ops if op.supports_gradgrad]
+
+
 vjp_fail = {
     xfail("tensor_split"),  # data_ptr composite compliance
     # Very minor accuracy issue on ROCm
@@ -403,7 +413,6 @@ aliasing_ops_list_return = {
 skip_noncontig = {
     "_batch_norm_with_update",
     "as_strided_copy",
-    "native_group_norm",
 }
 
 bool_unsupported_ordered_ops = {
@@ -441,9 +450,11 @@ complex_ordered_op_db = tuple(
 
 @unittest.skipIf(TEST_WITH_ASAN, "tests time out with asan, are probably redundant")
 @unMarkDynamoStrictTest
-class TestOperators(TestCase):
+class TestOperatorsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         vjp_fail.union(
             {
@@ -470,14 +481,15 @@ class TestOperators(TestCase):
                 decorate(
                     "nn.functional.scaled_dot_product_attention",
                     decorator=expectedFailureIf(not TEST_WITH_ROCM),
-                ),  # Works on ROCm
+                    device_type=("cpu", "cuda"),
+                ),  # Works on ROCm and XPU
                 xfail("torch.ops.aten._flash_attention_forward"),
                 xfail("torch.ops.aten._efficient_attention_forward"),
             }
         ),
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_grad",
         (
             tol1(
@@ -503,17 +515,38 @@ class TestOperators(TestCase):
             tol1(
                 "__rmatmul__",
                 {torch.float32: tol(atol=3e-04, rtol=3e-04)},
-                device_type="cuda",
+                device_type=("cuda", "xpu"),
             ),
             tol1(
                 "matmul",
                 {torch.float32: tol(atol=3e-04, rtol=3e-04)},
-                device_type="cuda",
+                device_type=("cuda", "xpu"),
+            ),
+            tol1(
+                "nn.functional.conv_transpose3d",
+                {torch.float32: tol(atol=5e-05, rtol=9e-05)},
+                device_type="xpu",
+            ),
+            tol1(
+                "nn.functional.scaled_dot_product_attention",
+                {torch.float32: tol(atol=5e-05, rtol=1.3e-06)},
+                device_type="xpu",
             ),
             tol1(
                 "pca_lowrank",
                 {torch.float32: tol(atol=3e-05, rtol=4e-06)},
                 device_type="cpu",
+            ),
+            *(
+                [
+                    tol1(
+                        "grid_sampler_2d",
+                        {torch.float32: tol(atol=1e-04, rtol=1e-04)},
+                        device_type="cpu",
+                    )
+                ]
+                if IS_CPU_CAPABILITY_ZVECTOR
+                else []
             ),
         ),
     )
@@ -573,7 +606,7 @@ class TestOperators(TestCase):
                 self.assertEqual(result_noncontig, expected)
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_forward_ad_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         set(
             {
@@ -586,10 +619,6 @@ class TestOperators(TestCase):
                     "nn.functional.max_unpool2d"
                 ),  # fails everywhere except on windows
                 skip("nn.functional.max_unpool3d"),  # fails everywhere except on mac
-                # Tensor-likes are not close
-                xfail("native_batch_norm", device_type="cpu"),
-                # Tensor-likes are not close
-                xfail("_native_batch_norm_legit", device_type="cpu"),
                 xfail("nn.functional.scaled_dot_product_attention"),
                 xfail("torch.ops.aten._flash_attention_forward"),
                 xfail("torch.ops.aten._efficient_attention_forward"),
@@ -613,7 +642,7 @@ class TestOperators(TestCase):
         ),
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_jvp",
         (
             tol1(
@@ -639,6 +668,24 @@ class TestOperators(TestCase):
                 "nn.functional.batch_norm", {torch.float32: tol(atol=4e-05, rtol=5e-05)}
             ),
             tol1("nn.functional.conv2d", {torch.float32: tol(atol=4e-05, rtol=5e-05)}),
+            # These exceed the float32 default on CPU only: addbmm on x86, matmul and
+            # __rmatmul__ on aarch64 (rel 2.6e-05); cpu is the narrowest device_type
+            # that covers aarch64.
+            tol1(
+                "addbmm",
+                {torch.float32: tol(atol=1e-04, rtol=1.3e-05)},
+                device_type="cpu",
+            ),
+            tol1(
+                "matmul",
+                {torch.float32: tol(atol=1e-04, rtol=1e-04)},
+                device_type="cpu",
+            ),
+            tol1(
+                "__rmatmul__",
+                {torch.float32: tol(atol=1e-04, rtol=1e-04)},
+                device_type="cpu",
+            ),
             tol1("svd_lowrank", {torch.float32: tol(atol=5e-05, rtol=5e-05)}),
             tol1("pca_lowrank", {torch.float32: tol(atol=5e-05, rtol=5e-05)}),
             tol1(
@@ -742,7 +789,7 @@ class TestOperators(TestCase):
             self.assertEqual(noncontig_tangent_outs, expected_tangent_outs)
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         vjp_fail.union(
             {
@@ -757,7 +804,8 @@ class TestOperators(TestCase):
                 decorate(
                     "nn.functional.scaled_dot_product_attention",
                     decorator=expectedFailureIf(not TEST_WITH_ROCM),
-                ),  # Works on ROCm
+                    device_type=("cpu", "cuda"),
+                ),  # Works on ROCm and XPU
                 xfail("torch.ops.aten._flash_attention_forward"),
                 xfail("torch.ops.aten._efficient_attention_forward"),
                 # BUG
@@ -769,13 +817,13 @@ class TestOperators(TestCase):
         ),
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vjp",
         (
             tol1(
                 "nn.functional.conv_transpose3d",
                 {torch.float32: tol(atol=5e-05, rtol=9e-05)},
-                device_type="cuda",
+                device_type=("cuda", "xpu"),
             ),
             tol1(
                 "nn.functional.binary_cross_entropy_with_logits",
@@ -784,6 +832,11 @@ class TestOperators(TestCase):
             tol1(
                 "nn.functional.multi_head_attention_forward",
                 {torch.float32: tol(atol=2e-03, rtol=2e-04)},
+            ),
+            tol1(
+                "nn.functional.scaled_dot_product_attention",
+                {torch.float32: tol(atol=5e-05, rtol=1.3e-06)},
+                device_type="xpu",
             ),
             tol1("__rmatmul__", {torch.float32: tol(atol=1e-05, rtol=1e-05)}),
             tol1("matmul", {torch.float32: tol(atol=1e-05, rtol=1e-05)}),
@@ -794,6 +847,17 @@ class TestOperators(TestCase):
             tol1("linalg.multi_dot", {torch.float32: tol(atol=1e-04, rtol=1e-04)}),
             tol1("svd_lowrank", {torch.float32: tol(atol=1e-04, rtol=1e-04)}),
             tol1("pca_lowrank", {torch.float32: tol(atol=1e-04, rtol=1e-04)}),
+            *(
+                [
+                    tol1(
+                        "grid_sampler_2d",
+                        {torch.float32: tol(atol=1e-04, rtol=1e-04)},
+                        device_type="cpu",
+                    )
+                ]
+                if IS_CPU_CAPABILITY_ZVECTOR
+                else []
+            ),
         ),
     )
     def test_vjp(self, device, dtype, op):
@@ -844,7 +908,7 @@ class TestOperators(TestCase):
 
             _test(f, inplace=True)
 
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_gradgrad_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         vjp_fail.union(
             {
@@ -869,7 +933,7 @@ class TestOperators(TestCase):
         ),
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vjpvjp",
         (
             tol1(
@@ -950,13 +1014,17 @@ class TestOperators(TestCase):
                 # (3) encountering this error in PyTorch internals.
                 xfail("index_reduce", "prod"),
                 decorate(
-                    "linalg.householder_product", decorator=runOnRocm
+                    "linalg.householder_product",
+                    decorator=runOnRocm,
                 ),  # works on ROCm
-                xfail(
-                    # nans
-                    "masked.softmax",
-                    device_type="cpu",
-                ),
+                # nans
+                xfail("masked.softmax", device_type="cpu"),
+                # The 0-d sample's mask is one bool drawn from the device RNG;
+                # on CUDA, ROCm and XPU it is False, so the input is fully masked
+                # out, where the output is documented undefined (eager gives nan,
+                # vmap 0). https://github.com/pytorch/pytorch/issues/196289
+                xfail("masked.softmax", device_type=("cuda", "xpu")),
+                xfail("masked.softmin", device_type=("cuda", "xpu")),
                 xfail("native_layer_norm"),  # vmap: inplace into a regular tensor
                 # got a batched tensor as input while the running_mean or running_var,
                 # which will be updated in place, were not batched.
@@ -991,17 +1059,6 @@ class TestOperators(TestCase):
                 xfail(
                     "nn.functional.layer_norm"
                 ),  # vmap: inplace into a regular tensor
-                # RuntimeError: NYI: querying is_contiguous inside of vmap
-                # for memory_format other than torch.contiguous_formats
-                xfail("nn.functional.max_pool2d"),
-                # RuntimeError: NYI: Tensor.clone(memory_format) inside vmap is only
-                # supported with memory_format torch.preserve_format or
-                # torch.contiguous_format (got ChannelsLast)
-                xfail("nn.functional.max_unpool2d"),
-                # RuntimeError: NYI: Tensor.clone(memory_format) inside vmap is only
-                # supported with memory_format torch.preserve_format
-                # or torch.contiguous_format (got ChannelsLast)s
-                xfail("nn.functional.max_unpool2d", "grad"),
                 xfail(
                     "nn.functional.rrelu"
                 ),  # RuntimeError: vmap: we do not yet support aten::rrelu_with_noise.
@@ -1031,19 +1088,27 @@ class TestOperators(TestCase):
                 xfail("_native_batch_norm_legit"),
                 # TODO: implement batching rule
                 xfail("_batch_norm_with_update"),
+                skip("native_group_norm"),  # takes too long
             }
         ),
     )
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_gradgrad_ops, allowed_dtypes=(torch.float,))
     @toleranceOverride({torch.float32: tol(atol=1e-04, rtol=1e-04)})
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vmapvjpvjp",
         (
             tol1("linalg.svd", {torch.float32: tol(atol=1e-03, rtol=5e-04)}),
             tol1("linalg.lu", {torch.float32: tol(atol=5e-04, rtol=7e-04)}),
             tol1("linalg.lu_factor", {torch.float32: tol(atol=2e-03, rtol=2e-02)}),
             tol1("linalg.multi_dot", {torch.float32: tol(atol=2e-03, rtol=2e-04)}),
+            # CUDA exceeds the test default here (rel 3.0e-04); CPU and XPU do not.
+            tol2(
+                "linalg.pinv",
+                "hermitian",
+                {torch.float32: tol(atol=1e-03, rtol=1e-03)},
+                device_type="cuda",
+            ),
             tol1("svd", {torch.float32: tol(atol=1e-03, rtol=5e-04)}),
             tol1("matrix_exp", {torch.float32: tol(atol=1e-03, rtol=5e-04)}),
             tol1("masked.prod", {torch.float32: tol(atol=2e-03, rtol=2e-04)}),
@@ -1053,7 +1118,6 @@ class TestOperators(TestCase):
         {
             xfail("as_strided", "partial_views"),
             xfail("as_strided_copy"),
-            xfail("native_group_norm"),
         },
     )
     def test_vmapvjpvjp(self, device, dtype, op):
@@ -1160,9 +1224,6 @@ class TestOperators(TestCase):
             xfail("scatter_reduce", "prod"),  # item call
             # Batching rule not implemented for aten::_use_cudnn_ctc_loss.Tensor
             xfail("nn.functional.ctc_loss", device_type="cuda"),
-            # NYI: querying is_contiguous inside of vmap for memory_format other than torch.contiguous_format
-            xfail("nn.functional.max_unpool2d"),
-            xfail("nn.functional.max_unpool2d", "grad"),
             xfail("sparse.sampled_addmm", ""),
             xfail("sparse.mm", "reduce"),
             xfail("as_strided_scatter", ""),  # calls as_strided
@@ -1172,10 +1233,10 @@ class TestOperators(TestCase):
     )
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @toleranceOverride({torch.float32: tol(atol=1e-04, rtol=1e-04)})
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vmapvjp",
         (
             tol1(
@@ -1189,6 +1250,13 @@ class TestOperators(TestCase):
             tol1(
                 "linalg.householder_product",
                 {torch.float32: tol(atol=3e-04, rtol=9e-04)},
+                device_type=("cuda", "xpu"),
+            ),
+            # CPU (x86, aarch64, macOS arm64) exceeds the CUDA and XPU value above.
+            tol1(
+                "linalg.householder_product",
+                {torch.float32: tol(atol=1e-03, rtol=5e-03)},
+                device_type="cpu",
             ),
             tol1(
                 "matrix_exp",
@@ -1213,7 +1281,6 @@ class TestOperators(TestCase):
                 xfail("as_strided"),
                 xfail("as_strided_copy"),
                 xfail("as_strided", "partial_views"),
-                xfail("native_group_norm"),
             }
         ),
     )
@@ -1308,10 +1375,10 @@ class TestOperators(TestCase):
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_outplace_ops, allowed_dtypes=(torch.float,))
     @toleranceOverride({torch.float32: tol(atol=1e-04, rtol=1e-04)})
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vmapjvpall",
         (
             tol1(
@@ -1323,13 +1390,16 @@ class TestOperators(TestCase):
                 "linalg.householder_product",
                 {torch.float32: tol(atol=2e-04, rtol=9e-3)},
             ),
+            tol1(
+                "linalg.polar",
+                {torch.float32: tol(atol=2e-04, rtol=1e-4)},
+            ),
         ),
     )
     @skipOps(
         vmapjvpall_fail.union(
             {
                 xfail("as_strided_copy"),
-                xfail("native_group_norm"),
             }
         ),
     )
@@ -1349,9 +1419,7 @@ class TestOperators(TestCase):
             return
 
         for sample in samples:
-            arg_values = [sample.input] + list(sample.args)
             kwarg_values = sample.kwargs
-            args = tuple(arg_values) + tuple(kwarg_values)
             fn, args = get_jvp_variant_primals_tangents(op, sample)
             is_batch_norm_and_training = is_batch_norm_training(op.name, kwarg_values)
             generator = get_fallback_and_vmap_exhaustive(
@@ -1360,7 +1428,7 @@ class TestOperators(TestCase):
             for loop_out, batched_out in generator:
                 self.assertEqual(loop_out, batched_out)
 
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_outplace_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         vmapjvpall_fail.union(
             {
@@ -1370,9 +1438,6 @@ class TestOperators(TestCase):
                 xfail(
                     "cdouble"
                 ),  # RuntimeError: required rank 4 tensor to use channels_last format
-                xfail("cumprod"),
-                xfail("masked_fill"),
-                xfail("fill"),
                 skip("masked.mean"),  # ???
                 xfail("masked_scatter"),
                 xfail("put"),
@@ -1395,9 +1460,7 @@ class TestOperators(TestCase):
                 xfail("linalg.lu", ""),
                 xfail("nn.functional.dropout3d", ""),
                 xfail("as_strided_scatter", ""),
-                xfail("masked.cumprod", ""),
                 xfail("renorm"),  # hit vmap fallback, which is disabled
-                xfail("native_group_norm"),
             }
         ),
     )
@@ -1416,9 +1479,7 @@ class TestOperators(TestCase):
 
         def test():
             for sample in samples:
-                arg_values = [sample.input] + list(sample.args)
                 kwarg_values = sample.kwargs
-                args = tuple(arg_values) + tuple(kwarg_values)
                 fn, args = get_jvp_variant_primals_tangents(op, sample)
                 is_batch_norm_and_training = is_batch_norm_training(
                     op.name, kwarg_values
@@ -1434,7 +1495,7 @@ class TestOperators(TestCase):
 
         check_vmap_fallback(self, test, op, dry_run=False)
 
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @toleranceOverride({torch.float32: tol(atol=1e-04, rtol=1e-04)})
     @skipOps(
         vmapvjp_fail.union(
@@ -1445,13 +1506,11 @@ class TestOperators(TestCase):
                 xfail("view_as_complex"),
                 xfail("cummax"),
                 xfail("cummin"),
-                xfail("fill"),
                 xfail(
                     "narrow"
                 ),  # Batching rule not implemented for `narrow.Tensor` (and view op)
                 xfail("special.log_ndtr"),
                 xfail("linalg.householder_product"),
-                xfail("masked_fill"),
                 xfail("masked_scatter"),
                 xfail("masked_select"),
                 xfail("nanquantile"),
@@ -1518,7 +1577,6 @@ class TestOperators(TestCase):
                 xfail(
                     "index_fill"
                 ),  # aten::_unique hit the vmap fallback which is currently disabled
-                xfail("native_group_norm"),
                 xfail(
                     "torch.ops.aten._scaled_dot_product_flash_attention_for_cpu"
                 ),  # aten::_scaled_dot_product_flash_attention_for_cpu hit the vmap fallback which is currently disabled
@@ -1567,7 +1625,10 @@ class TestOperators(TestCase):
 
         check_vmap_fallback(self, test, op, dry_run=False)
 
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(
+        [op for op in _outplace_autograd_ops if op.name != "nn.functional.dropout"],
+        allowed_dtypes=(torch.float,),
+    )
     @skipOps(
         vjp_fail.union(
             {
@@ -1613,7 +1674,6 @@ class TestOperators(TestCase):
                 xfail("nn.functional.dropout2d", ""),
                 xfail("svd_lowrank", ""),
                 xfail("pca_lowrank", ""),
-                xfail("clamp"),
                 # something weird happening with channels_last
                 xfail("bfloat16"),
                 xfail("double"),
@@ -1630,7 +1690,6 @@ class TestOperators(TestCase):
                 # TODO: implement batching rule
                 xfail("_batch_norm_with_update"),
                 xfail("as_strided", "partial_views"),
-                xfail("native_group_norm"),
             }
         ),
     )
@@ -1709,7 +1768,7 @@ class TestOperators(TestCase):
         else:
             self.assertEqual(jacobian_jvp, jacobian_vjp)
 
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         vjp_fail.union(
             {
@@ -1723,8 +1782,10 @@ class TestOperators(TestCase):
                 ),  # NYI: forward-AD for _embedding_bag
                 xfail(
                     "nn.functional.grid_sample", ""
-                ),  # NYI: forward AD for grid_sampler_2d
-                xfail("grid_sampler_2d", ""),  # NYI: forward AD for grid_sampler_2d
+                ),  # NYI: forward AD for grid_sampler_2d_backward
+                xfail(
+                    "grid_sampler_2d", ""
+                ),  # NYI: forward AD for grid_sampler_2d_backward
                 xfail(
                     "nn.functional.hardsigmoid", ""
                 ),  # NYI: forward AD for hardsigmoid_backward
@@ -1769,25 +1830,42 @@ class TestOperators(TestCase):
         ),
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_jvpvjp",
         (
-            tol1("masked.prod", {torch.float32: tol(atol=1e-04, rtol=1.3e-05)}),
+            tol1(
+                "nn.functional.conv_transpose3d",
+                {torch.float32: tol(atol=5e-05, rtol=9e-05)},
+                device_type="xpu",
+            ),
+            tol1(
+                "masked.prod",
+                {torch.float32: tol(atol=1e-04, rtol=1.3e-05)},
+                device_type=("cuda", "xpu"),
+            ),
+            # CPU reaches rel 3.4e-05 here, past the CUDA and XPU value above.
+            tol1(
+                "masked.prod",
+                {torch.float32: tol(atol=1e-04, rtol=5e-05)},
+                device_type="cpu",
+            ),
             tol1("masked.cumprod", {torch.float32: tol(atol=1e-04, rtol=5e-04)}),
+            # CPU (rel 6.7e-05) and CUDA exceed the float32 default here; XPU does not.
             tol1(
                 "cumprod",
                 {torch.float32: tol(atol=1e-03, rtol=5e-04)},
-                device_type="cuda",
+                device_type=("cpu", "cuda"),
             ),
             tol1(
                 "linalg.det",
                 {torch.float32: tol(atol=3e-05, rtol=5e-06)},
                 device_type="cuda",
             ),
+            # CPU and CUDA exceed the float32 default here; XPU does not.
             tol1(
                 "linalg.vander",
                 {torch.float32: tol(atol=1e-04, rtol=1.3e-05)},
-                device_type="cuda",
+                device_type=("cpu", "cuda"),
             ),
             tol1(
                 "nn.functional.group_norm", {torch.float32: tol(atol=1e-03, rtol=1e-03)}
@@ -1878,6 +1956,7 @@ class TestOperators(TestCase):
                 skip("broadcast_tensors"),
                 skip("linalg.lstsq"),
                 skip("nn.functional.bilinear"),
+                skip("native_group_norm"),
                 skip("native_layer_norm"),
                 skip("ormqr"),
                 # Not actually a problem
@@ -1945,10 +2024,10 @@ class TestOperators(TestCase):
                 xfail("nn.functional.gaussian_nll_loss"),  # data depenedant flow
                 xfail(
                     "nn.functional.grid_sample"
-                ),  # Forward AD not implemented and no decomposition
+                ),  # NYI: forward AD for grid_sampler_2d_backward
                 xfail(
                     "grid_sampler_2d"
-                ),  # Forward AD not implemented and no decomposition
+                ),  # NYI: forward AD for grid_sampler_2d_backward
                 xfail(
                     "nn.functional.hardsigmoid"
                 ),  # Forward AD not implemented and no decomposition
@@ -1962,10 +2041,6 @@ class TestOperators(TestCase):
                 # running_mean or running_var, which will be updated in place,
                 # were not batched.
                 xfail("nn.functional.instance_norm"),
-                # NYI: Tensor.clone(memory_format) inside vmap is only supported with
-                # memory_format torch.preserve_format or torch.contiguous_format (got ChannelsLast)
-                xfail("nn.functional.max_unpool2d"),
-                xfail("nn.functional.max_unpool2d", "grad"),
                 xfail(
                     "nn.functional.multi_margin_loss"
                 ),  # Forward AD not implemented and no decomposition
@@ -2016,20 +2091,39 @@ class TestOperators(TestCase):
                 # TODO: implement batching rule
                 xfail("_batch_norm_with_update"),
                 xfail("native_dropout_backward"),
-                xfail("native_group_norm"),
             }
         ),
     )
-    @ops(op_db + additional_op_db + autograd_function_db, allowed_dtypes=(torch.float,))
+    @ops(_autograd_ops, allowed_dtypes=(torch.float,))
     @toleranceOverride({torch.float32: tol(atol=1e-04, rtol=1e-04)})
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vmapjvpvjp",
         (
+            # Batched QR derivatives on GB300 can exceed 1e-4 absolute error.
+            tol1(
+                "linalg.qr",
+                {torch.float32: tol(atol=2e-04, rtol=1e-04)},
+                device_type="cuda",
+            ),
             tol1("linalg.svd", {torch.float32: tol(atol=5e-04, rtol=5e-04)}),
+            # aarch64 reaches abs 5.2e-04 here, past the test default of 1e-04; cpu is
+            # the narrowest device_type that covers it.
+            tol1(
+                "corrcoef",
+                {torch.float32: tol(atol=1e-03, rtol=1e-03)},
+                device_type="cpu",
+            ),
             tol1(
                 "linalg.householder_product",
                 {torch.float32: tol(atol=5e-03, rtol=5e-03)},
+                device_type=("cuda", "xpu"),
+            ),
+            # CPU (x86, aarch64, macOS arm64) exceeds the CUDA and XPU value above.
+            tol1(
+                "linalg.householder_product",
+                {torch.float32: tol(atol=5e-03, rtol=1e-02)},
+                device_type="cpu",
             ),
             tol1("linalg.multi_dot", {torch.float32: tol(atol=5e-04, rtol=5e-04)}),
             tol2(
@@ -2302,15 +2396,13 @@ class TestOperators(TestCase):
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
     @ops(
-        op_db + additional_op_db + autograd_function_db,
+        _autograd_ops,
         allowed_dtypes=(torch.float32, torch.double),
     )
     @skipOps(
         {
             # The size of tensor a (4) must match the size of tensor b (10) at non-singleton dimension 0
             xfail("masked_select"),
-            xfail("nn.functional.max_unpool2d", "grad"),  # contiguous call
-            xfail("nn.functional.max_unpool2d"),  # contiguous call
             xfail("to_sparse"),  # dispatch key issue
             xfail("torch.ops.aten._efficient_attention_forward"),  # outputs ints
             # https://github.com/pytorch/pytorch/issues/96560#issuecomment-2151063723
@@ -2341,12 +2433,10 @@ class TestOperators(TestCase):
             skip("sparse.sampled_addmm", ""),
             skip("sparse.mm", "reduce"),
             skip("native_layer_norm", "", device_type="cpu"),
-            # Removed in next PR
-            skip("native_group_norm", dtypes=(torch.float32,), device_type="cpu"),
         },
     )
     @opsToleranceOverride(
-        "TestOperators",
+        "TestOperatorsDevice",
         "test_vmap_autograd_grad",
         (
             tol1(
@@ -2376,11 +2466,14 @@ class TestOperators(TestCase):
             tol1(
                 "nn.functional.conv2d",
                 {torch.float32: tol(atol=5e-05, rtol=5e-05)},
-                device_type="cuda",
+            ),
+            tol1(
+                "nn.functional.scaled_dot_product_attention",
+                {torch.float32: tol(atol=5e-05, rtol=1.3e-06)},
+                device_type="xpu",
             ),
             tol1("svd_lowrank", {torch.float32: tol(atol=5e-05, rtol=5e-05)}),
             tol1("pca_lowrank", {torch.float32: tol(atol=5e-05, rtol=5e-05)}),
-            tol1("native_group_norm", {torch.float32: tol(atol=5e-5, rtol=5e-6)}),
         ),
     )
     def test_vmap_autograd_grad(self, device, dtype, op):
@@ -2447,7 +2540,7 @@ class TestOperators(TestCase):
             for loop_out, batched_out in generator:
                 self.assertEqual(loop_out, batched_out)
 
-    def test_vmapvmapjvp_linalg_solve(self):
+    def test_vmapvmapjvp_linalg_solve(self, device):
         ops = [op for op in op_db if op.name == "linalg.solve"]
         if len(ops) == 0:
             raise AssertionError("Expected at least one linalg.solve op")
@@ -2460,8 +2553,8 @@ class TestOperators(TestCase):
 
         # we want to check the case where A will be seen as contiguous by jvp but during the vmap calls will become
         # non-contiguous because vmap will expand. This will happen during both levels of vmap
-        A = torch.randn(4, 4)
-        k = torch.randn(4, 5, B1, B0)
+        A = torch.randn(4, 4, device=device)
+        k = torch.randn(4, 5, B1, B0, device=device)
         fn, args = get_jvp_variant_primals_tangents(
             torch.linalg.solve, SampleInput(A, args=(k,))
         )
@@ -2541,7 +2634,7 @@ class TestOperators(TestCase):
                     vjp(f, torch.randn_like(without_grad))
 
     @parametrize("grad_op", ["jvp", "vjp"])
-    def test_view_then_inplace_special(self, grad_op):
+    def test_view_then_inplace_special(self, device, grad_op):
         # some things in __getitem__ use at::index, which doesn't alias, so this tests a subset of them that do alias
         ops = [
             lambda x: x[0],
@@ -2557,7 +2650,7 @@ class TestOperators(TestCase):
                 op(captured).copy_(x)
                 return x
 
-            captured = torch.randn(4, 3, 3)
+            captured = torch.randn(4, 3, 3, device=device)
             without_grad = op(captured)
             if grad_op == "jvp":
                 with self.assertRaisesRegex(
@@ -2949,9 +3042,9 @@ class TestOperators(TestCase):
         sample_inputs = op.sample_inputs(device, dtype)
 
         for sample_input in sample_inputs:
-            # Check that the op raises NotImplementedError or appropriate failure
+            # Ordered operations either reject complex inputs or lack complex support.
             self.assertRaises(
-                RuntimeError,
+                (TypeError, NotImplementedError),
                 op,
                 sample_input.input,
                 *sample_input.args,
@@ -2959,8 +3052,7 @@ class TestOperators(TestCase):
             )
 
 
-only_for = ("cpu", "cuda")
-instantiate_device_type_tests(TestOperators, globals(), only_for=only_for)
+instantiate_device_type_tests(TestOperatorsDevice, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

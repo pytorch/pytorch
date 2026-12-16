@@ -262,7 +262,7 @@ def _kl_continuous_bernoulli_continuous_bernoulli(p, q):
 
 @register_kl(Dirichlet, Dirichlet)
 def _kl_dirichlet_dirichlet(p, q):
-    # From http://bariskurt.com/kullback-leibler-divergence-between-two-dirichlet-and-beta-distributions/
+    # From https://statproofbook.github.io/P/dir-kl.html
     sum_p_concentration = p.concentration.sum(-1)
     sum_q_concentration = q.concentration.sum(-1)
     t1 = sum_p_concentration.lgamma() - sum_q_concentration.lgamma()
@@ -612,7 +612,7 @@ def _kl_continuous_bernoulli_uniform(p, q):
             torch.ge(q.low, p.support.lower_bound),
             torch.le(q.high, p.support.upper_bound),
         ),
-        torch.ones_like(result) * inf,
+        inf,
         result,
     )
 
@@ -881,7 +881,7 @@ def _kl_uniform_continuous_bernoulli(p, q):
             torch.ge(p.high, q.support.upper_bound),
             torch.le(p.low, q.support.lower_bound),
         ),
-        torch.ones_like(result) * inf,
+        inf,
         result,
     )
 

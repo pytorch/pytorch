@@ -39,7 +39,7 @@ class TestTSan(TestCase):
 
         def profile_work():
             for _ in range(30):
-                with torch.profiler.profile(with_stack=True, with_modules=True):
+                with torch.profiler.profile(with_stack=True):
                     torch.ones(10)
 
         run_concurrently([profile_work] + [work] * 8)
@@ -56,6 +56,20 @@ class TestTSan(TestCase):
             grad_fns = run_concurrently(access_grad_fn, args=(y,), num_threads=4)
             for gf in grad_fns:
                 self.assertIs(gf, y.grad_fn)
+
+    def test_concurrent_generator_wrap(self):
+        # Concurrent Generator round trips.
+        with torch.library._scoped_library("_tsan_generator", "FRAGMENT") as lib:
+            lib.define("identity(Generator g) -> Generator")
+            lib.impl("identity", lambda g: g, "CompositeExplicitAutograd")
+            identity = torch.ops._tsan_generator.identity
+            gen = torch.Generator()
+
+            def rewrap():
+                for _ in range(500):
+                    self.assertIs(identity(gen), gen)
+
+            run_concurrently(rewrap, num_threads=4)
 
     def test_concurrent_config_flag_toggles(self):
         """Concurrently set/read process-global bool config flags.

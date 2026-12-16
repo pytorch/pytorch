@@ -3,8 +3,14 @@
  ******************************************************************************/
 
 #include <ATen/native/transformers/hip/flash_attn/flash_common_hip.hpp>
+#include <c10/hip/HIPException.h>
 #include <fmha_fwd.hpp>
 #include <mask.hpp>
+
+#if defined(FBCODE_CAFFE2)
+#include <c10/core/InferenceMode.h>
+#include <c10/util/env.h>
+#endif
 
 namespace pytorch_flash {
 
@@ -69,6 +75,7 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
                                           const at::Tensor v,
                                           const at::Tensor seqlens_q,
                                           const at::Tensor seqlens_k,
+                                          const std::optional<at::Tensor> &seqused_k,
                                           std::optional<at::Tensor> &attn_bias_,
                                           at::Tensor out,
                                           at::Tensor softmax_lse,
@@ -84,7 +91,7 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
 
     // attn_bias :(batch, nheads, max_seqlen_q, max_seqlen_k)
     // lse: (batch, nheads, max_seqlen_q)
-    // randval: (nheads, total_q, max_seqlen_k)
+    // randval: (nheads, total_q, max_seqlen_k), unpacked to 4-D before it is returned
 
     ck_tile::index_t total_q = q.size(0);
     ck_tile::index_t total_k = k.size(0);
@@ -136,6 +143,7 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
     args.o_ptr = out.data_ptr();
     args.seqstart_q_ptr = seqlens_q.data_ptr();
     args.seqstart_k_ptr = seqlens_k.data_ptr();
+    args.seqlen_k_ptr = seqused_k.has_value() ? seqused_k->data_ptr() : nullptr;
     args.sink_ptr = nullptr;
     args.seqlen_q = total_q;
     args.seqlen_k = total_k;
@@ -179,6 +187,47 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
     return args;
 }
 
+// The CK group-mode kernel writes the dropout randval of sequence i, head h at
+// rows cu_seqlens_q[i] .. cu_seqlens_q[i+1] of the packed
+// {num_heads, total_q, max_seqlen_k} buffer, columns 0 .. len_k_i (seqused_k[i]
+// if given, else the cu_seqlens_k difference); the rest of each row is not
+// written. Return it the way the dense CK path and the other varlen backends do,
+// {batch_size, num_heads, max_seqlen_q, max_seqlen_k}, zero outside each
+// sequence. The gather is indexed by output position, so the result only takes
+// rows inside a sequence; rows of q past cu_seqlens_q[-1] belong to none and are
+// never indexed (padding positions read row 0 and are zeroed). Device-side with
+// no host sync, so it also works under CUDA graph capture; debug path only.
+static at::Tensor unpack_varlen_dropout_randval(const at::Tensor& packed,
+                                                const at::Tensor& cu_seqlens_q,
+                                                const at::Tensor& cu_seqlens_k,
+                                                const std::optional<at::Tensor>& seqused_k,
+                                                int64_t batch_size,
+                                                int64_t max_seqlen_q) {
+    const int64_t num_heads = packed.size(0);
+    const int64_t max_seqlen_k = packed.size(2);
+    if (batch_size == 0 || max_seqlen_q == 0 || packed.size(1) == 0 || max_seqlen_k == 0) {
+        return at::zeros({batch_size, num_heads, max_seqlen_q, max_seqlen_k}, packed.options());
+    }
+    const auto cu_q = cu_seqlens_q.to(at::kLong);
+    const auto cu_k = cu_seqlens_k.to(at::kLong);
+    const auto start_q = cu_q.slice(0, 0, -1);
+    const auto len_q = cu_q.slice(0, 1).sub(start_q);
+    const auto len_k = seqused_k.has_value() ? seqused_k->to(at::kLong)
+                                             : cu_k.slice(0, 1).sub(cu_k.slice(0, 0, -1));
+    const auto i = at::arange(max_seqlen_q, cu_q.options());
+    const auto j = at::arange(max_seqlen_k, cu_q.options());
+    const auto row_valid = i.unsqueeze(0).lt(len_q.unsqueeze(1));  // {batch_size, max_seqlen_q}
+    const auto col_valid = j.unsqueeze(0).lt(len_k.unsqueeze(1));  // {batch_size, max_seqlen_k}
+    // Packed row of (sequence b, query i); padding positions use row 0 and are zeroed below.
+    const auto src_row = start_q.unsqueeze(1).add(i.unsqueeze(0)).masked_fill(row_valid.logical_not(), 0);
+    const auto valid = row_valid.unsqueeze(2).logical_and(col_valid.unsqueeze(1)).unsqueeze(1);
+    return packed.index_select(1, src_row.flatten())
+        .view({num_heads, batch_size, max_seqlen_q, max_seqlen_k})
+        .permute({1, 0, 2, 3})
+        .masked_fill(valid.logical_not(), 0)
+        .contiguous();
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
                   const at::Tensor &k,             // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
@@ -186,7 +235,7 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
                   std::optional<at::Tensor> &out_, // total_q x num_heads x head_size, total_k := \sum_{i=0}^{b} s_i
                   const at::Tensor &cu_seqlens_q,  // b+1
                   const at::Tensor &cu_seqlens_k,  // b+1
-                  std::optional<at::Tensor> & /*seqused_k*/,
+                  std::optional<at::Tensor> &seqused_k,
                   int max_seqlen_q,
                   const int max_seqlen_k,
                   const float p_dropout,
@@ -243,7 +292,8 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     const int total_q = q.size(0);
     const int total_k = k.size(0);
 
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    // batch_size is cu_seqlens_q.numel() - 1, so an empty cu_seqlens makes it negative.
+    TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least one element");
     TORCH_CHECK(head_size_og <= 256, "CK only supports head dimension at most 256");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
@@ -272,6 +322,13 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     CHECK_SHAPE(v, total_k, num_heads_k, head_size_og);
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+    if (seqused_k.has_value()) {
+        const auto& seqused = seqused_k.value();
+        TORCH_CHECK(seqused.dtype() == at::kInt, "seqused_k must have dtype int32");
+        CHECK_DEVICE(seqused);
+        CHECK_CONTIGUOUS(seqused);
+        CHECK_SHAPE(seqused, batch_size);
+    }
 
     at::Tensor q_padded, k_padded, v_padded;
     if (head_size_og % 8 != 0) {
@@ -303,16 +360,29 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     const int head_size_8x = round_multiple(head_size_og, 8);
 
     // Otherwise the kernel will be launched from cuda:0 device
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
+    at::cuda::CUDAGuard device_guard{q.get_device()};
 
     auto opts = q.options();
     bool has_lse = true;
+#if defined(FBCODE_CAFFE2)
+    // Only fbcode builds generate CK forward instances without LSE. There,
+    // TORCH_ROCM_FA_COMPUTE_LSE=0 skips the softmax LSE in this varlen forward under
+    // InferenceMode, where no backward pass can need it, and returns it as
+    // {num_heads, 0} rather than the meta shape. It applies to the whole process, so
+    // only set it when nothing in the process reads the LSE.
+    static const bool lse_opt_out =
+        c10::utils::check_env("TORCH_ROCM_FA_COMPUTE_LSE") == false;
+    if (lse_opt_out && c10::InferenceMode::is_enabled()) {
+        has_lse = false;
+        TORCH_WARN_ONCE(
+            "TORCH_ROCM_FA_COMPUTE_LSE=0: CK varlen flash attention skips the softmax LSE "
+            "under InferenceMode and returns it with shape (num_heads, 0).");
+    }
+#endif
     bool has_dropout = p_dropout > 0.0f;
 
     at::Tensor softmax_lse;
-    // TODO - check gradient, only training require lse
-    softmax_lse = at::empty({num_heads, total_q}, opts.dtype(at::kFloat));
+    softmax_lse = at::empty({num_heads, has_lse ? total_q : 0}, opts.dtype(at::kFloat));
 
     at::Tensor p;
     if (return_dropout_randval) {
@@ -328,8 +398,22 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
-    auto rng_state = at::empty({2}, opts.dtype(at::kLong));
-    auto rng_state_ptr = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+    // seed_t/offset_t are the philox seed/offset CK reads on the device, filled on the
+    // stream from the generator's PhiloxCudaState (device pointers during CUDA graph
+    // capture). They are returned so that mha_varlen_bwd_ck regenerates the same
+    // dropout mask, as separate int64 allocations (like the other backends' seed/offset)
+    // because each output of this op must own its storage; CK reads the bits as uint64.
+    at::Tensor seed_t, offset_t;
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr, nullptr};
+    if (has_dropout) {
+        seed_t = at::empty({}, opts.dtype(at::kLong));
+        offset_t = at::empty({}, opts.dtype(at::kLong));
+        drop_seed_offset = {reinterpret_cast<uint64_t*>(seed_t.data_ptr<int64_t>()),
+                            reinterpret_cast<uint64_t*>(offset_t.data_ptr<int64_t>())};
+    } else {
+        seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+        offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+    }
 
     if (p_dropout > 0.0)  {
         auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
@@ -338,7 +422,9 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
         hipLaunchKernelGGL(
-            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state_ptr);
+            flash::ParsePhiloxCudaState, dim3(1), dim3(1), 0, at::cuda::getCurrentCUDAStream(),
+            philox_args, drop_seed_offset.first, drop_seed_offset.second);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     // remove const from attn_bias_
@@ -349,8 +435,9 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
 
-    if (max_seqlen_k > 0) {
-        auto drop_seed_offset = std::make_pair(rng_state_ptr, rng_state_ptr + 1);
+    // An empty batch or key sequence has no work: the tensors allocated above are
+    // already the correct empty result, so skip the launch rather than reject it.
+    if (batch_size > 0 && max_seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         ck_tile::stream_config stream_config{stream};
 
@@ -372,6 +459,7 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
                 v_padded,
                 cu_seqlens_q,
                 cu_seqlens_k,
+                seqused_k,
                 attn_bias,
                 out,
                 softmax_lse,
@@ -383,7 +471,8 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         TORCH_CHECK(t >= 0, "invalid argument for fmha_fwd");
     }
     else {
-        // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+        // No kernel ran. Both are empty when batch_size == 0; when only max_seqlen_k is 0
+        // they are not, and attention over no keys is defined as zeros with an lse of inf.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
@@ -394,9 +483,9 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         if (out_.has_value()) { out_.value().copy_(out); }
     }
 
-    //return kludge -- TODO:: REMOVE
-    at::Tensor seed_t = at::empty({}, at::dtype(at::kLong));
-    at::Tensor offset_t = at::empty({}, at::dtype(at::kLong));
+    if (return_dropout_randval) {
+        p = unpack_varlen_dropout_randval(p, cu_seqlens_q, cu_seqlens_k, seqused_k, batch_size, max_seqlen_q);
+    }
 
     return {out, q_padded, k_padded, v_padded, softmax_lse, seed_t, offset_t, p};
 }

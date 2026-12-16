@@ -16,7 +16,7 @@ import torch
 import torch.fx._pytree as fx_pytree
 import torch.utils._pytree as pytree
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_value
+from torch._library.opaque_object import is_custom_class_obj
 from torch.export import ExportedProgram
 from torch.export._tree_utils import reorder_kwargs
 from torch.export.exported_program import (
@@ -138,7 +138,7 @@ def _assign_attr(
                     torch.Tensor,
                     torch.ScriptObject,
                 ),
-            ) and not is_opaque_value(from_obj):
+            ) and not is_custom_class_obj(from_obj):
                 raise AssertionError(
                     f"expected torch.Tensor, torch.ScriptObject, or opaque type for CONSTANT attr_kind, got {type(from_obj)}"
                 )
@@ -1705,9 +1705,15 @@ class _IVals:
             raise AssertionError(
                 f"expected node.op to be 'call_function', got {node.op!r}"
             )
-        b = self._is_mutable(node.target)
-        print("Checking mutability", node.target, b)
-        if not b:
+        if not isinstance(node.args[0], torch.fx.Node):
+            # update() can only replay a mutation of a single tensor.
+            fqn, _ = next(reversed(node.meta["nn_module_stack"].values()))
+            raise RuntimeError(
+                f"Cannot unflatten {node.format_node()}: it is used outside {fqn!r} "
+                f"but is not an output of its call signature, and it is not a "
+                f"single-tensor mutation that could be replayed."
+            )
+        if not self._is_mutable(node.target):
             # so the mutation was functionalized;
             # we will apply the original mutation later (see below)
             fqn, _ = next(reversed(node.meta["nn_module_stack"].values()))
@@ -1882,7 +1888,7 @@ def _sink_params(
 
         inputs_to_state_of_scope[node] = state_name
 
-    # Record name of remove inputs for return purpose.
+    # Record name of removed inputs for return purpose.
     inputs_removed: set[str] = set()
 
     for node, state_name in inputs_to_state_of_scope.items():

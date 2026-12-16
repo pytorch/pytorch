@@ -14,7 +14,12 @@ import torch.distributed.tensor._dispatch as op_dispatch
 import torch.distributed.tensor._random as random
 import torch.nn as nn
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
-from torch.distributed._local_tensor import maybe_run_for_local_tensor
+from torch._logging import LazyString
+from torch.distributed._local_tensor import (
+    enabled_local_tensor_mode,
+    LocalTensor,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import (
     _mesh_resources,
     _register_distributed_opaque_types,
@@ -30,6 +35,7 @@ from torch.distributed.tensor._utils import (
     assert_no_mixed_partial_types,
     compute_global_tensor_info,
     compute_local_shape_and_global_offset,
+    ExplicitRedistributionContext,
     normalize_to_torch_size,
 )
 from torch.distributed.tensor.placement_types import (
@@ -148,8 +154,8 @@ class _ToTorchTensor(torch.autograd.Function):
             if not (len(shape) == len(stride) == len(other)):
                 return False
             return check_contiguous_sizes_strides(
-                shape, stride, false_if_dde=True
-            ) and check_contiguous_sizes_strides(shape, other, false_if_dde=True)
+                shape, stride
+            ) and check_contiguous_sizes_strides(shape, other)
 
         def strides_may_match(shape, stride, other):
             return (
@@ -329,6 +335,13 @@ class _FromTorchTensor(torch.autograd.Function):
                 normalized_placements,
                 tensor_meta=grad_output._spec.tensor_meta,
             )
+            ExplicitRedistributionContext.observe_redistribution(
+                current_spec,
+                target_spec,
+                LazyString(
+                    lambda: "Implicit redistribution occurred in DTensor.from_local backward"
+                ),
+            )
             local_tensor = grad_output._local_tensor
             output = redistribute_local_tensor(
                 local_tensor,
@@ -417,9 +430,11 @@ class DTensor(torch.Tensor):
         protocol to inform how to flatten a DTensor to local tensor
         for PT2 tracing
         """
+        # The shape and stride stay out: __tensor_unflatten__ is handed them,
+        # and a traced DTensor's are symbolic, which AOTAutograd cannot save.
         return ["_local_tensor", "device_mesh"], (
             self._spec.placements,
-            self._spec.tensor_meta,
+            self.dtype,
             self._spec.shard_order,
             self.requires_grad,
         )
@@ -432,17 +447,23 @@ class DTensor(torch.Tensor):
             )
         local_tensor = inner_tensors["_local_tensor"]
         mesh = inner_tensors["device_mesh"]
-        placements, old_tensor_meta, shard_order, requires_grad = flatten_spec
+        placements, dtype, shard_order, requires_grad = flatten_spec
         unflatten_tensor_meta = TensorMeta(
             shape=outer_size,
             stride=outer_stride,
-            dtype=old_tensor_meta.dtype,
+            dtype=dtype,
         )
+        # DTensorSpec leaves shard_order as None exactly when
+        # use_strided_shard_as_shard_order is True, so the saved shard_order
+        # also encodes the flag. Pass it explicitly: a _StridedShard spec with
+        # the flag False (e.g. a view output) would otherwise default to True
+        # and conflict with its shard_order.
         unflatten_spec = DTensorSpec(
             mesh,
             placements,
             tensor_meta=unflatten_tensor_meta,
             shard_order=shard_order,
+            use_strided_shard_as_shard_order=shard_order is None,
         )
         # pyrefly: ignore [bad-argument-type]
         return DTensor(
@@ -458,8 +479,11 @@ class DTensor(torch.Tensor):
         Return a stable hash for AOT autograd caching.
         [See note: Tensor subclass stable hashing for AOT autograd cache]
         """
-        # Combine spec's stable hash with requires_grad
-        cache_data = self._spec._stable_hash() + str(self.requires_grad)
+        # Include local tensor device so different ranks produce distinct keys.
+        # AOTAutogradCachePickler has no device_id_agnostic normalization (unlike
+        # FxGraphCachePickler), so ranks sharing a disk cache need separate entries.
+        device = str(self._local_tensor.device)
+        cache_data = self._spec._stable_hash() + str(self.requires_grad) + device
         return hashlib.blake2b(cache_data.encode(), digest_size=16).hexdigest()
 
     def __coerce_tangent_metadata__(self):
@@ -718,7 +742,14 @@ class DTensor(torch.Tensor):
         3. ``Replicate()`` -> ``Shard(dim)``: local chunking (i.e. ``torch.chunk``)
         4. ``Partial()`` -> ``Replicate()``: ``all_reduce``
         5. ``Partial()`` -> ``Shard(dim)``: ``reduce_scatter``
+        6. ``Shard(dim)`` -> ``Partial("sum")``: local zero-filling. This
+           explicit-only conversion materializes a global-shape local tensor
+           on every rank and does not communicate.
 
+        Of conversions to ``Partial``, this public API supports only
+        ``Shard(dim)`` -> ``Partial("sum")``. Each rank places its local shard
+        at the corresponding offset in a zero-filled logical-shape tensor, so
+        summing across ranks reconstructs the original logical tensor.
 
         ``redistribute`` would correctly figure out the necessary redistribute steps for DTensors
         that are created either on 1-D or N-D DeviceMesh.
@@ -769,10 +800,16 @@ class DTensor(torch.Tensor):
         placements = list(placements)
         for i, placement in enumerate(placements):
             if placement.is_partial() and self.placements[i] != placement:
-                raise RuntimeError(
-                    f"Can not redistribute from {self.placements[i]} to {placement}, "
-                    "redistributing to Partial is for internal use only!"
-                )
+                source = self.placements[i]
+                if not (
+                    isinstance(source, Shard)
+                    and type(placement) is Partial
+                    and placement.reduce_op == "sum"
+                ):
+                    raise RuntimeError(
+                        f"Can not redistribute from {source} to {placement}, "
+                        "only Shard to Partial(sum) redistribution is supported!"
+                    )
             elif isinstance(placement, Shard) and placement.dim < 0:
                 # normalize shard dim to be positive
                 placements[i] = Shard(placement.dim + self.ndim)
@@ -1064,6 +1101,11 @@ def distribute_tensor(
 
     if local_tensor is None:
         raise AssertionError("distributing a tensor should not be None")
+    if not isinstance(local_tensor, LocalTensor):
+        if (mode := enabled_local_tensor_mode()) is not None:
+            # Each rank needs independent storage, so plain inputs cannot be aliased.
+            plain_tensor = local_tensor
+            local_tensor = mode.rank_map(lambda _: plain_tensor.clone())
     # detach the local tensor passed to DTensor since after the construction
     # of DTensor, autograd would work on top of DTensor instead of local tensor
     spec = DTensorSpec(

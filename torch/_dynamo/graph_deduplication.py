@@ -10,7 +10,7 @@ structures across different parts of the network.
 import logging
 import operator
 from collections import defaultdict, deque
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Iterator
 
 import torch
 import torch.fx
@@ -253,6 +253,13 @@ def _get_inds_with_external_users(region: Region, inds_unique: set[int]) -> None
                     inds_unique.add(ind)
 
 
+def _copy_example_value(src: Node, placeholder: Node) -> None:
+    # Placeholders of other Dynamo subgraphs carry example_value; consumers such as
+    # the AOTAutogradCache safety check rely on it to know an input is a Tensor.
+    if "example_value" in src.meta:
+        placeholder.meta["example_value"] = src.meta["example_value"]
+
+
 def _create_subgraph(
     region: Region,
     inds_with_external_users: list[int],
@@ -281,6 +288,7 @@ def _create_subgraph(
                 placeholder = subgraph.placeholder(
                     f"supgraph_input_{node.name}_flattened_{ind}"
                 )
+                _copy_example_value(region[ind], placeholder)
                 region_to_subgraph_node[region[ind]] = placeholder
                 flattened_getitem_nodes.add(region[ind])
             node_usage_to_tuple_elems[next(iter(usage_indices))] = (
@@ -288,6 +296,7 @@ def _create_subgraph(
             )
         else:
             placeholder = subgraph.placeholder(f"subgraph_input_{node.name}")
+            _copy_example_value(node, placeholder)
             region_to_subgraph_node[node] = placeholder
 
         external_node_usages.append(usage_indices)
@@ -343,6 +352,9 @@ def _stable_topological_sort_impl(
     #   dependency.
     waiting = defaultdict(list)
 
+    # Resume dependency scans where a node last blocked so traversal stays linear.
+    dep_iters: dict[Node, Iterator[Node]] = {}
+
     # - `outputs` are always at the end of the graph
     outputs = OrderedSet[Node]()
 
@@ -360,21 +372,21 @@ def _stable_topological_sort_impl(
                 raise AssertionError("output nodes should have no users")
             continue
 
-        # node._input_nodes is maintained by FX and already contains the
-        # unique set of input nodes — avoid rebuilding it via map_arg.
-        if has_additional_deps:
-            deps = _get_flat_args_unique(node, node_to_additional_deps)
-        else:
-            deps = node._input_nodes
+        dep_iter = dep_iters.pop(node, None)
+        if dep_iter is None:
+            # node._input_nodes is maintained by FX and already contains the
+            # unique set of input nodes — avoid rebuilding it via map_arg.
+            if has_additional_deps:
+                deps = _get_flat_args_unique(node, node_to_additional_deps)
+            else:
+                deps = node._input_nodes
+            dep_iter = reversed(deps)
 
-        last_unready = None
-        for x in deps:
-            if x not in ready and (region is None or x in region):
-                last_unready = x
-        if last_unready is not None:
-            # We have unprocessed input nodes. Wait for the last unready
-            # arg so an already sorted list will only recheck this node once.
-            waiting[last_unready].append(node)
+        for dep in dep_iter:
+            if dep not in ready and (region is None or dep in region):
+                dep_iters[node] = dep_iter
+                waiting[dep].append(node)
+                break
         else:
             ready.add(node)
             if cursor and cursor.next is not node and do_sort:

@@ -136,6 +136,18 @@ the autograd engine.
   to calling backward, and so your code will need to handle such objects as if they were
   tensors filled with zeros. The default value of this setting is True.
 
+When a tensor has multiple forward uses, multiple backward nodes contribute to
+its gradient. Normally, each node returns a separate tensor that the engine adds
+into an ``InputBuffer``. ``ctx.input_grad_buffers``
+lets a custom backward fuse that accumulation into its backward kernel by writing
+directly into an existing partial sum and returning ``None``. See
+{attr}`~torch.autograd.function.FunctionCtx.input_grad_buffers` for more details.
+
+If a leaf tensor has multiple forward uses, it will have an ``InputBuffer``
+during backward in addition to its ``.grad`` field. To fuse accumulation for
+leaf nodes, it is recommended that you retain a reference to the leaf and mutate
+its ``.grad`` field instead of using ``ctx.input_grad_buffers``.
+
 In addition to ``ctx`` methods, the {class}`~Function` class supports the following
 class attributes:
 
@@ -1116,9 +1128,141 @@ In a similar way where ``__torch_function__`` is able to interpose on all of tor
 Most of these functions are defined in ``native_functions.yaml`` which specifies the properties of these functions as well as their backend implementation. Their implementation alongside specified features are then automatically registered via codegen.
 Some more exotic functions or features are also registered in other places in the C++ codebase or in user-defined C++ extensions.
 
+(python-number-overload-resolution)=
+
+### Python argument binding and dispatcher overloads
+
+The Python binding selects an operator overload before the dispatcher selects
+feature and backend keys. For built-in operators, code generation groups the
+available schemas into Python signatures and orders otherwise-equivalent
+``Tensor`` signatures before ``Scalar`` signatures. This ordering is independent
+of the order in which the schemas appear in ``native_functions.yaml``.
+
+A Python number normally matches a ``Scalar`` parameter, while a
+{class}`Tensor` matches a ``Tensor`` parameter. For example, the generated
+binding for ``clamp_min`` exposes these signatures in this order:
+
+```text
+clamp_min(Tensor input, Tensor min)
+clamp_min(Tensor input, Scalar min)
+```
+
+The first signature rejects a Python number, so ``torch.clamp_min(x, 1.0)``
+selects ``aten::clamp_min(Tensor, Scalar)``. In contrast,
+``torch.clamp_min(x, torch.tensor(1.0))`` selects
+``aten::clamp_min.Tensor(Tensor, Tensor)``. After the binding selects a
+signature, it converts the arguments according to that signature and calls the
+corresponding dispatcher overload. The dispatcher does not reconsider the
+Scalar-versus-Tensor choice based on argument values.
+
+As a compatibility exception, the Python argument parser allows numbers to
+match ``Tensor`` parameters for the following operator names:
+
+- ``add``, ``sub``, ``mul``, ``div``, and their in-place and ``out`` variants;
+- the ``subtract``, ``multiply``, ``divide``, and ``true_divide`` aliases and
+  their in-place and ``out`` variants;
+- ``floor_divide`` and its in-place and ``out`` variants;
+- ``to``, ``_to_copy``, ``copy``, and ``copy_``; and
+- ``_conj``.
+
+For these names, the Tensor signature is tried first and accepts a Python
+number. The binding converts the number with ``scalar_to_tensor`` into a
+zero-dimensional Tensor and marks it as a wrapped number. This is a temporary,
+name-based compatibility allowlist, not the default conversion rule for Tensor
+parameters.
+
+Wrapped numbers are also important when an operation runs on an accelerator.
+Kernels can extract their value and pass it as a kernel argument, just as they
+do for a Scalar, without transferring a Tensor between devices. Naively moving
+a CPU scalar Tensor to the accelerator before using it would introduce a
+blocking CPU-to-accelerator copy for a value that can instead be passed directly.
+
+The distinction matters when schemas have different semantics. A ``Scalar``
+argument is a fixed parameter, whereas a zero-dimensional Tensor is still a
+Tensor argument. Custom operator schemas, including schemas inferred from
+{func}`torch.library.custom_op`, should therefore use ``Scalar`` for Python
+numbers that are parameters and ``Tensor`` for values that belong to the
+operator's Tensor input space. Reordering overload declarations does not change
+this distinction, and adding an operator to the number-as-Tensor allowlist can
+cause a Python number to select the Tensor overload instead of the Scalar
+overload.
+
 It is also possible to add `new` native functions using {mod}`torch.library`. This Python feature allows defining and/or adding new implementations to native functions. This can be used to add missing kernels, replace existing ones or define brand new native functions.
 
 You can find many examples of ``__torch_dispatch__``-based subclasses in the [subclass zoo](https://github.com/albanD/subclass_zoo) repo.
+
+(tensor-subclass-flattening)=
+
+### Wrapper tensor subclasses with {func}`torch.compile`
+
+To let {func}`torch.compile` trace through a wrapper tensor subclass, implement
+``__tensor_flatten__`` and ``__tensor_unflatten__`` in addition to
+``__torch_dispatch__``. These methods describe how to separate the wrapper into
+its inner values and metadata, and how to reconstruct it after those inner
+values have been transformed. They do not flatten the dimensions of a tensor
+like {func}`torch.flatten` does.
+
+```{warning}
+This protocol is experimental and may change. Implementing these methods is
+necessary but not sufficient for compilation: ``__torch_dispatch__`` must also
+use traceable dispatcher operations and preserve the operations' aliasing
+semantics.
+```
+
+- ``__tensor_flatten__(self)`` returns ``(names, metadata)``. ``names`` is a
+  sequence of stable attribute names, not the inner tensors themselves. For a
+  wrapper storing a tensor in ``self.elem``, return ``["elem"]``. Each name must
+  refer to a tensor (which can itself be a traceable wrapper subclass) or a
+  registered reference-type opaque object. Put other information needed to
+  reconstruct the wrapper in ``metadata``. For Dynamo's default metadata
+  guard, use values that can be deep-copied and compared by value with ``==``,
+  such as strings or tuples of integers. Keep the metadata equal across calls
+  that should reuse the same compiled graph.
+- ``__tensor_unflatten__(inner_tensors, metadata, outer_size, outer_stride)``
+  is a static method or class method that returns a new instance of the wrapper.
+  ``inner_tensors`` maps the names returned by ``__tensor_flatten__`` to their
+  transformed values, and ``metadata`` is the accompanying reconstruction
+  metadata. ``outer_size`` and ``outer_stride`` specify the requested size and
+  stride of the wrapper, which the returned instance must preserve. Their
+  entries may be symbolic integers; do not convert them to Python ``int``.
+
+For example, a wrapper that stores an inner tensor as ``elem`` and a string
+label as ``label`` could define the following methods. This excerpt assumes its
+constructor accepts ``outer_size`` and ``outer_stride`` and passes them to
+``torch.Tensor._make_wrapper_subclass(cls, outer_size, strides=outer_stride, ...)``,
+and that it already implements ``__torch_dispatch__``:
+
+```{code-block} python
+:dedent: 4
+
+    def __tensor_flatten__(self):
+        return ["elem"], self.label
+
+    @classmethod
+    def __tensor_unflatten__(cls, inner_tensors, metadata, outer_size, outer_stride):
+        return cls(
+            inner_tensors["elem"],
+            label=metadata,
+            outer_size=outer_size,
+            outer_stride=outer_stride,
+        )
+```
+
+The methods must round-trip: for an instance ``x``, the following reconstruction
+should produce an equivalent wrapper with the same size, stride, inner values,
+and metadata:
+
+```{code-block} python
+:dedent: 4
+
+    names, metadata = x.__tensor_flatten__()
+    rebuilt = type(x).__tensor_unflatten__(
+        {name: getattr(x, name) for name in names},
+        metadata,
+        x.size(),
+        x.stride(),
+    )
+```
 
 (torch-dispatch-calling-convention)=
 

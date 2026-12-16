@@ -10,26 +10,80 @@ import torch
 from torch.utils._triton import has_triton_package
 
 
+# The python wrapper global mapping a module-level kernel's name to the config it
+# launches with (written by _KernelConfigs in codegen/wrapper.py, read by
+# cached_autotune).
+KERNEL_CONFIGS_NAME = "KERNEL_CONFIGS"
+
+
 # The following maximums only apply to runtime autotuning, when using FixedTritonConfig one may see larger values
 # NOTE: if these fail asserts submit a PR to increase them
 TRITON_MAX_BLOCK = {
     "X": 8192 if torch.version.hip else 4096,
     "Y": 1024,
-    "Z": 1024,
+    "Z0_": 1024,
     "R0_": 4096 * 16,  # * 16 is multi-kernel only
     "R1_": 2048 * 16,  # * 16 is multi-kernel only
+    "R2_": 2048 * 16,  # * 16 is multi-kernel only
 }
+TRITON_MAX_MIX_ORDER_XBLOCK = 16
 TRITON_MAX_RSPLIT = 64
 TRITON_MAX_TENSOR_NUMEL = 1 << 20
 TRITON_DOT_MIN_BLOCK = 16
 TRITON_DEFAULT_BLOCK_SIZES = {
     "XBLOCK": 128,
     "YBLOCK": 1,
-    "ZBLOCK": 1,
+    "Z0_BLOCK": 1,
     "R0_BLOCK": 1,
 }
 TRITON_DEFAULT_RSPLIT = 1
 TRITON_DEFAULT_RSPLIT_SIZE = 1
+
+
+def mix_order_reduction_max_num_stages(
+    rnumel_hint: int | None, inductor_meta: typing.Mapping[str, typing.Any]
+) -> int:
+    if not inductor_meta.get("mix_order_reduction_allow_multi_stages", True):
+        return 1
+    # tl.range pipelining cannot predicate device-side tensor-map creation.
+    if inductor_meta.get("uses_device_tma"):
+        return 1
+    return 2 if rnumel_hint is not None and rnumel_hint > 8192 else 3
+
+
+def is_valid_mix_order_reduction_xblock(
+    xblock: typing.Any, rsplit_size: int, max_xblock: int | None = None
+) -> bool:
+    return (
+        type(xblock) is int
+        and xblock > 0
+        and xblock & (xblock - 1) == 0
+        and (max_xblock is None or xblock <= max_xblock)
+        and rsplit_size % xblock == 0
+    )
+
+
+def is_valid_mix_order_reduction_config(
+    config: typing.Mapping[str, typing.Any],
+    rsplit_size: int,
+    rnumel_hint: int | None,
+    inductor_meta: typing.Mapping[str, typing.Any],
+) -> bool:
+    xblock = config.get("XBLOCK")
+    min_xblock = inductor_meta.get("tma_min_block_sizes", {}).get("XBLOCK", 1)
+    num_stages = config.get("NUM_STAGES")
+    if type(xblock) is not int or type(num_stages) is not int:
+        return False
+    xblock = typing.cast(int, xblock)
+    num_stages = typing.cast(int, num_stages)
+    max_num_stages = mix_order_reduction_max_num_stages(rnumel_hint, inductor_meta)
+    return (
+        is_valid_mix_order_reduction_xblock(
+            xblock, rsplit_size, TRITON_MAX_MIX_ORDER_XBLOCK
+        )
+        and xblock >= min_xblock
+        and 1 <= num_stages <= max_num_stages
+    )
 
 
 def native_matmul_block_numel(
@@ -38,7 +92,7 @@ def native_matmul_block_numel(
     return (
         kwargs.get("XBLOCK", 1)
         * kwargs.get("YBLOCK", 1)
-        * kwargs.get("ZBLOCK", 1)
+        * kwargs.get("Z0_BLOCK", 1)
         * (kwargs.get("R0_BLOCK", 1) if r0_block is None else r0_block)
     )
 
@@ -157,6 +211,7 @@ class HeuristicType(Enum):
 
 class AutotuneHint(Enum):
     ONE_ELEMENT_PER_THREAD = 0
+    SCALAR_ACCUMULATORS = 1
 
     # Triton codegen tries to codegen set of AutotuneHints.
     # Enum.__repr__ looks like "<AutotuneHint.ELEMENTS_PER_WARP_32: 0>""
@@ -169,7 +224,9 @@ class DeviceProperties(typing.NamedTuple):
     """Copy device properties into a data structure not requiring torch to be imported"""
 
     type: str  # type: ignore[assignment]
-    index: int  # type: ignore[assignment]
+    # None is a sentinel, not "unknown": it marks a device-agnostic kernel whose real
+    # device is resolved at load time (see _resolve_load_device in triton_heuristics.py).
+    index: int | None  # type: ignore[assignment]
     multi_processor_count: int
     cc: int
     major: int | None = None
@@ -177,6 +234,7 @@ class DeviceProperties(typing.NamedTuple):
     max_threads_per_multi_processor: int | None = None
     max_threads_per_block: int | None = None
     warp_size: int | None = None
+    xcc_count: int | None = None
 
     @property
     def warp_size_or_default(self) -> int:
@@ -199,15 +257,7 @@ class DeviceProperties(typing.NamedTuple):
 
         device_interface = get_interface_for_device(device)
         props = device_interface.get_device_properties(device)
-        try:
-            multi_processor_count = props.multi_processor_count
-        except AttributeError:
-            if device_type == "xpu":
-                multi_processor_count = props.gpu_subslice_count
-            elif device_type == "mtia":
-                multi_processor_count = 64
-            else:
-                raise
+        multi_processor_count = device_interface.get_multi_processor_count(device)
         return cls(
             type=device_type,
             index=device.index,
@@ -220,6 +270,7 @@ class DeviceProperties(typing.NamedTuple):
             ),
             max_threads_per_block=getattr(props, "max_threads_per_block", 1024),
             warp_size=getattr(props, "warp_size", None),
+            xcc_count=getattr(props, "xcc_count", None),
         )
 
 
@@ -232,6 +283,147 @@ def get_warp_size(device) -> int:
     treated as an error rather than silently falling back.
     """
     return DeviceProperties.create(device).warp_size_or_default
+
+
+class TritonMeta(typing.TypedDict, total=False):
+    """Metadata bag threaded from Triton codegen into the runtime launcher.
+
+    total=False because the key set is populated incrementally across codegen
+    (signature/device/constants/configs first, then backend/ROCm/tlx extras)
+    and the whole bag is forwarded verbatim to external Triton APIs, which
+    tolerate and ignore keys they do not recognize. `device` is typed as the
+    codegen-time DeviceProperties; CachingAutotuner rewrites it to
+    DeviceProperties.index before reaching Triton -- an int, or None for a
+    device-agnostic kernel -- and the runtime read sites that expect an int
+    narrow it with an explicit cast.
+    """
+
+    signature: dict[str, typing.Any]
+    device: DeviceProperties
+    device_type: str
+    constants: dict[str, typing.Any]
+    configs: list[typing.Any]
+    native_matmul: bool
+    launch_cooperative_grid: bool
+    enable_fp_fusion: bool
+    launch_pdl: bool
+    disable_ftz: bool
+    matrix_instr_nonkdim: int
+    waves_per_eu: int
+    kpack: int
+    restore_value: tuple[str, ...]
+    reset_to_zero: tuple[str, ...]
+    backend_options: dict[str, typing.Any]
+
+
+class InductorMeta(typing.TypedDict, total=False):
+    """The inductor kernel-config / heuristics metadata bag.
+
+    Produced on the codegen side (TritonKernel.inductor_meta_common /
+    inductor_meta_per_kernel plus the codegen_kernel literal) and consumed by
+    the runtime autotuning machinery in triton_heuristics.py,
+    coordinate_descent_tuner.py, and autotune_cache.py. Every key is optional
+    (total=False): consumers read via .get(...) with defaults, and several keys
+    are injected only on specific paths (reductions, combo kernels, fixed grids).
+    Dynamically keyed nested bags (e.g. combo_grid_meta) stay typed dict[str,
+    Any] because their keys are computed at runtime. The codegen-side producers
+    still build this bag as a plain dict[str, Any], so the write side is not yet
+    checked against this TypedDict; typing the producers is left as a follow-up.
+    """
+
+    # Global inductor config snapshot (inductor_meta_common / inductor_meta_from_config)
+    backend_hash: str | None
+    assert_indirect_indexing: bool
+    autotune_local_cache: bool
+    autotune_pointwise: bool
+    autotune_remote_cache: bool | None
+    bundled_autotune_remote_cache: bool | None
+    force_disable_caches: bool
+    dynamic_scale_rblock: bool
+    incremental_autotune: bool
+    incremental_autotune_reduction: bool
+    incremental_autotune_max_dispatches: int
+    max_autotune: bool
+    max_autotune_pointwise: bool
+    max_autotune_reduction: bool
+    min_split_scan_rblock: int
+    spill_threshold: int
+    store_cubin: bool
+    deterministic: bool
+    batch_invariant: bool
+    force_filter_reduction_configs: bool
+    mix_order_reduction_allow_multi_stages: bool
+    dynamic_disable_pipelining: bool
+    are_deterministic_algorithms_enabled: bool
+    is_hip: bool | None
+    sm100_outer_reduction_r0_block_8: bool
+    is_fbcode: bool
+    profile_bandwidth: bool
+    profile_bandwidth_regex: str
+    profile_bandwidth_output: str
+    profile_bandwidth_with_do_bench_using_profiling: bool
+    coordinate_descent_tuning: bool
+    coordinate_descent_search_radius: int
+    coordinate_descent_check_all_directions: bool
+
+    # Per-kernel metadata (inductor_meta_per_kernel)
+    no_x_dim: bool
+    atomic_add_found: bool
+    num_load: int
+    num_store: int
+    num_reduction: int
+    autotune_hints: typing.Any
+    RSPLIT_SIZE: int
+    mix_order_row_groups: int
+    has_loadstore_with_contiguous_rdim: bool
+    tma_min_block_sizes: dict[str, int]
+    uses_tma: bool
+    uses_device_tma: bool
+    tma_variant: bool
+    asserts_need_real_inputs: bool
+    host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
+    tiling_scores: typing.Any
+    min_xblock: int
+    min_rblock: int
+    persistent_reduction: bool
+    native_matmul_persistent_rblock: int
+    add_persistent_rblock: bool
+    max_persistent_rblock: int
+    strict_reduction_rblock: int
+    kernel_num_gb: float
+    kernel_flop: int
+
+    # Kernel identity / launch (codegen_kernel literal)
+    grid_type: str
+    # Number of pointwise axes, excluding reductions, used by GridND.
+    rank: int
+    kernel_name: str
+    mutated_arg_names: typing.Any
+    optimize_mem: bool
+    # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
+    # runtime heuristics.
+    extra_autotune_configs: list[dict[str, int]]
+    # Leave out the heuristics' device-specific extra autotuning configs. Set by
+    # the combo kernel no-bench check, which fuses a sub-kernel only if its
+    # heuristic returns at most 2 configs.
+    skip_extra_autotune_configs: bool
+
+    # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
+    warp_size: int | None
+    max_threads_per_block: int | None
+    reduction_hint: typing.Any
+    combo_grid_meta: dict[str, typing.Any]
+    combo_tuning_groups: typing.Any
+    combo_coordesc_field_order: list[str]
+    combo_coordesc_field_limits: dict[str, int]
+    combo_coordesc_field_minimums: dict[str, int]
+    combo_warp_stage_candidates: typing.Any
+    extra_launcher_args: typing.Any
+    fixed_grid: typing.Any
+    precomputed_grids: typing.Any
+    declared_constexpr_names: list[str]
+    config_args: typing.Any
+    use_fast_triton_launcher: bool
 
 
 class HalideInputSpec(typing.NamedTuple):

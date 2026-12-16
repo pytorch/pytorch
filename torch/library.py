@@ -20,6 +20,7 @@ from torch._library.custom_ops import (
 )
 from torch._library.effects import EffectType
 from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import _resolve_opaque_type_names_in_schema
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -241,6 +242,7 @@ class Library:
 
         f = sys._getframe(1)
         filename, lineno = f.f_code.co_filename, f.f_lineno
+        self._site = f"{filename}:{lineno}"
         self.m: Any | None = torch._C._dispatch_library(
             kind, ns, dispatch_key, filename, lineno
         )
@@ -254,7 +256,7 @@ class Library:
         # Python __del__ can lead to weird things (globals and locals may already
         # be gone when __del__ actually gets called!). finalizers help the
         # situation because it lets us capture references and keeps them alive
-        weakref.finalize(
+        self._finalizer = weakref.finalize(
             self,
             _del_library,
             _impls,
@@ -305,6 +307,7 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        schema = _resolve_opaque_type_names_in_schema(schema)
         if torch.Tag.out in tags:
             _validate_out_schema(schema)
         if torch.Tag.inplace in tags:
@@ -405,6 +408,7 @@ class Library:
         Example::
 
             >>> my_lib = Library("aten", "IMPL")
+            >>> warnings.filterwarnings("ignore", message=".*other operators may also be overridden")  # docs: hide
             >>> my_lib._impl_with_aoti_compile("div.Tensor", "CPU")
         """
 
@@ -462,7 +466,28 @@ class Library:
             >>>     return self * (1 / other)
             >>> my_lib.impl("div.Tensor", div_cpu, "CPU")
         """
+        self._impl_with_options(
+            op_name,
+            fn,
+            dispatch_key,
+            with_keyset=with_keyset,
+            allow_override=allow_override,
+        )
 
+    def _impl_with_options(
+        self,
+        op_name,
+        fn,
+        dispatch_key="",
+        /,
+        *,
+        with_keyset=False,
+        allow_override=True,
+        skip_if_no_grad=False,
+    ):
+        """impl, plus skip_if_no_grad for an Autograd kernel: see Note
+        [Skipping custom_op's Autograd kernel] in
+        torch/csrc/utils/python_dispatch.cpp."""
         if not callable(fn):
             raise TypeError(
                 f"Input function is required to be a callable but found type {type(fn)}"
@@ -509,6 +534,7 @@ class Library:
             dispatch_key if dispatch_key != "" else "CompositeImplicitAutograd",
             fn,
             with_keyset,
+            skip_if_no_grad,
         )
 
         _impls.add(key)
@@ -601,15 +627,10 @@ class Library:
         self._registration_handles.append(handle)
 
     def _destroy(self):
-        if self.m is not None:
-            self.m.reset()
+        # Runs _del_library now and only once, so a later GC of this object
+        # can't evict the torch.ops entry or _defs name of an op since redefined.
+        self._finalizer()
         self.m = None
-        for handle in self._registration_handles:
-            handle.destroy()
-        self._registration_handles.clear()
-        global _impls
-        _impls -= self._op_impls
-        _clear_torch_ops_cache(self._op_defs)
 
 
 def _clear_torch_ops_cache(op_defs):
@@ -714,6 +735,8 @@ def define(qualname, schema, *, lib=None, tags=()):
         schema (str): The schema of the operator. E.g. "(Tensor x) -> Tensor"
             for an op that accepts one Tensor and returns one Tensor. It does
             not contain the operator name (that is passed in ``qualname``).
+            A type may name an imported subclass of a registered opaque type,
+            e.g. an ``enum.Enum`` subclass; it is parsed as the registered type.
         lib (Optional[Library]): If provided, the lifetime of this operator
             will be tied to the lifetime of the Library object.
         tags (Tag | Sequence[Tag]): one or more torch.Tag to apply to this
@@ -745,9 +768,11 @@ def define(qualname, schema, *, lib=None, tags=()):
             f"to be instance of str, got {type(qualname)}"
         )
     namespace, name = torch._library.utils.parse_namespace(qualname)
+    caller = None
     if lib is None:
         lib = Library(namespace, "FRAGMENT")
         _keep_alive.append(lib)
+        caller = (torch._library.utils.caller_module(), lib._site)
     if not NAMELESS_SCHEMA.fullmatch(schema):
         raise ValueError(
             f"define(qualname, schema, ...): expected schema "
@@ -755,6 +780,8 @@ def define(qualname, schema, *, lib=None, tags=()):
             f'got "{schema}"'
         )
     lib.define(name + schema, alias_analysis="", tags=tags)
+    if caller is not None:
+        torch._library.utils.REGISTRATION_CALLERS[qualname, ""] = caller
 
 
 @define.register
@@ -951,6 +978,10 @@ def _impl(
         else:
             for key in keys:
                 use_lib.impl(qualname, func, key)
+        if lib is None:
+            caller = (torch._library.utils.caller_module(), use_lib._site)
+            for key in keys:
+                torch._library.utils.REGISTRATION_CALLERS[qualname, key] = caller
 
     if func is None:
         return register_
@@ -1237,7 +1268,7 @@ def register_fake(
         >>> @torch.library.register_fake("mylib::custom_nonzero")
         >>> def _(x):
         >>> # Number of nonzero-elements is data-dependent.
-        >>> # Since we cannot peek at the data in an fake impl,
+        >>> # Since we cannot peek at the data in a fake impl,
         >>> # we use the ctx object to construct a new symint that
         >>> # represents the data-dependent size.
         >>>     ctx = torch.library.get_ctx()
@@ -1341,6 +1372,17 @@ def register_autograd(
     The ``ctx`` object is `the same ctx object <context_method_mixins>`_ used by
     :class:`torch.autograd.Function`. The semantics of ``backward_fn`` are the
     same as :meth:`torch.autograd.Function.backward`.
+
+    .. warning::
+        The strides of the gradients passed to ``backward_fn`` are undefined:
+        they may not match the strides of the corresponding forward outputs
+        (for example, the backward of :func:`torch.cat` produces gradients
+        that are non-contiguous views into a larger tensor). If
+        ``backward_fn`` calls a kernel that assumes a particular memory
+        layout (such as a raw Triton or CUDA kernel), it must call
+        :meth:`~torch.Tensor.contiguous` on the gradients or handle their
+        strides explicitly. Backward formulas composed of PyTorch operations
+        handle arbitrary strides automatically.
 
     ``setup_context(ctx, inputs, output)`` runs during the forward pass.
     Please save quantities needed for backward onto the ``ctx`` object via
@@ -1695,7 +1737,7 @@ def _check_pystubs_once(func, qualname, actual_module_name):
 def get_ctx() -> "torch._library.fake_impl.FakeImplCtx":
     """get_ctx() returns the current AbstractImplCtx object.
 
-    Calling ``get_ctx()`` is only valid inside of an fake impl
+    Calling ``get_ctx()`` is only valid inside of a fake impl
     (see :func:`torch.library.register_fake` for more usage details.
     """
     return torch._library.fake_impl.global_ctx_getter()
@@ -1824,6 +1866,10 @@ def opcheck(
       running the operator on real tensors and the result of running
       the operator on FakeTensors and checks that they have the same
       Tensor metadata (sizes/strides/dtype/device/etc).
+    - test_symbolic_faketensor: Experimental. If an explicit Meta/Fake kernel
+      can run with symbolic Tensor input sizes without adding shape guards.
+      Size constraints must use torch._check or TORCH_SYM_CHECK. This opt-in
+      check does not validate output metadata.
     - test_aot_dispatch_dynamic: If the operator has correct behavior
       with PyTorch compilation APIs (torch.compile/export/FX).
       This checks that the outputs (and gradients, if applicable) are the
@@ -1845,7 +1891,12 @@ def opcheck(
             found in torch.ops.* (e.g. torch.ops.aten.sin, torch.ops.mylib.foo)
         args: The args to the operator
         kwargs: The kwargs to the operator
-        test_utils: Tests that we should run. Default: all of them.
+        test_utils: Tests that we should run. By default, this runs
+            ``"test_schema"``, ``"test_autograd_registration"``,
+            ``"test_faketensor"``, and ``"test_aot_dispatch_dynamic"``.
+            ``"ALL"`` also runs ``"test_aot_dispatch_static"``. Experimental
+            checks, such as ``"test_symbolic_faketensor"``, must be specified
+            explicitly.
             Example: ("test_schema", "test_faketensor")
         raise_exception: If we should raise an exception on the first
             error. If False, we will return a dict with information

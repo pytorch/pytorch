@@ -84,6 +84,9 @@ class _SingleDimStrategyInfo:
     func: _SingleDimStrategyFunc
     allow_unbacked_sharding: bool | None = field(default=None)
     allow_uneven_sharding: bool = field(default=False)
+    # With allow_uneven_sharding, also accept an uneven layout that another
+    # same-shaped input already has. See expand_to_full_mesh_op_strategy.
+    allow_uneven_peer_layouts: bool = field(default=False)
     full_mesh_strategy_filter: _FullMeshStrategyFilter | None = field(default=None)
     # Positions (in args_schema) of args that may live on a different mesh
     # than the op's compute mesh.  These args must be Replicate.
@@ -125,7 +128,7 @@ def _insert_single_dim_replication_strategy(
         for i, meta in enumerate(output_tensor_meta):
             if meta is None and i < num_outputs:
                 replicate_rule[i] = None
-    for i in range(num_outputs):
+    for i in range(total_len):
         if single_dim_strategies_with_placeholders and all(
             strategy[i] is None for strategy in single_dim_strategies_with_placeholders
         ):
@@ -314,6 +317,7 @@ class _PreparedSingleDimStrategy:
     # with uneven sharding at
     # https://github.com/pytorch/pytorch/pull/174874#issuecomment-3995152777
     allow_uneven_sharding: bool
+    allow_uneven_peer_layouts: bool
 
     def __init__(
         self,
@@ -332,12 +336,14 @@ class _PreparedSingleDimStrategy:
         if isinstance(strategy_fn, _SingleDimStrategyInfo):
             self.allow_unbacked_sharding = strategy_fn.allow_unbacked_sharding
             self.allow_uneven_sharding = strategy_fn.allow_uneven_sharding
+            self.allow_uneven_peer_layouts = strategy_fn.allow_uneven_peer_layouts
             self.full_mesh_strategy_filter = strategy_fn.full_mesh_strategy_filter
             different_mesh_args = strategy_fn.different_mesh_args
             func = strategy_fn.func
         else:
             self.allow_unbacked_sharding = None
             self.allow_uneven_sharding = False
+            self.allow_uneven_peer_layouts = False
             self.full_mesh_strategy_filter = None
             different_mesh_args = None
             func = strategy_fn
@@ -677,7 +683,7 @@ def _expand_single_dim_strategy_to_mesh(
     output_tensor_meta: TensorMeta | Sequence[TensorMeta | None] | None,
 ) -> _ExpandedSingleDimStrategyFunc:
     """
-    Expands the single_mesh_dim impl across all mesh dims, and expands ShardingPlacholder into all
+    Expands the single_mesh_dim impl across all mesh dims, and expands ShardingPlaceholder into all
     sharding types used by inputs.
 
     This supports functional correctness but will generate all possible combinations, which is prohibitively expensive
@@ -692,6 +698,9 @@ def _expand_single_dim_strategy_to_mesh(
     # Note: circular import, failed to untangle with #168221, reverted
     from torch.distributed.tensor._ops.utils import expand_to_full_mesh_op_strategy
 
+    # Foreach may use functional element schemas, so classify the original op.
+    is_inplace = op_schema.is_inplace_op()
+
     def _create_expanded_strategy_impl(
         op_schema: OpSchema,
         output_tensor_meta: TensorMeta | Sequence[TensorMeta | None] | None,
@@ -702,11 +711,6 @@ def _expand_single_dim_strategy_to_mesh(
             prepared_strategy = _PreparedSingleDimStrategy(
                 strategy_info, op_schema, output_tensor_meta
             )
-
-            # Detect inplace ops by checking if the base op name ends with '_'
-            op_name = op.name()
-            base_name = op_name.split("::")[1].split(".")[0]
-            is_inplace = base_name.endswith("_")
 
             element_mesh = prepared_strategy.element_mesh or mesh
             full_mesh_strategy_filter = None
@@ -731,6 +735,7 @@ def _expand_single_dim_strategy_to_mesh(
                 input_index=prepared_strategy.num_outputs,
                 allow_unbacked_sharding=prepared_strategy.allow_unbacked_sharding,
                 allow_uneven_sharding=prepared_strategy.allow_uneven_sharding,
+                allow_uneven_peer_layouts=prepared_strategy.allow_uneven_peer_layouts,
                 full_mesh_strategy_filter=full_mesh_strategy_filter,
                 different_mesh_args=prepared_strategy.remapped_different_mesh_args,
             )
@@ -841,6 +846,7 @@ def register_single_dim_strategy(
     allow_uneven_sharding: bool = False,
     full_mesh_strategy_filter: _FullMeshStrategyFilter | None = None,
     different_mesh_args: list[int] | None = None,
+    allow_uneven_peer_layouts: bool = False,
 ) -> Callable[[_SingleDimStrategyFunc], _SingleDimStrategyFunc]:
     """
     Registers a single_dim_strategy function for the given op.
@@ -860,6 +866,14 @@ def register_single_dim_strategy(
     (StridedShard(0), Replicate -> StridedShard(0)).  For this reason, we use a 'ShardingPlaceholder' to represent all
     generic sharding types.  Placeholders will be filled by concrete sharding types seen in runtime inputs, not all
     types known to DTensor.
+
+    ``full_mesh_strategy_filter`` is inherited by autogenerated in-place, out,
+    and functional variants. ``op_schema.op`` is the concrete variant overload;
+    foreach variants use the resolved per-element overload. ``input_specs`` and
+    ``output_specs`` describe that variant. Out tensor arguments participating
+    in the strategy follow the base inputs in ``input_specs``; buffers for
+    outputs masked off in every rule are omitted. Filters must account for
+    variant overloads when validating placement combinations.
 
     """
     # Note: circular import, failed to untangle with #168221, reverted
@@ -889,6 +903,7 @@ def register_single_dim_strategy(
             func=impl,
             allow_unbacked_sharding=allow_unbacked_sharding,
             allow_uneven_sharding=allow_uneven_sharding,
+            allow_uneven_peer_layouts=allow_uneven_peer_layouts,
             full_mesh_strategy_filter=full_mesh_strategy_filter,
             different_mesh_args=different_mesh_args,
         )
@@ -943,6 +958,12 @@ def _get_neighbor_placements(
     - Shard(d1) -> Shard(d2): all-to-all, valid if neither d1 nor d2 sharded right
     - Partial -> Replicate: allreduce, always valid
     - Partial -> Shard(d): reduce-scatter, valid if d not sharded to the right
+
+    Shard -> Partial("sum") is intentionally absent. Although explicit
+    redistribution supports it, the conversion materializes a global-shape
+    local tensor. Because the strategy cost model accounts only for communication,
+    we exclude this transition to avoid selecting it without accounting for its
+    memory and copy costs.
     """
     # Note: circular import
     from torch.distributed.tensor.placement_types import Partial

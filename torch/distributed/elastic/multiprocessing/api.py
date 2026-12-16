@@ -118,6 +118,11 @@ _VALUE_REGEX = r"^[0123]$"
 
 
 class Std(IntFlag):
+    """
+    Bitmask of std streams to redirect or tee: ``NONE``, ``OUT`` (stdout),
+    ``ERR`` (stderr) or ``ALL`` (both).
+    """
+
     NONE = 0
     OUT = 1
     ERR = 2
@@ -701,7 +706,7 @@ def _wrap(
 
     with stdout_cm, stderr_cm:
         fn = _maybe_wrap_with_numa_binding(
-            fn, gpu_index=local_rank, numa_options=numa_options
+            fn, device_index=local_rank, numa_options=numa_options
         )
         ret = record(fn)(*args_)
     ret_val_.put(ret)

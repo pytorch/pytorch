@@ -49,7 +49,7 @@ def get_inductor_decomp_graphs(model: nn.Module, args, kwargs):
 
 def print_op_coverage_summary(model: nn.Module, args, kwargs, *, output_csv=False):
     """
-    Util to print the operator coverage summary of a certain model with tabulute.
+    Util to print the operator coverage summary of a certain model with tabulate.
 
     Must have tabulate module installed.
     """
@@ -82,8 +82,13 @@ def print_op_coverage_summary(model: nn.Module, args, kwargs, *, output_csv=Fals
 
     op_infos = []
 
+    propagator = DTensor._op_dispatcher.sharding_propagator
     for op, count in op_counts.items():
-        supported = op in DTensor._op_dispatcher.sharding_propagator.op_to_rules
+        supported = (
+            op in propagator.op_single_dim_strategy_funcs
+            or op in propagator.op_strategy_funcs
+            or op in propagator.op_to_rules
+        )
         op_infos.append([op, str(op._schema), count, supported])
 
     # sort the op info base on the total count index

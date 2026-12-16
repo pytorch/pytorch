@@ -2,6 +2,7 @@
 
 #include <ATen/BlasBackend.h>
 #include <ATen/cuda/CUDABlas.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/core/ScalarType.h>
@@ -81,6 +82,47 @@ class CuBlasLtMatrixLayout : public CuBlasLtDescriptor<
   }
 };
 
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
+class CuBlasLtGroupedMatrixLayout : public CuBlasLtDescriptor<
+                                        cublasLtMatrixLayoutOpaque_t,
+                                        &cublasLtMatrixLayoutDestroy> {
+ public:
+  CuBlasLtGroupedMatrixLayout(
+      cudaDataType_t type,
+      int group_count,
+      const void* rows_array,
+      const void* cols_array,
+      const void* ld_array,
+      bool t = false,
+      bool use_int64 = false) {
+    cublasLtMatrixLayout_t raw_descriptor = nullptr;
+    TORCH_CUDABLAS_CHECK(cublasLtGroupedMatrixLayoutCreate(
+        &raw_descriptor,
+        type,
+        group_count,
+        t ? cols_array : rows_array,
+        t ? rows_array : cols_array,
+        ld_array));
+    descriptor_.reset(raw_descriptor);
+    setAttribute(CUBLASLT_MATRIX_LAYOUT_ORDER, CUBLASLT_ORDER_ROW);
+    if (use_int64) {
+      setAttribute(
+          CUBLASLT_GROUPED_MATRIX_LAYOUT_ROWS_COLS_ARRAY_INTEGER_WIDTH,
+          CUBLASLT_INTEGER_WIDTH_64);
+      setAttribute(
+          CUBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY_INTEGER_WIDTH,
+          CUBLASLT_INTEGER_WIDTH_64);
+    }
+  }
+
+  template <typename T>
+  void setAttribute(cublasLtMatrixLayoutAttribute_t attr, const T value) {
+    TORCH_CUDABLAS_CHECK(::cublasLtMatrixLayoutSetAttribute(
+        descriptor(), attr, &value, sizeof(T)));
+  }
+};
+#endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
+
 class CuBlasLtMatmulPreference : public CuBlasLtDescriptor<
                                      cublasLtMatmulPreferenceOpaque_t,
                                      &cublasLtMatmulPreferenceDestroy> {
@@ -99,11 +141,17 @@ class CuBlasLtMatmulPreference : public CuBlasLtDescriptor<
 };
 
 struct CublasLtWorkspace {
-  CublasLtWorkspace() {
-    size = at::cuda::getCUDABlasLtWorkspaceSize();
-    ptr = at::cuda::getCUDABlasLtWorkspace();
+  CublasLtWorkspace()
+      : ptr(nullptr), size(at::cuda::getCUDABlasLtWorkspaceSize()) {
+    if (at::cuda::isCUDABlasWorkspaceCachingEnabled()) {
+      ptr = at::cuda::getCUDABlasLtWorkspace(size);
+    } else {
+      workspace = at::cuda::allocateCUDABlasWorkspace(size);
+      ptr = workspace.get();
+    }
   }
 
+  at::DataPtr workspace;
   void* ptr;
   size_t size;
 };
@@ -130,12 +178,36 @@ inline cublasOperation_t cublasOpFromChar(char op) {
 
 inline int cublasLtMatmulScaleMode(
     at::blas::ScalingType scaling_type,
+    at::blas::SwizzleType swizzle_type,
     ScalarType scale_dtype,
     bool use_fast_accum) {
   switch (scaling_type) {
     case at::blas::ScalingType::BlockWise1x32:
       TORCH_CHECK(scale_dtype == kFloat8_e8m0fnu);
+      if (swizzle_type == at::blas::SwizzleType::SWIZZLE_MN_K4) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 130801
+        return CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_MN_K4_UE8M0;
+#else
+        TORCH_CHECK_NOT_IMPLEMENTED(
+            false,
+            "packed MNxK4 scaling requires a build with cuBLASLt >= 13.8.1 headers");
+#endif
+      }
+      if (swizzle_type == at::blas::SwizzleType::SWIZZLE_32_8) {
+#if defined(USE_ROCM) && ROCM_VERSION >= 71300
+        // Only gfx950 SWIZZLE_32_8 uses the SCALE_BLK32_UE8M0_32_8_EXT.
+        if (at::detail::getCUDAHooks().isGPUArch({"gfx950"})) {
+          return CUBLASLT_MATMUL_MATRIX_SCALE_BLK32_UE8M0_32_8_EXT;
+        }
+#else
+        TORCH_CHECK(
+            false,
+            "scaled_gemm with SWIZZLE_32_8 block scales requires ROCm 7.13 "
+            "or above");
+#endif
+      }
 #if CUDA_VERSION >= 12080 || (defined(USE_ROCM) && ROCM_VERSION >= 70000)
+      // gfx1250 SWIZZLE_128 and gfx950 NO_SWIZZLE enter here.
       return CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
 #else
       TORCH_CHECK(
@@ -145,8 +217,13 @@ inline int cublasLtMatmulScaleMode(
 #endif
     case at::blas::ScalingType::BlockWise1x16:
       TORCH_CHECK(scale_dtype == kFloat8_e4m3fn);
-#if CUDA_VERSION >= 12080
+#if CUDA_VERSION >= 12080 || (defined(USE_ROCM) && ROCM_VERSION >= 100000)
       return CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+#elif defined(USE_ROCM)
+      TORCH_CHECK(
+          false,
+          "scaled_gemm with float8_e4m3fn scales of 1x16 blocks "
+          "requires ROCm 10.0 or above");
 #else
       TORCH_CHECK(
           false,
@@ -167,6 +244,18 @@ inline int cublasLtMatmulScaleMode(
           "and above");
 #endif
     case at::blas::ScalingType::BlockWise1x128:
+      if (swizzle_type == at::blas::SwizzleType::SWIZZLE_MN_K4) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 130801
+        TORCH_CHECK(
+            scale_dtype == kFloat8_e8m0fnu,
+            "MNxK4 scales must have dtype float8_e8m0fnu");
+        return CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_MN_K4_UE8M0;
+#else
+        TORCH_CHECK_NOT_IMPLEMENTED(
+            false,
+            "packed MNxK4 scaling requires a build with cuBLASLt >= 13.8.1 headers");
+#endif
+      }
       TORCH_CHECK(scale_dtype == kFloat);
       TORCH_CHECK(
           !use_fast_accum,
@@ -267,11 +356,17 @@ CublasLtTypeInfo<T, C_Dtype> getCublasLtTypeInfo() {
     info.compute_type = CUBLAS_COMPUTE_64F;
     info.scale_type = CUDA_R_64F;
   } else if constexpr (std::is_same_v<T, float>) {
-    if (at::globalContext().float32Precision(
-            at::Float32Backend::CUDA,
-            at::Float32Op::MATMUL) == at::Float32Precision::TF32) {
+    const auto fp32_precision = at::globalContext().float32Precision(
+        at::Float32Backend::CUDA, at::Float32Op::MATMUL);
+    if (fp32_precision == at::Float32Precision::TF32) {
       info.compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
     }
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12090
+    if (fp32_precision == at::Float32Precision::BF16X9 &&
+        !at::NoTF32Guard::should_disable_fp32_reduced_precision()) {
+      info.compute_type = CUBLAS_COMPUTE_32F_EMULATED_16BFX9;
+    }
+#endif
   } else if constexpr (std::is_same_v<T, c10::complex<double>>) {
     info.ab_type = CUDA_C_64F;
     info.c_type = CUDA_C_64F;

@@ -5,6 +5,7 @@ from model_registry import MLPModule, ModelWithParamAlias
 import torch
 from torch.distributed.pipelining import pipe_split, pipeline
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -28,12 +29,12 @@ class ExampleCode(torch.nn.Module):
         self.lin2 = torch.nn.Linear(d_hid, d_hid)
 
     def forward(self, x, y):
-        x = torch.mm(x, self.mm_param1)  # mutli-use param
+        x = torch.mm(x, self.mm_param1)  # multi-use param
         skip_connection = x
         x = x + y
         x = torch.relu(x)
         pipe_split()
-        x = torch.mm(x, self.mm_param1)  # mutli-use param
+        x = torch.mm(x, self.mm_param1)  # multi-use param
         x = self.lin1(x)
         pipe_split()
         x = torch.relu(x)
@@ -78,6 +79,8 @@ CHECK_FQN_SET_EQUALITY = False
 
 
 class PipeTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("ModelClass", [ExampleCode, MultiMLP, ModelWithParamAlias])
     def test_model_split(self, ModelClass):
         mod = ModelClass()

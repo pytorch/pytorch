@@ -94,18 +94,16 @@ size_t assertFind(
     const std::function<void(std::ostream& out)>& extra_msg = nullptr) {
   auto pos = search_range.source()->text_str().find(sub, search_range.start());
   if (pos == std::string::npos || (pos + sub.size()) > search_range.end()) {
-    auto found_range =
-        SourceRange(search_range.source(), search_range.start(), sub.size());
     std::stringstream ss;
     ss << "Expected to find ";
     c10::printQuotedString(ss, sub);
     ss << " but did not find it" << '\n';
     ss << "Searched string:" << '\n';
-    found_range.highlight(ss);
+    search_range.highlight(ss);
     if (extra_msg) {
       extra_msg(ss);
     }
-    throw std::runtime_error(std::move(ss).str());
+    TORCH_CHECK(false, std::move(ss).str());
   }
   return pos;
 }
@@ -127,12 +125,13 @@ size_t assertFind(
   return assertFind(SourceRange(source, start, source->size()), sub, check);
 }
 
-size_t assertFindRegex(
-    const SourceRange& search_range,
+SourceRange assertFindRegex(
+    const std::shared_ptr<Source>& source,
     const std::string& sub,
-    const std::function<void(std::ostream& out)>& extra_msg = nullptr) {
-  auto pos =
-      search_range.source()->text_str().find_regex(sub, search_range.start());
+    size_t start,
+    const Check& check) {
+  size_t length = 0;
+  auto pos = source->text_str().find_regex(sub, start, &length);
 
   if (pos == std::string::npos) {
     std::stringstream ss;
@@ -140,30 +139,11 @@ size_t assertFindRegex(
     c10::printQuotedString(ss, sub);
     ss << " but did not find it" << '\n';
     ss << "Searched string:" << '\n';
-    if (extra_msg) {
-      extra_msg(ss);
-    }
-    throw std::runtime_error(std::move(ss).str());
+    SourceRange(source, start, source->size()).highlight(ss);
+    ss << "From " << check << '\n';
+    TORCH_CHECK(false, std::move(ss).str());
   }
-  return pos;
-}
-
-size_t assertFindRegex(
-    const SourceRange& search_range,
-    const std::string& sub,
-    const Check& check) {
-  return assertFindRegex(search_range, sub, [&](std::ostream& out) {
-    out << "From " << check << '\n';
-  });
-}
-
-size_t assertFindRegex(
-    const std::shared_ptr<Source>& source,
-    const std::string& sub,
-    size_t start,
-    const Check& check) {
-  return assertFindRegex(
-      SourceRange(source, start, source->size()), sub, check);
+  return SourceRange(source, pos, pos + length);
 }
 
 void assertNotFind(
@@ -180,7 +160,7 @@ void assertNotFind(
     ss << " but found it\n";
     found_range.highlight(ss);
     ss << "From " << check << '\n';
-    throw std::runtime_error(std::move(ss).str());
+    TORCH_CHECK(false, std::move(ss).str());
   }
 }
 
@@ -193,7 +173,8 @@ struct FileCheckImpl {
     has_run = true;
 
     if (groups.empty() || groups[0].empty()) {
-      throw std::runtime_error(
+      TORCH_CHECK(
+          false,
           "No checks have been added to this instance of"
           "Filecheck! Check for bad input.");
     }
@@ -327,7 +308,7 @@ struct FileCheckImpl {
         SourceRange(source, start, start + 1).highlight(ss);
         ss << "Check for bad input.";
         has_run = true;
-        throw std::runtime_error(ss.str());
+        TORCH_CHECK(false, std::move(ss).str());
       }
       start = findNextStart(source, start);
     }
@@ -356,13 +337,13 @@ struct FileCheckImpl {
       size_t start_offset) {
     auto construct_error_and_throw = [&](size_t error_start_pos) {
       SourceRange error_range(
-          source, error_start_pos, check.search_str_.size());
+          source, error_start_pos, error_start_pos + check.search_str_.size());
       std::stringstream ss;
       ss << "Expected to find ";
       c10::printQuotedString(ss, check.search_str_);
       ss << "highlighted but it is not." << '\n';
       error_range.highlight(ss);
-      throw std::runtime_error(std::move(ss).str());
+      TORCH_CHECK(false, std::move(ss).str());
     };
 
     size_t search_start_offset = start_offset;
@@ -481,7 +462,7 @@ struct FileCheckImpl {
       case CHECK_COUNT: {
         auto group_start_range = std::string::npos;
         AT_ASSERT(check.count_ && *check.count_ != 0);
-        for (size_t i = 0; i < *check.count_; ++i) {
+        for ([[maybe_unused]] const auto _ : c10::irange(*check.count_)) {
           start_range =
               assertFind(source, check.search_str_, start_range, check);
           group_start_range = std::min(start_range, group_start_range);
@@ -495,9 +476,10 @@ struct FileCheckImpl {
         break;
       }
       case CHECK_REGEX: {
-        start_range =
+        auto match =
             assertFindRegex(source, check.search_str_, start_range, check);
-        end_range = start_range + check.search_str_.size();
+        start_range = match.start();
+        end_range = match.end();
         break;
       }
       default:

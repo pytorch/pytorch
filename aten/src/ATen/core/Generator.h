@@ -62,13 +62,7 @@ struct TORCH_API Generator {
     TORCH_CHECK(impl_.get(), "GeneratorImpl with nullptr is not supported");
   }
 
-  bool operator==(const Generator& rhs) const {
-    return this->impl_ == rhs.impl_;
-  }
-
-  bool operator!=(const Generator& rhs) const {
-    return !((*this) == rhs);
-  }
+  bool operator==(const Generator& rhs) const = default;
 
   bool defined() const {
     return static_cast<bool>(impl_);
@@ -109,6 +103,10 @@ struct TORCH_API Generator {
 
   Generator graphsafe_get_state() const;
 
+  // See c10::GeneratorImpl::philox_state.
+  std::tuple<at::Tensor, at::Tensor, at::Tensor> philox_state(
+      uint64_t increment);
+
   std::mutex& mutex() {
     return impl_->mutex_;
   }
@@ -118,10 +116,6 @@ struct TORCH_API Generator {
   }
 
   Device device() const { return impl_->device(); }
-
-  inline void set_pyobj(PyObject* pyobj) const noexcept {
-    impl_->set_pyobj(pyobj);
-  }
 
   inline PyObject* pyobj() const noexcept {
     return impl_->pyobj();

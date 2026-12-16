@@ -1,12 +1,15 @@
 # Owner(s): ["module: unknown"]
 from collections import defaultdict
-from typing import Any, TYPE_CHECKING
-from typing_extensions import Self
+from typing import Any, Self, TYPE_CHECKING
 
 import torch
 import torch.utils._pytree as pytree
 from torch._guards import active_fake_mode
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    maybe_get_fake_device,
+)
 from torch.distributed._tools.mod_tracker import ModTracker
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -71,10 +74,20 @@ class RuntimeEstimator(TorchDispatchMode):
     """
 
     _no_fallback_kernel: set[torch._ops._OpNamespace] = set()
-    fake_mode: FakeTensorMode
+    fake_mode: FakeTensorMode | CppFakeTensorMode
+    gpu_type: str | None = None
 
-    def __init__(self) -> None:
+    def __init__(self, gpu_type: str | None = None) -> None:
+        """
+        Args:
+            gpu_type (str | None): Optional datasheet device name (e.g.
+                ``"NVIDIA H100"``) to pin the roofline peak FLOPS and DRAM
+                bandwidth to instead of querying the current device. This
+                makes ``operator-level-cost-model`` estimates deterministic
+                and hardware-independent. Only affects the roofline estimator.
+        """
         super().__init__()
+        self._gpu_type = gpu_type
         self._estimate: Callable
         self._estimate_mode_type: str
         self._mod_tracker = ModTracker()
@@ -113,7 +126,7 @@ class RuntimeEstimator(TorchDispatchMode):
         """
         # these should all be supported, just to be safe
         # avoid fallback for operators which inplace modify metadata
-        # because the input fake tensors would be umodified
+        # because the input fake tensors would be unmodified
         if torch.Tag.inplace_view in func.tags:  # type: ignore[attr-defined]
             raise orig_not_implemented_exception
 
@@ -125,10 +138,13 @@ class RuntimeEstimator(TorchDispatchMode):
 
             def to_real_tensor(e):  # type: ignore[no-untyped-def]
                 if cls.fake_mode.is_our_fake(e):
+                    fake_device = maybe_get_fake_device(e)
+                    if fake_device is None:
+                        raise AssertionError("expected a fake tensor device")
                     if e.dtype in _FLOAT_TYPES:
-                        out = torch.rand_like(e, device=e.fake_device)
+                        out = torch.rand_like(e, device=fake_device)
                     else:
-                        out = torch.ones_like(e, device=e.fake_device)
+                        out = torch.ones_like(e, device=fake_device)
                     if e.is_sparse:
                         out._coalesced_(e.is_coalesced())
                     inp_impls[id(out)] = e
@@ -198,7 +214,7 @@ class RuntimeEstimator(TorchDispatchMode):
             Tuple[Any, float]: A tuple containing the result of the function and
                 the mean operation time in milliseconds.
         """
-        if not isinstance(cls.fake_mode, FakeTensorMode):
+        if cls.fake_mode is None:
             raise AssertionError(
                 "Initialize/Assign FakeTensorMode before using this function"
             )
@@ -269,7 +285,9 @@ class RuntimeEstimator(TorchDispatchMode):
         if func_packet not in _IGNORE_OPS:
             flat_args_kwargs, args_spec = pytree.tree_flatten((args, kwargs))
             flat_outs, out_spec = pytree.tree_flatten(out)
-            transfer_time = get_transfer_time(flat_args_kwargs, flat_outs)
+            transfer_time = get_transfer_time(
+                flat_args_kwargs, flat_outs, gpu_type=cls.gpu_type
+            )
 
             out_dtypes = {
                 t.dtype
@@ -280,7 +298,9 @@ class RuntimeEstimator(TorchDispatchMode):
             args, kwargs = pytree.tree_unflatten(flat_args_kwargs, args_spec)
             out = pytree.tree_unflatten(flat_outs, out_spec)
 
-            compute_time = get_compute_time(func_packet, args, kwargs, out, out_dtypes)
+            compute_time = get_compute_time(
+                func_packet, args, kwargs, out, out_dtypes, gpu_type=cls.gpu_type
+            )
             # We get the estimated time as the max of the transfer time and
             # compute time. We divide by 1e6 to get the time in ms
             op_time = max(transfer_time, compute_time) / 1e6
@@ -359,11 +379,12 @@ class RuntimeEstimator(TorchDispatchMode):
 
     def __enter__(self) -> Self:
         fake_mode = active_fake_mode()
-        if not isinstance(fake_mode, FakeTensorMode):
+        if fake_mode is None:
             raise AssertionError(
                 "No FakeTensorMode found, designed to be used under FakeTensorMode"
             )
         RuntimeEstimator.fake_mode = fake_mode
+        RuntimeEstimator.gpu_type = self._gpu_type
         self.total_runtime = 0.0
         self.mod_runtimes = defaultdict(lambda: defaultdict(lambda: 0.0))
         self.mod_fw_pre_order.clear()

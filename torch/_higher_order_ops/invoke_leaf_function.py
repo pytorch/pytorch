@@ -7,8 +7,9 @@ from typing import Any, NamedTuple
 import torch
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey, DispatchKeySet
+from torch._custom_class_base import CustomClassBase
 from torch._higher_order_ops.utils import register_fake
-from torch._library.opaque_object import OpaqueBase, register_opaque_type
+from torch._library.opaque_object import register_custom_class
 from torch._ops import HigherOrderOperator
 from torch.autograd.graph import get_gradient_edge
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
@@ -48,7 +49,7 @@ def reset_makefx_module_storage() -> None:
     _makefx_module_storage.clear()
 
 
-class _LeafCallable(OpaqueBase):
+class _LeafCallable(CustomClassBase):
     def __init__(self, fn: Callable) -> None:
         self._fn = fn
 
@@ -56,7 +57,7 @@ class _LeafCallable(OpaqueBase):
         return self._fn(*args, **kwargs)
 
 
-register_opaque_type(_LeafCallable, typ="reference")
+register_custom_class(_LeafCallable, typ="symbolic")
 
 
 def set_leaf_function_module_retriever(retriever: Callable[[int], Any]) -> None:
@@ -452,11 +453,14 @@ def _make_forward(
 
     @functools.wraps(fn)
     def forward(*args, **kwargs):
+        # See NOTE: [Autograd support for invoke_leaf_function], item 2
         effective_keys = include_keys
         if include_keys.has(DispatchKey.PythonDispatcher):
             effective_keys = effective_keys.remove(DispatchKey.PythonDispatcher)
         if effective_keys.has(DispatchKey.Python):
             effective_keys = effective_keys.remove(DispatchKey.Python)
+        if effective_keys.has(DispatchKey.Fake):
+            effective_keys = effective_keys.remove(DispatchKey.Fake)
         with torch._C._ForceDispatchKeyGuard(effective_keys, exclude_keys):
             with torch.enable_grad():
                 outputs = fn(*args, **kwargs)
@@ -626,6 +630,11 @@ invoke_leaf_function = InvokeLeafFunction()
 #    outer graph (gradients flow through our backward, not internal ops)
 # 2. Real function is invoked at backend dispatch keys (i.e. CompositeExplicitAutograd)
 #    where autograd is disabled. We re-enable grad and restore dispatch keys for the autograd engine to work.
+#    The include keys may have been captured while tracing, so PythonDispatcher (from
+#    enable_python_dispatcher), Python (from a Python dispatch mode) and Fake (from a C++ fake
+#    mode) are dropped: they must not intercept the leaf function when it runs eagerly. They are
+#    dropped from the include set rather than excluded, so a tensor that itself carries Python
+#    or Fake still dispatches to it, unless the captured exclude set excludes that key.
 # 3. Store GradientInfo (gradient edges + tensor metadata) instead of full tensors for backward,
 #    which is sufficient for autograd.grad and avoids keeping tensors alive.
 #
@@ -708,7 +717,8 @@ class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
         hook_real = getattr(real_fn_callable, "_leaf_hook_real_fn", None)
         hook_fake = getattr(real_fn_callable, "_leaf_hook_fake_fn", None)
         if hook_real is not None:
-            assert hook_fake is not None  # noqa: S101
+            if hook_fake is None:
+                raise AssertionError("expected hook_fake to be not None")
             hook_captured_out_spec: list[pytree.TreeSpec | None] = [None]
             wrapped_hook_real, wrapped_hook_fake = make_leaf_function_wrappers(
                 hook_real, hook_fake, hook_captured_out_spec

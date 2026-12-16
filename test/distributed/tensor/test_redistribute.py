@@ -39,6 +39,7 @@ from torch.distributed.tensor._redistribute import (
     _redistribute_cost_sort_key,
     _TransformInfo,
     disable_redistribute_transform_optimization,
+    DTensorRedistributePlanner,
     redistribute_local_tensor,
     use_min_cost_redistribution_plan,
 )
@@ -50,7 +51,6 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
-    TEST_WITH_ROCM,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -115,6 +115,67 @@ class RedistributeTest(DTensorContinuousTestBase):
                 torch.ones(dtensor.to_local().size(), dtype=dtype),
             )
             self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @parametrize("dtype", [torch.float32, torch.cfloat])
+    def test_shard_to_partial_sum_forward_backward(self, dtype):
+        device_mesh = self.build_device_mesh()
+        partial_spec = [Partial("sum")]
+        input_sizes = [
+            (3, self.world_size - 1),
+            (3, self.world_size * 3),
+            (3, self.world_size * 3 + 1),
+            (3, self.world_size * 3 + 2),
+        ]
+
+        for input_size in input_sizes:
+            input_tensor = torch.randn(
+                input_size, device=self.device_type, requires_grad=True, dtype=dtype
+            )
+            shard_spec = [Shard(1)]
+            shard_dtensor = distribute_tensor(input_tensor, device_mesh, shard_spec)
+
+            comm_mode = CommDebugMode()
+            with comm_mode:
+                partial_dtensor = shard_dtensor.redistribute(device_mesh, partial_spec)
+            self.assertEqual(partial_dtensor.placements, partial_spec)
+            self.assertEqual(partial_dtensor.to_local().shape, input_tensor.shape)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(partial_dtensor.full_tensor(), input_tensor)
+
+            grad_output = DTensor.from_local(
+                torch.ones_like(input_tensor),
+                device_mesh,
+                [Replicate()],
+                run_check=False,
+            )
+            with comm_mode:
+                partial_dtensor.backward(grad_output)
+            self.assertEqual(shard_dtensor.grad.placements, shard_spec)
+            self.assertEqual(
+                shard_dtensor.grad.to_local(),
+                torch.ones_like(shard_dtensor.to_local()),
+            )
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    def test_shard_to_partial_sum_graph_based(self):
+        device_mesh = self.build_device_mesh()
+        input_tensor = torch.randn(3, self.world_size * 3 + 1, device=self.device_type)
+        shard_dtensor = distribute_tensor(input_tensor, device_mesh, [Shard(1)])
+
+        with use_min_cost_redistribution_plan():
+            partial_dtensor = shard_dtensor.redistribute(device_mesh, [Partial("sum")])
+
+        self.assertEqual(partial_dtensor.full_tensor(), input_tensor)
+
+    def test_shard_to_non_sum_partial_raises(self):
+        device_mesh = self.build_device_mesh()
+        input_tensor = torch.randn(3, 12, device=self.device_type)
+        shard_dtensor = distribute_tensor(input_tensor, device_mesh, [Shard(1)])
+
+        with self.assertRaisesRegex(
+            RuntimeError, "only Shard to Partial\\(sum\\) redistribution"
+        ):
+            shard_dtensor.redistribute(device_mesh, [Partial("avg")])
 
     def test_replicate_to_replicate_forward_backward(self):
         device_mesh = self.build_device_mesh()
@@ -291,6 +352,86 @@ class RedistributeTest(DTensorContinuousTestBase):
             partial_local.grad, torch.ones_like(partial_local, dtype=dtype)
         )
         self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    def test_independent_mask_partials_to_replicate(self):
+        """Reducing two _MaskPartial placements must apply both of their masks.
+
+        Only rank (0, 0) of the 2x2 mesh keeps its value, ranks with a nonzero
+        coordinate on mesh dim i are masked out by the i-th placement.
+        """
+        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        expected = torch.tensor([1.0, 2.0], device=self.device_type)
+
+        def coordinate(rank, mesh_dim):
+            return (rank // 2, rank % 2)[mesh_dim]
+
+        local = map_local_tensor_for_rank(
+            expected,
+            self.rank,
+            lambda t, r: t + 10 * coordinate(r, 0) + 100 * coordinate(r, 1),
+        )
+        placements = []
+        for mesh_dim in range(2):
+            placement = _MaskPartial(offset_shape=expected.shape)
+            placement.mask_buffer.materialize_mask(
+                map_local_tensor_for_rank(
+                    expected,
+                    self.rank,
+                    lambda t, r, d=mesh_dim: torch.full_like(
+                        t, coordinate(r, d) != 0, dtype=torch.bool
+                    ),
+                )
+            )
+            placements.append(placement)
+        spec = DTensorSpec(
+            mesh,
+            tuple(placements),
+            TensorMeta(expected.shape, expected.stride(), expected.dtype),
+        )
+        src = DTensor(local, spec, requires_grad=False)
+
+        dst = src.redistribute(placements=(Replicate(), Replicate()))
+
+        self.assertEqual(
+            dst.to_local(),
+            map_local_tensor_for_rank(expected, self.rank, lambda t, r: t.clone()),
+        )
+
+    def test_shared_mask_partial_to_replicate(self):
+        """One _MaskPartial on both mesh dims shares its mask, which is applied once."""
+        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        base = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device_type)
+
+        def value(rank):
+            return base + 10 * rank
+
+        def mask(rank):
+            return torch.tensor(
+                [(p + rank) % 3 == 0 for p in range(4)], device=self.device_type
+            )
+
+        expected = sum(value(r).masked_fill(mask(r), 0) for r in range(self.world_size))
+        placement = _MaskPartial(offset_shape=base.shape)
+        for _ in range(2):  # one user of the shared mask buffer per mesh dim
+            placement.mask_buffer.materialize_mask(
+                map_local_tensor_for_rank(base, self.rank, lambda t, r: mask(r))
+            )
+        spec = DTensorSpec(
+            mesh,
+            (placement, placement),
+            TensorMeta(base.shape, base.stride(), base.dtype),
+        )
+        local = map_local_tensor_for_rank(base, self.rank, lambda t, r: value(r))
+        src = DTensor(local, spec, requires_grad=False)
+
+        dst = src.redistribute(placements=(Replicate(), Replicate()))
+
+        self.assertEqual(
+            dst.to_local(),
+            map_local_tensor_for_rank(base, self.rank, lambda t, r: expected.clone()),
+        )
 
     def test_replicate_to_replicate_forward_backward_datatype_conversion(self):
         device_mesh = self.build_device_mesh()
@@ -600,7 +741,7 @@ class RedistributeTest(DTensorContinuousTestBase):
         # to unshard on the last mesh dim. With batch=1 on the first dimension,
         # the all_gather should use a pure view operation.
         self._test_all_gather_optimization(
-            global_shape=(1, 8192, 6144),
+            global_shape=(1, 32, 24),
             placements_src=[Shard(1), Shard(1)],
             placements_dst=[Shard(1), Replicate()],
             should_use_view=True,
@@ -615,7 +756,7 @@ class RedistributeTest(DTensorContinuousTestBase):
         # Even though batch=1 on first dimension, gather_dim will be 2 (not 1),
         # so we can't use the view optimization.
         self._test_all_gather_optimization(
-            global_shape=(1, 8192, 6144),
+            global_shape=(1, 32, 24),
             placements_src=[Shard(2), Shard(2)],
             placements_dst=[Shard(2), Replicate()],
             should_use_view=False,
@@ -630,7 +771,7 @@ class RedistributeTest(DTensorContinuousTestBase):
         # This should fall back to split+cat since the view optimization
         # doesn't apply when batch > 1.
         self._test_all_gather_optimization(
-            global_shape=(4, 8192, 6144),
+            global_shape=(4, 32, 24),
             placements_src=[Shard(1), Shard(1)],
             placements_dst=[Shard(1), Replicate()],
             should_use_view=False,
@@ -675,7 +816,7 @@ class RedistributeTest(DTensorContinuousTestBase):
 
             self.assertTrue(
                 dt_back_rep._local_tensor.is_contiguous(),
-                f"Local tensor should be contiguous after Shard({shard_dim})->Replicate "
+                lambda msg: f"{msg}\nLocal tensor should be contiguous after Shard({shard_dim})->Replicate "
                 f"for shape {shape}. Got stride {dt_back_rep._local_tensor.stride()}",
             )
             self.assertTrue(dt_back_rep.is_contiguous())
@@ -851,7 +992,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             # Non-Partial to Partial is NOT allowed
             ([Shard(0), Replicate()], [Shard(0), Partial()], False),
             ([Shard(0), Replicate()], [Replicate(), Partial()], False),
-            ([Shard(0), Shard(1)], [Replicate(), Partial()], False),
+            ([Shard(0), Shard(1)], [Replicate(), Partial()], True),
             # Partial to partial is allowed, if only the reduction ops is the same
             ([Shard(0), Partial("prod")], [Replicate(), Partial("sum")], False),
         ]
@@ -922,6 +1063,150 @@ class RedistributeTest(DTensorContinuousTestBase):
                     replica_tensor.to_local(),
                     partial_tensor.to_local(),
                 )
+
+    def test_planner_search_does_not_depend_on_earlier_searches(self):
+        # The planner is cached per (mesh, tensor meta). Its search must only
+        # use the _StridedShard targets and Partial reduce ops of the current
+        # (src, dst), not ones collected by earlier searches.
+        from torch.distributed.tensor._redistribute import (
+            _gen_transform_infos_non_cached,
+            clear_redistribute_planner_cache,
+        )
+
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
+        x = torch.empty(6, 4, 6)
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+
+        def plan(src, dst):
+            infos = _gen_transform_infos_non_cached(
+                DTensorSpec(mesh, src, meta, use_strided_shard_as_shard_order=False),
+                DTensorSpec(mesh, dst, meta, use_strided_shard_as_shard_order=False),
+                use_graph_based_transform=True,
+            )
+            return [(t.mesh_dim, t.src_dst_placements) for t in infos]
+
+        src, dst = (Replicate(), Shard(0)), (Replicate(), Shard(2))
+        clear_redistribute_planner_cache()
+        cold = plan(src, dst)
+        self.assertEqual(
+            cold,
+            [
+                (1, (Shard(0), Replicate())),
+                (1, (Replicate(), Shard(2))),
+            ],
+        )
+        clear_redistribute_planner_cache()
+        # Searches whose targets hold a _StridedShard or a Partial("max").
+        plan(
+            (Replicate(), Replicate()), (Replicate(), _StridedShard(2, split_factor=3))
+        )
+        plan((Replicate(), Replicate()), (Partial("max"), Replicate()))
+        self.assertEqual(plan(src, dst), cold)
+
+    @parametrize("dtype", [torch.int64, torch.int32, torch.bool])
+    def test_replicate_to_partial_sum_integer(self, dtype):
+        # Partitioning by true division would turn integer locals into float,
+        # changing the dtype and losing precision for large int64 values.
+        device_mesh = self.build_device_mesh()
+        from torch.distributed.tensor._redistribute import Redistribute
+
+        if dtype == torch.bool:
+            full = torch.tensor([True, False, True], device=self.device_type)
+        else:
+            value = 2**40 + 1 if dtype == torch.int64 else 7
+            full = torch.tensor([value, -3, 0], dtype=dtype, device=self.device_type)
+
+        def assert_split_on_first_rank(dt):
+            # Mesh coordinate 0 keeps the value and the other ranks hold zeros
+            # (for bool, a split leaving True everywhere would sum the same).
+            self.assertEqual(dt.placements, (Partial("sum"),))
+            local = dt.to_local()
+            if self.is_local_tensor_enabled:
+                local_by_rank = dict(local._local_tensors)
+            else:
+                local_by_rank = {self.rank: local}
+            for rank, t in local_by_rank.items():
+                expected = full if rank == 0 else torch.zeros_like(full)
+                self.assertEqual(t, expected, exact_dtype=True)
+            self.assertEqual(dt.full_tensor(), full, exact_dtype=True)
+
+        replica = distribute_tensor(full, device_mesh, [Replicate()])
+        with CommDebugMode() as comm_mode:
+            partial = Redistribute.apply(
+                replica,
+                device_mesh,
+                [Partial("sum")],
+                False,
+                {
+                    "op_dtype": dtype,
+                    "out_dtype": dtype,
+                    "backward_options": {"op_dtype": dtype, "out_dtype": dtype},
+                },
+            )
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        assert_split_on_first_rank(partial)
+
+        # distribute_tensor to Partial("sum") uses the same partition.
+        assert_split_on_first_rank(
+            distribute_tensor(full, device_mesh, [Partial("sum")])
+        )
+
+    def test_replicate_partial_sum_bool_round_trip(self):
+        # Bool sum reduces as logical OR, so Replicate -> Partial("sum") keeps
+        # the value on mesh coordinate 0 and False elsewhere, and reducing back
+        # to Replicate restores it exactly, as bool.
+        device_mesh = self.build_device_mesh()
+        full = torch.tensor(
+            [[True, False, True], [False, False, True]], device=self.device_type
+        )
+
+        def check_split(partial):
+            self.assertEqual(partial.placements, (Partial("sum"),))
+            local = partial.to_local()
+            if self.is_local_tensor_enabled:
+                local_by_rank = dict(local._local_tensors)
+            else:
+                local_by_rank = {self.rank: local}
+            for rank, t in local_by_rank.items():
+                expected = full if rank == 0 else torch.zeros_like(full)
+                self.assertEqual(t, expected, exact_dtype=True)
+
+        # Explicit distribute, and the implicit partition add(R, P(sum)) does.
+        partial = distribute_tensor(full, device_mesh, [Partial("sum")])
+        check_split(partial)
+        replica = distribute_tensor(full, device_mesh, [Replicate()])
+        no_op = distribute_tensor(torch.zeros_like(full), device_mesh, [Partial("sum")])
+        with CommDebugMode() as comm_mode:
+            added = torch.add(replica, no_op)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        check_split(added)
+
+        for p in (partial, added):
+            back = p.redistribute(device_mesh, [Replicate()])
+            self.assertEqual(back.placements, (Replicate(),))
+            self.assertEqual(back.to_local(), full, exact_dtype=True)
+            self.assertEqual(p.full_tensor(), full, exact_dtype=True)
+
+    def test_add_replicate_partial_sum_integer(self):
+        # add(R, P(sum)) partitions the Replicate operand instead of reducing
+        # the partial one; the result must stay int64 and exact.
+        device_mesh = self.build_device_mesh()
+        big = 2**40 + 1
+        r = distribute_tensor(
+            torch.tensor([big], device=self.device_type), device_mesh, [Replicate()]
+        )
+        p = distribute_tensor(
+            torch.tensor([1], device=self.device_type), device_mesh, [Partial("sum")]
+        )
+        with CommDebugMode() as comm_mode:
+            out = torch.add(r, p)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out.to_local().dtype, torch.int64)
+        self.assertEqual(
+            out.full_tensor(), torch.tensor([big + 1], device=self.device_type)
+        )
 
     def test_replicate_to_partial_planner_reduce_op_collection(self):
         """
@@ -1412,7 +1697,6 @@ class DistributeWithDeviceOrderTest(DTensorContinuousTestBase):
             expected_total_combination *= math.factorial(N)
             self.assertEqual(len(all_combinations), expected_total_combination)
 
-    @unittest.skipIf(TEST_WITH_ROCM, "https://github.com/pytorch/pytorch/issues/168197")
     def test_ordered_distribute_all_combination(self):
         """Exhaustively test all possible sharding combinations and verify correctness"""
         torch.manual_seed(21)
@@ -1532,7 +1816,7 @@ class DistributeWithDeviceOrderTest(DTensorContinuousTestBase):
                         )
                         self.assertTrue(
                             src_to_dst_cost <= src_to_int_cost + int_to_dst_cost,
-                            f"{tensor_shape=}, {src_order=}, {dst_order=}, {intermediate_order=}",
+                            lambda msg: f"{msg}\n{tensor_shape=}, {src_order=}, {dst_order=}, {intermediate_order=}",
                         )
 
     def test_redistribute_cost_sort_key_uses_unbacked_hint(self):
@@ -1779,6 +2063,44 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
         else:
             return ""
 
+    def test_debug_mode_trace_non_shard_order_source(self):
+        # DebugMode stringifies the redistribute plan. For a source whose
+        # _StridedShard is not a shard order (or a greedy plan that undoes mesh
+        # dims in another order) the trace builder used to raise, although the
+        # redistribution itself runs; it now shows the raw placements.
+        mesh = init_device_mesh(self.device_type, (4, 2))
+        x = torch.randn(16, 4, device=self.device_type)
+        sf2 = _StridedShard(0, split_factor=2)
+        for src, dst, expected_trace in (
+            ((Replicate(), sf2), (Replicate(), Replicate()), "R_S(0, 2)->RR"),
+            ((Replicate(), sf2), (Shard(1), Replicate()), "R_S(0, 2)->RR->S(1)R"),
+            (
+                (Shard(0), sf2),
+                (Replicate(), Replicate()),
+                "S(0)[0]_S(0, 2)[1]->S(0)R->RR",
+            ),
+        ):
+            dt = distribute_tensor(x, mesh, src)
+            with DebugMode(record_torchfunction=False) as debug_mode:
+                out = dt.redistribute(mesh, dst)
+            self.assertEqual(out.placements, dst)
+            self.assertEqual(out.full_tensor(), x)
+            trace = self._extract_redistribute_trace_from_debug_mode(
+                debug_mode.debug_string()
+            )
+            self.assertEqual(trace, expected_trace)
+
+        # Only sources/targets that are not shard orders get the raw trace; a
+        # plan that does not match its source (a planner bug) still raises.
+        bad_plan = [_TransformInfo(0, (Shard(0), Replicate()), [16, 4])]
+        with self.assertRaisesRegex(ValueError, "Invalid shard_order update"):
+            DTensorRedistributePlanner.stringify_transform_infos(
+                mesh,
+                bad_plan,
+                (Replicate(), Replicate()),
+                use_strided_shard_as_shard_order=True,
+            )
+
     def test_strided_shard_redistribution(self):
         torch.manual_seed(21)
         # 1D mesh: _StridedShard -> Replicate uses the greedy path's 1D shortcut
@@ -2024,6 +2346,19 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
         )
         with self.assertRaises(RuntimeError):
             src_dt.redistribute(mesh_2d, [Partial("sum"), Replicate()])
+
+        # Retaining _StridedShard after replacing its inner shard makes the
+        # greedy planner's logical shape inconsistent with the local shard.
+        src_dt = distribute_tensor(
+            input_2d,
+            mesh_2d,
+            [_StridedShard(0, split_factor=2), Shard(0)],
+        )
+        with self.assertRaises(RuntimeError):
+            src_dt.redistribute(
+                mesh_2d,
+                [_StridedShard(0, split_factor=2), Partial("sum")],
+            )
 
 
 class TransformInfoTest(TestCase):
@@ -2641,6 +2976,43 @@ class OptimizeFlattenedReductionsTest(TestCase):
             self.assertIn("non-ascending order", warning_msg)
             self.assertIn("reduce_scatter", warning_msg)
 
+    def test_mask_partials_merge_only_when_equal(self):
+        """A flattened transform applies the mask of one source: only equal _MaskPartials merge.
+
+        Equal placements share one mask buffer. Independent masks, and a mix with a
+        plain Partial, stay separate.
+        """
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        mask_a, mask_b = (
+            _MaskPartial(offset_shape=torch.Size([8, 8])) for _ in range(2)
+        )
+
+        def optimize(src_placements):
+            transform_infos = [
+                _TransformInfo(
+                    mesh_dim=mesh_dim,
+                    src_dst_placements=(src, Replicate()),
+                    logical_shape=[8, 8],
+                )
+                for mesh_dim, src in enumerate(src_placements)
+            ]
+            return transform_infos, _optimize_transform_infos(
+                transform_infos, mesh, src_placements, (Replicate(), Replicate())
+            )
+
+        _, result = optimize((mask_a, mask_a))
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], _FlattenedTransformInfo)
+
+        for src_placements in [
+            (mask_a, mask_b),
+            (Partial("sum"), mask_b),
+            (mask_a, Partial("sum")),
+        ]:
+            transform_infos, result = optimize(src_placements)
+            self.assertEqual(result, transform_infos)
+
     def test_disable_optimization_context_manager(self):
         """The disable_redistribute_transform_optimization context manager prevents merging."""
         mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("A", "B", "C"))
@@ -3122,6 +3494,55 @@ class UnevenFlattenedReduceScatterTest(DTensorContinuousTestBase):
                 expected_val,
                 lambda msg: f"{msg}\nRank {rank}: expected value {expected_val}, got {local_result[0, 0].item()}",
             )
+
+
+class UnevenFlattenedAllGatherTest(DTensorContinuousTestBase):
+    """Test for correctness of flattened all_gather with uneven tensor dimensions.
+
+    When redistributing Shard(dim),Shard(dim) -> Replicate,Replicate on a 2D
+    mesh, uneven tensor dimensions produce nested chunk boundaries that do not
+    coincide with the chunk boundaries of a single flattened all_gather, so
+    the flattened optimization must not be applied (same rule reduce_scatter
+    already enforces).
+    """
+
+    world_size = 4  # 2 x 2 mesh
+
+    @parametrize("tensor_size, expected_all_gathers", [(5, 2), (8, 1)])
+    def test_shard_shard_to_replicate_replicate(
+        self, tensor_size, expected_all_gathers
+    ):
+        """Check correctness and collective counts for uneven and even dims.
+
+        With mesh [2, 2] and tensor dim 0 size = 5:
+        - Nested chunking: dim split [3, 2] across mesh dim 0, then [2, 1] and
+          [1, 1] across mesh dim 1 -> local sizes (2, 1, 1, 1).
+        - A single flattened all_gather over 4 ranks assumes flat chunk sizes
+          (2, 2, 1, 0), so gathering the nested shards with it reassembles the
+          tensor with rows misplaced and zero padding injected.
+        """
+        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("A", "B"))
+        # Create flattened mesh so the flattened optimization is eligible
+        mesh["A", "B"]._flatten("A_B")
+
+        full_tensor = torch.arange(
+            tensor_size * 3, dtype=torch.float32, device=self.device_type
+        ).reshape(tensor_size, 3)
+        dt = distribute_tensor(full_tensor, mesh, (Shard(0), Shard(0)))
+
+        comm_mode = CommDebugMode()
+        with comm_mode:
+            result = dt.redistribute(mesh, (Replicate(), Replicate()))
+
+        self.assertEqual(result.to_local(), full_tensor)
+        self.assertEqual(
+            comm_mode.get_comm_counts()[funcol.all_gather_into_tensor],
+            expected_all_gathers,
+        )
+        self.assertEqual(comm_mode.get_total_counts(), expected_all_gathers)
+
+
+instantiate_parametrized_tests(UnevenFlattenedAllGatherTest)
 
 
 RedistributeTestWithLocalTensor = create_local_tensor_test_class(

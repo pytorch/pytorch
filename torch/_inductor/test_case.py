@@ -1,7 +1,7 @@
 import contextlib
 import os
+from collections.abc import Iterator
 
-from torch._dynamo import config as dynamo_config
 from torch._dynamo.test_case import (
     run_tests as dynamo_run_tests,
     TestCase as DynamoTestCase,
@@ -15,22 +15,32 @@ def run_tests(needs: str | tuple[str, ...] = ()) -> None:
     dynamo_run_tests(needs)
 
 
+@contextlib.contextmanager
+def maybe_fresh_cache() -> Iterator[None]:
+    """fresh_cache(), unless INDUCTOR_TEST_DISABLE_FRESH_CACHE=1 or TORCH_COMPILE_DEBUG=1."""
+    if (
+        os.environ.get("INDUCTOR_TEST_DISABLE_FRESH_CACHE") != "1"
+        and os.environ.get("TORCH_COMPILE_DEBUG") != "1"
+    ):
+        with fresh_cache():
+            yield
+    else:
+        yield
+
+
 class TestCase(DynamoTestCase):
     """
     A base TestCase for inductor tests. Enables FX graph caching and isolates
     the cache directory for each test.
     """
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls._exit_stack.enter_context(
-            dynamo_config.patch(canonicalize_output_graph_node_order=False),
-        )
-
     def setUp(self) -> None:
         super().setUp()
         self._inductor_test_stack = contextlib.ExitStack()
+        # A cleanup rather than tearDown, which does not run when setUp raises
+        # (e.g. skipTest). A leaked fresh_cache() otherwise exits whenever the
+        # garbage collector finalizes it.
+        self.addCleanup(self._inductor_test_stack.close)
         self._inductor_test_stack.enter_context(
             functorch_config.patch(
                 {
@@ -47,12 +57,4 @@ class TestCase(DynamoTestCase):
                 config.patch({"fx_graph_cache": True})
             )
 
-        if (
-            os.environ.get("INDUCTOR_TEST_DISABLE_FRESH_CACHE") != "1"
-            and os.environ.get("TORCH_COMPILE_DEBUG") != "1"
-        ):
-            self._inductor_test_stack.enter_context(fresh_cache())
-
-    def tearDown(self) -> None:
-        super().tearDown()
-        self._inductor_test_stack.close()
+        self._inductor_test_stack.enter_context(maybe_fresh_cache())

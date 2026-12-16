@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <vector>
 
 // WARNING: be extra careful when including more ATen/c10 header files here!
 // Because AOTInductor generated code will copy-paste this cpp_prefix.h for
@@ -24,6 +25,7 @@
 #include <ATen/NumericUtils.h>
 #include <ATen/core/PhiloxRNGEngine.h>
 
+#include <c10/util/ArrayRef.h>
 #include <c10/util/BFloat16-math.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Float8_e4m3fn.h>
@@ -77,6 +79,25 @@ struct IsVecType<at::vec::VectorizedN<T, N>> : std::true_type {};
 
 template <typename T, int N>
 struct IsVecMaskType<at::vec::VecMask<T, N>> : std::true_type {};
+
+template <typename dst_t, int dst_n, typename src_t, int src_n>
+inline at::vec::VecMask<dst_t, dst_n> inductor_vec_mask_cast(
+    const at::vec::VecMask<src_t, src_n>& mask) {
+  return mask.template cast<dst_t, dst_n>();
+}
+
+template <typename dst_t, int dst_n>
+inline at::vec::VecMask<dst_t, dst_n> inductor_vec_mask_cast(
+    const at::vec::Vectorized<bool>& mask) {
+  return at::vec::VecMask<dst_t, dst_n>::from(
+      at::vec::VectorizedN<bool, 1>(mask));
+}
+
+template <typename dst_t, int dst_n, int src_n>
+inline at::vec::VecMask<dst_t, dst_n> inductor_vec_mask_cast(
+    const at::vec::VectorizedN<bool, src_n>& mask) {
+  return at::vec::VecMask<dst_t, dst_n>::from(mask);
+}
 #endif
 
 template <typename T>
@@ -94,6 +115,36 @@ struct GetScalarType<at::vec::VectorizedN<T, N>> {
   using type = T;
 };
 #endif
+
+// std::sqrt for float / double without the errno update -fmath-errno keeps.
+// With errno, each sqrt is a call with a side effect that the compiler must
+// keep as is: it can't hoist it out of a loop or, under fast-math, rewrite
+// 1 / sqrt(x) as a reciprocal-sqrt estimate. Uses sqrtss / sqrtsd where the
+// compiler reports SSE2 (__SSE2__ for gcc / clang; _M_X64 but not ARM64EC, or
+// _M_IX86_FP >= 2 on 32-bit, for MSVC); elsewhere this is std::sqrt.
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define INDUCTOR_SQRT_WITHOUT_ERRNO_SSE2 1
+#include <emmintrin.h>
+#else
+#define INDUCTOR_SQRT_WITHOUT_ERRNO_SSE2 0
+#endif
+
+template <typename T>
+inline auto sqrt_without_errno(T x) {
+#if INDUCTOR_SQRT_WITHOUT_ERRNO_SSE2
+  if constexpr (std::is_same_v<T, float>) {
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+  } else if constexpr (std::is_same_v<T, double>) {
+    __m128d v = _mm_set_sd(x);
+    return _mm_cvtsd_f64(_mm_sqrt_sd(v, v));
+  } else {
+    return std::sqrt(x);
+  }
+#else
+  return std::sqrt(x);
+#endif
+}
 
 inline uint64_t ceil_log2_u64(uint64_t n) {
   if (n <= 1) {
@@ -188,8 +239,17 @@ std::vector<typename GetScalarType<T>::type>
       return temp;
     }();
 
+// Welford reductions call the helpers below for every vector step and every
+// output. cpp.force_inline_welford defines TORCH_INDUCTOR_FORCE_INLINE_WELFORD,
+// which always inlines them instead of leaving the choice to the compiler.
+#ifdef TORCH_INDUCTOR_FORCE_INLINE_WELFORD
+#define INDUCTOR_WELFORD_INLINE C10_ALWAYS_INLINE
+#else
+#define INDUCTOR_WELFORD_INLINE
+#endif
+
 template <typename T>
-Welford<T> welford_combine(
+INDUCTOR_WELFORD_INLINE Welford<T> welford_combine(
     const Welford<T>& a,
     const Welford<T>& b,
     bool use_index = false) {
@@ -227,7 +287,7 @@ Welford<T> welford_combine(
 }
 
 template <typename T, uint64_t kChunkSize = 0>
-Welford<T> welford_combine(
+INDUCTOR_WELFORD_INLINE Welford<T> welford_combine(
     Welford<T>& acc,
     T& data,
     WelfordHelper<T, kChunkSize>* w = nullptr) {
@@ -267,7 +327,9 @@ Welford<T> welford_combine(
 }
 
 template <typename T, uint64_t kChunkSize>
-Welford<T> welford_combine(Welford<T>& acc, WelfordHelper<T, kChunkSize>* w) {
+INDUCTOR_WELFORD_INLINE Welford<T> welford_combine(
+    Welford<T>& acc,
+    WelfordHelper<T, kChunkSize>* w) {
   for (const auto i : c10::irange(w->depth)) {
     acc = welford_combine(acc, w->welford_stk[i]);
   }
@@ -284,7 +346,7 @@ struct IndexValue {
 
 #if INDUCTOR_USE_VECTOR_TYPES()
 template <typename T, uint64_t kChunkSize = 0>
-Welford<T> welford_combine(
+INDUCTOR_WELFORD_INLINE Welford<T> welford_combine(
     Welford<T>& acc,
     T& data,
     int64_t tail_size,
@@ -766,7 +828,7 @@ inline at::vec::Vectorized<float> vec_shuffle_down(
 #endif
 
 template <typename scalar_t>
-Welford<scalar_t> welford_vec_reduce_all(
+INDUCTOR_WELFORD_INLINE Welford<scalar_t> welford_vec_reduce_all(
     Welford<at::vec::Vectorized<scalar_t>> acc) {
   using Vec = at::vec::Vectorized<scalar_t>;
   Welford<scalar_t> result;
@@ -801,13 +863,38 @@ Welford<scalar_t> welford_vec_reduce_all(
 }
 
 template <typename scalar_t>
-Welford<scalar_t> welford_vec_reduce_all(
+INDUCTOR_WELFORD_INLINE Welford<scalar_t> welford_vec_reduce_all(
     Welford<at::vec::VectorizedN<scalar_t, 2>> acc) {
   auto Welford0 = Welford<at::vec::Vectorized<scalar_t>>{
       acc.mean[0], acc.m2[0], acc.weight[0], acc.index};
   auto Welford1 = Welford<at::vec::Vectorized<scalar_t>>{
       acc.mean[1], acc.m2[1], acc.weight[1], acc.index};
   return welford_vec_reduce_all(welford_combine(Welford0, Welford1));
+}
+
+// Same as at::vec::vec_reduce_all, but on AVX2 always reduces float lanes with
+// a shuffle tree. ATen's VecReduceAllSIMD requires __GNUC__ > 5, so clang
+// (__GNUC__ == 4) reduces the lanes serially. Emitted when
+// config.cpp.simd_horizontal_reduction is set.
+template <typename T, int N, typename OP>
+inline T simd_vec_reduce_all(const OP& op, at::vec::VectorizedN<T, N> acc) {
+#ifdef CPU_CAPABILITY_AVX2
+  if constexpr (std::is_same_v<T, float>) {
+    using Vec = at::vec::Vectorized<T>;
+    Vec v = acc[0];
+    for (int i = 1; i < N; i++) {
+      v = op(v, acc[i]);
+    }
+    Vec v1 = _mm256_permute2f128_ps(v, v, 0x1);
+    v = op(v, v1);
+    v1 = _mm256_shuffle_ps(v, v, 0x4E);
+    v = op(v, v1);
+    v1 = _mm256_shuffle_ps(v, v, 0xB1);
+    v = op(v, v1);
+    return _mm256_cvtss_f32(v);
+  }
+#endif
+  return at::vec::vec_reduce_all<T, N>(op, acc);
 }
 #endif
 
@@ -1064,7 +1151,13 @@ typename std::enable_if_t<std::is_integral_v<T>> atomic_add(
     T offset) {
   static_assert(sizeof(std::atomic<T>) == sizeof(T), "std::atomic issue");
   std::atomic<T>* atomic_addr = (std::atomic<T>*)addr;
-  atomic_addr->fetch_add(offset, std::memory_order_relaxed);
+  if constexpr (std::is_same_v<T, bool>) {
+    if (offset) {
+      atomic_addr->store(true, std::memory_order_relaxed);
+    }
+  } else {
+    atomic_addr->fetch_add(offset, std::memory_order_relaxed);
+  }
 }
 
 #if INDUCTOR_USE_VECTOR_TYPES()
@@ -1077,6 +1170,30 @@ void atomic_add_vec(
   constexpr int len = at::vec::VectorizedN<int64_t, NI>::size();
   static_assert(len <= at::vec::VectorizedN<T, NV>::size());
   __at_align__ std::array<T, len> tmpbuf;
+  __at_align__ std::array<int64_t, len> tmpidx;
+  offset.store(tmpbuf.data(), len);
+  index.store(tmpidx.data(), len);
+  int size = tail_size.has_value() ? tail_size.value() : len;
+  for (int i = 0; i < size; i++) {
+    atomic_add(addr + tmpidx[i], tmpbuf[i]);
+  }
+}
+
+template <
+    typename T,
+    int NI,
+    int NV,
+    typename mask_t,
+    int NM,
+    std::enable_if_t<std::is_same_v<T, bool>, int> = 0>
+void atomic_add_vec(
+    T* addr,
+    at::vec::VectorizedN<int64_t, NI> index,
+    at::vec::VecMask<mask_t, NM> offset,
+    std::optional<int64_t> tail_size = std::nullopt) {
+  constexpr int len = at::vec::VectorizedN<int64_t, NI>::size();
+  static_assert(len <= at::vec::VecMask<mask_t, NM>::size());
+  __at_align__ std::array<bool, len> tmpbuf;
   __at_align__ std::array<int64_t, len> tmpidx;
   offset.store(tmpbuf.data(), len);
   index.store(tmpidx.data(), len);
@@ -1141,34 +1258,24 @@ inline void transpose_mxn(
 #endif
 
 // NOLINTBEGIN(*-avoid-c-arrays)
-inline std::tuple<std::shared_ptr<int64_t[]>, int> _get_factors(
-    int64_t number) {
-  int count = 0;
+inline std::vector<int64_t> _get_factors(int64_t number) {
+  std::vector<int64_t> factors;
   for (auto i = static_cast<int64_t>(std::sqrt(number)); i > 0; --i) {
     if (number % i == 0) {
-      count += 2;
+      factors.emplace_back(number / i);
+      factors.emplace_back(i);
     }
   }
-  auto factors = std::shared_ptr<int64_t[]>(new int64_t[count]);
-  int index = 0;
-  for (auto i = static_cast<int64_t>(std::sqrt(number)); i > 0; --i) {
-    if (number % i == 0) {
-      factors[index++] = number / i;
-      factors[index++] = i;
-    }
-  }
-  return std::make_tuple(factors, count);
+  return factors;
 }
 
-inline std::tuple<std::shared_ptr<int64_t[]>, int> get_factors(int64_t number) {
-  thread_local std::
-      unordered_map<int64_t, std::tuple<std::shared_ptr<int64_t[]>, int>>
-          cache;
+inline c10::ArrayRef<int64_t> get_factors(int64_t number) {
+  thread_local std::unordered_map<int64_t, std::vector<int64_t>> cache;
   auto [it, inserted] = cache.try_emplace(number);
   if (inserted) {
     it->second = _get_factors(number);
   }
-  return it->second;
+  return c10::ArrayRef<int64_t>(it->second);
 }
 // NOLINTEND(*-avoid-c-arrays)
 
@@ -1212,11 +1319,10 @@ inline void _mm_get_thread_blocking(
   int64_t n_blocks = (N + Nr - 1) / Nr;
   int64_t k_blocks = (K + Kr - 1) / Kr;
 
-  auto [factors, count] = get_factors(num_threads);
-  assert(count > 0);
+  auto factors = get_factors(num_threads);
+  assert(!factors.empty());
 
-  for (int i = 0; i < count; ++i) {
-    int64_t n_factor = factors[i];
+  for (int64_t n_factor : factors) {
     int64_t m_factor = num_threads / n_factor;
     if (n_blocks >= n_factor && m_blocks >= m_factor) {
       auto [Mt_, Nt_, Kt_] =
@@ -1231,13 +1337,11 @@ inline void _mm_get_thread_blocking(
     return;
   }
 
-  for (int i = 0; i < count; ++i) {
-    int64_t k_factor = factors[i];
+  for (int64_t k_factor : factors) {
     if (k_blocks >= k_factor &&
         (max_k_slices == 0 || k_factor <= max_k_slices)) {
-      auto [mxn_factors, mxn_count] = get_factors(num_threads / k_factor);
-      for (int j = 0; j < mxn_count; ++j) {
-        int64_t n_factor = mxn_factors[j];
+      auto mxn_factors = get_factors(num_threads / k_factor);
+      for (int64_t n_factor : mxn_factors) {
         int64_t m_factor = num_threads / (k_factor * n_factor);
         if (n_blocks >= n_factor && m_blocks >= m_factor) {
           auto [Mt_, Nt_, Kt_] = get_blocking(
@@ -1254,8 +1358,7 @@ inline void _mm_get_thread_blocking(
     return;
   }
 
-  for (int i = 0; i < count; ++i) {
-    int64_t n_factor = factors[i];
+  for (int64_t n_factor : factors) {
     int64_t m_factor = num_threads / n_factor;
     if (n_blocks >= n_factor || m_blocks >= m_factor) {
       auto [Mt_, Nt_, Kt_] =

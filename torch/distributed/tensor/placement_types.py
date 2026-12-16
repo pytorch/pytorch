@@ -278,15 +278,12 @@ class Shard(torch._C._distributed.Shard):
                 f"Sharding dim {self.dim} greater than tensor ndim {tensor.ndim}"
             )
 
-        # chunk tensor over dimension `dim` into n slices
+        # Matching what _custom_chunk does:- clamp so trailing ranks can be partial or empty.
         dim_size = tensor.size(self.dim)
         split_size = (dim_size + num_chunks - 1) // num_chunks
-        # each split is split_size except (maybe) the last one...
-        last_split = dim_size - split_size * (num_chunks - 1)
-
-        start = split_size * index
-        length = torch.sym_ite(index == num_chunks - 1, last_split, split_size)
-        result = torch.narrow(tensor, self.dim, start, length)
+        start = torch.sym_min(split_size * index, dim_size)
+        end = torch.sym_min(split_size * (index + 1), dim_size)
+        result = torch.narrow(tensor, self.dim, start, end - start)
         if clone:
             result = result.clone()
         elif contiguous:
@@ -635,6 +632,33 @@ class Shard(torch._C._distributed.Shard):
             with_padding=False,
             clone=True,
         )
+
+    def _to_partial_tensor(
+        self,
+        local_tensor: torch.Tensor,
+        mesh: DeviceMesh,
+        mesh_dim: int,
+        current_logical_shape: Sequence[IntLikeType],
+    ) -> torch.Tensor:
+        """Embed a local shard in a zero-filled tensor pending sum reduction."""
+        num_chunks = mesh.size(mesh_dim=mesh_dim)
+        logical_dim_size = current_logical_shape[self.dim]
+        local_shard_size, local_offset = self.local_shard_size_and_offset(
+            logical_dim_size,
+            num_chunks,
+            mesh._sym_get_coordinate(mesh_dim),
+        )
+        torch._check(local_tensor.size(self.dim) == local_shard_size)
+        output_shape: list[IntLikeType] = list(local_tensor.shape)
+        output_shape[self.dim] = logical_dim_size
+        output = local_tensor.new_zeros(output_shape)
+        offset = torch.scalar_tensor(
+            local_offset, dtype=torch.int64, device=local_tensor.device
+        )
+        indices = torch.arange(
+            local_shard_size, dtype=torch.int64, device=local_tensor.device
+        )
+        return output.index_add(self.dim, indices + offset, local_tensor)
 
     @staticmethod
     @maybe_run_for_local_tensor
@@ -1014,7 +1038,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
                 f"Sharding dim {self.dim} greater than tensor ndim {tensor.ndim}"
             )
 
-        # Essentially _StridedShard express the right-to-left sharding in the
+        # Essentially _StridedShard expresses the right-to-left sharding in the
         # reversed order. Here we perform first_split as the virtual "right" sharding,
         # and then second_split as the virtual "left" sharding, and finally assemble
         # results in the transposed left-first order.
@@ -1303,7 +1327,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
 
     def _local_shard_size_and_offset(
         self,
-        curr_local_size: int,
+        curr_local_size: IntLikeType,
         num_chunks: int,
         rank: RankType,
         offset_mode: _StridedShardOffsetMode = _StridedShardOffsetMode.FIRST,
@@ -1325,44 +1349,81 @@ class _StridedShard(torch._C._distributed.StridedShard):
 
         Unlike the regular Shard placement which produces contiguous offsets, _StridedShard
         produces non-contiguous (strided) offsets due to the right-to-left sharding semantics.
-        This method computes the actual indices that belong to the local shard.
+        When offsets are requested (FIRST or ALL), this method computes the indices belonging
+        to the local shard; when offset_mode is NONE, it computes only the size in closed form.
 
         Args:
             self (_StridedShard): The _StridedShard placement instance.
-            curr_local_size (int): The current size of the tensor dimension to be sharded.
+            curr_local_size (IntLikeType): The current size of the tensor dimension to be sharded.
             num_chunks (int): Number of chunks to split the dimension into (typically the mesh dimension size).
             rank (RankType): The rank index to compute the shard for.
             offset_mode (_StridedShardOffsetMode): Controls offset materialization.
                 FIRST returns only the first offset as an int, ALL returns all offsets
-                as a list, and NONE skips offset materialization. Defaults to FIRST.
+                as a list, and NONE skips offset materialization and computes the size
+                in closed form. Defaults to FIRST.
 
         Returns:
             tuple: A tuple containing:
-                - local_shard_size (int): The number of elements in the local shard
-                  for this rank.
+                - local_shard_size (IntLikeType): The number of elements in the local shard
+                  for this rank (may be a SymInt for symbolic inputs in closed form).
                 - offset (int | list[int] | None): Determined by offset_mode. FIRST
                   returns the first offset as an int, ALL returns a list of all offsets,
                   and NONE returns None.
         """
         offset_mode = _StridedShardOffsetMode(offset_mode)
-        from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+        from torch.fx.experimental.symbolic_shapes import (
+            has_free_unbacked_symbols,
+            statically_known_true,
+        )
 
-        if (
-            offset_mode is not _StridedShardOffsetMode.FIRST
-            and isinstance(curr_local_size, torch.SymInt)
-            and free_unbacked_symbols(curr_local_size.node.expr)
+        unbacked_size = has_free_unbacked_symbols(curr_local_size)
+        # A size-only query takes the closed form below. The index-tensor path
+        # builds every rank's piece to read one length: O(size) work, a guard on
+        # a symbolic size, and no way to index its list with an unbacked rank.
+        if offset_mode is _StridedShardOffsetMode.NONE or (
+            offset_mode is _StridedShardOffsetMode.ALL and unbacked_size
         ):
             split_factor = self.split_factor
             split_factor_int = self._split_factor_int()
             offset = None if offset_mode is _StridedShardOffsetMode.NONE else []
-            if _hint_proves_even_shard(curr_local_size, split_factor * num_chunks):
+            if statically_known_true(
+                _sym_mod(curr_local_size, split_factor * num_chunks) == 0
+            ) or (
+                unbacked_size
+                and _hint_proves_even_shard(curr_local_size, split_factor * num_chunks)
+            ):
                 # pyrefly: ignore[bad-return]
                 return (
                     curr_local_size // num_chunks,
                     offset,
                 )
 
-            local_shard_size: IntLikeType = 0
+            def _group_chunk_size(group_len: IntLikeType) -> IntLikeType:
+                # An evenly split group gives every rank the same length. Keep
+                # it rank-independent: under one-rank compile the rank is
+                # unbacked and later slices cannot bound an expression in it.
+                if statically_known_true(_sym_mod(group_len, num_chunks) == 0):
+                    return group_len // num_chunks
+                second_split_size = (group_len + num_chunks - 1) // num_chunks
+                second_start = torch.sym_min(second_split_size * rank, group_len)
+                second_end = torch.sym_min(second_split_size * (rank + 1), group_len)
+                return torch.sym_max(0, second_end - second_start)
+
+            if isinstance(curr_local_size, int):
+                if curr_local_size <= 0:
+                    return 0, offset
+                first_split_size = (
+                    curr_local_size + split_factor_int - 1
+                ) // split_factor_int
+                num_full, rem = divmod(curr_local_size, first_split_size)
+                local_shard_size: IntLikeType = num_full * _group_chunk_size(
+                    first_split_size
+                )
+                if rem:
+                    local_shard_size = local_shard_size + _group_chunk_size(rem)
+                return local_shard_size, offset  # pyrefly: ignore[bad-return]
+
+            local_shard_size = 0
             first_split_size = (curr_local_size + split_factor - 1) // split_factor
             for split_idx in range(split_factor_int):
                 first_start = torch.sym_min(
@@ -1372,12 +1433,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
                     first_split_size * (split_idx + 1), curr_local_size
                 )
                 first_len = torch.sym_max(0, first_end - first_start)
-                second_split_size = (first_len + num_chunks - 1) // num_chunks
-                second_start = torch.sym_min(second_split_size * rank, first_len)
-                second_end = torch.sym_min(second_split_size * (rank + 1), first_len)
-                local_shard_size = local_shard_size + torch.sym_max(
-                    0, second_end - second_start
-                )
+                local_shard_size = local_shard_size + _group_chunk_size(first_len)
             return local_shard_size, offset  # pyrefly: ignore[bad-return]
 
         # indices_tensor is 1D torch.arange(logical_dim_size) unsqueezed
@@ -1398,9 +1454,6 @@ class _StridedShard(torch._C._distributed.StridedShard):
         sharded_indices = [shard.view(-1) for shard in sharded_indices]
 
         local_shard_size = _StridedShard._local_shard_size(sharded_indices, rank)
-        if offset_mode is _StridedShardOffsetMode.NONE:
-            # Avoid .tolist() which creates unbacked SymInts under FakeTensorMode.
-            return local_shard_size, None
         if local_shard_size > 0:
             offsets = sharded_indices[rank].tolist()
         else:
@@ -1766,8 +1819,9 @@ class Partial(torch._C._distributed.Partial):
             * ``"bor"``: Bitwise OR across all ranks (integer tensors only).
             * ``"bxor"``: Bitwise XOR across all ranks (integer tensors only).
 
-    .. note:: The ``Partial`` placement can be generated as a result of the DTensor operators,
-        and can only be used by the ``DTensor.from_local`` API.
+    .. note:: The ``Partial`` placement can be generated as a result of DTensor
+        operators, by ``DTensor.from_local``, or by redistributing a ``Shard``
+        placement to ``Partial("sum")``.
     """
 
     def _reduce_value(
@@ -1806,6 +1860,12 @@ class Partial(torch._C._distributed.Partial):
         * "sum": partition(v) = v / n, then sum([v/n] * n) = v
           Introduces floating-point error from the division and summation.
           Error grows with n (the number of ranks).
+          For integer and bool tensors, true division would promote to float
+          (changing the dtype and losing precision for large values), so the
+          first rank on the mesh dim keeps v and the others hold zeros,
+          which sums back exactly. Note that dividing such a partial by a
+          scalar 0 (which keeps Partial("sum")) then gives 0 / 0 = nan on the
+          zero ranks, so the sum is nan instead of inf.
 
         * "avg": partition(v) = v, then avg([v] * n) = v
           Numerically exact (averaging identical values).
@@ -1826,7 +1886,20 @@ class Partial(torch._C._distributed.Partial):
         """
         num_chunks = mesh.size(mesh_dim=mesh_dim)
         if self.reduce_op == "sum":
-            return tensor / num_chunks
+            if tensor.is_floating_point() or tensor.is_complex():
+                return tensor / num_chunks
+            if not mesh._is_current_rank_part_of_mesh():
+                # Ranks outside the mesh hold an empty local tensor (see
+                # Replicate._make_replicate_tensor) and have no coordinate.
+                return tensor
+            # Branch-free on the coordinate: it is symbolic (unbacked) when
+            # compiling on one rank, so a Python `if` on it cannot trace.
+            coordinate = torch.scalar_tensor(
+                mesh._sym_get_coordinate(mesh_dim),
+                dtype=torch.int64,
+                device=tensor.device,
+            )
+            return torch.where(coordinate == 0, tensor, torch.zeros_like(tensor))
         elif self.reduce_op in ("avg", "min", "max"):
             return tensor
         else:
@@ -2023,7 +2096,7 @@ class _MaskPartial(Partial):
 
 
 def _register_placements_as_opaque():
-    from torch._library.opaque_object import MemberType, register_opaque_type
+    from torch._library.opaque_object import MemberType, register_custom_class
 
     allowed_members = {
         "is_shard": MemberType.USE_REAL,
@@ -2031,24 +2104,24 @@ def _register_placements_as_opaque():
         "is_replicate": MemberType.USE_REAL,
         "__eq__": MemberType.USE_REAL,
     }
-    register_opaque_type(Placement, typ="value", members=allowed_members)
-    register_opaque_type(
-        Shard, typ="value", members=allowed_members | {"dim": MemberType.USE_REAL}
+    register_custom_class(Placement, typ="constant", members=allowed_members)
+    register_custom_class(
+        Shard, typ="constant", members=allowed_members | {"dim": MemberType.USE_REAL}
     )
-    register_opaque_type(Replicate, typ="value", members=allowed_members)
-    register_opaque_type(
+    register_custom_class(Replicate, typ="constant", members=allowed_members)
+    register_custom_class(
         Partial,
-        typ="value",
+        typ="constant",
         members=allowed_members | {"reduce_op": MemberType.USE_REAL},
     )
-    register_opaque_type(
+    register_custom_class(
         _StridedShard,
-        typ="value",
+        typ="constant",
         members=allowed_members | {"dim": MemberType.USE_REAL},
     )
-    register_opaque_type(
+    register_custom_class(
         _MaskPartial,
-        typ="value",
+        typ="constant",
         members=allowed_members | {"reduce_op": MemberType.USE_REAL},
     )
 

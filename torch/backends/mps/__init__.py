@@ -10,6 +10,7 @@ __all__ = [
     "get_name",
     "is_built",
     "is_available",
+    "is_mpp_available",
     "is_macos13_or_newer",
     "is_macos_or_newer",
 ]
@@ -19,7 +20,7 @@ def is_built() -> bool:
     r"""Return whether PyTorch is built with MPS support.
 
     Note that this doesn't necessarily mean MPS is available; just that
-    if this PyTorch binary were run a machine with working MPS drivers
+    if this PyTorch binary were run on a machine with working MPS drivers
     and devices, we would be able to use it.
     """
     return torch._C._has_mps
@@ -29,6 +30,12 @@ def is_built() -> bool:
 def is_available() -> bool:
     r"""Return a bool indicating if MPS is currently available."""
     return torch._C._mps_is_available()
+
+
+@_lru_cache
+def is_mpp_available() -> bool:
+    r"""Return a bool indicating whether MetalPerformancePrimitives kernels can run."""
+    return torch._C._mps_has_mpp()
 
 
 @_lru_cache

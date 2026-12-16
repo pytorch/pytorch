@@ -84,6 +84,11 @@ inline bool KernelFunction::isFallthrough() const {
   return boxed_kernel_func_.isFallthrough();
 }
 
+template <class KernelFunctor>
+inline const KernelFunctor* KernelFunction::boxedKernelFunctor() const {
+  return boxed_kernel_func_.getFunctor<KernelFunctor>();
+}
+
 inline void KernelFunction::callBoxed(
     const OperatorHandle& opHandle,
     DispatchKeySet dispatchKeySet,
@@ -167,7 +172,7 @@ C10_ALWAYS_INLINE Return KernelFunction::call(
           unpackSymInt<Args>(args)...);
     }
   } else {
-    if (C10_LIKELY(unboxed_kernel_func_ != nullptr)) {
+    if (unboxed_kernel_func_ != nullptr) [[likely]] {
       auto* functor = boxed_kernel_func_.getFunctor();
       return callUnboxedKernelFunction<Return, Args...>(
           unboxed_kernel_func_,

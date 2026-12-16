@@ -41,7 +41,7 @@ BMM_TEMPLATE = r"""
 {{ template.codegen_single_thread_gemm() }}
 {{ template.codegen_multi_thread_gemm() }}
 
-extern "C"
+extern "C" {{export_declaration}}
 {{kernel.def_kernel(inputs={"X": BX, "W": BW}, outputs={"Y": BY}, aliases=aliases)}}
 {
     const int64_t B = {{kernel.size(BY_2d, 0)}};
@@ -173,12 +173,12 @@ class CppBmmTemplate(CppGemmTemplate):
         kernel.render_hooks[placeholder] = hook
         return placeholder
 
-    def get_default_reindexers(self, epilogue_nodes):
+    def get_default_reindexers(self, epilogues):
         def reindexer(args):
             # if epilogue nodes exist, they have 3D ranges but args are 2D, so add 0 index
             return [self.b_index] + args
 
-        return [reindexer] * len(epilogue_nodes)
+        return [reindexer] * len(epilogues)
 
     def get_options(
         self,

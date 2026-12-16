@@ -596,7 +596,7 @@ def _load_model_state_dict(
             if torch.is_tensor(value) and value.dim() > 0:
                 devices.add(value.device)
         # In lora state_dict, there could be multiple devices, with meta device inside.
-        # Take the other device in the broadcast/distribtue, and set assign to True
+        # Take the other device in the broadcast/distribute, and set assign to True
         if torch.device("meta") in devices:
             devices.remove(torch.device("meta"))
             assign = True
@@ -646,7 +646,8 @@ def _init_optim_state(optim: torch.optim.Optimizer) -> None:
     for param_group in optim.param_groups:
         for param in param_group[_PARAMS]:
             if param.requires_grad:
-                param.grad = torch.zeros_like(param)
+                # A param whose grad_dtype differs from its dtype rejects a mismatched grad.
+                param.grad = torch.zeros_like(param, dtype=param.grad_dtype)
 
     # Some optimizers will update parameters regardless of grads due to lr, so
     # make lr to zero when calling `step()`.
@@ -828,6 +829,20 @@ def _unflatten_optim_state_dict(
         # Return the reconstructed nested dictionary (empty dict if no keys matched at all)
         return nested_dict
 
+    def _restore_key_types(value: Any, local_value: Any) -> Any:
+        """
+        Flattening converts nested keys to strings. Recover the original key
+        types, e.g., int, from the matching local optimizer state.
+        """
+        if not isinstance(value, dict) or not isinstance(local_value, dict):
+            return value
+        local_key_by_str_key = {str(k): k for k in local_value}
+        restored = {}
+        for k, v in value.items():
+            local_key = local_key_by_str_key.get(k, k)
+            restored[local_key] = _restore_key_types(v, local_value.get(local_key))
+        return restored
+
     state: DictValueType = {}
     pg_state: ListDictValueType = []
     return_osd: OptimizerStateType = {_STATE: state, _PG: pg_state}
@@ -835,7 +850,7 @@ def _unflatten_optim_state_dict(
     for param_group in optim.param_groups:
         pg_state.append({_PARAMS: []})
         for param in param_group[_PARAMS]:
-            for fqn in info.fqn_param_mapping[param]:
+            for fqn in cast(FQNS_T, info.fqn_param_mapping[param]):
                 # If a parameter is shared, only one of the FQN will be used.
                 # So we need to verify which if this fqn is actually used in
                 # the state_dict.
@@ -863,27 +878,36 @@ def _unflatten_optim_state_dict(
                 if not param.requires_grad:
                     continue
 
-                # Reconstruct state for this parameter
-                # pyrefly: ignore [unsupported-operation]
-                state[fqn] = {}
-                for state_name in optim.state[param]:
+                # Reconstruct state for this parameter.
+                param_state_names = optim.state[param]
+                if not param_state_names:
+                    continue
+
+                param_state: DictValueType = {}
+                for state_name in param_state_names:
                     flattened_state_key = f"{_STATE}.{fqn}.{state_name}"
 
-                    if flattened_state_key not in state_dict:
-                        # Try to reconstruct the value
-                        reconstructed_value = _reconstruct_nested_dict(
-                            flattened_state_key, state_dict
-                        )
-                        # pyrefly: ignore [bad-index]
-                        cast(DictValueType, state[fqn])[state_name] = (
-                            reconstructed_value
-                        )
-                    else:
+                    if flattened_state_key in state_dict:
                         # Existing keys mean no nesting, directly use the value.
-                        # pyrefly: ignore [bad-index]
-                        cast(DictValueType, state[fqn])[state_name] = state_dict[
-                            flattened_state_key
-                        ]
+                        param_state[state_name] = state_dict[flattened_state_key]
+                        continue
+
+                    reconstructed_value = _reconstruct_nested_dict(
+                        flattened_state_key, state_dict
+                    )
+                    if reconstructed_value:
+                        param_state[state_name] = _restore_key_types(
+                            reconstructed_value, param_state_names[state_name]
+                        )
+
+                if param_state:
+                    state[fqn] = param_state
+                elif info.strict:
+                    raise RuntimeError(
+                        f"Missing optimizer state for parameter '{fqn}' in checkpoint. "
+                        "The parameter requires gradients but has no saved optimizer state. "
+                        "To load anyway, use StateDictOptions(strict=False)."
+                    )
 
         first_param_fqn = cast(list[str], pg_state[-1][_PARAMS])[0]
         for k in param_group:
@@ -1011,7 +1035,7 @@ def _split_optim_state_dict(
     for param_group in optim.param_groups:
         pg_state.append({_PARAMS: []})
         for param in param_group[_PARAMS]:
-            for fqn in info.fqn_param_mapping[param]:
+            for fqn in cast(FQNS_T, info.fqn_param_mapping[param]):
                 if fqn in info.shared_params_mapping:
                     in_params = False
                     for loaded_param_group in cast(
@@ -1154,7 +1178,12 @@ def _load_optim_state_dict(
 
             _ = tree_map_only(torch.Tensor, _device, local_state_dict)
             if device is None:
-                raise AssertionError("Expected device to be set")
+                # Stateless optimizers (e.g., SGD without momentum) have no
+                # tensors to move, so the device is unused. It is still set
+                # because _broadcast_state_dict and _distribute_state_dict
+                # require one, and refactoring them to accept no device is a
+                # larger change.
+                device = dist.distributed_c10d._get_pg_default_device()
             flatten_osd, osd_mapping = _flatten_state_dict(optim_state_dict)
             flatten_local_osd, local_osd_mapping = _flatten_state_dict(local_state_dict)
             if info.broadcast_from_rank0:
@@ -1176,6 +1205,9 @@ def _load_optim_state_dict(
             optim_state_dict = _unflatten_state_dict(
                 flatten_local_osd, local_osd_mapping
             )
+            # Flattening drops empty containers such as the empty state of a
+            # stateless optimizer.
+            optim_state_dict.setdefault(_STATE, {})
             for pg in optim_state_dict[_PG]:
                 if _PARAMS not in pg:
                     cast(dict[str, ValueType], pg)[_PARAMS] = []

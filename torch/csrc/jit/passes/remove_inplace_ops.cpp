@@ -1,3 +1,4 @@
+#include <c10/util/irange.h>
 #include <torch/csrc/jit/passes/remove_inplace_ops.h>
 #include <iostream>
 
@@ -21,7 +22,7 @@ static const std::unordered_map<NodeKind, int> expectedInputCount = {
     {aten::fill_, 7}};
 
 bool isInplaceOp(const Node* node) {
-  return inPlaceToOutOfPlace.count(node->kind()) != 0;
+  return inPlaceToOutOfPlace.contains(node->kind());
 }
 
 // Remove all in-place ops and replace them with out-of-place equivalents.
@@ -54,12 +55,12 @@ void RemoveInplaceOps(Block* block) {
       }
 
       int additionalInputCount = 0;
-      if (expectedInputCount.find(node->kind()) != expectedInputCount.end()) {
+      if (expectedInputCount.contains(node->kind())) {
         additionalInputCount = expectedInputCount.at(node->kind()) -
             static_cast<int>(newNode->inputs().size());
       }
 
-      for (int i = 0; i < additionalInputCount; ++i) {
+      for ([[maybe_unused]] const auto _ : c10::irange(additionalInputCount)) {
         auto noneNode = graph->createNone();
         noneNode->insertBefore(newNode);
         newNode->addInput(noneNode->output());
