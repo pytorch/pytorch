@@ -1409,7 +1409,7 @@ class TestInputOutsideSpec(TestCase):
     def test_tensor_range(self, cpp_guards):
         spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), STATIC])}
         good, bad = (torch.randn(4, 3),), (torch.randn(10, 3),)
-        reason = r"2 <= x.size\(\)\[0\] <= 8"
+        reason = r"2 <= x\.size\(\)\[0\] <= 8"
         with torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards):
             self._check(lambda x: x + 1, spec, good, bad, reason)
 
@@ -1422,13 +1422,13 @@ class TestInputOutsideSpec(TestCase):
         batch = ShapeVar("batch")
         spec = {"x": TensorSpec([batch, STATIC]), "y": TensorSpec([batch, STATIC])}
         x, y = torch.randn(4, 3), torch.randn(6, 3)
-        reason = r"y.size\(\)\[0\] == x.size\(\)\[0\]"
+        reason = r"y\.size\(\)\[0\] == x\.size\(\)\[0\]"
         self._check(lambda x, y: x.sum(0) + y.sum(0), spec, (x, x), (x, y), reason)
 
     def test_mark_unbacked(self):
         x = torch.randn(10, 3)
         torch._dynamo.decorators.mark_unbacked(x, 0, min=2, max=8)
-        msg = r"violates a constraint on its dynamic shapes.*2 <= x.size\(\)\[0\] <= 8"
+        msg = r"violates a constraint on its dynamic shapes.*2 <= x\.size\(\)\[0\] <= 8"
         compiled = torch.compile(lambda x: x + 1, backend="eager", fullgraph=True)
         with self.assertRaisesRegex(ConstraintViolationError, msg):
             compiled(x)
