@@ -127,8 +127,7 @@ struct rocprofKernelRow : public rocprofRow {
       uint32_t tid,
       uint64_t begin,
       uint64_t end,
-      const void* faddr,
-      hipFunction_t function,
+      const std::string* kernelName,
       unsigned int gx,
       unsigned int gy,
       unsigned int gz,
@@ -139,8 +138,7 @@ struct rocprofKernelRow : public rocprofRow {
       hipStream_t stream,
       rocprof_activity_types type = ROCTRACER_ACTIVITY_KERNEL)
       : rocprofRow(id, domain, cid, pid, tid, begin, end, type),
-        functionAddr(faddr),
-        function(function),
+        kernelName(kernelName),
         gridX(gx),
         gridY(gy),
         gridZ(gz),
@@ -149,8 +147,12 @@ struct rocprofKernelRow : public rocprofRow {
         workgroupZ(wz),
         groupSegmentSize(gss),
         stream(stream) {}
-  const void* functionAddr;
-  hipFunction_t function;
+  // Demangled name of the launched kernel, resolved when the launch was
+  // recorded; null if unknown. Not owned: points at a string that lives for
+  // the rest of the process, so it stays valid however long the row is kept.
+  // Raw HIP handles (hipFunction_t, host function pointer) are deliberately
+  // not stored: the runtime may free them before the trace is exported.
+  const std::string* kernelName;
   unsigned int gridX;
   unsigned int gridY;
   unsigned int gridZ;

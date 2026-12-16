@@ -81,11 +81,43 @@ auto extract_copy_args =
   return 0;
 };
 
+// HIP launch APIs that take a hipFunction_t ("func") from a loaded module.
+bool isModuleLaunchApi(uint32_t id) {
+  switch (id) {
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchKernel:
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipExtModuleLaunchKernel:
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipHccModuleLaunchKernel:
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel:
+      return true;
+    default:;
+  }
+  return false;
+}
+
+// HIP cooperative launch APIs that pass a host function pointer under the
+// argument name "func" (the other host launch APIs use "function_address").
+// The multi-device launch APIs take an array of launch parameters and have no
+// single kernel to name, so they are intentionally not covered.
+bool isCooperativeHostLaunchApi(uint32_t id) {
+  switch (id) {
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipLaunchCooperativeKernel:
+    case ROCPROFILER_HIP_RUNTIME_API_ID_hipLaunchCooperativeKernel_spt:
+      return true;
+    default:;
+  }
+  return false;
+}
+
 // extract kernel args
 struct kernel_args {
   // const char *stream;
+  // Handles identifying the launched kernel. They are only valid during the
+  // launch callback and are resolved to kernelName there; they must not be
+  // stored.
   const void* functionAddr{nullptr};
   hipFunction_t function{nullptr};
+  // Interned, demangled name; null if it could not be determined.
+  const std::string* kernelName{nullptr};
   hipStream_t stream{nullptr};
   uint32_t privateSize{0};
   uint32_t groupSize{0};
@@ -106,19 +138,18 @@ auto extract_kernel_args =
        [[maybe_unused]] int32_t dereference_count,
        void* cb_data) -> int {
   auto& args = *(static_cast<kernel_args*>(cb_data));
-  if (strcmp("function_address", arg_name) == 0)
+  if (strcmp("function_address", arg_name) == 0) {
     args.functionAddr = *(reinterpret_cast<const void* const*>(arg_value_addr));
-  // "func" is a hipFunction_t only for module launches; the cooperative
-  // launch APIs use the same name for a host function pointer.
-  else if (
-      strcmp("func", arg_name) == 0 &&
-      (operation == ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchKernel ||
-       operation == ROCPROFILER_HIP_RUNTIME_API_ID_hipExtModuleLaunchKernel ||
-       operation == ROCPROFILER_HIP_RUNTIME_API_ID_hipHccModuleLaunchKernel ||
-       operation ==
-           ROCPROFILER_HIP_RUNTIME_API_ID_hipModuleLaunchCooperativeKernel))
-    args.function = *(reinterpret_cast<const hipFunction_t*>(arg_value_addr));
-  else if (strcmp("stream", arg_name) == 0)
+  } else if (strcmp("func", arg_name) == 0) {
+    // "func" is a hipFunction_t for module launches and a host function
+    // pointer for cooperative launches.
+    if (isModuleLaunchApi(operation)) {
+      args.function = *(reinterpret_cast<const hipFunction_t*>(arg_value_addr));
+    } else if (isCooperativeHostLaunchApi(operation)) {
+      args.functionAddr =
+          *(reinterpret_cast<const void* const*>(arg_value_addr));
+    }
+  } else if (strcmp("stream", arg_name) == 0)
     args.stream = *(reinterpret_cast<const hipStream_t*>(arg_value_addr));
   else if (strcmp("numBlocks", arg_name) == 0)
     args.workgroupSize =
@@ -284,6 +315,12 @@ struct GlobalContext {
   kernel_name_map_t kernel_names = {};
   std::mutex kernel_lock;
 
+  // Demangled names of kernels seen at launch, keyed by the raw (mangled)
+  // name HIP reports. Entries are never erased, so the pointers handed to
+  // launch rows stay valid.
+  std::unordered_map<std::string, std::string> launch_kernel_names = {};
+  std::mutex launch_kernel_names_lock;
+
   // Manage buffer name - #betterThanRoctracer
   callback_name_info name_info = {};
   buffer_name_info buff_name_info = {};
@@ -296,6 +333,41 @@ struct GlobalContext {
 GlobalContext& getGlobalContext() {
   static GlobalContext instance;
   return instance;
+}
+
+// Set while this thread is inside hipKernelNameRef*, so that api_callback
+// ignores the (traced) HIP calls made by the lookup itself.
+thread_local bool t_resolvingKernelName = false;
+
+// Resolves the name of the kernel being launched. This must run in the launch
+// callback: the hipFunction_t, host function pointer and stream are owned by
+// the HIP runtime and may be freed (module unloaded, stream destroyed) before
+// the trace is exported. Only the resulting interned string is kept.
+const std::string* resolveLaunchKernelName(const kernel_args& args) {
+  if (args.functionAddr == nullptr && args.function == nullptr) {
+    return nullptr;
+  }
+  const char* mangled = nullptr;
+  t_resolvingKernelName = true;
+  if (args.functionAddr != nullptr) {
+    mangled = hipKernelNameRefByPtr(args.functionAddr, args.stream);
+  } else {
+    mangled = hipKernelNameRef(args.function);
+  }
+  t_resolvingKernelName = false;
+  if (mangled == nullptr || *mangled == '\0') {
+    return nullptr;
+  }
+  // Keyed by the name's contents rather than the handle: handles can be
+  // reused for a different kernel after a module unload.
+  auto& globalContext = getGlobalContext();
+  std::lock_guard<std::mutex> lock{globalContext.launch_kernel_names_lock};
+  auto it = globalContext.launch_kernel_names.find(mangled);
+  if (it == globalContext.launch_kernel_names.end()) {
+    it = globalContext.launch_kernel_names.emplace(mangled, demangle(mangled))
+             .first;
+  }
+  return &it->second;
 }
 
 std::vector<rocprofiler_agent_v0_t> get_gpu_device_agents() {
@@ -407,6 +479,9 @@ int RocprofLogger::toolInit(
   apiList.add("hipRuntimeGetVersion");
   apiList.add("hipPeekAtLastError");
   apiList.add("hipModuleGetFunction");
+  // Used to name kernel launches; see resolveLaunchKernelName().
+  apiList.add("hipKernelNameRef");
+  apiList.add("hipKernelNameRefByPtr");
 
   // Get a vector of the enabled api calls
   auto apis = apiList.allEnabled();
@@ -671,6 +746,11 @@ void RocprofLogger::api_callback(
     [[maybe_unused]] void* callback_data) {
   thread_local std::unordered_map<uint64_t, uint64_t> timestamps;
 
+  // Ignore the HIP calls made by resolveLaunchKernelName().
+  if (t_resolvingKernelName) {
+    return;
+  }
+
   if (record.kind == ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API) {
     if (record.phase == ROCPROFILER_CALLBACK_PHASE_ENTER) {
       timestamps[record.correlation_id.internal] = getApproximateTime();
@@ -689,6 +769,7 @@ void RocprofLogger::api_callback(
             1 /*max_deref*/
             ,
             &args);
+        args.kernelName = resolveLaunchKernelName(args);
 
         rocprofKernelRow* row = new rocprofKernelRow(
             record.correlation_id.internal,
@@ -698,8 +779,7 @@ void RocprofLogger::api_callback(
             systemThreadId(),
             startTime,
             endTime,
-            args.functionAddr,
-            args.function,
+            args.kernelName,
             args.workgroupSize.x,
             args.workgroupSize.y,
             args.workgroupSize.z,
