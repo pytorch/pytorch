@@ -8,6 +8,7 @@ from unittest import mock
 
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
+from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile
 from torch._inductor.autows_utils import has_two_ctas, meta_ws_enabled
@@ -1955,9 +1956,7 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             tol=1e-5 if "mean" in op else 0,
             lo=1,
-            # torchTLX's reduction epilogue would take center from the native
-            # template under test; facebookexperimental/triton#5725 fixes that.
-            **{"triton.template_reduction_epilogue": True, "triton.tlx_mode": None},
+            **{"triton.template_reduction_epilogue": True},
         )
         # The reductions fuse; nodes reading their finished results run after.
         after = op in ("mean", "mean_and_sqmean", "center")
@@ -2897,6 +2896,491 @@ class TestBlackwellTMALoadFusion(TestCase):
             GemmConfig(128, 128, 128, 3, 8),
             c.bfloat16().float().sum(-1),
         )
+
+
+@instantiate_parametrized_tests
+class TestBlackwellBMMReductionEpilogue(TestCase):
+    """Reduction epilogues of the Blackwell persistent TMA BMM template."""
+
+    def _run_bmm_reduction(
+        self, fn, B, M, K, N, test_config, *, extra_input=False, tol=0, **patches
+    ):
+        """Run fn on a (B, M, K) @ (B, K, N) bmm with test_config and its
+        num_stages - 1 twin as the only choices and compare against eager.
+        extra_input adds a third input, (B, M, N) or the given shape."""
+        # Small integers make the bmm and the sums exact, so results don't
+        # depend on summation order and must match eager bitwise.
+        a = torch.randint(-1, 2, (B, M, K), device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randint(-1, 2, (B, K, N), device=GPU_TYPE).to(torch.bfloat16)
+        args = (a, b)
+        if extra_input:
+            shape = (B, M, N) if extra_input is True else extra_input
+            args += (torch.randint(-2, 3, shape, device=GPU_TYPE).float(),)
+        configs = [
+            test_config,
+            # Epilogues are only benchmarked, and so reductions only fused,
+            # when autotuning has more than one choice.
+            dataclasses.replace(test_config, num_stages=test_config.num_stages - 1),
+        ]
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "blackwell_bmm",
+                    "benchmark_template_fusion": True,
+                    "triton.template_reduction_epilogue": True,
+                    **patches,
+                }
+            ),
+            mock.patch.object(
+                CUDABlackwellBMMTemplateConfigHeuristic, "bmm_configs", configs
+            ),
+            mock.patch.object(
+                Scheduler, "benchmark_codegened_module", return_value=(0.0, "")
+            ),
+            # Unfused kernels take 1 ms, so the nodes that run after a fused
+            # kernel cost no more than the unfused epilogue they replace (real
+            # timings make those fusions flaky).
+            mock.patch.object(
+                Scheduler, "benchmark_fused_nodes", return_value=(1.0, "")
+            ),
+            TestBlackwellTMALoadFusion._poison_outputs(),
+        ):
+            actual, code = run_and_get_code(torch.compile(fn), *args)
+        self.assertEqual(actual, fn(*args), atol=tol, rtol=tol)
+        return re.findall(r"def (triton_\w+)\(", code[0]), code[0]
+
+    BMM_OPS = {
+        "row_sum": lambda a, b: (a @ b).float().sum(-1),
+        # Out-of-range lanes hold f(0), here 1, so each one a mask lets through
+        # changes the sum.
+        "row_sum_offset": lambda a, b: ((a @ b).float() + 1).sum(-1),
+        # Every value is negative, so masked lanes that hold 0 rather than the
+        # max's identity would win.
+        "row_amax": lambda a, b: ((a @ b) - 100).amax(-1),
+        "row_mean": lambda a, b: (a @ b).float().mean(-1),
+        "row_sum_and_out": lambda a, b: ((c := a @ b), c.float().sum(-1)),
+        # The pointwise output and the row sum share c.float().
+        "row_sum_shared_with_out": lambda a, b: (
+            (c := (a @ b).float()) + 1,
+            (c * 2).sum(-1),
+        ),
+        "col_sum": lambda a, b: (a @ b).float().sum((0, 1)),
+        "col_sum_offset": lambda a, b: ((a @ b).float() + 1).sum((0, 1)),
+        "batch_col_sum": lambda a, b: (a @ b).float().sum(1),
+        "batch_col_sum_offset": lambda a, b: ((a @ b).float() + 1).sum(1),
+        "batch_col_amax": lambda a, b: ((a @ b) - 100).amax(1),
+        "batch_col_sum_extra_input": lambda a, b, w: ((a @ b).float() * w).sum(1),
+        "batch_sum": lambda a, b: (a @ b).float().sum(0),
+        "batch_sum_bf16": lambda a, b: (a @ b).sum(0),
+        "batch_sum_and_out": lambda a, b: ((c := a @ b), c.float().sum(0)),
+        "batch_sum_extra_input": lambda a, b, w: ((a @ b).float() * w).sum(0),
+        # RMSNorm backward: batch and row sums of one product.
+        "batch_and_row_sum": lambda a, b, w: (
+            (c := (a @ b).float() * w).sum(0),
+            c.sum(-1),
+        ),
+        "all_axes": lambda a, b, w: (
+            (c := (a @ b).float() * w).sum(0),
+            c.sum(1),
+            c.sum(-1),
+            c.sum((0, 1)),
+        ),
+        # A row pass that reads its reduction back: the normalized full-tile
+        # output keeps a TMA store when tma_store is set.
+        "row_rms_norm": lambda a, b: (
+            (c := (a @ b).float()) * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+        ).to(torch.bfloat16),
+        # Reductions over each batch's (M, N) matrix.
+        "matrix_sum": lambda a, b: (a @ b).float().sum((1, 2)),
+        "matrix_sum_offset": lambda a, b: ((a @ b).float() + 1).sum((1, 2)),
+        "matrix_sum_bf16": lambda a, b: (a @ b).sum((1, 2)),
+        "matrix_amax": lambda a, b: ((a @ b) - 100).amax((1, 2)),
+        "matrix_mean": lambda a, b: (a @ b).float().mean((1, 2)),
+        "matrix_sum_flat_view": lambda a, b: (a @ b).float().flatten(1).sum(1),
+        "matrix_sum_and_out": lambda a, b: ((c := a @ b), c.float().sum((1, 2))),
+        "matrix_sum_extra_input": lambda a, b, w: ((a @ b).float() * w).sum((1, 2)),
+        "matrix_and_row_sum": lambda a, b, w: (
+            (c := (a @ b).float() * w).sum((1, 2)),
+            c.sum(-1),
+        ),
+    }
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("dim", (-1, -2))
+    def test_blackwell_bmm_reduction_epilogue_permuted_writer(self, dim: int):
+        """A reduction of an epilogue result stored permuted within each batch
+        stays unfused."""
+        w = torch.randint(-2, 3, (4, 256, 128), device=GPU_TYPE).float()
+
+        def fn(a, b, d):
+            B, M, N = d.shape
+            q = torch.bmm(a, b).float() + d
+            p = q.view(B, M, N // 8, 8).permute(0, 1, 3, 2).reshape(B, M, N)
+            return p, (p * w).sum(dim)
+
+        kernels, _ = self._run_bmm_reduction(
+            fn,
+            4,
+            256,
+            128,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=True,
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("dim", ("row", "col"))
+    @parametrize("data_partition_factor", (1, 2))
+    def test_blackwell_bmm_reduction_epilogue_data_partition(
+        self, dim: str, data_partition_factor: int
+    ):
+        """A config that partitions data, offered only for a batch-broadcast
+        A, doesn't host the reduction epilogue, which stays unfused."""
+        if not _use_template_autows():
+            self.skipTest("needs template autoWS")
+        reduce_dims = {"row": -1, "col": (0, 1)}[dim]
+
+        def fn(a, b):
+            return torch.bmm(a[:1].expand_as(a), b).float().sum(reduce_dims)
+
+        kernels, code = self._run_bmm_reduction(
+            fn,
+            4,
+            256,
+            128,
+            128,
+            BlackwellBMMConfig(
+                128, 128, 64, 4, 8, data_partition_factor=data_partition_factor
+            ),
+        )
+        self.assertIn(
+            f"DATA_PARTITION_FACTOR : tl.constexpr = {data_partition_factor}", code
+        )
+        self.assertEqual(len(kernels) == 1, data_partition_factor == 1, kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("op", tuple(BMM_OPS))
+    # M % BLOCK_M != 0, so tiles hold rows past each batch's M; N tails; one
+    # and two tiles per batch; more tiles than SMs.
+    @parametrize("shape", ((300, 96, 64, 128), (64, 176, 64, 80)))
+    @parametrize("tma_store", (False, True))
+    def test_blackwell_bmm_reduction_epilogue_fusion(
+        self, op: str, shape: tuple[int, int, int, int], tma_store: bool
+    ):
+        fn = self.BMM_OPS[op]
+        kernels, code = self._run_bmm_reduction(
+            fn,
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=fn.__code__.co_argcount == 3,
+            # Divisions (mean) may be reassociated; rsqrt may differ by an ulp,
+            # which a bf16 output can round either way.
+            tol=1e-2 if "rms" in op else 1e-5 if "mean" in op else 0,
+            **{"triton.enable_template_tma_store": tma_store},
+        )
+        # The division of a matrix mean reads the per-batch result, so it runs
+        # after the kernel.
+        self.assertEqual(len(kernels), 2 if op == "matrix_mean" else 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertTrue(all(k.startswith("triton_poi") for k in kernels[1:]), kernels)
+        if "batch_sum" in op or op in ("batch_and_row_sum", "all_axes"):
+            # Each program stores its accumulator once, on its last tile.
+            FileCheck().check("_batch_acc0 = tl.zeros(").check("for tile_id").check(
+                "_batch_acc0 = _batch_acc0 +"
+            ).check("tile_id + NUM_SMS >= num_tiles").run(code)
+        if op.startswith("matrix"):
+            FileCheck().check("for tile_id").check("tl.where(").run(code)
+            # A matrix spanning two tiles reduces from per-tile partials, as
+            # does one whose result is read only over the batches.
+            partials = shape[1] > 128 or op == "matrix_mean"
+            self.assertEqual("tl.pointer_type(tl.float32)" in code, partials)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device() or not meta_ws_enabled(),
+        "Need Blackwell with device-side TMA support and meta WS (2-CTA)",
+    )
+    @parametrize("op", ("matrix_sum", "matrix_sum_offset", "matrix_amax"))
+    # One and three row tiles per batch: an odd count, so the 2-CTA cluster
+    # adds a phantom row tile to each batch; one tile holds a batch's matrix,
+    # three reduce from partials.
+    @parametrize("M", (96, 300))
+    def test_blackwell_bmm_matrix_reduction_two_ctas_phantom_tile(
+        self, op: str, M: int
+    ):
+        """The phantom row tile a 2-CTA cluster adds to a batch with an odd
+        number of row tiles stores no per-batch result or partial: it holds
+        none of the matrix, and its slot belongs to a real tile."""
+        from torch._inductor.select_algorithm import TritonTemplateKernel
+
+        with mock.patch.object(
+            TritonTemplateKernel,
+            "_config_supports_reduction_epilogue",
+            lambda self: True,
+        ):
+            kernels, code = self._run_bmm_reduction(
+                self.BMM_OPS[op],
+                64,
+                M,
+                64,
+                128,
+                BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+                **{"triton.enable_template_tma_store": True},
+            )
+        self.assertEqual(len(kernels), 1, kernels)
+        FileCheck().check("two_ctas=True").run(code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("tma_store", (False, True))
+    # A per-element input, and ones broadcast over the batches or the columns.
+    @parametrize("w_shape", ((300, 96, 128), (96, 128), (300, 96, 1)))
+    def test_blackwell_bmm_row_pass_reuses_epilogue_loads(
+        self, tma_store: bool, w_shape: tuple[int, ...]
+    ):
+        """The row pass reuses the extra input that the pointwise epilogue
+        before it loaded, rather than reload it into a second register tile."""
+        kernels, code = self._run_bmm_reduction(
+            lambda a, b, w: ((x := (a @ b).float() * w), (x * w).sum(-1)),
+            300,
+            96,
+            64,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=w_shape,
+            **{"triton.enable_template_tma_store": tma_store},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        loads = re.findall(r"tl\.load\((in_ptr\d+) ", code)
+        self.assertEqual(len(loads), len(set(loads)), loads)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("tma_store", (False, True))
+    def test_blackwell_bmm_row_pass_skips_masked_epilogue_loads(self, tma_store: bool):
+        """A load under a mask (here a pad's) is 0 outside it, so the row pass
+        must load the input again rather than reuse it."""
+        kernels, _ = self._run_bmm_reduction(
+            lambda a, b, w: (
+                (c := (a @ b).float()) + torch.nn.functional.pad(w[..., :-16], (0, 16)),
+                (c * w).sum(-1),
+            ),
+            300,
+            96,
+            64,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=True,
+            **{"triton.enable_template_tma_store": tma_store},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_bmm_reduction_epilogue_many_extra_outputs(self):
+        """A reduction epilogue with many fp32 extra outputs still fuses under
+        TMA stores: one staged fp32 128x128 tile each would overflow shared
+        memory (an RMSNorm backward epilogue can store up to 17), so at most one
+        keeps its TMA store beside the template's own."""
+
+        def fn(a, b, w):
+            c = a @ b
+            x = c.float() * w
+            return (c, *(x * i for i in range(1, 7)), x.sum(-1))
+
+        kernels, code = self._run_bmm_reduction(
+            fn,
+            300,
+            128,
+            64,
+            128,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=True,
+            **{"triton.enable_template_tma_store": True},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertIn(len(re.findall(r"tma_descriptor\d+\.store\(", code)), (1, 2))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize(
+        "shape",
+        (
+            # One and two tiles per batch, M and N tails, many batches.
+            (5139, 128, 128, 64),
+            (5139, 72, 128, 96),
+            (5139, 176, 128, 128),
+            (300, 8, 128, 128),
+        ),
+    )
+    @parametrize("tma_store", (False, True))
+    @parametrize("direction", ("fwd", "bwd"))
+    def test_blackwell_bmm_matrix_reduction_two_pass(
+        self, shape: tuple[int, int, int, int], tma_store: bool, direction: str
+    ):
+        """RMSNorm over each batch's matrix. When one tile holds a batch's
+        matrix, the statistic and the pass that reads it back fuse into one
+        kernel, so the bmm output is never stored; otherwise the statistic fuses
+        as per-tile partials and that pass runs after the kernel."""
+        B, M, _, N = shape
+
+        def fwd(a, b, w):
+            c = (a @ b).float()
+            return (c * torch.rsqrt(c.pow(2).mean((1, 2), keepdim=True) + 1e-5)) * w
+
+        def bwd(a, b, w):
+            c = (a @ b).float()
+            return c - w * (c * w).sum((1, 2), keepdim=True) / (M * N)
+
+        kernels, code = self._run_bmm_reduction(
+            fwd if direction == "fwd" else bwd,
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=True,
+            # rsqrt and the division may round differently from eager.
+            tol=1e-5,
+            **{"triton.enable_template_tma_store": tma_store},
+        )
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertFalse(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+        if M <= 128 and N <= 128:
+            self.assertEqual(len(kernels), 1, kernels)
+            # The bmm output is dead: no buffer of its (B, M, N) shape is
+            # allocated.
+            self.assertNotIn(
+                f"(({B}, {M}, {N}), ({M * N}, {N}, 1), torch.bfloat16)", code
+            )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    # M % BLOCK_M != 0: every tile, or each batch's last tile, holds rows past
+    # the batch's M, which the TMA store must not write into the next batch.
+    @parametrize("shape", ((300, 96, 64, 128), (64, 176, 64, 80)))
+    def test_blackwell_bmm_row_pass_tma_store(self, shape: tuple[int, int, int, int]):
+        """A row pass's full-tile output (an RMSNorm of the bmm) is TMA-stored
+        through a rank-3 (1, BLOCK_M, BLOCK_N) descriptor over the (B, M, N) output."""
+        kernels, code = self._run_bmm_reduction(
+            self.BMM_OPS["row_rms_norm"],
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            tol=1e-2,
+            **{"triton.enable_template_tma_store": True},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        self.assertRegex(code, r"block_shape=\[1, 128, 128\]")
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize(
+        "case",
+        (
+            # bmm -> RMSNorm backward.
+            ("batch_and_row_sum", (5247, 128, 72, 128)),
+            ("row_sum", (5247, 128, 72, 128)),
+            ("batch_sum", (5247, 256, 16, 80)),
+            # 3 tiles per batch with a program count they divide, and 4.
+            ("batch_sum", (40, 128, 64, 384)),
+            ("batch_sum", (300, 256, 64, 256)),
+            ("row_sum", (5247, 256, 16, 80)),
+            ("batch_col_sum", (5247, 80, 16, 256)),
+        ),
+    )
+    def test_blackwell_bmm_reduction_epilogue_large_batch(self, case):
+        op, shape = case
+        fn = self.BMM_OPS[op]
+        kernels, _ = self._run_bmm_reduction(
+            fn,
+            *shape,
+            BlackwellBMMConfig(128, 128, 64, 3, 8),
+            extra_input=fn.__code__.co_argcount == 3,
+            **{"triton.enable_template_tma_store": True},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize(
+        "case",
+        (
+            "tiles_per_batch",
+            "subtiled",
+            "two_ctas",
+            "batch_amax",
+            "batch_and_n_sum",
+            "sum",
+        ),
+    )
+    def test_blackwell_bmm_batch_reduction_epilogue_not_fused(self, case: str):
+        """Batch reductions stay unfused when persistent-loop programs would see
+        different tiles of a batch, with epilogue subtiles, under 2CTA, or for
+        batch maxes and reductions over (batch, N) or all dims."""
+        if case == "tiles_per_batch" and get_num_sms() % 3 == 0:
+            self.skipTest("needs an SM count that 3 doesn't divide")
+        if case == "subtiled" and meta_ws_enabled():
+            self.skipTest("meta WS doesn't fuse reductions over subtiles")
+        if case == "two_ctas" and not (meta_ws_enabled() and has_two_ctas()):
+            self.skipTest("needs meta WS with 2CTA")
+        ops = {
+            "batch_amax": lambda a, b: ((a @ b) - 100).amax(0),
+            "batch_and_n_sum": lambda a, b: (a @ b).float().sum((0, 2)),
+            "sum": lambda a, b: (a @ b).float().sum(),
+        }
+        kernels, code = self._run_bmm_reduction(
+            ops.get(case, self.BMM_OPS["batch_sum"]),
+            # 3 tiles per batch and more tiles than SMs, or 1 tile per batch.
+            *((512, 128, 64, 384) if case == "tiles_per_batch" else (300, 96, 64, 128)),
+            BlackwellBMMConfig(
+                128,
+                128,
+                64,
+                3,
+                8,
+                epilogue_subtile=2 if case == "subtiled" else 1,
+                two_ctas=case == "two_ctas",
+            ),
+            **{"triton.enable_template_tma_store": case == "two_ctas"},
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+        if case == "two_ctas":
+            self.assertIn("TWO_CTAS : tl.constexpr = True", code)
 
 
 @instantiate_parametrized_tests
@@ -3861,6 +4345,279 @@ class TestBlackwellBMMTemplate(TestCase):
         self.assertEqual(actual.data_ptr(), poisoned_ptr)
         self.assertIn("blackwell_bmm", codes[0])
         self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @staticmethod
+    def _offered_bmm_choices():
+        from torch._inductor.kernel import bmm as bmm_module
+
+        offered = []
+        select = bmm_module.autotune_select_algorithm
+
+        def spy(name, choices, *args, **kwargs):
+            offered.extend(choices)
+            return select(name, choices, *args, **kwargs)
+
+        return offered, mock.patch.object(bmm_module, "autotune_select_algorithm", spy)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("op", ("bmm", "baddbmm"))
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
+    def test_tuned_bmm_offers_blackwell_bmm_template(self, op: str):
+        # M and N tails exercise the masked bias loads and the rank-3 store.
+        bsz, m, k, n = 6, 200, 264, 136
+        # Small integers and power-of-two scalars keep the result exact.
+        alpha, beta = 2.0, 0.5
+        a = torch.randint(-1, 2, (bsz, m, k), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (bsz, k, n), device=GPU_TYPE).bfloat16()
+        bias = torch.randint(-4, 5, (bsz, m, n), device=GPU_TYPE).bfloat16()
+
+        if op == "bmm":
+
+            def fn(a, b, bias):
+                return torch.bmm(a, b)
+
+        else:
+
+            def fn(a, b, bias):
+                return torch.baddbmm(bias, a, b, alpha=alpha, beta=beta)
+
+        expected = fn(a.double(), b.double(), bias.double()).bfloat16()
+        counters.clear()
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "ATEN,TRITON",
+                "triton.enable_persistent_tma_matmul": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_bmm",
+                "compile_threads": 1,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn), a, b, bias)
+
+        # Lowered by tuned_{op}, i.e. post_grad did not unfuse baddbmm to bmm + add.
+        self.assertTrue(
+            any(key.startswith(f"aten.{op}_") for key in counters["aten_mm_info"])
+        )
+        # The persistent queue over batches and tiles is unique to the template.
+        self.assertIn("num_tiles = BATCH * num_tiles_per_batch", codes[0])
+        self.assertIn(f"USE_META_WS : tl.constexpr = {meta_ws_enabled()}", codes[0])
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
+    def test_tuned_baddbmm_blackwell_bmm_beta_zero_ignores_nonfinite_bias(self):
+        alpha = 2
+        bsz, m, k, n = 4, 256, 256, 128
+        a = torch.randint(-1, 2, (bsz, m, k), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (bsz, k, n), device=GPU_TYPE).bfloat16()
+        bias = torch.full((bsz, m, n), float("nan"), device=GPU_TYPE).bfloat16()
+        bias[1], bias[2] = float("inf"), float("-inf")
+
+        def fn(bias, a, b):
+            return torch.baddbmm(bias, a, b, alpha=alpha, beta=0)
+
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "ATEN,TRITON",
+                "triton.enable_persistent_tma_matmul": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_bmm",
+                "compile_threads": 1,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn), bias, a, b)
+
+        self.assertIn("num_tiles = BATCH * num_tiles_per_batch", codes[0])
+        expected = fn(bias.double(), a.double(), b.double()).bfloat16()
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("sliced", (True, False))
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
+    def test_tuned_baddbmm_blackwell_bmm_bias_aliases_operand(self, sliced: bool):
+        # One kernel arg cannot carry both A's host descriptor and the bias pointer.
+        # Unsliced, the bias is the same node as A, which needs N == K.
+        bsz, m, k = 4, 256, 256
+        n = 128 if sliced else k
+        a = torch.randint(-1, 2, (bsz, m, k), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (bsz, k, n), device=GPU_TYPE).bfloat16()
+
+        def fn(a, b):
+            return torch.baddbmm(a[:, :, :n] if sliced else a, a, b)
+
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "ATEN,TRITON",
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_tma_store": True,
+                "triton.enable_host_side_tma": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_bmm",
+                "compile_threads": 1,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn), a, b)
+
+        self.assertIn("num_tiles = BATCH * num_tiles_per_batch", codes[0])
+        self.assertIn("HOST_SIDE_TMA : tl.constexpr = False", codes[0])
+        expected = fn(a.float(), b.float()).bfloat16()
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @mock.patch(
+        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
+    )
+    def test_tuned_bmm_blackwell_bmm_template_rejects_symbolic_stride(self):
+        a = torch.randn(4, 256, 384, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        # Static sizes, symbolic batch stride: a slice of a dynamic last dim.
+        torch._dynamo.mark_dynamic(a, 2)
+
+        def fn(a, b):
+            return torch.bmm(a[:, :, :128], b)
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(a, b)
+
+        self.assertTrue(offered)
+        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
+        torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(self):
+        """A slice whose storage offset isn't 16-byte aligned can't be a TMA
+        base; offering the template would fault with a misaligned address."""
+        a = torch.randn(4, 256, 136, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def fn(a, b):
+            return torch.bmm(a[..., 1:129], b).float().sum(-1)
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(a, b)
+
+        self.assertTrue(offered)
+        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
+        torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+
+    def test_bmm_output_feeds_reduction(self):
+        """tuned_bmm/tuned_baddbmm offer the Blackwell WS BMM template only for a
+        bmm whose output reaches a fusable reduction through views and pointwise."""
+        from torch._inductor.kernel.bmm import _output_feeds_reduction
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        a, b = torch.randn(2, 8, 16), torch.randn(2, 16, 8)
+
+        def rms_norm(a, b):
+            c = torch.bmm(a, b).float()
+            return c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+        cases = {
+            "plain": (lambda a, b: torch.bmm(a, b), False),
+            "pointwise": (lambda a, b: torch.bmm(a, b) * 2 + 1, False),
+            "next_bmm": (lambda a, b: torch.bmm(torch.bmm(a, b), a), False),
+            "row_sum": (lambda a, b: torch.bmm(a, b).float().sum(-1), True),
+            "rms_norm": (rms_norm, True),
+            "softmax": (lambda a, b: torch.softmax(torch.bmm(a, b), -1), True),
+            # Attention: matmul decomposes to _unsafe_view(bmm(...)), then softmax.
+            "attention": (
+                lambda a, b: torch.softmax(
+                    torch.matmul(a.view(2, 1, 8, 16), b.view(2, 1, 16, 8)), -1
+                ),
+                True,
+            ),
+        }
+        for name, (fn, expected) in cases.items():
+            gm = make_fx(fn)(a, b)
+            node = next(
+                n for n in gm.graph.nodes if n.target is torch.ops.aten.bmm.default
+            )
+            with config.patch({"triton.template_reduction_epilogue": True}):
+                self.assertEqual(_output_feeds_reduction(node), expected, name)
+            # Without reduction epilogues the template has nothing to fuse.
+            with config.patch({"triton.template_reduction_epilogue": False}):
+                self.assertFalse(_output_feeds_reduction(node), name)
+        # Outside an FX lowering the template is offered.
+        self.assertTrue(_output_feeds_reduction(None))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("reduce", (False, True))
+    def test_tuned_bmm_offers_blackwell_bmm_template_before_reduction(
+        self, reduce: bool
+    ):
+        """The Blackwell WS BMM template is autotuned only for a bmm whose output
+        feeds a reduction; alone it doesn't win and costs compile time."""
+        # Small integers keep the bmm and the sum exact.
+        a = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
+
+        def fn(a, b):
+            c = torch.bmm(a, b)
+            return c.float().sum(-1) if reduce else c
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(a, b)
+
+        self.assertTrue(offered)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), reduce)
+        self.assertEqual(actual, fn(a, b), atol=0, rtol=0)
 
 
 if __name__ == "__main__":
