@@ -3589,6 +3589,11 @@ def sample_inputs_threshold(op_info, device, dtype, requires_grad, **kwargs):
         # threshold and values args must be numbers
         yield SampleInput(make_arg(x_size), make_arg(()).item(), make_arg(()).item())
 
+def dynamo_config_patch(**kwargs):
+    # OpInfo deep-copies its decorators, which a ready-made ConfigPatch (holding a ContextVar) does not survive.
+    return lambda fn: torch._dynamo.config.patch(**kwargs)(fn)
+
+
 def sample_inputs_unique(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     sizes = ((), (S,), (S, S), (S, S, S), (S, 1, S), (S, 0, S), (S, 2 * L))
@@ -20120,6 +20125,11 @@ op_db: list[OpInfo] = [
            sample_inputs_func=sample_inputs_unique,
            supports_out=False,
            supports_autograd=False,
+           decorators=(
+               # Data-dependent output shape that would otherwise graph break
+               DecorateInfo(dynamo_config_patch(capture_dynamic_output_shape_ops=True),
+                            active_if=TEST_WITH_TORCHINDUCTOR),
+           ),
            skips=(
                # lambda impl
                DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
@@ -20131,6 +20141,11 @@ op_db: list[OpInfo] = [
            sample_inputs_func=sample_inputs_unique_consecutive,
            supports_out=False,
            supports_autograd=False,
+           decorators=(
+               # Data-dependent output shape that would otherwise graph break
+               DecorateInfo(dynamo_config_patch(capture_dynamic_output_shape_ops=True),
+                            active_if=TEST_WITH_TORCHINDUCTOR),
+           ),
            skips=(
                # lambda impl
                DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
