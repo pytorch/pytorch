@@ -346,9 +346,7 @@ class ReplicateTest(MultiProcContinuousTest):
             self.assertEqual(losses[0], losses[1])
 
 
-instantiate_device_type_tests(
-    ReplicateTest, globals(), allow_xpu=True
-)
+instantiate_device_type_tests(ReplicateTest, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
