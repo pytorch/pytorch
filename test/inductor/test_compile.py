@@ -745,6 +745,58 @@ class TestStandaloneInductor(TestCase):
                 _, params, _, _, _, _ = cache_set.call_args.args
                 self.assertEqual(params["shared_mem"], expected)
 
+    def test_rocm_multiarch_sanitizes_alias_scope_domain(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        domain = '!1 = !{!"amdg.AsyncOps", i1 false, !"Domain of the async ops"}\n'
+        without_flag = '!1 = !{!"amdg.AsyncOps", !"Domain of the async ops"}\n'
+        # Not domains that can be rewritten: a scope, a loop property, a
+        # domain whose scopes are disjoint and a node whose first operand is
+        # a number.
+        rest = (
+            '!2 = !{!"amdg.AsyncCopies", !1, !"Scope of the async copies"}\n'
+            '!3 = !{!"llvm.loop.vectorize.enable", i1 false}\n'
+            '!4 = distinct !{!4, i1 true, !"Disjoint scopes"}\n'
+            '!5 = !{i32 1, i1 false, !"Not a domain"}\n'
+        )
+        for reads_flag, expected in [
+            (False, without_flag + rest),
+            (True, domain + rest),
+        ]:
+            with (
+                self.subTest(reads_flag=reads_flag),
+                tempfile.TemporaryDirectory() as tmp_dir,
+                mock.patch.object(
+                    rocm_multiarch_utils,
+                    "_rocm_clang_reads_disjoint_flag",
+                    return_value=reads_flag,
+                ),
+            ):
+                llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+                with open(llvm_ir_path, "w") as f:
+                    f.write(domain + rest)
+                sanitized = rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(
+                    llvm_ir_path
+                )
+                with open(sanitized) as f:
+                    self.assertEqual(f.read(), expected)
+
+        # IR as the pinned Triton emits it is left alone, without running clang.
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "_rocm_clang_reads_disjoint_flag"
+            ) as reads_flag,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w") as f:
+                f.write(without_flag + rest)
+            self.assertEqual(
+                rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(llvm_ir_path),
+                llvm_ir_path,
+            )
+            reads_flag.assert_not_called()
+
     @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
     def test_cpp_compiler_search_splits_compiler_command(self):
         cpp_builder.cpp_compiler_search.cache_clear()
