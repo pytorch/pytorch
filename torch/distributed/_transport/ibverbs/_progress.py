@@ -32,9 +32,9 @@ def _load_ibverbs_cuda() -> Any:
 
 
 def _bind_cuda_device(device_index: int) -> None:
-    # Call the low-level setter directly to bind the worker thread's CUDA
-    # driver context without triggering torch.cuda.set_device's stray-context
-    # check on multi-GPU processes.
+    # Force cudaSetDevice so a fresh progress thread binds a CUDA driver context
+    # even for device 0 (torch.cuda.device(0) short-circuits on cur_device == 0,
+    # leaving cuCtxGetCurrent() NULL and failing cuFlushGPUDirectRDMAWrites).
     set_dev = getattr(torch._C, "_cuda_setDevice", None)
     if set_dev is not None:
         set_dev(device_index)
@@ -208,13 +208,14 @@ class _ProgressEngine:
 
     def _fail_peer(self, peer: _Peer, error: Exception) -> None:
         peer.mark_failed(error, ib=self._ib)
-        cq = peer.send_cq
-        if cq is not None:
-            try:
-                while cq.poll(64):
+        with peer.lock:
+            cq = peer.send_cq
+            if not peer.closed and not peer.closing and cq is not None:
+                try:
+                    while cq.poll(64):
+                        pass
+                except Exception:
                     pass
-            except Exception:
-                pass
         to_fail: list[_InFlightTransfer] = []
         with self._lock:
             self._peer_counts.pop(peer, None)
@@ -331,16 +332,27 @@ class _ProgressEngine:
 
             progressed = False
             for peer in active_peers:
-                cq = peer.send_cq
-                if cq is None or peer.failed or peer.closed:
-                    continue
-                try:
-                    wcs = cq.poll(64)
-                except Exception as error:
-                    self._fail_peer(peer, error)
+                poll_error: Exception | None = None
+                wcs: list[Any] | None = None
+                with peer.lock:
+                    cq = peer.send_cq
+                    if peer.failed:
+                        poll_error = peer.error or RuntimeError(
+                            f"peer {peer.engine_id} failed"
+                        )
+                    elif peer.closed or peer.closing or cq is None:
+                        poll_error = RuntimeError(
+                            f"peer {peer.engine_id} connection closed"
+                        )
+                    else:
+                        try:
+                            wcs = cq.poll(64)
+                        except Exception as error:
+                            poll_error = error
+                if poll_error is not None:
+                    self._fail_peer(peer, poll_error)
                     progressed = True
-                    continue
-                if wcs:
+                elif wcs:
                     progressed = True
                     self._handle_cqes(peer, wcs)
 
