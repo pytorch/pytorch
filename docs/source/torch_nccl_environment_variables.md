@@ -51,9 +51,9 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL_LOG_CPP_STACK_ON_UNCLEAN_SHUTDOWN``
   - **nccl-legacy only.** Whether to log C++ stack traces on unclean shutdown. Default: ``1``.
 * - ``TORCH_NCCL_COORD_CHECK_MILSEC``
-  - **All NCCL backends.** Control the interval to check the coordinated signal from other ranks, e.g. to dump the debugging information. ``nccl-legacy`` reads only this name; for ``nccl`` it is the alias of ``TORCH_FR_COORD_CHECK_MILSEC``. Default value is 1000 ms.
+  - **All NCCL backends.** Control the interval to check the coordinated signal from other ranks, e.g. to dump the debugging information. ``nccl-legacy`` reads only this name; for ``nccl``, ``nccl-lazy`` and other hooked backends it is the alias of ``TORCH_FR_COORD_CHECK_MILSEC``. Default value is 1000 ms.
 * - ``TORCH_FR_COORD_CHECK_MILSEC``
-  - **`nccl`, `nccl-lazy` and other hooked backends.** Interval in milliseconds at which each process polls the store for a flight recorder dump signal from another rank. On a ``TCPStore`` each process instead waits for the signal, on a store connection of its own. No polling or waiting when ``TORCH_FR_DUMP_ON_TIMEOUT=0``. Falls back to ``TORCH_NCCL_COORD_CHECK_MILSEC``. Default: ``1000``.
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Interval in milliseconds (minimum ``1``) at which each process polls the store for a flight recorder dump signal from another rank. On a ``TCPStore`` each process instead waits for the signal, on a store connection of its own. No polling or waiting when ``TORCH_FR_DUMP_ON_TIMEOUT=0`` or for single-rank groups. Falls back to ``TORCH_NCCL_COORD_CHECK_MILSEC``. Default: ``1000``.
 * - ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``
   - **All NCCL backends.** Control how much extra time we will wait for dumping the debugging info before we exit and throws timeout exception. ``nccl-legacy`` reads only this name; ``nccl`` and ``nccl-lazy`` read ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC`` first for both the abort wait and the flight recorder dump. Default: ``15000``.
 * - ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC``
@@ -67,7 +67,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_FR_CPP_STACK``, ``TORCH_NCCL_TRACE_CPP_STACK``
   - **All NCCL backends.** Whether to collect cpp stack traces for flight recorder. Default: ``0``.
 * - ``TORCH_FR_DUMP_TEMP_FILE``, ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE``
-  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. In a torchelastic restart (``TORCHELASTIC_RESTART_COUNT`` = n > 0) the file name is prefixed with ``restart<n>.`` (ignored when ``TORCH_FR_DUMP_DYNAMIC_FILE_NAME=1``), so attempts do not overwrite each other's dumps; ``fr_trace`` analyzes one attempt, the one with the most dumps unless ``--restart`` picks another. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
+  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
 * - ``TORCH_FR_DUMP_DYNAMIC_FILE_NAME``
   - **All NCCL backends.** If set to ``1``, reread ``TORCH_FR_DUMP_TEMP_FILE`` at each dump and use its value as the full file path, without appending the rank. The ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE`` alias is not reread. Default: ``0``.
 * - ``TORCH_INCLUDE_STACK_TRACE``
