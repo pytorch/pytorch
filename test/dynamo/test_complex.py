@@ -196,6 +196,28 @@ class ComplexTests(ComplexDynamoTestCase):
         self.assertIs(a, b)
         self.assertEqual(a, f(x)[0])
 
+    def test_placeholder_names_preserved(self):
+        from torch._functorch._aot_autograd.complex_decomposition import (
+            decompose_complex_in_graph,
+        )
+
+        # The retrace names its own view nodes `view` and `view_1`.
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("view_1"), graph.placeholder("view_2")
+        view = graph.call_function(torch.ops.aten.view.default, (x, [2]))
+        mul = torch.ops.aten.mul.Tensor
+        graph.output(
+            (graph.call_function(mul, (view, x)), graph.call_function(mul, (y, y)))
+        )
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        args = [torch.tensor([1 + 1j, 2]), torch.tensor([5j, 7])]
+        out = decompose_complex_in_graph(gm, args)
+        out.graph.lint()
+        names = [n.name for n in out.graph.find_nodes(op="placeholder")]
+        self.assertEqual(names, ["view_1", "view_2"])
+        self.assertEqual(out(*args), gm(*args))
+
     def _check_outputs(self, f, backend, *args, dynamic=None, check_layout=True):
         ref = f(*args)
         test = torch.compile(f, backend=backend, fullgraph=True, dynamic=dynamic)(*args)
