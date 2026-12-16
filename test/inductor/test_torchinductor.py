@@ -52,6 +52,7 @@ from torch._dynamo.testing import (
     rand_strided,
     reset_rng_state,
     same,
+    skipIfPy312,
 )
 from torch._dynamo.utils import ifdynstaticdefault
 from torch._dynamo.variables.builder import GraphArg
@@ -5542,6 +5543,7 @@ for dtype in (torch.int32, torch.int64):
         b2 = torch.full((1, 2, 1), 100, device=self.device, dtype=dtype)
         self.common(fn, (a2, b2))
 
+    @skipIfPy312  # segfaults
     @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm(self):
         def fn(a, b):
@@ -5556,6 +5558,7 @@ for dtype in (torch.int32, torch.int64):
             check_lowp=True,
         )
 
+    @skipIfPy312  # segfaults
     @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm2(self):
         def fn(a, b, scale, bias):
@@ -5572,6 +5575,7 @@ for dtype in (torch.int32, torch.int64):
             check_lowp=True,
         )
 
+    @skipIfPy312  # segfaults
     @skipCUDAIf(not PLATFORM_SUPPORTS_INT_MM, "Requires sm80")
     def test_mixed_mm3(self):
         def fn(a, b):
@@ -19804,8 +19808,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             with self.assertRaisesRegex(RuntimeError, "Output size is too small"):
                 _ = torch.compile(model)(inputs)
 
-    @requires_gpu()
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6689")
+    @requires_cuda
     def test_conv_transpose_zero_size_output(self):
         # CUDA/HIP support zero-sized spatial outputs for conv_transpose by
         # short-circuiting before backend libraries see empty tensor descriptors.

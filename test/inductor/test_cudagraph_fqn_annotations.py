@@ -11,7 +11,7 @@ paths:
 
 Annotations are keyed by graph node ``tools_id``; each value is a list of
 ``{"module_name": "<fqn>"}`` dicts.  ``TestFqnAnnotationCodegen`` checks the generated
-wrapper code and only needs CUDA + Triton.  ``TestCudagraphFqnAnnotations``
+wrapper code and runs on any GPU + Triton.  ``TestCudagraphFqnAnnotations``
 checks the recorded annotations and needs ``cudaGraphNodeGetToolsId``
 (CUDA >= 13.1).
 """

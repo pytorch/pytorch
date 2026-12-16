@@ -716,6 +716,8 @@ class B2BGEMMTest(TestCase):
 
         torch.manual_seed(314159)
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+        if GPU_TYPE == "xpu":
+            torch.backends.mkldnn.allow_tf32 = allow_tf32
         torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
         m, n, o, p = (256, 32, 256, 32) if left_assoc else (32, 256, 32, 256)
         a_dtype, c_dtype = (

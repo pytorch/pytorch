@@ -4501,6 +4501,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 self.assertIn("x * x * x", repr(exc.exception))
 
+        @unittest.skipIf(not torch.backends.cudnn.is_available(), "requires cudnn")
         def test_conv_benchmark(self, device):
             with torch.backends.cudnn.flags(
                 enabled=True, benchmark=True, deterministic=False
