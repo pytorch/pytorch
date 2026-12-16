@@ -36,12 +36,13 @@ from torch.cuda._graph_annotations import (
     register_fqn_annotation_hooks,
     save_kernel_annotations,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     skipIfRocm,
     TemporaryFileName,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON, IS_BIG_GPU
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON, IS_BIG_GPU
 
 
 # --- Fixtures ---
@@ -181,13 +182,19 @@ def _all_fqn_strings(annotations) -> list:
     ]
 
 
-def _expected_shared_mask_attn_fqns(num_layers: int) -> set[str]:
+def _expected_shared_mask_attn_fqns(num_layers: int, device: str = "cuda") -> set[str]:
+    # XPU dispatches SDPA through the overrideable fused-attention op.
+    sdpa = (
+        "_scaled_dot_product_fused_attention_overrideable"
+        if device == "xpu"
+        else "_scaled_dot_product_efficient_attention"
+    )
     expected: set[str] = set()
     for i in range(num_layers):
         expected |= {
             f"L.layers.{i}.qkv.addmm",
             f"L.layers.{i}.where + L.layers.{i}.full_default",
-            f"L.layers.{i}._scaled_dot_product_efficient_attention",
+            f"L.layers.{i}.{sdpa}",
             f"L.layers.{i}.proj.mm_default",
             f"L.layers.{i}.proj.add_tensor",
         }
@@ -210,11 +217,11 @@ def _assert_per_layer_fused_and_extern(test, all_strs, num_layers, prefix):
         )
 
 
-@unittest.skipUnless(HAS_CUDA_AND_TRITON, "Requires CUDA + Triton")
+@unittest.skipUnless(HAS_GPU_AND_TRITON, "Requires GPU + Triton")
 class TestFqnAnnotationCodegen(TestCase):
     """Checks the mark_kernels() calls in the generated wrapper code."""
 
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def _wrapper_code(self, model, *inputs, annotate=True, fullgraph=True) -> str:
         with (
@@ -229,9 +236,9 @@ class TestFqnAnnotationCodegen(TestCase):
         code = self._wrapper_code(model, *inputs, **kwargs)
         return re.findall(r"mark_kernels\(\{'module_name': '([^']*)'\}\)", code)
 
-    def test_each_layer_has_fused_triton_and_extern_annotation(self):
-        model = OuterModel(dim=64, num_layers=2).cuda()
-        x = torch.randn(1, 64, device="cuda")
+    def test_each_layer_has_fused_triton_and_extern_annotation(self, device):
+        model = OuterModel(dim=64, num_layers=2).to(device)
+        x = torch.randn(1, 64, device=device)
         all_strs = self._mark_kernels_args(model, x)
         _assert_per_layer_fused_and_extern(self, all_strs, 2, "L.model.layers.")
 
@@ -252,44 +259,44 @@ class TestFqnAnnotationCodegen(TestCase):
                 unannotated.append(line.strip())
         return unannotated
 
-    def test_every_kernel_call_annotated(self):
+    def test_every_kernel_call_annotated(self, device):
         # Kernels that only serve an extern op, such as the channels-last
         # copies of a convolution's input and weight, carry its FQN too.
-        model = CNNEnsemble(n=2).cuda()
-        x = torch.randn(4, 3, 32, 32, device="cuda")
+        model = CNNEnsemble(n=2).to(device)
+        x = torch.randn(4, 3, 32, 32, device=device)
         code = self._wrapper_code(model, x)
         pattern = r"\.run\(|= extern_kernels\.|^\s+extern_kernels\."
         self.assertEqual(self._unannotated_calls(code, pattern), [])
 
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_template_kernel_annotated(self):
+    def test_template_kernel_annotated(self, device):
         # With max-autotune, a GEMM and its pointwise epilogue can fuse into a
         # Triton template kernel, which must carry the FQN like any SIMD kernel.
-        model = OuterModel(dim=64, num_layers=2).cuda()
-        x = torch.randn(16, 64, device="cuda")
+        model = OuterModel(dim=64, num_layers=2).to(device)
+        x = torch.randn(16, 64, device=device)
         with config.patch(max_autotune=True, max_autotune_gemm_backends="TRITON"):
             code = self._wrapper_code(model, x)
         self.assertIn("triton_tem_", code)
         self.assertEqual(self._unannotated_calls(code, r"triton_tem_\w*\.run\("), [])
 
-    def test_no_annotations_when_flag_off(self):
-        model = OuterModel(dim=64, num_layers=2).cuda()
-        x = torch.randn(1, 64, device="cuda")
+    def test_no_annotations_when_flag_off(self, device):
+        model = OuterModel(dim=64, num_layers=2).to(device)
+        x = torch.randn(1, 64, device=device)
         self.assertEqual(self._mark_kernels_args(model, x, annotate=False), [])
 
     @skipIfRocm(msg="expects the efficient-attention SDPA backend")
-    def test_kernel_annotations_match_expected(self):
-        model = SharedMaskAttn(n_layers=2, dim=32, n_heads=2).cuda()
-        x = torch.randn(1, 16, 32, device="cuda")
+    def test_kernel_annotations_match_expected(self, device):
+        model = SharedMaskAttn(n_layers=2, dim=32, n_heads=2).to(device)
+        x = torch.randn(1, 16, 32, device=device)
         all_strs = set(self._mark_kernels_args(model, x))
-        self.assertEqual(all_strs, _expected_shared_mask_attn_fqns(2))
+        self.assertEqual(all_strs, _expected_shared_mask_attn_fqns(2, self.device_type))
 
-    def test_fx_graph_cache_keeps_per_layer_fqns(self):
+    def test_fx_graph_cache_keeps_per_layer_fqns(self, device):
         # layers.0 and layers.1 compile to identical graphs that differ only in
         # nn_module_stack. With annotations on, that must be in the FX graph
         # cache key, or layers.1 reuses layers.0's code and its FQNs.
-        model = GraphBreakLayers(dim=32).cuda()
-        x = torch.randn(1, 32, device="cuda")
+        model = GraphBreakLayers(dim=32).to(device)
+        x = torch.randn(1, 32, device=device)
         with functorch_config.patch(enable_autograd_cache=False):
             # Control: with annotations off, layers.1 hits layers.0's entry.
             counters.clear()
@@ -305,7 +312,7 @@ class TestFqnAnnotationCodegen(TestCase):
                 f"no annotation for layers.{i}; saw {sorted(set(all_strs))}",
             )
 
-    def test_user_triton_kernel_not_annotated_with_stale_fqn(self):
+    def test_user_triton_kernel_not_annotated_with_stale_fqn(self, device):
         # A user Triton kernel after a SIMD kernel must not inherit its FQN.
         import triton
         import triton.language as tl
@@ -331,9 +338,14 @@ class TestFqnAnnotationCodegen(TestCase):
                 add_one[(y.numel(),)](y, out, y.numel(), BLOCK_SIZE=16)
                 return out
 
-        x = torch.randn(64, device="cuda")
+        x = torch.randn(64, device=device)
         # Only the relu SIMD kernel is annotated, not add_one.
         self.assertEqual(len(self._mark_kernels_args(Model(), x)), 1)
+
+
+instantiate_device_type_tests(
+    TestFqnAnnotationCodegen, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 @unittest.skipUnless(
