@@ -10,7 +10,7 @@ import os
 import pickle
 import re
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -50,8 +50,7 @@ def read_dump(prefix: str, filename: str) -> dict[str, str | int | list[Any]]:
 
 
 exp = re.compile(r"([\w\-\_]*?)(\d+)$")
-# A torchelastic restart's dumps: restart<n>.<prefix><rank>, next to the first
-# attempt's <prefix><rank> (see DebugInfoWriter::getWriter).
+# Matches restart<n>.<prefix><rank> dump files.
 _restart_file = re.compile(r"restart(\d+)\.")
 
 
@@ -100,34 +99,29 @@ def _collect_candidates(
             prefix = _determine_prefix(files)
             prefix_has_restart = _restart_file.match(prefix) is not None
         for f in files:
+            if f.startswith(".") and not prefix.startswith("."):
+                continue
             m = _restart_file.match(f)
             start = m.end() if m and not prefix_has_restart else 0
-            if (
-                not f.startswith(prefix, start)
-                or not f[start + len(prefix) :].isdigit()
-            ):
+            offset = f.find(prefix, start)
+            if offset == -1 or not f[offset + len(prefix) :].isdigit():
                 continue
             candidates[int(m.group(1)) if m else 0].append(
-                (f[: start + len(prefix)], os.path.join(root, f))
+                (f[: offset + len(prefix)], os.path.join(root, f))
             )
     return candidates, prefix
 
 
 def _load_attempt(
-    trace_dir: str, items: list[tuple[str, str]]
+    items: list[tuple[str, str]],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     attempt_details: dict[str, dict[str, Any]] = {}
     attempt_skipped: list[str] = []
-    basename_counts = Counter(os.path.basename(filename) for _, filename in items)
     for dump_prefix, filename in items:
         try:
-            base = os.path.basename(filename)
-            key = (
-                os.path.relpath(filename, trace_dir)
-                if basename_counts[base] > 1
-                else base
+            attempt_details[os.path.basename(filename)] = read_dump(
+                dump_prefix, filename
             )
-            attempt_details[key] = read_dump(dump_prefix, filename)
         except (EOFError, pickle.UnpicklingError) as exc:
             logger.warning(
                 "Skipping unreadable dump %s: %s: %s",
@@ -142,9 +136,10 @@ def _load_attempt(
 def read_dir(
     args: argparse.Namespace, skipped_dump_files: list[str] | None = None
 ) -> tuple[dict[str, dict[str, Any]], str]:
-    """Loads every dump in args.trace_dir. A dump that cannot be read (empty,
-    truncated or corrupt) is skipped with a warning, and its path appended to
-    skipped_dump_files if given."""
+    """Loads dumps for one restart attempt from args.trace_dir (args.restart if
+    set, otherwise the attempt with the most readable dumps, ties broken by
+    latest restart id). Unreadable dumps are skipped with a warning and
+    appended to skipped_dump_files if given."""
     with _disable_gc():
         requested = getattr(args, "restart", None)
         t0 = time.time()
@@ -171,10 +166,12 @@ def read_dir(
         details: dict[str, dict[str, Any]] = {}
         selected_restart = -1
         selected_skipped: list[str] = []
+        all_skipped: list[str] = []
         for restart_id, items in order:
             if (len(items), restart_id) < (len(details), selected_restart):
                 break
-            attempt_details, attempt_skipped = _load_attempt(args.trace_dir, items)
+            attempt_details, attempt_skipped = _load_attempt(items)
+            all_skipped.extend(attempt_skipped)
             if attempt_details and (len(attempt_details), restart_id) > (
                 len(details),
                 selected_restart,
@@ -185,16 +182,27 @@ def read_dir(
 
         tb = time.time()
         if not details:
+            if skipped_dump_files is not None:
+                skipped_dump_files.extend(all_skipped)
+            suffix = f" (restart {requested})" if requested is not None else ""
+            unreadable = (
+                f"; skipped {len(all_skipped)} unreadable file(s)"
+                if all_skipped
+                else ""
+            )
             raise AssertionError(
                 f"no files loaded from {args.trace_dir} with prefix {prefix}"
+                f"{suffix}{unreadable}"
             )
         if requested is None and len(candidates) > 1:
             logger.warning(
                 "%s holds dumps of torchelastic restarts %s (restart: "
-                "dumps); analyzing restart %s only (--restart picks another)",
+                "candidate files); analyzing restart %s (%s readable) only "
+                "(--restart picks another)",
                 args.trace_dir,
                 {r: len(v) for r, v in sorted(candidates.items())},
                 selected_restart,
+                len(details),
             )
         version = str(next(iter(details.values()))["version"])
         if skipped_dump_files is not None:
