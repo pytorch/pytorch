@@ -1738,6 +1738,33 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @skip_on_cpu
+    @unittest.skipIf(torch.version.hip, "maxnreg is a CUDA compile option")
+    def test_kernel_options_maxnreg_reaches_triton_compile(self, device):
+        # Without a register cap, ptxas can drop a kernel whose register demand
+        # passes 255 to the occupancy maximum (32 or 40 registers) and spill far
+        # more than at 255. kernel_options maxnreg is the way to pin the cap.
+        import triton
+
+        q = torch.randn(1, 8, 1, 64, device=device)
+        k = torch.randn(1, 8, 256, 64, device=device)
+        v = torch.randn(1, 8, 256, 64, device=device)
+        with (
+            torch._inductor.config.patch("compile_threads", 1),
+            patch.object(triton, "compile", wraps=triton.compile) as compile_mock,
+        ):
+            out = torch.compile(flex_attention, fullgraph=True)(
+                q, k, v, kernel_options={"maxnreg": 64}
+            )
+        maxnregs = [
+            call.kwargs["options"].get("maxnreg")
+            for call in compile_mock.call_args_list
+            if "options" in call.kwargs
+        ]
+        self.assertIn(64, maxnregs)
+        torch.testing.assert_close(out, flex_attention(q, k, v), atol=2e-2, rtol=2e-2)
+
+    @supported_platform
+    @skip_on_cpu
     def test_gqa_block_m_not_multiple_of_shared_heads_raises(self, device):
         q = torch.randn(1, 32, 8, 64, device=device)
         k = torch.randn(1, 4, 8, 64, device=device)

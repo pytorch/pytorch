@@ -6202,9 +6202,10 @@ def forwarded_cuda_compile_options() -> list[str]:
     """CUDA Triton compile options forwarded from kernel configs.
 
     ``ctas_per_cga`` is also set by Meta autoWS 2CTA templates, so it must be
-    forwarded even when TLX is off.
+    forwarded even when TLX is off. ``maxnreg`` lets template kernel_options
+    cap registers, as a user triton.Config can.
     """
-    return list(dict.fromkeys(["ctas_per_cga", *tlx_only_cuda_options()]))
+    return list(dict.fromkeys(["ctas_per_cga", "maxnreg", *tlx_only_cuda_options()]))
 
 
 def tlx_only_hip_options() -> list[str]:
