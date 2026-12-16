@@ -143,21 +143,95 @@ class DeterministicTest(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
 
-    @parametrize("fp_fusion", [True, False])
+    @parametrize("disables_fma", [True, False])
+    @parametrize("fp_fusion", [None, True, False])
     @parametrize("deterministic", [False, True])
-    def test_fp_fusion(self, deterministic, fp_fusion):
+    def test_fp_fusion(self, deterministic, fp_fusion, disables_fma):
         from torch._inductor.utils import run_and_get_code
 
         with inductor_config.patch(
-            {"deterministic": deterministic, "triton.enable_fp_fusion": fp_fusion}
+            {
+                "deterministic": deterministic,
+                "triton.enable_fp_fusion": fp_fusion,
+                "triton.deterministic_disables_implicit_fma": disables_fma,
+            }
         ):
             x = torch.randn(16, device=GPU_TYPE)
             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode alone keeps FMA contraction.
-        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
+        # deterministic_disables_implicit_fma turns contraction off in
+        # deterministic mode; setting enable_fp_fusion explicitly wins.
+        if fp_fusion is None:
+            triton_fusion = not (deterministic and disables_fma)
+        else:
+            triton_fusion = fp_fusion
+        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
 
-    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
-    def test_pointwise_config_numerics(self):
+    @parametrize("env", ["1", "0", None])
+    def test_deterministic_disables_implicit_fma_env(self, env):
+        from torch._environment import is_fbcode
+
+        name = "TORCHINDUCTOR_DETERMINISTIC_DISABLES_IMPLICIT_FMA"
+        expected = {"1": True, "0": False}.get(env, not is_fbcode())
+        environ = {} if env is None else {name: env}
+        with unittest.mock.patch.dict(os.environ, environ):
+            if env is None:
+                os.environ.pop(name, None)
+            self.assertIs(
+                inductor_config._deterministic_disables_implicit_fma_default(),
+                expected,
+            )
+
+    @parametrize("disables_fma", [True, False])
+    @parametrize("emulate", [False, True])
+    @parametrize("fp_fusion", [None, True, False])
+    @parametrize("deterministic", [False, True])
+    def test_helpers_use_fma(self, deterministic, fp_fusion, emulate, disables_fma):
+        from torch._inductor.utils import run_and_get_code
+
+        # The helpers use explicit FMAs exactly when deterministic mode disables
+        # implicit FMAs; enable_fp_fusion and emulate_precision_casts don't matter.
+        use_fma = deterministic and disables_fma
+        with inductor_config.patch(
+            {
+                "deterministic": deterministic,
+                "triton.enable_fp_fusion": fp_fusion,
+                "triton.deterministic_disables_implicit_fma": disables_fma,
+                "emulate_precision_casts": emulate,
+            }
+        ):
+            x = torch.randn(64, 4096, device=GPU_TYPE)
+            _, (code,) = run_and_get_code(
+                torch.compile(lambda x: (torch.var_mean(x, dim=-1), x.softmax(-1))),
+                x,
+            )
+        self.assertIn("triton_helpers.welford", code)
+        self.assertEqual("USE_FMA=True" in code, use_fma)
+
+    @parametrize("fp_fusion", [None, True])
+    def test_fp_fusion_deterministic_algorithms(self, fp_fusion):
+        from torch._inductor.utils import run_and_get_code
+
+        # Deterministic algorithms enabled for this thread count as deterministic
+        # mode, even with config.deterministic unset.
+        with (
+            inductor_config.patch(
+                {
+                    "triton.enable_fp_fusion": fp_fusion,
+                    "triton.deterministic_disables_implicit_fma": True,
+                }
+            ),
+            DeterministicGuard(True),
+        ):
+            x = torch.randn(16, device=GPU_TYPE)
+            _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
+        self.assertIn(f"'enable_fp_fusion': {bool(fp_fusion)}", code)
+
+    @parametrize(
+        "deterministic,fp_fusion",
+        [(True, None), (False, False)],
+        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
+    )
+    def test_pointwise_config_numerics(self, deterministic, fp_fusion):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
@@ -176,6 +250,13 @@ class DeterministicTest(TestCase):
 
             torch._dynamo.reset()
             with (
+                inductor_config.patch(
+                    {
+                        "deterministic": deterministic,
+                        "triton.enable_fp_fusion": fp_fusion,
+                        "triton.deterministic_disables_implicit_fma": True,
+                    }
+                ),
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
