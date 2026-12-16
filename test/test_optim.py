@@ -3061,6 +3061,34 @@ class TestOptimRenewed(TestCase):
         optimizer.step(functools.partial(fwd_bwd, optimizer, model, input))
         self.assertEqual(counter, 6)
 
+    @parametrize("dtype", [torch.float32, torch.complex64])
+    def test_lbfgs_non_contiguous_grads(self, device, dtype):
+        def run(non_contiguous):
+            torch.manual_seed(0)
+            weight = Parameter(torch.randn(4, 3, device=device, dtype=dtype))
+            bias = Parameter(torch.randn(4, device=device, dtype=dtype))
+            x = torch.randn(3, device=device, dtype=dtype)
+            optimizer = torch.optim.LBFGS([weight, bias], max_iter=3)
+
+            def closure():
+                optimizer.zero_grad()
+                loss = (weight @ x + bias).abs().pow(2).sum()
+                loss.backward()
+                if non_contiguous:
+                    # same values in a transposed and in a strided layout
+                    weight.grad = torch.empty_strided(
+                        (4, 3), (1, 4), device=device, dtype=dtype
+                    ).copy_(weight.grad)
+                    bias.grad = torch.empty_strided(
+                        (4,), (2,), device=device, dtype=dtype
+                    ).copy_(bias.grad)
+                return loss
+
+            optimizer.step(closure)
+            return weight, bias
+
+        self.assertEqual(run(non_contiguous=False), run(non_contiguous=True))
+
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("nesterov", [False, True])
     @parametrize("foreach", [False, True])

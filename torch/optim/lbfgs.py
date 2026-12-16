@@ -262,9 +262,9 @@ class LBFGS(Optimizer):
             elif p.grad.is_sparse:
                 view = p.grad.to_dense().view(-1)
             else:
-                view = p.grad.view(-1)
+                view = p.grad.reshape(-1)
             if torch.is_complex(view):
-                view = torch.view_as_real(view).view(-1)
+                view = torch.view_as_real(view).reshape(-1)
             views.append(view)
         flat_grad = torch.cat(views, 0)
         if self.param_groups[0].get("maximize", False):
