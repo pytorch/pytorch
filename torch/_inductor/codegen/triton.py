@@ -406,14 +406,12 @@ class TritonSymbols:
                     raise AssertionError(f"Unregistered range symbol: {var.name}")
                 tree = node.root
                 ndim = V.kernel.triton_tensor_ndim()
+                # iteration_ranges_scalar_code emits tl.full([1] * ndim, ...)
+                # for axes without a tensor dimension (e.g. no_x_dim).
                 shape = ["1"] * ndim
-                if tree.tensor_dim is None:
-                    # tree has no tensor dimension (e.g. no_x_dim mode),
-                    # treat as scalar
-                    var_shape = ()
-                else:
+                if tree.tensor_dim is not None:
                     shape[tree.tensor_dim] = str(cls.get_block_size(tree))
-                    var_shape = tuple(shape)
+                var_shape = tuple(shape)
 
             # Union current variable shape
             expr_shape = get_broadcasted_shape(expr_shape, var_shape)

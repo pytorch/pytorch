@@ -500,6 +500,33 @@ class TestSIMDRangeTrees(TestCase):
                     ],
                 )
 
+    def test_no_x_dim_block_shape(self):
+        with V.set_graph_handler(self._make_graph()):
+            kernel = self._make_kernel(persistent=False)
+            trees = kernel.construct_range_trees(
+                pid_cache={},
+                inside_reduction=True,
+                is_reduction=True,
+                numels={
+                    "x": sympy.Integer(4),
+                    "r0_": sympy.Integer(16),
+                    "r1_": sympy.Integer(32),
+                },
+                no_x_dim=True,
+            )
+            with V.set_kernel_handler(kernel), kernel.use_range_trees(trees):
+                x_tree, r0_tree, r1_tree = kernel.range_trees
+                self.assertIsNone(x_tree.tensor_dim)
+                x = x_tree.full_range().symbol()
+                r0 = r0_tree.full_range().symbol()
+                r1 = r1_tree.full_range().symbol()
+                self.assertEqual(TritonSymbols.get_block_shape(x), (1, 1))
+                self.assertEqual(
+                    TritonSymbols.get_block_shape(x + r0 + r1),
+                    ("R0_BLOCK", "R1_BLOCK"),
+                )
+                self.assertEqual(TritonSymbols.get_block_shape(sympy.Integer(0)), ())
+
     def test_derived_root_geometry(self):
         r_tree = self._make_parent_reduction_root()
         derived = self._make_derived_root(r_tree)
