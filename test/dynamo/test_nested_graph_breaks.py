@@ -1,6 +1,8 @@
 # Owner(s): ["module: dynamo"]
 import abc
+import contextlib
 import itertools
+import operator
 import unittest
 
 import torch
@@ -72,6 +74,131 @@ class GraphBreakingInt(int):
 @instantiate_parametrized_tests
 class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("extra_constants", [0, 256])
+    def test_eager_nested_resume_retries_when_input_becomes_traceable(
+        self, extra_constants
+    ):
+        sparse = True
+
+        @torch.compiler.disable
+        def make_input(x):
+            return x.to_sparse() if sparse else x
+
+        def child(x):
+            return torch.relu(make_input(x.sin())).to_dense()
+
+        def fn(x):
+            with contextlib.nullcontext():
+                return child(x)
+
+        # With 256 extra constants, new resume constants require EXTENDED_ARG.
+        code = fn.__code__
+        fn.__code__ = code.replace(
+            co_consts=code.co_consts + tuple(range(1000, 1000 + extra_constants))
+        )
+
+        recorder = torch._dynamo.testing.EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=recorder)
+        x = torch.linspace(-1, 1, 5)
+        with torch.no_grad():
+            self.assertEqual(compiled(x), fn(x))
+            before = len(recorder.graphs)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertEqual(len(recorder.graphs), before)
+
+            sparse = False
+            self.assertEqual(compiled(x), fn(x))
+            self.assertTrue(
+                any(
+                    node.target is torch.relu
+                    for gm in recorder.graphs[before:]
+                    for node in gm.graph.nodes
+                )
+            )
+            after = len(recorder.graphs)
+            sparse = True
+            self.assertEqual(compiled(x), fn(x))
+            self.assertEqual(len(recorder.graphs), after)
+
+    @parametrize("depth", [1, 4, 8])
+    @parametrize("tensor_branch", [False, True])
+    @parametrize("container,dead_cell", [(False, False), (True, False), (True, True)])
+    def test_unreconstructable_dict_iterator_does_not_retry_helpers(
+        self, depth, tensor_branch, container, dead_cell
+    ):
+        def leaf(x, events):
+            if tensor_branch:
+                if x.sum() < 0:
+                    return x.sin()
+            else:
+                torch._dynamo.graph_break()
+            events.append("leaf")
+            return x.cos()
+
+        child = leaf
+        for _ in range(depth):
+
+            def wrap(inner):
+                def helper(x, events):
+                    return inner(x + 1, events) * 2
+
+                return helper
+
+            child = wrap(child)
+
+        def owner(x, events):
+            iterator = (iter({1: x}),) if container else iter({1: x})
+            events.append("owner")
+            x.add_(0.25)
+            y = child(x, events)
+            return y + next(iterator[0] if container else iterator)
+
+        def fn(x, events):
+            if dead_cell:
+                ghost = iter({0: x})
+
+                def consume():
+                    return next(ghost)
+
+                consume()
+            return owner(x.sin(), events).cos()
+
+        attempts = []
+        recorder = torch._dynamo.testing.EagerAndRecordGraphs()
+
+        def backend(gm, inputs):
+            attempts.append(torch._guards.CompileContext.get().attempt + 1)
+            return recorder(gm, inputs)
+
+        x = torch.linspace(0.1, 0.8, 4)
+        events = []
+        eager_events = []
+        expected = fn(x.clone(), eager_events)
+        compiled = torch.compile(fn, backend=backend)
+        self.assertEqual(compiled(x, events), expected)
+        self.assertEqual(events, eager_events)
+        # Recovery inspects pre-call states on one fresh tracing attempt.
+        self.assertEqual(attempts[0], 3 if tensor_branch else 4)
+        branch_ops = ["sum", operator.lt] if tensor_branch else []
+        graphs = [
+            [n.target for n in gm.graph.nodes if n.op.startswith("call")]
+            for gm in recorder.graphs
+        ]
+        self.assertEqual(
+            graphs,
+            [
+                ["sin"],
+                [operator.add] * depth + branch_ops,
+                ["cos"] + [operator.mul] * depth,
+                ["cos"],
+            ],
+        )
+        count = len(attempts)
+        events.clear()
+        self.assertEqual(compiled(x, events), expected)
+        self.assertEqual(events, eager_events)
+        self.assertEqual(len(attempts), count)
 
     @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_requires_grad_restart_before_backward(self):
