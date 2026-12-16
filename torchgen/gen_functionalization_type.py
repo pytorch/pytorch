@@ -595,18 +595,21 @@ def wrap_propagate_mutations_and_return(
         non_aliased_wrapped_ret_names.append(ret_name)
 
     # Next, take all of the mutated outputs from the inner call corresponding to mutated inputs,
-    # and propagate the mutations
+    # and propagate the mutations. Skip undefined optional results so replace_
+    # does not read their sizes.
     for outer_arg, inner_ret in zip(
         mutable_arg_names, non_aliased_inner_rets[len(non_aliased_outer_rets) :]
     ):
         updates.append(
             f"""\
-  auto {outer_arg}_inner = at::functionalization::impl::from_functional_tensor({outer_arg});
-  at::functionalization::impl::replace_({outer_arg}, {inner_ret});
-  at::functionalization::impl::commit_update({outer_arg});
-  at::functionalization::impl::sync({outer_arg});
-  auto {outer_arg}_inner_updated = at::functionalization::impl::from_functional_tensor({outer_arg});
-  at::functionalization::impl::propagate_xla_data_direct({outer_arg}_inner, {outer_arg}_inner_updated);"""
+  if ({inner_ret}.defined()) {{
+    auto {outer_arg}_inner = at::functionalization::impl::from_functional_tensor({outer_arg});
+    at::functionalization::impl::replace_({outer_arg}, {inner_ret});
+    at::functionalization::impl::commit_update({outer_arg});
+    at::functionalization::impl::sync({outer_arg});
+    auto {outer_arg}_inner_updated = at::functionalization::impl::from_functional_tensor({outer_arg});
+    at::functionalization::impl::propagate_xla_data_direct({outer_arg}_inner, {outer_arg}_inner_updated);
+  }}"""
         )
 
     # Finally, we return:

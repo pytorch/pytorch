@@ -13672,6 +13672,49 @@ metadata incorrectly.
             self.assertEqual(ref_out1.requires_grad, out1.requires_grad)
             self.assertEqual(ref_out2.requires_grad, out2.requires_grad)
 
+    def test_aot_eager_out_skips_undefined_optional_result(self):
+        # output_mask false makes that grad undefined. aot_eager functionalizes
+        # the .out op and must not read sizes of the undefined result.
+        x = torch.linspace(0.3, 1.3, 8).reshape(2, 4)
+        grad = torch.linspace(0.2, 0.9, 8).reshape(2, 4)
+        mean = x.mean(-1, keepdim=True)
+        rstd = torch.rsqrt(x.var(-1, unbiased=False, keepdim=True) + 1e-5)
+        weight = torch.linspace(0.4, 1.1, 4)
+        bias = torch.linspace(0.1, 0.4, 4)
+
+        def run(mask):
+            ref = torch.ops.aten.native_layer_norm_backward(
+                grad, x, [4], mean, rstd, weight, bias, mask
+            )
+
+            def fn(grad_, inp, mean_, rstd_, weight_, bias_):
+                outs = tuple(torch.empty(0) for _ in range(3))
+                return torch.ops.aten.native_layer_norm_backward.out(
+                    grad_,
+                    inp,
+                    [4],
+                    mean_,
+                    rstd_,
+                    weight_,
+                    bias_,
+                    mask,
+                    out0=outs[0],
+                    out1=outs[1],
+                    out2=outs[2],
+                )
+
+            got = torch.compile(fn, backend="aot_eager", fullgraph=True)(
+                grad, x, mean, rstd, weight, bias
+            )
+            for actual, expected in zip(got, ref):
+                if expected is None:
+                    self.assertEqual(actual.numel(), 0)
+                else:
+                    self.assertEqual(actual, expected)
+
+        run([True, False, False])
+        run([True, True, True])
+
 
 class GradsNoForceContiguousContextManager(ContextDecorator):
     def __enter__(self):

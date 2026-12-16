@@ -345,15 +345,23 @@ class RegisterDispatchKey:
 
         func_res = f"{name}_tmp"
         return_names = cpp.return_names(f)
+
+        def emit_copy(src: str, dst: str) -> str:
+            stmt = f"{copy_op}({src}, {dst});"
+            if k is SchemaKind.inplace:
+                return stmt
+            # Optional out results are undefined. Leave the caller's tensor unchanged.
+            return f"if ({src}.defined()) {{ {stmt} }}"
+
         if len(return_names) > 1:
             updates = "\n  ".join(
-                f"{copy_op}(std::get<{i}>({func_res}), {ret_name});"
+                emit_copy(f"std::get<{i}>({func_res})", ret_name)
                 for i, ret_name in enumerate(return_names)
             )
             returns = f"{sig.returns_type().cpp_type()}({', '.join(return_names)})"
         elif len(return_names) == 1:
             ret_name = return_names[0]
-            updates = f"{copy_op}({func_res}, {ret_name});"
+            updates = emit_copy(func_res, ret_name)
             returns = ret_name
         else:
             if len(f.func.arguments.out) != 1:
@@ -363,12 +371,13 @@ class RegisterDispatchKey:
             returns = ""
             out_arg = f.func.arguments.out[0]
             if out_arg.type.is_list_like():
+                body = emit_copy(f"{func_res}[i]", f"{out_arg.name}[i]")
                 updates = f"""\
     for (int64_t i = 0; i < {func_res}.size(); ++i) {{
-        {copy_op}({func_res}[i], {out_arg.name}[i]);
+        {body}
     }}"""
             else:
-                updates = f"{copy_op}({func_res}, {out_arg.name});"
+                updates = emit_copy(func_res, out_arg.name)
 
         functional_sig = self.wrapper_kernel_sig(g.functional)
 
