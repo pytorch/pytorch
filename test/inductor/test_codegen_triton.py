@@ -1836,6 +1836,39 @@ def helper(x):
                 features=SIMDKernelFeatures([], sympy.Integer(numel)),
             )
 
+    def test_check_bounds_reuses_precomputed_size(self):
+        kernel = self._pointwise_kernel()
+        s0, s1 = (make_symbol(SymT.SIZE, i, integer=True) for i in range(2))
+        size = sympy.Max(s0, s1) + 1
+        precomputed = self._graph.sizevars.lookup_precomputed_size(size)
+        with kernel:
+            bound = kernel.args.size(precomputed)
+            index = kernel.cse.namedvar("tmp0", dtype=torch.int64, shape=("XBLOCK",))
+            index.mask_vars.add("xmask")
+            kernel.check_bounds(
+                sympy.Symbol(index.name, integer=True), size, lower=True, upper=True
+            )
+
+        self.assertEqual(list(kernel.args.sizevars), [precomputed])
+        code = kernel.compute.getvalue()
+        self.assertIn("0 <= tmp0", code)
+        self.assertIn(f"tmp0 < {bound}", code)
+        self.assertIn("xmask", code)
+
+    def test_check_bounds_hoists_wide_size_without_wrapping(self):
+        kernel = self._pointwise_kernel()
+        size = sympy.Add(*(make_symbol(SymT.SIZE, i, integer=True) for i in range(100)))
+        with kernel:
+            index = kernel.cse.namedvar("tmp0", dtype=torch.int64, shape=("XBLOCK",))
+            kernel.check_bounds(
+                sympy.Symbol(index.name, integer=True), size, lower=False, upper=True
+            )
+
+        self.assertEqual(len(kernel.args.sizevars), 1)
+        ((bound, name),) = kernel.args.sizevars.items()
+        self.assertEqual(self._graph.sizevars.inv_precomputed_replacements[bound], size)
+        self.assertIn(f"tmp0 < {name}", kernel.compute.getvalue())
+
     def test_record_negative_offset_non_hip(self):
         kernel = self._pointwise_kernel()
         self._graph.inputs_with_negative_as_strided_offset.add("arg0")

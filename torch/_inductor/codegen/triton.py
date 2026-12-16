@@ -5264,7 +5264,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         index_str = indexing.index_str
         mask_str = indexing.mask_str if indexing.has_mask() else None
-        size_str = texpr(self.rename_indexing(size)) if upper else None
+        size_str = None
+        if upper:
+            # Reuse the bound computed for negative index wrapping. Hoist wide
+            # bounds as a whole before nested Min/Max expand in Triton source.
+            sizevars = V.graph.sizevars
+            size = sizevars.precomputed_replacements.get(size, size)
+            if self._should_precompute_size_expr(size):
+                size = sizevars.lookup_precomputed_size(size)
+            size_str = self.index_to_str(size)
 
         # expr is already wrapped
         line = self.indirect_assert(
