@@ -2279,7 +2279,8 @@ def generic_richcompare_bool(
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
     result = generic_richcompare(tx, v, w, op)
-    if result.is_tensor() or result.is_symnode_like():
+    symbolic = result.is_tensor() or result.is_symnode_like()
+    if symbolic and not result.is_python_constant():
         return result
     return generic_is_true(tx, result)
 
