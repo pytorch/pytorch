@@ -7,6 +7,7 @@ import torch
 import torch.utils._pytree as pytree
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor.freezing_utils import maybe_set_is_frozen_param
+from torch._inductor.fx_utils import get_mutated_storages, get_node_storage
 from torch.fx.graph_module import _get_attr
 from torch.utils._ordered_set import OrderedSet
 
@@ -82,6 +83,11 @@ def is_const_source(
 
 
 class ConstantFolder(torch.fx.Interpreter):
+    """
+    Interprets gm to find the nodes computed only from constants. node_replacements
+    maps each of them to its value, or to a deferred value for lifted constants.
+    """
+
     def __init__(
         self,
         gm: torch.fx.GraphModule,
@@ -101,6 +107,15 @@ class ConstantFolder(torch.fx.Interpreter):
         self.lifted_constant_names = lifted_constant_names
         self.deferred_value = object()
         self.skip_folding_node_fn = skip_folding_node_fn
+        # A constant the graph writes in place, directly or through a view,
+        # changes at run time, so nothing computed from it can be folded.
+        self.mutated_storages = get_mutated_storages(gm)
+        self.mutated_const_sources = OrderedSet(
+            node
+            for node in gm.graph.nodes
+            if is_const_source(node, lifted_constant_names)
+            and get_node_storage(node) in self.mutated_storages
+        )
 
     def _support_dynamic_shape(self) -> bool:
         # ConstantFolder not support dynamic shape now
@@ -203,6 +218,9 @@ class ConstantFolder(torch.fx.Interpreter):
             # In-place is fine since we don't mutate
             pytree.tree_map_only_(torch.fx.Node, set_env, node.args)
             return super().run_node(node)
+
+        if node in self.mutated_const_sources:
+            return self.unknown_value
 
         args, kwargs = self.fetch_args_kwargs_from_env(node)
         flattened_inputs = pytree.arg_tree_leaves(*args, **kwargs)
@@ -313,7 +331,10 @@ class ConstantFolder(torch.fx.Interpreter):
         if self.lifted_constant_names is None:
             return
         for n in self.module.graph.nodes:  # type: ignore[union-attr]
-            if n.name in (self.lifted_constant_names or ()):
+            if (
+                n.name in (self.lifted_constant_names or ())
+                and n not in self.mutated_const_sources
+            ):
                 env[n] = self.deferred_value
 
 

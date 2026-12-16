@@ -4614,6 +4614,35 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         self.check_model(model, example_inputs)
         self.code_check_count(model, example_inputs, "empty_strided", 2)
 
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_buffer_mutation_runtime_constant_folding(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.zeros(4, 8))
+                self.steps = torch.nn.Buffer(torch.zeros(8))
+
+            def forward(self, x, idx):
+                # Reads of both buffers before and after their in-place
+                # updates must see the run-time values.
+                before = self.steps * 2
+                self.steps.add_(1)
+                self.cache[idx] = x
+                return self.cache * 2 + before + self.steps
+
+        device = self.device
+        list_example_inputs = [
+            (torch.randn(1, 8, device=device), torch.tensor([i], device=device))
+            for i in (2, 0, 2)
+        ]
+        self.check_model_with_multiple_inputs(
+            Model(),
+            list_example_inputs,
+            options={
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding
+            },
+        )
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_buffer_mutation_4(self):
         if self.device != GPU_TYPE:
