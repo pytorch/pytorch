@@ -147,6 +147,10 @@ def reset() -> None:
     NB: this does NOT reset logging state.  Don't use this to test logging
     initialization/reinitialization.
     """
+    _reset(reset_side_tables=True)
+
+
+def _reset(*, reset_side_tables: bool) -> None:
     # TODO: https://github.com/pytorch/pytorch/issues/139200
     import logging
 
@@ -174,24 +178,25 @@ def reset() -> None:
 
         # Reset cudagraph trees unconditionally since they are global state
         # not tied to a specific backend instance
-        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
-        from torch._higher_order_ops.wrap import inductor_code_side_table
+        # Graphs and exported programs captured earlier in the process hold indices
+        # into these tables, so strict export keeps them (reset_side_tables=False).
+        if reset_side_tables:
+            from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+            from torch._higher_order_ops.wrap import inductor_code_side_table
 
-        kernel_side_table.reset_table()
-        inductor_code_side_table.reset_table()
-        # CuTeDSL's table too, as Triton's, if anything has loaded it: importing it
-        # here would register the cutedsl user-kernel DSL.
-        cutedsl = sys.modules.get("torch._higher_order_ops.cutedsl_kernel_wrap")
-        if cutedsl is not None:
-            cutedsl.cutedsl_kernel_side_table.reset_table()
-        # TODO: a graph or exported program captured before this reset still holds
-        # indices into these tables, which now name nothing or whatever is added
-        # next, so it can launch another kernel without an error. Strict export
-        # resets Dynamo itself (_dynamo_graph_capture_for_export), so exporting one
-        # program breaks programs exported earlier. And two programs captured after
+            kernel_side_table.reset_table()
+            inductor_code_side_table.reset_table()
+            # CuTeDSL's table too, as Triton's, if anything has loaded it: importing
+            # it here would register the cutedsl user-kernel DSL.
+            cutedsl = sys.modules.get("torch._higher_order_ops.cutedsl_kernel_wrap")
+            if cutedsl is not None:
+                cutedsl.cutedsl_kernel_side_table.reset_table()
+        # TODO: a graph captured before an explicit reset() still holds indices into
+        # these tables, which then name nothing or whatever is added next, so it can
+        # launch another kernel without an error. And two programs captured after
         # separate resets can have the same graph code, which names AOTInductor's
         # default output directory (code_hash), so packaging one can overwrite the
-        # other. Keep the tables across export's reset, and never reuse an index.
+        # other. Never reuse an index.
 
         # The fake tensor dispatch cache is process-global (shared across
         # FakeTensorMode instances), so it survives into later compiles. That

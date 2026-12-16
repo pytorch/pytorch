@@ -4981,7 +4981,8 @@ class ReinterpretView(BaseView):
         ):
             raise AssertionError(
                 f"ReinterpretView created over a flexible layout: {base_layout}. "
-                "Freeze the base first, e.g. via as_storage_and_layout(x)."
+                "Freeze the base first, e.g. via as_storage_and_layout(x). "
+                "(Strict mode: config.strict_flexible_layout_strides.)"
             )
 
     def __str__(self) -> str:
@@ -5823,7 +5824,8 @@ class FlexibleLayout(Layout):
                 "(stride reordering, comprehensive padding); persisting them "
                 "causes silent wrong results. Freeze first via "
                 "as_storage_and_layout(x), or use stride_hint() in heuristics "
-                "that tolerate stale values."
+                "that tolerate stale values. (Strict mode: "
+                "config.strict_flexible_layout_strides.)"
             )
         return self._stride
 
