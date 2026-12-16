@@ -15,6 +15,7 @@ import torch
 import torch._inductor.config as config
 
 from torch._dynamo.device_interface import get_interface_for_device
+from torch._dynamo.exc import TritonUnavailableError
 from torch._inductor import compile_fx  # noqa: F401
 from torch._inductor import ir
 from torch._inductor.utils import (
@@ -32,6 +33,9 @@ from torch.utils._triton import (
     has_triton,
     has_triton_block_ptr,
     has_triton_cpu_backend,
+    has_triton_for_device,
+    has_triton_package,
+    has_triton_stable_tma_api,
 )
 from torch.utils._config_module import ConfigModule
 from torch.testing._internal.common_device_type import (
@@ -77,11 +81,28 @@ HAS_PALLAS = LazyVal(has_pallas_package)
 
 HAS_HELION = has_helion()
 
-HAS_CUDA_AND_TRITON = torch.cuda.is_available() and HAS_TRITON
 
-HAS_MTIA_AND_TRITON = torch.mtia.is_available() and HAS_TRITON
+def missing_triton_backend(device_type: str) -> str | None:
+    iface = get_interface_for_device(device_type)
+    if not iface.is_available():
+        return None
+    if not has_triton_package():
+        return "triton is not installed"
+    # Same order as has_triton(): no device probe when detection is disabled.
+    if config.triton_disable_device_detection or not iface.is_triton_capable():
+        return None
+    try:
+        iface.raise_if_triton_unavailable()
+    except TritonUnavailableError as e:
+        return str(e)
+    return None
 
-HAS_XPU_AND_TRITON = torch.xpu.is_available() and HAS_TRITON
+
+HAS_CUDA_AND_TRITON = has_triton_for_device("cuda")
+
+HAS_MTIA_AND_TRITON = has_triton_for_device("mtia")
+
+HAS_XPU_AND_TRITON = has_triton_for_device("xpu")
 
 HAS_MPS = torch.mps.is_available()
 
@@ -91,8 +112,21 @@ HAS_GPU_AND_TRITON = HAS_GPU
 GPU_TYPE = get_gpu_type()
 
 
+def platform_supports_tensor_descriptor() -> bool:
+    """Return whether CUDA TMA descriptors are supported on this platform."""
+    return (
+        HAS_CUDA_AND_TRITON
+        and not torch.version.hip
+        and torch.cuda.get_device_capability()[0] >= 9
+        and has_triton_stable_tma_api()
+    )
+
+
 def running_on_tdm_device() -> bool:
-    """Return whether the active ROCm device and Triton support gfx1250 TDM."""
+    """Return whether the active ROCm device and Triton support gfx1250 TDM.
+
+    gfx1250-strict is included: it is a peer target of gfx1250.
+    """
     if not torch.version.hip or not HAS_CUDA_AND_TRITON:
         return False
     try:
@@ -119,9 +153,18 @@ def _is_multigpu(gpu: str) -> bool:
 
 HAS_MULTIGPU = any(_is_multigpu(gpu) for gpu in GPU_TYPES)
 
+
+def _test_base_device_type(test_base: type) -> str:
+    # PrivateUse1TestBase.device_type only becomes the backend name in
+    # setUpClass, which runs after this module is imported.
+    resolve = getattr(test_base, "_resolved_device_type", None)
+    return resolve() if resolve else getattr(test_base, "device_type", "")
+
+
 _desired_test_bases = get_desired_device_type_test_bases(allow_xpu=True)
-RUN_GPU = HAS_GPU and any(
-    is_gpu(getattr(x, "device_type", "")) for x in _desired_test_bases
+RUN_GPU = any(
+    is_gpu(device_type) and has_triton_for_device(device_type)
+    for device_type in map(_test_base_device_type, _desired_test_bases)
 )
 
 # PYTORCH_TEST_INDUCTOR_RUN_CPU=1 runs the CPU tests even when
@@ -201,6 +244,33 @@ def skipDeviceIf(cond, msg, *, device):
 
         def decorate_fn(fn):
             return fn
+
+    return decorate_fn
+
+
+def _cpp_compiler_is_msvc_cl() -> bool:
+    if not IS_WINDOWS:
+        return False
+    try:
+        from torch._inductor.cpp_builder import is_msvc_cl
+
+        return is_msvc_cl()
+    except Exception:
+        return False
+
+
+def skipIfMsvcCl(msg):
+    """Skip when Inductor compiles C++ with MSVC cl. Checked when the test runs,
+    so importing the test module never probes the compiler."""
+
+    def decorate_fn(fn):
+        @functools.wraps(fn)
+        def inner(*args, **kwargs):
+            if _cpp_compiler_is_msvc_cl():
+                raise unittest.SkipTest(msg)
+            return fn(*args, **kwargs)
+
+        return inner
 
     return decorate_fn
 

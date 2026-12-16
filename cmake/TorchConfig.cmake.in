@@ -97,7 +97,6 @@ else()
   append_torchlib_if_found(fmt)
   append_torchlib_if_found(cpuinfo clog)
 
-  append_torchlib_if_found(eigen_blas)
   append_torchlib_if_found(pthreadpool)
 
   if(@USE_FBGEMM@)
@@ -113,6 +112,7 @@ endif()
 
 if(@USE_KINETO@)
   append_torchlib_if_found(kineto)
+  append_torchlib_if_found(perfetto_sdk)
 endif()
 
 if(@USE_CUDA@)
