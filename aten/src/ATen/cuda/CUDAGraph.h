@@ -7,7 +7,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
-#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -34,9 +33,13 @@ namespace cuda {
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 
-// Raw CUfunction handle (as uintptr_t) for the graph fill kernel in `device`'s
-// primary context, resolved via cudaGetFuncBySymbol.
-TORCH_CUDA_CPP_API uintptr_t get_graph_fill_kernel(c10::DeviceIndex device);
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
+
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
 
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
