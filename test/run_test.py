@@ -460,10 +460,6 @@ DISTRIBUTED_TESTS_CONFIG = {}
 if dist.is_available():
     num_gpus = torch.cuda.device_count()
     DISTRIBUTED_TESTS_CONFIG["test"] = {"WORLD_SIZE": "1"}
-    if not TEST_WITH_ROCM and dist.is_mpi_available():
-        DISTRIBUTED_TESTS_CONFIG["mpi"] = {
-            "WORLD_SIZE": "3",
-        }
     if dist.is_nccl_available() and num_gpus > 0:
         DISTRIBUTED_TESTS_CONFIG["nccl"] = {
             "WORLD_SIZE": f"{num_gpus}",
@@ -1364,16 +1360,54 @@ def test_openreg(test_module, test_directory, options):
         return shell(cmd, cwd=test_directory, env=os.environ)
 
 
-def test_distributed(test_module, test_directory, options):
-    mpi_available = shutil.which("mpiexec")
-    if options.verbose and not mpi_available:
-        print_to_stderr("MPI not available -- MPI backend tests will be skipped")
+# MPI needs a separate handler because it requires mpirun or mpiexec.
+def test_distributed_mpi(test_module, test_directory, options):
+    if not dist.is_available() or not dist.is_mpi_available():
+        print_to_stderr("MPI backend not available -- MPI tests will be skipped")
+        return 0
 
+    launcher = shutil.which("mpiexec") or shutil.which("mpirun")
+    if launcher is None:
+        print_to_stderr("mpiexec or mpirun not available -- MPI tests will be skipped")
+        return 0
+
+    launcher_opts = []
+    with open(os.devnull, "w") as devnull:
+        if (
+            subprocess.call(
+                [launcher, "--allow-run-as-root", "-n", "1", "bash", "-c", ""],
+                stdout=devnull,
+                stderr=subprocess.STDOUT,
+            )
+            == 0
+        ):
+            launcher_opts.append("--allow-run-as-root")
+        if (
+            subprocess.call(
+                [launcher, *launcher_opts, "-n", "1", "--noprefix", "bash", "-c", ""],
+                stdout=devnull,
+                stderr=subprocess.STDOUT,
+            )
+            == 0
+        ):
+            launcher_opts.append("--noprefix")
+
+    world_size = max(2, torch.cuda.device_count())
+    env = os.environ.copy()
+    env["TEST_REPORT_SOURCE_OVERRIDE"] = "dist-mpi"
+    return run_test(
+        test_module,
+        test_directory,
+        options,
+        launcher_cmd=[launcher, *launcher_opts, "-n", str(world_size)],
+        env=env,
+    )
+
+
+def test_distributed(test_module, test_directory, options):
     config = DISTRIBUTED_TESTS_CONFIG
     for backend, env_vars in config.items():
         if sys.platform == "win32" and backend != "gloo":
-            continue
-        if backend == "mpi" and not mpi_available:
             continue
         # Both suites use FileStore; changing the report label does not test env://.
         tmp_dir = tempfile.mkdtemp()
@@ -1393,40 +1427,8 @@ def test_distributed(test_module, test_directory, options):
         try:
             os.mkdir(os.path.join(tmp_dir, "barrier"))
             os.mkdir(os.path.join(tmp_dir, "test_dir"))
-            if backend == "mpi":
-                # test mpiexec for --noprefix option
-                with open(os.devnull, "w") as devnull:
-                    allowrunasroot_opt = (
-                        "--allow-run-as-root"
-                        if subprocess.call(
-                            'mpiexec --allow-run-as-root -n 1 bash -c ""',
-                            shell=True,
-                            stdout=devnull,
-                            stderr=subprocess.STDOUT,
-                        )
-                        == 0
-                        else ""
-                    )
-                    noprefix_opt = (
-                        "--noprefix"
-                        if subprocess.call(
-                            f'mpiexec {allowrunasroot_opt} -n 1 --noprefix bash -c ""',
-                            shell=True,
-                            stdout=devnull,
-                            stderr=subprocess.STDOUT,
-                        )
-                        == 0
-                        else ""
-                    )
-
-                mpiexec = ["mpiexec", "-n", "3", noprefix_opt, allowrunasroot_opt]
-
-                return_code = run_test(
-                    test_module, test_directory, options, launcher_cmd=mpiexec
-                )
-            else:
-                # No --subprocess: each test already spawns fresh rank processes.
-                return_code = run_test(test_module, test_directory, options)
+            # No --subprocess: each test already spawns fresh rank processes.
+            return_code = run_test(test_module, test_directory, options)
             if return_code != 0:
                 return return_code
         finally:
@@ -1705,6 +1707,7 @@ CUSTOM_HANDLERS = {
     "test_cpp_extensions_aot_ninja": test_cpp_extensions_aot_ninja,
     "distributed/test_distributed_spawn": test_distributed,
     "distributed/algorithms/quantization/test_quantization": test_distributed,
+    "distributed/test_c10d_mpi": test_distributed_mpi,
     "distributed/test_c10d_nccl": run_nccl_test,
     "distributed/test_c10d_gloo": run_gloo_test,
     "distributed/test_c10d_ucc": run_test_with_subprocess,
