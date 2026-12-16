@@ -40,11 +40,11 @@ inline constexpr uint32_t kGraphFillBlockSize = 128;
 // context.
 TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
 
-// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
-// `device`'s primary context.
 inline constexpr uint32_t kGraphMemcpyBlockSize = 256;
 inline constexpr uint32_t kGraphMemcpyBulkShift = 15; // 32 KiB per bulk block
 
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
 struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
   cudaFunction_t small_1b = nullptr;
   cudaFunction_t small_4b = nullptr;

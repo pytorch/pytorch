@@ -126,25 +126,28 @@ def _require_cuda_bindings() -> None:
 
 # ---------------------------------------------------------------------------
 # Opt-in capture-end hook (rewrite_small_memsets): replace small memset nodes
-# in a captured cudaGraph_t with graph_fill_kernel from ATen/cuda/CUDAGraph.cu,
-# resolved once per device via cudaGetFuncBySymbol.
+# in a captured cudaGraph_t with graph_fill_16B_kernel from
+# ATen/cuda/CUDAGraph.cu, resolved once per device via cudaGetFuncBySymbol.
 # ---------------------------------------------------------------------------
 _graph_fill_kernel_cache: dict[int, int] = {}
 _graph_fill_kernel_lock = threading.Lock()
 # device -> (small_1b, small_4b, small_16b, aligned_128b, misaligned_128b) CUfunction ints
 _graph_memcpy_kernels_cache: dict[int, tuple[int, int, int, int, int]] = {}
 _graph_memcpy_kernels_lock = threading.Lock()
+_dma_buf_supported_cache: dict[int, bool] = {}
 
-# Workaround for cuda-bindings <= 13.4.2 bugs (fixed in 13.4.3):
+# Workaround for cuda-bindings <= 13.4.2 bugs (fixed in 13.4.3; see
+# https://github.com/NVIDIA/cuda-python/issues/2928):
 # drv.cuPointerGetAttribute returns 0 for DEVICE_ORDINAL on non-zero GPUs and
 # raises TypeError on MAPPING_BASE_ADDR/MAPPING_SIZE, and
 # drv.cuMemPoolGetAttribute raises TypeError on LOCATION_TYPE/LOCATION_ID.
+# TODO: remove once the minimum supported cuda-bindings version is >= 13.4.3.
 _driver_raw_fns_lock = threading.Lock()
 _raw_driver_attr_fns: tuple[Any, Any] | None = None
 
 
 def _get_graph_fill_kernel(device: int) -> int:
-    """Return cached CUfunction handle for graph_fill_kernel on ``device``."""
+    """Return cached CUfunction handle for graph_fill_16B_kernel on ``device``."""
     with _graph_fill_kernel_lock:
         func = _graph_fill_kernel_cache.get(device)
         if func is None:
@@ -413,7 +416,7 @@ def _is_local_gpu_segment(
     ):
         return False, 0
 
-    # Resolve the individual VMM mapping segment first so mixed-device VMM
+    # Resolve the individual backing mapping segment so mixed-device VMM
     # reservations and expandable segments are checked per segment.
     mbase = _query_ptr_attr(
         raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MAPPING_BASE_ADDR, cur, ctypes.c_uint64
@@ -421,18 +424,9 @@ def _is_local_gpu_segment(
     msize = _query_ptr_attr(
         raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MAPPING_SIZE, cur, ctypes.c_uint64
     )
-    if mbase is not None and msize:
-        seg_base, seg_end = mbase, mbase + msize
-    else:
-        rstart = _query_ptr_attr(
-            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, cur, ctypes.c_uint64
-        )
-        rsize = _query_ptr_attr(
-            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_RANGE_SIZE, cur, ctypes.c_uint64
-        )
-        if rstart is None or not rsize:
-            return False, 0
-        seg_base, seg_end = rstart, rstart + rsize
+    if mbase is None or not msize:
+        return False, 0
+    seg_base, seg_end = mbase, mbase + msize
     if seg_end <= cur:
         return False, 0
 
@@ -484,6 +478,7 @@ def _is_local_gpu_segment(
     # host and rejects cross-host fabric imports and multicast mappings (even
     # creator-side exportable multicast objects that report nonzero
     # ALLOWED_HANDLE_TYPES and DEVICE/0).
+    _ensure_dma_buf_supported(device)
     err, fd = drv.cuMemGetHandleForAddressRange(
         cur & ~(page_size - 1),
         page_size,
@@ -516,15 +511,18 @@ def _is_local_gpu_range(
 
 
 def _ensure_dma_buf_supported(device: int) -> None:
+    if _dma_buf_supported_cache.get(device):
+        return
     drv: Any = _cuda_driver
     err, supported = drv.cuDeviceGetAttribute(
         drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device
     )
     if err != drv.CUresult.CUDA_SUCCESS or not supported:
         raise RuntimeError(
-            "rewrite_d2d_memcpys requires DMA-BUF support "
-            "(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)"
+            f"rewrite_d2d_memcpys requires DMA-BUF support on device {device} "
+            f"(CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED returned {err}, value={supported})"
         )
+    _dma_buf_supported_cache[device] = True
 
 
 def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
@@ -539,15 +537,11 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     if not raw_ptr_fn:
         return 0
     raw = graph.raw_cuda_graph()
-    d2d_kinds = (
-        rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
-        rt.cudaMemcpyKind.cudaMemcpyDefault,
-    )
     ord_attr = drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
     carry_annotations = (
         _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
     )
-    page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    page_size = os.sysconf("SC_PAGESIZE")
     seg_cache: dict[tuple[int, int], bool] = {}
 
     rewritten = 0
@@ -555,7 +549,9 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
     ):
         p = _check_cuda_bindings(rt.cudaGraphMemcpyNodeGetParams(node))
-        if p.kind not in d2d_kinds or int(p.srcArray) != 0 or int(p.dstArray) != 0:
+        # Do not filter on p.kind: CUDA lowers copies between local device
+        # pointers to two compute kernels even when recorded as H2D or D2H.
+        if int(p.srcArray) != 0 or int(p.dstArray) != 0:
             continue
         if int(p.extent.height) != 1 or int(p.extent.depth) != 1:
             continue
@@ -581,7 +577,6 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         device = _query_ptr_attr(raw_ptr_fn, ord_attr, dst, ctypes.c_int)
         if device is None:
             continue
-        _ensure_dma_buf_supported(device)
         with torch.cuda.device(device):
             if not _is_local_gpu_range(dst, nbytes, device, page_size, seg_cache):
                 continue

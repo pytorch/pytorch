@@ -5218,13 +5218,29 @@ torch.cuda.synchronize()
                 ),
             )
 
-        # Opt-in and idempotency on an already-captured graph.
-        a = torch.ones(4096, dtype=torch.uint8, device="cuda")
+        # Opt-in and idempotency on an already-captured graph, plus a local
+        # device-to-device copy recorded with cudaMemcpyDeviceToHost (which CUDA
+        # still lowers to compute kernels based on pointer attributes).
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        a = torch.randint(0, 256, (4096,), dtype=torch.uint8, device="cuda")
         b = torch.zeros(4096, dtype=torch.uint8, device="cuda")
         g_plain = torch.cuda.CUDAGraph(keep_graph=True)
-        with torch.cuda.graph(g_plain):
+        s_k = torch.cuda.Stream()
+        with torch.cuda.graph(g_plain, stream=s_k):
             b.copy_(a)
-        self.assertEqual(self._memcpy_node_count(g_plain), 1)
+            _check_cuda_bindings(
+                rt.cudaMemcpyAsync(
+                    b.data_ptr(),
+                    a.data_ptr(),
+                    4096,
+                    rt.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                    s_k.cuda_stream,
+                )
+            )
+        self.assertEqual(self._memcpy_node_count(g_plain), 2)
         hook(g_plain)
         hook(g_plain)
         self.assertEqual(self._memcpy_node_count(g_plain), 0)

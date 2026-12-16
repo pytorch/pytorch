@@ -295,7 +295,11 @@ class TestMarkKernels(TestCase):
         dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         graph.register_capture_end_hook(hook)
-        with torch.cuda.graph(graph, enable_annotations=True), mark_kernels("copy"):
+        ann_cfg = {"key_by": "source"} if source_node_ids_available() else None
+        with (
+            torch.cuda.graph(graph, enable_annotations=True, annotation_config=ann_cfg),
+            mark_kernels("copy"),
+        ):
             for dst, src in zip(dsts, srcs):
                 dst.copy_(src)
 
@@ -307,8 +311,9 @@ class TestMarkKernels(TestCase):
             tools_id = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(node))
             self.assertIn(tools_id, annotations)
             self.assertEqual(annotations[tools_id], [{"name": "copy"}])
-        rec = _graph_annotations._GRAPH_ANNOTATIONS.get(graph._capture_graph_id)
-        if rec is not None:
+        if source_node_ids_available():
+            rec = _graph_annotations._GRAPH_ANNOTATIONS.get(graph._capture_graph_id)
+            self.assertIsNotNone(rec)
             self.assertEqual(rec.sourceless_nodes, set())
 
     @unittest.skipIf(
