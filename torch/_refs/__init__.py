@@ -7276,13 +7276,10 @@ def _infer_scalar_type(obj):
 # Analogous to recursive_store
 # xref: recursive_store in torch/csrc/utils/tensor_new.cpp
 def _recursive_build(
-    scalarType: torch.dtype,
-    obj: TensorOrNumberLikeType | TensorSequenceType,
-    *,
-    device: torch.device | str = "cpu",
+    scalarType: torch.dtype, obj: TensorOrNumberLikeType | TensorSequenceType
 ):
     if isinstance(obj, Tensor) and obj.numel() == 1:
-        return obj.detach().to(dtype=scalarType, device=device, copy=True).view(())
+        return obj.detach().to(dtype=scalarType, device="cpu", copy=True).view(())
     elif isinstance(obj, Tensor):
         # It is invalid to call ".tensor([...])" with a non-scalar tensor in eager mode
         # >>> torch.tensor([torch.randn(2)])
@@ -7291,19 +7288,17 @@ def _recursive_build(
         # But it is possible with a NumPy array
         # >>> torch.tensor([np.random.uniform(size=(2,))]).shape
         # torch.Size([1, 2])
-        return obj.detach().to(dtype=scalarType, device=device, copy=True)
+        return obj.detach().to(dtype=scalarType, device="cpu", copy=True)
     elif isinstance(obj, Number):
         # pyrefly: ignore [bad-argument-type]
-        return torch.scalar_tensor(obj, dtype=scalarType, device=device)
+        return torch.scalar_tensor(obj, dtype=scalarType)
 
     # seq can be a list of tensors
     seq = obj
     return (
-        torch.empty(0, device=device)
+        torch.empty(0)
         if not seq
-        else torch.stack(
-            [_recursive_build(scalarType, item, device=device) for item in seq]
-        )
+        else torch.stack([_recursive_build(scalarType, item) for item in seq])
     )
 
 
@@ -7348,18 +7343,23 @@ def _internal_new_from_data(
     if _isStorage(data):
         return NotImplemented
     else:
-        # The C++ builtin never reads leaf data when the target device is
-        # meta (a meta tensor has no storage to fill), and in particular it
-        # accepts leaves on any device, including meta itself.  Mirror that
-        # by building the shape/dtype directly on meta rather than
-        # materializing on CPU first.
-        build_device = device if torch.device(device).type == "meta" else "cpu"
+        if torch.device(device).type == "meta":
+            # Match compute_sizes in tensor_new.cpp. Meta skips recursive_store,
+            # so tensor leaves contribute neither dimensions nor scalar values.
+            sizes = []
+            seq = data
+            while isinstance(seq, (list, tuple)):
+                sizes.append(len(seq))
+                if not seq:
+                    break
+                seq = seq[0]
+            return torch.empty(sizes, dtype=inferred_scalar_type, device=device)
 
         # In the C implementation, we would directly start poking the memory
         # of a freshly allocated CPU tensor.  Here, we're going to do an
         # alternate, heinously slow implementation: turn each individual
         # scalar into a tensor, and then repeatedly cat them together
-        tensor = _recursive_build(inferred_scalar_type, data, device=build_device)
+        tensor = _recursive_build(inferred_scalar_type, data)
 
         tensor = tensor.to(device, inferred_scalar_type, non_blocking=False, copy=False)
         if pin_memory and torch.device(device).type == "cpu":

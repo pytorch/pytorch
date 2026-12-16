@@ -5316,57 +5316,36 @@ class GraphModule(torch.nn.Module):
             self.assertEqual(opt_fn(x), fn(x))
 
         def as_tensor_passthrough(x):
-            return torch.as_tensor(x, dtype=torch.float32)
+            return torch.as_tensor(x)
 
         opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_passthrough)
-        self.assertEqual(opt_fn(x), as_tensor_passthrough(x))
+        self.assertIs(opt_fn(x), x)
 
-    def test_as_tensor_sequence_of_tensors_meta_device(self):
-        # constructing onto the meta device reads no leaf data, so the C++
-        # builtin fake-propagates fine and the _refs redirect must keep up:
-        # regression test for the redirect dying with "NotImplementedType
-        # object has no attribute detach_" on the unimplemented meta
-        # construction path of torch._refs.tensor
-        x = torch.tensor(3, dtype=torch.long)
+        def as_tensor_cast(x):
+            return torch.as_tensor(x, dtype=torch.float32)
 
-        def as_tensor_meta_from_list(x):
-            return torch.as_tensor([x], dtype=torch.long, device="meta")
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_cast)
+        self.assertEqual(opt_fn(x), as_tensor_cast(x))
 
-        def tensor_meta_from_list(x):
-            return torch.tensor([x], dtype=torch.long, device="meta")
+    @parametrize("keyword", ["requires_grad", "pin_memory"])
+    def test_as_tensor_sequence_invalid_keyword(self, keyword):
+        def fn(x):
+            return torch.as_tensor([x], **{keyword: False})
 
-        for fn in (as_tensor_meta_from_list, tensor_meta_from_list):
-            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-            expected = fn(x)
-            actual = opt_fn(x)
-            self.assertEqual(expected.shape, actual.shape)
-            self.assertEqual(expected.dtype, actual.dtype)
-            self.assertEqual(expected.device, actual.device)
-            self.assertEqual(actual.device.type, "meta")
+        x = torch.tensor(3)
+        with self.assertRaisesRegex(TypeError, keyword):
+            torch.compile(fn, backend="eager")(x)
 
-        # only metadata of the constructed tensor is consumed
-        def as_tensor_meta_shape(x):
-            return x + torch.as_tensor([x], dtype=torch.long, device="meta").shape[0]
+    @parametrize("factory", [torch.tensor, torch.as_tensor])
+    def test_as_tensor_sequence_of_tensors_meta_device(self, factory):
+        def fn(x):
+            return factory([[x]], dtype=torch.long, device="meta")
 
-        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_meta_shape)
-        self.assertEqual(opt_fn(x), as_tensor_meta_shape(x))
-
-    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
-    def test_as_tensor_sequence_of_tensors_meta_device_cuda(self):
-        # the meta target accepts leaves on any device, including one
-        # different from the target itself, without materializing data
-        x = torch.tensor(7, dtype=torch.long, device="cuda")
-
-        def as_tensor_meta(x):
-            return x + torch.as_tensor([x], dtype=torch.long, device="meta").shape[0]
-
-        def tensor_meta(x):
-            return x + torch.tensor([x], dtype=torch.long, device="meta").shape[0]
-
-        for fn in (as_tensor_meta, tensor_meta):
-            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-            self.assertEqual(opt_fn(x), fn(x))
-            self.assertEqual(opt_fn(x).item(), 8)
+        x = torch.arange(2)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual.shape, fn(x).shape)
+        self.assertEqual(actual.dtype, torch.long)
+        self.assertEqual(actual.device.type, "meta")
 
     def test_partials_as_input_partials_lambda(self):
         def fn(f0, f1, x):
@@ -8483,6 +8462,33 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
 
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_as_tensor_sequence_of_tensors(self, device):
+        def fn(x):
+            return torch.as_tensor([x], dtype=torch.long, device=device)
+
+        x = torch.tensor(3, device=device)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, fn(x))
+        self.assertEqual(actual.device, x.device)
+
+    @parametrize("factory", [torch.as_tensor, torch.tensor])
+    @parametrize("value", [7, [0, 1]])
+    def test_as_tensor_sequence_meta_ndim(self, device, factory, value):
+        def fn(x):
+            return x + factory([x], device="meta").ndim
+
+        x = torch.tensor(value, device=device)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("value", [1.5, [0, 1]])
+    def test_as_tensor_sequence_invalid_long(self, device, value):
+        def fn(x):
+            return torch.as_tensor([x], dtype=torch.long, device=device)
+
+        x = torch.tensor(value, device=device)
+        with self.assertRaisesRegex(TypeError, "only integer tensors"):
+            torch.compile(fn, backend="eager")(x)
 
     def test_torch_get_device_module(self, device):
         def f():

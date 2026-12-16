@@ -2723,59 +2723,28 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 tx, torch._functorch.pyfunctorch.coerce_cinterpreter(cinterpreter)
             )
 
-        @register(torch.tensor)
+        @register(torch.tensor, torch.as_tensor)
         def handle_torch_tensor(
             self,
             tx: "InstructionTranslatorBase",
             *args: VariableTracker,
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
-            data_arg = None
-            if args:
-                data_arg = args[0]
-            elif "data" in kwargs:
-                data_arg = kwargs["data"]
-
-            # NB: OK to pass torch.tensor(tensor), this will trace fine
-            if (
-                data_arg is not None
-                and not data_arg.is_tensor()
-                and _contains_tensor_leaf(data_arg)
-            ):
-                # This is slower and less canonical, so only use it if we
-                # have to
-                return _create_internal_torch_function(
-                    torch._refs.tensor
-                ).call_function(tx, [*args], kwargs)
-            else:
+            data = args[0] if args else kwargs.get("data")
+            if data is None or data.is_tensor() or not _contains_tensor_leaf(data):
                 return None
 
-        @register(torch.as_tensor)
-        def handle_torch_as_tensor(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            # as_tensor on a Tensor input is a passthrough that traces fine.
-            # On a sequence it constructs exactly like torch.tensor, and
-            # fake-propagating the C++ builtin would read the leaf tensors'
-            # (unallocated) data, so route it through the traceable ref.
-            data_arg = None
-            if args:
-                data_arg = args[0]
-            elif "data" in kwargs:
-                data_arg = kwargs["data"]
-
-            if (
-                data_arg is not None
-                and not data_arg.is_tensor()
-                and _contains_tensor_leaf(data_arg)
-            ):
-                return _create_internal_torch_function(
-                    torch._refs.tensor
-                ).call_function(tx, [*args], kwargs)
-            return None
+            if self.value is torch.as_tensor:
+                if kwargs.keys() - {"data", "dtype", "device"}:
+                    return None
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, polyfills.as_tensor_sequence),
+                    list(args),
+                    kwargs,
+                )
+            return _create_internal_torch_function(torch._refs.tensor).call_function(
+                tx, [*args], kwargs
+            )
 
         @register(torch._C._pop_torch_function_stack)
         def handle_pop_torch_function(
