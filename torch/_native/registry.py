@@ -1,5 +1,4 @@
 import logging
-import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial, update_wrapper
@@ -37,7 +36,7 @@ _OpRuntimeInitFn = Callable[[], bool]
 def _call_eager_router(
     core: Callable[P, R], disabled: Callable[P, R], *args: P.args, **kwargs: P.kwargs
 ) -> R:
-    if "torch._dynamo" not in sys.modules and _get_eval_frame_callback() is None:
+    if _get_eval_frame_callback() is None:
         return core(*args, **kwargs)
     return disabled(*args, **kwargs)
 
