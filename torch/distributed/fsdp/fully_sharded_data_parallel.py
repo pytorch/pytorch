@@ -151,6 +151,14 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
     always occurs on GPU. For option 2, the FSDP initialization
     happens on module's current device, which may be a CPU.
 
+    .. note::
+        FSDP assumes that each rank's current CUDA device is its
+        destination device, so call ``torch.cuda.set_device(dev_id)``
+        before constructing FSDP, even when using option 1 or 3. With one
+        process per GPU (e.g. launched by ``torchrun``), ``dev_id`` is
+        usually the local rank. Otherwise, ranks may allocate memory on
+        the wrong GPU and collectives may hang.
+
     If you're using the ``sync_module_states=True`` flag, you need to
     ensure that the module is on a GPU or use the ``device_id``
     argument to specify a CUDA device that FSDP will move the module
