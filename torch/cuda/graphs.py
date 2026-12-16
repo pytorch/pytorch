@@ -134,8 +134,10 @@ _graph_fill_kernel_lock = threading.Lock()
 _graph_memcpy_kernels_cache: dict[int, tuple[int, int, int]] = {}
 _graph_memcpy_kernels_lock = threading.Lock()
 
-# Raw driver function pointers resolved via cuGetProcAddress (avoids missing
-# CUDA 13.x attrs and DEVICE_ORDINAL bugs in cuda-bindings wrappers).
+# Workaround for cuda-bindings <= 13.4 bugs (fixed in 13.5.1):
+# drv.cuPointerGetAttribute returns 0 for DEVICE_ORDINAL on non-zero GPUs and
+# raises TypeError on MAPPING_BASE_ADDR/MAPPING_SIZE, and
+# drv.cuMemPoolGetAttribute raises TypeError on LOCATION_TYPE/LOCATION_ID.
 _driver_raw_fns_lock = threading.Lock()
 _raw_driver_attr_fns: tuple[Any, Any] | None = None
 
