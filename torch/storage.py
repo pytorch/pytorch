@@ -166,11 +166,11 @@ class _StorageBase:
         return cls._release_ipc_counter_device(*args, **kwargs)
 
     @classmethod
-    def _release_ipc_counter_device(cls, *args, **kwargs) -> Self:
+    def _release_ipc_counter_device(cls, *args, **kwargs) -> None:
         raise NotImplementedError
 
     @classmethod
-    def _release_ipc_counter_cuda(cls, *args, **kwargs) -> Self:
+    def _release_ipc_counter_cuda(cls, *args, **kwargs) -> None:
         raise NotImplementedError
 
     @classmethod
