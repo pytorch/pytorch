@@ -219,7 +219,6 @@ class TORCH_API MemoryRegion : public c10::intrusive_ptr_target {
 
 class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
  public:
-  CompletionQueue(c10::intrusive_ptr<Context> context, abi::ibv_cq* cq);
   ~CompletionQueue() override;
   CompletionQueue(const CompletionQueue&) = delete;
   CompletionQueue& operator=(const CompletionQueue&) = delete;
@@ -236,6 +235,9 @@ class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
   void removeChild();
 
  private:
+  friend class Context;
+  CompletionQueue(c10::intrusive_ptr<Context> context, abi::ibv_cq* cq);
+
   const c10::intrusive_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;
@@ -244,11 +246,6 @@ class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
 
 class TORCH_API QueuePair : public c10::intrusive_ptr_target {
  public:
-  QueuePair(
-      c10::intrusive_ptr<ProtectionDomain> pd,
-      c10::intrusive_ptr<CompletionQueue> sendCq,
-      c10::intrusive_ptr<CompletionQueue> recvCq,
-      abi::ibv_qp* qp);
   ~QueuePair() override;
   QueuePair(const QueuePair&) = delete;
   QueuePair& operator=(const QueuePair&) = delete;
@@ -305,6 +302,12 @@ class TORCH_API QueuePair : public c10::intrusive_ptr_target {
   void postRecv(uint64_t wrId, uint64_t addr, uint32_t length, uint32_t lkey);
 
  private:
+  friend class ProtectionDomain;
+  QueuePair(
+      c10::intrusive_ptr<ProtectionDomain> pd,
+      c10::intrusive_ptr<CompletionQueue> sendCq,
+      c10::intrusive_ptr<CompletionQueue> recvCq,
+      abi::ibv_qp* qp);
   abi::ibv_qp* checked();
   void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
   void postSend(abi::ibv_send_wr& wr);
