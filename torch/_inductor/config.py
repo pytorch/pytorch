@@ -697,6 +697,14 @@ autotune_cudagraph_benchmarking_iters: int = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING_ITERS", "1")
 )
 
+# Device-side sleep (us) InductorBenchmarker enqueues on CUDA between each L2 flush
+# and the start event under max_autotune(_gemm), stretched to the estimated runtime,
+# so host launch latency isn't timed as kernel time and long kernels stay under the
+# power cap. 0 disables.
+benchmark_pre_start_sleep_us: float = float(
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "100")
+)
+
 
 # Modifies the number of autotuning choices displayed, set to None for all
 def _autotune_num_choices_displayed_default() -> int | None:
@@ -872,6 +880,13 @@ max_autotune_conv_bwd_input_backends = os.environ.get(
 # benchmarks can overrate templates against vendor GEMMs under concurrent,
 # power-capped serving.
 max_autotune_extern_gemm_preference: float = 1.0
+
+# When max_autotune_extern_gemm_preference > 1.0 and the best extern and best other
+# choice are within that factor, re-benchmark both this many times (alternating,
+# keeping the min) before the preference decides. 0 disables.
+max_autotune_near_tie_rebenchmark_reps: int = int(
+    os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_NEAR_TIE_REBENCHMARK_REPS", "3")
+)
 
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance

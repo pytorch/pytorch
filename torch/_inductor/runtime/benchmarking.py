@@ -754,6 +754,12 @@ def _rocm_read_flush(buffer: torch.Tensor, passes: int) -> Callable[[], None]:
     return flush
 
 
+@functools.cache
+def _sm_clock_khz(device_index: int) -> int:
+    """Peak SM clock (kHz), so a torch.cuda._sleep in cycles is never too short."""
+    return torch.cuda.get_device_properties(device_index).clock_rate
+
+
 class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
     @cached_property
     def L2_cache_size(self: Self) -> int:
@@ -791,6 +797,24 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         if not _is_rocm_device(device_type):
             return cache_size
         return cache_size + _rocm_mall_size(torch.cuda.current_device())
+
+    def _pre_start_sleep_ms(self: Self, device_type: str, estimated_ms: float) -> float:
+        """See config.benchmark_pre_start_sleep_us; CUDA only (untested on ROCm)."""
+        sleep_us = inductor_config.benchmark_pre_start_sleep_us
+        if (
+            sleep_us <= 0
+            or not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
+            or device_type != "cuda"
+            or torch.version.hip is not None
+            or not torch.cuda.is_available()
+        ):
+            return 0.0
+        return max(sleep_us / 1000.0, estimated_ms)
+
+    def _pre_start_sleep(self: Self, sleep_ms: float) -> None:
+        if sleep_ms > 0:
+            clock_khz = _sm_clock_khz(torch.cuda.current_device())
+            torch.cuda._sleep(int(sleep_ms * clock_khz))
 
     def get_event_pairs(
         self: Self, iters: int, device_type: str | torch.device | None = None
@@ -948,6 +972,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             flush = buffer.zero_
 
         # estimate the runtime of `_callable`
+        estimation_sleep_ms = self._pre_start_sleep_ms(device_type, 0.0)
         event_pairs = self.get_event_pairs(estimation_iters, device_type=device_type)
         for start_event, end_event in event_pairs:
             # Clear gradients before timing (matches triton.testing.do_bench)
@@ -955,6 +980,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             flush()
+            self._pre_start_sleep(estimation_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
@@ -962,9 +988,17 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
         # adjust `benchmark_iters` to fit in the maximum benchmarking duration
-        if estimated_timing > 0:
+        benchmark_sleep_ms = self._pre_start_sleep_ms(device_type, estimated_timing)
+        if estimated_timing + benchmark_sleep_ms > 0:
             benchmark_iters = max(
-                min(benchmark_iters, int(max_benchmark_duration // estimated_timing)), 1
+                min(
+                    benchmark_iters,
+                    int(
+                        max_benchmark_duration
+                        // (estimated_timing + benchmark_sleep_ms)
+                    ),
+                ),
+                1,
             )
 
         # do the memory warmup
@@ -979,6 +1013,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             flush()
+            self._pre_start_sleep(benchmark_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
