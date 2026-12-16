@@ -9227,6 +9227,7 @@ class ShapeEnv:
         """
         expr = orig_expr
 
+        # TODO: split conjunctions and evaluate them separately
         # Try to quickly evaluate trivially true/false comparisons
         # using var_to_range, before calling expensive _maybe_evaluate_static.
         fast_result = self._maybe_fast_eval_comparison(expr)
