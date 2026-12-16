@@ -4263,6 +4263,46 @@ def prefer_extern_choice(
     return best_choice
 
 
+def rebenchmark_near_ties(
+    benchmark_fn: Callable[[list[ChoiceCaller]], dict[ChoiceCaller, float]],
+    timings: dict[ChoiceCaller, float],
+) -> dict[ChoiceCaller, float]:
+    """Re-benchmark ``prefer_extern_choice``'s comparison (best extern vs best
+    other) when it is within a ``V.choices.extern_choice_preference`` factor of
+    that rule's decision boundary, keeping each one's min over all its samples."""
+    reps = config.max_autotune_near_tie_rebenchmark_reps
+    pref = V.choices.extern_choice_preference(timings)
+    if reps <= 0 or not pref > 1.0:
+        return timings
+    finite = sorted(
+        (c for c, t in timings.items() if math.isfinite(t)), key=timings.__getitem__
+    )
+    extern = next((c for c in finite if isinstance(c, ExternKernelCaller)), None)
+    other = next((c for c in finite if not isinstance(c, ExternKernelCaller)), None)
+    if extern is None or other is None:
+        return timings
+    # the pick flips at extern / other == pref; below 1 the extern wins regardless
+    e, o = timings[extern], timings[other]
+    if e < o or e > o * pref * pref:
+        return timings
+    best = {extern: timings[extern], other: timings[other]}
+    for rep in range(reps):
+        pair = [extern, other] if rep % 2 == 0 else [other, extern]
+        for choice, timing in benchmark_fn(pair).items():
+            if choice in best:
+                best[choice] = min(best[choice], timing)
+    log.debug(
+        "Near tie %s %.4f / %s %.4f ms re-benchmarked to %.4f / %.4f ms",
+        extern.name,
+        timings[extern],
+        other.name,
+        timings[other],
+        best[extern],
+        best[other],
+    )
+    return {**timings, **best}
+
+
 def extern_preference_factor(
     winner: ChoiceCaller, timings: dict[ChoiceCaller, float]
 ) -> float:
@@ -5094,7 +5134,11 @@ class AlgorithmSelectorCache(PersistentCache):
         # `benchmark_fn(choices)` will execute each choice, and return a dict[choice, timing] which
         # maps each choice to its runtime, calculated by the specified benchmarker, in milliseconds
         try:
-            return benchmark_fn(choices)
+            timings = benchmark_fn(choices)
+            # collectives must benchmark the same choices on every rank
+            if is_collective:
+                return timings
+            return rebenchmark_near_ties(benchmark_fn, timings)
         finally:
             # Safety net for failures before individual BenchmarkRequest cleanup
             # can run; request-level cleanup remains the authoritative owner cleanup.
