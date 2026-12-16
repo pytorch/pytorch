@@ -485,6 +485,9 @@ class BaseListVariable(VariableTracker):
                 raise_observed_exception(
                     ValueError, tx, args=[not_found_msg.format(const_args[0])]
                 )
+            except TypeError as e:
+                # A non-integer start or stop; list, tuple and deque share the message.
+                raise_observed_exception(TypeError, tx, args=list(e.args))
         except AsPythonConstantNotImplementedError:
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
@@ -595,16 +598,11 @@ class BaseListVariable(VariableTracker):
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        from .tensor import SymNodeVariable
-
         check_positional(tx, "insert", len(args), 2, 2)
         idx, value = args
-        if isinstance(idx, SymNodeVariable):
-            const_idx = idx.evaluate_expr()
-        else:
-            const_idx = idx.as_python_constant()
+        # The Py_ssize_t clinic converter: __index__, then the ssize_t range check.
+        const_idx = pylong_as_ssize_t(tx, pynumber_index(tx, idx))
         tx.output.side_effects.mutation(self)
-        # type: ignore[arg-type]
         self.items.insert(const_idx, value)
         return ConstantVariable.create(None)
 
@@ -1853,12 +1851,15 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
             return None
         no_keywords(tx, "deque.insert", kwargs)
         check_positional(tx, "insert", len(args), 2, 2)
+        # The index converts before the maxlen check, so a bad index wins.
+        idx = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
         maxlen = self.maxlen.as_python_constant()
         if maxlen is not None and len(self.items) == maxlen:
             raise_observed_exception(
                 IndexError, tx, args=["deque already at its maximum size"]
             )
-        result = BaseListVariable.list_insert(self, tx, args, kwargs)
+        const_idx = ConstantVariable.create(idx)
+        result = BaseListVariable.list_insert(self, tx, [const_idx, args[1]], kwargs)
         self.state += 1
         return result
 
@@ -2421,12 +2422,8 @@ class ByteArrayVariable(VariableTracker):
                 return VariableTracker.build(
                     tx, self.data.index(*const_args, **const_kwargs)
                 )
-            except ValueError as e:
-                raise_observed_exception(
-                    ValueError,
-                    tx,
-                    args=list(e.args),
-                )
+            except (TypeError, ValueError) as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
         except AsPythonConstantNotImplementedError:
             # Unlike list.index, bytearray.index treats None bounds as omitted.
             bounds = list(args[1:])
