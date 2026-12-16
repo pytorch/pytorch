@@ -1,7 +1,7 @@
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/DeviceAccelerator.h>
 #include <torch/csrc/Exceptions.h>
-#include <torch/csrc/IPCTypes.h>
+#include <ATen/DeviceIPC.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 
 namespace torch::accelerator {
@@ -183,7 +183,7 @@ void initModule(PyObject* module) {
   m.def("_accelerator_ipcCollect", []() {
     const auto device_type = at::accelerator::getAccelerator(true).value();
     torch::utils::maybe_initialize_device(device_type);
-    torch::IPCCollect();
+    at::detail::IPCCollect();
   });
 
   m.def("_accelerator_getAllocatorSettings", []() {
