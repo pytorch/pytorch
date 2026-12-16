@@ -22522,6 +22522,34 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 ptrs = [out.untyped_storage().data_ptr() for out in outs]
                 self.assertEqual(len(set(ptrs)), len(ptrs))
 
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=False)
+    def test_bool_views_of_returned_base_across_graph_break(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # nonzero() graph-breaks (needs capture_dynamic_output_shape_ops off), so
+        # views returned by the first graph are inputs of the second. `narrow`
+        # keeps ._base; `expand` comes back with ._base=None. The second graph
+        # mutates `a`, and `scale * v.float()` makes `v` one of its inputs.
+        def f(x, scale):
+            base = x.clone()
+            a = base.narrow(1, 0, 1)
+            v = base.expand(2, 1, 1)
+            torch.nonzero(base)
+            a.logical_not_()
+            used = scale * v.float()
+            return base, a, v, used
+
+        def make_inputs():
+            return (
+                torch.zeros(1, 1, dtype=torch.bool, device=self.device),
+                torch.ones(2, 3, device=self.device),
+            )
+
+        expected = f(*make_inputs())
+        cnts = CompileCounterWithBackend("inductor")
+        actual = torch.compile(f, backend=cnts)(*make_inputs())
+        self.assertEqual(cnts.frame_count, 2)
+        self.assertEqual(actual, expected)
+
     def test_no_op_view_output_identity(self):
         # https://github.com/pytorch/pytorch/issues/191449
         # A no-op view returned alongside its base must stay a distinct
