@@ -132,6 +132,11 @@ class OutputAliasInfo:
     # Suppress the backward edge for an input or intermediate view created under no_grad
     # during an otherwise grad-enabled trace.
     replay_under_no_grad: bool = False
+    # A non_alias view output that eager creates with grad enabled and that doesn't
+    # require grad. The compiled forward runs under no_grad (or in a custom Function),
+    # which would forbid in-place ops on it with grad enabled, so the runtime resets
+    # its creation meta.
+    default_view_creation: bool = False
 
 
 class MutationType(Enum):
@@ -742,6 +747,9 @@ class ViewAndMutationMeta:
         # Record dynamic outputs of the Dynamo traced forward graph
         # Mark them as dynamic at the end of the runtime wrapper
         self.dynamic_outputs = any(o.dynamic_dims for o in self.output_info)
+        self.default_view_creation_output_idxs = [
+            i for i, o in enumerate(self.output_info) if o.default_view_creation
+        ]
 
         # Record the indices of dynamic outputs in the partitioned forward graph
         # Mark them as dynamic in the runtime wrapper

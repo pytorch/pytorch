@@ -777,6 +777,14 @@ from a multi-output view call"
                     and not requires_grad_for_backward
                 ),
                 view_meta_sequence=view_meta_sequence,
+                default_view_creation=(
+                    output_type == OutputType.non_alias
+                    and isinstance(o, Tensor)
+                    and o._is_view()
+                    and not requires_grad
+                    and torch._C._autograd._get_creation_meta(o)
+                    == torch._C._autograd.CreationMeta.DEFAULT
+                ),
             )
             output_info.append(out_info)
 

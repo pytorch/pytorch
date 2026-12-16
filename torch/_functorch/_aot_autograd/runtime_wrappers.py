@@ -394,6 +394,13 @@ def mark_dynamo_propagated_dynamic_indices(t: torch.Tensor, dims: set[int]) -> N
         t._dynamo_propagated_dynamic_indices = dims.copy()  # type: ignore[attr-defined]
 
 
+def reset_view_creation_meta(t: torch.Tensor) -> None:
+    if t._is_view() and torch.is_grad_enabled():
+        torch._C._autograd._set_creation_meta(
+            t, torch._C._autograd.CreationMeta.DEFAULT
+        )
+
+
 def _should_disable_saved_tensors_hooks() -> bool:
     # Compiled autograd is not supported yet, to be added in future.
     if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
@@ -713,6 +720,8 @@ class _RuntimeForwardEpilogue:
                 if o.dynamic_dims is None:
                     continue
                 mark_dynamo_propagated_dynamic_indices(t, o.dynamic_dims)
+        for i in self.runtime_metadata.default_view_creation_output_idxs:
+            reset_view_creation_meta(ret_outs[i])
         if self.runtime_metadata.grad_enabled_mutation is not None:
             torch._C._set_grad_enabled(self.runtime_metadata.grad_enabled_mutation)
         return ret_outs
@@ -988,6 +997,11 @@ def _codegen_epilogue(
                 dims_name = f"_dyn_dims_{i}"
                 buf.add_global(dims_name, o.dynamic_dims)
                 buf.emit(f"_mark_dynamic_(ret_outs[{i}], {dims_name})", indent=1)
+
+    if runtime_metadata.default_view_creation_output_idxs:
+        buf.add_global("_reset_view_creation_meta_", reset_view_creation_meta)
+        for i in runtime_metadata.default_view_creation_output_idxs:
+            buf.emit(f"_reset_view_creation_meta_(ret_outs[{i}])", indent=1)
 
     if runtime_metadata.grad_enabled_mutation is not None:
         buf.emit(
