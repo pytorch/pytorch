@@ -582,23 +582,41 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_copy_cow_preserves_base(self, device: str) -> None:
+    @parametrize("destination", ("cow", "conj", "neg"))
+    def test_copy_preserves_backing_storage(
+        self, device: str, destination: str
+    ) -> None:
         from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
+        from torch.profiler import profile, ProfilerActivity
 
-        src = torch.arange(120, device=device).to(torch.complex64)
-        src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
-        base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
-        out = base._lazy_clone()
-        self.assertTrue(torch._C._is_cow_tensor(out))
+        with torch.backends.python_native.cutedsl.disabled():
+            src = torch.arange(120, device=device).to(torch.complex64) * (1 + 2j)
+            src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
+            if destination != "cow":
+                src = torch.randn(64, 64, dtype=torch.complex64, device=device).t()
+            base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
+            expected_base = base.clone()
+            view = {
+                "cow": torch.Tensor._lazy_clone,
+                "conj": torch.Tensor.conj,
+                "neg": torch._neg_view,
+            }[destination]
+            out, expected = view(base), view(expected_base)
+            expected.copy_(src)
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
         self.assertEqual(
             _copy_cond(out, src),
             torch.cuda.get_device_capability(device)
             in _CFG.POINTWISE_OVERRIDE_CAPABILITIES,
         )
-        self.assertTrue(torch._C._is_cow_tensor(out))
-        _copy_impl(out, src)
-        self.assertEqual(out, src)
-        self.assertEqual(base, torch.full_like(base, 7))
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            self.assertIs(_copy_impl(out, src), out)
+            torch.cuda.synchronize()
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertEqual(base, expected_base, atol=0, rtol=0)
+        if destination != "cow":
+            self.assertTrue(any("Elementwise" in e.name for e in prof.events()))
 
     @onlyCUDA
     @skipIfNoCuteDSL
