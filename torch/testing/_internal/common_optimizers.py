@@ -1876,6 +1876,13 @@ optim_db: list[OptimizerInfo] = [
                 "TestOptimRenewed",
                 "test_fused_matches_forloop",
             ),
+            # XPU fused fp16 kernel differs from the CPU fused one by a few ulps
+            DecorateInfo(
+                toleranceOverride({torch.float16: tol(atol=5e-5, rtol=5e-3)}),
+                "TestOptimRenewed",
+                "test_fused_cpu_matches_device",
+                device_type="xpu",
+            ),
         ),
         skips=(
             DecorateInfo(
