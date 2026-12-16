@@ -2095,7 +2095,9 @@ avoid_32bit_indexing_guards: bool = False
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
 # size fits, instead of guarding on the sizes. Costs a second codegen of each covered
 # kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
-# only on its first launch, when a size first passes int32. The 64-bit kernel is generated
+# only on its first launch, when a size first passes int32 (with the graph instead when
+# the compile is saved into an artifact, or with triton.autotune_at_compile_time; see
+# Kernel.compile_on_first_launch). The 64-bit kernel is generated
 # with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
 # from which its autotuning configs are generated, and the other hint-based choices
 # made while generating it. Choices made before that keep the example's hints, e.g.
@@ -2111,15 +2113,9 @@ avoid_32bit_indexing_guards: bool = False
 dual_index_dtype_kernels: bool = False
 
 # With dual_index_dtype_kernels, generate the body of a kernel's int64 version from its
-# int32 version instead of generating it again from the nodes: the two versions share
-# the int32 version's loads, compute, stores, tiling and reduction strategy, and differ
-# in the index dtype of their index arithmetic and in their size_hints, autotuning
-# configs and signature, which the int64 version still takes from hints past int32.
-# Removes most of the compile time the second version costs. Past int32, the int64
-# version then runs with the choices the int32 version made from the example's sizes
-# (the tiling, for example), which are valid for every size. Kernels whose body depends
-# on the index dtype in other ways (cooperative or mix-order reductions, arg reductions,
-# scans and sorts, block pointers, TMA, triton.multi_kernel) keep a separate int64 body.
+# int32 version instead of generating it again from the nodes. This covers most kernels,
+# not all: one whose body depends on the index dtype generates its own int64 body. See
+# Note [Shared body for the int64 version] in codegen/simd.py.
 dual_index_dtype_shared_body: bool = True
 
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
