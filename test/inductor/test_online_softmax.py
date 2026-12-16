@@ -2,8 +2,7 @@
 
 import math
 import os
-import unittest
-from unittest import mock
+from unittest import mock, skipUnless
 
 import torch
 import torch._inductor.config as inductor_config
@@ -20,7 +19,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_TRITON
+from torch.testing._internal.inductor_utils import HAS_TRITON
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -31,10 +30,6 @@ SCALAR_ACCUMULATOR_CONFIG = {
     "split_reductions": False,
     "triton.scalar_accumulators": True,
 }
-requires_nvidia_cuda = unittest.skipUnless(
-    GPU_TYPE == "cuda" and torch.version.hip is None,
-    "scalar online-softmax accumulators are CUDA-only",
-)
 
 
 def _prepare_softmax(x, dim):
@@ -549,8 +544,20 @@ class TestOnlineSoftmax(TestCase):
         self.assertFalse(act[3].isnan().any())
         torch.testing.assert_close(ref[3], act[3])
 
+    def test_no_online_softmax_for_integer_input(self, device):
+        def f(x):
+            return (x - x.amax(dim=-1, keepdim=True)).exp().sum(dim=-1, keepdim=True)
 
-@requires_nvidia_cuda
+        x = torch.randint(-8, 8, (32, 2048), dtype=torch.int32, device=device)
+        act, (code,) = run_and_get_code(torch.compile(f), x)
+        self.assertNotIn("online_softmax_reduce", code)
+        self.assertEqual(act, f(x))
+
+
+@skipUnless(
+    torch.cuda.is_available() and torch.version.hip is None,
+    "scalar online-softmax accumulators are CUDA-only",
+)
 @inductor_config.patch(SCALAR_ACCUMULATOR_CONFIG)
 @instantiate_parametrized_tests
 class TestScalarAccumulators(TestCase):
@@ -578,17 +585,17 @@ class TestScalarAccumulators(TestCase):
 
     @inductor_config.patch("triton.scalar_accumulators", False)
     def test_disabled(self):
-        x = torch.randn(1024, 8192, device=GPU_TYPE)
+        x = torch.randn(1024, 8192, device="cuda")
         _, code = self.check_codegen(_prepare_softmax, x, -1, uses_scalar=False)
         self.assertIn("online_softmax_combine(", code)
 
     @parametrize("op", (torch.softmax, torch.log_softmax))
     def test_softmax_ops(self, op):
-        x = torch.randn(4, 8193, device=GPU_TYPE)
+        x = torch.randn(4, 8193, device="cuda")
         self.check_codegen(lambda t: op(t, dim=-1), x)
 
     def test_50k_reduction_bucket(self):
-        storage = torch.randn(4, 50272, dtype=torch.bfloat16, device=GPU_TYPE)
+        storage = torch.randn(4, 50272, dtype=torch.bfloat16, device="cuda")
         _, code = self.check_codegen(
             _prepare_softmax, storage[:, :50265], -1, rtol=1e-2, atol=1e-2
         )
@@ -596,11 +603,11 @@ class TestScalarAccumulators(TestCase):
 
     @parametrize("reduction_numel,uses_scalar", [(4096, False), (4097, True)])
     def test_reduction_size_threshold(self, reduction_numel, uses_scalar):
-        x = torch.randn(2, reduction_numel, device=GPU_TYPE)
+        x = torch.randn(2, reduction_numel, device="cuda")
         self.check_codegen(_prepare_softmax, x, -1, uses_scalar=uses_scalar)
 
     def test_skips_outer_reduction(self):
-        x = torch.randn(8192, 128, device=GPU_TYPE)
+        x = torch.randn(8192, 128, device="cuda")
         _, code = self.check_codegen(_prepare_softmax, x, 0, uses_scalar=False)
         self.assertIn("online_softmax_combine(", code)
 
@@ -612,7 +619,7 @@ class TestScalarAccumulators(TestCase):
                 value = value + arg
             return _prepare_softmax(value, -1)
 
-        args = [torch.randn(128, 8192, device=GPU_TYPE) for _ in range(num_inputs)]
+        args = [torch.randn(128, 8192, device="cuda") for _ in range(num_inputs)]
         self.check_codegen(f, *args, uses_scalar=uses_scalar)
 
     def test_allows_fused_gather(self):
@@ -621,8 +628,8 @@ class TestScalarAccumulators(TestCase):
             target_logit = logits.gather(-1, target[:, None])
             return (xmax + xsum.log() - target_logit).squeeze(-1)
 
-        logits = torch.randn(128, 8192, device=GPU_TYPE)
-        target = torch.randint(0, 8192, (128,), device=GPU_TYPE)
+        logits = torch.randn(128, 8192, device="cuda")
+        target = torch.randint(0, 8192, (128,), device="cuda")
         self.check_codegen(f, logits, target)
 
     @parametrize("materialized_outputs,uses_scalar", [(1, True), (2, False)])
@@ -634,28 +641,28 @@ class TestScalarAccumulators(TestCase):
                 return logits, xmax + xsum.log()
             return logits, (logits.float() - xmax - xsum.log()).to(torch.bfloat16)
 
-        x = torch.randn(128, 8192, dtype=torch.bfloat16, device=GPU_TYPE)
-        bias = torch.randn(8192, device=GPU_TYPE)
+        x = torch.randn(128, 8192, dtype=torch.bfloat16, device="cuda")
+        bias = torch.randn(8192, device="cuda")
         self.check_codegen(f, x, bias, uses_scalar=uses_scalar, rtol=1e-2, atol=1e-2)
 
     def test_dynamic_batch_uses_scalar_path(self):
         torch._dynamo.reset()
         counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
         opt_f = torch.compile(_prepare_softmax, backend=counter)
-        x = torch.randn(4, 8193, device=GPU_TYPE)
+        x = torch.randn(4, 8193, device="cuda")
         torch._dynamo.mark_dynamic(x, 0)
         act, (code,) = run_and_get_code(opt_f, x, -1)
         self.assertEqual(_prepare_softmax(x, -1), act, rtol=1e-3, atol=1e-3)
         self.assertIn(self.MARKER, code)
 
-        x = torch.randn(7, 8193, device=GPU_TYPE)
+        x = torch.randn(7, 8193, device="cuda")
         self.assertEqual(_prepare_softmax(x, -1), opt_f(x, -1), rtol=1e-3, atol=1e-3)
         self.assertEqual(counter.frame_count, 1)
 
     def test_unmasked_loop(self):
         # xnumel 1 and rnumel a multiple of the largest R0_BLOCK need no masks,
         # so the combine receives a literal True mask.
-        x = torch.randn(1, 65536, device=GPU_TYPE)
+        x = torch.randn(1, 65536, device="cuda")
         _, code = self.check_codegen(_prepare_softmax, x, -1)
         self.assertRegex(code, r"scalar_combine\(\s+\S+, \S+, \S+, True, 1,")
 
@@ -663,8 +670,8 @@ class TestScalarAccumulators(TestCase):
         def f(x, y):
             return (*_prepare_softmax(x, -1), *_prepare_softmax(y, -1))
 
-        x = torch.randn(4, 8192, device=GPU_TYPE)
-        y = torch.randn(4, 8192, device=GPU_TYPE)
+        x = torch.randn(4, 8192, device="cuda")
+        y = torch.randn(4, 8192, device="cuda")
         with inductor_config.patch(self.COMBO_KERNEL_CONFIG):
             act, codes = run_and_get_code(torch.compile(f), x, y)
 
@@ -679,7 +686,7 @@ class TestScalarAccumulators(TestCase):
             xmax, xsum = _prepare_softmax(x, -1)
             return xmax, xsum, (x - xmax).sum(dim=-1, keepdim=True)
 
-        x = torch.randn(128, 8192, device=GPU_TYPE)
+        x = torch.randn(128, 8192, device="cuda")
         _, code = self.check_codegen(f, x)
         self.assertNotIn("online_softmax_combine(", code)
         self.assertIn("tl.full([XBLOCK, 1], ", code)
@@ -688,7 +695,7 @@ class TestScalarAccumulators(TestCase):
         def f(x):
             return x.sum(-1), x.amax(-1), (x * x).amin(-1)
 
-        x = torch.randn(32, 16385, device=GPU_TYPE)
+        x = torch.randn(32, 16385, device="cuda")
         _, code = self.check_codegen(f, x, uses_scalar=False, marker=self.HINT)
         self.assertIn("tl.full([XBLOCK, R0_BLOCK]", code)
 
@@ -698,7 +705,7 @@ class TestScalarAccumulators(TestCase):
             values, indices = torch.min(x, -1)
             return xmax, xsum, x.argmax(-1), values, indices, x.sum(-1)
 
-        x = torch.randn(64, 8193, device=GPU_TYPE)
+        x = torch.randn(64, 8193, device="cuda")
         x[3, 4097] = float("nan")
         x[5].fill_(2.0)
         x[7, 8192] = x[7].amax() + 1
@@ -710,7 +717,7 @@ class TestScalarAccumulators(TestCase):
         self.assertIn("tl.full([XBLOCK, 1], ", code)
 
     def test_arg_reductions_alone_stay_vector(self):
-        x = torch.randn(64, 8193, device=GPU_TYPE)
+        x = torch.randn(64, 8193, device="cuda")
         f = lambda t: (t.argmax(-1), t.sum(-1))  # noqa: E731
         _, code = self.check_codegen(f, x, uses_scalar=False, marker=self.HINT)
         self.assertIn("tl.full([XBLOCK, R0_BLOCK]", code)
@@ -721,7 +728,7 @@ class TestScalarAccumulators(TestCase):
             y = (1 + x / 4096).double()
             return xmax, xsum, x.amax(-1), x.amin(-1), y.prod(-1)
 
-        x = torch.randn(16, 8200, device=GPU_TYPE)
+        x = torch.randn(16, 8200, device="cuda")
         _, code = self.check_codegen(f, x, marker=self.HINT)
         self.assertEqual(code.count("tl.full([XBLOCK, 1], "), 3)
 
@@ -730,7 +737,7 @@ class TestScalarAccumulators(TestCase):
             xmax, xsum = _prepare_softmax(x.float(), -1)
             return xmax, xsum, x.sum(-1, dtype=torch.uint8), x.amax(-1)
 
-        x = torch.randint(0, 256, (16, 8200), device=GPU_TYPE, dtype=torch.uint8)
+        x = torch.randint(0, 256, (16, 8200), device="cuda", dtype=torch.uint8)
         self.check_codegen(f, x, marker=self.HINT)
 
     @parametrize("dtype", [torch.int32, torch.int64, torch.bfloat16])
@@ -739,21 +746,21 @@ class TestScalarAccumulators(TestCase):
             xmax, xsum = _prepare_softmax(x.float(), -1)
             return xmax, xsum, torch.max(x, -1).values, x.argmin(-1), x.sum(-1)
 
-        x = torch.randint(-50, 50, (16, 8200), device=GPU_TYPE).to(dtype)
+        x = torch.randint(-50, 50, (16, 8200), device="cuda").to(dtype)
         if dtype.is_floating_point:
             x[2, 100] = float("nan")
         _, code = self.check_codegen(f, x, marker=self.HINT)
         self.assertIn("_block = triton_helpers.max_with_index(", code)
 
     def test_welford_stays_vector(self):
-        x = torch.randn(64, 8193, device=GPU_TYPE)
+        x = torch.randn(64, 8193, device="cuda")
         f = lambda t: (*_prepare_softmax(t, -1), *torch.var_mean(t, -1))  # noqa: E731
         self.check_codegen(f, x, uses_scalar=False, marker=self.HINT)
 
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_nan_and_inf_rows(self, dtype):
         rows, cols = 7, 8193
-        x = torch.randn(rows, cols, device=GPU_TYPE, dtype=dtype)
+        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
         x[0, 0] = float("nan")
         x[1, cols // 2] = float("nan")
         x[2, cols - 1] = float("nan")
@@ -767,7 +774,7 @@ class TestScalarAccumulators(TestCase):
         act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
         self.assertIn(self.MARKER, code)
         # Eager returns NaN for the sum of an all -inf row; inductor returns the count.
-        eager_rows = torch.tensor([0, 1, 2, 4, 5, 6], device=GPU_TYPE)
+        eager_rows = torch.tensor([0, 1, 2, 4, 5, 6], device="cuda")
         for expected, actual in zip(ref, act):
             self.assertTrue(actual[:3].isnan().all())
             self.assertEqual(expected[eager_rows], actual[eager_rows], equal_nan=True)
@@ -776,7 +783,7 @@ class TestScalarAccumulators(TestCase):
 
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
     def test_acc_with_fp64(self, dtype):
-        x = torch.randn(128, 8193, device=GPU_TYPE, dtype=dtype)
+        x = torch.randn(128, 8193, device="cuda", dtype=dtype)
         ref_fp64 = _prepare_softmax(x.to(torch.float64), -1)
         ref = _prepare_softmax(x, -1)
         act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
@@ -790,7 +797,7 @@ class TestScalarAccumulators(TestCase):
     def test_strict_signed_zero_stays_vector(self):
         # The scalar path's signed zero depends on the autotuned block size, so
         # strict mode keeps the vector path and matches a plain amax bitwise.
-        x = torch.zeros(2, 8193, device=GPU_TYPE)
+        x = torch.zeros(2, 8193, device="cuda")
         x[0, 1::2] = -0.0
         x[1, ::2] = -0.0
         ref_max = torch.compile(lambda t: t.amax(dim=-1, keepdim=True))(x)
@@ -801,7 +808,7 @@ class TestScalarAccumulators(TestCase):
 
     @parametrize("n", [33, 8193])
     def test_max_value_signed_zero_tie(self, n):
-        x = torch.zeros(2, n, device=GPU_TYPE)
+        x = torch.zeros(2, n, device="cuda")
         x[:, 0] = -0.0
         f = lambda t: (*_prepare_softmax(t, -1), *torch.max(t, -1))  # noqa: E731
         _, _, values, indices = torch.compile(f)(x)
@@ -814,8 +821,8 @@ class TestScalarAccumulators(TestCase):
             return (x * y).softmax(dim=-1)
 
         M, N, K = 32, 8, 8193
-        x = torch.randn(M, N, K, device=GPU_TYPE)
-        y = torch.randn(N, M, K, device=GPU_TYPE).permute(1, 0, 2)
+        x = torch.randn(M, N, K, device="cuda")
+        y = torch.randn(N, M, K, device="cuda").permute(1, 0, 2)
         _, code = self.check_codegen(f, x, y)
         self.assertIn("YBLOCK", code)
 
@@ -831,23 +838,9 @@ class TestOnlineSoftmaxCPU(TestCase):
         self.assertEqual(code.count("for(int64_t"), 4)
 
 
-class TestOnlineSoftmaxDevice(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    def test_no_online_softmax_for_integer_input(self, device):
-        def f(x):
-            return (x - x.amax(dim=-1, keepdim=True)).exp().sum(dim=-1, keepdim=True)
-
-        x = torch.randint(-8, 8, (32, 2048), dtype=torch.int32, device=device)
-        act, (code,) = run_and_get_code(torch.compile(f), x)
-        self.assertNotIn("online_softmax_reduce", code)
-        self.assertEqual(act, f(x))
-
-
 instantiate_device_type_tests(
     TestOnlineSoftmax, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(TestOnlineSoftmaxDevice, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
