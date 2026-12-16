@@ -10,7 +10,7 @@ from torch._prims_common import elementwise_dtypes, ELEMENTWISE_TYPE_PROMOTION_K
 from torch._refs import is_complex as _is_complex
 from torch.types import Number
 from torch.utils._python_dispatch import TorchDispatchMode
-from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
+from torch.utils._pytree import tree_flatten, tree_map, tree_map_only, tree_unflatten
 
 from .._core import ComplexTensor, InterleavedComplexTensor
 
@@ -92,16 +92,18 @@ def promote_tensors(
     prom_dt = PROMOTE_TYPES.get(out_dt, out_dt)
 
     def promote(t: Tensor | ComplexTensor | Number) -> Tensor | ComplexTensor:
-        if isinstance(t, Tensor):
-            return t.to(prom_dt)
-        if not prom_dt.is_complex:
+        if not prom_dt.is_complex or (isinstance(t, Tensor) and t.dtype.is_complex):
+            if isinstance(t, Tensor):
+                return t.to(prom_dt)
             return torch.asarray(t, dtype=prom_dt)
-        # Avoid complex constants, which would need complex kernels to materialize.
+        # Avoid complex copies of real operands, which would need complex kernels.
         real_dt = complex_to_real_dtype(prom_dt)
         re, im = split_complex_arg(t)
-        return ComplexTensor(
-            torch.asarray(re, dtype=real_dt), torch.asarray(im, dtype=real_dt)
+        re, im = (
+            x.to(real_dt) if isinstance(x, Tensor) else torch.asarray(x, dtype=real_dt)
+            for x in (re, im)
         )
+        return ComplexTensor(re, im)
 
     return out_dt, tuple(promote(t) for t in tensors)
 
@@ -381,6 +383,11 @@ def _inductor_impl(op: OpOverload) -> Callable[..., Any]:
             )
         outs = [kwargs[name] for name in out_names]
         args, kwargs = tree_map(_as_interleaved, (args, kwargs))
+        # Inductor IR drops conj/neg bits, but some kernels (e.g. `linalg_solve_triangular`)
+        # choose their output strides based on them.
+        args, kwargs = tree_map_only(
+            Tensor, lambda t: torch.resolve_neg(torch.resolve_conj(t)), (args, kwargs)
+        )
         # `__torch_dispatch__` runs with the Conjugate/Negative fallbacks excluded, but
         # native kernels may create conj/neg views internally and rely on them.
         with (
