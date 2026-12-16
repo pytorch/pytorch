@@ -61,6 +61,7 @@ from torchgen.model import (
     gets_generated_inplace_meta_kernel,
     is_cuda_dispatch_key,
     is_generic_dispatch_key,
+    is_mps_dispatch_key,
     is_ufunc_dispatch_key,
     is_xpu_dispatch_key,
     Location,
@@ -218,8 +219,10 @@ def parse_native_yaml_struct(
             dispatch_key=k,
             use_out_as_primary=True,
             external=False,
-            # Only cuda-like devices in tree require device guards
-            device_guard=is_cuda_dispatch_key(k) or is_xpu_dispatch_key(k),
+            # Only cuda-like devices and MPS in tree require device guards
+            device_guard=is_cuda_dispatch_key(k)
+            or is_xpu_dispatch_key(k)
+            or is_mps_dispatch_key(k),
             index=v,
         )
     return ParsedYaml(rs, indices)
