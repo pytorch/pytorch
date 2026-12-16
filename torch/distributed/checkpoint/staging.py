@@ -110,19 +110,23 @@ class StagingOptions:
     Attributes:
         use_pinned_memory (bool): Enable pinned memory allocation for faster
             CPU-GPU transfers. Requires an accelerator with pinned memory
-            support, and CUDA when combined with use_shared_memory. Default: True
+            support, and CUDA when combined with use_shared_memory. Outside
+            CUDA, staging buffers come from the accelerator's caching host
+            allocator, which rounds sizes up to a power of two and keeps them
+            pinned after close() until torch.accelerator.empty_host_cache().
+            Default: True
         use_shared_memory (bool): Enable shared memory for multi-process
             scenarios. Useful when multiple processes need access to the
             same staged data. Default: True
         use_async_staging (bool): Enable asynchronous staging using a
             background thread pool. Allows overlapping computation with
-            staging operations. Requires CUDA. Default: True
+            staging operations. Default: True
         use_non_blocking_copy (bool): Use non-blocking device memory
             copies with stream synchronization. Improves performance by
             allowing CPU work to continue during GPU transfers. Default: True
 
     Note:
-        CUDA-dependent features will raise exception if CUDA is not available.
+        use_non_blocking_copy raises an exception if no accelerator is available.
     """
 
     use_pinned_memory: bool = True

@@ -1005,6 +1005,11 @@ class TestDefaultStager(TestCase):
             storage_ptr = staged_tensor.data_ptr()
 
 
+instantiate_device_type_tests(
+    TestDefaultStager, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
+
+
 class TestDTensorStateDictStager(DTensorTestBase):
     @with_comms
     @requires_accelerator_dist_backend()
@@ -1615,11 +1620,6 @@ class TestReplicationStager(DTensorContinuousTestBase):
 
             # Clean up
             stager.close()
-
-
-instantiate_device_type_tests(
-    TestDefaultStager, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
 
 
 if __name__ == "__main__":
