@@ -9,6 +9,7 @@
 //
 #pragma once
 
+#include <ATen/TunableOpExecution.h>
 #include <ATen/cuda/tunable/Tunable.h>
 #include <ATen/cuda/tunable/StreamTimer.h>
 #include <ATen/cuda/Sleep.h>
@@ -52,15 +53,24 @@ class TunableOp {
       ResultEntry result = ResultEntry::Null();
       TuningContext* ctx = getTuningContext();
 
+      // TUNABLE_LOG evaluates its arguments before checking the level, so the
+      // failure log below reuses these rather than recomputing them. Empty
+      // while TunableOp is disabled: there is no resolved solution to name.
+      std::string op_sig;
+      std::string concrete_sig;
+
       // Callers already gate on this; skipping the resolve here avoids
       // params->Signature() and manager init for any caller that does not.
       if (!ctx->IsTunableOpEnabled()) {
         result = ResultEntry::Default();
       }
+      else if (at::IsManagedTunableOp()) {
+        result = LookupServingTunableOpResult(Signature(), params->Signature());
+      }
       else {
         auto& mgr = ctx->GetTuningResultsManager();
-        const auto op_sig = Signature();
-        const auto concrete_sig = params->Signature();
+        op_sig = Signature();
+        concrete_sig = params->Signature();
         const bool has_dynamic_dim = params->dynamic_dims_mask.any();
 
         result = mgr.Lookup(op_sig, concrete_sig);
@@ -92,21 +102,8 @@ class TunableOp {
             }
           }
         }
-        else {
-          if (!concrete_hit) {
-            // Record before the wildcard lookup, not after it. A wildcard is
-            // an approximation -- the kernel was tuned for a different
-            // concrete shape and is merely reused here -- so offline tuning
-            // still needs to see this shape even when a wildcard serves it.
-            if (ctx->IsRecordUntunedEnabled()) {
-              mgr.RecordUntuned(
-                  ctx->GetUntunedFile(), op_sig, concrete_sig,
-                  params->BLASSignature());
-            }
-            if (ctx->IsWildcardFallbackEnabled()) {
-              result = mgr.LookupWildcardFallback(op_sig, concrete_sig);
-            }
-          }
+        else if (!concrete_hit) {
+          result = ResolveWithoutExactHit(mgr, params, op_sig, concrete_sig);
         }
       }
 
@@ -128,7 +125,17 @@ class TunableOp {
         op = GetOp(result.GetKey());
       }
       TORCH_CHECK(op != nullptr);
-      return op->Call(params);
+      const auto status = op->Call(params);
+      if (status != OK && !op_sig.empty()) {
+        // No retry on Default: every caller already treats a non-OK status as
+        // "use my own non-tunable path", so retrying here would duplicate the
+        // fallback and hide which candidate failed. Level 2 like the other
+        // per-call messages above -- a solution that keeps failing would
+        // otherwise log on every GEMM at verbosity 1.
+        TUNABLE_LOG2("solution ", result, " failed for ", op_sig, "(",
+            concrete_sig, "), returning non-OK for caller fallback");
+      }
+      return status;
     }
 
     virtual std::string Signature() {
@@ -185,6 +192,144 @@ class TunableOp {
       return false;
     }
 #endif
+
+    // A donor is only usable if this process can run it: FindFastestAmong
+    // TORCH_CHECKs the op. cuBLASLt builds candidates on demand, and even on
+    // ROCm a file can name one this build never registered (hipBLASLt is
+    // skipped for complex, and by HIPBLASLT_ENABLED=0). Unusable is a miss.
+    bool DonorIsUsable(
+        const ResultEntry& donor,
+        [[maybe_unused]] const ParamsT* params) {
+#ifndef USE_ROCM
+      if (!RegisterOpForResult(donor, params)) {
+        return false;
+      }
+#endif
+      return GetOp(donor.GetKey()) != nullptr;
+    }
+
+    // Every miss with tuning off, which for a reuse pass is every shape it has
+    // no exact entry for. Borrowing is a guess, so check it rather than trust
+    // it: the same comparison tuning makes, restricted to the donor. Default is
+    // candidate 0 for every GEMM, so the borrow only wins on merit.
+    ResultEntry ResolveWithoutExactHit(
+        TuningResultsManager& mgr,
+        const ParamsT* params,
+        const std::string& op_sig,
+        const std::string& concrete_sig) {
+      TuningContext* ctx = getTuningContext();
+
+      auto borrowed = ResultEntry::Null();
+      if (ctx->IsNearestMatchEnabled()) {
+        borrowed = mgr.LookupNearest(op_sig, concrete_sig);
+        if (borrowed != ResultEntry::Null() && !DonorIsUsable(borrowed, params)) {
+          borrowed = ResultEntry::Null();
+        }
+        // No usable nearest donor: try the wildcard as a second donor, or
+        // the worker measures Default while runtime runs the wildcard and
+        // autotune ranks a kernel that never runs. Validated like any borrow;
+        // Default wildcards skipped, as profiling the fallback twice is moot.
+        if (borrowed == ResultEntry::Null() && ctx->IsWildcardFallbackEnabled()) {
+          auto wildcard = mgr.LookupWildcardFallback(op_sig, concrete_sig);
+          if (wildcard != ResultEntry::Null() &&
+              wildcard != ResultEntry::Default() &&
+              DonorIsUsable(wildcard, params)) {
+            borrowed = wildcard;
+          }
+        }
+      }
+      const bool will_validate = (borrowed != ResultEntry::Null());
+
+      // Only a validated donor persists this shape, leaving offline tuning
+      // nothing to find. Report unless a persisted verdict is coming; every
+      // path that then fails to record one re-reports instead, so the shape
+      // cannot drop out of both files. After the lookup: it needs that.
+      if (ctx->IsRecordUntunedEnabled() &&
+          !(will_validate && ctx->IsRecordBorrowedEnabled())) {
+        mgr.RecordUntuned(
+            ctx->GetUntunedFile(), op_sig, concrete_sig,
+            params->BLASSignature());
+      }
+
+      if (will_validate) {
+        // The report above was suppressed on the promise that RecordBorrowed
+        // would cover this shape. Every exit from here that does not record
+        // has to make good on it, or the shape reaches neither file.
+        auto report_untuned = [&] {
+          if (ctx->IsRecordUntunedEnabled()) {
+            mgr.RecordUntuned(
+                ctx->GetUntunedFile(), op_sig, concrete_sig,
+                params->BLASSignature());
+          }
+        };
+        // Tuning under stream capture is forbidden (see the tuning path
+        // above): FindFastestAmong allocates, memcpys and synchronizes events,
+        // any of which invalidates the capture. Returns Default unvalidated,
+        // the same answer every other exit that measures nothing gives.
+        bool can_validate = true;
+#ifndef USE_ROCM
+        can_validate =
+            c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+            c10::cuda::CaptureStatus::None;
+#endif
+        if (!can_validate) {
+          report_untuned();
+          return ResultEntry::Default();
+        }
+        try {
+          auto result = FindFastestAmong(
+              params, {ResultEntry::Default().GetKey(), borrowed.GetKey()});
+          // Always persisted: IsNearestMatchEnabled() is false unless
+          // recording is on. Default too -- the shape becomes an exact hit, so
+          // neither the search nor this comparison is repeated. Final: tuning
+          // it properly means tuning from a file without these entries.
+          mgr.RecordBorrowed(op_sig, concrete_sig, result);
+          return result;
+        }
+        catch (const c10::AcceleratorError&) {
+          // Not a failed validation but an unusable device: tunableop.py
+          // relies on this reaching Python so the worker is torn down.
+          // Reported first: nothing is recorded on the way out.
+          report_untuned();
+          throw;
+        }
+        catch (const c10::OutOfMemoryError&) {
+          // FindFastestAmong frees its copies only on the normal path, so
+          // swallowing a repeatable OOM leaks again on every later dispatch
+          // of this signature. Fail the job; the caller then times inline.
+          report_untuned();
+          throw;
+        }
+        catch (const c10::Error& e) {
+          // FindFastestAmong TORCH_CHECKs the calls it makes and allocates
+          // copies, so it can throw. Nothing was measured, so the promise
+          // above -- that RecordBorrowed would cover this shape -- does not
+          // hold, and without this the shape reaches neither file and offline
+          // tuning can never find it. Report it untuned and return Default,
+          // the same answer the capture branch and the tail give: while the
+          // pass is on, a donor that was not measured is never served.
+          TUNABLE_LOG2(
+              "borrow validation failed for ", op_sig, '(', concrete_sig,
+              "), recording untuned: ", e.what());
+          report_untuned();
+          return ResultEntry::Default();
+        }
+      }
+      // Nearest match takes precedence: once it is on, a miss with no usable
+      // donor of either kind (nearest or wildcard) is a miss rather than a
+      // reason to return an unvalidated wildcard hint. One rule for every
+      // exit that measures no donor -- no usable donor, stream capture, a
+      // failed validation. Runtime runs with nearest match off and does
+      // take the wildcard below; that is the difference between the pass and
+      // runtime, not a split between these branches.
+      if (ctx->IsNearestMatchEnabled()) {
+        return ResultEntry::Default();
+      }
+      if (ctx->IsWildcardFallbackEnabled()) {
+        return mgr.LookupWildcardFallback(op_sig, concrete_sig);
+      }
+      return ResultEntry::Null();
+    }
 
   private:
     static void WarmUp(Callable<ParamsT> *op, const std::vector<ParamsT*> &param, size_t num_iter, size_t &offset) {
@@ -266,11 +411,19 @@ class TunableOp {
 
   protected:
     virtual ResultEntry FindFastest(const ParamsT* params) {
+      return FindFastestAmong(params, CandidateNames(params));
+    }
+
+    // Benchmark an explicit candidate set. Restricting it is how a single borrowed
+    // solution is checked against the default without re-enumerating every solution
+    // the backend offers.
+    ResultEntry FindFastestAmong(
+        const ParamsT* params,
+        const std::vector<std::string>& candidate_names) {
       TuningContext* ctx = getTuningContext();
       auto op_sig = Signature();
       auto params_sig = params->Signature();
       auto blas_sig = params->BLASSignature();
-      auto candidate_names = CandidateNames(params);
       TUNABLE_LOG2("finding fastest for ", op_sig, '(', params_sig, ')', " out of ", candidate_names.size(), " candidates");
       auto min_duration_ms = std::numeric_limits<double>::infinity();
       std::string id_name = "Default";
