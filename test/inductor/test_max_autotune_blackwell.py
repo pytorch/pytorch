@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import dataclasses
 import re
@@ -1383,6 +1384,19 @@ class TestBlackwellTMALoadFusion(TestCase):
 
         return mock.patch("torch._C._dynamo.guards._empty_strided_cuda", empty_strided)
 
+    @staticmethod
+    def _with_kernel_harnesses(code: str) -> str:
+        """The wrapper code plus each kernel module source holding its moved
+        benchmark harness (``get_args``/``call``)."""
+        from torch._inductor.codecache import get_path
+
+        keys = re.search(r"kernel_modules=(\[.*?\])", code)
+        sources = [code]
+        for key in ast.literal_eval(keys.group(1)) if keys else ():
+            with open(get_path(key, "py")[2]) as f:
+                sources.append(f.read())
+        return "\n".join(sources)
+
     def _run_reduction(
         self,
         fn,
@@ -1537,7 +1551,6 @@ class TestBlackwellTMALoadFusion(TestCase):
             "cpp_wrapper",
             "fp32",
             "wide_n",
-            "column",
         ),
     )
     def test_blackwell_mm_row_reduction_epilogue_not_fused(self, case: str):
@@ -1545,11 +1558,10 @@ class TestBlackwellTMALoadFusion(TestCase):
         kernel benchmarks slower or isn't benchmarked, for arg reductions,
         configs that can't host it (EPILOGUE_SUBTILE > 1, data partitioning,
         2CTA), dynamic shapes, cpp_wrapper, fp32 outputs,
-        tiles narrower than N, and column reductions."""
+        and tiles narrower than N."""
         fn = {
             "max_values": lambda a, b: (a @ b).float().max(-1).values,
             "argmax": lambda a, b: (a @ b).argmax(-1),
-            "column": lambda a, b: (a @ b).float().sum(0),
         }.get(case, self.ROW_OPS["sum"])
         # With N == 8, BLOCK_N is clamped to 16, so one of two subtiles spans N.
         M, K, N = 1024, 512, {"wide_n": 256, "subtile": 8}.get(case, 128)
@@ -1602,17 +1614,311 @@ class TestBlackwellTMALoadFusion(TestCase):
             any(k.startswith(("triton_per", "triton_red")) for k in kernels), kernels
         )
 
+    COL_OPS = {
+        "sum": lambda a, b: (a @ b).float().sum(0),
+        # Unmasked out-of-range rows would each add 1.
+        "plus1": lambda a, b: ((a @ b).float() + 1).sum(0),
+        "amax": lambda a, b: ((a @ b) - 100).amax(0),
+        "amin": lambda a, b: ((a @ b) + 100).amin(0),
+        "mean": lambda a, b: (a @ b).float().mean(0),
+        "center": lambda a, b: (c := (a @ b).float()) - c.sum(0),
+        "sum_bf16": lambda a, b: (a @ b).sum(0),
+        "sum_and_out": lambda a, b: ((c := a @ b), c.float().sum(0)),
+        "relu_sum": lambda a, b: (a @ b).float().relu().sum(0, keepdim=True),
+    }
+
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    def test_blackwell_mm_reduction_epilogue_transposed_read(self):
-        """A square output read transposed by a pointwise node must not fuse,
-        since epilogue loads take the tile element at the store position."""
+    @parametrize("op", tuple(COL_OPS))
+    @parametrize("M", (1000, 1001, 4096))
+    @parametrize("split", (False, True))
+    def test_blackwell_mm_col_reduction_epilogue_fusion(
+        self, op: str, M: int, split: bool
+    ):
+        kernels, _ = self._run_reduction(
+            self.COL_OPS[op],
+            M,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "split_reductions": split},
+        )
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+        # Nodes reading the finished column results stay unfused.
+        self.assertEqual(len(kernels), 2 if op in ("mean", "center") else 1, kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_col_reduction_epilogue_partials_skip_rows_past_m(self):
+        """A 2-CTA phantom last row tile must not store its column partial into
+        the next partial's region."""
+        _, code = self._run_reduction(
+            self.COL_OPS["sum"],
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True},
+        )
+        stores = [
+            line
+            for line in code.splitlines()
+            if "tl.store(" in line and "pointer_type(tl.float32)" in line
+        ]
+        self.assertTrue(stores, code)
+        self.assertTrue(all("< 1000)" in line for line in stores), stores)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("dim", (0, 1))
+    @parametrize("writer", ("transpose", "row_blocks", "in_row"))
+    def test_blackwell_mm_reduction_epilogue_permuted_writer(
+        self, writer: str, dim: int
+    ):
+        """A reduction of an epilogue result stored permuted stays unfused; an
+        M == N transpose looks in place to normalized dependencies."""
+        M, N = (128, 128) if writer == "transpose" else (256, 128)
+        d = torch.randint(-1, 2, (M, N), device=GPU_TYPE).float()
+        w = torch.randint(-2, 3, (M, N), device=GPU_TYPE).float()
+        permute = {
+            "transpose": lambda q: q.t().contiguous(),
+            "row_blocks": lambda q: q.view(M // 8, 8, N).permute(1, 0, 2).reshape(M, N),
+            "in_row": lambda q: q.view(M, N // 8, 8).permute(0, 2, 1).reshape(M, N),
+        }[writer]
 
         def fn(a, b):
-            return (p := (a @ b).t().contiguous()), p.float().sum(1)
+            p = permute((a @ b).float() + d)
+            return p, (p * w).sum(dim)
 
+        kernels, _ = self._run_reduction(
+            fn,
+            M,
+            128,
+            N,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "split_reductions": False},
+        )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_col_reduction_epilogue_split_without_mix_order(self):
+        """A split column reduction fuses whole even with mix-order reduction off."""
+        kernels, _ = self._run_reduction(
+            self.COL_OPS["sum"],
+            4096,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                "triton.mix_order_reduction": False,
+                "split_reductions": True,
+            },
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_col_reduction_epilogue_with_pointwise(self):
+        """A pointwise node reading the output in place fuses next to a column
+        reduction."""
+
+        def fn(a, b):
+            c = a @ b
+            return c.relu(), c.float().sum(0)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            1024,
+            128,
+            256,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True},
+        )
+        self.assertEqual(len(kernels), 1, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_col_reduction_epilogue_transposed_pointwise(self):
+        """A pointwise node reading the output transposed doesn't fuse next to
+        a column reduction, whose pass transposes the stored tile."""
+
+        def fn(a, b):
+            c = a @ b
+            return c.t().contiguous(), c.float().sum(0)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            256,
+            128,
+            256,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True},
+        )
+        self.assertGreater(len(kernels), 1, kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("split", (False, True))
+    @parametrize("case", ("transposed", "cat"))
+    def test_blackwell_mm_col_reduction_epilogue_output_layout(
+        self, case: str, split: bool
+    ):
+        """A column reduction whose output is transposed in memory or is a cat
+        region must not fuse: its row-major partials would land out of place."""
+        fn = {
+            "transposed": lambda a, b: (
+                (a @ b).float().view(-1, 20, 10).transpose(1, 2).sum(0) + 1
+            ),
+            "cat": lambda a, b: torch.cat(
+                [(a @ b).float().view(-1, 10, 20).sum(0), b[:10, :20].float()], dim=1
+            ),
+        }[case]
+        self._run_reduction(
+            fn,
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{
+                "triton.template_reduction_epilogue": True,
+                "split_reductions": split,
+                # Otherwise the reduction's loops may be reordered to its
+                # output's memory order, which hides the layout.
+                "loop_ordering_after_fusion": False,
+            },
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize(
+        "case", ("disabled", "argmax", "fp64", "dynamic", "subtile", "data_partition")
+    )
+    def test_blackwell_mm_col_reduction_epilogue_not_fused(self, case: str):
+        """The column reduction stays unfused with the flag off, for arg reductions,
+        lossy fp32 partials, dynamic shapes, or configs that can't host it."""
+        fn = {
+            "argmax": lambda a, b: (a @ b).float().argmax(0),
+            "fp64": lambda a, b: (a @ b).double().sum(0),
+        }.get(case, self.COL_OPS["sum"])
+        if case == "data_partition" and not _use_template_autows():
+            self.skipTest("needs template autoWS")
+        test_config = BlackwellGPUGemmConfig(
+            128, 128, 64, 3, 8, epilogue_subtile=2 if case == "subtile" else 1
+        )
+        with torch._dynamo.config.patch(assume_static_by_default=case != "dynamic"):
+            kernels, _ = self._run_reduction(
+                fn,
+                1024,
+                128,
+                256,
+                test_config,
+                autows=(2, False) if case == "data_partition" else (1, False),
+                **{"triton.template_reduction_epilogue": case != "disabled"},
+            )
+        self.assertTrue(
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_row_and_col_reduction_epilogue(self):
+        """Only the column reduction fuses; mixing row and column reductions
+        in one epilogue is not supported."""
+
+        def fn(a, b):
+            c = (a @ b).float()
+            return c.sum(0), c.sum(1)
+
+        kernels, _ = self._run_reduction(
+            fn,
+            1024,
+            128,
+            256,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True},
+        )
+        self.assertEqual(len(kernels), 2, kernels)
+        self.assertTrue(kernels[0].startswith("triton_tem_fused"), kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_reduction_epilogue_benchmark_times_finish(self):
+        """The benchmark harness also runs the wrapper's finish of column partials."""
+        _, code = self._run_reduction(
+            self.COL_OPS["sum"],
+            1024,
+            128,
+            128,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "benchmark_kernel": True},
+        )
+        finish = re.findall(
+            r"\.run\(\*args, stream=\w+\)\n\s+args\[\d+\]\[\d+:\d+\]"
+            r"\.view\(torch\.float32\)\.view\(\d+, 128\)\.sum\(dim=0\)",
+            self._with_kernel_harnesses(code),
+        )
+        self.assertEqual(len(finish), 1, code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    def test_blackwell_mm_reduction_epilogue_benchmark_casts_finish(self):
+        """For bf16, the benchmark's finish also pays for the output-dtype cast."""
+        _, code = self._run_reduction(
+            self.COL_OPS["sum_bf16"],
+            1024,
+            128,
+            128,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True, "benchmark_kernel": True},
+        )
+        finish = re.findall(
+            r"\.run\(\*args, stream=\w+\)\n\s+args\[\d+\]\[\d+:\d+\]"
+            r"\.view\(torch\.float32\)\.view\(\d+, 128\)\.sum\(dim=0\)"
+            r"\.to\(torch\.bfloat16\)",
+            self._with_kernel_harnesses(code),
+        )
+        self.assertEqual(len(finish), 1, code)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("op", ("row", "col"))
+    def test_blackwell_mm_reduction_epilogue_transposed_read(self, op: str):
+        """A square output read transposed by a pointwise node must not fuse,
+        since epilogue loads take the tile element at the store position."""
+        fn = {
+            "row": lambda a, b: ((p := (a @ b).t().contiguous()), p.float().sum(1)),
+            "col": lambda a, b: ((c := a @ b).t().contiguous(), c.float().sum(0)),
+        }[op]
         kernels, _ = self._run_reduction(
             fn,
             256,
