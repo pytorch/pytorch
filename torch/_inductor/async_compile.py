@@ -38,6 +38,7 @@ from torch._inductor.codecache import (
     CUDACodeCache,
     HalideCodeCache,
     LambdaFuture,
+    PyCodeCache,
     ROCmCodeCache,
     StaticAutotunerFuture,
     torch_key,
@@ -52,6 +53,7 @@ from torch._inductor.compile_worker.tracked_process_pool import (
     TrackedProcessPoolExecutor,
 )
 from torch._inductor.compile_worker.utils import _async_compile_initializer
+from torch._inductor.runtime.benchmark_file_cache import ASSERTION_FALLBACKS
 from torch._inductor.runtime.compile_tasks import (
     _set_triton_libdevice_path,
     _set_triton_ptxas_path,
@@ -160,6 +162,19 @@ def _add_triton_kernel_info(kernel_name: str, info: dict[str, Any]):
         _triton_kernel_metrics[kernel_name] = info
 
 
+def _load_assertion_fallback_kernel(
+    kernel_name: str, source_code: str
+) -> CachingAutotuner:
+    key, path = PyCodeCache.write(source_code)
+    # The normal module memo can also supply a benchmark outside this policy.
+    module = PyCodeCache.load_by_key_path(
+        key, path, module_key_suffix=ASSERTION_FALLBACKS
+    )
+    kernel = getattr(module, kernel_name)
+    kernel.enable_assertion_fallback_cache()
+    return kernel
+
+
 def _emit_triton_kernel_compile_metric(
     kernel: CachingAutotuner,
     kernel_name: str,
@@ -261,17 +276,18 @@ class CompiledTritonKernels:
     _cache: dict[str, CodeCacheFuture] = {}
 
     @staticmethod
-    def key(kernel_src: str):
+    def key(kernel_src: str, *, extra: bytes = b"") -> str:
         """
         Generates a cache key given a triton kernel's full source code.
         This source includes the inductor meta, compilation metadata, the kernel itself, etc.
-        `kernel_src` should be the exact string passed to async_compile.triton()'s first argument.
+        `kernel_src` is the source passed to AsyncCompile.triton(). `extra` distinguishes
+        policies that can compile different candidates for the same source.
         """
         # Hashes the kernel source with torch_key into a single hash key
-        return code_hash(kernel_src, extra=torch_key())
+        return code_hash(kernel_src, extra=torch_key() + extra)
 
     @staticmethod
-    def save(kernel_src: str, future: CodeCacheFuture):
+    def save(kernel_src: str, future: CodeCacheFuture, *, extra: bytes = b""):
         """
         Saves a compiled triton kernel to the cache.
         TODO: We store a LambdaFuture as that's the callable returned by async_compile.triton,
@@ -280,12 +296,12 @@ class CompiledTritonKernels:
         TODO: Source code here is not just the kernel's source code, but also includes the inductor preamble, etc.
         so it could be less strict.
         """
-        key = CompiledTritonKernels.key(kernel_src)
+        key = CompiledTritonKernels.key(kernel_src, extra=extra)
         CompiledTritonKernels._cache[key] = future
 
     @staticmethod
-    def get(kernel_src: str) -> CodeCacheFuture | None:
-        key = CompiledTritonKernels.key(kernel_src)
+    def get(kernel_src: str, *, extra: bytes = b"") -> CodeCacheFuture | None:
+        key = CompiledTritonKernels.key(kernel_src, extra=extra)
         return CompiledTritonKernels._cache.get(key, None)
 
     @staticmethod
@@ -293,8 +309,8 @@ class CompiledTritonKernels:
         CompiledTritonKernels._cache = {}
 
     @staticmethod
-    def remove_future(kernel_src: str) -> None:
-        key = CompiledTritonKernels.key(kernel_src)
+    def remove_future(kernel_src: str, *, extra: bytes = b"") -> None:
+        key = CompiledTritonKernels.key(kernel_src, extra=extra)
 
         # Delete the LambdaFuture if there is one
         if key in CompiledTritonKernels._cache:
@@ -527,6 +543,7 @@ class AsyncCompile:
         source_code: str,
         device_str: str = "cuda",
         optional: bool = False,
+        assertion_fallback: bool = False,
     ):
         """
         Async_compile.triton is more complicated than the other backends because
@@ -551,8 +568,14 @@ class AsyncCompile:
 
         An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
         """
-        load_kernel = functools.partial(
-            _load_triton_kernel_from_source, kernel_name, source_code
+        loader = (
+            _load_assertion_fallback_kernel
+            if assertion_fallback
+            else _load_triton_kernel_from_source
+        )
+        load_kernel = functools.partial(loader, kernel_name, source_code)
+        cache_kwargs = (
+            {"extra": ASSERTION_FALLBACKS.encode()} if assertion_fallback else {}
         )
 
         def reload_kernel_in_parent():
@@ -606,7 +629,7 @@ class AsyncCompile:
         compile_id = torch._guards.CompileContext.current_compile_id()
         is_backward = getattr(V.graph, "is_backward", False)
 
-        source_key = CompiledTritonKernels.key(source_code)
+        source_key = CompiledTritonKernels.key(source_code, **cache_kwargs)
         if (kernel := load_triton_kernel(source_key)) is not None:
             counters["inductor"]["async_compile_cache_hit"] += 1
             kernel.set_compile_info(compile_id, is_backward)
@@ -614,12 +637,14 @@ class AsyncCompile:
             record_triton_kernel(source_key, kernel)
             return kernel
 
-        if (future := CompiledTritonKernels.get(source_code)) is not None:
+        if (
+            future := CompiledTritonKernels.get(source_code, **cache_kwargs)
+        ) is not None:
             counters["inductor"]["async_compile_cache_hit"] += 1
             # Set reload_kernel_from_src properly based on source_code
             if isinstance(future, StaticAutotunerFuture):
                 # Remove the future now that we've cache hit
-                CompiledTritonKernels.remove_future(source_code)
+                CompiledTritonKernels.remove_future(source_code, **cache_kwargs)
                 future.reload_kernel_from_src = reload_kernel_in_parent
                 if optional:
                     # The FX graph cache bundles dropped kernels too; loading one here lets its failure be returned.
@@ -747,7 +772,7 @@ class AsyncCompile:
                 # Now that we've compiled, we should clear the future
                 # so it can't be used again
                 kernel.set_compile_info(compile_id, is_backward)
-                CompiledTritonKernels.remove_future(source_code)
+                CompiledTritonKernels.remove_future(source_code, **cache_kwargs)
 
                 # Only restore after unpickle in process mode
                 # Thread mode doesn't pickle, so kernel is already in correct state
@@ -758,7 +783,7 @@ class AsyncCompile:
                     kernel.precompile(
                         warm_cache_only=False,
                         reload_kernel=reload_kernel_in_parent,
-                        static_triton_bundle_key=CompiledTritonKernels.key(source_code),
+                        static_triton_bundle_key=source_key,
                     )
                 except optional_errors as e:
                     return e.with_traceback(None)
@@ -768,7 +793,7 @@ class AsyncCompile:
 
             # A multi-kernel and wait() can resolve the same future; precompile each kernel once.
             future = LambdaFuture(functools.cache(get_result), future=task)
-            CompiledTritonKernels.save(source_code, future)
+            CompiledTritonKernels.save(source_code, future, **cache_kwargs)
             return future
         else:
             with dynamo_timed(
@@ -787,7 +812,7 @@ class AsyncCompile:
                     kernel.set_compile_info(compile_id, is_backward)
                     kernel.precompile(
                         warm_cache_only=False,
-                        static_triton_bundle_key=CompiledTritonKernels.key(source_code),
+                        static_triton_bundle_key=source_key,
                     )
                     record_triton_kernel(source_key, kernel)
                     elapsed_us = (time_ns() - start_ns) // 1000
