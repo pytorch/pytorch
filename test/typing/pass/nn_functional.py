@@ -12,7 +12,7 @@ assert_type(F.normalize(x, dim=(0, 1)), Tensor)
 assert_type(F.normalize(x, dim=[-2, -1]), Tensor)
 
 
-def check_nvfp4_quantization(input: Tensor, plane_scale: Tensor) -> None:
+def check_nvfp4_quantization(input: Tensor, outer_scale: Tensor) -> None:
     assert_type(
         F.quantize_tensor(
             input,
@@ -21,7 +21,7 @@ def check_nvfp4_quantization(input: Tensor, plane_scale: Tensor) -> None:
             qdata_dtype=torch.float4_e2m1fn_x2,
             scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
             swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-            precalculated_scale=[plane_scale],
+            precalculated_scale=[outer_scale],
         ),
         tuple[Tensor, Tensor],
     )
@@ -33,7 +33,7 @@ def check_nvfp4_quantization(input: Tensor, plane_scale: Tensor) -> None:
             qdata_dtype=torch.float4_e2m1fn_x2,
             scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
             swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-            precalculated_scale=([plane_scale], [plane_scale]),
+            precalculated_scale=([outer_scale], [outer_scale]),
         ),
         tuple[Tensor, Tensor, Tensor, Tensor],
     )
@@ -45,7 +45,7 @@ def check_nvfp4_quantization(input: Tensor, plane_scale: Tensor) -> None:
             qdata_dtype=torch.float4_e2m1fn_x2,
             scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
             swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
-            precalculated_scale=[plane_scale],
+            precalculated_scale=[outer_scale],
         ),
         tuple[Tensor, Tensor, Tensor, Tensor],
     )
