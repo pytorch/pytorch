@@ -194,17 +194,24 @@ def caching_allocator_disabled():
 def set_per_process_memory_fraction(fraction, device: "Device" = None) -> None:
     r"""Set memory fraction for a process.
 
-    The fraction is used to limit an caching allocator to allocated memory on a CUDA device.
-    The allowed value equals the total visible memory multiplied fraction.
-    If trying to allocate more than the allowed value in a process, will raise an out of
-    memory error in allocator.
+    The fraction is used to limit the memory the caching allocator can allocate on a
+    CUDA device. The allowed value equals the total visible memory multiplied by the
+    fraction. If the process tries to allocate more than the allowed value, the
+    allocator raises an out of memory error.
 
     Args:
         fraction(float): Range: 0~1. Allowed memory equals total_memory * fraction.
         device (torch.device or int, optional): selected device. If it is
             ``None`` the default CUDA device is used.
+
     .. note::
         In general, the total available free memory is less than the total capacity.
+
+    .. note::
+        Only memory allocated by the caching allocator counts toward the limit.
+        Memory used outside of it, such as the CUDA context, is not counted, so the
+        device memory used by the process (as shown by ``nvidia-smi``) can be higher
+        than the limit.
     """
     _lazy_init()
     if device is None:
