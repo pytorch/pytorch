@@ -300,6 +300,8 @@ class NcclApi {
       ncclComm_t comm,
       void* handle) = 0;
 
+  // A coalescing window holds a data call (point-to-point, collective, signal)
+  // only if CoalescingNcclApi (CoalescingNCCL.cpp) overrides it.
   // Point-to-point operations
   //
   // The peer must post the matching recv/send with the same count and

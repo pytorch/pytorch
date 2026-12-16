@@ -250,7 +250,7 @@ void ProcessGroupNCCL::init(at::Device device) {
       "ProcessGroupNCCL already finalized");
 
   if (!nccl_api_) {
-    nccl_api_ = std::make_unique<DefaultNcclApi>();
+    nccl_api_ = makeNcclApi();
   }
 
   // If deterministic mode is enabled, disable the NVLS algorithm in NCCL
@@ -357,7 +357,7 @@ void ProcessGroupNCCL::initFromComm(
     at::Device device,
     std::shared_ptr<NcclApi> nccl_api) {
   device_ = device;
-  nccl_api_ = std::move(nccl_api);
+  nccl_api_ = wrapNcclApi(std::move(nccl_api));
   nccl_comm_ = comm;
   initNcclResources();
   init_state_ = InitializationState::INITIALIZED;
