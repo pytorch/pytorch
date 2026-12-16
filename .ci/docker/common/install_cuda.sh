@@ -73,6 +73,22 @@ function install_cublas {
   rm -rf "${tmp_dir}"
 }
 
+function install_cusparse {
+  local cusparse_version=$1
+  local archive="libcusparse-linux-${arch_path}-${cusparse_version}-archive"
+  local tmp_dir
+  tmp_dir=$(mktemp -d)
+  pushd "${tmp_dir}"
+  wget -q "https://developer.download.nvidia.com/compute/cuda/redist/libcusparse/linux-${arch_path}/${archive}.tar.xz"
+  tar --no-same-owner -xf "${archive}.tar.xz"
+  # Remove old libraries so ldconfig cannot restore links to the toolkit version.
+  rm -f /usr/local/cuda/lib64/libcusparse.so*
+  cp -a "${archive}/include/"* /usr/local/cuda/include/
+  cp -a "${archive}/lib/"* /usr/local/cuda/lib64/
+  popd
+  rm -rf "${tmp_dir}"
+}
+
 function install_nvshmem {
   cuda_major_version=$1      # e.g. "12"
   nvshmem_version=$2         # e.g. "3.3.9"
@@ -158,6 +174,7 @@ function install_129 {
 
 function install_132 {
   CUBLAS_VERSION=13.4.3.11
+  CUSPARSE_VERSION=12.8.2.51
   CUDNN_VERSION=9.29.0.40
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 13.2 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
@@ -165,6 +182,7 @@ function install_132 {
   install_cuda 13.2.2 cuda_13.2.2_595.71.05_linux
 
   install_cublas $CUBLAS_VERSION
+  install_cusparse $CUSPARSE_VERSION
 
   # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
   install_cudnn 13 $CUDNN_VERSION
