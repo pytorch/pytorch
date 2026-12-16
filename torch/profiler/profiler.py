@@ -1027,6 +1027,11 @@ class _KinetoProfile:
             nccl_version = torch.cuda.nccl.version()
             # pyrefly: ignore [bad-typed-dict-key, unsupported-operation]
             dist_info["nccl_version"] = ".".join(str(v) for v in nccl_version)
+        elif backend == "xccl":
+            from torch._C._distributed_c10d import get_xccl_version
+
+            # pyrefly: ignore [bad-typed-dict-key, unsupported-operation]
+            dist_info["xccl_version"] = get_xccl_version()
         return dist_info
 
     def _memory_profile(self) -> MemoryProfile:
