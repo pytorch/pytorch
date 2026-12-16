@@ -23,6 +23,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.logging_utils import kwargs_to_settings, log_settings
+from torch.utils._ordered_set import OrderedSet
 
 
 device_type = (
@@ -340,7 +341,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("Dynamo unrolled", reasons[0])
-        self.assertIn("captured its 2-item layout", reasons[0])
+        self.assertIn("captured its positional layout", reasons[0])
         self.assertIn("Changing the length forces a recompile", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
@@ -360,7 +361,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(reasons), 1)
         self.assertIn("For list/tuple tensor indexing", reasons[0])
         self.assertIn("part of the result shape", reasons[0])
-        self.assertIn("2-item layout", reasons[0])
+        self.assertIn("positional layout", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_list_partial_use_recompile_hint(self):
@@ -380,7 +381,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("full-layout guard may be overconservative", reasons[0])
-        self.assertIn("2-item layout", reasons[0])
+        self.assertIn("positional layout", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_alias_recompile_hint(self):
@@ -465,14 +466,16 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("len(d) != 2", reasons[0])
-        self.assertTrue(
-            any(
-                guard.recompile_hint is not None
-                and "full mapping layout" in guard.recompile_hint
-                and "unrelated attributes" in guard.recompile_hint
-                for guard in exported_guards
-            )
-        )
+        matching_hints = [
+            guard.recompile_hint
+            for guard in exported_guards
+            if guard.recompile_hint is not None
+            and "full mapping layout" in guard.recompile_hint
+            and "unrelated attributes" in guard.recompile_hint
+        ]
+        self.assertEqual(len(matching_hints), 1)
+        self.assertIn("with its key set", matching_hints[0])
+        self.assertNotIn("with 2 keys", matching_hints[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_namedtuple_type_recompile_hint(self):
@@ -492,7 +495,9 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("exact namedtuple type/layout", reasons[0])
-        self.assertIn("2 fields", reasons[0])
+        self.assertIn("type/layout. Passing a different", reasons[0])
+        self.assertIn("different namedtuple class", reasons[0])
+        self.assertNotIn("with 2 fields", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_namedtuple_length_recompile_hint(self):
@@ -511,7 +516,9 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("exact namedtuple type/layout", reasons[0])
-        self.assertIn("2 fields", reasons[0])
+        self.assertIn("type/layout. Passing a different", reasons[0])
+        self.assertIn("different-length sequence", reasons[0])
+        self.assertNotIn("with 2 fields", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_tuple_length_recompile_hint(self):
@@ -528,8 +535,30 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn("Dynamo unrolled", reasons[0])
-        self.assertIn("2-item layout", reasons[0])
+        self.assertIn("positional layout", reasons[0])
         self.assertIn("full-layout guard may be overconservative", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_user_defined_tuple_layout_recompile_hint(self):
+        reasons = []
+
+        class MyTuple(tuple):
+            __slots__ = ()
+
+        def fn(x, items):
+            return x + items[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, MyTuple((1, 2)))
+        compiled(x, MyTuple((1, 2, 99)))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("positional layout", reasons[0])
+        self.assertIn("full-layout guard may be overconservative", reasons[0])
+        self.assertNotIn("2-item layout", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_user_defined_list_layout_recompile_hint(self):
@@ -551,7 +580,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled(x, items)
 
         self.assertEqual(len(reasons), 1)
-        self.assertIn("2-item layout", reasons[0])
+        self.assertIn("positional layout", reasons[0])
         self.assertIn("full-layout guard may be overconservative", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
@@ -574,7 +603,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled(x, items)
 
         self.assertEqual(len(reasons), 1)
-        self.assertIn("2-item layout", reasons[0])
+        self.assertIn("positional layout", reasons[0])
         self.assertIn("uses only part of the deque", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
@@ -597,8 +626,54 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         compiled(x, items)
 
         self.assertEqual(len(reasons), 1)
-        self.assertIn("2-item set", reasons[0])
+        self.assertIn("as a set", reasons[0])
         self.assertIn("uses only part of the set", reasons[0])
+
+    @parametrize("set_type", [set, OrderedSet])
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_exact_set_non_literal_layout_recompile_hint(self, set_type):
+        reasons = []
+
+        class Marker:
+            pass
+
+        marker = Marker()
+
+        def fn(x, items):
+            return x + int(marker in items)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = set_type((marker, Marker()))
+        compiled(x, items)
+        items.add(Marker())
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("with its item layout", reasons[0])
+        self.assertIn("different number of items", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_special_frozenset_layout_recompile_hint(self):
+        reasons = []
+
+        def fn(x, ops):
+            if torch.add in ops:
+                return x + 1
+            return x + 2
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, frozenset([torch.add]))
+        compiled(x, frozenset([torch.mul]))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("exact contents of the frozenset", reasons[0])
+        self.assertIn("different frozenset", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_slice_range_type_recompile_hint(self):

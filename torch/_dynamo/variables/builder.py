@@ -1342,7 +1342,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} as the exact namedtuple "
-                    f"type/layout with {len(value)} fields. Passing a different "
+                    f"type/layout. Passing a different "
                     "namedtuple class or a different-length sequence forces a "
                     "recompile."
                 ),
@@ -1477,7 +1477,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo captured `{self.source.name}` with {len(value)} items. A "
+                    f"Dynamo captured `{self.source.name}` with its item layout. A "
                     "different number of items would map positions to different values."
                 ),
             )
@@ -2485,7 +2485,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo snapshotted the full mapping layout of "
-                    f"{self.source.name!r} with {len(value)} keys. Adding or removing "
+                    f"{self.source.name!r} with its key set. Adding or removing "
                     "a key changes that snapshot and forces a recompile, even when "
                     "this call only uses unrelated attributes."
                 ),
@@ -2543,7 +2543,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
                 ),
@@ -2578,7 +2578,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. For tensor indexing, this length "
+                    f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
                 ),
@@ -2614,7 +2614,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo unrolled {self.source.name!r} positionally and captured "
-                    f"its {len(value)}-item layout. Changing the length forces a "
+                    f"its positional layout. Changing the length forces a "
                     "recompile, even when the compiled code uses only part of the "
                     "deque."
                 ),
@@ -2659,8 +2659,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo snapshotted {self.source.name!r} as a {len(value)}-item "
-                    "set. Adding or removing any item changes that snapshot and "
+                    f"Dynamo snapshotted {self.source.name!r} as a set. "
+                    "Adding or removing any item changes that snapshot and "
                     "forces a recompile, even when the compiled code uses only part "
                     "of the set."
                 ),
@@ -2818,7 +2818,7 @@ class VariableBuilder:
             GuardBuilder.SEQUENCE_LENGTH,
             recompile_hint=(
                 f"Dynamo unrolled {self.source.name!r} positionally and captured its "
-                f"{len(value)}-item layout. For list/tuple tensor indexing, this "
+                f"positional layout. For list/tuple tensor indexing, this "
                 "length is part of the result shape; for other uses, the "
                 "full-layout guard may be overconservative. Changing the length "
                 "forces a recompile."
