@@ -32,8 +32,8 @@ std::vector<Tensor> _quantize_tensor_dual_cuda(
     int64_t /*scaling_algorithm*/,
     int64_t /*swizzle_type*/,
     bool /*scaling_type_use_square_block_size*/,
-    std::optional<at::TensorList> /*precalculated_scale0*/,
-    std::optional<at::TensorList> /*precalculated_scale1*/) {
+    std::optional<at::TensorList> /*precalculated_scale*/,
+    std::optional<at::TensorList> /*precalculated_scale_reverse*/) {
   TORCH_CHECK(
       false,
       "torch._quantize_tensor_dual requires an NVIDIA GPU with CUDA compute "
