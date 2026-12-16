@@ -554,10 +554,10 @@ def annotation_for(tools_id: int) -> dict[str, Any] | None:
 
 def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
     """Move what is recorded for one capture-graph node to another node of the same
-    graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` in
-    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work. Pending
-    scope ids are rewritten too, for captures that resolve after the pass. Not a public
-    API."""
+    graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` and
+    ``rewrite_d2d_memcpys`` in ``torch.cuda.graphs``) so a ``mark_kernels`` annotation
+    follows the work. Pending scope ids are rewritten too, for captures that resolve
+    after the pass. Not a public API."""
     with _REGISTRY_LOCK:
         for _annotation, tools_ids in _pending_scopes:
             for i, tools_id in enumerate(tools_ids):
@@ -571,6 +571,7 @@ def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
             graph.annotations[new_node] = graph.annotations.pop(old_node)
         if old_node in graph.py_stacks:
             graph.py_stacks[new_node] = graph.py_stacks.pop(old_node)
+        graph.sourceless_nodes.discard(old_node)
 
 
 # Node types we annotate (kernels, memcpys, memcpy batches, memsets, batch mem ops, event
