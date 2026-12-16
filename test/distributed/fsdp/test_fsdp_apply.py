@@ -52,6 +52,12 @@ class TestApply(FSDPTestContinuous):
                 return gpu_cnt
         return 2
 
+    def setUp(self) -> None:
+        # The parent setup spawns workers before method-level skips run.
+        if self.device_type == "cpu":
+            self.skipTest("FSDP apply tests require an accelerator")
+        super().setUp()
+
     @torch.no_grad()
     def _init_linear_weights(self, m):
         if type(m) is nn.Linear:
