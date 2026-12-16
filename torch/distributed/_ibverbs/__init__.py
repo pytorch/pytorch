@@ -201,14 +201,26 @@ def _primary_cuda_context(driver: Any, device_idx: int) -> Iterator[None]:
     torch.cuda.init()
     cu_dev = _check_cuda_bindings(driver.cuDeviceGet(device_idx))
     ctx = _check_cuda_bindings(driver.cuDevicePrimaryCtxRetain(cu_dev))
+    failed = False
     try:
-        _check_cuda_bindings(driver.cuCtxPushCurrent(ctx))
         try:
-            yield
-        finally:
-            driver.cuCtxPopCurrent()
+            _check_cuda_bindings(driver.cuCtxPushCurrent(ctx))
+            try:
+                yield
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                pop_res = driver.cuCtxPopCurrent()
+                if not failed:
+                    _check_cuda_bindings(pop_res)
+        except BaseException:
+            failed = True
+            raise
     finally:
-        driver.cuDevicePrimaryCtxRelease(cu_dev)
+        rel_res = driver.cuDevicePrimaryCtxRelease(cu_dev)
+        if not failed:
+            _check_cuda_bindings(rel_res)
 
 
 def _register_cuda_memory(
@@ -244,20 +256,24 @@ def _register_cuda_memory(
     base = ptr & ~(mmap.PAGESIZE - 1)
     end = -(-(ptr + length) // mmap.PAGESIZE) * mmap.PAGESIZE
     device_idx = torch.cuda._get_device_index(tensor.device)
-    with _primary_cuda_context(driver, device_idx):
-        fd = _check_cuda_bindings(
-            driver.cuMemGetHandleForAddressRange(
-                base,
-                end - base,
-                driver.CUmemRangeHandleType.CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                0,
-            ),
-            msg="cuMemGetHandleForAddressRange failed. DMA-BUF export of PyTorch"
-            " memory needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, a"
-            " VMM-backed MemPool (e.g. symm_mem.get_mempool_allocator), or a"
-            " symmetric memory allocation (symm_mem.empty)",
-        )
+    fd: int | None = None
     try:
-        return pd.reg_dmabuf_mr(ptr - base, length, ptr, int(fd), int(access))
+        with _primary_cuda_context(driver, device_idx):
+            fd = int(
+                _check_cuda_bindings(
+                    driver.cuMemGetHandleForAddressRange(
+                        base,
+                        end - base,
+                        driver.CUmemRangeHandleType.CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                        0,
+                    ),
+                    msg="cuMemGetHandleForAddressRange failed. DMA-BUF export of PyTorch"
+                    " memory needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, a"
+                    " VMM-backed MemPool (e.g. symm_mem.get_mempool_allocator), or a"
+                    " symmetric memory allocation (symm_mem.empty)",
+                )
+            )
+        return pd.reg_dmabuf_mr(ptr - base, length, ptr, fd, access=int(access))
     finally:
-        os.close(int(fd))
+        if fd is not None:
+            os.close(fd)
