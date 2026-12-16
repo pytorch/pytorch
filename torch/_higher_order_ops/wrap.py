@@ -330,6 +330,20 @@ class DynamoBypassingWrapper(HigherOrderOperator):
 dynamo_bypassing_wrapper = DynamoBypassingWrapper()
 
 
+def _should_preserve_rng_state(args) -> bool:
+    """Preserve RNG for eager recomputation, including under user and SAC modes."""
+    from torch._guards import detect_fake_mode
+
+    # Avoid tracing fork_rng through AOTAutograd. Inductor handles RNG
+    # functionalization later, whereas an eager backend runs checkpoint directly.
+    mode_key = torch._C._TorchDispatchModeKey
+    return (
+        detect_fake_mode(args) is None
+        and torch._C._get_dispatch_mode(mode_key.PROXY) is None
+        and torch._C._get_dispatch_mode(mode_key.FUNCTIONAL) is None
+    )
+
+
 class WrapActivationCheckpoint(HigherOrderOperator):
     """
     This operator is used to wrap torch.utils.checkpoint. This avoids
@@ -352,14 +366,11 @@ class WrapActivationCheckpoint(HigherOrderOperator):
         super().__init__("wrap_activation_checkpoint", cacheable=False)
 
     def __call__(self, function: GraphModule, *args: Any, **kwargs: Any) -> Any:
-        # use_reentrant is set to False because this op is going to be traced.
-        # And we ensure that AOT Autograd traces through the non reentrant
-        # version of checkpointing.
         import torch.fx.traceback as fx_traceback
         from torch.fx import Interpreter
 
         kwargs["use_reentrant"] = False
-        kwargs["preserve_rng_state"] = False
+        kwargs["preserve_rng_state"] = _should_preserve_rng_state(args)
         # Using interpreter allows preservation of metadata through torch.compile stack.
         with fx_traceback.preserve_node_meta():
             from torch.utils.checkpoint import checkpoint
@@ -387,6 +398,8 @@ class TagActivationCheckpoint(HigherOrderOperator):
     ops (by setting fixed seed for each random op, see `replace_random_passes`).
     Therefore, the duplication of nodes, by design, respects the rng states in
     the forward and recomputed forward in backward.
+    With an eager backend, checkpoint itself saves and restores RNG state
+    because the graph runs without those compiler passes.
     """
 
     def __init__(self) -> None:
@@ -452,19 +465,6 @@ def _always_prefer_recompute(ctx, op, *args, **kwargs):
     return CheckpointPolicy.PREFER_RECOMPUTE
 
 
-def _is_executing_eagerly() -> bool:
-    """
-    True if no tracing machinery (torch dispatch modes, functorch transforms) is
-    active, i.e. the ops are really being executed.
-    """
-    from torch.utils._python_dispatch import _len_torch_dispatch_stack
-
-    return (
-        _len_torch_dispatch_stack() == 0
-        and torch._C._functorch.peek_interpreter_stack() is None
-    )
-
-
 def tag_activation_checkpoint_impl(gmod, *args, **kwargs):
     import functools
 
@@ -495,19 +495,9 @@ Please make sure the checkpointed region does not contain in-place ops (e.g. tor
         fwd_ctx.ac_graph_id = unique_graph_id
         return fwd_ctx, recomp_ctx
 
-    # use_reentrant is set to False because this op is going to be traced.
-    # And we ensure that AOT Autograd traces through the non reentrant
-    # version of checkpointing.
+    # Use the non-reentrant variant so AOTAutograd can trace through it.
     kwargs["use_reentrant"] = False
-    # While tracing, preserve_rng_state is set to False because we want to prevent AOTAutograd from
-    # tracing through `torch.random.fork_rng` op (which is not supported yet under CUDA).
-    # This doesn't mean that we don't preserve RNG state. Instead, we will always preserve RNG state
-    # regardless of this flag (by doing RNG functionalization via `replace_random_passes` in Inductor
-    # instead of in AOTAutograd).
-    # When this op is executed eagerly (e.g. backend="eager"), nothing is traced and nothing
-    # functionalizes RNG later, so we have to preserve the RNG state here. This keeps the
-    # promise above that torch.compile always preserves RNG state.
-    kwargs["preserve_rng_state"] = _is_executing_eagerly()
+    kwargs["preserve_rng_state"] = _should_preserve_rng_state(args)
     kwargs["context_fn"] = context_fn_with_graph_id
     # Disable early stop to prevent _StopRecomputationError from interrupting
     # recomputation between _vmap_increment_nesting and _vmap_decrement_nesting,

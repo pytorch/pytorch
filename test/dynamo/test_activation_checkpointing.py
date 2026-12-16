@@ -4488,37 +4488,63 @@ def forward(self, x_1):
         )
 
 
-class ActivationCheckpointingEagerExecutionTests(torch._dynamo.test_case.TestCase):
-    """Checkpoint behavior when the captured graph is executed without AOTAutograd."""
-
-    def test_preserve_rng_state_with_eager_execution(self):
-        # Regression test for https://github.com/pytorch/pytorch/issues/199251:
-        # when the compiled graph is executed without AOTAutograd/Inductor
-        # (backend="eager"), nothing functionalizes RNG, so the checkpoint
-        # recompute used to draw a different dropout mask than the forward.
-        def gn(t):
-            return torch.nn.functional.dropout(t * 1.0, 0.3, training=True)
-
-        def fn(x):
-            return torch.utils.checkpoint.checkpoint(gn, x, use_reentrant=False)
-
-        for backend in ("eager", lambda gm, _: gm.forward):
-            for seed in (0, 1):
-                torch._dynamo.reset()
-                torch.manual_seed(seed)
-                # strictly positive inputs: gradient zeros must match output zeros
-                x = (torch.rand(64, 256) + 0.5).requires_grad_()
-                out = torch.compile(fn, backend=backend)(x)
-                out.sum().backward()
-                self.assertEqual(out != 0, x.grad != 0)
-
-
 instantiate_device_type_tests(
     ActivationCheckpointingNestedCompileTests,
     globals(),
     except_for="cpu",
     allow_xpu=True,
 )
+
+
+class ActivationCheckpointingEagerExecutionTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _check_dropout(self, expected_op, *, nested=False):
+        # Regression for #199251: recomputation must replay the forward mask.
+        def block(x):
+            return F.dropout(x, p=0.3)
+
+        def inner(x):
+            return checkpoint(block, x, use_reentrant=False)
+
+        def fn(x):
+            if nested:
+                return checkpoint(inner, x, use_reentrant=False)
+            return inner(x)
+
+        def run(f):
+            x = torch.ones(256, requires_grad=True)
+            torch.manual_seed(0)
+            out = f(x)
+            out.sum().backward()
+            return out, x.grad, torch.get_rng_state()
+
+        reference = run(fn)
+        counter = CompileCounterWithBackend("eager")
+        actual = run(torch.compile(fn, backend=counter, fullgraph=True))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertTrue(
+            any(node.target is expected_op for node in counter.graphs[0].graph.nodes)
+        )
+        self.assertEqual(actual, reference)
+
+    def test_preserve_rng_state(self):
+        self._check_dropout(tag_activation_checkpoint)
+
+    def test_preserve_rng_state_nested(self):
+        self._check_dropout(tag_activation_checkpoint, nested=True)
+
+    def test_preserve_rng_state_debug_mode(self):
+        from torch.utils._debug_mode import DebugMode
+
+        with DebugMode():
+            self._check_dropout(tag_activation_checkpoint)
+
+    @torch._functorch.config.patch(functionalize_rng_ops=True)
+    def test_preserve_rng_state_wrap(self):
+        from torch._higher_order_ops.wrap import wrap_activation_checkpoint
+
+        self._check_dropout(wrap_activation_checkpoint)
 
 
 if __name__ == "__main__":
