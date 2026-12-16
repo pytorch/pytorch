@@ -436,6 +436,18 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(pg.end_coalescing_count, 1)
         self.assertEqual(len(cm.works), 1)
 
+    def test_coalescing_manager_start_error(self):
+        class PG(CoalescingProcessGroup):
+            def start_coalescing(self, device):
+                raise RuntimeError("no start")
+
+        pg = PG(0, 1)
+        with self.assertRaisesRegex(RuntimeError, "no start"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                pass
+        # No op list is left behind to swallow later collectives.
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+
     def test_abort_shutdown(self) -> None:
         # verify this are noops
         pg = DummyAttrProcessGroup(0, 1)

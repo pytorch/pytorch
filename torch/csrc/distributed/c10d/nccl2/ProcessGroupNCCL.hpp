@@ -13,9 +13,12 @@
 
 #ifdef USE_C10D_NCCL
 
+#include <c10/util/FunctionRef.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -44,11 +47,13 @@
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
-#include <torch/csrc/distributed/c10d/nccl2/Batch.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
 namespace c10d::nccl2 {
+
+// An NCCL call that a coalescing window holds until it closes.
+using NcclCall = std::function<ncclResult_t()>;
 
 // Hint key names for NCCL backend configuration
 constexpr std::string_view kHintMaxEventPoolSize = "max_event_pool_size";
@@ -83,9 +88,6 @@ TORCH_API void waitForNcclChildComm(
     bool expect_child,
     std::chrono::milliseconds timeout,
     std::string_view operation);
-
-// A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
-struct CoalescedBatchResult;
 
 // Custom exception class for better error handling
 class NCCLException : public std::exception {
@@ -269,6 +271,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
+  // Discard a window whose body raised: nothing it queued is launched.
+  void cancelCoalescing() noexcept override {
+    closeCoalescing();
+  }
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -389,7 +395,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     return nccl_api_.get();
   }
   void setNcclApi(std::shared_ptr<NcclApi> api) {
-    nccl_api_ = std::move(api);
+    TORCH_CHECK(
+        !coalescing_active_,
+        "Cannot replace the NcclApi inside a coalescing window");
+    nccl_api_ = wrapNcclApi(std::move(api));
   }
   const at::Device& getDevice() const {
     return device_;
@@ -414,6 +423,65 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       ncclResult_t status,
       std::chrono::milliseconds timeout,
       std::string_view operation);
+
+  // One ncclGroupStart()/ncclGroupEnd() around an operation's calls, so the
+  // kernels are enqueued before the work records its end event: a
+  // non-blocking communicator may otherwise defer a launch past the event,
+  // and wait() then returns with stale data. (TorchComms fix D109625550.)
+  // Inside a coalescing window the calls are held, so there is no group to
+  // open; the window opens the only one when it closes. The destructor
+  // closes a group a failed call left open.
+  struct GroupGuard {
+    GroupGuard(ProcessGroupNCCL* pg, std::chrono::milliseconds timeout)
+        : pg_(pg), timeout_(timeout), open_(!pg->coalescing_active_) {
+      if (open_) {
+        NCCL_CHECK(
+            pg_->nccl_api_,
+            pg_->nccl_comm_,
+            pg_->nccl_api_->groupStart(),
+            "NCCL GroupStart failed");
+      }
+    }
+    GroupGuard(const GroupGuard&) = delete;
+    GroupGuard& operator=(const GroupGuard&) = delete;
+    GroupGuard(GroupGuard&& other) noexcept
+        : pg_(other.pg_), timeout_(other.timeout_), open_(other.open_) {
+      other.open_ = false;
+    }
+    ~GroupGuard() {
+      if (open_) {
+        NCCL_CHECK_IGNORE(
+            pg_->nccl_api_, pg_->nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+      }
+    }
+    void end() {
+      if (open_) {
+        open_ = false;
+        pg_->waitForNcclOperation(
+            pg_->nccl_api_->groupEnd(), timeout_, "NCCL GroupEnd failed");
+      }
+    }
+
+   private:
+    ProcessGroupNCCL* pg_;
+    std::chrono::milliseconds timeout_;
+    bool open_;
+  };
+  GroupGuard ncclGroup(std::chrono::milliseconds timeout) {
+    return GroupGuard(this, timeout);
+  }
+  // Communicator lifecycle calls reach NCCL at once, so they can't run
+  // while data calls on this communicator are still held.
+  // NCCL groups are thread-local, so a window closing inside another
+  // group's estimate would nest inside it and be simulated away.
+  static ProcessGroupNCCL*& estimatingGroup() {
+    static thread_local ProcessGroupNCCL* group = nullptr;
+    return group;
+  }
+  void checkNoCoalescingWindow(std::string_view what) const {
+    TORCH_CHECK(
+        !coalescing_active_, "Cannot ", what, " inside a coalescing window");
+  }
   // Tears the NCCL communicator down. This NEVER terminates the process --
   // a user-initiated abort()/shutdown() must be survivable, matching
   // ::c10d::ProcessGroupNCCL::abort(). Callers that are handling a
@@ -460,6 +528,27 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
+  // Coalescing, in CoalescingNCCL.cpp. One CoalescingBatchWork owns a
+  // window: its held NCCL calls, its inputs, its events and its one watchdog
+  // entry. An operation issued in the window gets a thin CoalescedOpWork
+  // handle that shares the batch's completion state, so nothing of the
+  // window is in NCCL while its body runs and every operation in it
+  // completes together. endCoalescedGroup() makes the calls in one native
+  // group and returns the work the window hands back, or null for an empty
+  // window. closeCoalescing() leaves the window and fails the batch.
+  static std::shared_ptr<NcclApi> wrapNcclApi(std::shared_ptr<NcclApi> api);
+  std::shared_ptr<NcclApi> makeNcclApi();
+  c10::intrusive_ptr<WorkNCCL> createCoalescedOpWork(
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      const std::vector<at::Tensor>& inputs);
+  bool queueCoalescedOpWork(const c10::intrusive_ptr<WorkNCCL>& work);
+  c10::intrusive_ptr<WorkNCCL> endCoalescedGroup();
+  void closeCoalescing() noexcept;
+  // Runs a *_coalesced operation, in a group of its own if it is standalone.
+  c10::intrusive_ptr<::c10d::Work> runCoalesced(
+      c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue);
+
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
   struct RedOpRAII {
@@ -532,10 +621,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   c10::intrusive_ptr<WorkNCCL> recvImpl(
       at::Tensor& tensor,
       int src,
-      bool async_op,
-      std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> batch_op_issue(
-      const std::vector<BatchSendRecv::P2POp>& ops,
       bool async_op,
       std::chrono::milliseconds timeout);
   MaterializedCollectiveConfig materializeConfig(
@@ -767,14 +852,24 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
-  // Active coalescing batch (port of BackendWrapper). Engaged between
-  // startCoalescing() and endCoalescing(); send()/recv() append into it.
-  std::optional<BatchSendRecv> coalescing_batch_;
-  // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
-  // returns a work covering all of them.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> coalescing_works_;
-  // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
-  std::shared_ptr<CoalescedBatchResult> coalescing_result_;
+  // A coalescing window lasts from startCoalescing() to endCoalescing(), or
+  // for one standalone *_coalesced operation. Callers serialize issuance, as
+  // for the legacy backend.
+  bool coalescing_active_ = false;
+  // A window the caller opened, as opposed to one runCoalesced() opens and
+  // closes around a single *_coalesced call.
+  bool coalescing_explicit_ = false;
+  // The CoalescingBatchWork for this window, created by its first operation.
+  c10::intrusive_ptr<WorkNCCL> coalescing_batch_;
+  // The NCCL calls of the operation being issued. Its work takes them when
+  // the operation has issued them all.
+  std::vector<NcclCall> held_nccl_calls_;
+  std::vector<NcclCall> held_cleanups_;
+  // Its tensor PREMUL_SUM factors: NCCL reads one when the kernel runs.
+  std::vector<at::Tensor> held_factors_;
+  // Set during a *_coalesced call. In a window its tensors share the one work
+  // the call returns, which this holds once the first tensor has created it.
+  std::optional<c10::intrusive_ptr<WorkNCCL>> coalesced_call_work_;
 
   // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;
