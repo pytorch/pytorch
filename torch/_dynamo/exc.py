@@ -221,6 +221,15 @@ class RequiresGradRestartAnalysis(RestartAnalysis):
     """
 
 
+class CellAliasRestartAnalysis(RestartAnalysis):
+    """Raised when a cell shared with a class built during tracing may hold
+    a value that differs between calls, or when a cell whose contents were
+    copied into such a class is stored to.
+
+    On restart, the class statement graph breaks instead of being traced.
+    """
+
+
 class UnspecializeRestartAnalysis(RestartAnalysis):
     pass
 
