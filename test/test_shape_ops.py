@@ -447,7 +447,7 @@ class TestShapeOps(TestCase):
         def test_flip_impl(input_t, dims, output_t):
             def all_t():
                 yield input_t, output_t
-                # QuantizedXPU gets no kernels, see https://github.com/pytorch/pytorch/issues/184982
+                # Quantized dtypes are deprecated (#184982); QuantizedXPU has no kernels, so skip them on XPU
                 if dtype is torch.float and self.device_type not in ("mps", "xpu"):
                     # We generate quantized versions as well
                     for qdtype in (torch.quint8, torch.qint8, torch.qint32):
