@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from .optimizer import (
+    _capturable_doc,
     _default_to_fused_or_foreach,
     _device_dtype_check_for_fused,
     _differentiable_doc,
@@ -38,6 +39,7 @@ class SGD(Optimizer):
         *,
         maximize: bool = False,
         foreach: bool | None = None,
+        capturable: bool = False,
         differentiable: bool = False,
         fused: bool | None = None,
     ) -> None:
@@ -60,6 +62,7 @@ class SGD(Optimizer):
             "nesterov": nesterov,
             "maximize": maximize,
             "foreach": foreach,
+            "capturable": capturable,
             "differentiable": differentiable,
             "fused": fused,
         }
@@ -81,6 +84,7 @@ class SGD(Optimizer):
             group.setdefault("nesterov", False)
             group.setdefault("maximize", False)
             group.setdefault("foreach", None)
+            group.setdefault("capturable", False)
             group.setdefault("differentiable", False)
             group.setdefault("fused", False)
 
@@ -142,6 +146,7 @@ class SGD(Optimizer):
                 fused=group["fused"],
                 grad_scale=getattr(self, "grad_scale", None),
                 found_inf=getattr(self, "found_inf", None),
+                capturable=group["capturable"],
             )
 
             if group["momentum"] != 0:
@@ -202,6 +207,7 @@ SGD.__doc__ = (
             when momentum is non-zero. (default: False)
         {_maximize_doc}
         {_foreach_doc}
+        {_capturable_doc}
         {_differentiable_doc}
         {_fused_doc}
     """
@@ -263,6 +269,7 @@ def sgd(
     fused: bool | None = None,
     grad_scale: Tensor | None = None,
     found_inf: Tensor | None = None,
+    capturable: bool = False,
     *,
     weight_decay: float,
     momentum: float,
@@ -315,6 +322,7 @@ def sgd(
         maximize=maximize,
         grad_scale=grad_scale,
         found_inf=found_inf,
+        capturable=capturable,
     )
 
 
@@ -335,6 +343,7 @@ def _single_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
@@ -372,7 +381,7 @@ def _single_tensor_sgd(
 
         # Nested if is necessary to bypass jitscript rules
         if isinstance(lr, Tensor):
-            if lr.requires_grad:
+            if lr.requires_grad or capturable:
                 param.addcmul_(grad, lr, value=-1)
             else:
                 # pyrefly: ignore [bad-argument-type]
@@ -395,6 +404,7 @@ def _multi_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
@@ -467,7 +477,7 @@ def _multi_tensor_sgd(
 
         if not device_has_sparse_grad:
             # handle internal item() call if lr is a tensor
-            if isinstance(lr, torch.Tensor) and torch.compiler.is_compiling():
+            if isinstance(lr, torch.Tensor) and capturable:
                 grads_x_lr = torch._foreach_mul(device_grads, -lr)
                 torch._foreach_add_(device_params, grads_x_lr)
             else:
@@ -492,6 +502,7 @@ def _fused_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,  # Needed for consistency.
 ) -> None:
     if not params:
         return
