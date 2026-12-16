@@ -29,6 +29,7 @@ from torch._dynamo.utils import ReinplaceCounters, ReInplaceTrigger
 from torch._higher_order_ops.reinplace_trigger import TRIGGER_DSLS
 from torch._higher_order_ops.triton_kernel_wrap import (
     generate_ttir,
+    kernel_side_table,
     maybe_unpack_host_tma_descriptor,
     triton_kernel_wrapper_functional,
     triton_kernel_wrapper_mutation,
@@ -69,7 +70,7 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import largeTensorTest
-from torch.testing._internal.common_utils import parametrize, skipIfWindows, skipIfXpu
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     get_func_call,
     GPU_TYPE,
@@ -1637,7 +1638,7 @@ def forward(self, x_1, output_1):
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_dict_expanded_before_sync(self):
         # A sync between any DSL's functional HOP and its getitem gets a control_deps
-        # passing through a getitem inserted before the sync instead of the dict.
+        # passing through the getitem, moved before the sync, instead of the dict.
         from torch._functorch._aot_autograd.streams import (
             wrap_all_sync_nodes_with_control_deps,
         )
@@ -1655,12 +1656,14 @@ def forward(self, x_1, output_1):
         gm = make_fx(f, tracing_mode="fake")(torch.randn(4), torch.empty(4))
         graph = gm.graph
         (hop,) = graph.find_nodes(op="call_function", target=scale_functional)
+        (orig_getitem,) = hop.users
         with graph.inserting_after(hop):
             graph.call_function(torch.ops.streams.record_event.default, (0, 0))
         wrap_all_sync_nodes_with_control_deps(gm)
 
         (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
         (getitem,) = ctrl.args[2:]
+        self.assertIs(getitem, orig_getitem)
         self.assertEqual(getitem.args, (hop, "out"))
         self.assertLess(getitem, ctrl)
 
@@ -3539,6 +3542,83 @@ def forward(self, x_1, output_1):
             kernels[0].kwargs["in_ptr1"].get_name(),
         )
 
+    @inductor_config.patch(
+        triton_kernel_default_layout_constraint="needs_fixed_stride_order",
+        force_disable_caches=True,
+    )
+    @requires_gpu
+    def test_layout_constraint_preserves_missing_triton_scalar_metadata(self):
+        @triton.jit
+        def add_with_offset(in_ptr0, in_ptr1, out_ptr, OFFSET: tl.constexpr):
+            offsets = tl.arange(0, 32)
+            a = tl.load(in_ptr0 + offsets)
+            b = tl.load(in_ptr1 + offsets)
+            tl.store(out_ptr + offsets, a + b + OFFSET)
+
+        def f(x):
+            z = (x * 2).relu()
+            out = torch.empty_like(z)
+            add_with_offset[(1,)](z, z, out, OFFSET=0)
+            return out
+
+        run_node = GraphLowering.run_node
+        written_args = lowering._written_args
+        checked = []
+
+        def lower_node(graph, node):
+            if node.target is triton_kernel_wrapper_mutation:
+                hop_kwargs = dict(node.kwargs)
+                kernel_args = dict(hop_kwargs["kwargs"])
+                constant_args_idx = hop_kwargs["constant_args_idx"]
+                constants = dict(kernel_side_table.get_constant_args(constant_args_idx))
+                # Keep OFFSET in the FX arguments so the side table cannot mask
+                # the missing scalar metadata in the mutation analysis.
+                if "OFFSET" in constants:
+                    kernel_args["OFFSET"] = constants.pop("OFFSET")
+                    hop_kwargs["kwargs"] = kernel_args
+                    constant_args_idx = kernel_side_table.add_constant_args(constants)
+                    hop_kwargs["constant_args_idx"] = constant_args_idx
+                    node.kwargs = hop_kwargs
+                self.assertEqual(kernel_args["OFFSET"], 0)
+                fake_args, fake_kwargs = node.meta["eager_input_vals"]
+                fake_kernel_args = {**fake_kwargs["kwargs"], "OFFSET": None}
+                node.meta["eager_input_vals"] = (
+                    fake_args,
+                    {
+                        **fake_kwargs,
+                        "constant_args_idx": constant_args_idx,
+                        "kwargs": fake_kernel_args,
+                    },
+                )
+            return run_node(graph, node)
+
+        def check_written(node, args, kwargs, fake_kwargs):
+            result = written_args(node, args, kwargs, fake_kwargs)
+            if node.target is triton_kernel_wrapper_mutation:
+                self.assertEqual(kwargs["kwargs"]["OFFSET"], 0)
+                self.assertIsNone(fake_kwargs["kwargs"]["OFFSET"])
+                self.assertEqual(len(result), 1)
+                self.assertIs(result[0], kwargs["kwargs"]["out_ptr"])
+                checked.append(True)
+            return result
+
+        x = torch.randn(32, device=GPU_TYPE)
+        with (
+            mock.patch.object(GraphLowering, "run_node", lower_node),
+            mock.patch.object(lowering, "_written_args", check_written),
+        ):
+            compiled_out, (graph,) = run_and_get_graph_lowering(
+                torch.compile(f, fullgraph=True), x
+            )
+        self.assertEqual(checked, [True])
+        self.assertEqual(compiled_out, f(x))
+        (kernel,) = [
+            op for op in graph.operations if isinstance(op, UserDefinedTritonKernel)
+        ]
+        self.assertEqual(
+            kernel.kwargs["in_ptr0"].get_name(), kernel.kwargs["in_ptr1"].get_name()
+        )
+
     @unittest.skipIf(not has_triton_package(), "requires triton")
     def test_config_to_dict_keeps_ctas_per_cga(self):
         import triton
@@ -4668,11 +4748,10 @@ def forward(self, x_1, output_1):
                     backend.fw_graphs[0].code.strip(),
                     """\
 def forward(self, arg0_1, arg1_1, arg2_1):
-    zeros_like = torch.ops.aten.zeros_like.default(arg1_1, pin_memory = False)
-    add_2 = arg0_1 + 256;  arg0_1 = None
-    sub_1 = add_2 - 1;  add_2 = None
-    floordiv = sub_1 // 256;  sub_1 = None
-    triton_kernel_wrapper_functional_proxy = torch.ops.higher_order.triton_kernel_wrapper_functional(kernel_idx = 0, constant_args_idx = 0, grid = [(floordiv, 1, 1)], tma_descriptor_metadata = {'in_desc_ptr0': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'in_desc_ptr1': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'out_desc_ptr': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor'))}, kwargs = {'in_desc_ptr0': arg1_1, 'in_desc_ptr1': arg2_1, 'out_desc_ptr': zeros_like}, tensors_to_clone = ['out_desc_ptr'], launch_kwargs = ('BLOCK_SIZE',));  floordiv = arg1_1 = arg2_1 = zeros_like = None
+    add = arg1_1 + 255;  arg1_1 = None
+    floordiv = add // 256;  add = None
+    zeros_like = torch.ops.aten.zeros_like.default(arg0_1, pin_memory = False)
+    triton_kernel_wrapper_functional_proxy = torch.ops.higher_order.triton_kernel_wrapper_functional(kernel_idx = 0, constant_args_idx = 0, grid = [(floordiv, 1, 1)], tma_descriptor_metadata = {'in_desc_ptr0': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'in_desc_ptr1': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'out_desc_ptr': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor'))}, kwargs = {'in_desc_ptr0': arg0_1, 'in_desc_ptr1': arg2_1, 'out_desc_ptr': zeros_like}, tensors_to_clone = ['out_desc_ptr'], launch_kwargs = ('BLOCK_SIZE',));  floordiv = arg0_1 = arg2_1 = zeros_like = None
     getitem = triton_kernel_wrapper_functional_proxy['out_desc_ptr'];  triton_kernel_wrapper_functional_proxy = None
     return (getitem,)""",
                 )
@@ -6085,10 +6164,6 @@ def forward(self, arg0_1, arg1_1):
             self.assertIn("Compile-time auto-tuning block", "\n".join(code))
 
     @requires_gpu
-    @skipIfXpu(
-        msg="`tl.inline_asm_elementwise` is not yet supported on Intel GPUs, "
-        "https://github.com/pytorch/pytorch/pull/167786"
-    )
     @inductor_config.patch({"triton.autotune_at_compile_time": True})
     @parametrize("quotes", ["single", "double"])
     @parametrize("cpp_wrapper", [False, True])
@@ -6098,6 +6173,12 @@ def forward(self, arg0_1, arg1_1):
                 kernel_inline_asm_single_quotes
                 if quotes == "single"
                 else kernel_inline_asm_double_quotes
+            )
+        elif GPU_TYPE == "xpu":
+            kernel = (
+                kernel_inline_asm_xpu_single_quotes
+                if quotes == "single"
+                else kernel_inline_asm_xpu_double_quotes
             )
         else:
             kernel = (
@@ -8521,7 +8602,6 @@ else:
         gm = make_fx(f, tracing_mode=tracing_mode)(x, x)
         self.assertEqual(gm(x, x), x + x)
 
-    @skipIfWindows(msg="AOTI/Cpp_Wrapper have not enabled on Windows")
     @requires_gpu
     @inductor_config.patch("cpp_wrapper", True)
     @inductor_config.patch("triton.autotune_at_compile_time", True)
