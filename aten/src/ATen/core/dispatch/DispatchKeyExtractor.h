@@ -9,6 +9,7 @@
 #include <c10/util/Bitset.h>
 #include <c10/util/irange.h>
 #include <cstdint>
+#include <vector>
 
 namespace c10 {
 
@@ -75,6 +76,11 @@ struct MultiDispatchKeySet : at::IterArgs<MultiDispatchKeySet> {
   void operator()(const std::optional<c10::List<at::Tensor>>& xs) {
     if (xs.has_value()) {
       (*this)(at::ITensorListRef(*xs));
+    }
+  }
+  void operator()(const std::optional<std::vector<at::Tensor>>& xs) {
+    if (xs.has_value()) {
+      (*this)(at::TensorList(*xs));
     }
   }
   // Tensor?[] translates to this case.
