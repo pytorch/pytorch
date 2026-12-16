@@ -303,49 +303,9 @@ S390X_BLOCKLIST = [
     "inductor/test_compile_subprocess",
 ]
 
-XPU_BLOCKLIST = [
-    # Not applicable to XPU, tracked by
-    # https://github.com/intel/torch-xpu-ops/issues/5205
-    "functorch/test_control_flow_cuda_initialization",
-    "inductor/test_ck_backend",
-    "inductor/test_custom_op_autotune",
-    "inductor/test_cutedsl_grouped_mm",
-    "inductor/test_cutedsl_template",
-    "inductor/test_cutlass_backend",
-    "inductor/test_cutlass_evt",
-    "inductor/test_cutlass_fallback",
-    "inductor/test_flex_gemm",
-    "inductor/test_halide",
-    "inductor/test_inductor_annotations",
-    "inductor/test_nv_universal_gemm",
-    "inductor/test_origami",
-    "inductor/test_pallas",
-    "nn/attention/test_fa4",
-    "python_native/test_quack_vendor",
-    "python_native/test_topk_cutedsl",
-    "quantization/core/test_quantized_tensor",
-    "quantization/core/test_workflow_module",
-    "quantization/core/test_workflow_ops",
-    "quantization/fx/test_numeric_suite_fx",
-    "test_cpp_extensions_mtia_backend",
-    "test_cpp_extensions_stream_and_event",
-    "test_cuda",
-    "test_cuda_compatibility",
-    "test_cuda_expandable_segments",
-    "test_cuda_graph_debug",
-    "test_cuda_graph_utils",
-    "test_cuda_nvml_based_avail",
-    "test_cuda_primary_ctx",
-    "test_cuda_sanitizer",
-    "test_functionalization_of_rng_ops",
-    "test_jiterator",
-    "test_sparse_semi_structured",
-    "test_stateless_rng",
-]
-
 # Matched by exact file name, so e.g. test_c10d_nccl does not also exclude
 # test_c10d_nccl4py.
-XPU_DISTRIBUTED_BLOCKLIST = [
+XPU_BLOCKLIST = [
     # Not applicable to XPU, tracked by
     # https://github.com/intel/torch-xpu-ops/issues/5205
     "distributed/rpc/cuda/test_tensorpipe_agent",  # no plan to support rpc
@@ -365,6 +325,42 @@ XPU_DISTRIBUTED_BLOCKLIST = [
     "distributed/test_p2p_ipc",
     "distributed/test_shmem_triton",
     "distributed/test_token_switch",
+    "functorch/test_control_flow_cuda_initialization",
+    "inductor/test_ck_backend",
+    "inductor/test_custom_op_autotune",
+    "inductor/test_cutedsl_grouped_mm",
+    "inductor/test_cutedsl_template",
+    "inductor/test_cutlass_backend",
+    "inductor/test_cutlass_evt",
+    "inductor/test_cutlass_fallback",
+    "inductor/test_flex_gemm",
+    "inductor/test_halide",
+    "inductor/test_inductor_annotations",
+    "inductor/test_nv_universal_gemm",
+    "inductor/test_origami",
+    "inductor/test_pallas",
+    "nn/attention/test_fa4",
+    "python_native/test_quack_vendor",
+    "python_native/test_topk_cutedsl",
+    "python_native/test_topk_cutedsl_eligibility",
+    "quantization/core/test_quantized_tensor",
+    "quantization/core/test_workflow_module",
+    "quantization/core/test_workflow_ops",
+    "quantization/fx/test_numeric_suite_fx",
+    "test_cpp_extensions_mtia_backend",
+    "test_cpp_extensions_stream_and_event",
+    "test_cuda",
+    "test_cuda_compatibility",
+    "test_cuda_expandable_segments",
+    "test_cuda_graph_debug",
+    "test_cuda_graph_utils",
+    "test_cuda_nvml_based_avail",
+    "test_cuda_primary_ctx",
+    "test_cuda_sanitizer",
+    "test_functionalization_of_rng_ops",
+    "test_jiterator",
+    "test_sparse_semi_structured",
+    "test_stateless_rng",
     # hangs in oneCCL subgroup init
     "distributed/fsdp/test_fsdp_hybrid_shard",
     # Failing in the XPU distributed CI, see
@@ -2242,9 +2238,8 @@ def get_selected_tests(options) -> list[str]:
             "inductor/test_torchinductor_dynamic_shapes",
         ]
     if options.xpu:
-        selected_tests = exclude_tests(XPU_BLOCKLIST, selected_tests, "on XPU")
         selected_tests = exclude_tests(
-            XPU_DISTRIBUTED_BLOCKLIST, selected_tests, "on XPU", exact_match=True
+            XPU_BLOCKLIST, selected_tests, "on XPU", exact_match=True
         )
     else:
         # Exclude all xpu specific tests otherwise
