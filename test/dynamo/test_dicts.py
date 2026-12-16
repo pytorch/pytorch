@@ -2451,10 +2451,15 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return _attr_proxy_global.value + 1  # noqa: F821
 
         counter = torch._dynamo.testing.CompileCounter()
+        reasons = []
         with patch.dict(
             local_proxy_first.__globals__, {"_attr_proxy_global": global_proxy}
         ):
-            opt_fn = torch.compile(local_proxy_first, backend=counter, fullgraph=True)
+            opt_fn = torch._dynamo.optimize(
+                counter,
+                nopython=True,
+                guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            )(local_proxy_first)
 
             self.assertEqual(opt_fn(local_proxy, torch.tensor(2.0)), torch.tensor(3.0))
             self.assertEqual(counter.frame_count, 1)
@@ -2465,6 +2470,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
             self.assertEqual(opt_fn(local_proxy, torch.tensor(5.0)), torch.tensor(0.0))
             self.assertEqual(counter.frame_count, 2)
+            self.assertTrue(
+                any(
+                    "Dynamo reused one tracked value for" in reason
+                    for reason in reasons
+                )
+            )
+            self.assertTrue(
+                any(
+                    "keep both source expressions in the same scope" in reason
+                    for reason in reasons
+                )
+            )
 
         def global_proxy_first(module, x):
             _attr_proxy_global.value = x  # noqa: F821
