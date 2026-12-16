@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 _MAX_SGE_LENGTH = (1 << 31) - 1
 _DEFAULT_MAX_RD_ATOMIC = 16
+_IBV_PORT_ACTIVE = 4
 
 
 @dataclass(frozen=True)
@@ -52,26 +53,44 @@ def _common_prefix_len(a: tuple[str, ...], b: tuple[str, ...]) -> int:
     return count
 
 
+def _is_port_active(hca: str, port: int, sysfs_root: Path) -> bool | None:
+    state_file = (
+        sysfs_root / "class" / "infiniband" / hca / "ports" / str(port) / "state"
+    )
+    try:
+        text = state_file.read_text()
+    except OSError:
+        return None
+    state = text.split(":", 1)[-1].strip().upper()
+    return None if not state else state == "ACTIVE"
+
+
 def _select_rdma_device(
     devices: Sequence[Any],
     device: torch.device | None,
     *,
+    port: int = 1,
     sysfs_root: Path = Path("/sys"),
 ) -> Any:
     if not devices:
         raise RuntimeError("ibverbs found no RDMA devices")
+    candidates = [
+        d for d in devices if _is_port_active(d.name, port, sysfs_root) is not False
+    ]
+    if not candidates:
+        raise RuntimeError(f"no RDMA device has an active port {port}")
     if device is None or device.type != "cuda":
-        return devices[0]
+        return candidates[0]
     pci_addr = _pci_address(device)
     if pci_addr is None:
-        return devices[0]
+        return candidates[0]
     gpu_link = sysfs_root / "bus" / "pci" / "devices" / pci_addr
     if not gpu_link.exists():
-        return devices[0]
+        return candidates[0]
     gpu_parts = gpu_link.resolve().parts
-    best = devices[0]
+    best = candidates[0]
     best_score = -1
-    for candidate in devices:
+    for candidate in candidates:
         nic_link = sysfs_root / "class" / "infiniband" / candidate.name / "device"
         if not nic_link.exists():
             continue
@@ -93,9 +112,15 @@ def _select_gid_index(
 ) -> int:
     gid_tbl_len = int(getattr(port_attr, "gid_tbl_len", 0))
     if gid_index is not None:
+        if isinstance(gid_index, bool) or not isinstance(gid_index, int):
+            raise ValueError(f"gid_index must be an integer, got {gid_index!r}")
         if gid_index < 0 or gid_index >= gid_tbl_len:
             raise ValueError(
                 f"gid_index {gid_index} is out of range for port {port} (table len {gid_tbl_len})"
+            )
+        if bytes(context.query_gid(port, gid_index).raw) == bytes(16):
+            raise ValueError(
+                f"gid_index {gid_index} on {hca} port {port} is an empty (all-zero) GID"
             )
         return gid_index
     selected: tuple[int, int] | None = None
@@ -137,7 +162,16 @@ def _query_capabilities(
     *,
     sysfs_root: Path = Path("/sys"),
 ) -> DeviceCapabilities:
+    if (
+        isinstance(queue_depth, bool)
+        or not isinstance(queue_depth, int)
+        or queue_depth <= 0
+    ):
+        raise ValueError("queue_depth must be a positive integer")
     port_attr = context.query_port(port)
+    state = getattr(port_attr, "state", None)
+    if state is not None and int(state) != _IBV_PORT_ACTIVE:
+        raise RuntimeError(f"RDMA port {port} on {hca} is not ACTIVE (state={state})")
     selected_gid = _select_gid_index(
         context, hca, port, port_attr, gid_index=gid_index, sysfs_root=sysfs_root
     )

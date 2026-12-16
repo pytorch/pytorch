@@ -128,7 +128,7 @@ class IBVerbsTransport(Transport):
                 and torch.cuda.is_available()
             ):
                 select_device = torch.device("cuda", torch.cuda.current_device())
-            rdma_device = _select_rdma_device(devices, select_device)
+            rdma_device = _select_rdma_device(devices, select_device, port=ib_port)
         else:
             rdma_device = next((d for d in devices if d.name == hca), None)
             if rdma_device is None:

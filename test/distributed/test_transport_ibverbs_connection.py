@@ -136,7 +136,7 @@ class _Context:
 
     def query_port(self, port: int) -> SimpleNamespace:
         return SimpleNamespace(
-            lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=self._max_msg_sz
+            lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=self._max_msg_sz, state=4
         )
 
     def query_gid(self, port: int, index: int) -> SimpleNamespace:
@@ -189,7 +189,7 @@ class _FakeIBVerbs:
         max_msg_sz: int = 1 << 30,
     ) -> None:
         self.device = _Device(
-            "mlx5_0",
+            "fake_hca0",
             self,
             max_qp_rd_atom=max_qp_rd_atom,
             max_cqe=max_cqe,
@@ -239,9 +239,11 @@ class TestIBVerbsConnection(TestCase):
 
     def test_device_and_gid_selection(self) -> None:
         devices = [SimpleNamespace(name="first"), SimpleNamespace(name="second")]
-        self.assertIs(_device._select_rdma_device(devices, None), devices[0])
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            self.assertIs(
+                _device._select_rdma_device(devices, None, sysfs_root=root), devices[0]
+            )
             gpu = root / "devices/pci0/switch0/gpu"
             near = root / "devices/pci0/switch0/nic"
             far = root / "devices/pci1/nic"
@@ -252,16 +254,34 @@ class TestIBVerbsConnection(TestCase):
             (pci / "0000:01:00.0").symlink_to(gpu)
             ib_dir = root / "class/infiniband"
             for name, target in (("far", far), ("near", near)):
-                (ib_dir / name).mkdir(parents=True)
+                (ib_dir / name / "ports/1").mkdir(parents=True)
                 (ib_dir / name / "device").symlink_to(target)
-            props = SimpleNamespace(pci_domain_id=0, pci_bus_id=1, pci_device_id=0)
-            with mock.patch("torch.cuda.get_device_properties", return_value=props):
+                (ib_dir / name / "ports/1/state").write_text("4: ACTIVE\n")
+            fake_gpu: Any = SimpleNamespace(type="cuda", index=0)
+            with mock.patch.object(
+                _device, "_pci_address", return_value="0000:01:00.0"
+            ):
                 selected = _device._select_rdma_device(
                     [SimpleNamespace(name="far"), SimpleNamespace(name="near")],
-                    torch.device("cuda:0"),
+                    fake_gpu,
                     sysfs_root=root,
                 )
-            self.assertEqual(selected.name, "near")
+                self.assertEqual(selected.name, "near")
+                # A closer port that is DOWN must be skipped in favor of an ACTIVE port.
+                (ib_dir / "near/ports/1/state").write_text("1: DOWN\n")
+                selected = _device._select_rdma_device(
+                    [SimpleNamespace(name="far"), SimpleNamespace(name="near")],
+                    fake_gpu,
+                    sysfs_root=root,
+                )
+                self.assertEqual(selected.name, "far")
+            (ib_dir / "far/ports/1/state").write_text("1: DOWN\n")
+            with self.assertRaisesRegex(RuntimeError, "active port"):
+                _device._select_rdma_device(
+                    [SimpleNamespace(name="far"), SimpleNamespace(name="near")],
+                    None,
+                    sysfs_root=root,
+                )
 
             types_dir = root / "class/infiniband/mlx5_0/ports/1/gid_attrs/types"
             types_dir.mkdir(parents=True)
@@ -288,6 +308,10 @@ class TestIBVerbsConnection(TestCase):
                 _device._select_gid_index(
                     ctx, "mlx5_0", 1, port_attr, gid_index=4, sysfs_root=root
                 )
+            with self.assertRaisesRegex(ValueError, "all-zero"):
+                _device._select_gid_index(
+                    ctx, "mlx5_0", 1, port_attr, gid_index=0, sysfs_root=root
+                )
             zero_ctx = SimpleNamespace(
                 query_gid=lambda port, idx: SimpleNamespace(raw=bytes(16))
             )
@@ -296,13 +320,27 @@ class TestIBVerbsConnection(TestCase):
                     zero_ctx, "mlx5_0", 1, port_attr, gid_index=None, sysfs_root=root
                 )
 
-        small_ib = _FakeIBVerbs(max_qp_rd_atom=4, max_cqe=32)
-        caps = _device._query_capabilities(
-            small_ib.device.open(), "mlx5_0", 1, None, 128
-        )
-        self.assertEqual(caps.max_rd_atomic, 4)
-        self.assertEqual(caps.queue_depth, 32)
-        self.assertEqual(caps.max_cqe, 32)
+            small_ib = _FakeIBVerbs(max_qp_rd_atom=4, max_cqe=32)
+            small_ctx = small_ib.device.open()
+            caps = _device._query_capabilities(
+                small_ctx, "mlx5_0", 1, None, 128, sysfs_root=root
+            )
+            self.assertEqual(caps.max_rd_atomic, 4)
+            self.assertEqual(caps.queue_depth, 32)
+            self.assertEqual(caps.max_cqe, 32)
+            with self.assertRaisesRegex(ValueError, "queue_depth"):
+                _device._query_capabilities(
+                    small_ctx, "mlx5_0", 1, None, 0, sysfs_root=root
+                )
+            down_ctx = SimpleNamespace(
+                query_port=lambda port: SimpleNamespace(
+                    lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=1 << 30, state=1
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "not ACTIVE"):
+                _device._query_capabilities(
+                    down_ctx, "mlx5_0", 1, None, 128, sysfs_root=root
+                )
 
     def test_remote_buffer_and_registration_validation(self) -> None:
         buf = IBVerbsRemoteBuffer(
