@@ -521,10 +521,9 @@ class DeterministicTest(TestCase):
         compiled_sub(a2)
         self.assertEqual(cnt_sub.frame_count, 1)
 
-    def _flex_decode_inputs(self, q_len, hkv, batch=8):
+    def _flex_decode_inputs(self, q_len, hkv, batch=8, hq=8, kernel_options=None):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-        hq = 8
         bm = create_block_mask(
             lambda b, h, q_idx, kv_idx: kv_idx >= 0,
             None,
@@ -535,7 +534,14 @@ class DeterministicTest(TestCase):
         )
 
         def fn(xq, xk, xv):
-            return flex_attention(xq, xk, xv, block_mask=bm, enable_gqa=hkv != hq)
+            return flex_attention(
+                xq,
+                xk,
+                xv,
+                block_mask=bm,
+                enable_gqa=hkv != hq,
+                kernel_options=kernel_options,
+            )
 
         q = torch.randn(batch, hq, q_len, 64, device=GPU_TYPE)
         k = torch.randn(batch, hkv, 2048, 64, device=GPU_TYPE)
@@ -594,6 +600,23 @@ class DeterministicTest(TestCase):
         self.assertEqual(used_decode, [q_len == 1] * 2)
         self.assertEqual(split_batches, [1, 1] if q_len == 1 else [])
         self.assertEqual(outs[5].view(torch.int32), outs[8][:5].view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_batch_invariant_flex_decoding_static_batch_pinned_tile(self):
+        from torch._inductor.utils import run_and_get_code
+
+        # fwd_BLOCK_M=256 suits flex_decoding (16 query heads per kv head) but not
+        # the general kernel's 128-row query blocks, so a static batch keeps
+        # main's flex_decoding route instead of failing to compile.
+        fn, args = self._flex_decode_inputs(
+            32, hkv=1, hq=16, kernel_options={"fwd_BLOCK_M": 256}
+        )
+        for t in args:
+            torch._dynamo.mark_static(t, 0)
+        with inductor_config.patch(batch_invariant=True):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
+        self.assertIn("BLOCK_M_PER_HQ", "\n".join(codes))
+        self.assertEqual(out, fn(*args), atol=1e-4, rtol=1e-4)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):

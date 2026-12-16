@@ -21,7 +21,12 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
     sym_eq,
 )
-from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
+from torch.nn.attention.flex_attention import (
+    _Backend,
+    _DEFAULT_SPARSE_BLOCK_SIZE,
+    _FRONTEND_KERNEL_OPTIONS,
+    _LARGE_SPARSE_BLOCK_SIZE,
+)
 from torch.utils._sympy.functions import CeilDiv, Max
 
 from ... import config
@@ -105,6 +110,16 @@ def _sanitize_kernel_options_for_triton(
     sanitized = dict(kernel_options)
     backend = cast(_Backend, sanitized.pop("BACKEND", "AUTO"))
     return sanitized, backend
+
+
+def _takes_default_tiles(kernel_options, sparse_q_block_size, sparse_kv_block_size):
+    """True when nothing pins this kernel's tiles: the user set no kernel options
+    and the block mask uses a default block size. Pass the options as the frontend
+    produced them, before the lowering adds its own keys."""
+    return kernel_options.keys() <= _FRONTEND_KERNEL_OPTIONS and all(
+        s in (_DEFAULT_SPARSE_BLOCK_SIZE, _LARGE_SPARSE_BLOCK_SIZE)
+        for s in (sparse_q_block_size, sparse_kv_block_size)
+    )
 
 
 def _check_out_dtype_supported(
@@ -349,6 +364,9 @@ def flex_attention(
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
     _check_out_dtype_supported(backend, out_dtype, query.get_dtype())
+    default_tiles = _takes_default_tiles(
+        kernel_options, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE
+    )
 
     # Early check for FLASH backend: reject scalar captures that cannot be
     # represented by flash-attn aux_scalars before building subgraph buffers.
@@ -428,9 +446,14 @@ def flex_attention(
     )
     # Under batch_invariant, AUTO takes flex_decoding only for single-token decode,
     # whose KV split does not depend on the batch size. Longer queries take this
-    # kernel, whose per-row work does not depend on it either.
+    # kernel, whose per-row work does not depend on it either, unless pinned options
+    # might make it reject what flex_decoding accepts: then a static batch keeps
+    # main's flex_decoding route, whose batch-dependent split doesn't guarantee
+    # batch invariance.
     single_token = _batch_invariant_single_token(query.get_size()[-2])
-    auto_decode = can_use_decode and (single_token or not config.batch_invariant)
+    auto_decode = can_use_decode and (
+        single_token or not config.batch_invariant or not default_tiles
+    )
     use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and auto_decode)
 
     if backend == "TRITON_DECODE" and not can_use_decode:

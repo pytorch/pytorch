@@ -2165,6 +2165,20 @@ def _create_empty_block_mask(query: Tensor, key: Tensor) -> BlockMask:
     )
 
 
+# The keys _apply_kernel_options always sets; any other key came from the user.
+_FRONTEND_KERNEL_OPTIONS = frozenset(
+    (
+        "BACKEND",
+        "PRESCALE_QK",
+        "ROWS_GUARANTEED_SAFE",
+        "BLOCKS_ARE_CONTIGUOUS",
+        "WRITE_DQ",
+        "OUTPUT_LOGSUMEXP",
+        "OUTPUT_MAX",
+    )
+)
+
+
 def _apply_kernel_options(
     query: Tensor,
     key: Tensor,

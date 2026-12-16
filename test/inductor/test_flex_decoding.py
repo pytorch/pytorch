@@ -2552,6 +2552,45 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             self._check_equal(golden_outs, ref_outs, paged_out, fudge_factor, "Out")
 
 
+class TestBatchInvariantDecodeRouting(common_utils.TestCase):
+    def test_takes_default_tiles(self):
+        from torch._inductor.kernel.flex.flex_attention import (
+            _sanitize_kernel_options_for_triton,
+            _takes_default_tiles,
+        )
+        from torch.nn.attention.flex_attention import (
+            _apply_kernel_options,
+            _DEFAULT_SPARSE_BLOCK_SIZE,
+            _LARGE_SPARSE_BLOCK_SIZE,
+            AuxRequest,
+        )
+
+        # The lowering checks the options right after sanitizing them, so build
+        # them the same way. Meta tensors take the GPU branches of the frontend.
+        q = torch.empty(1, 1, 16, 16, device="meta")
+
+        def options(user, return_lse=False, return_aux=None):
+            opts = _apply_kernel_options(q, q, q, return_lse, user, return_aux)
+            return _sanitize_kernel_options_for_triton(opts)[0]
+
+        for grad in (False, True):
+            with torch.set_grad_enabled(grad):
+                for kwargs in (
+                    {},
+                    {"return_lse": True},
+                    {"return_aux": AuxRequest(lse=True)},
+                    {"return_aux": AuxRequest(max_scores=True)},
+                ):
+                    for size in (_DEFAULT_SPARSE_BLOCK_SIZE, _LARGE_SPARSE_BLOCK_SIZE):
+                        opts = options(None, **kwargs)
+                        self.assertTrue(_takes_default_tiles(opts, size, size))
+        self.assertTrue(_takes_default_tiles(options({"PRESCALE_QK": True}), 128, 128))
+        for pinned in ("fwd_BLOCK_M", "BLOCK_N", "num_warps", "SPLIT_KV", "UNKNOWN"):
+            self.assertFalse(_takes_default_tiles(options({pinned: 64}), 128, 128))
+        self.assertFalse(_takes_default_tiles(options(None), 48, 128))
+        self.assertFalse(_takes_default_tiles(options(None), 128, 64))
+
+
 class TestFlexDecodingIndices(common_utils.TestCase):
     @unittest.skipIf(not TEST_ON_CUDA, "requires CUDA")
     def test_block_m_batch_and_kv_head_indices_match_eager(self):
