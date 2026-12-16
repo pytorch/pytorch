@@ -11240,6 +11240,35 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             rtol=1.3e-06,
         )
 
+    def test_grid_sampler_2d_dtype_mismatch_raises(self):
+        # Regression test for #209703: torch.compile silently accepted
+        # mixed-dtype grid_sample (e.g. float64 input + float32 grid) because
+        # @pw_cast_for_opmath promoted grid before the dtype check.  Eager CPU
+        # raises RuntimeError; compiled should match.
+        import torch.nn.functional as F
+
+        class M(torch.nn.Module):
+            def forward(self, x, grid):
+                return F.grid_sample(x, grid, align_corners=False)
+
+        m = M().eval()
+        for input_dtype in (torch.float64, torch.float16):
+            x = torch.randn(2, 2, 4, 4, dtype=input_dtype)
+            grid = torch.randn(2, 4, 4, 2, dtype=torch.float32)
+            # Eager raises
+            with self.assertRaises(RuntimeError):
+                m(x, grid)
+            # Compiled must also raise, not silently succeed
+            with self.assertRaises((RuntimeError, torch._dynamo.exc.BackendCompilerFailed)):
+                torch.compile(m)(x, grid)
+
+        # Matching dtypes must still work
+        x32 = torch.randn(2, 2, 4, 4, dtype=torch.float32)
+        grid32 = torch.randn(2, 4, 4, 2, dtype=torch.float32)
+        ref = m(x32, grid32)
+        out = torch.compile(m)(x32, grid32)
+        self.assertEqual(ref, out, atol=2e-4, rtol=1.3e-6)
+
     @skip_if_device(
         lambda device: not device.startswith("cuda") and (not device.startswith("xpu")),
         "requires CUDA or XPU",
