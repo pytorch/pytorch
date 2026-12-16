@@ -1737,7 +1737,8 @@ class TestUnbackedSymints(InductorTestCase):
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_unbacked_shape_checks_keep_per_dim_facts(self, device):
         # The shape checks assert an And of per-dim Eqs; ShapeEnv must keep each
-        # equality so code after the op can branch on it.
+        # equality so code after the op can branch on it. The facts are used while
+        # tracing, so aot_eager covers them without depending on Inductor codegen.
         def baddbmm_fn(n):
             k1, k2, k3, k4 = n.tolist()
             for k in (k1, k2, k3, k4):
@@ -1745,26 +1746,31 @@ class TestUnbackedSymints(InductorTestCase):
             b1 = torch.ones(k1, 4, k3, device=device)
             b2 = torch.ones(k2, k4, 5, device=device)
             out = torch.baddbmm(torch.zeros(k1, 4, 5, device=device), b1, b2)
-            return out * 2 if b2.size(0) == b1.size(0) else out
+            same = b2.size(0) == b1.size(0) and b2.size(1) == b1.size(2)
+            return out * 2 if same else out
 
         def searchsorted_fn(n):
             k1, k2, k3, k4 = n.tolist()
             for k in (k1, k2, k3, k4):
                 torch._check(k >= 1)
             seq = torch.arange(k1 * k3, device=device).reshape(k1, k3).float()
-            sorter = torch.zeros(k2, k4, dtype=torch.int64, device=device)
+            sorter = torch.arange(k4, device=device).expand(k2, k4)
             vals = torch.ones(k1, 2, device=device)
             out = torch.searchsorted(seq, vals, sorter=sorter)
-            return out * 2 if sorter.size(0) == seq.size(0) else out
+            same = sorter.size(0) == seq.size(0) and sorter.size(1) == seq.size(1)
+            return out * 2 if same else out
 
         n = torch.tensor([3, 3, 6, 6])
         for fn in (baddbmm_fn, searchsorted_fn):
             torch._dynamo.reset()
-            compiled = torch.compile(fn, fullgraph=True)
+            cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
             self.assertEqual(compiled(n), fn(n))
-            # A batch mismatch still fails, as the deferred check.
-            with self.assertRaisesRegex(RuntimeError, r"Eq\(u\d+, u\d+\)"):
-                compiled(torch.tensor([3, 2, 6, 6]))
+            # A batch or inner-dim mismatch still fails, as the deferred check.
+            for bad in ([3, 2, 6, 6], [3, 3, 6, 5]):
+                with self.assertRaisesRegex(RuntimeError, r"Eq\(u\d+, u\d+\)"):
+                    compiled(torch.tensor(bad))
+            self.assertEqual(cnt.frame_count, 1)
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
