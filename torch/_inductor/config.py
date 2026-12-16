@@ -349,6 +349,12 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
+# Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
+# x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
+# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
+# tensors and with numerics="default".
+strided_mm_to_bmm = True
+
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
@@ -1283,6 +1289,14 @@ max_epilogue_benchmarked_choices: int = Config(
 
 # how many nodes to allow into a single fusion
 max_fusion_size = 64
+
+# Disable fusion entirely: every lowered pointwise or reduction result that
+# would otherwise be inlined into its consumers is realized into its own
+# buffer during lowering, and the scheduler fuses nothing (vertical,
+# horizontal, template prologue/epilogue, foreach or combo kernels), so each
+# ATen-level op becomes its own kernel. Template kernels still run, unfused.
+# Intended for debugging and for measuring the benefit of fusion.
+no_fusion: bool = os.environ.get("TORCHINDUCTOR_NO_FUSION") == "1"
 
 # Minimum overlap ratio to consider fusion beneficial when inputs are shared by no indices overlapped.
 # Valid range: [0, 1]. Default to not fusion.
@@ -2508,6 +2522,26 @@ class triton:
     # growing the pool a segment at a time, which reduces fragmentation.
     cudagraph_initial_mempool_allocation_gb: float | None = None
 
+    # Let a graph that runs outside CUDA graphs, while a cudagraph tree is running
+    # on its device, allocate its intermediate buffers in the dead memory of the
+    # tree's pool between replays, instead of growing the eager pool. Outputs, and
+    # buffers they alias, are allocated normally. See
+    # cudagraph_pool_borrow.borrowing_graph_pool.
+    borrow_cudagraph_pool = os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL") == "1"
+
+    # Record Python allocation stacks, so an escape error from borrowing the
+    # cudagraph pool (cudagraph_pool_borrow.borrowing_graph_pool) shows
+    # where each escaped block was allocated. Costs host time on every allocation.
+    borrow_cudagraph_pool_debug = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG") == "1"
+    )
+
+    # Check every call of a graph borrowing the cudagraph pool for borrowed
+    # memory outliving it, not only the first calls at each input shapes.
+    borrow_cudagraph_pool_always_check = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_ALWAYS_CHECK") == "1"
+    )
+
     # Warn loudly when the number of cudagraphs due to dynamic shape
     # exceeds this limit
     cudagraph_dynamic_shape_warn_limit: int | None = 8
@@ -3430,19 +3464,25 @@ class cuda(cutlass):
     # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
     # autotuning and records the solutions; with autotune_tunableop_ladder it also
     # tunes a range of sizes of each GEMM's dynamic dim, the traced shape among
-    # them. A GEMM the ladder skips -- maybe_range_pretune has the full list,
-    # which includes a static shape, a dynamic K, a CPU winner, a choice it
-    # cannot rebuild metas for, and an operand still flexible after finalize()
-    # -- has its traced shape tuned only where autotune leaves it more than one
-    # choice, so the aten candidate is benchmarked and routed through the
+    # them. The skips are spread across queue_range_pretune (mode and ladder
+    # flag), maybe_range_pretune (static shape, dynamic K, CPU winner, a choice
+    # whose metas cannot be rebuilt, an operand still flexible after
+    # finalize()) and Scheduler.finalize_multi_template_buffers (the layout
+    # conflict fallback). A GEMM any of them skips has its traced shape tuned
+    # only where autotune leaves it more than one choice, so the aten candidate
+    # is benchmarked and routed through the
     # worker. With max-autotune off there is only the aten choice,
     # autotune returns without benchmarking, and the shape is covered only with
     # PYTORCH_TUNABLEOP_ENABLED set on a later run. Tuning happens while
-    # lowering, so a warm FxGraphCache or AOTAutogradCache hit tunes nothing at
-    # all: a tune pass needs a cold cache, or force_disable_caches. "reuse"
-    # instead borrows the nearest recorded shape, benchmarks it against the
-    # default kernel, and records the winner. Run as separate passes: "tune"
-    # builds the results file, "reuse" borrows from it and appends its own
+    # lowering, so an FX or autotune cache hit skips it. A mode does not bypass
+    # those caches, it warns unless they are disabled; pipelined autotuning is
+    # turned off.
+    # "reuse" instead borrows the nearest recorded shape, benchmarks it against
+    # the default kernel, and records the winner. It borrows only where an aten
+    # GEMM is actually benchmarked, so it shares the precondition above: with
+    # max-autotune off, or on a single-choice or deterministic exit, or on an
+    # autotune cache hit, reuse does nothing. Run as separate passes:
+    # "tune" builds the results file, "reuse" borrows from it and appends its own
     # verdicts to the same file, so copy it first to keep the two apart.
     # Taken as given: tunableop._mode() normalizes the value and warns on
     # unknown values, for env and patched values alike.

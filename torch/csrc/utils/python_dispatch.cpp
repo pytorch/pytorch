@@ -374,6 +374,9 @@ static void pyobject_dispatch_collect_keys(PyObject* obj, uint64_t& key_set) {
         THPVariable_Unpack(obj).unsafeGetTensorImpl()->key_set().raw_repr();
     return;
   }
+  if (obj == Py_None) {
+    return;
+  }
   if (PyList_CheckExact(obj)) {
     Py_ssize_t size = PyList_GET_SIZE(obj);
     for (const auto i : c10::irange(size)) {
@@ -603,10 +606,17 @@ struct PyObjectDispatchType {
   enum class Kind : uint8_t {
     Tensor,
     TensorList,
+    OptionalTensorList,
     Int,
     Float,
     Bool,
     Str,
+    ScalarType,
+    Layout,
+    Device,
+    Scalar,
+    IntList,
+    FloatList,
     Other,
   };
   Kind kind = Kind::Other;
@@ -639,12 +649,42 @@ static PyObjectDispatchType pyobject_dispatch_type(c10::TypePtr type) {
     case c10::TypeKind::StringType:
       result.kind = Kind::Str;
       break;
-    case c10::TypeKind::ListType:
-      if (type->castRaw<c10::ListType>()->getElementType()->kind() ==
-          c10::TypeKind::TensorType) {
-        result.kind = Kind::TensorList;
+    case c10::TypeKind::ScalarTypeType:
+      result.kind = Kind::ScalarType;
+      break;
+    case c10::TypeKind::LayoutType:
+      result.kind = Kind::Layout;
+      break;
+    case c10::TypeKind::DeviceObjType:
+      result.kind = Kind::Device;
+      break;
+    case c10::TypeKind::NumberType:
+      result.kind = Kind::Scalar;
+      break;
+    case c10::TypeKind::ListType: {
+      const auto& elem = type->castRaw<c10::ListType>()->getElementType();
+      switch (elem->kind()) {
+        case c10::TypeKind::TensorType:
+          result.kind = Kind::TensorList;
+          break;
+        case c10::TypeKind::IntType:
+        case c10::TypeKind::SymIntType:
+          result.kind = Kind::IntList;
+          break;
+        case c10::TypeKind::FloatType:
+          result.kind = Kind::FloatList;
+          break;
+        case c10::TypeKind::OptionalType:
+          if (elem->castRaw<c10::OptionalType>()->getElementType()->kind() ==
+              c10::TypeKind::TensorType) {
+            result.kind = Kind::OptionalTensorList;
+          }
+          break;
+        default:
+          break;
       }
       break;
+    }
     default:
       break;
   }
@@ -669,24 +709,7 @@ static PyObjectDispatchType pyobject_dispatch_type(c10::TypePtr type) {
 // difference is left: the kernel gets the caller's own immutable objects, and
 // the shared default object for an omitted argument, rather than equal copies.
 struct PyObjectDispatchArg {
-  enum class Kind : uint8_t {
-    Tensor,
-    TensorList,
-    OptionalTensorList,
-    Int,
-    Float,
-    Bool,
-    Str,
-    ScalarType,
-    Layout,
-    Device,
-    Scalar,
-    IntList,
-    FloatList,
-    Unsupported,
-  };
-  Kind kind = Kind::Unsupported;
-  bool optional = false;
+  PyObjectDispatchType type;
   bool has_default = false;
   // The default as a Python object, or null if there's no default or it isn't
   // a kind of default built here.
@@ -708,63 +731,14 @@ struct PyObjectDispatchSchema {
   bool only_tensors = true;
 };
 
-static PyObjectDispatchArg::Kind pyobject_dispatch_kind(const c10::TypePtr& t) {
-  using Kind = PyObjectDispatchArg::Kind;
-  switch (t->kind()) {
-    case c10::TypeKind::TensorType:
-      return Kind::Tensor;
-    case c10::TypeKind::IntType:
-    case c10::TypeKind::SymIntType:
-      return Kind::Int;
-    case c10::TypeKind::FloatType:
-    case c10::TypeKind::SymFloatType:
-      return Kind::Float;
-    case c10::TypeKind::BoolType:
-    case c10::TypeKind::SymBoolType:
-      return Kind::Bool;
-    case c10::TypeKind::StringType:
-      return Kind::Str;
-    case c10::TypeKind::ScalarTypeType:
-      return Kind::ScalarType;
-    case c10::TypeKind::LayoutType:
-      return Kind::Layout;
-    case c10::TypeKind::DeviceObjType:
-      return Kind::Device;
-    case c10::TypeKind::NumberType:
-      return Kind::Scalar;
-    case c10::TypeKind::ListType: {
-      const auto& elem = t->castRaw<c10::ListType>()->getElementType();
-      switch (elem->kind()) {
-        case c10::TypeKind::TensorType:
-          return Kind::TensorList;
-        case c10::TypeKind::IntType:
-        case c10::TypeKind::SymIntType:
-          return Kind::IntList;
-        case c10::TypeKind::FloatType:
-          return Kind::FloatList;
-        case c10::TypeKind::OptionalType:
-          return elem->castRaw<c10::OptionalType>()->getElementType()->kind() ==
-                  c10::TypeKind::TensorType
-              ? Kind::OptionalTensorList
-              : Kind::Unsupported;
-        default:
-          return Kind::Unsupported;
-      }
-    }
-    default:
-      return Kind::Unsupported;
-  }
-}
-
 static py::object pyobject_dispatch_default(
-    PyObjectDispatchArg::Kind kind,
-    bool optional,
+    PyObjectDispatchType type,
     const c10::IValue& value) {
-  using Kind = PyObjectDispatchArg::Kind;
+  using Kind = PyObjectDispatchType::Kind;
   if (value.isNone()) {
     // A None default for a type that isn't optional (e.g. int n=None) doesn't
     // convert to the argument's type, so such calls fall back.
-    return optional ? py::none() : py::object();
+    return type.optional ? py::none() : py::object();
   }
   // The schema parser doesn't check these, so e.g. ScalarType dtype=100 parses.
   const auto in_range = [&](auto num_options) {
@@ -772,15 +746,29 @@ static py::object pyobject_dispatch_default(
         value.toInt() < static_cast<int64_t>(num_options);
   };
   try {
-    switch (kind) {
+    switch (type.kind) {
       case Kind::Int:
         return value.isInt() ? torch::jit::toPyObject(value) : py::object();
       case Kind::Float:
         return value.isDouble() ? torch::jit::toPyObject(value) : py::object();
       case Kind::Bool:
         return value.isBool() ? torch::jit::toPyObject(value) : py::object();
-      case Kind::Str:
-        return value.isString() ? torch::jit::toPyObject(value) : py::object();
+      case Kind::Str: {
+        if (!value.isString()) {
+          return py::object();
+        }
+        // Decode strictly rather than via toPyObject, which honors thread-local
+        // getUTF8DecodingIgnore() and would silently strip invalid UTF-8 bytes
+        // instead of leaving the default unbuilt.
+        const std::string& s = value.toStringRef();
+        PyObject* obj = PyUnicode_DecodeUTF8(
+            s.data(), static_cast<Py_ssize_t>(s.size()), nullptr);
+        if (obj == nullptr) {
+          PyErr_Clear();
+          return py::object();
+        }
+        return py::reinterpret_steal<py::object>(obj);
+      }
       case Kind::Scalar:
         return value.isInt() || value.isDouble() || value.isBool()
             ? torch::jit::toPyObject(value)
@@ -803,8 +791,7 @@ static py::object pyobject_dispatch_default(
         return py::object();
     }
   } catch (const std::exception&) {
-    // E.g. a str default that isn't valid UTF-8, or a dtype with no Python
-    // object. Calls to the op fall back.
+    // E.g. a dtype with no Python object. Calls to the op fall back.
     return py::object();
   }
 }
@@ -832,33 +819,31 @@ static bool pyobject_dispatch_is_utf8_str(PyObject* obj) {
 }
 
 static std::unique_ptr<PyObjectDispatchSchema> make_pyobject_dispatch_schema(
-    const c10::FunctionSchema& schema) {
+    const c10::FunctionSchema& schema,
+    bool include_args = true) {
   auto info = std::make_unique<PyObjectDispatchSchema>();
-  for (const auto& arg : schema.arguments()) {
-    PyObjectDispatchArg a;
-    c10::TypePtr type = arg.real_type();
-    if (const auto* opt = type->castRaw<c10::OptionalType>()) {
-      a.optional = true;
-      type = opt->getElementType();
+  if (include_args) {
+    for (const auto& arg : schema.arguments()) {
+      PyObjectDispatchArg a;
+      a.type = pyobject_dispatch_type(arg.real_type());
+      if (arg.default_value().has_value()) {
+        a.has_default = true;
+        a.default_value =
+            pyobject_dispatch_default(a.type, *arg.default_value());
+      }
+      info->only_tensors = info->only_tensors &&
+          a.type.kind == PyObjectDispatchType::Kind::Tensor && !a.has_default &&
+          !arg.kwarg_only();
+      a.name = py::reinterpret_steal<py::object>(
+          PyUnicode_InternFromString(arg.name().c_str()));
+      if (!a.name) {
+        throw py::error_already_set();
+      }
+      if (!arg.kwarg_only()) {
+        info->num_positional++;
+      }
+      info->args.push_back(std::move(a));
     }
-    a.kind = pyobject_dispatch_kind(type);
-    if (arg.default_value().has_value()) {
-      a.has_default = true;
-      a.default_value =
-          pyobject_dispatch_default(a.kind, a.optional, *arg.default_value());
-    }
-    info->only_tensors = info->only_tensors &&
-        a.kind == PyObjectDispatchArg::Kind::Tensor && !a.has_default &&
-        !arg.kwarg_only();
-    a.name = py::reinterpret_steal<py::object>(
-        PyUnicode_InternFromString(arg.name().c_str()));
-    if (!a.name) {
-      throw py::error_already_set();
-    }
-    if (!arg.kwarg_only()) {
-      info->num_positional++;
-    }
-    info->args.push_back(std::move(a));
   }
   for (const auto& ret : schema.returns()) {
     info->returns.push_back(pyobject_dispatch_type(ret.real_type()));
@@ -871,17 +856,11 @@ static std::unique_ptr<PyObjectDispatchSchema> make_pyobject_dispatch_schema(
   return info;
 }
 
-// Returns whether `obj` is exactly what the IValue round trip would give the
-// kernel for `arg`. Lists are replaced by a new list, as the round trip does.
-static bool pyobject_dispatch_check_value(
-    const PyObjectDispatchArg& arg,
-    PyObject*& obj,
-    std::vector<py::object>& owned_args) {
-  using Kind = PyObjectDispatchArg::Kind;
-  if (obj == Py_None) {
-    return arg.optional;
-  }
-  switch (arg.kind) {
+static bool pyobject_dispatch_scalar_ok(
+    PyObjectDispatchType::Kind kind,
+    PyObject* obj) {
+  using Kind = PyObjectDispatchType::Kind;
+  switch (kind) {
     case Kind::Tensor:
       return THPVariable_Check(obj);
     case Kind::Int:
@@ -892,6 +871,28 @@ static bool pyobject_dispatch_check_value(
       return PyBool_Check(obj);
     case Kind::Str:
       return pyobject_dispatch_is_utf8_str(obj);
+    default:
+      return false;
+  }
+}
+
+// Returns whether `obj` is exactly what the IValue round trip would give the
+// kernel for `arg`. Lists are replaced by a new list, as the round trip does.
+static bool pyobject_dispatch_check_value(
+    const PyObjectDispatchArg& arg,
+    PyObject*& obj,
+    std::vector<py::object>& owned_args) {
+  using Kind = PyObjectDispatchType::Kind;
+  if (obj == Py_None) {
+    return arg.type.optional;
+  }
+  switch (arg.type.kind) {
+    case Kind::Tensor:
+    case Kind::Int:
+    case Kind::Float:
+    case Kind::Bool:
+    case Kind::Str:
+      return pyobject_dispatch_scalar_ok(arg.type.kind, obj);
     case Kind::ScalarType:
       return THPDtype_Check(obj);
     case Kind::Layout:
@@ -917,7 +918,7 @@ static bool pyobject_dispatch_check_value(
       for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i) {
         PyObject* item = PyList_GET_ITEM(list, i);
         bool ok = false;
-        switch (arg.kind) {
+        switch (arg.type.kind) {
           case Kind::TensorList:
             ok = THPVariable_Check(item);
             break;
@@ -938,7 +939,7 @@ static bool pyobject_dispatch_check_value(
       obj = list;
       return true;
     }
-    case Kind::Unsupported:
+    case Kind::Other:
       return false;
   }
   return false;
@@ -1000,7 +1001,8 @@ static bool pyobject_dispatch_only_tensors(
   }
   for (const auto i : c10::irange(nargs)) {
     PyObject* obj = args[i];
-    if (!(obj == Py_None && info.args[i].optional) && !THPVariable_Check(obj)) {
+    if (!(obj == Py_None && info.args[i].type.optional) &&
+        !THPVariable_Check(obj)) {
       return false;
     }
   }
@@ -1026,10 +1028,23 @@ static bool pyobject_dispatch_try_normalize_args(
   for (Py_ssize_t k = 0; k < nkwargs; ++k) {
     PyObject* key = PyTuple_GET_ITEM(kwnames, k);
     size_t idx = num_args;
-    for (size_t i = 0; i < num_args && idx == num_args; ++i) {
-      if (info.args[i].name.ptr() == key ||
-          PyUnicode_Compare(info.args[i].name.ptr(), key) == 0) {
+    for (size_t i = 0; i < num_args; ++i) {
+      if (info.args[i].name.ptr() == key) {
         idx = i;
+        break;
+      }
+    }
+    if (idx == num_args) {
+      for (size_t i = 0; i < num_args; ++i) {
+        int cmp = PyUnicode_Compare(info.args[i].name.ptr(), key);
+        if (cmp == 0 && !PyErr_Occurred()) {
+          idx = i;
+          break;
+        }
+        if (cmp == -1 && PyErr_Occurred()) {
+          PyErr_Clear();
+          return false;
+        }
       }
     }
     if (idx == num_args || all_args[idx] != nullptr) {
@@ -1112,15 +1127,11 @@ static bool pyobject_dispatch_result_ok(
   }
   switch (type.kind) {
     case Kind::Tensor:
-      return THPVariable_Check(obj);
     case Kind::Int:
-      return pyobject_dispatch_is_int64(obj);
     case Kind::Float:
-      return PyFloat_CheckExact(obj);
     case Kind::Bool:
-      return PyBool_Check(obj);
     case Kind::Str:
-      return pyobject_dispatch_is_utf8_str(obj);
+      return pyobject_dispatch_scalar_ok(type.kind, obj);
     case Kind::TensorList:
       if (!PyList_CheckExact(obj)) {
         return false;
@@ -1131,10 +1142,9 @@ static bool pyobject_dispatch_result_ok(
         }
       }
       return true;
-    case Kind::Other:
+    default:
       return false;
   }
-  return false;
 }
 
 // Raises a pybind11 builtin exception (e.g. the TypeError for a return value
@@ -1641,7 +1651,8 @@ static PyObject* make_pyobject_redispatch_func(
     vectorcallfunc vectorcall,
     bool below_autograd) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
-  auto schema_info = make_pyobject_dispatch_schema(handle.schema());
+  auto schema_info =
+      make_pyobject_dispatch_schema(handle.schema(), /*include_args=*/false);
   auto* result =
       PyObject_New(PyObjectRedispatchFunc, &PyObjectRedispatchFuncType);
   TORCH_CHECK_PYTHON(result != nullptr);
@@ -1779,6 +1790,35 @@ class SetExcludeDispatchKeyGuard {
 static std::vector<c10::impl::LocalDispatchKeySet>& dynamoDispatchKeySetStack() {
   static thread_local std::vector<c10::impl::LocalDispatchKeySet> stack;
   return stack;
+}
+
+// Save the current local dispatch key set onto a C++ thread-local stack, to be
+// restored by _dynamo_restore_local_dispatch_key_set. torch.compile's per-call
+// wrapper uses these to preserve dispatch state across the compiled call, so
+// they are raw C functions rather than pybind11 bindings, whose dispatch costs
+// more than the work.
+static PyObject* dynamo_save_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  dynamoDispatchKeySetStack().push_back(
+      c10::impl::tls_local_dispatch_key_set());
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* dynamo_restore_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  auto& stack = dynamoDispatchKeySetStack();
+  TORCH_CHECK(
+      !stack.empty(),
+      "_dynamo_restore_local_dispatch_key_set called with an empty stack");
+  c10::impl::_force_tls_local_dispatch_key_set(stack.back());
+  stack.pop_back();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
 }
 
 void initDispatchBindings(PyObject* module) {
@@ -2504,22 +2544,21 @@ void initDispatchBindings(PyObject* module) {
     auto* impl = tensor.unsafeGetTensorImpl();
     return impl->key_set();
   });
-  // Save the current local dispatch key set onto a C++ thread-local stack, to
-  // be restored by _dynamo_restore_local_dispatch_key_set. Used by
-  // torch.compile's per-call wrapper to preserve dispatch state across the
-  // compiled call without constructing pybind11 DispatchKeySet instances.
-  m.def("_dynamo_save_local_dispatch_key_set", []() {
-    dynamoDispatchKeySetStack().push_back(
-        c10::impl::tls_local_dispatch_key_set());
+  static auto dynamo_dispatch_key_set_methods = std::to_array<PyMethodDef>({
+      {"_dynamo_save_local_dispatch_key_set",
+       dynamo_save_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {"_dynamo_restore_local_dispatch_key_set",
+       dynamo_restore_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {nullptr, nullptr, 0, nullptr},
   });
-  m.def("_dynamo_restore_local_dispatch_key_set", []() {
-    auto& stack = dynamoDispatchKeySetStack();
-    TORCH_CHECK(
-        !stack.empty(),
-        "_dynamo_restore_local_dispatch_key_set called with an empty stack");
-    c10::impl::_force_tls_local_dispatch_key_set(stack.back());
-    stack.pop_back();
-  });
+  TORCH_CHECK(
+      PyModule_AddFunctions(module, dynamo_dispatch_key_set_methods.data()) ==
+          0,
+      "failed to add dispatch key set functions to torch._C");
   m.def("_dispatch_tls_local_include_set", []() {
     return c10::impl::tls_local_dispatch_key_set().included_;
   });
