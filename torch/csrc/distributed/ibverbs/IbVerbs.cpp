@@ -486,8 +486,10 @@ c10::intrusive_ptr<CompletionQueue> Context::createCq(int cqe) {
     fail(name_, "ibv_create_cq (cqe " + std::to_string(cqe) + ")", err);
   }
   try {
-    return c10::make_intrusive<CompletionQueue>(
-        c10::intrusive_ptr<Context>::unsafe_reclaim_from_nonowning(this), cq);
+    return c10::intrusive_ptr<CompletionQueue>::unsafe_steal_from_new(
+        new CompletionQueue(
+            c10::intrusive_ptr<Context>::unsafe_reclaim_from_nonowning(this),
+            cq));
   } catch (...) {
     lib.destroy_cq(cq);
     removeChild();
@@ -679,12 +681,12 @@ c10::intrusive_ptr<QueuePair> ProtectionDomain::createQp(
     fail(context_->name(), "ibv_create_qp", err);
   }
   try {
-    return c10::make_intrusive<QueuePair>(
+    return c10::intrusive_ptr<QueuePair>::unsafe_steal_from_new(new QueuePair(
         c10::intrusive_ptr<ProtectionDomain>::unsafe_reclaim_from_nonowning(
             this),
         sendCq,
         recvCq,
-        qp);
+        qp));
   } catch (...) {
     lib.destroy_qp(qp);
     releaseChildren();
