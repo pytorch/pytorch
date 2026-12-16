@@ -21,6 +21,7 @@ else:
 
 from .blockscaled_tma_layout import _get_qdata_storage_dtype
 from .blockscaled_tma_plan import (
+    _MX_BLOCK_SIZE,
     _NVFP4_BLOCK_SIZE,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
@@ -63,7 +64,7 @@ class _BlockscaledTma:
         qdata_dtype: type[cutlass.Numeric],
         use_tma_store: bool,
     ) -> None:
-        if quant_block_size not in ((1, 32), _NVFP4_BLOCK_SIZE):
+        if quant_block_size not in (_MX_BLOCK_SIZE, _NVFP4_BLOCK_SIZE):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
