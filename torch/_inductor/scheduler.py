@@ -4718,9 +4718,8 @@ class SchedulerNode(BaseSchedulerNode):
             return self.node.simplify_and_reorder()[1]
 
     def unsplit_reduction(self) -> SchedulerNode:
-        """For the first stage of a split reduction, a copy that computes the
-        whole reduction; this node is left unchanged. Returns self when self
-        isn't a split first stage, or when its split can't be cancelled."""
+        """For a split first stage, a copy computing the whole reduction; else self
+        (also when the split can't be cancelled)."""
         if (
             not MixOrderReduction.is_split_reduction(self)
             or self._cancelled_split_layout() is None
@@ -6659,9 +6658,8 @@ def _producer_fusion_enabled_inputs(
 
 
 def _has_row_reduction(epilogue: ir.ReductionEpilogue) -> bool:
-    """Whether the epilogue reduces rows of the template output, the only
-    reductions a tile spanning N finishes in the tile; column and batch
-    reductions store partials whatever the tile's width."""
+    """Whether the epilogue reduces template output rows, the only reductions
+    a tile spanning N finishes in the tile."""
     from .codegen.simd import template_reduction_axis
 
     template = epilogue.template
@@ -6682,19 +6680,11 @@ def _order_reduction_epilogue_candidates(
     tie: float = 0.15,
 ) -> tuple[list[tuple[ir.ChoiceCaller, float]], ir.ChoiceCaller | None]:
     """Order the template choices to fusion-benchmark for a row reduction
-    epilogue, so the first one tried (usually the only one, see
-    max_template_fusion_benchmarked_choices) is the one most likely to win
-    fused. A tile spanning the output's N finishes row reductions in the
-    tile, and only such a tile can rescale a row by its own statistic (e.g.
-    an RMSNorm of the output); a narrower one stores partials that the
-    wrapper reduces after the kernel. So when the fastest choice that hosts
-    the epilogue needs partials, the fastest one within tie of it whose tile
-    spans N goes first; failing that, a 2-CTA choice gives way to the fastest
-    1-CTA one, whose fused kernel may still win. Returns the order and the
-    choice moved first, if any: it is benchmarked even if its unfused time
-    alone exceeds the unfused total, as a fused 1-CTA kernel can still beat a
-    2-CTA template plus a separate reduction. A fusion that loses keeps the
-    fastest unfused choice."""
+    epilogue: when the fastest host needs partials, the fastest choice within
+    tie of it whose tile spans N goes first, since only such a tile finishes
+    rows in the tile; failing that, a 2-CTA choice gives way to the fastest
+    1-CTA one. Returns the order and the choice moved first, if any, which is
+    benchmarked even past the unfused total."""
     # Only Triton choices are moved, and only behind a Triton fastest host:
     # another backend's fastest host keeps its place.
     hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
@@ -9053,9 +9043,8 @@ class Scheduler:
             def benchmark_epilogue_tma_plans(
                 choice: torch._inductor.select_algorithm.TritonTemplateCaller,
             ) -> tuple[ir.ChoiceCaller, float]:
-                """The fastest of choice's variants with all or none of its
-                reduction epilogue's extra outputs and inputs on TMA, and its fused
-                time; choice and inf if both fail too."""
+                """The faster of choice's all-TMA and no-TMA epilogue variants, with its
+                fused time (choice and inf if both fail)."""
                 best: tuple[ir.ChoiceCaller, float] = (choice, float("inf"))
                 for plan in ("plain", "all"):
                     variant = choice.with_epilogue_tma_plan(plan)
@@ -12093,9 +12082,8 @@ class Scheduler:
             if self._fusion_blocked_by_placement(node1, node2):
                 return False
             return node1.can_fuse_with(node2)
-        # Only a Triton template epilogue can generate both reductions of a
-        # mix-order pair, as a row pass and a transposed column pass over the
-        # output tile; nothing else can fuse with the pair.
+        # Only a Triton template epilogue (row pass plus transposed column pass)
+        # can generate both reductions of a mix-order pair.
         if isinstance(node2, FusedMixOrderReductions) and not (
             config.triton.template_reduction_epilogue
             and isinstance(node1.get_template_node(), ir.TritonTemplateBuffer)
@@ -12606,11 +12594,9 @@ class Scheduler:
     def _template_reduction_epilogue_matches(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> tuple[MemoryDepMatch, ...]:
-        """Matches of template node1's writes to the reads of node2's
-        reductions. Reductions in a template epilogue read the output tile from
-        registers, so they may traverse it in any loop order. A split reduction
-        is generated whole, so its stage-1 reads match only if the unsplit
-        reduction reads the whole write."""
+        """Matches of template node1's writes to node2's reduction reads. Epilogue
+        reductions read the tile from registers in any loop order; a split
+        reduction's stage-1 reads match only if the unsplit one reads it all."""
         matches = []
         for snode in node2.get_nodes():
             if not snode.is_reduction():
@@ -15122,10 +15108,7 @@ class BaseScheduling:  # noqa: docstring_linter
     def benchmark_mix_order_reduction(
         self, node: FusedMixOrderReductions
     ) -> tuple[float, str] | None:
-        """
-        Benchmark the kernel codegen_mix_order_reduction would emit for node,
-        or return None if the backend can't.
-        """
+        """Time the kernel codegen_mix_order_reduction would emit, or None."""
         return None
 
     def get_fusion_pair_priority(
