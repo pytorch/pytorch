@@ -142,11 +142,11 @@ dtensor_dispatch_custom_handler,instruction_count,35240,0.1
 
 
 
-nn_module_guard_eval,instruction_count,71660,0.1
+nn_module_guard_eval,instruction_count,66090,0.1
 
 
 
-nn_module_guard_eval_dynamic,instruction_count,97280,0.1
+nn_module_guard_eval_dynamic,instruction_count,92000,0.1
 
 
 
@@ -162,7 +162,7 @@ runtime_overhead_inductor_inference_mode,instruction_count,164400,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,187200,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,182600,0.1
 
 
 
