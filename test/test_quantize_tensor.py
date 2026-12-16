@@ -2244,11 +2244,8 @@ class TestQuantizeTensorMeta(TestCase):
         )
         self.assertEqual(public_names, dual_names)
         native_names = tuple(arg.name for arg in native)
-        self.assertEqual(native_names[:-1], tuple(arg.name for arg in native_dual[:-2]))
-        self.assertEqual(
-            tuple(arg.name for arg in native_dual[-2:]),
-            ("precalculated_scale0", "precalculated_scale1"),
-        )
+        self.assertEqual(native_names, tuple(arg.name for arg in native_dual[:-1]))
+        self.assertEqual(native_dual[-1].name, "precalculated_scale_reverse")
         self.assertEqual(public_names, native_names)
         for fn in (F.quantize_tensor, F.quantize_tensor_dual):
             params = tuple(inspect.signature(fn).parameters.values())

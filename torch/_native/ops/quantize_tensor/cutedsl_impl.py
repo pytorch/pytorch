@@ -68,8 +68,8 @@ def _quantize_tensor_dual_impl(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
-    precalculated_scale0: list[torch.Tensor] | None = None,
-    precalculated_scale1: list[torch.Tensor] | None = None,
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("dual quantization supports only fp16, bf16, and fp32 input")
@@ -88,14 +88,14 @@ def _quantize_tensor_dual_impl(
         quant_format,
         input,
         axes,
-        precalculated_scale0,
+        precalculated_scale,
         name="precalculated_scale for the first output",
     )
     _validate_precalculated_scales(
         quant_format,
         input,
         axes,
-        precalculated_scale1,
+        precalculated_scale_reverse,
         name="precalculated_scale for the reverse output",
     )
 
@@ -107,8 +107,8 @@ def _quantize_tensor_dual_impl(
 
     ordered = (min(axes), max(axes))
     outer_scales = (
-        *tuple(precalculated_scale0 or ()),
-        *tuple(precalculated_scale1 or ()),
+        *tuple(precalculated_scale or ()),
+        *tuple(precalculated_scale_reverse or ()),
     )
     if axes != ordered:
         outer_scales = outer_scales[::-1]
