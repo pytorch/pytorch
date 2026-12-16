@@ -1183,7 +1183,6 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/FunctionalStorageImpl.cpp",
     "aten/src/ATen/FunctionalTensorWrapper.cpp",
     "aten/src/ATen/FunctionalizeFallbackKernel.cpp",
-    "aten/src/ATen/DeviceIPC.cpp",
     "aten/src/ATen/MemoryOverlap.cpp",
     "aten/src/ATen/MapAllocator.cpp",
     "aten/src/ATen/NestedTensorImpl.cpp",
