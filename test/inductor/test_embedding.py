@@ -118,20 +118,60 @@ class TestEmbedding(TestCase):
                 grad_output, idx, num_weights, -1, False
             )
 
-        grad = torch.randn(batch, seq_len, dim, device="cuda", dtype=dtype)
-        compiled_bwd = torch.compile(bwd)
-        warmup = compiled_bwd(grad, indices)
-        del warmup
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        base_mem = torch.cuda.memory_allocated()
-        out = compiled_bwd(grad, indices)
-        torch.cuda.synchronize()
-        peak_delta = torch.cuda.max_memory_allocated() - base_mem
-        del out
-
         fp32_table_bytes = num_weights * dim * 4
-        self.assertLess(peak_delta, fp32_table_bytes)
+        # Verify peak memory savings on both the short path (<= 3072 indices)
+        # and the long CUB sort path (> 3072 indices).
+        for mem_batch, mem_seq_len in ((2, 256), (4, 1024)):
+            with self.subTest(num_indices=mem_batch * mem_seq_len):
+                mem_indices = torch.randint(
+                    0, num_weights, (mem_batch, mem_seq_len), device="cuda"
+                )
+                grad = torch.randn(
+                    mem_batch, mem_seq_len, dim, device="cuda", dtype=dtype
+                )
+                torch._dynamo.reset()
+                compiled_bwd = torch.compile(bwd)
+                warmup = compiled_bwd(grad, mem_indices)
+                del warmup
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base_mem = torch.cuda.memory_allocated()
+                out = compiled_bwd(grad, mem_indices)
+                torch.cuda.synchronize()
+                peak_delta = torch.cuda.max_memory_allocated() - base_mem
+                del out
+
+                self.assertLess(peak_delta, fp32_table_bytes)
+
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA + Triton")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("num_indices", [512, 4096])
+    def test_cuda_embedding_dense_backward_cudagraphs(self, dtype, num_indices):
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bfloat16 is not supported on this CUDA device")
+
+        torch.manual_seed(0)
+        num_weights, dim = 32768, 512
+
+        def fn(grad_output, indices):
+            return torch.ops.aten.embedding_dense_backward.default(
+                grad_output, indices, num_weights, -1, False
+            )
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, mode="reduce-overhead")
+        with fresh_cache():
+            for step in range(3):
+                grad = torch.randn(num_indices, dim, device="cuda", dtype=dtype)
+                indices = torch.randint(0, num_weights, (num_indices,), device="cuda")
+                expected = fn(grad, indices)
+                torch.compiler.cudagraph_mark_step_begin()
+                if step == 0:
+                    actual, (code,) = run_and_get_code(compiled, grad, indices)
+                    self.assertIn("embedding_dense_backward.default(", code)
+                else:
+                    actual = compiled(grad, indices)
+                self.assertEqual(actual, expected)
 
     @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA + Triton")
     def test_cuda_embedding_dense_backward_keeps_decomp(self):
@@ -143,6 +183,8 @@ class TestEmbedding(TestCase):
             ("fp16_small", 1024, 512, 512, torch.float16),
             # Densely updated fp16 table where ATen partials exceed the fp32 table.
             ("fp16_dense", 16384, 512, 16384, torch.float16),
+            # Narrow-dim huge table where ATen O(N) index scratch erodes savings.
+            ("fp16_narrow", 4_000_000, 4, 500_000, torch.float16),
         ]
 
         for name, num_weights, dim, num_indices, dtype in cases:
@@ -162,7 +204,12 @@ class TestEmbedding(TestCase):
                     actual, (code,) = run_and_get_code(torch.compile(fn), grad, indices)
 
                 self.assertNotIn("embedding_dense_backward.default(", code)
-                self.assertEqual(actual, expected)
+                # Eager's short-path kernel rounds fp16 per 32-index chunk, while
+                # the decomposition rounds once from fp32.
+                if dtype == torch.float16:
+                    self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+                else:
+                    self.assertEqual(actual, expected)
 
     @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA + Triton")
     def test_cuda_embedding_dense_backward_low_precision_options(self):
