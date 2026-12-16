@@ -552,6 +552,7 @@ class CudaReproTests(TestCase):
 
             self.assertEqual(out, f(*inputs))
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6282")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Does not support mem_eff_attention",
@@ -3018,6 +3019,7 @@ class CudaReproTests(TestCase):
         loss = attn_output.mean()
         loss.backward()
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6282")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Does not support mem_eff_attention",
