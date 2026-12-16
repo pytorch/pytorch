@@ -251,7 +251,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             types.MemberDescriptorType,
             types.MethodWrapperType,
         ],
-        name_fn=lambda descriptor_type: descriptor_type.__name__,
+        name_fn=lambda descriptor_type: descriptor_type.__name__.replace("-", "_"),
     )
     def test_input_spoofing_descriptor_type(self, descriptor_type):
         class Obj:
@@ -262,13 +262,39 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
                 return descriptor_type
 
         def fn(x, obj):
+            obj.value += 1
             return x + obj.value, obj
 
-        x, obj = torch.ones(2), Obj()
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        result, returned_obj = compiled(x, obj)
-        self.assertEqual(result, fn(x, obj)[0])
-        self.assertIs(returned_obj, obj)
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            obj, eager_obj = Obj(), Obj()
+            expected, _ = fn(x, eager_obj)
+            result, returned_obj = compiled(x, obj)
+            self.assertEqual(result, expected)
+            self.assertEqual(obj.value, eager_obj.value)
+            self.assertIs(returned_obj, obj)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_method_wrapper_ignores_spoofed_receiver_class(self):
+        class Obj:
+            @property
+            def __class__(self):
+                return types.GetSetDescriptorType
+
+        def fn(x, wrapper):
+            return x + 1, wrapper
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for obj in (Obj(), Obj()):
+            result, wrapper = compiled(x, obj.__eq__)
+            self.assertEqual(result, x + 1)
+            self.assertIs(wrapper.__self__, obj)
+            self.assertEqual(wrapper.__name__, "__eq__")
+        self.assertEqual(counter.frame_count, 1)
 
     @parametrize("fullgraph", [False, True])
     def test_property_subclass_spoofed_class(self, fullgraph):

@@ -2179,7 +2179,7 @@ class VariableBuilder:
             if (
                 obj_source is not None
                 and not is_constant_source(obj_source)
-                and isinstance(
+                and istype(
                     value.__self__,
                     (types.GetSetDescriptorType, types.MemberDescriptorType),
                 )
