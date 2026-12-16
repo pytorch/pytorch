@@ -872,6 +872,7 @@ class FSDPParamGroup:
                 current_stream = self.device_handle.current_stream()
                 # Before anything below allocates on these streams
                 _raise_if_grad_free_failed(
+                    self.device,
                     current_stream,
                     self.comm_ctx.reduce_scatter_stream,
                     all_reduce_stream,
@@ -1160,7 +1161,8 @@ class FSDPParamGroup:
     def _hand_over_grads(self, stream: torch.Stream) -> None:
         # ``stream`` waited on this group's reductions, so it may read the
         # gradients they produced, which already wait on the streams the
-        # reductions ran on
+        # reductions ran on. Stream objects that compare unequal for the same
+        # stream only repeat a hand-over, which the guards deduplicate.
         if self._grad_consumer_streams <= {stream}:
             return
         for fsdp_param in self.fsdp_params:
