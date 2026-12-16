@@ -91,10 +91,12 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     find_library_location,
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_FBCODE,
     IS_MACOS,
     IS_SANDCASTLE,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfRocm,
@@ -2740,6 +2742,45 @@ graph():
         self.assertTrue(torch.allclose(ep.module()(x), m(x)))
         y = torch.tensor([5, 10])
         self.assertTrue(torch.allclose(ep.module()(y), m(y)))
+
+    def test_strict_export_keeps_kernel_side_table(self):
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        kernel = object()
+        kernel_idx = kernel_side_table.add_kernel(kernel)
+        constant_args_idx = kernel_side_table.add_constant_args({"BLOCK_SIZE": 16})
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x.sin()
+
+        torch.export.export(M(), (torch.randn(3),), strict=True)
+        self.assertIs(kernel_side_table.get_kernel(kernel_idx), kernel)
+        self.assertEqual(
+            kernel_side_table.get_constant_args(constant_args_idx), {"BLOCK_SIZE": 16}
+        )
+
+    @requires_gpu_and_triton
+    def test_strict_export_keeps_earlier_programs_triton_kernels(self):
+        from torch.testing._internal.triton_utils import add_kernel, mul2_kernel
+
+        class Add(torch.nn.Module):
+            def forward(self, x, y):
+                out = torch.empty_like(x)
+                add_kernel[(1,)](x, y, out, x.numel(), BLOCK_SIZE=16)
+                return out
+
+        class Mul2(torch.nn.Module):
+            def forward(self, x):
+                out = torch.empty_like(x)
+                mul2_kernel[(1,)](x, out, x.numel(), BLOCK_SIZE=16)
+                return out
+
+        x = torch.randn(16, device=GPU_TYPE)
+        y = torch.randn(16, device=GPU_TYPE)
+        ep = torch.export.export(Add(), (x, y), strict=True)
+        torch.export.export(Mul2(), (x,), strict=True)
+        self.assertEqual(ep.module()(x, y), x + y)
 
     @requires_gpu
     def test_export_custom_triton_kernel(self):
@@ -17821,6 +17862,29 @@ def forward(self, x):
         inp = (torch.randint(0, 10, (2, 3)), torch.randint(0, 10, (2,)))
         self.assertTrue(torch.allclose(M()(*inp), ep.module()(*inp)))
 
+    def test_ctc_loss_tensor_lengths(self):
+        class M(torch.nn.Module):
+            def forward(self, log_probs, targets, input_lengths, target_lengths):
+                return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        T, N, C, S = 50, 2, 20, 10
+        inp = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        ep = export(M(), inp)
+        self.assertEqual(ep.module()(*inp), M()(*inp))
+
+        gm = ep.run_decompositions().graph_module
+        (node,) = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten._ctc_loss.Tensor
+        )
+        log_alpha_len = node.meta["val"][1].shape[-1]
+        self.assertIsInstance(log_alpha_len, torch.SymInt)
+        self.assertIn(log_alpha_len.node.expr, node.meta["unbacked_bindings"])
+
     def test_automatic_dynamic_shapes_simple_equality(self):
         # The next 3 test cases tests for automatic dynamic shapes specs, verifying that automatic dynamism
         # leads to replacement symbols being set for equalities, and inferred relationships being checked
@@ -19069,10 +19133,7 @@ def forward(self, q, k, v):
     view_default_6 = torch.ops.aten.view.default(expand_default_5, [32, 256, 256]);  expand_default_5 = None
     bmm_default_1 = torch.ops.aten.bmm.default(view_default_6, view_default_4);  view_default_6 = view_default_4 = None
     view_default_7 = torch.ops.aten.view.default(bmm_default_1, [1, 32, 256, 128]);  bmm_default_1 = None
-    permute_default_1 = torch.ops.aten.permute.default(view_default_7, [2, 0, 1, 3]);  view_default_7 = None
-    clone_default_2 = torch.ops.aten.clone.default(permute_default_1, memory_format = torch.contiguous_format);  permute_default_1 = None
-    permute_default_2 = torch.ops.aten.permute.default(clone_default_2, [1, 2, 0, 3]);  clone_default_2 = None
-    return (permute_default_2,)""",
+    return (view_default_7,)""",
             )
         # test backend check for invalid inputs
         error_type = (
@@ -19194,9 +19255,89 @@ def forward(self, q, k, v):
         self.assertEqual(ep.module()(x), model(x))
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestOneOffModelExportResult(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("sequence_first", [True, False])
+    @parametrize("dynamic", [False, True])
+    def test_cpu_flash_attention_projection_layout(self, sequence_first, dynamic):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class AttentionProjection(torch.nn.Module):
+            def __init__(self, sequence_first):
+                super().__init__()
+                self.sequence_first = sequence_first
+
+            def forward(self, q, k, v):
+                output = F.scaled_dot_product_attention(q, k, v)
+                if self.sequence_first:
+                    # MHA projects from (L, N, H, E).
+                    output = output.permute(2, 0, 1, 3)
+                else:
+                    # BERT-style attention projects from (N, L, H, E).
+                    output = output.transpose(1, 2)
+                return output.contiguous().view(
+                    q.shape[0] * q.shape[2], q.shape[1] * q.shape[3]
+                )
+
+        def inputs(batch, sequence, sequence_first):
+            if sequence_first:
+                query = torch.randn(sequence, batch, 4, 8).permute(1, 2, 0, 3)
+            else:
+                query = torch.randn(batch, sequence, 4, 8).transpose(1, 2)
+            return query, torch.randn_like(query), torch.randn_like(query)
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            model = AttentionProjection(sequence_first)
+            example_inputs = inputs(3, 5, sequence_first)
+            dynamic_shapes = None
+            if dynamic:
+                shape = {
+                    0: Dim("batch", min=2),
+                    2: Dim("sequence", min=2),
+                }
+                dynamic_shapes = (shape, shape, shape)
+            ep = export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+            decomposed = ep.run_decompositions()
+            targets = {
+                node.target
+                for node in decomposed.graph.nodes
+                if node.op == "call_function"
+            }
+            self.assertNotIn(
+                torch.ops.aten.scaled_dot_product_attention.default, targets
+            )
+            self.assertNotIn(
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
+                targets,
+            )
+            self.assertNotIn(torch.ops.aten.as_strided.default, targets)
+            self.assertNotIn(torch.ops.aten.as_strided_copy.default, targets)
+            self.assertEqual(
+                decomposed.module()(*example_inputs), model(*example_inputs)
+            )
+            if dynamic:
+                other_inputs = inputs(4, 7, sequence_first)
+                self.assertEqual(
+                    decomposed.module()(*other_inputs), model(*other_inputs)
+                )
+
+    def test_cpu_flash_attention_sym_batch_size(self):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class M(torch.nn.Module):
+            def forward(self, x, mask):
+                x = x[mask]
+                q = x.view(x.shape[0], x.shape[1], 4, 8).transpose(1, 2)
+                out = F.scaled_dot_product_attention(q, q, q).transpose(1, 2)
+                return out.contiguous().view(-1, 32)
+
+        inputs = (torch.randn(3, 5, 32), torch.tensor([True, False, True]))
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            ep = export(M(), inputs).run_decompositions()
+            self.assertEqual(ep.module()(*inputs), M()(*inputs))
 
     def test_scaled_dot_product_attention_cpu(self):
         """
