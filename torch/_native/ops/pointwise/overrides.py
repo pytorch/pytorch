@@ -27,7 +27,7 @@ from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.operator import variant_aten_name
 from ...utils.scalar import check_scalar, f32, round_float
-from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
+from ...utils.tensor import can_use_32bit_indexing
 from .layout import output_strides, row_gap_view
 from .signature import _native_dtypes, Functor, inspect_functor, specialize
 from .table import (
