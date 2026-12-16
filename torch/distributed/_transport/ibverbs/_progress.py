@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import threading
+import time
 from concurrent.futures import Future as _ThreadFuture
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
@@ -32,9 +33,9 @@ def _load_ibverbs_cuda() -> Any:
 
 
 def _bind_cuda_device(device_index: int) -> None:
-    # Call the low-level setter directly to bind the worker thread's CUDA
-    # driver context without triggering torch.cuda.set_device's stray-context
-    # check on multi-GPU processes.
+    # Force cudaSetDevice so a fresh progress thread binds a CUDA driver context
+    # even for device 0 (torch.cuda.device(0) short-circuits on cur_device == 0,
+    # leaving cuCtxGetCurrent() NULL and failing cuFlushGPUDirectRDMAWrites).
     set_dev = getattr(torch._C, "_cuda_setDevice", None)
     if set_dev is not None:
         set_dev(device_index)
@@ -75,11 +76,13 @@ class _ProgressEngine:
         self._ib = ib
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._slot_cv = threading.Condition(self._lock)
         self._transfers: dict[int, _InFlightTransfer] = {}
         self._flushing: set[_InFlightTransfer] = set()
         self._peer_counts: dict[_Peer, int] = {}
         self._next_wr_id = 1
         self._woken = False
+        self._closing = False
         self._stopped = False
         self._thread: threading.Thread | None = None
 
@@ -97,6 +100,7 @@ class _ProgressEngine:
             self._peer_counts.pop(peer, None)
         else:
             self._peer_counts[peer] = remaining
+        self._slot_cv.notify_all()
 
     def register_transfer(
         self,
@@ -106,19 +110,24 @@ class _ProgressEngine:
         *,
         cuda_device: int | None,
         timeout: float | None,
-    ) -> _InFlightTransfer:
-        future: _ThreadFuture[None] = _ThreadFuture()
-        work = _FutureWork(future, timeout)
+        queue_depth: int | None = None,
+    ) -> _InFlightTransfer | None:
         with self._lock:
-            if self._stopped:
+            if self._stopped or self._closing:
                 raise RuntimeError("transport is closed")
+            if (
+                queue_depth is not None
+                and self._peer_counts.get(peer, 0) >= queue_depth
+            ):
+                return None
             self._ensure_started_locked()
+            future: _ThreadFuture[None] = _ThreadFuture()
             wr_id = self._next_wr_id
             self._next_wr_id += 1
             transfer = _InFlightTransfer(
                 wr_id=wr_id,
                 future=future,
-                work=work,
+                work=_FutureWork(future, timeout),
                 peer=peer,
                 registration=registration,
                 retained_view=view,
@@ -126,7 +135,26 @@ class _ProgressEngine:
             )
             self._transfers[wr_id] = transfer
             self._peer_counts[peer] = self._peer_counts.get(peer, 0) + 1
-        return transfer
+            return transfer
+
+    def wait_for_slot(self, peer: _Peer, queue_depth: int, deadline: float) -> None:
+        with self._lock:
+            while (
+                not self._stopped
+                and not self._closing
+                and not peer.failed
+                and not peer.closed
+                and self._peer_counts.get(peer, 0) >= queue_depth
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("send queue full: transfer timed out")
+                self._slot_cv.wait(timeout=rem)
+
+    def begin_close(self) -> None:
+        with self._lock:
+            self._closing = True
+            self._slot_cv.notify_all()
 
     def notify_posted(self) -> None:
         with self._lock:
@@ -163,16 +191,18 @@ class _ProgressEngine:
 
     def _fail_peer(self, peer: _Peer, error: Exception) -> None:
         peer.mark_failed(error, ib=self._ib)
-        cq = peer.send_cq
-        if cq is not None:
-            try:
-                while cq.poll(64):
+        with peer.lock:
+            cq = peer.send_cq
+            if not peer.closed and cq is not None:
+                try:
+                    while cq.poll(64):
+                        pass
+                except Exception:
                     pass
-            except Exception:
-                pass
         to_fail: list[_InFlightTransfer] = []
         with self._lock:
             self._peer_counts.pop(peer, None)
+            self._slot_cv.notify_all()
             for wr_id, transfer in list(self._transfers.items()):
                 if transfer.peer is peer:
                     del self._transfers[wr_id]
@@ -262,16 +292,27 @@ class _ProgressEngine:
 
             progressed = False
             for peer in active_peers:
-                cq = peer.send_cq
-                if cq is None or peer.failed or peer.closed:
-                    continue
-                try:
-                    wcs = cq.poll(64)
-                except Exception as error:
-                    self._fail_peer(peer, error)
+                poll_error: Exception | None = None
+                wcs: list[Any] | None = None
+                with peer.lock:
+                    cq = peer.send_cq
+                    if peer.failed:
+                        poll_error = peer.error or RuntimeError(
+                            f"peer {peer.engine_id} failed"
+                        )
+                    elif peer.closed or cq is None:
+                        poll_error = RuntimeError(
+                            f"peer {peer.engine_id} connection closed"
+                        )
+                    else:
+                        try:
+                            wcs = cq.poll(64)
+                        except Exception as error:
+                            poll_error = error
+                if poll_error is not None:
+                    self._fail_peer(peer, poll_error)
                     progressed = True
-                    continue
-                if wcs:
+                elif wcs:
                     progressed = True
                     self._handle_cqes(peer, wcs)
 
@@ -293,8 +334,10 @@ class _ProgressEngine:
                 raise RuntimeError(
                     "cannot close ibverbs transport from a completion callback"
                 )
+            self._closing = True
             self._stopped = True
             self._cv.notify_all()
+            self._slot_cv.notify_all()
             thread = self._thread
         if thread is not None:
             thread.join()

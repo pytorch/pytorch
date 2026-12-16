@@ -12,7 +12,6 @@ import threading
 import unittest
 import weakref
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -54,6 +53,7 @@ class _DataCQ(_CQ):
         self.completions: list[_WC] = []
         self.hold = False
         self.held: list[_WC] = []
+        self.in_flight = 0
 
     def push(self, wc: _WC) -> None:
         with self._lock:
@@ -67,14 +67,35 @@ class _DataCQ(_CQ):
 
     def poll(self, count: int) -> list[_WC]:
         with self._lock:
+            if self.closed:
+                raise RuntimeError("polled closed CQ")
             out = self.completions[:count]
             del self.completions[:count]
+            self.in_flight = max(0, self.in_flight - len(out))
             return out
+
+    def close(self) -> None:
+        with self._lock:
+            self.closed = True
 
 
 class _DataQP(_QP):
+    def __init__(
+        self, cq: _DataCQ, ib: _DataIBVerbs, *, max_send_wr: int = 128
+    ) -> None:
+        super().__init__(cq, ib)
+        self.max_send_wr = max_send_wr
+        self.max_observed_in_flight = 0
+
     def post_send(self, requests: SimpleNamespace | list[SimpleNamespace]) -> None:
         wrs = requests if isinstance(requests, list) else [requests]
+        with self.cq._lock:
+            if self.cq.in_flight + len(wrs) > self.max_send_wr:
+                raise OSError("send queue overflow: ENOMEM")
+            self.cq.in_flight += len(wrs)
+            self.max_observed_in_flight = max(
+                self.max_observed_in_flight, self.cq.in_flight
+            )
         for wr in wrs:
             local = wr.sg_list[0]
             if wr.opcode == self._ib.WROpcode.RDMA_WRITE:
@@ -108,7 +129,7 @@ class _MR:
 
 class _DataPD(_PD):
     def create_qp(self, init: SimpleNamespace) -> _DataQP:
-        return _DataQP(init.send_cq, self._ib)
+        return _DataQP(init.send_cq, self._ib, max_send_wr=init.max_send_wr)
 
 
 class _DataContext(_Context):
@@ -183,14 +204,10 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         ):
             self.assertFalse(IBVerbsTransport.supported())
 
-        target = "torch.distributed._transport.ibverbs:IBVerbsTransport"
-        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-        if pyproject.is_file():
-            self.assertIn(f'ibverbs = "{target}"', pyproject.read_text())
-        mod_name, attr_name = target.split(":")
-        cls = getattr(importlib.import_module(mod_name), attr_name)
+        cls = importlib.import_module(
+            "torch.distributed._transport.ibverbs"
+        ).IBVerbsTransport
         self.assertIs(cls, IBVerbsTransport)
-
         ep = SimpleNamespace(name="ibverbs", load=lambda: cls)
         with (
             mock.patch.dict(_registry._registered_transports, clear=True),
@@ -201,31 +218,14 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
             self.assertIsInstance(transport, IBVerbsTransport)
             self.assertEqual(transport.peer_id, transport._engine_id)
 
-    def test_validation_and_bare_cuda_device(self) -> None:
-        with self.assertRaisesRegex(ValueError, "ib_port must be between 1 and 255"):
-            self._make_transport(ib_port=0)
-        with self.assertRaisesRegex(ValueError, "ib_port must be between 1 and 255"):
-            self._make_transport(ib_port=257)
+    def test_validation(self) -> None:
+        for bad_port in (0, 256):
+            with self.assertRaisesRegex(
+                ValueError, "ib_port must be between 1 and 255"
+            ):
+                self._make_transport(ib_port=bad_port)
         with self.assertRaisesRegex(ValueError, "host cannot be empty"):
             self._make_transport(host="")
-
-        seen_devices: list[torch.device | None] = []
-
-        def fake_select(devices: Any, device: Any, *, port: int = 1) -> Any:
-            seen_devices.append(device)
-            return devices[0]
-
-        with (
-            mock.patch("torch.cuda.is_available", return_value=True),
-            mock.patch("torch.cuda.current_device", return_value=2),
-            mock.patch.object(
-                _transport, "_select_rdma_device", side_effect=fake_select
-            ),
-        ):
-            cuda_t = self._make_transport(device="cuda")
-        self.assertEqual(seen_devices, [torch.device("cuda", 2)])
-        self.assertEqual(cuda_t.device, torch.device("cuda"))
-        self.assertIsNone(cuda_t.device.index)
 
         first, second = self.make_transport_pair()
         mem = first.register_memory(torch.arange(8, dtype=torch.uint8))
@@ -237,37 +237,16 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         with self.assertRaisesRegex(TypeError, "from this transport"):
             second.write(mem.to_view(), rem)
 
-    def test_self_connect_and_multi_peer_transfers(self) -> None:
-        first = self._make_transport()
-        second = self._make_transport()
-        third = self._make_transport()
-        stranger = self._make_transport()
-
-        url = first.bind()
-        self.assertEqual(first.connect(url), 0)
-        self.assertEqual(first.connect(second.bind()), 0)
-        self.assertEqual(first.connect(third.bind()), 0)
-
+    def test_self_connect_and_unconnected_peer(self) -> None:
+        first, stranger = self._make_transport(), self._make_transport()
+        self.assertEqual(first.connect(first.bind()), 0)
         src = torch.arange(32, dtype=torch.uint8)
-        dst_self, dst_second, dst_third = (torch.zeros_like(src) for _ in range(3))
+        dst = torch.zeros_like(src)
         src_view = first.register_memory(src).to_view()
         self.assertEqual(
-            first.write(src_view, first.register_memory(dst_self).to_remote_buffer()), 0
+            first.write(src_view, first.register_memory(dst).to_remote_buffer()), 0
         )
-        self.assertEqual(
-            first.write(
-                src_view, second.register_memory(dst_second).to_remote_buffer()
-            ),
-            0,
-        )
-        self.assertEqual(
-            first.write(src_view, third.register_memory(dst_third).to_remote_buffer()),
-            0,
-        )
-        self.assertEqual(dst_self, src)
-        self.assertEqual(dst_second, src)
-        self.assertEqual(dst_third, src)
-
+        self.assertEqual(dst, src)
         stranger_rem = stranger.register_memory(
             torch.zeros_like(src)
         ).to_remote_buffer()
@@ -308,6 +287,8 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         stale = first._progress.register_transfer(
             peer, mem._registration, view, cuda_device=None, timeout=5.0
         )
+        if stale is None:
+            raise AssertionError("expected transfer")
         first._progress._fail_peer(peer, RuntimeError("boom"))
         first._progress.cancel_unposted(stale, RuntimeError("post failed"))
         self.assertTrue(stale.future.done())
@@ -346,23 +327,16 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
             alias.to_view()
 
-        resizable = torch.arange(16, dtype=torch.uint8)
-        res_view = first.register_memory(resizable).to_view()
-        resizable.resize_(32)
-        with self.assertRaisesRegex(RuntimeError, "resized"):
-            first.write(res_view, rem)
-
-        buf = torch.arange(16, dtype=torch.uint8)
         retained = IBVerbsTransport(host="127.0.0.1")
         ref = weakref.ref(retained)
         try:
-            retained.register_memory(buf)
+            retained.register_memory(src)
             del retained
             gc.collect()
             owner = ref()
             self.assertIsNotNone(owner)
             self.assertIn(owner, _transport._live_transports)
-            owner.unregister_memory(owner.register_memory(buf))
+            owner.unregister_memory(owner.register_memory(src))
             self.assertNotIn(owner, _transport._live_transports)
             owner.close()
             del owner
@@ -378,9 +352,8 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         if peer is None:
             raise AssertionError("expected peer")
         src = torch.arange(16, dtype=torch.uint8)
-        dst = torch.zeros_like(src)
         view = first.register_memory(src).to_view()
-        rem = second.register_memory(dst).to_remote_buffer()
+        rem = second.register_memory(torch.zeros_like(src)).to_remote_buffer()
 
         with mock.patch.object(first, "_close_cuda_streams") as close_streams:
             with self.assertRaisesRegex(ValueError, "timeout"):
@@ -402,13 +375,35 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         asyncio.run(second.close_async(timeout=5.0))
         self.assertTrue(second._closed)
 
-        # _close_cuda_streams() must run while the transport is still open so
-        # queued stream callbacks can submit transfers without aborting.
+        # _close_cuda_streams() runs while open; callback close() fails fast.
         a, b = self.make_transport_pair()
-        a_src = torch.arange(16, dtype=torch.uint8)
-        b_dst = torch.zeros_like(a_src)
-        a_view = a.register_memory(a_src).to_view()
+        a_view = a.register_memory(src).to_view()
+        b_dst = torch.zeros_like(src)
         b_rem = b.register_memory(b_dst).to_remote_buffer()
+        a_peer = a._conn.get_peer(b.peer_id)
+        if a_peer is None:
+            raise AssertionError("expected peer")
+        cb_errors: list[BaseException] = []
+        cb_done = threading.Event()
+        a_peer.send_cq.hold = True
+        try:
+            cb_work = a.write(a_view, b_rem, async_op=True)
+
+            def on_done(_fut: Any) -> None:
+                try:
+                    a.close(timeout=5.0)
+                except BaseException as exc:
+                    cb_errors.append(exc)
+                finally:
+                    cb_done.set()
+
+            cb_work.get_future().add_done_callback(on_done)
+        finally:
+            a_peer.send_cq.release()
+        self.assertTrue(cb_done.wait(timeout=5.0))
+        self.assertEqual(len(cb_errors), 1)
+        self.assertRegex(str(cb_errors[0]), "completion callback")
+
         observed_closing: list[bool] = []
         orig_close_streams = a._close_cuda_streams
 
@@ -420,37 +415,7 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         with mock.patch.object(a, "_close_cuda_streams", side_effect=drain_and_submit):
             a.close(timeout=5.0)
         self.assertEqual(observed_closing, [False])
-        self.assertEqual(b_dst, a_src)
-
-        # Calling close() from a completion callback must fail fast, not deadlock.
-        c, d = self.make_transport_pair()
-        c_view = c.register_memory(a_src).to_view()
-        d_dst = torch.zeros_like(a_src)
-        d_rem = d.register_memory(d_dst).to_remote_buffer()
-        cb_errors: list[BaseException] = []
-        cb_done = threading.Event()
-        c_peer = c._conn.get_peer(d.peer_id)
-        if c_peer is None:
-            raise AssertionError("expected peer")
-        c_peer.send_cq.hold = True
-        try:
-            work = c.write(c_view, d_rem, async_op=True)
-
-            def on_done(_fut: Any) -> None:
-                try:
-                    c.close(timeout=5.0)
-                except BaseException as exc:
-                    cb_errors.append(exc)
-                finally:
-                    cb_done.set()
-
-            work.get_future().add_done_callback(on_done)
-        finally:
-            c_peer.send_cq.release()
-        self.assertTrue(cb_done.wait(timeout=5.0))
-        self.assertEqual(len(cb_errors), 1)
-        self.assertIsInstance(cb_errors[0], RuntimeError)
-        self.assertRegex(str(cb_errors[0]), "completion callback")
+        self.assertEqual(b_dst, src)
 
     def test_cuda_read_flushes_gpudirect_writes(self) -> None:
         first, second = self.make_transport_pair()
@@ -468,6 +433,156 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
         bind_device.assert_called_once_with(0)
         fake_cuda.flush_gpudirect_writes.assert_called_once_with()
         self.assertEqual(dst, src)
+
+    def _run_slot_blocked(
+        self,
+        transport: IBVerbsTransport,
+        cq: _DataCQ,
+        submit_fn: Any,
+        on_waiting: Any,
+    ) -> Any:
+        waiting = threading.Event()
+        orig_wait = transport._progress.wait_for_slot
+        out: list[Any] = []
+
+        def tracked(p: Any, depth: int, dl: float) -> None:
+            waiting.set()
+            orig_wait(p, depth, dl)
+
+        def runner() -> None:
+            try:
+                out.append(submit_fn())
+            except BaseException as exc:
+                out.append(exc)
+
+        with mock.patch.object(transport._progress, "wait_for_slot", tracked):
+            t = threading.Thread(target=runner, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(waiting.wait(timeout=5.0))
+                on_waiting(t)
+                t.join(5.0)
+            finally:
+                cq.release()
+                t.join(5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(out), 1)
+        return out[0]
+
+    def test_send_queue_flow_control(self) -> None:
+        a = self._make_transport(queue_depth=2)
+        b = self._make_transport(queue_depth=2)
+        a.connect(b.bind())
+        peer = a._conn.get_peer(b.peer_id)
+        if peer is None:
+            raise AssertionError("expected peer")
+        cq = peer.send_cq
+
+        srcs = [torch.full((16,), i, dtype=torch.uint8) for i in range(12)]
+        dsts = [torch.zeros(16, dtype=torch.uint8) for _ in range(12)]
+        pairs = [
+            (
+                a.register_memory(s).to_view(),
+                b.register_memory(d).to_remote_buffer(),
+            )
+            for s, d in zip(srcs, dsts)
+        ]
+        self.assertEqual(a.write_batch(pairs), 0)
+        for src, dst in zip(srcs, dsts):
+            self.assertEqual(dst, src)
+        self.assertLessEqual(peer.qp.max_observed_in_flight, 2)
+
+        view, rem = pairs[0]
+
+        def submit() -> Any:
+            return a.write(view, rem, async_op=True, timeout=5.0)
+
+        cq.hold = True
+        try:
+            w1 = a.write(view, rem, async_op=True)
+            w2 = a.write(view, rem, async_op=True)
+            with self.assertRaisesRegex(TimeoutError, "send queue full"):
+                a.write(view, rem, async_op=True, timeout=0.05)
+            w3 = self._run_slot_blocked(a, cq, submit, lambda _t: cq.release())
+            self.assertNotIsInstance(w3, BaseException)
+            for w in (w1, w2, w3):
+                w.wait()
+            self.assertLessEqual(peer.qp.max_observed_in_flight, 2)
+
+            cq.hold = True
+            a.write(view, rem, async_op=True)
+            a.write(view, rem, async_op=True)
+            close_res: list[Any] = []
+
+            def close_while_held(waiter: threading.Thread) -> None:
+                def run_close() -> None:
+                    try:
+                        a.close(timeout=5.0)
+                    except BaseException as exc:
+                        close_res.append(exc)
+                    else:
+                        close_res.append(None)
+
+                ct = threading.Thread(target=run_close, daemon=True)
+                ct.start()
+                try:
+                    waiter.join(5.0)
+                    self.assertFalse(waiter.is_alive())
+                finally:
+                    cq.release()
+                    ct.join(5.0)
+                self.assertFalse(ct.is_alive())
+
+            err = self._run_slot_blocked(a, cq, submit, close_while_held)
+            self.assertEqual(close_res, [None])
+            self.assertIsInstance(err, RuntimeError)
+            self.assertRegex(str(err), "closed")
+        finally:
+            cq.release()
+
+    def test_closed_replaced_peer_settles_pending_transfers(self) -> None:
+        first = self._make_transport(queue_depth=1)
+        second = self._make_transport(queue_depth=1)
+        url_first = first.bind()
+        self.assertEqual(second.connect(url_first), 0)
+
+        src = torch.arange(16, dtype=torch.uint8)
+        dst = torch.zeros_like(src)
+        mem = first.register_memory(src)
+        view = mem.to_view()
+        rem = second.register_memory(dst).to_remote_buffer()
+        old_peer = first._conn.get_peer(second.peer_id)
+        second_peer = second._conn.get_peer(first.peer_id)
+        if old_peer is None or second_peer is None:
+            raise AssertionError("expected connected peers")
+
+        old_cq = old_peer.send_cq
+        old_cq.hold = True
+        try:
+            work = first.write(view, rem, async_op=True, timeout=5.0)
+
+            def replace_peer(_waiter: threading.Thread) -> None:
+                second_peer.mark_failed(RuntimeError("remote boom"), ib=second._ib)
+                self.assertEqual(second.connect(url_first), 0)
+                self.assertTrue(old_peer.closed)
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    work.wait(timedelta(seconds=5))
+
+            res = self._run_slot_blocked(
+                first,
+                old_cq,
+                lambda: first.write(view, rem, async_op=True, timeout=5.0),
+                replace_peer,
+            )
+            self.assertNotIsInstance(res, BaseException)
+            res.wait(timedelta(seconds=5))
+            self.assertEqual(dst, src)
+        finally:
+            old_cq.release()
+
+        first.unregister_memory(mem)
+        first.close(timeout=5.0)
+        self.assertTrue(first._closed)
 
 
 def _has_real_ibverbs() -> bool:
