@@ -977,21 +977,20 @@ def _sfdp_pattern_32(query, key, value, attn_bias, attn_mask, sinks, scale_facto
     return attn_weight.matmul(value)
 
 
-# The sink becomes an extra key with zero K/V whose mask column holds the sink
-# logit. Padding by a full block of 8 keeps the key length a multiple of 8 when
-# the original one is, so the mask needs no further padding for alignment.
-_SINK_KV_PAD = 8
-
-
 def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
+    # The sink becomes an extra key with zero K/V whose mask column holds the
+    # sink logit. The appended keys round the key length up to a multiple of 8,
+    # so the mask needs no further padding for alignment.
     counters["inductor"]["fuse_attention"] += 1
+    kv_len = key.size(-2)
+    n_pad = 8 - kv_len % 8
     mask = attn_bias.to(dtype=query.dtype) + attn_mask.to(dtype=query.dtype)
-    mask = mask.expand(*sinks.shape[:-1], key.size(-2))
-    pad_shape = (*sinks.shape[:-1], _SINK_KV_PAD - 1)
+    mask = mask.expand(*sinks.shape[:-1], kv_len)
+    pad_shape = (*sinks.shape[:-1], n_pad - 1)
     pad = sinks.new_full(pad_shape, float("-inf"), dtype=query.dtype)
     mask = torch.cat([mask, sinks.to(dtype=query.dtype), pad], dim=-1)
-    zero_key = key.new_zeros(*key.shape[:-2], _SINK_KV_PAD, key.size(-1))
-    zero_value = value.new_zeros(*value.shape[:-2], _SINK_KV_PAD, value.size(-1))
+    zero_key = key.new_zeros(*key.shape[:-2], n_pad, key.size(-1))
+    zero_value = value.new_zeros(*value.shape[:-2], n_pad, value.size(-1))
     return _scaled_dot_product_attention(
         query,
         torch.cat([key, zero_key], dim=-2),
@@ -1070,31 +1069,33 @@ def _sfdp_params_check(match, *, reject_zero_scale=False):
     add_mask_node = filter_nodes(match.nodes, aten.add.Tensor)
     # Has attn_mask add.
     if len(add_mask_node) > 0:
-        attn_mask_node = add_mask_node[0].args[1]
-        # attn_mask_node may be a float/int number.
-        if not hasattr(attn_mask_node, "meta"):
-            return False
-        attn_mask = attn_mask_node.meta["val"]  # type: ignore[union-attr]
-        # Make sure attn_mask.dtype == query.dtype or attn_mask.dtype == torch.bool
-        # attn_mask.dtype == torch.float for models like albert.
-        if (
-            not isinstance(attn_mask, torch.Tensor)
-            or not (
-                attn_mask.dtype == query.dtype
-                or attn_mask.dtype == torch.bool
-                or attn_mask.dtype == torch.float
-            )
-            or query.device != attn_mask.device
-            # When we tensorify floats we end up turning floats
-            # into 0d scalar tensors. It doesn't make any sense
-            # to have a 0d scalar tensor attention mask so
-            # conveniently we can insert this check to get
-            # tests that erroneously passing in a float
-            # attention mask to fail as expected.
-            or attn_mask.dim() == 0
-        ):
-            return False
+        return _is_supported_attn_mask(add_mask_node[0].args[1], query)
     return True
+
+
+def _is_supported_attn_mask(attn_mask_node, query):
+    # attn_mask_node may be a float/int number.
+    if not hasattr(attn_mask_node, "meta"):
+        return False
+    attn_mask = attn_mask_node.meta["val"]
+    # Make sure attn_mask.dtype == query.dtype or attn_mask.dtype == torch.bool
+    # attn_mask.dtype == torch.float for models like albert.
+    return (
+        isinstance(attn_mask, torch.Tensor)
+        and (
+            attn_mask.dtype == query.dtype
+            or attn_mask.dtype == torch.bool
+            or attn_mask.dtype == torch.float
+        )
+        and query.device == attn_mask.device
+        # When we tensorify floats we end up turning floats
+        # into 0d scalar tensors. It doesn't make any sense
+        # to have a 0d scalar tensor attention mask so
+        # conveniently we can insert this check to get
+        # tests that erroneously passing in a float
+        # attention mask to fail as expected.
+        and attn_mask.dim() != 0
+    )
 
 
 def _sfdp_extra_check(
@@ -1128,10 +1129,19 @@ def _sfdp_extra_check(
 
 
 def _sfdp_sink_check(match):
+    if not _sfdp_extra_check(aten.mul.Tensor)(match):
+        return False
+    query = match.kwargs["query"].meta["val"]
+    masks = (match.kwargs["attn_bias"], match.kwargs["attn_mask"])
+    if not all(_is_supported_attn_mask(m, query) for m in masks):
+        return False
     # the serialized pattern leaves the sink's shape Ignored(), and the
     # replacement handles a single sink column only
     sinks = match.kwargs["sinks"].meta["val"]
-    return sinks.size(-1) == 1 and _sfdp_extra_check(aten.mul.Tensor)(match)
+    key = match.kwargs["key"].meta["val"]
+    value = match.kwargs["value"].meta["val"]
+    # rules out a bias or mask that broadcasts the key length out to a wider score
+    return sinks.size(-1) == 1 and key.size(-2) == value.size(-2)
 
 
 def partialize_and_update_signature(func, **kwargs):
