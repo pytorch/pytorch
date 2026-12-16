@@ -15,10 +15,10 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 #include "include/Config.h"
 #include "include/GenericTraceActivity.h"
@@ -403,12 +403,12 @@ TEST(OutputJsonTest, MemoryLoggerReplaysOverheadInfo) {
   trace.save(traceFile.path());
 
   const auto data = nlohmann::json::parse(readFile(traceFile.path()));
-  std::optional<std::string> laneName;
+  std::vector<std::string> laneNames;
   for (const auto& event : data["traceEvents"]) {
     if (event.value("name", "") == "process_name" && event.contains("pid") &&
         event["pid"] == -1) {
-      laneName = event.at("args").at("name").get<std::string>();
+      laneNames.push_back(event.at("args").at("name").get<std::string>());
     }
   }
-  EXPECT_EQ(laneName, "XPU Overhead & Sync");
+  EXPECT_EQ(laneNames, std::vector<std::string>{"XPU Overhead & Sync"});
 }

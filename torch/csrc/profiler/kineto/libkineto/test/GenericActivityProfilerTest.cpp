@@ -57,7 +57,7 @@ TEST(GenericActivityProfilerTest, FinalizeTraceLogsSessionOverheadLaneName) {
   auto child = std::make_unique<MockActivityProfiler>(activities);
   child->overhead_lane_name = "Mock Overhead";
 
-  GenericActivityProfiler profiler(/*cpuOnly=*/true);
+  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
   profiler.addChildActivityProfiler(std::move(child));
 
   const auto now = system_clock::now();
