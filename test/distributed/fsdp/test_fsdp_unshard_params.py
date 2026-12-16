@@ -78,6 +78,8 @@ class TestUnshardParamsBase(FSDPTestContinuous):
             cls.pg.bound_device_id = torch.device(cls.device_type, rank)
 
     def setUp(self):
+        if self.device_type == "cpu":
+            self.skipTest("requires an accelerator")
         if torch.get_device_module(self.device_type).device_count() < self.world_size:
             self.skipTest(f"requires {self.world_size} {self.device_type} devices")
         super().setUp()
@@ -915,19 +917,16 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
 instantiate_device_type_tests(
     TestUnshardParams,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestUnshardParamsNoShard,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestUnshardParamsErrors,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 if __name__ == "__main__":
