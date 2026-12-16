@@ -6516,11 +6516,23 @@ class GraphModule(torch.nn.Module):
             def __init__(self):
                 self.__round__ = lambda: 5
 
+        class Shadowed:
+            def __init__(self):
+                self.__round__ = lambda: 2
+
+            def __round__(self):
+                return 1
+
+        class RoundNone:
+            __round__ = None
+
         cases = {
             "str": lambda: round("abc"),
             "object": lambda: round(NoRound()),
             "instance_attr": lambda: round(InstanceRound()),
             "ndigits": lambda: round([1], 2),
+            "shadowed": lambda: round(Shadowed()),
+            "none": lambda: round(RoundNone()),
         }
         for name, case in cases.items():
 
