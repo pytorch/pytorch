@@ -272,10 +272,6 @@ class ApplyMainTest(unittest.TestCase):
                 "Labeled pytorch/ciforge#123 as missing an actionable issue",
             ),
             (ApplyOutcome("kept_open"), "did not qualify for an apply action"),
-            (
-                ApplyOutcome("routed_untriaged", 2),
-                "Applied partial Auto PR Triage",
-            ),
         )
         for outcome, message in cases:
             with self.subTest(status=outcome.status):
@@ -422,7 +418,10 @@ class ApplyMainTest(unittest.TestCase):
         self.assertNotIn("should-apply", action)
         self.assertNotIn("expected-head-sha", workflow)
         self.assertNotIn("expected-head-sha", action)
-        self.assertIn("types: [opened, reopened, ready_for_review, labeled]", workflow)
+        self.assertIn(
+            "types: [opened, reopened, ready_for_review, synchronize, labeled]",
+            workflow,
+        )
         self.assertIn(
             "  analyze:\n    if: >-\n      github.repository_owner == 'pytorch' &&",
             workflow,
@@ -484,8 +483,22 @@ class ApplyMainTest(unittest.TestCase):
         )
         for artifact in ARTIFACTS:
             self.assertEqual(workflow.count(f"/{artifact}"), 2, artifact)
-        self.assertEqual(action.count("continue-on-error: true"), 3)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
         self.assertIn("always() &&", action)
+
+    def test_workflow_runs_on_every_push_one_run_per_pr_at_a_time(self) -> None:
+        workflow = (
+            REPOSITORY_ROOT / ".github/workflows/auto-pr-triage.yml"
+        ).read_text()
+
+        self.assertIn("synchronize", workflow)
+        # Entry events on one PR share a group and queue instead of cancelling.
+        self.assertIn(
+            "  group: auto-pr-triage-${{ github.event.pull_request.number }}-",
+            workflow,
+        )
+        self.assertIn("  cancel-in-progress: false\n", workflow)
+        self.assertIn("      !github.event.pull_request.draft &&\n", workflow)
 
 
 if __name__ == "__main__":

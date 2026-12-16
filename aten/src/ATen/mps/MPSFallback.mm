@@ -98,6 +98,13 @@ static Tensor slow_conv2d_forward_mps(const Tensor& self,
   TORCH_INTERNAL_ASSERT(false, __func__, " should not be called for both tensors on MPS device");
 }
 
+// cpu_fallback writes CPU results back into mutated MPS arguments through this op.
+// It is cross-device by design, so it is registered here, bypassing the generated device check.
+static Tensor copy_from_and_resize_mps(const Tensor& self, const Tensor& dst) {
+  const_cast<Tensor&>(dst).resize_as_(self);
+  return const_cast<Tensor&>(dst).copy_(self);
+}
+
 TORCH_LIBRARY_IMPL(_, MPS, m) {
   static const auto enable_mps_fallback = c10::utils::get_env("PYTORCH_ENABLE_MPS_FALLBACK");
   if (!enable_mps_fallback || enable_mps_fallback == "0") {
@@ -113,6 +120,7 @@ TORCH_LIBRARY_IMPL(aten, MPS, m) {
   // to fallback on CPU, otherwise we will error out.
   m.impl("embedding_renorm_", torch::CppFunction::makeFromBoxedFunction<&mps_fallback>());
   m.impl("_slow_conv2d_forward", slow_conv2d_forward_mps);
+  m.impl("_copy_from_and_resize", copy_from_and_resize_mps);
 }
 
 } // namespace at

@@ -229,18 +229,16 @@ def is_available() -> bool:
     """
     if not _is_compiled():
         return False
-    counter = torch._C._monitor._WaitCounter("pytorch.wait_counter.cuda.is_available")
-    with counter.guard():
-        if _nvml_based_avail():
-            # The user has set an env variable to request this availability check that attempts to avoid fork poisoning by
-            # using NVML at the cost of a weaker CUDA availability assessment. Note that if NVML discovery/initialization
-            # fails, this assessment falls back to the default CUDA Runtime API assessment (`cudaGetDeviceCount`)
-            return device_count() > 0
-        else:
-            # The default availability inspection never throws and returns 0 if the driver is missing or can't
-            # be initialized. This uses the CUDA Runtime API `cudaGetDeviceCount` which in turn initializes the CUDA Driver
-            # API via `cuInit`
-            return torch._C._cuda_getDeviceCount() > 0
+    if _nvml_based_avail():
+        # The user has set an env variable to request this availability check that attempts to avoid fork poisoning by
+        # using NVML at the cost of a weaker CUDA availability assessment. Note that if NVML discovery/initialization
+        # fails, this assessment falls back to the default CUDA Runtime API assessment (`cudaGetDeviceCount`)
+        return device_count() > 0
+    else:
+        # The default availability inspection never throws and returns 0 if the driver is missing or can't
+        # be initialized. This uses the CUDA Runtime API `cudaGetDeviceCount` which in turn initializes the CUDA Driver
+        # API via `cuInit`
+        return torch._C._cuda_getDeviceCount() > 0
 
 
 def is_bf16_supported(including_emulation: bool = True):
@@ -1362,7 +1360,7 @@ def get_gencode_flags() -> str:
     arch_list_ = [arch.split("_") for arch in arch_list]
     return " ".join(
         [
-            f"-gencode compute=compute_{arch},code={kind}_{arch}"
+            f"-gencode arch=compute_{arch},code={kind}_{arch}"
             for (kind, arch) in arch_list_
         ]
     )
@@ -1370,7 +1368,8 @@ def get_gencode_flags() -> str:
 
 def current_device() -> int:
     r"""Return the index of a currently selected device."""
-    _lazy_init()
+    if not _initialized or _is_in_bad_fork():
+        _lazy_init()
     return torch._C._cuda_getDevice()
 
 
