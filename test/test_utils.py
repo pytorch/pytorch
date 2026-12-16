@@ -1737,5 +1737,24 @@ class TestEnv(TestCase):
         self.assertIsNot(os.putenv, torch._utils._torch_putenv)
 
 
+class TestShowPickle(TestCase):
+    def test_fake_object_pp_format_args_and_state(self):
+        import io
+        import pprint
+
+        from torch.utils.show_pickle import FakeObject
+
+        obj = FakeObject("module", "name", (1, 2))
+        obj.__setstate__({"state": 3})
+        printer = pprint.PrettyPrinter()
+        stream = io.StringIO()
+
+        FakeObject.pp_format(printer, obj, stream, 0, 0, {}, 0)
+
+        output = stream.getvalue()
+        self.assertIn("module.name(1, 2)(state=", output)
+        self.assertIn("{'state': 3}", output)
+
+
 if __name__ == "__main__":
     run_tests()

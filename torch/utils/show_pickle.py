@@ -30,18 +30,17 @@ class FakeObject:
         if not obj.args and obj.state is None:
             stream.write(repr(obj))
             return
-        if obj.state is None:
+        if obj.args:
             stream.write(f"{obj.module}.{obj.name}")
             printer._format(obj.args, stream, indent + 1, allowance + 1, context, level)
-            return
-        if not obj.args:
-            stream.write(f"{obj.module}.{obj.name}()(state=\n")
+        else:
+            stream.write(f"{obj.module}.{obj.name}()")
+        if obj.state is not None:
+            stream.write("(state=\n")
             indent += printer._indent_per_level
             stream.write(" " * indent)
             printer._format(obj.state, stream, indent, allowance + 1, context, level + 1)
             stream.write(")")
-            return
-        raise Exception("Need to implement")  # noqa: TRY002
 
 
 class FakeClass:
