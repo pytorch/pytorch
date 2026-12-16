@@ -423,53 +423,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       ncclResult_t status,
       std::chrono::milliseconds timeout,
       std::string_view operation);
-
-  // One ncclGroupStart()/ncclGroupEnd() around an operation's calls, so the
-  // kernels are enqueued before the work records its end event: a
-  // non-blocking communicator may otherwise defer a launch past the event,
-  // and wait() then returns with stale data. (TorchComms fix D109625550.)
-  // Inside a coalescing window the calls are held, so there is no group to
-  // open; the window opens the only one when it closes. The destructor
-  // closes a group a failed call left open.
-  struct GroupGuard {
-    GroupGuard(ProcessGroupNCCL* pg, std::chrono::milliseconds timeout)
-        : pg_(pg), timeout_(timeout), open_(!pg->coalescing_active_) {
-      if (open_) {
-        NCCL_CHECK(
-            pg_->nccl_api_,
-            pg_->nccl_comm_,
-            pg_->nccl_api_->groupStart(),
-            "NCCL GroupStart failed");
-      }
-    }
-    GroupGuard(const GroupGuard&) = delete;
-    GroupGuard& operator=(const GroupGuard&) = delete;
-    GroupGuard(GroupGuard&& other) noexcept
-        : pg_(other.pg_), timeout_(other.timeout_), open_(other.open_) {
-      other.open_ = false;
-    }
-    ~GroupGuard() {
-      if (open_) {
-        NCCL_CHECK_IGNORE(
-            pg_->nccl_api_, pg_->nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-      }
-    }
-    void end() {
-      if (open_) {
-        open_ = false;
-        pg_->waitForNcclOperation(
-            pg_->nccl_api_->groupEnd(), timeout_, "NCCL GroupEnd failed");
-      }
-    }
-
-   private:
-    ProcessGroupNCCL* pg_;
-    std::chrono::milliseconds timeout_;
-    bool open_;
-  };
-  GroupGuard ncclGroup(std::chrono::milliseconds timeout) {
-    return GroupGuard(this, timeout);
-  }
   // Communicator lifecycle calls reach NCCL at once, so they can't run
   // while data calls on this communicator are still held.
   // NCCL groups are thread-local, so a window closing inside another
@@ -548,6 +501,53 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Runs a *_coalesced operation, in a group of its own if it is standalone.
   c10::intrusive_ptr<::c10d::Work> runCoalesced(
       c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue);
+
+  // One ncclGroupStart()/ncclGroupEnd() around an operation's calls, so the
+  // kernels are enqueued before the work records its end event: a
+  // non-blocking communicator may otherwise defer a launch past the event,
+  // and wait() then returns with stale data. (TorchComms fix D109625550.)
+  // Inside a coalescing window the calls are held, so there is no group to
+  // open; the window opens the only one when it closes.
+  // Call end() after the last call and before recordEnd(): it ends the group
+  // and waits up to the timeout for the launch. The destructor only closes a
+  // group that a failed call left open, so that the thread's next operation
+  // does not run inside it. It does not wait, and it logs a groupEnd error
+  // instead of throwing, because the call's own error is propagating.
+  struct [[nodiscard]] GroupGuard {
+    GroupGuard(ProcessGroupNCCL* pg, std::chrono::milliseconds timeout)
+        : pg_(pg), timeout_(timeout), open_(!pg->coalescing_active_) {
+      if (open_) {
+        NCCL_CHECK(
+            pg_->nccl_api_,
+            pg_->nccl_comm_,
+            pg_->nccl_api_->groupStart(),
+            "NCCL GroupStart failed");
+      }
+    }
+    GroupGuard(const GroupGuard&) = delete;
+    GroupGuard& operator=(const GroupGuard&) = delete;
+    ~GroupGuard() {
+      if (open_) {
+        NCCL_CHECK_IGNORE(
+            pg_->nccl_api_, pg_->nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+      }
+    }
+    void end() {
+      if (open_) {
+        open_ = false;
+        pg_->waitForNcclOperation(
+            pg_->nccl_api_->groupEnd(), timeout_, "NCCL GroupEnd failed");
+      }
+    }
+
+   private:
+    ProcessGroupNCCL* pg_;
+    std::chrono::milliseconds timeout_;
+    bool open_;
+  };
+  GroupGuard ncclGroup(std::chrono::milliseconds timeout) {
+    return GroupGuard(this, timeout);
+  }
 
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
