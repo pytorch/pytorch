@@ -2396,11 +2396,7 @@ class BuiltinVariable(TypeVariable):
             )
             return SymNodeVariable.create(tx, proxy, None)
         elif isinstance(a, ConstantVariable) and isinstance(b, ConstantVariable):
-            value = self.fn(
-                a.as_python_constant(),
-                b.as_python_constant(),
-            )
-            return VariableTracker.build(tx, value)
+            return constant_fold(self.fn, tx, [a, b], {})
         return None
 
     call_min = _call_min_max
