@@ -33,6 +33,83 @@ label_parents:
   "module: compile-time": "oncall: pt2"
   "module: tvm": "module: dynamo"
   "module: pt2 optimizer": "module: dynamo"
+  "inductor: compile on one rank": "module: inductor"
+  "inductor: compile worker pools": "module: inductor"
+  "inductor: cutedsl backend": "module: inductor"
+  "inductor: flex gemm": "module: inductor"
+  "inductor: loop ordering": "module: inductor"
+  "inductor: nested reductions": "module: inductor"
+  "inductor: scheduler and fusion": "module: inductor"
+  "inductor: tiling": "module: inductor"
+  "inductor: complex dtypes": "module: inductor"
+  "inductor: collective bucketing": "module: inductor"
+  "inductor: distributed fx passes": "module: inductor"
+  "inductor: comm and memory reordering": "module: inductor"
+  "inductor: overlap scheduler": "module: inductor"
+  "inductor: runtime estimation": "module: inductor"
+  "inductor: slice scatter chunking": "module: inductor"
+  "inductor: scaled mm and grouped mm": "module: inductor"
+  "inductor: templates": "module: inductor"
+  "inductor: tma and block pointers": "module: inductor"
+  "inductor: split cat passes": "module: inductor"
+  "inductor: group and batch fusion": "module: inductor"
+  "inductor: pdl": "module: inductor"
+  "inductor: cutlass": "module: inductor"
+  "module: nvgemm": "module: inductor"
+  "inductor: jagged lowerings": "module: inductor"
+  "inductor: native matmul": "module: inductor"
+  "inductor: combo kernels": "module: inductor"
+  "inductor: mix order reductions": "module: inductor"
+  "inductor: pad mm": "module: inductor"
+  "inductor: subgraph compilation": "module: inductor"
+  "inductor: triton autotuner": "module: inductor"
+  "inductor: triton launcher": "module: inductor"
+  "inductor: autotune subprocess": "module: inductor"
+  "inductor: compile-time benchmarking": "module: inductor"
+  "inductor: runtime benchmarking": "module: inductor"
+  "inductor: autotune selection": "module: inductor"
+  "inductor: autoheuristic": "module: inductor"
+  "inductor: async compile": "module: inductor"
+  "inductor: bitwise fidelity": "module: inductor"
+  "inductor: batch invariance": "module: inductor"
+  "inductor: collective lowerings": "module: inductor"
+  "inductor: compile_fx pipeline": "module: inductor"
+  "inductor: control dependencies": "module: inductor"
+  "inductor: cpp builder": "module: inductor"
+  "inductor: dependency analysis": "module: inductor"
+  "inductor: dtype and numerics": "module: inductor"
+  "inductor: mutation and effects ir": "module: inductor"
+  "inductor: extern kernels and fallbacks": "module: inductor"
+  "inductor: fx pass infra": "module: inductor"
+  "inductor: fx ir wrapper": "module: inductor"
+  "inductor: gemm lowerings": "module: inductor"
+  "inductor: graph lowering": "module: inductor"
+  "inductor: index analysis": "module: inductor"
+  "inductor: layout constraints": "module: inductor"
+  "inductor: ir": "module: inductor"
+  "inductor: joint graph passes": "module: inductor"
+  "inductor: kernel provenance": "module: inductor"
+  "inductor: lowerings": "module: inductor"
+  "inductor: memory planning": "module: inductor"
+  "inductor: micro pipeline tp": "module: inductor"
+  "inductor: noop removal": "module: inductor"
+  "inductor_pattern_match": "module: inductor"
+  "inductor: post grad passes": "module: inductor"
+  "inductor: pre grad passes": "module: inductor"
+  "inductor: python wrapper": "module: inductor"
+  "inductor: rng": "module: inductor"
+  "inductor: atomic contention": "module: inductor"
+  "inductor: reductions": "module: inductor"
+  "inductor: test infra": "module: inductor"
+  "inductor: runtime cache": "module: inductor"
+  "inductor: runtime debug checks": "module: inductor"
+  "inductor: sdpa pattern fusion": "module: inductor"
+  "inductor: triton codegen": "module: inductor"
+  "inductor: triton pointwise ops": "module: inductor"
+  "inductor: sort and scan": "module: inductor"
+  "inductor: views and strides": "module: inductor"
+  "inductor: aot autograd boundary": "module: inductor"
+  "inductor: layout and padding": "module: inductor"
   "module: aotdispatch": "module: pt2-dispatcher"
   "module: fakeTensor": "module: pt2-dispatcher"
   "module: ProxyTensor": "module: pt2-dispatcher"
@@ -318,11 +395,11 @@ ownership:
       - /torch/csrc/mtia/: [egienvalue]
   - name: cuda
     labels: ["module: cuda"]
-    owners: [Aidyn-A, eqy, syed-ahmed]
+    owners: [Aidyn-A, eqy, syed-ahmed, galv]
     section: backend_cuda
     paths:
-      - /aten/src/ATen/cuda/: [eqy, syed-ahmed, Aidyn-A]
-      - /aten/src/ATen/native/cuda/: [eqy, syed-ahmed, Aidyn-A]
+      - /aten/src/ATen/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
+      - /aten/src/ATen/native/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
       - /test/test_cow.py
       - /test/test_cuda.py
       - /test/test_cuda_compatibility.py
@@ -332,11 +409,11 @@ ownership:
       - /test/test_cuda_nvml_based_avail.py
       - /test/test_cuda_primary_ctx.py
       - /test/test_cuda_sanitizer.py
-      - /torch/backends/cuda/: [eqy, syed-ahmed, Aidyn-A]
+      - /torch/backends/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
       - /torch/backends/cusparselt/
-      - /torch/csrc/cuda/: [eqy, syed-ahmed, Aidyn-A]
-      - /torch/cuda/: [eqy, syed-ahmed, Aidyn-A]
-      - /c10/cuda/: [eqy, syed-ahmed, Aidyn-A]
+      - /torch/csrc/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
+      - /torch/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
+      - /c10/cuda/: [eqy, syed-ahmed, Aidyn-A, galv]
   - name: cublas_cuda
     labels: ["module: cuda", "module: cublas"]
     owners: [drisspg, slayton58]
@@ -698,7 +775,6 @@ ownership:
       - /.ci/docker/manywheel/: [atalman, huydhn, malfet, zklaus]
       - /.ci/flash-attention/: [atalman, huydhn, malfet, zklaus]
       - /.ci/libtorch/: [atalman, huydhn, malfet, zklaus]
-      - /.ci/magma/: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/binary_*: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/check_binary.sh: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/check_wheel_soabi.py: [atalman, huydhn, malfet, zklaus]
@@ -718,7 +794,6 @@ ownership:
       - /.github/workflows/_build-triton-wheel-linux.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/_upload-triton-wheel.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-almalinux-images.yml: [atalman, huydhn, malfet, zklaus]
-      - /.github/workflows/build-magma-*: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-manywheel-images*: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-triton-wheel.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/create_release.yml: [atalman, huydhn, malfet, zklaus]
@@ -1829,6 +1904,7 @@ ownership:
       - /.claude/
       - /.github/actions/pi-agent/
       - /.github/copilot-instructions.md
+      - /.github/greenlight/: [jeanschmidt, ezyang, drisspg, albanD]
       - /.github/pi/
       - /.github/workflows/claude-autorevert-advisor.yml
       - /.github/workflows/claude-code.yml

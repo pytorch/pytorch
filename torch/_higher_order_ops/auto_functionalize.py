@@ -843,7 +843,7 @@ def _do_auto_functionalize_v2_for_generic_mutable_operator(
             arg_to_base_index[arg_name] = {}
             for i, tensor in enumerate(arg):
                 if tensor is None:
-                    arg_to_base_index[arg_name].append(None)
+                    arg_to_base_index[arg_name][i] = None
                     continue
 
                 update_dict(tensor, arg_name, i)

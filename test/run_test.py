@@ -234,6 +234,11 @@ ROCM_BLOCKLIST = [
 if TEST_WITH_ROCM and isRocmArchAnyOf(("gfx1100",)):
     # Some autotune tests on gfx1100 are hanging, disable for now
     ROCM_BLOCKLIST.append("inductor/test_max_autotune")
+    # TestOrigami drives the same max-autotune GEMM compiles as the
+    # hanging test_max_autotune cases. Keep off gfx1100 until verified there
+    # with a direct run of test/inductor/test_origami.py (this blocklist entry
+    # also filters an explicit --include), then drop this line.
+    ROCM_BLOCKLIST.append("inductor/test_origami")
     # ROCm 7.2 gfx1100 started timing out due to these
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_dynamic_shapes")
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_opinfo")
@@ -406,6 +411,7 @@ CI_SERIAL_LIST = [
     "test_backward_compatible_arguments",  # OOM
     "test_autocast",  # OOM
     "test_native_mha",  # OOM
+    "inductor/test_cudagraph_pool_borrow",  # GiB-sized cudagraph pools: OOM
     "test_module_hooks",  # OOM
     "inductor/test_max_autotune",
     "inductor/test_cutlass_backend",  # slow due to many nvcc compilation steps,
@@ -2032,6 +2038,9 @@ def parse_args():
     if "--" in extra:
         extra.remove("--")
     args.additional_args = extra
+    # Overrides an explicit --upload-artifacts-while-running for the whole runner
+    if os.environ.get("PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING") == "1":
+        args.upload_artifacts_while_running = False
     return args
 
 
@@ -2289,9 +2298,7 @@ def get_selected_tests(options) -> list[str]:
                     "test_ops",
                     # Output mismatch errors and long running tests
                     "test_linalg",
-                    "test_matmul_cuda",
                     "functorch/test_ops",
-                    "test_scaled_matmul_cuda",
                 ]
             )
 

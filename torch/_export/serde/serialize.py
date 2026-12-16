@@ -1430,7 +1430,9 @@ class GraphModuleSerializer(metaclass=Final):
                         return Argument.create(as_bools=[])
                     elif isinstance(elem_type, torch.IntType):
                         return Argument.create(as_ints=[])
-                    elif isinstance(elem_type, torch.FloatType):
+                    # An empty Scalar[] has no element to pick int or float
+                    # from; it deserializes to [] either way.
+                    elif isinstance(elem_type, (torch.FloatType, torch.NumberType)):
                         return Argument.create(as_floats=[])
                     elif isinstance(elem_type, torch.StringType):
                         return Argument.create(as_strings=[])

@@ -3617,6 +3617,12 @@ class BaseSchedulerNode:
                     input_buf
                     and V.graph.wrapper_code.can_reuse(input_buf, self)
                     and not isinstance(input_buf.defining_op, NopKernelSchedulerNode)
+                    # A buffer that doesn't borrow (e.g. an output) must not take
+                    # over borrowed memory.
+                    and not (
+                        not V.graph.wrapper_code.borrows(buf_node)
+                        and V.graph.wrapper_code.borrows(input_buf.node)
+                    )
                 ):
                     if input_buf.users is None:
                         raise AssertionError("expected input_buf.users to be set")
@@ -5980,6 +5986,15 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             node for node in filtered_nodes if not node.has_strict_reduction()
         ]
 
+        # A split scan runs across many blocks only through TritonSplitScanKernel;
+        # a combo kernel would emit it as a single-block scan.
+        split_scans = [x for x in filtered_nodes if x.is_split_scan()]
+        if split_scans:
+            log.debug(
+                "ComboKernels: %d split scan nodes are filtered", len(split_scans)
+            )
+            filtered_nodes = [x for x in filtered_nodes if not x.is_split_scan()]
+
         # Filter out reduction nodes if combo_kernels_pointwise_only is enabled
         if config.combo_kernels_pointwise_only:
             reduction_nodes = [x for x in filtered_nodes if x.is_reduction()]
@@ -6949,7 +6964,7 @@ class Scheduler:
                 OrderedSet(V.graph.get_output_names()),
             )
 
-        if config.combo_kernels:
+        if config.combo_kernels and not config.no_fusion:
             with dynamo_timed(
                 "Scheduler.create_combo_kernel_nodes",
                 log_pt2_compile_event=True,
@@ -7306,6 +7321,8 @@ class Scheduler:
             raise NotImplementedError(node)
 
     def create_foreach_nodes(self) -> None:
+        if config.no_fusion:
+            return
         removed_node_names: OrderedSet[str] = OrderedSet()
         fe_nodes = []
         kept_node_names = self.name_to_fused_node.keys()
@@ -8203,9 +8220,9 @@ class Scheduler:
                     continue
 
                 # aten won, so widen its coverage across the dynamic dim.
-                # Unlike the select_algorithm sites this runs after finalize(),
-                # so it already sees decided layouts. Not on the conflict
-                # fallback: the rebuild reads the constraint.
+                # Queued like the select_algorithm sites, so it runs once the
+                # graph's layouts are final. Not on the conflict fallback: the
+                # rebuild reads the constraint.
                 with ir.IRNode.current_origins(multi_node.origins):
                     out_tensorbox = min_node_unfused.output_node()
                 if not has_layout_conflict:
@@ -8977,8 +8994,11 @@ class Scheduler:
                             break
                         elif res and fusible_choice:
                             choice.precompile()
+                            # XPU's static launcher reports n_regs == 0 (Level Zero
+                            # cannot query a register count); _fuse_epilogue
+                            # already treats missing register info as "allow".
                             # pyrefly: ignore [missing-attribute]
-                            if not (res.launchers and choice.n_regs):
+                            if not res.launchers or choice.n_regs is None:
                                 raise AssertionError(
                                     "expected res.launchers and choice.n_regs to be set"
                                 )
@@ -11621,6 +11641,8 @@ class Scheduler:
         Speculative loop mutations (reordering, reindexing) are automatically
         rolled back if the fusion decision ultimately fails.
         """
+        if config.no_fusion:
+            return False
         memory_state = self._fusion_memory_state
         is_nested_fusion = False
         if memory_state is not None:
@@ -14205,6 +14227,11 @@ class Scheduler:
                     previous_nodes_by_stream.pop(stream_key, None)
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
+
+        if self.current_stream_idx is not None:
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
+            self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
