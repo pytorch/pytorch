@@ -86,9 +86,9 @@ def _multi_tensor_zeropower_via_newtonschulz(
     """
     Multi-tensor version of :func:`_zeropower_via_newtonschulz`.
 
-    Plain tensor updates that have the same shape are copied into bf16 batches (up to
-    some batch numel threshold), on which the Newton-Schulz iterations run with
-    ``bmm`` / ``baddbmm``.
+    Plain tensor updates that have the same shape and device are copied into bf16
+    batches (up to some batch numel threshold), on which the Newton-Schulz iterations
+    run with ``bmm`` / ``baddbmm``.
 
     To keep the peak memory low, the entries of ``updates`` are replaced in place as
     soon as their successors are computed, so that they can be freed.
@@ -99,6 +99,7 @@ def _multi_tensor_zeropower_via_newtonschulz(
             updates[i] = _zeropower_via_newtonschulz(u, ns_coefficients, ns_steps, eps)
         return updates
 
+    # Under torch.compile, the updates are not grouped by device beforehand.
     batch_indices: dict[tuple[torch.device, torch.Size], list[int]] = {}
     for i, u in enumerate(updates):
         batch_indices.setdefault((u.device, u.shape), []).append(i)
