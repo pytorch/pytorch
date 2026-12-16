@@ -4407,7 +4407,7 @@ class InstructionTranslatorBase(
             if isinstance(v, ConstDictVariable):
                 # Match CALL_FUNCTION_EX's callable/NULL stack layout.
                 offset = 3 if sys.version_info >= (3, 13) else 2
-                fn = self.stack[-inst.arg - offset].realize()
+                callee = fn = self.stack[-inst.arg - offset].realize()
                 positional = self.stack[-inst.arg - 1].realize()
                 nargs = 0
                 while isinstance(fn, FunctoolsPartialVariable):
@@ -4491,6 +4491,9 @@ class InstructionTranslatorBase(
                 if type_is_immutable(v.python_type()) or (
                     mro_lookup(v.python_type(), "__iter__") is dict.__iter__
                 ):
+                    for key in v.items:
+                        if key in obj.items:
+                            self._raise_duplicate_keyword(callee, key.vt)
                     v = ConstDictVariable(v.items, mutation_type=ValueMutationNew())
                 else:
                     # PyDict_Merge uses the mapping protocol for a different iteration slot.
@@ -4502,21 +4505,47 @@ class InstructionTranslatorBase(
                         if pysequence_contains(
                             self, snapshot, key
                         ).as_python_constant():
-                            unimplemented(
-                                gb_type="Duplicate keyword mapping key",
-                                context="DICT_MERGE",
-                                explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
-                                hints=[
-                                    "Use unique keyword names or expand the mapping outside the compiled function."
-                                ],
-                                skip_frame=True,
-                            )
+                            self._raise_duplicate_keyword(callee, key)
                         value = generic_getitem(self, v, key)
                         generic_setitem(self, snapshot, key, value)
                     v = snapshot
         obj.call_method(self, "update", [v], {})  # type: ignore[arg-type]
 
     DICT_UPDATE = DICT_MERGE
+
+    def _raise_duplicate_keyword(
+        self, fn: VariableTracker, key: VariableTracker
+    ) -> NoReturn:
+        # format_kwargs_error names the callee with _PyObject_FunctionStr, which
+        # falls back to str(fn) (usually an address) when __qualname__ is missing.
+        names = []
+        for attr in ("__qualname__", "__module__"):
+            try:
+                has_attr = fn.call_obj_hasattr(self, attr)
+            except NotImplementedError:
+                break
+            if has_attr is None or not has_attr.as_python_constant():
+                break
+            value = generic_getattr(self, fn, attr)
+            if not value.is_python_constant():
+                break
+            names.append(value.as_python_constant())
+        if len(names) == 2 and key.is_python_constant():
+            qualname, module = names
+            prefix = "" if module in (None, "builtins") else f"{module}."
+            exc.raise_type_error(
+                self,
+                f"{prefix}{qualname}() got multiple values for keyword argument '{key.as_python_constant()}'",
+            )
+        unimplemented(
+            gb_type="Duplicate keyword mapping key",
+            context="DICT_MERGE",
+            explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
+            hints=[
+                "Use unique keyword names or expand the mapping outside the compiled function."
+            ],
+            skip_frame=True,
+        )
 
     def GET_LEN(self, inst: Instruction) -> None:
         tos = self.stack[-1]
