@@ -23,6 +23,7 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._inductor import metrics
 from torch._inductor.ir import MultiTemplateBuffer
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
@@ -562,12 +563,13 @@ def reduction_output_name(node: scheduler.BaseSchedulerNode) -> str:
 def finishes_from_partials(
     node: scheduler.BaseSchedulerNode, m: sympy.Expr, n: sympy.Expr
 ) -> bool:
-    """Whether reduction node can store fp32 per-tile partials: the wrapper
-    finish needs static sizes, and SizeHintMultiKernel never emits it."""
+    """Whether reduction node can store fp32 per-tile partials, finished by the
+    wrapper (never by SizeHintMultiKernel). M may be dynamic if backed; N is
+    static to fix the column tiles."""
     return (
         not V.graph.cpp_wrapper
         and not config.multi_kernel_hints
-        and isinstance(m, sympy.Integer)
+        and not free_unbacked_symbols(m)
         and isinstance(n, sympy.Integer)
         and isinstance(node.node, ir.ComputedBuffer)
         and node.node.get_reduction_type() in PARTIAL_REDUCTION_OPS
