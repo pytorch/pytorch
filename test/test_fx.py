@@ -71,6 +71,7 @@ from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,
     TypeCheckerTest,
 )
+from fx.test_hop_schema_pickle import TestHopSchemaPickle  # noqa: F401
 from fx.test_matcher_utils import TestMatcher  # noqa: F401
 from fx.test_opaque_infrastructure import TestOpaqueInfrastructure  # noqa: F401
 from fx.test_pass_infra import TestPassManager  # noqa: F401
@@ -4399,6 +4400,14 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         graph = torch.fx.Graph()
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
         self.assertEqual(gm(), None)
+
+    def test_placeholder_only_graph_codegen(self):
+        # Placeholders emit no body lines, so a graph of only placeholders and
+        # no output still needs the `pass` body.
+        graph = torch.fx.Graph()
+        graph.placeholder("x")
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        self.assertEqual(gm(1), None)
 
     def test_complex_constant_codegen_preserves_signed_zero(self):
         values = [
