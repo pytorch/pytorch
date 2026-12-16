@@ -111,9 +111,8 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         # Ordinary operands use rank-3 TMA descriptors; stride-zero broadcast
         # operands use one shared rank-2 descriptor. In either case every
         # matrix-leading stride and batch base, including a slice's storage
-        # offset, must retain TMA's 16-byte alignment. can_use_tma checks the
-        # strides and is_unaligned the offset. A batch stride that depends on a
-        # dynamic M is guarded, so that check runs last.
+        # offset, must retain TMA's 16-byte alignment. A batch stride that
+        # depends on a dynamic M is guarded, so can_use_tma runs last.
         if (
             ir.is_unaligned(mat1)
             or ir.is_unaligned(mat2)
