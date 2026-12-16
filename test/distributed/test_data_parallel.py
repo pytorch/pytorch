@@ -75,6 +75,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_buffers_requiring_grad(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class TestModule(nn.Module):
             def __init__(self, t):
                 super().__init__()
@@ -103,6 +104,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_rnn(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class TestModule(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -221,6 +223,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_multiple_input(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class TestModule(nn.Module):
             def forward(self, var1, var2, float1, var3=None):
                 if var3 is None:
@@ -524,6 +527,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_nested_output(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         def fn(input):
             return [
                 input,
@@ -561,6 +565,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_nested_input(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         def fn(input):
             return input[1][0]
 
@@ -582,6 +587,7 @@ class TestDataParallel(TestCase):
     )
     def test_data_parallel_module_zero_inputs(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class TestModule(nn.Module):
             def forward(self):
                 t = torch.eye(2, 3, device=device)
@@ -1036,6 +1042,7 @@ class TestDataParallel(TestCase):
     )
     def test_autocast(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class Model(torch.nn.Linear):
             def __init__(self) -> None:
                 super().__init__(8, 8)
@@ -1067,6 +1074,7 @@ class TestDataParallel(TestCase):
     )
     def test_strided_grad_layout(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class ConvNet(nn.Module):
             def __init__(self, layouts, dtype_list):
                 super().__init__()
@@ -1180,6 +1188,7 @@ class TestDataParallel(TestCase):
     )
     def test_parameter_list_dict_replica(self, device):
         _skip_if_dp_backend_mismatch(self, device)
+
         class MyMod(torch.nn.Module):
             def __init__(self, data, check_fn):
                 super().__init__()
@@ -1239,6 +1248,7 @@ class TestDataParallelDeviceType(TestCase):
     @dtypes(torch.float, torch.double, torch.half)
     def test_data_parallel_module_kwargs_only(self, device, dtype):
         _skip_if_dp_backend_mismatch(self, device)
+
         class Net(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -1259,6 +1269,7 @@ class TestDataParallelDeviceType(TestCase):
     @dtypes(torch.float, torch.double, torch.half)
     def test_data_parallel_module_kwargs_only_empty_list(self, device, dtype):
         _skip_if_dp_backend_mismatch(self, device)
+
         class Net(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -1279,6 +1290,7 @@ class TestDataParallelDeviceType(TestCase):
     @dtypes(torch.float, torch.double, torch.half)
     def test_data_parallel_module_kwargs_only_empty_dict(self, device, dtype):
         _skip_if_dp_backend_mismatch(self, device)
+
         class Net(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -1299,6 +1311,7 @@ class TestDataParallelDeviceType(TestCase):
     @dtypes(torch.float, torch.double, torch.half)
     def test_data_parallel_module_kwargs_only_empty_tuple(self, device, dtype):
         _skip_if_dp_backend_mismatch(self, device)
+
         class Net(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
