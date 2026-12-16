@@ -147,6 +147,29 @@ class TestNativeFunctions(TestCase):
             torch._C._nn._test_optional_filled_intlist
         )
 
+    @skipIfTorchDynamo("Exercises generated native Python bindings")
+    def test_optional_tensorlist(self):
+        fn = torch._C._nn._test_optional_tensorlist
+        values = torch.tensor([1, 2])
+        addend = torch.tensor([3, 4])
+        self.assertEqual(fn(values), values + 1)
+        self.assertEqual(fn(values, None), values + 1)
+        self.assertEqual(fn(values, []), values)
+        self.assertEqual(fn(values, [values, addend]), 2 * values + addend)
+
+    @skipIfTorchDynamo("Exercises the JIT tracer")
+    def test_optional_tensorlist_trace(self):
+        trace = torch.jit._trace.trace
+        fn = torch._C._nn._test_optional_tensorlist
+        values = torch.tensor([1, 2])
+        addend = torch.tensor([3, 4])
+        trace_none = trace(lambda x: fn(x), (values,))
+        trace_empty = trace(lambda x: fn(x, []), (values,))
+        trace_list = trace(lambda x, y: fn(x, [y]), (values, addend))
+        self.assertEqual(trace_none(values), values + 1)
+        self.assertEqual(trace_empty(values), values)
+        self.assertEqual(trace_list(values, addend + 2), values + addend + 2)
+
     def test_string_defaults(self):
         dummy = torch.rand(1)
         fn = torch._C._nn._test_string_default
