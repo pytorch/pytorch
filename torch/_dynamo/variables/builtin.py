@@ -2426,19 +2426,21 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder
-
-        # builtin_round: call arg.__round__(), passing ndigits positionally
-        # and only when it is not None.
-        round_method = SourcelessBuilder.create(tx, getattr).call_function(
-            tx, [arg, VariableTracker.build(tx, "__round__")], {}
-        )
         if len(args) + len(kwargs) > 1 or kwargs.keys() - {"ndigits"}:
             actual = f"{len(args) + 1} args, kwargs {list(kwargs)}"
             raise_args_mismatch(tx, "round", "number, ndigits=None", actual)
+        # builtin_round: look up __round__ on the type (_PyObject_LookupSpecial),
+        # passing ndigits positionally and only when it is not None.
+        arg_type = maybe_get_python_type(arg)
+        round_attr = inspect.getattr_static(arg_type, "__round__", _MISSING_SENTINEL)
+        if round_attr is _MISSING_SENTINEL:
+            msg = f"type {arg_type.__name__} doesn't define __round__ method"
+            raise_type_error(tx, msg)
+        if round_attr is None:
+            raise_type_error(tx, "'NoneType' object is not callable")
         ndigits = args[0] if args else kwargs.get("ndigits")
         round_args = [] if ndigits is None or ndigits.is_constant_none() else [ndigits]
-        return round_method.call_function(tx, round_args, {})
+        return arg.call_method(tx, "__round__", round_args, {})
 
     def call_range(
         self,
