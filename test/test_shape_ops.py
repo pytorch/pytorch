@@ -34,7 +34,6 @@ from torch.testing._internal.common_utils import (
     IS_JETSON,
     run_tests,
     skipIfTorchDynamo,
-    skipIfXpu,
     TestCase,
     torch_to_numpy_dtype_dict,
 )
@@ -438,7 +437,6 @@ class TestShapeOps(TestCase):
         with self.assertRaisesRegex(RuntimeError, error_msg):
             torch.clamp(X)
 
-    @skipIfXpu(msg="See https://github.com/intel/torch-xpu-ops/issues/2722")
     @dtypes(*all_passthru_types())
     @dtypesIfCUDA(*all_passthru_types_and(torch.chalf))
     @dtypesIfXPU(*all_passthru_types_and(torch.chalf))
@@ -449,7 +447,8 @@ class TestShapeOps(TestCase):
         def test_flip_impl(input_t, dims, output_t):
             def all_t():
                 yield input_t, output_t
-                if dtype is torch.float and self.device_type != "mps":
+                # QuantizedXPU gets no kernels, see https://github.com/pytorch/pytorch/issues/184982
+                if dtype is torch.float and self.device_type not in ("mps", "xpu"):
                     # We generate quantized versions as well
                     for qdtype in (torch.quint8, torch.qint8, torch.qint32):
                         qinput_t = torch.quantize_per_tensor(input_t, 0.1, 5, qdtype)
