@@ -454,7 +454,7 @@ TEST_F(RocmActivityProfilerTest, SyncTrace) {
 // A launch event reports the kernel name that was recorded with it, and
 // omits "kernel" when none could be resolved.
 TEST_F(RocmActivityProfilerTest, RuntimeLaunchReportsRecordedKernelName) {
-  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
+  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
