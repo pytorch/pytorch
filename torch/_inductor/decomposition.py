@@ -1223,24 +1223,23 @@ def grid_sampler_2d(
     # the inductor lowering in lowering.py handles these with FMA.
 
 
-@register_decomposition(aten._foreach_lerp.Scalar)
-def _foreach_lerp_scalar(
+def _foreach_lerp_weights(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: NumberType,
+    weights: Sequence[NumberType],
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> NumberType:
+    def cast_weight(weight: NumberType, dtype: torch.dtype) -> NumberType:
         if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
             return round_scalar_to_dtype(weight.real, dtype)
         return round_scalar_to_dtype(weight, dtype)
 
-    def use_high_formula(dtype: torch.dtype) -> bool:
-        casted_weight = cast_weight(dtype)
+    def use_high_formula(weight: NumberType, dtype: torch.dtype) -> bool:
+        casted_weight = cast_weight(weight, dtype)
         if isinstance(casted_weight, complex):
             return (
                 casted_weight.real * casted_weight.real
@@ -1250,7 +1249,10 @@ def _foreach_lerp_scalar(
         return casted_weight >= 0.5 or casted_weight <= -0.5
 
     def scalar_tensor(
-        dtype: torch.dtype, device: torch.device, high_weight: bool
+        weight: NumberType,
+        dtype: torch.dtype,
+        device: torch.device,
+        high_weight: bool,
     ) -> torch.Tensor:
         if isinstance(weight, complex) and not dtype.is_complex:
             if weight.imag != 0:
@@ -1267,6 +1269,19 @@ def _foreach_lerp_scalar(
             return -(1.0 - weight_tensor)
         return weight_tensor
 
+    torch._check(
+        len(start_tensors) > 0, lambda: "Tensor list must have at least one tensor."
+    )
+    torch._check(
+        len(start_tensors) == len(end_tensors),
+        lambda: "Tensor lists must have the same number of tensors, "
+        f"got {len(start_tensors)} and {len(end_tensors)}",
+    )
+    torch._check(
+        len(start_tensors) == len(weights),
+        lambda: "Tensor list must have same number of elements as scalar list.",
+    )
+
     dtype = start_tensors[0].dtype
     device = start_tensors[0].device
     compute_dtype = opmath_dtype(start_tensors[0])
@@ -1274,28 +1289,48 @@ def _foreach_lerp_scalar(
         t.dtype == dtype and t.device == device for t in start_tensors
     )
     if use_foreach:
-        high_weight = use_high_formula(compute_dtype)
-        bases = end_tensors if high_weight else start_tensors
+        high_weight = use_high_formula(weights[0], compute_dtype)
+        scalar = scalar_tensor(weights[0], dtype, device, high_weight)
+        bases: list[torch.Tensor] = []
+        scalars: list[torch.Tensor] = []
+        for i, (t, end, w) in enumerate(zip(start_tensors, end_tensors, weights)):
+            # A repeated weight (always, for the Scalar overload) reuses one constant.
+            if i > 0 and w is not weights[i - 1]:
+                high_weight = use_high_formula(w, compute_dtype)
+                scalar = scalar_tensor(w, dtype, device, high_weight)
+            bases.append(end if high_weight else t)
+            scalars.append(scalar)
         diff = aten._foreach_sub.List(end_tensors, start_tensors)
-        scalar = scalar_tensor(dtype, device, high_weight)
-        return aten._foreach_addcmul.Scalar(bases, [scalar] * len(diff), diff)
+        return aten._foreach_addcmul.Scalar(bases, scalars, diff)
 
     return [
         torch.addcmul(
             (end if high_weight else t).to(compute_dtype),
-            scalar_tensor(compute_dtype, t.device, high_weight),
+            scalar_tensor(w, compute_dtype, t.device, high_weight),
             end.to(compute_dtype) - t.to(compute_dtype),
         ).to(t.dtype)
-        for t, end, compute_dtype, high_weight in (
+        for t, end, w, compute_dtype, high_weight in (
             (
                 t,
                 end,
+                w,
                 opmath_dtype(t),
-                use_high_formula(opmath_dtype(t)),
+                use_high_formula(w, opmath_dtype(t)),
             )
-            for t, end in zip(start_tensors, end_tensors)
+            for t, end, w in zip(start_tensors, end_tensors, weights)
         )
     ]
+
+
+@register_decomposition(aten._foreach_lerp.Scalar)
+def _foreach_lerp_scalar(
+    start_tensors: list[torch.Tensor],
+    end_tensors: list[torch.Tensor],
+    weight: NumberType,
+) -> list[torch.Tensor]:
+    return _foreach_lerp_weights(
+        start_tensors, end_tensors, [weight] * len(start_tensors)
+    )
 
 
 @register_decomposition(aten._foreach_lerp.ScalarList)
@@ -1304,12 +1339,7 @@ def _foreach_lerp_scalarlist(
     end_tensors: list[torch.Tensor],
     scalars: list[torch.types.Number],
 ) -> list[torch.Tensor]:
-    return aten._foreach_add.List(
-        start_tensors,
-        aten._foreach_mul.ScalarList(
-            aten._foreach_sub.List(end_tensors, start_tensors), scalars
-        ),
-    )
+    return _foreach_lerp_weights(start_tensors, end_tensors, scalars)
 
 
 @functools.cache
