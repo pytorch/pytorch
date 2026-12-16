@@ -43,7 +43,6 @@ from torch.testing._internal.common_utils import (
     NAVI4_ARCH,
     skipIfCppFakeTensor,
     skipIfRocm,
-    skipIfRocmArch,
     skipIfTorchDynamo,
     run_tests,
     decorateIf,
