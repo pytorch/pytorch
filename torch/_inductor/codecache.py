@@ -3675,6 +3675,7 @@ end
                                 llvm_ir_path=asm_file,
                                 output_bundle_path=cubin_file,
                                 target_archs=None,
+                                kernel_name=kernel_name,
                             )
 
                             if not success:

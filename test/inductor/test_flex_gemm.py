@@ -2786,7 +2786,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         with self.assertRaisesRegex(Exception, "currently support only aten.mm"):
             torch.compile(addmm_fn, backend="inductor", fullgraph=True)(bias, a, b)
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(lowering.has_flex_gemm_quack(), "requires CuTeDSL")
     @parametrize(
         "case",
         (
@@ -2842,7 +2842,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 torch.randn(capture_shape), *operands
             )
 
-    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @unittest.skipUnless(lowering.has_flex_gemm_quack(), "requires CuTeDSL")
     @parametrize(
         "case",
         (
