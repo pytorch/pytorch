@@ -86,8 +86,8 @@ def _multi_tensor_zeropower_via_newtonschulz(
     """
     Multi-tensor version of :func:`_zeropower_via_newtonschulz`.
 
-    Updates that have the same shape are copied into bf16 batches of at most
-    ``_MAX_NS_BATCH_NUMEL`` elements, which run the Newton-Schulz iterations with
+    Plain tensor updates that have the same shape are copied into bf16 batches (up to
+    some batch numel threshold), on which the Newton-Schulz iterations run with
     ``bmm`` / ``baddbmm``.
 
     To keep the peak memory low, the entries of ``updates`` are replaced in place as
