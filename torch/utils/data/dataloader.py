@@ -1135,8 +1135,9 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 self._rank,
             )
 
-        # No certainty which module multiprocessing_context is
-        self._worker_result_queue = multiprocessing_context.Queue()  # type: ignore[var-annotated]
+        self._worker_result_queue = _utils.worker._WorkerResultQueue(
+            ctx=multiprocessing_context.get_context()
+        )
         self._worker_pids_set = False
         self._shutdown = False
         self._workers_done_event = multiprocessing_context.Event()

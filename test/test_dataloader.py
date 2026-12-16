@@ -1231,6 +1231,20 @@ def error_worker_init_fn(_):
     raise RuntimeError("Error in worker_init_fn")
 
 
+class UnpicklableObject:
+    def __reduce__(self):
+        raise OSError("Cannot pickle UnpicklableObject")
+
+
+# used with test_unpicklable_data_workers
+class UnpicklableDataset(Dataset):
+    def __getitem__(self, idx):
+        return UnpicklableObject()
+
+    def __len__(self):
+        return 4
+
+
 class BulkLoadingDataset(Dataset):
     def __init__(self, length):
         self.length = length
@@ -2496,6 +2510,20 @@ except RuntimeError as e:
                 ErrorDataset(41), batch_size=2, shuffle=True, num_workers=4
             )
         )
+
+    def test_unpicklable_data_workers(self):
+        # A worker result that fails to pickle used to be dropped, so the main
+        # process waited for it forever. See
+        # https://github.com/pytorch/pytorch/issues/142884
+        loader = self._get_data_loader(
+            UnpicklableDataset(), batch_size=None, num_workers=2, timeout=JOIN_TIMEOUT
+        )
+        it = iter(loader)
+        for _ in range(len(loader)):
+            with self.assertRaisesRegex(OSError, "Cannot pickle UnpicklableObject"):
+                next(it)
+        with self.assertRaises(StopIteration):
+            next(it)
 
     def test_subset_custom_getitem(self):
         """
