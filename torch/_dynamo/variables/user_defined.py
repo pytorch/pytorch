@@ -1842,6 +1842,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 fn_type = fn.python_type()
             except NotImplementedError:
                 fn_type = None
+            # A descriptor type (property, classmethod, ...) is usually the raw
+            # class attribute a VT reports in place of the bound value
+            # (super().cm reports classmethod), so it is not trusted.
+            if hasattr(fn_type, "__get__"):
+                fn_type = None
             if fn_type is not None and not pycallable_check(fn_type):
                 raise_type_error(tx, "the first argument must be callable")
             if isinstance(fn, variables.functions.FunctoolsPartialVariable):

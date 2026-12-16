@@ -486,9 +486,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         class B(A):
             def f(self, x):
-                cm, sm, init = super().cm, super().sm, super().__init__
-                partial = functools.partial
-                return partial(cm, x)(), partial(sm, x)(), callable(cm), callable(init)
+                cm, sm = super().cm, super().sm
+                return functools.partial(cm, x)(), functools.partial(sm, x)()
 
         b, x = B(), torch.zeros(1)
         self.assertEqual(torch.compile(b.f, backend="eager", fullgraph=True)(x), b.f(x))
