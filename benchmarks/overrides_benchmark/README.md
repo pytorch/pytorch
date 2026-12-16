@@ -19,6 +19,9 @@ Run one of the following commands in the terminal, with the working directory be
 # Benchmark all the cases
 python bench.py
 
+# Measure OpOverload forwarding for Python, ATen, and custom-op targets
+python op_overload.py
+
 # Flame graph pertaining to each case.
 py-spy record -o tensor.svg --native -- python pyspybench.py Tensor
 py-spy record -o subtensor.svg --native -- python pyspybench.py SubTensor
