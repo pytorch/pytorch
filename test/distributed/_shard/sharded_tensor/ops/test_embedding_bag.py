@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed._shard import shard_parameter
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -170,12 +171,14 @@ class TestShardedEmbeddingBag(ShardedTensorTestBase):
         self.assertEqual(local_output, sharded_output)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharded_embedding_bag_colwise(self, device):
         device_type = torch.device(device).type
         for spec in generate_chunk_sharding_specs_for_test(1, device_type):
             self._test_sharded_embedding_bag_with_test_cases(spec, 1, device_type)
 
     @with_comms(init_rpc=False)
+    @skip_if_lt_x_gpu(TEST_GPU_NUM)
     def test_sharded_embedding_bag_rowwise(self, device):
         device_type = torch.device(device).type
         for spec in generate_chunk_sharding_specs_for_test(0, device_type):
