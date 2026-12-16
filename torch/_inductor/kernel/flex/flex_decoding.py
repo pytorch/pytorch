@@ -289,12 +289,43 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     # TODO: fix autotuning.
 
     kernel_options.setdefault("SM_SCALE", scale)
+    # Mark SPARSE_Q_BLOCK_SIZE as static: the default BLOCK_M below depends on it.
+    SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
+    kernel_options.setdefault(
+        "BLOCK_M",
+        (
+            # m
+            # if V.graph.sizevars.evaluate_expr(sympy.Lt(query.get_size()[-2], 0))
+            # else  # Always use a BLOCK_M > 16 before Triton fix https://github.com/triton-lang/triton/pull/4061 is in pin
+            # BLOCK_M tiles GQA-folded rows. Cap it at 128 rows (or GQA_SHARED_HEADS if larger):
+            # bigger tiles overflow shared memory in fp32 and run 5-8x slower in bf16. Also cap
+            # its BLOCK_M // GQA_SHARED_HEADS query positions at the largest power of two that
+            # divides SPARSE_Q_BLOCK_SIZE, so every tile reads one sparse Q row. The 16-row floor
+            # wins only when that cap is below 16 rows (e.g. 8-row sparse blocks without GQA);
+            # the check below then rejects every config, as it did before.
+            max(
+                min(
+                    next_power_of_2(
+                        V.graph.sizevars.optimization_hint(seq_len_q) * gqa_shared_heads
+                    ),
+                    max(128, gqa_shared_heads),
+                    gqa_shared_heads * (SPARSE_Q_BLOCK_SIZE & -SPARSE_Q_BLOCK_SIZE),
+                ),
+                1 if torch.xpu.is_available() else 16,
+            )
+        ),
+    )
+
     if "SPLIT_KV" not in kernel_options:
         if config.batch_invariant:
             # Split as if B=1 so a row's KV partition and the cross-split combine do not
-            # depend on the batch size. The cap bounds the [B, SPLIT_KV, Hq, Mq, D] fp32
-            # partial buffer that large batches pay for.
-            split_kv = min(get_split_k(1, Hkv, seq_len_kv, device), 32)
+            # depend on the batch size. A row runs Hkv * num_block_m programs per split.
+            # The cap bounds the [B, SPLIT_KV, Hq, Mq, D] fp32 partial buffer that large
+            # batches pay for.
+            block_m = kernel_options.get("fwd_BLOCK_M", kernel_options["BLOCK_M"])
+            q_rows = V.graph.sizevars.optimization_hint(seq_len_q) * gqa_shared_heads
+            num_block_m = ceildiv(q_rows, block_m)
+            split_kv = min(get_split_k(1, Hkv * num_block_m, seq_len_kv, device), 16)
         else:
             split_kv = get_split_k(B, Hkv, seq_len_kv, device)
         kernel_options["SPLIT_KV"] = split_kv
@@ -324,33 +355,6 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     )
 
     set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
-
-    # Mark SPARSE_Q_BLOCK_SIZE as static: the default BLOCK_M below depends on it.
-    SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
-    kernel_options.setdefault(
-        "BLOCK_M",
-        (
-            # m
-            # if V.graph.sizevars.evaluate_expr(sympy.Lt(query.get_size()[-2], 0))
-            # else  # Always use a BLOCK_M > 16 before Triton fix https://github.com/triton-lang/triton/pull/4061 is in pin
-            # BLOCK_M tiles GQA-folded rows. Cap it at 128 rows (or GQA_SHARED_HEADS if larger):
-            # bigger tiles overflow shared memory in fp32 and run 5-8x slower in bf16. Also cap
-            # its BLOCK_M // GQA_SHARED_HEADS query positions at the largest power of two that
-            # divides SPARSE_Q_BLOCK_SIZE, so every tile reads one sparse Q row. The 16-row floor
-            # wins only when that cap is below 16 rows (e.g. 8-row sparse blocks without GQA);
-            # the check below then rejects every config, as it did before.
-            max(
-                min(
-                    next_power_of_2(
-                        V.graph.sizevars.optimization_hint(seq_len_q) * gqa_shared_heads
-                    ),
-                    max(128, gqa_shared_heads),
-                    gqa_shared_heads * (SPARSE_Q_BLOCK_SIZE & -SPARSE_Q_BLOCK_SIZE),
-                ),
-                1 if torch.xpu.is_available() else 16,
-            )
-        ),
-    )
 
     query = ir.ExternKernel.realize_input(query)
     # Decide the layout before reading strides: the as_strided view below bakes them in.
