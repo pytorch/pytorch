@@ -1648,6 +1648,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
+        from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
         constant_args = check_constant_args(args, kwargs)
 
@@ -1674,6 +1675,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return var
 
         if self.value is torch.device:
+            # The torch.device constructor consults torch function modes.
+            if can_dispatch_torch_function(tx, args, kwargs):
+                return dispatch_torch_function(tx, self, args, kwargs)
             device_arg = None
             if len(args) == 1 and not kwargs:
                 device_arg = args[0]
