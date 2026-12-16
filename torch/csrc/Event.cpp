@@ -110,6 +110,9 @@ static PyObject* THPEvent_record(
     return nullptr;
   }
   if (!Py_IsNone(_stream)) {
+    TORCH_CHECK(
+        THPStream_Check(_stream),
+        "expected stream to be a torch.Stream object");
     auto stream = reinterpret_cast<THPStream*>(_stream);
     self->event.record(c10::Stream::unpack3(
         stream->stream_id,
@@ -190,6 +193,9 @@ static PyObject* THPEvent_wait(
       return nullptr;
     }
     if (!Py_IsNone(_stream)) {
+      TORCH_CHECK(
+          THPStream_Check(_stream),
+          "expected stream to be a torch.Stream object");
       auto stream = reinterpret_cast<THPStream*>(_stream);
       self->event.block(c10::Stream::unpack3(
           stream->stream_id,

@@ -366,6 +366,20 @@ class TestStream(TestCase):
                 tmp3 = torch.empty(t.size(), dtype=torch.float, device=device)
                 self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
 
+    def test_event_record_wait_errors(self, device):
+        m = torch.get_device_module(device)
+        e = m.Event()
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.record(1)
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.wait(1)
+
     @parametrize("generic", [True, False])
     def test_event(self, device, generic):
         stream = self._get_user_stream(generic)
@@ -378,6 +392,7 @@ class TestStream(TestCase):
         self.assertTrue(event.query())
 
     @parametrize("generic", [True, False])
+    @skipXPUIf(not Xe2_Or_Later, "torch.xpu._sleep is not supported")
     def test_event_elapsed_time(self, device, generic):
         m = torch.get_device_module(device)
         stream = self._get_user_stream(generic)
@@ -391,15 +406,14 @@ class TestStream(TestCase):
             b = b_cpu.to(device, non_blocking=True)
 
         stream.record_event(start_event)
+        m.current_stream().wait_stream(stream)
         c = a + b
 
-        if device == "xpu" and not Xe2_Or_Later:
-            stream.record_event(end_event)
-        else:
-            with m.stream(stream):
-                m._sleep(int(50 * get_cycles_per_ms(device)))
-            stream.record_event(end_event)
-            self.assertFalse(end_event.query())
+        with m.stream(stream):
+            m._sleep(int(50 * get_cycles_per_ms(device)))
+
+        stream.record_event(end_event)
+        self.assertFalse(end_event.query())
 
         end_event.synchronize()
         self.assertTrue(end_event.query())
