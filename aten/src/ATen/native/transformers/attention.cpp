@@ -623,8 +623,25 @@ at::Tensor preprocess_mask(
   constexpr int mem_eff_alignment = 8;
   at::Tensor result_mask = mask;
   // The padding is for the CUDA kernels; the Metal ones take any strided mask.
-  if (query.device().type() != DeviceType::MPS && !aligned_tensor<mem_eff_alignment>(mask)) {
-    result_mask = pad_bias<mem_eff_alignment>(mask);
+  if (query.device().type() != DeviceType::MPS) {
+    // Expand the last dimension before checking alignment / padding so that a
+    // last-dim broadcast (size 1 -> key.size(-2)) is materialized with
+    // stride(-1) == 1 without materializing leading broadcast dimensions.
+    const auto key_seq_len = key.sym_size(-2);
+    if (result_mask.dim() == 0) {
+      result_mask = result_mask.expand_symint(c10::SymDimVector{key_seq_len});
+    } else if (!TORCH_GUARD_OR_FALSE(result_mask.sym_size(-1).sym_eq(key_seq_len))) {
+      c10::SymDimVector last_dim_expanded;
+      last_dim_expanded.reserve(result_mask.dim());
+      for (const auto i : c10::irange(result_mask.dim() - 1)) {
+        last_dim_expanded.push_back(result_mask.sym_size(i));
+      }
+      last_dim_expanded.push_back(key_seq_len);
+      result_mask = result_mask.expand_symint(last_dim_expanded);
+    }
+    if (!aligned_tensor<mem_eff_alignment>(result_mask)) {
+      result_mask = pad_bias<mem_eff_alignment>(result_mask);
+    }
   }
   // Per-dim sizes, as nested tensors have no sym_sizes()
   c10::SymDimVector shape;

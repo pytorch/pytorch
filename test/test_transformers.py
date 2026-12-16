@@ -2170,6 +2170,53 @@ class TestSDPAFailureModes(NNTestCase):
             torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, mask, False)
 
     @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported")
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("seq_len_k", [3, 16])
+    @parametrize("mask_shape", [(2, 2, 3, 1), (1, 1, 3, 1), (3, 1), (1,)])
+    @parametrize("bool_mask", [False, True])
+    def test_mem_efficient_attention_last_dim_broadcast_attn_mask(
+        self, device, dtype, seq_len_k, mask_shape, bool_mask
+    ):
+        # Regression test for #209324: a contiguous attn_mask that broadcasts
+        # along its last dim (size 1 -> seq_len_k) must be materialized with
+        # stride(-1) == 1 before invoking the memory-efficient attention kernel.
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("bfloat16 is not supported on this device")
+        torch.manual_seed(0)
+        q = torch.randn(2, 2, 3, 64, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 2, seq_len_k, 64, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(2, 2, seq_len_k, 64, device=device, dtype=dtype, requires_grad=True)
+        if bool_mask:
+            mask = torch.ones(mask_shape, device=device, dtype=torch.bool)
+            mask_ref = mask.clone()
+        else:
+            mask = torch.randn(mask_shape, device=device, dtype=dtype, requires_grad=True)
+            mask_ref = mask.detach().clone().requires_grad_(True)
+        q_ref = q.detach().clone().requires_grad_(True)
+        k_ref = k.detach().clone().requires_grad_(True)
+        v_ref = v.detach().clone().requires_grad_(True)
+
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            out_ref = torch.nn.functional.scaled_dot_product_attention(q_ref, k_ref, v_ref, attn_mask=mask_ref)
+
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+        out_ref.backward(grad_out)
+
+        atol = 1e-4 if dtype == torch.float32 else (5e-2 if dtype == torch.bfloat16 else 1e-2)
+        rtol = 1e-3 if dtype == torch.float32 else (5e-2 if dtype == torch.bfloat16 else 1e-2)
+        self.assertEqual(out, out_ref, atol=atol, rtol=rtol)
+        self.assertEqual(q.grad, q_ref.grad, atol=atol, rtol=rtol)
+        self.assertEqual(k.grad, k_ref.grad, atol=atol, rtol=rtol)
+        self.assertEqual(v.grad, v_ref.grad, atol=atol, rtol=rtol)
+        if not bool_mask:
+            m_atol = 1e-4 if dtype == torch.float32 else (1e-1 if dtype == torch.bfloat16 else 2e-2)
+            self.assertEqual(mask.grad, mask_ref.grad, atol=m_atol, rtol=rtol)
+
+    @onlyCUDA
     @unittest.skipIf(TEST_WITH_ROCM, "Flash and cuDNN attention alignment checks are CUDA-only")
     # Flash already copies a stride-misaligned grad_out when transposing it to BSHD.
     @parametrize("backend,layout", [
