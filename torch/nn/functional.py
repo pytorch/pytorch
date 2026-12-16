@@ -2926,6 +2926,9 @@ def _verify_batch_size(size: list[int]) -> None:
 def _symbolic_sizes_differ(
     target_size: _Sequence[_IntLikeType], input_size: _Sequence[_IntLikeType]
 ) -> bool:
+    # TorchScript tracing can give sizes as tensors, which guard_or_false rejects.
+    if torch.jit.is_tracing():
+        return target_size != input_size
     # An unbacked dimension that can't be resolved doesn't trigger a warning,
     # and doesn't stop the other dimensions from being checked.
     from torch.fx.experimental.symbolic_shapes import guard_or_false

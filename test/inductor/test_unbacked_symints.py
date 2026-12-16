@@ -1587,7 +1587,8 @@ class TestUnbackedSymints(InductorTestCase):
     def test_unbacked_op_deferred_checks(self, device):
         import torch._decomp.decompositions_for_jvp as djvp
 
-        # decompositions_for_jvp must still import, and the losses below must still script.
+        # decompositions_for_jvp must still import, and the losses below must still
+        # script and trace (TorchScript tracing can give sizes as tensors).
         _ = djvp.decomposition_table
         for mod, inp in [
             (
@@ -1608,7 +1609,14 @@ class TestUnbackedSymints(InductorTestCase):
             ),
         ]:
             scripted = torch.jit._script.script(mod)
-            _ = scripted(*inp)
+            self.assertEqual(scripted(*inp), mod(*inp))
+            traced = torch.jit._trace.trace(mod, inp, check_trace=False)
+            self.assertEqual(traced(*inp), mod(*inp))
+        x, y = (torch.randn(2, 3, device=device) for _ in range(2))
+        traced_vmap = torch.jit._trace.trace(
+            lambda a, b: torch.vmap(torch.add)(a, b), (x, y), check_trace=False
+        )
+        self.assertEqual(traced_vmap(x, y), x + y)
 
         for fn, args in [
             (
