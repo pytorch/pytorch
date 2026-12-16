@@ -181,13 +181,44 @@ def _replace_node_with_kernel(
         _check_cuda_bindings(
             drv.cuGraphAddDependencies(raw, [kernel_node] * no, outs, out_edges, no)
         )
-    if carry_annotations:
+    old_tools_id = (
+        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
+        if carry_annotations
+        else None
+    )
+    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
+    if old_tools_id is not None:
         transfer_node_annotation(
-            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node)),
+            old_tools_id,
             _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kernel_node)),
         )
-    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
     return kernel_node
+
+
+def _get_rewritable_graph_nodes(raw: Any, target_type: Any) -> list[Any]:
+    """Return nodes of ``target_type`` in ``raw``, raising before any mutation if
+    the graph contains memory allocation/free nodes (which forbid node destruction)."""
+    from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+    drv: Any = _cuda_driver
+    mem_types = (
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_ALLOC,
+        drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_FREE,
+    )
+    matches = []
+    has_mem_node = False
+    for node in _get_graph_nodes(raw):
+        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
+        ntype = _get_node_type(node)
+        if ntype == target_type:
+            matches.append(node)
+        elif ntype in mem_types:
+            has_mem_node = True
+    if matches and has_mem_node:
+        raise RuntimeError(
+            "cannot rewrite nodes in a graph containing memory allocation or free nodes"
+        )
+    return matches
 
 
 def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
@@ -195,24 +226,18 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
     ``cudaGraph_t`` with fill-kernel nodes; returns the number of nodes rewritten. See
     :func:`rewrite_small_memsets`."""
     from torch.cuda import _graph_annotations
-    from torch.cuda._graph_annotations import (
-        _get_graph_nodes,
-        _get_node_type,
-        _is_tools_id_unavailable,
-    )
+    from torch.cuda._graph_annotations import _is_tools_id_unavailable
 
     drv: Any = _cuda_driver
     rt: Any = _cuda_runtime
     raw = graph.raw_cuda_graph()
-    memset_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
     carry_annotations = (
         _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
     )
     rewritten = 0
-    for node in _get_graph_nodes(raw):
-        # Driver node-type query: the runtime one fails on batch-mem-op nodes.
-        if _get_node_type(node) != memset_type:
-            continue
+    for node in _get_rewritable_graph_nodes(
+        raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+    ):
         p = _check_cuda_bindings(rt.cudaGraphMemsetNodeGetParams(node))
         if int(p.height) != 1 or int(p.elementSize) != 1:
             continue

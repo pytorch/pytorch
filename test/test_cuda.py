@@ -5082,12 +5082,16 @@ torch.cuda.synchronize()
         )
         params.poolProps.location.id = bufs[0].get_device()
         params.bytesize = 4096
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
         _check_cuda_bindings(
             rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
         )
-        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+        nodes_before = len(_get_graph_nodes(g.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
             hook(g)
-        self.assertEqual(self._memset_node_count(g), 2)  # no memset node was removed
+        self.assertEqual(self._memset_node_count(g), 2)
+        self.assertEqual(len(_get_graph_nodes(g.raw_cuda_graph())), nodes_before)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
