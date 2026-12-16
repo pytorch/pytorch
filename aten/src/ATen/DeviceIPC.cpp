@@ -1,3 +1,4 @@
+#include <ATen/Context.h>
 #include <ATen/DeviceIPC.h>
 #include <ATen/MapAllocator.h>
 #include <atomic>
@@ -5,7 +6,7 @@
 #include <mutex>
 #include <string>
 
-namespace at {
+namespace at::detail {
 
 namespace {
 
@@ -148,11 +149,15 @@ IPCSentData::IPCSentData(
       counter_ptr_(counter_ptr),
       device_(device) {
   auto stream = c10::impl::VirtualGuardImpl(device_.type()).getStream(device_);
-#if !defined(USE_ROCM)
+  // ROCm uses stream sync instead of IPC events: re-opening the same IPC event
+  // handle in one process fails with hipErrorInvalidValue, and
+  // hipIpcOpenEventHandle fails after a few thousand shared tensors.
+  const bool is_rocm = device_.is_cuda() && at::globalContext().hasROCM();
   // Backends may limit the number of live interprocess events, so fall back to
   // stream sync once IPC_MAXIMUM_EVENTS_TO_USE is reached.
-  if (ipc_global_entities.sync_events_used_.load() <
-      IPC_MAXIMUM_EVENTS_TO_USE) {
+  if (!is_rocm &&
+      ipc_global_entities.sync_events_used_.load() <
+          IPC_MAXIMUM_EVENTS_TO_USE) {
     // TODO: More efficient would be to create event inside of main thread (at
     // the moment of the queue.put). The reason this is more efficient is
     // because the main thread may have queued extra work on the stream, which
@@ -168,13 +173,6 @@ IPCSentData::IPCSentData(
     event_ = std::nullopt;
     event_sync_required_ = false;
   }
-#else
-  // ROCm uses stream sync instead of IPC events: re-opening the same IPC event
-  // handle in one process fails with hipErrorInvalidValue, and
-  // hipIpcOpenEventHandle fails after a few thousand shared tensors.
-  stream.synchronize();
-  event_sync_required_ = false;
-#endif
 }
 
 IPCSentData::~IPCSentData() {
@@ -182,7 +180,6 @@ IPCSentData::~IPCSentData() {
     original_ptr_.release_context();
   }
   ReturnRefCounter(handle_, offset_);
-#if !defined(USE_ROCM)
   try {
     if (event_sync_required_) {
       event_.reset();
@@ -194,7 +191,6 @@ IPCSentData::~IPCSentData() {
     // NOLINTNEXTLINE(bugprone-empty-catch)
   } catch (...) { /* No throw */
   }
-#endif
 }
 
 uint64_t IPCSentData::counter_value() {
@@ -255,4 +251,4 @@ bool IPCCollect() {
   return freed_memory;
 }
 
-} // namespace at
+} // namespace at::detail

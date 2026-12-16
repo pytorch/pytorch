@@ -6,7 +6,7 @@ namespace {
 class CudaIPCCollectCallback : public FreeMemoryCallback {
  public:
   bool Execute() override {
-    return at::IPCCollect();
+    return at::detail::IPCCollect();
   }
 };
 

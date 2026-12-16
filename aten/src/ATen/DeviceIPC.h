@@ -5,7 +5,7 @@
 #include <c10/util/Logging.h>
 #include <cstddef>
 
-namespace at {
+namespace at::detail {
 
 TORCH_API bool IPCCollect();
 
@@ -119,4 +119,4 @@ struct IPCRefCountersFile final {
 };
 
 } // namespace
-} // namespace at
+} // namespace at::detail
