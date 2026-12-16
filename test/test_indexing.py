@@ -80,6 +80,28 @@ class TestIndexing(TestCase):
         with self.assertRaises(IndexError):
             a.index_copy_(1, idx, c)
 
+    def test_index_no_defined_indices_meta(self):
+        # The meta implementation lives in meta_index_Tensor and must
+        # agree with eager aten::index on all-undefined indices and on
+        # 0-dim bool/byte masks.
+        t = torch.arange(6.0).reshape(2, 3)
+        t_meta = torch.arange(6.0, device="meta").reshape(2, 3)
+
+        self.assertEqual(torch.ops.aten.index.Tensor(t_meta, [None]).shape, t.shape)
+
+        # a lone 0-dim mask is rejected, like eager; mixed lists keep
+        # the remaining index tensors
+        with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
+            torch.ops.aten.index.Tensor(t_meta, [torch.tensor(False, device="meta")])
+        mixed = [torch.tensor(True, device="meta"), torch.tensor([0], device="meta")]
+        self.assertEqual(torch.ops.aten.index.Tensor(t_meta, mixed).shape, (1, 3))
+
+        # the raw indices list is length-checked before the expansion
+        # loop, like the C++ META function
+        t_meta_1d = torch.zeros(3, device="meta")
+        with self.assertRaisesRegex(IndexError, "too many indices"):
+            torch.ops.aten.index.Tensor(t_meta_1d, mixed)
+
 
 class TestIndexingDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -1340,6 +1362,140 @@ class TestIndexingDevice(TestCase):
         with self.assertRaises(RuntimeError):
             input.index_put([], torch.tensor([1.0], device=device), True)
 
+    def test_index_put_no_defined_indices(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/107699
+        # An empty indices list (or a list containing only undefined tensors,
+        # reachable through torch.ops.aten, since the Python binding rejects
+        # None entries with a TypeError) selects the whole tensor, but the
+        # index kernels cannot handle an empty index set.
+        t = torch.zeros(2, 3, device=device)
+        v = torch.arange(6.0, device=device).reshape(2, 3)
+
+        t.index_put_([], v)
+        self.assertEqual(t, v)
+
+        t.index_put_([], v, accumulate=True)
+        self.assertEqual(t, 2 * v)
+
+        t.index_put_([], torch.tensor(5.0, device=device))
+        self.assertEqual(t, torch.full_like(t, 5.0))
+
+        out = torch.ops.aten.index_put(
+            t, [None], torch.tensor(3.0, device=device), False
+        )
+        self.assertEqual(out, torch.full_like(t, 3.0))
+
+        out = torch.ops.aten.index_put(
+            t, [None], torch.tensor(1.0, device=device), True
+        )
+        self.assertEqual(out, torch.full_like(t, 6.0))
+
+        with DeterministicGuard(True):
+            t2 = torch.zeros(2, 3, device=device)
+            t2.index_put_([], v)
+            self.assertEqual(t2, v)
+
+        # Backward for all-undefined indices: the value gradient
+        # grad.index([None]) goes through index_out's empty-sizes copy,
+        # and the fully overwritten self gets a zero gradient through the
+        # non-accumulate copy_ exit.
+        leaf = torch.zeros(2, 3, device=device, requires_grad=True)
+        tg = leaf.clone()
+        vg = torch.arange(6.0, device=device).reshape(2, 3).requires_grad_(True)
+        torch.ops.aten._index_put_impl_(tg, [None], vg, False, False)
+        tg.sum().backward()
+        self.assertEqual(vg.grad, torch.ones(2, 3, device=device))
+        self.assertEqual(leaf.grad, torch.zeros_like(leaf))
+
+        # a lone 0-dim bool/byte mask yields no index tensors and is
+        # rejected on every dispatch path; mixed lists keep the
+        # remaining index tensors
+        for acc in (False, True):
+            with self.assertRaisesRegex(IndexError, "0-dim bool/byte"):
+                torch.ops.aten.index_put_(
+                    t, (torch.tensor(True, device=device),), v, acc
+                )
+        with DeterministicGuard(True):
+            with self.assertRaisesRegex(IndexError, "0-dim bool/byte"):
+                torch.ops.aten.index_put_(t, (torch.tensor(True, device=device),), v)
+        tm = torch.zeros(2, 3, device=device)
+        tm.index_put_(
+            (torch.tensor(True, device=device), torch.tensor([0], device=device)),
+            v[0],
+        )
+        self.assertEqual(tm[0], v[0])
+        self.assertEqual(tm[1], torch.zeros(3, device=device))
+
+        # mixed-list backward runs through grad.index(indices)
+        vgm = torch.randn(1, 3, device=device, requires_grad=True)
+        tgm = torch.zeros(2, 3, device=device)
+        out = torch.ops.aten.index_put(
+            tgm,
+            (torch.tensor(True, device=device), torch.tensor([0], device=device)),
+            vgm,
+            True,
+        )
+        out.sum().backward()
+        self.assertEqual(vgm.grad, torch.ones(1, 3, device=device))
+        self.assertEqual(out[0], vgm.detach()[0])
+        self.assertEqual(out[1], torch.zeros(3, device=device))
+
+        with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+            t.index_put_([], torch.zeros(2, 3, 4, device=device))
+
+        with self.assertRaisesRegex(RuntimeError, "dtypes match"):
+            torch.zeros(2, 3, device=device, dtype=torch.float32).index_put_(
+                [], torch.zeros(2, 3, device=device, dtype=torch.long)
+            )
+
+    def test_index_no_defined_indices(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/107699
+        # at::index with only undefined indices (reachable through
+        # torch.ops.aten.index; the Python binding has no spelling for it)
+        # crashed with a kernel internal assert. An undefined index is a
+        # full slice (`:`) placeholder, so only-undefined indices select
+        # the whole tensor.
+        t = torch.arange(6.0, device=device).reshape(2, 3)
+
+        out = torch.ops.aten.index.Tensor(t, [None])
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        out = torch.ops.aten.index.Tensor(t, [None, None])
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        out = torch.zeros(1, 2, 3, device=device)
+        torch.ops.aten.index.Tensor_out(t, [None], out=out)
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        # the out variant resizes a wrong-shaped out to the result shape
+        out = torch.zeros(4, 5, device=device)
+        torch.ops.aten.index.Tensor_out(t, [None], out=out)
+        self.assertEqual(out.shape, t.shape)
+        self.assertEqual(out, t)
+
+        # backward runs through index_backward's accumulate path
+        tg = torch.arange(6.0, device=device).reshape(2, 3).requires_grad_(True)
+        torch.ops.aten.index.Tensor(tg, [None]).sum().backward()
+        self.assertEqual(tg.grad, torch.ones_like(tg))
+
+        with self.assertRaisesRegex(IndexError, "at least one index"):
+            torch.ops.aten.index.Tensor(t, [])
+
+        # a lone 0-dim bool/byte mask yields no index tensors to
+        # aten::index and is rejected (the Python frontend converts it
+        # before reaching this op)
+        with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
+            torch.ops.aten.index.Tensor(t, [torch.tensor(False, device=device)])
+
+        # mixed lists keep the remaining index tensors (the mask is
+        # dropped, like expandTensors does)
+        mixed = [torch.tensor(True, device=device), torch.tensor([0], device=device)]
+        out = torch.ops.aten.index.Tensor(t, mixed)
+        self.assertEqual(out, t[0].unsqueeze(0))
+
     def test_multiple_byte_mask(self, device):
         v = torch.randn(5, 7, 3, device=device)
         # note: these broadcast together and are transposed to the first dim
@@ -1842,7 +1998,6 @@ class TestIndexingDevice(TestCase):
             torch.take_along_dim(t, indices, dim=7)
 
     @onlyAccelerator
-    @expectedFailureMPS
     @dtypes(torch.float)
     def test_gather_take_along_dim_cross_device(self, device, dtype):
         shape = (2, 3, 1, 4)
