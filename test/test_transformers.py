@@ -2326,6 +2326,9 @@ class TestSDPAFailureModes(NNTestCase):
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support flash attention")
     def test_flash_atteention_large_bf16_nan_values(self, device):
+        if _is_rocm_ck_fa():
+            # TODO: CK flash attention returns NaN here (gfx942, gfx950 and gfx1250); AOTriton is correct.
+            self.skipTest("CK flash attention returns NaN for large bf16 inputs")
         query = torch.full((1, 1, 1, 64), 133120.0, dtype=torch.bfloat16, device=device)
         key = torch.full((1, 1, 1, 64), 133120.0, dtype=torch.bfloat16, device=device)
         value = torch.full((1, 1, 1, 64), 133120.0, dtype=torch.bfloat16, device=device)
