@@ -27,14 +27,6 @@ _CUDA_GRID_Z_MAX = 2**16 - 1
 _CUDA_TMA_MAX_DIM = 2**32
 
 
-def _get_quant_block_size(scaling_type: int) -> tuple[int, int]:
-    from torch.nn.functional import ScalingType
-
-    if scaling_type == ScalingType.BlockWise1x32.value:
-        return (1, 32)
-    raise ValueError(f"unsupported quantization scaling type: {scaling_type}")
-
-
 def _layout_ceil_div(num: int, den: int) -> int:
     return num // den + (num % den != 0)
 
@@ -69,20 +61,6 @@ class _BlockscaledTmaSpec(NamedTuple):
     @property
     def pack_factor(self) -> int:
         return 2 if self.qdata_dtype == torch.float4_e2m1fn_x2 else 1
-
-
-def normalize_quantize_dim(dim: object, ndim: int) -> _SingleQuantDim:
-    if (
-        ndim < 2
-        or not isinstance(dim, (tuple, list))
-        or len(dim) != 2
-        or any(type(axis) is not int or axis < -ndim or axis >= ndim for axis in dim)
-    ):
-        raise ValueError(f"unsupported quantization dim: {dim} for {ndim}D input")
-    first, second = (axis % ndim for axis in dim)
-    if first == second:
-        raise ValueError(f"expected two distinct quantization axes, got {dim}")
-    return first, second
 
 
 class _MatrixInputLayout(NamedTuple):

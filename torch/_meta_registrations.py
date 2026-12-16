@@ -47,6 +47,7 @@ from torch._refs import _broadcast_shapes, _check_to_dtype_rounded, _maybe_broad
 from torch.fx.experimental import _config as exp_config
 from torch.utils import _pytree as pytree
 from torch.utils._quantize_tensor_validation import (
+    _get_quant_block_size,
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
@@ -7725,7 +7726,6 @@ def meta_quantize_tensor(
     scaling_type_use_square_block_size: bool = False,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
-        _get_quant_block_size,
         infer_blockscaled_tma_outputs,
     )
     from torch.nn.functional import SwizzleType
@@ -7765,7 +7765,6 @@ def meta_quantize_tensor_dual(
     scaling_type_use_square_block_size: bool = False,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
-        _get_quant_block_size,
         infer_blockscaled_tma_outputs,
     )
 

@@ -1,4 +1,5 @@
-from .cutedsl_impl import register_to_dispatch
+from . import cutedsl_impl, triton_impl
 
 
-register_to_dispatch()
+cutedsl_impl.register_to_dispatch()
+triton_impl.register_to_dispatch()
