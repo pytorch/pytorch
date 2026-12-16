@@ -14915,6 +14915,12 @@
   autogen: _test_optional_floatlist.out
 
 # Note: this function is only for testing.
+- func: _test_optional_tensorlist(Tensor values, Tensor[]? addends=None) -> Tensor
+  python_module: nn
+  dispatch:
+    CPU: _test_optional_tensorlist
+
+# Note: this function is only for testing.
 - func: _test_string_default(Tensor dummy, str a="\"'\\", str b='"\'\\') -> Tensor
   python_module: nn
 
