@@ -259,6 +259,46 @@ class TestMarkKernels(TestCase):
             self.assertIn(tools_id, annotations)
             self.assertEqual(annotations[tools_id], [{"name": "zero"}])
 
+    def test_graph_rewrite_d2d_memcpys_keeps_annotations(self):
+        """``rewrite_d2d_memcpys`` transfers ``mark_kernels`` annotations to the
+        replacement kernel node and clears the old node from ``sourceless_nodes``."""
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda import _graph_annotations
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        if torch.version.hip is not None or not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            self.skipTest("rewrite_d2d_memcpys needs a CUDA build with cuda-bindings")
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            self.skipTest(
+                "rewrite_d2d_memcpys needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            )
+        hook = torch.cuda.graphs.rewrite_d2d_memcpys()
+        memcpy_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+        srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        graph.register_capture_end_hook(hook)
+        with torch.cuda.graph(graph, enable_annotations=True), mark_kernels("copy"):
+            for dst, src in zip(dsts, srcs):
+                dst.copy_(src)
+
+        nodes = _get_graph_nodes(graph.raw_cuda_graph())
+        self.assertEqual(len(nodes), len(dsts))
+        annotations = get_kernel_annotations()
+        for node in nodes:
+            self.assertNotEqual(_get_node_type(node), memcpy_type)
+            tools_id = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(node))
+            self.assertIn(tools_id, annotations)
+            self.assertEqual(annotations[tools_id], [{"name": "copy"}])
+        rec = _graph_annotations._GRAPH_ANNOTATIONS.get(graph._capture_graph_id)
+        if rec is not None:
+            self.assertEqual(rec.sourceless_nodes, set())
+
     @unittest.skipIf(
         not source_node_ids_available(),
         "annotation_config={'key_by': 'source'} needs a CUDA driver >= 13.4",
