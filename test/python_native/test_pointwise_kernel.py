@@ -200,8 +200,8 @@ def _check_cpu_power(
                 torch.finfo(dtype).tiny / 2,
                 1.017578125,
                 1.1015625,
-                -4.0,
-                4.0,
+                1.0 + 2**-40,
+                1.0 - 2**-40,
                 0.5,
                 -0.5,
                 1.0,
@@ -218,7 +218,9 @@ def _check_cpu_power(
 
     actual = power(x, y)
     check.assertEqual(
-        actual, expected, **({"atol": 0, "rtol": 0} if exponent in (2, 3, -2) else {})
+        actual,
+        expected,
+        **({"atol": 0, "rtol": 0} if exponent in (0.5, -1, 2, 3, -2) else {}),
     )
     mask = (expected == 0) | expected.isinf()
     check.assertEqual(actual.signbit()[mask], expected.signbit()[mask])
@@ -233,7 +235,7 @@ def _check_cpu_power(
             "Elementwise" in e.name or "RuntimeStrided" in e.name for e in prof.events()
         )
     )
-    check.assertEqual(captured, expected)
+    check.assertEqual(captured, actual, atol=0, rtol=0)
     check.assertEqual(captured.signbit()[mask], expected.signbit()[mask])
 
 
@@ -1279,7 +1281,7 @@ class TestPointwiseKernel(TestCase):
         + [
             (dtype, exponent)
             for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.0039063)
+            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.25)
         ],
     )
     def test_power_matches_native(

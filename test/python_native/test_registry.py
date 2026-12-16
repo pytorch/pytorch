@@ -837,10 +837,11 @@ class TestRegistryRuntime(TestCase):
         )
         impl.assert_not_called()
 
-    @parametrize("compile_session", (False, True))
-    def test_eager_preserves_eval_frame_callback(self, compile_session: bool) -> None:
+    @parametrize("mode", ("eager", "session", "callback"))
+    def test_eager_preserves_eval_frame_callback(self, mode: str) -> None:
         """Eager dispatch preserves an inactive callback after Dynamo import."""
-        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback, set_eval_frame
+        from torch._dynamo.types import ConvertFrameReturn
 
         def cond(*a: Any, **k: Any) -> bool:
             self.assertIsNone(get_eval_frame_callback())
@@ -858,12 +859,28 @@ class TestRegistryRuntime(TestCase):
         b = torch.tensor([4.0, 5.0])
         with (
             torch.compiler._compile_session_context()
-            if compile_session
+            if mode == "session"
             else contextlib.nullcontext()
         ):
             out = torch.ops.aten.mul.Tensor(a, b)
+            self.assertEqual(
+                self.registry._call_eager_router(torch.mul, torch.add, a, b), a * b
+            )
 
         self.assertEqual(out, torch.tensor([8.0, 15.0]))
+        if mode == "callback":
+
+            def callback(*args: Any) -> ConvertFrameReturn:
+                return ConvertFrameReturn(apply_to_code=False)
+
+            previous = set_eval_frame(callback)
+            try:
+                self.assertEqual(
+                    self.registry._call_eager_router(torch.mul, torch.add, a, b), a + b
+                )
+                self.assertIs(get_eval_frame_callback(), callback)
+            finally:
+                set_eval_frame(previous)
 
     def test_compiled_decline_preserves_cow_inputs(self) -> None:
         """Compiled runtime dispatch preserves COW inputs when the override declines."""

@@ -342,7 +342,6 @@ inline std::optional<at::TensorIterator> pointwise_aot_generic(
         at::empty_strided(t->sizes(), t->strides(), t->options().device(at::kMeta)) :
         t->_is_zerotensor() ? t->clone() : t->resolve_conj().resolve_neg());
     auto iter = config.build();
-    if (!meta && iter.ndim() > 32) return std::nullopt;
     return iter;
   }} catch (const c10::Error&) {{
     return std::nullopt;
@@ -484,7 +483,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             + f"const at::Tensor* generic_out = {out};\n"
             + self._generic_checks("generic_out")
             + f"auto generic = {self._generic_call('generic_out', metadata_only=True)};\n"
-            + f"return generic && (generic->can_use_32bit_indexing() || !pointwise_aot_generic_chunks(*generic, {{{inputs}}}, generic_out).empty());"
+            + f"return generic && ((generic->ndim() <= 32 && generic->can_use_32bit_indexing()) || !pointwise_aot_generic_chunks(*generic, {{{inputs}}}, generic_out).empty());"
         )
 
     def cpp_dispatch_prelude(self) -> str:
@@ -511,7 +510,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             + f"auto generic = match.layout ? std::nullopt : {self._generic_call('generic_out')};\n"
             + "if (!match.layout && !generic) return false;\n"
             + f"if (generic && !generic->numel()) {{ {'aot_result = out;' if not self.STRUCTURED else ''} return true; }}\n"
-            + f"if (generic && !generic->can_use_32bit_indexing()) {{\n  plan.chunks = pointwise_aot_generic_chunks(*generic, {{{inputs}}}, generic_out);\n  if (plan.chunks.empty()) return false;\n}}"
+            + f"if (generic && (generic->ndim() > 32 || !generic->can_use_32bit_indexing())) {{\n  plan.chunks = pointwise_aot_generic_chunks(*generic, {{{inputs}}}, generic_out);\n  if (plan.chunks.empty()) return false;\n}}"
         )
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
@@ -542,18 +541,23 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         else:
             if spec["layout"] == "dense":
                 vector = spec["vec_bits"] // (_DTYPES[spec["dtype"]][1] * 8)
-                tensors = [
-                    f"{name}.as_strided({{out.numel() / {vector}, {vector}}}, {{{vector}, 1}})"
-                    for name in names
-                ]
+                views = "".join(
+                    f"auto input{k} = {name}.as_strided({{out.numel() / {vector}, {vector}}}, {{{vector}, 1}});\n"
+                    for k, name in enumerate(names)
+                )
+                tensors = [f"input{k}" for k in range(len(names))]
                 output = f"out.as_strided({{out.numel() / {vector}, {vector}}}, {{{vector}, 1}})"
             else:
+                views = ""
                 tensors = names.copy()
                 output = "out.view({1, out.size(0), out.size(1)})"
             tensors += [tensors[0]] * (3 - len(tensors))
             scalars = [f"{s}.to<float>()" for s in self._argument_names("Scalar")]
             scalars += ["1.0f"] * (1 - len(scalars))
-            body = f"{launch_fn}({', '.join([*tensors, output, *scalars])}, at::cuda::getCurrentCUDAStream());"
+            body = (
+                views
+                + f"{launch_fn}({', '.join([*tensors, output, *scalars])}, at::cuda::getCurrentCUDAStream());"
+            )
         params = ", ".join(f"const at::Tensor& {n}" for n in names + ["out"])
         chunks = [f"chunk.inputs[{k}]" for k in range(len(names))] + ["chunk.output"]
         return (
@@ -570,12 +574,15 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         args = names + [names[0]] * (3 - len(names))
         if spec["layout"] == "generic":
             input_views = [
-                f"cutedsl_aot_iteration_view(iter.tensor({k + 1}).is_cpu() ? out : iter.tensor({k + 1}), iter, iter.tensor({k + 1}).is_cpu() ? 0 : {k + 1}, iter.tensor({k + 1}).is_cpu() ? out.scalar_type() : iter.tensor({k + 1}).scalar_type())"
+                f"iter.tensor({k + 1}).is_cpu() ? output_view : cutedsl_aot_iteration_view(iter.tensor({k + 1}), iter, {k + 1}, iter.tensor({k + 1}).scalar_type())"
                 for k, name in enumerate(names)
             ]
-            tensors = input_views + [input_views[0]] * (3 - len(names))
-            tensors += ["cutedsl_aot_iteration_view(out, iter, 0, out.scalar_type())"]
-            views = ""
+            views = "auto output_view = cutedsl_aot_iteration_view(out, iter, 0, out.scalar_type());\n"
+            views += "".join(
+                f"auto input{k} = {view};\n" for k, view in enumerate(input_views)
+            )
+            tensors = [f"input{k}" for k in range(len(names))]
+            tensors += [tensors[0]] * (3 - len(names)) + ["output_view"]
         else:
             vector = spec["vec_bits"] // (_DTYPES[spec["dtype"]][1] * 8)
             index = spec["scalar"]
@@ -607,7 +614,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         prelude = ""
         if spec["layout"] == "generic":
             inputs = "".join(f".add_const_input({n})" for n in names)
-            prelude = f"auto iter = plan.chunks.empty() ? *generic : at::TensorIteratorConfig().add_output(out){inputs}.resize_outputs(false).check_all_same_dtype(false).allow_cpu_scalars(true).set_check_mem_overlap(false).build();\nTORCH_INTERNAL_ASSERT(iter.ndim() <= 32 && iter.can_use_32bit_indexing());\n"
+            prelude = f"auto iter = plan.chunks.empty() ? std::move(*generic) : at::TensorIteratorConfig().add_output(out){inputs}.resize_outputs(false).check_all_same_dtype(false).allow_cpu_scalars(true).set_check_mem_overlap(false).build();\nTORCH_INTERNAL_ASSERT(iter.ndim() <= 32 && iter.can_use_32bit_indexing());\n"
             prelude += "PointwiseAotScalar host{0, 1};\n"
             for index, name in enumerate(names):
                 reciprocal = str(self.ATEN_OP == "div.Tensor" and index == 1).lower()

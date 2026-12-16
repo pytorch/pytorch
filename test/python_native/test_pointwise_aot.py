@@ -248,7 +248,18 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     disabled = torch.backends.python_native.cutedsl.disabled
     dtype = getattr(torch, dtype_name)
     with disabled():
-        if case in ("dense", "generic_count"):
+        if case == "high_rank":
+            strides = tuple(i % 2 for i in range(33))
+            source = torch.arange(
+                sum(strides) + 1, device=device, dtype=dtype
+            ).as_strided((2,) * 33, strides)
+            rhs = torch.tensor(1.25, dtype=torch.float64)
+            target = torch.empty(source.shape, device=device, dtype=dtype)
+            indices = torch.tensor([0, 1, 2**32, source.numel() - 1], device=device)
+            expected = (
+                torch.tensor([0, 0, 0, sum(strides)], device=device, dtype=dtype) + 1.25
+            )
+        elif case in ("dense", "generic_count"):
             source = torch.full((2**31 + 16,), 1.25, dtype=dtype, device=device)
             boundary = (
                 (torch.iinfo(torch.int32).max // 16) * (16 // dtype.itemsize)
@@ -271,22 +282,25 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
             )
             source.fill_(1.25)
             indices = torch.tensor([0, rows // 2, rows - 1], device=device)
-        other_dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
-        rhs = (
-            torch.full_like(source, 1.25, dtype=other_dtype)
-            if case == "generic_count"
-            else source
-        )
-        expected = (
-            source[indices]
-            if variant == "copy"
-            else (source[indices] + rhs[indices]).to(dtype)
-        )
-        target = (
-            source
-            if variant == "inplace"
-            else torch.full_like(source, -127, memory_format=torch.contiguous_format)
-        )
+        if case != "high_rank":
+            other_dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
+            rhs = (
+                torch.full_like(source, 1.25, dtype=other_dtype)
+                if case == "generic_count"
+                else source
+            )
+            expected = (
+                source[indices]
+                if variant == "copy"
+                else (source[indices] + rhs[indices]).to(dtype)
+            )
+            target = (
+                source
+                if variant == "inplace"
+                else torch.full_like(
+                    source, -127, memory_format=torch.contiguous_format
+                )
+            )
     covered = (
         aot_manifest.covers("copy_", "CUDA", (target, source), {})
         if variant == "copy"
@@ -303,7 +317,7 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     expected_kernel = (
         "RuntimeStrided"
-        if case in ("generic", "generic_count", "preflight")
+        if case in ("generic", "generic_count", "preflight", "high_rank")
         else "Elementwise"
     )
     check.assertTrue(any(expected_kernel in name for name in kernels))
@@ -311,7 +325,10 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
         check.assertFalse(any("ElementwiseTma" in name for name in kernels))
     check.assertIs(actual, target)
     with disabled():
-        check.assertEqual(actual[indices], expected, atol=0, rtol=0)
+        selected = (
+            actual.reshape(-1)[indices] if case == "high_rank" else actual[indices]
+        )
+        check.assertEqual(selected, expected, atol=0, rtol=0)
 
 
 def _generic(device: str, dtype_name: str, op: str) -> None:
@@ -520,7 +537,7 @@ class TestPointwiseAot(TestCase):
         + [
             ("pow.Tensor_Tensor", "cpu", case, exponent)
             for case in ("dense", "strided")
-            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.0039063)
+            for exponent in (0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 1.25)
         ],
     )
     @parametrize("dtype_name", ("float32", "bfloat16"))
@@ -545,20 +562,24 @@ class TestPointwiseAot(TestCase):
         self._require_coverage(op, device)
         self._run_probe("_generic", device, dtype_name, op, jit_enabled=True)
 
-    @largeTensorTest("20GB")
-    @parametrize("dtype_name", ("float32", "bfloat16"))
+    @largeTensorTest("22GB")
     @parametrize(
-        "case,variant",
-        (
-            ("dense", "out"),
-            ("dense", "inplace"),
-            ("dense", "copy"),
-            ("strided", "out"),
-            ("generic", "out"),
-            ("generic", "inplace"),
-            ("generic_count", "out"),
-            ("preflight", "out"),
-        ),
+        "dtype_name,case,variant",
+        [
+            (dtype, case, variant)
+            for dtype in ("float32", "bfloat16")
+            for case, variant in (
+                ("dense", "out"),
+                ("dense", "inplace"),
+                ("dense", "copy"),
+                ("strided", "out"),
+                ("generic", "out"),
+                ("generic", "inplace"),
+                ("generic_count", "out"),
+                ("preflight", "out"),
+            )
+        ]
+        + [("bfloat16", "high_rank", "out")],
     )
     def test_large_chunks(
         self, device: str, dtype_name: str, case: str, variant: str
