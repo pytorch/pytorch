@@ -2095,7 +2095,6 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
             store.wait([key], timedelta(seconds=90))
 
     def _load_dump(self, path):
-        # Written by a C++ thread; poll until complete.
         deadline = time.time() + 60
         while time.time() < deadline:
             try:
@@ -2397,10 +2396,10 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
         # includes stack traces is made under a bounded wait and abandoned for
         # one without them if it does not land in time. What may never happen
         # is the rank hanging in the abort hook instead of dying: the hook's
-        # one-shot mutex queues every other thread behind it. A zero bound runs
+        # dump mutex queues every other thread behind it. A zero bound runs
         # both attempts out of time, and the rank still has to come back and a
         # readable trace still has to reach disk.
-        tempdir = tempfile.TemporaryDirectory()
+        tempdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tempdir.cleanup)
         env = {
             "TORCH_NCCL_ASYNC_ERROR_HANDLING": "0",
@@ -2412,6 +2411,8 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
             self._check_all_reduce(pg)
             path = env["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
             if self.rank == 0:
+                # Short enough to trip on the first 1s watchdog tick without
+                # failing synchronously inside all_reduce.
                 dist.set_timeout(timedelta(milliseconds=500), group=pg)
                 dist.all_reduce(
                     torch.ones(1024, device=self.device), group=pg, async_op=True
@@ -2421,8 +2422,6 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
                 self.assertEqual(len(hung), 1)
                 self.assertEqual(hung[0]["profiling_name"], "nccl2:all_reduce")
             else:
-                # Rank 1 dumps on rank 0's signal. Wait for it while the
-                # temporary dump path is still set and exists.
                 self._load_dump(path)
             self._wait_for_rank_zero(pg)
 
@@ -2432,19 +2431,6 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
 
 # Its own class for the same reason as ProcessGroupNCCL2DumpTimeoutBoundTest.
 class ProcessGroupNCCL2DumpAfterReconfigureTest(_ProcessGroupNCCL2SubgroupTest):
-    def _store_barrier(self, store, key) -> None:
-        store.set(f"{key}_{self.rank}", "1")
-        store.wait(
-            [f"{key}_{r}" for r in range(self.world_size)], timedelta(seconds=90)
-        )
-
-    def _reconfigure(self, pg, store, uuid) -> None:
-        store.set(f"handle_{uuid}_{self.rank}", dist._get_reconfigure_handle(pg))
-        handles = [
-            store.get(f"handle_{uuid}_{r}").decode() for r in range(self.world_size)
-        ]
-        dist._reconfigure(uuid, handles, group=pg, timeout=timedelta(seconds=30)).wait()
-
     @requires_nccl()
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
     @unittest.skipIf(
@@ -2455,7 +2441,7 @@ class ProcessGroupNCCL2DumpAfterReconfigureTest(_ProcessGroupNCCL2SubgroupTest):
     )
     @skip_if_lt_x_gpu(2)
     def test_flight_recorder_dumps_again_after_reconfigure(self) -> None:
-        tempdir = tempfile.TemporaryDirectory()
+        tempdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tempdir.cleanup)
         env = {
             "TORCH_NCCL_ASYNC_ERROR_HANDLING": "0",
@@ -2472,32 +2458,44 @@ class ProcessGroupNCCL2DumpAfterReconfigureTest(_ProcessGroupNCCL2SubgroupTest):
                 timeout=timedelta(seconds=5),
             )
             store = dist.distributed_c10d._get_process_group_store(pg)
-            self._reconfigure(pg, store, 1)
-            self._check_all_reduce(pg)
 
+            def reconfigure(uuid: int) -> None:
+                store.set(
+                    f"handle_{uuid}_{self.rank}", dist._get_reconfigure_handle(pg)
+                )
+                handles = [
+                    store.get(f"handle_{uuid}_{r}").decode()
+                    for r in range(self.world_size)
+                ]
+                dist._reconfigure(
+                    uuid, handles, group=pg, timeout=timedelta(seconds=30)
+                ).wait()
+
+            reconfigure(1)
+            self._check_all_reduce(pg)
             for attempt in range(2):
                 if self.rank == 0:
+                    # Short enough to trip on the first 1s watchdog tick.
                     dist.set_timeout(timedelta(milliseconds=500), group=pg)
                     work = dist.all_reduce(
                         torch.ones(1024, device=self.device), group=pg, async_op=True
                     )
                     sizes = [e["input_sizes"] for e in self._load_dump(path)["entries"]]
-                    # The buffer survives reconfigure, so count: each dump
-                    # holds one more hung collective than the last.
                     self.assertEqual(sizes.count([[1024]]), attempt + 1)
                     del work
                     dist.set_timeout(timedelta(seconds=5), group=pg)
                 else:
-                    # Dumps on rank 0's signal.
                     sizes = [e["input_sizes"] for e in self._load_dump(path)["entries"]]
                     self.assertNotIn([[1024]], sizes)
-                    # One healthy all_reduce per reconfigure, so a stale trace
-                    # fails this.
                     self.assertEqual(sizes.count([[4]]), attempt + 1)
                 os.remove(path)
-                self._store_barrier(store, f"dumped_{attempt}")
+                store.set(f"dumped_{attempt}_{self.rank}", "1")
+                store.wait(
+                    [f"dumped_{attempt}_{r}" for r in range(self.world_size)],
+                    timedelta(seconds=90),
+                )
                 if attempt == 0:
-                    self._reconfigure(pg, store, 2)
+                    reconfigure(2)
                     self._check_all_reduce(pg)
 
         self._abort_timed_out_group(pg)

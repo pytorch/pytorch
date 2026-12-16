@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 #include <memory>
 #include <mutex>
@@ -70,6 +71,8 @@ class TORCH_API DebugInfoWriter {
   virtual ~DebugInfoWriter() = default;
   virtual void write(const std::string& trace);
   static DebugInfoWriter& getWriter(int rank);
+  // Registered writers are retained for process lifetime (background dumps may
+  // run during static teardown) and must not rely on destructors for flushing.
   static void registerWriter(std::unique_ptr<DebugInfoWriter> writer);
   virtual std::string getWriterTarget() {
     return filename_;
@@ -89,7 +92,6 @@ class TORCH_API DebugInfoWriter {
   bool enable_dynamic_filename_;
 
  private:
-  static std::unique_ptr<DebugInfoWriter> writer_;
   static std::atomic<bool> hasWriterRegistered_;
 };
 
@@ -439,4 +441,27 @@ TORCH_API bool try_dump_fr_trace_file(
 // caveat as try_dump_fr_trace_file: callers outside libtorch_cpu must go
 // through this instead of FlightRecorder<c10::Event>::get().
 TORCH_API void reset_fr_trace(const std::string& backend = kDefaultFRBackend);
+
+namespace detail {
+struct FrDumpOptions {
+  // Evaluated under the writer lock right before writing; returning false
+  // skips the write (e.g. a timed-out dump superseded by a rearm).
+  std::function<bool()> shouldWrite;
+};
+
+bool dump_fr_trace_file(
+    int rank,
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options);
+
+bool try_dump_fr_trace_file(
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options);
+} // namespace detail
 } // namespace c10d

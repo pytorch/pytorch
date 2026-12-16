@@ -78,8 +78,9 @@ namespace c10d {
 class TORCH_API FlightRecorderHook
     : public std::enable_shared_from_this<FlightRecorderHook> {
  public:
-  // Attaches a hook to the process group and returns it. The hook stays
-  // attached until remove() is called or the returned handle is destroyed.
+  // Attaches a hook to the process group and returns it. Call without the GIL.
+  // The hook stays attached until remove() is called or the returned handle is
+  // destroyed.
   //
   // global_ranks is the group's members' ranks in the world, indexed by group
   // rank; it names the dump file and is published as the group's membership.
@@ -102,9 +103,14 @@ class TORCH_API FlightRecorderHook
   // Detach from the process group. Idempotent.
   void remove();
 
-  // Re-enables dumping/signaling after recovery (e.g. nccl2 reconfigure).
-  // Call without the GIL; may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
+  // Re-enables dumping/signaling after recovery; called automatically on
+  // ProcessGroup::reconfigure(). Call without the GIL; may wait up to
+  // TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
   static void rearm(const Backend& backend);
+
+  // Wait (bounded) for in-flight dumps and disable stack traces during exit.
+  // Call without the GIL.
+  static void atInterpreterExit();
 
  private:
   // The backend serving one device type of the group. A group can mix
