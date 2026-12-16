@@ -15,6 +15,7 @@ from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
+    CudaSyncGuard,
     gradcheck,
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -1921,7 +1922,20 @@ class TestNNParametrizationDevice(NNTestCase):
             self.assertEqual(m(input), expected_output)
 
 
+class TestNNParametrizationCUDA(NNTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_orthogonal_cayley_no_sync(self, device):
+        m = nn.Linear(8, 8, bias=False, device=device)
+        torch.nn.utils.parametrizations.orthogonal(m, orthogonal_map="cayley")
+        x = torch.randn(4, 8, device=device)
+        m(x)  # warm up
+        with CudaSyncGuard("error"):
+            m(x)
+
+
 instantiate_device_type_tests(TestNNParametrizationDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNNParametrizationCUDA, globals(), only_for="cuda")
 instantiate_parametrized_tests(TestNNParametrization)
 
 if __name__ == "__main__":

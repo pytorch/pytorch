@@ -91,10 +91,11 @@ class _Orthogonal(Module):
                 Q = torch.matrix_exp(A)
             elif self.orthogonal_map == _OrthMaps.cayley:
                 # Computes the Cayley retraction (I+A/2)(I-A/2)^{-1}
+                # I-A/2 is always invertible, so skip the error check (it syncs on CUDA)
                 Id = torch.eye(n, dtype=A.dtype, device=A.device)
-                Q = torch.linalg.solve(
+                Q = torch.linalg.solve_ex(
                     torch.add(Id, A, alpha=-0.5), torch.add(Id, A, alpha=0.5)
-                )
+                ).result
             # Q is now orthogonal (or unitary) of size (..., n, n)
             if n != k:
                 # pyrefly: ignore [unbound-name]
