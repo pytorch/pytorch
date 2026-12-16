@@ -46,7 +46,11 @@ function install_cudnn {
   # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
   filepath="cudnn-linux-${arch_path}-${cudnn_version}_cuda${cuda_major_version}-archive"
   wget -q https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-${arch_path}/${filepath}.tar.xz
-  tar xf ${filepath}.tar.xz
+  # As root, `tar` keeps the archive's file owners and `cp -a` copies them into
+  # the image. Rootless docker hosts cannot pull an image with files owned by a
+  # UID outside their subuid range, so ignore archive owners for every redist
+  # archive in this file.
+  tar --no-same-owner -xf ${filepath}.tar.xz
   cp -a ${filepath}/include/* /usr/local/cuda/include/
   cp -a ${filepath}/lib/* /usr/local/cuda/lib64/
   cd ..
@@ -60,7 +64,7 @@ function install_cublas {
   tmp_dir=$(mktemp -d)
   pushd "${tmp_dir}"
   wget -q "https://developer.download.nvidia.com/compute/cublas/redist/libcublas/linux-${arch_path}/${archive}.tar.xz"
-  tar xf "${archive}.tar.xz"
+  tar --no-same-owner -xf "${archive}.tar.xz"
   # Remove old libraries so ldconfig cannot restore links to the toolkit version.
   rm -f /usr/local/cuda/lib64/libcublas* /usr/local/cuda/lib64/libnvblas*
   cp -a "${archive}/include/"* /usr/local/cuda/include/
@@ -96,7 +100,7 @@ function install_nvshmem {
 
   # download, unpack, install
   wget -q "${url}"
-  tar xf "${filename}${suffix}"
+  tar --no-same-owner -xf "${filename}${suffix}"
   cp -a "${filename}/include/"* /usr/local/cuda/include/
   cp -a "${filename}/lib/"*     /usr/local/cuda/lib64/
 
@@ -124,7 +128,7 @@ function install_cupti_headers {
   tmp_dir=$(mktemp -d)
   pushd "${tmp_dir}"
   wget -q "${redist_url}/${archive}.tar.xz"
-  tar xf "${archive}.tar.xz"
+  tar --no-same-owner -xf "${archive}.tar.xz"
   mkdir -p "${target_dir}"
   cp -a "${archive}/include/"* "${target_dir}/"
   popd
