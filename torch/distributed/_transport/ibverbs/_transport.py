@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     from torch.distributed import Work
 
-    from .._api import Memory
+    from .._api import Memory, StorageView
 
 
 # Keeps transports with active memory registrations alive until explicit
@@ -272,8 +272,8 @@ class IBVerbsTransport(Transport):
 
     def _deregister_locked(self, reg: _Registration) -> None:
         if any(
-            cast(IBVerbsMemoryView, view)._memory._registration is reg
-            for view in self._cuda_stream_views()
+            cast(IBVerbsMemoryView, t.local)._memory._registration is reg
+            for t in self._cuda_stream_transfers()
         ):
             raise RuntimeError("memory is retained by CUDA stream transfers or graphs")
         if self._progress.has_pending_for_registration(reg):
@@ -315,7 +315,7 @@ class IBVerbsTransport(Transport):
     def _check_transfer_locked(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         check_peer_health: bool = True,
@@ -345,7 +345,7 @@ class IBVerbsTransport(Transport):
     def _check_transfer(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
     ) -> None:
@@ -356,7 +356,7 @@ class IBVerbsTransport(Transport):
         self,
         operation: Literal["WRITE", "READ"],
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float | None,
@@ -428,7 +428,7 @@ class IBVerbsTransport(Transport):
         self,
         operation: Literal["WRITE", "READ"],
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         async_op: bool,
@@ -457,7 +457,7 @@ class IBVerbsTransport(Transport):
         self,
         operation: Literal["WRITE", "READ"],
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float | None,
@@ -481,7 +481,7 @@ class IBVerbsTransport(Transport):
     def write(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -500,7 +500,7 @@ class IBVerbsTransport(Transport):
     def read(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -519,7 +519,7 @@ class IBVerbsTransport(Transport):
     async def write_async(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -536,7 +536,7 @@ class IBVerbsTransport(Transport):
     async def read_async(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,

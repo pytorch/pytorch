@@ -51,6 +51,11 @@ if TYPE_CHECKING:
     _PACKAGE: str = ""
     # False as emitted; load(allow_serve_time_compiles=True) flips it to True.
     _ALLOW_SERVE_TIME_COMPILES: bool = False
+    # Per backend id, the Inductor config that backend is post-compiled under:
+    # CUDA graphs on if one of its graphs compiled with them asked for, and the
+    # capture's cudagraph_trees. A backend other than Inductor has no entry:
+    # its subgraphs have none.
+    CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
     # The capture's normalized mode/options, which a serve-time compile uses;
     # None when they have no literal form.
     INDUCTOR_OPTIONS: dict[str, object] | None = {}
@@ -636,10 +641,13 @@ def _build_multigraph_forward():
     frames = pickle.loads(base64.b64decode(_FRAMES))
     backends = pickle.loads(base64.b64decode(_BACKENDS))
     entry_binding = pickle.loads(base64.b64decode(_ENTRY_BINDING))
-    compiled = {
-        _backend_id: torch._dynamo.disable(_artifact.after_deserialization())
-        for _backend_id, _artifact in backends.items()
-    }
+    # Post-compile decides CUDA graph wrapping by the Inductor config, so each
+    # backend is post-compiled under its own record.
+    compiled = {}
+    for _backend_id, _artifact in backends.items():
+        with torch._inductor.config.patch(CUDAGRAPH_CONFIG.get(_backend_id, {})):
+            _backend = _artifact.after_deserialization()
+        compiled[_backend_id] = torch._dynamo.disable(_backend)
     # Resume names come from a per-process counter (backend ids carry a uuid), so
     # another artifact or a live compile can hold one this artifact mints; the
     # tag hashes both channels so two artifacts of one capture differ.
@@ -954,6 +962,18 @@ def _build_installed_forward():
         # Section 0 also lists them in case they register its ops; their failure
         # fails the load, so it is not warned about as a custom op module's.
         _import_custom_op_modules(SERVED_MODULES, _import_served)
+
+    class _Backend:
+        # Post-compile decides CUDA graph wrapping by the Inductor config, so
+        # install() post-compiles each backend under its own record.
+        def __init__(self, backend_id, artifact):
+            self.config = CUDAGRAPH_CONFIG.get(backend_id, {})
+            self.artifact = artifact
+
+        def after_deserialization(self):
+            with torch._inductor.config.patch(self.config):
+                return self.artifact.after_deserialization()
+
     package_state = pickle.loads(base64.b64decode(_PACKAGE))
     dynamo = package_state["dynamo"]
     module_name = dynamo.codes[0].python_module
@@ -1012,7 +1032,8 @@ def _build_installed_forward():
                 eager = [t for t, f in zip(targets, flagged) if f]
                 context.callback = _RefuseRecompileCallback(context.callback, eager)
             compiled = context(fn)
-        package.install(package_state["backends"])
+        backends = package_state["backends"]
+        package.install({k: _Backend(k, v) for k, v in backends.items()})
     except _PrecompileError:
         raise
     except Exception as _e:

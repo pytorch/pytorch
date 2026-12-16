@@ -563,6 +563,155 @@ class TestIBVerbsConnection(TestCase):
             for c in conns:
                 c.close()
 
+    def test_handshake_commit_race_and_reconnect(self) -> None:
+        # 1. If the dialer fails on "ok" before sending "ack", the inbound side
+        # never installs a peer and closes its QP cleanly.
+        first = self._make_manager()
+        second = self._make_manager()
+        url_b = second.bind()
+        orig_recv = _connection._recv_frame
+        failed_once = False
+
+        def fail_on_ok(
+            sock: socket.socket, *, deadline: float | None = None
+        ) -> dict[str, Any]:
+            nonlocal failed_once
+            frame = orig_recv(sock, deadline=deadline)
+            if not failed_once and frame.get("status") == "ok":
+                failed_once = True
+                raise TimeoutError("handshake timed out")
+            return frame
+
+        with mock.patch.object(_connection, "_recv_frame", side_effect=fail_on_ok):
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                first.connect(url_b)
+
+        deadline = time.monotonic() + 5.0
+        while not (
+            len(second._pd.created_qps) == 4
+            and all(qp.closed for qp in second._pd.created_qps)
+        ):
+            if time.monotonic() >= deadline:
+                raise AssertionError("inbound QPs were not closed after failed commit")
+            time.sleep(0.005)
+        self.assertIsNone(first.get_peer(second._engine_id))
+        self.assertIsNone(second.get_peer(first._engine_id))
+
+        self.assertEqual(first.connect(url_b), 0)
+        self.assertTrue(second.has_peers())
+        peer_a = first.get_peer(second._engine_id)
+        peer_b = second.get_peer(first._engine_id)
+        if peer_a is None or peer_b is None:
+            raise AssertionError("expected connected peers after retry")
+        self.assertEqual(len(peer_a.qps), 4)
+        self.assertEqual(len(peer_b.qps), 4)
+        for qp_a, qp_b in zip(peer_a.qps, peer_b.qps):
+            self.assertEqual(qp_a.remote_qp_num, qp_b.qp_num)
+            self.assertEqual(qp_b.remote_qp_num, qp_a.qp_num)
+
+        # 2. If the dialer fails on "committed" (residual Two-Generals window),
+        # retry must recover via already_connected -> replace_token.
+        third = self._make_manager()
+        fourth = self._make_manager()
+        url_d = fourth.bind()
+        failed_committed = False
+
+        def fail_on_committed(
+            sock: socket.socket, *, deadline: float | None = None
+        ) -> dict[str, Any]:
+            nonlocal failed_committed
+            frame = orig_recv(sock, deadline=deadline)
+            if not failed_committed and frame.get("status") == "committed":
+                failed_committed = True
+                raise TimeoutError("handshake timed out")
+            return frame
+
+        with mock.patch.object(
+            _connection, "_recv_frame", side_effect=fail_on_committed
+        ):
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                third.connect(url_d)
+        stale_peer = fourth.get_peer(third._engine_id)
+        if stale_peer is None:
+            raise AssertionError("expected orphaned inbound peer after commit drop")
+        self.assertIsNone(third.get_peer(fourth._engine_id))
+
+        before_qps = len(third._pd.created_qps)
+        self.assertEqual(third.connect(url_d), 0)
+        # First attempt gets already_connected(peer_token), second replaces it.
+        self.assertEqual(len(third._pd.created_qps) - before_qps, 8)
+        self.assertTrue(
+            all(qp.closed for qp in third._pd.created_qps[before_qps : before_qps + 4])
+        )
+        self.assertTrue(stale_peer.closed)
+        self.assertTrue(fourth.has_peers())
+        peer_c = third.get_peer(fourth._engine_id)
+        peer_d = fourth.get_peer(third._engine_id)
+        if peer_c is None or peer_d is None:
+            raise AssertionError("expected peers after stale-peer replacement")
+        self.assertIsNot(peer_d, stale_peer)
+        for qp_c, qp_d in zip(peer_c.qps, peer_d.qps):
+            self.assertEqual(qp_c.remote_qp_num, qp_d.qp_num)
+            self.assertEqual(qp_d.remote_qp_num, qp_c.qp_num)
+
+        # 3. connect() must replace a failed peer cleanly (remote and self) and
+        # has_peers() must exclude failed peers.
+        peer_c.mark_failed(RuntimeError("boom"), ib=third._ib)
+        self.assertFalse(third.has_peers())
+        self.assertEqual(third.connect(url_d), 0)
+        self.assertTrue(peer_c.closed)
+        self.assertTrue(peer_d.closed)
+        self.assertTrue(third.has_peers())
+        self.assertTrue(fourth.has_peers())
+        new_c = third.get_peer(fourth._engine_id)
+        new_d = fourth.get_peer(third._engine_id)
+        if new_c is None or new_d is None:
+            raise AssertionError("expected healthy peers after reconnect")
+        self.assertFalse(new_c.failed)
+        self.assertFalse(new_d.failed)
+        for qp_c, qp_d in zip(new_c.qps, new_d.qps):
+            self.assertEqual(qp_c.remote_qp_num, qp_d.qp_num)
+            self.assertEqual(qp_d.remote_qp_num, qp_c.qp_num)
+
+        # A stale replace_token must not tear down a newer healthy peer.
+        parsed_d = _memory._PeerUrl.deserialize(url_d)
+        with _connection._connect_tcp_socket(
+            parsed_d.host, parsed_d.port, deadline=time.monotonic() + 5.0
+        ) as probe:
+            _connection._send_frame(
+                probe,
+                {
+                    "v": 1,
+                    "engine_id": third._engine_id,
+                    "max_rd_atomic": 1,
+                    "qps": [
+                        _connection.base64.b64encode(_QPInfo(999).to_bytes()).decode(
+                            "ascii"
+                        )
+                    ],
+                    "replace_token": stale_peer.token,
+                },
+            )
+            probe_resp = _connection._recv_frame(probe, deadline=time.monotonic() + 5.0)
+        self.assertEqual(probe_resp.get("status"), "already_connected")
+        self.assertEqual(probe_resp.get("peer_token"), new_d.token)
+        self.assertIs(fourth.get_peer(third._engine_id), new_d)
+        self.assertFalse(new_d.closed)
+
+        self_url = third.bind()
+        self.assertEqual(third.connect(self_url), 0)
+        self_peer = third.get_peer(third._engine_id)
+        if self_peer is None:
+            raise AssertionError("expected self peer")
+        self_peer.mark_failed(RuntimeError("self boom"), ib=third._ib)
+        self.assertEqual(third.connect(self_url), 0)
+        self.assertTrue(self_peer.closed)
+        new_self = third.get_peer(third._engine_id)
+        if new_self is None or new_self.failed:
+            raise AssertionError("expected healthy self peer after reconnect")
+        for qp in new_self.qps:
+            self.assertEqual(qp.remote_qp_num, qp.qp_num)
+
 
 if __name__ == "__main__":
     run_tests()

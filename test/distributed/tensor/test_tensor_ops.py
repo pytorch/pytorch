@@ -2,9 +2,12 @@
 # Owner(s): ["oncall: distributed"]
 
 import unittest
+from contextlib import nullcontext
 from unittest import mock
+from unittest.mock import patch
 
 import torch
+import torch.distributed._functional_collectives as funcol
 from torch.distributed._local_tensor import LocalTensorMode
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -15,8 +18,13 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import TensorMeta
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
+from torch.distributed.tensor._utils import ExplicitRedistributionContext
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -36,6 +44,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     op_strategy_context,
     with_comms,
 )
+from torch.utils._debug_mode import _RedistributeCall, DebugMode
 
 
 class DistTensorOpsTest(DTensorContinuousTestBase):
@@ -1586,6 +1595,80 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             # With dtype in cache key, strategy should be called twice (different dtypes)
             self.assertEqual(call_count[0], 2)
 
+    def test_tensor_kwarg_in_sharding_cache_key(self):
+        """The out placement is part of the sharding cache key even if schema_info does not name out.
+
+        An out variant only accepts strategies whose output placement equals the
+        placement of out.
+        """
+        from unittest.mock import patch
+
+        from torch.distributed.tensor._op_schema import RuntimeSchemaInfo
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
+        _clear_sharding_prop_cache()
+        mesh = self.build_device_mesh()
+        x = torch.randn(self.world_size * 2, 3, device=self.device_type)
+        dx = distribute_tensor(x, mesh, [Shard(0)])
+        op = torch.ops.aten.mean.dtype_out
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        with patch.dict(
+            propagator.op_to_schema_info_for_single_dim_strategy,
+            {op: RuntimeSchemaInfo(static_argnum=1)},
+        ):
+            for placement in (Partial("avg"), Replicate()):
+                zeros = torch.zeros((), device=self.device_type)
+                out = DTensor.from_local(zeros, mesh, [placement])
+                op(dx, dtype=torch.float32, out=out)
+                self.assertEqual(out.placements, (placement,))
+                self.assertEqual(out.full_tensor(), x.mean())
+
+    def test_non_out_tensor_kwarg_cache_counters(self):
+        """A tensor kwarg is part of the cache key whether or not schema_info names it,
+        a scalar kwarg that schema_info does not name is not."""
+        from torch.distributed.tensor._op_schema import RuntimeSchemaInfo
+        from torch.distributed.tensor._ops.utils import replicate_op_strategy
+        from torch.distributed.tensor.debug import (
+            _clear_fast_path_sharding_prop_cache,
+            _get_fast_path_sharding_prop_cache_stats,
+        )
+
+        mesh = self.build_device_mesh()
+
+        def replicated(*shape):
+            tensor = torch.randn(*shape, device=self.device_type)
+            return distribute_tensor(tensor, mesh, [Replicate()])
+
+        x, biases = replicated(4, 4), [replicated(4, 4), replicated(4)]
+        # (bias index, scale, expected cache misses)
+        calls = [(0, 1.0, 1), (0, 1.0, 0), (0, 2.0, 0), (1, 1.0, 1)]
+        with torch.library._scoped_library("testlib", "FRAGMENT") as lib:
+            # not a custom_op: it does not support kwarg-only Tensor args
+            lib.define(
+                "tensor_kwarg_op(Tensor x, *, Tensor bias, float scale=1.0) -> Tensor"
+            )
+            lib.impl(
+                "tensor_kwarg_op",
+                lambda x, *, bias, scale=1.0: (x + bias) * scale,
+                "CompositeExplicitAutograd",
+            )
+            op = torch.ops.testlib.tensor_kwarg_op.default
+            for static_kwargkey in (None, ["other"], ["bias"]):
+                schema_info = RuntimeSchemaInfo(static_kwargkey=static_kwargkey)
+                with op_strategy_context(
+                    op, replicate_op_strategy, schema_info=schema_info
+                ):
+                    _clear_fast_path_sharding_prop_cache()
+                    for bias, scale, miss in calls:
+                        _, misses_before = _get_fast_path_sharding_prop_cache_stats()
+                        op(x, bias=biases[bias], scale=scale)
+                        _, misses = _get_fast_path_sharding_prop_cache_stats()
+                        self.assertEqual(
+                            misses - misses_before, miss, (static_kwargkey, bias, scale)
+                        )
+            # no cache entry may outlive the op
+            _clear_fast_path_sharding_prop_cache()
+
     def test_slice(self):
         mesh = self.build_device_mesh()  # 1D mesh
         comm_mode = CommDebugMode()
@@ -2014,12 +2097,6 @@ class DistArgMaxArgMinTest(DTensorContinuousTestBase):
                 self.assertEqual(full_dresult, local_result)
 
     def test_argmax_argmin_sharded_reduction_dim(self):
-        """Unlike max/min which use reduction_linear=True and produce
-        Partial("max")/Partial("min") outputs, argmax/argmin return indices
-        that can't be combined across shards with an element-wise max/min.
-        The strategy sets reduction_linear=False, which forces the input to
-        be redistributed to Replicate on the sharded reduction dim before
-        the op runs. No Partial placement appears in the output."""
         mesh = init_device_mesh(self.device_type, (self.world_size,))
         tensor = torch.tensor(self.sample, device=self.device_type, dtype=torch.float)
         dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
@@ -2028,10 +2105,257 @@ class DistArgMaxArgMinTest(DTensorContinuousTestBase):
             self.assertEqual(op(dtensor, dim=0).full_tensor(), op(tensor, dim=0))
             self.assertEqual(op(dtensor).full_tensor(), op(tensor))
 
+    @parametrize("op_name", ["argmax", "argmin", "max", "min"])
+    @parametrize("keepdim", [False, True])
+    def test_nonlinear_reduction_multidim_layout(self, op_name, keepdim):
+        mesh = self.build_device_mesh()
+        tensor = torch.tensor(
+            [[0.0, 0.0, 9.0], [5.0, 5.0, 1.0], [1.0, 7.0, 9.5]],
+            device=self.device_type,
+        )
+        placements = [
+            (Shard(0), Replicate()),
+            (Replicate(), Shard(0)),
+            (Shard(1), Replicate()),
+            (Replicate(), Shard(1)),
+            (Shard(0), Shard(1)),
+            (Shard(1), Shard(0)),
+        ]
+        op = getattr(torch, op_name)
+        for inp in [tensor, tensor[:, :1], tensor[:1, :]]:
+            for dim in [0, 1, -1, -2, None]:
+                if dim is None:
+                    if op_name in ("max", "min"):
+                        continue
+                expected = op(inp, dim=dim, keepdim=keepdim)
+                expected = expected if isinstance(expected, tuple) else (expected,)
+                for layout in placements:
+                    dt = distribute_tensor(inp, mesh, layout)
+                    result = op(dt, dim=dim, keepdim=keepdim)
+                    result = result if isinstance(result, tuple) else (result,)
+                    for actual, ref in zip(result, expected):
+                        self.assertEqual(actual.full_tensor(), ref)
+                        local_ref = distribute_tensor(ref, mesh, actual.placements)
+                        self.assertEqual(actual.to_local(), local_ref.to_local())
+
+    @parametrize("op_name", ["argmax", "argmin", "max", "min"])
+    @parametrize("keepdim", [False, True])
+    @parametrize("has_partial", [False, True])
+    def test_nonlinear_reduction_shard_order(self, op_name, keepdim, has_partial):
+        mesh = self.build_device_mesh()
+        tensor = torch.tensor(
+            self.sample[:3], device=self.device_type, dtype=torch.float
+        )
+        if has_partial:
+            tensor = tensor[:, :1]
+            shares = torch.tensor(
+                [[100.0, 1.5, -96.0], [-100.0, 1.5, 104.0]],
+                device=self.device_type,
+            ).reshape(2, 3, 1)
+            src = distribute_tensor(shares, mesh, [Shard(0), Shard(2)]).sum(0)
+            placements = (Partial(), Shard(1))
+            shard_order = (ShardOrderEntry(1, (1,)),)
+            local = src.to_local()
+            expected_placements = (Replicate(), Replicate())
+            expected_order = ()
+        else:
+            src = distribute_tensor(
+                tensor,
+                mesh,
+                [_StridedShard(1, split_factor=2), Shard(1)],
+                src_data_rank=None,
+            )
+            placements = (Shard(1), Shard(1))
+            shard_order = (ShardOrderEntry(1, (1, 0)),)
+            local = src.to_local()
+            expected_placements = (Replicate(), Shard(1 if keepdim else 0))
+            expected_order = (ShardOrderEntry(1 if keepdim else 0, (1,)),)
+        spec = DTensorSpec(
+            mesh,
+            placements,
+            tensor_meta=src._spec.tensor_meta,
+            shard_order=shard_order,
+        )
+        dt = DTensor(local, spec, requires_grad=False)
+        self.assertEqual(dt.full_tensor(), tensor)
+        op = getattr(torch, op_name)
+        with CommDebugMode() as comm_mode:
+            result = op(dt, dim=0, keepdim=keepdim)
+        if has_partial:
+            self.assertEqual(
+                comm_mode.get_comm_counts(),
+                {
+                    torch.ops.c10d_functional.all_reduce: 1,
+                    torch.ops.c10d_functional.all_gather_into_tensor: 1,
+                },
+            )
+        else:
+            self.assertGreater(comm_mode.get_total_counts(), 0)
+        expected = op(tensor, dim=0, keepdim=keepdim)
+        result = result if isinstance(result, tuple) else (result,)
+        expected = expected if isinstance(expected, tuple) else (expected,)
+        for actual, ref in zip(result, expected):
+            self.assertEqual(actual.placements, expected_placements)
+            self.assertEqual(actual._spec.shard_order, expected_order)
+            self.assertEqual(actual.full_tensor(), ref)
+
+    @parametrize("op_name", ["argmax", "argmin"])
+    @parametrize("dim", [None, 0, -1])
+    @parametrize("keepdim", [False, True])
+    def test_argmax_argmin_scalar_partial(self, op_name, dim, keepdim):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        tensor = torch.tensor(3.0, device=self.device_type)
+        dt = DTensor.from_local(tensor, mesh, [Partial()])
+        op = getattr(torch, op_name)
+        with CommDebugMode() as comm_mode:
+            result = op(dt, dim=dim, keepdim=keepdim)
+        self.assertEqual(comm_mode.get_total_counts(), 1)
+        self.assertEqual(
+            result.full_tensor(),
+            op(tensor * self.world_size, dim=dim, keepdim=keepdim),
+        )
+
+    @parametrize("op_name", ["argmax", "argmin"])
+    @parametrize("keepdim", [False, True])
+    @parametrize(
+        "case", ["flat", "nested", "shard_order", "nan", "zero", "inf", "integer"]
+    )
+    def test_argmax_argmin_ties(self, op_name, keepdim, case):
+        mesh = self.build_device_mesh()
+        if case in ("nested", "shard_order"):
+            tensor = torch.zeros(
+                8 if case == "shard_order" else 7, 3, device=self.device_type
+            )
+            tensor[2] = tensor[4] = 5
+            dim = 0
+            placements = (Shard(0), Shard(0))
+        else:
+            tensor = torch.tensor(
+                [[0.0, 0.0, 5.0, 0.0], [5.0, 0.0, 0.0, 0.0]],
+                device=self.device_type,
+            )
+            if case == "nan":
+                tensor[tensor == 5] = float("nan")
+            elif case == "zero":
+                tensor.fill_(-1)
+                tensor[0, 2] = -0.0
+                tensor[1, 0] = 0.0
+            elif case == "inf":
+                tensor[tensor == 5] = float("inf")
+            elif case == "integer":
+                tensor = tensor.to(torch.int64)
+                tensor[tensor == 5] = torch.iinfo(torch.int64).max
+            dim = None
+            placements = (Replicate(), Shard(1))
+        if op_name == "argmin":
+            tensor = -tensor
+        if case == "shard_order":
+            src = distribute_tensor(
+                tensor,
+                mesh,
+                [_StridedShard(0, split_factor=2), Shard(0)],
+                src_data_rank=None,
+            )
+            spec = DTensorSpec(
+                mesh,
+                placements,
+                tensor_meta=src._spec.tensor_meta,
+                shard_order=(ShardOrderEntry(0, (1, 0)),),
+            )
+            dt = DTensor(src.to_local(), spec, requires_grad=False)
+        else:
+            dt = distribute_tensor(tensor, mesh, placements)
+        self.assertEqual(dt.full_tensor(), tensor)
+        op = getattr(torch, op_name)
+        self.assertEqual(
+            op(dt, dim=dim, keepdim=keepdim).full_tensor(),
+            op(tensor, dim=dim, keepdim=keepdim),
+        )
+
+    @parametrize("op_name", ["argmax", "argmin"])
+    @parametrize("dim", [0, 1, None])
+    @parametrize("shape", [(8, 8), (5, 7)])
+    def test_argmax_argmin_reduction_communication(self, op_name, dim, shape):
+        mesh = self.build_device_mesh()
+        tensor = torch.arange(
+            shape[0] * shape[1], device=self.device_type, dtype=torch.float
+        ).reshape(shape)
+        dt = distribute_tensor(tensor, mesh, [Shard(0), Shard(1)])
+        op = getattr(torch, op_name)
+        with patch.object(
+            funcol, "all_gather_single", wraps=funcol.all_gather_single
+        ) as gather:
+            with CommDebugMode() as comm_mode:
+                result = op(dt, dim=dim)
+        count = 4 if dim is None else 2
+        self.assertEqual(comm_mode.get_total_counts(), count)
+        self.assertEqual(gather.call_count, count)
+        numel = dt.to_local().size(1 - dim) if dim is not None else 1
+        for i, call in enumerate(gather.call_args_list):
+            self.assertEqual(call.args[0].numel(), numel * (2 if i >= 2 else 1))
+        placements = {
+            0: (Replicate(), Shard(0)),
+            1: (Shard(0), Replicate()),
+            None: (Replicate(), Replicate()),
+        }
+        self.assertEqual(result.placements, placements[dim])
+        self.assertEqual(result.full_tensor(), op(tensor, dim=dim))
+
+    @parametrize("op_name", ["argmax", "argmin"])
+    @parametrize("layout", [(Replicate(),), (Shard(0),), (Shard(1),)])
+    @parametrize("strict", [False, True])
+    def test_argmax_argmin_bool_dtype(self, op_name, layout, strict):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        tensor = torch.full(
+            (8, 8), op_name == "argmin", device=self.device_type, dtype=torch.bool
+        )
+        tensor[-1] = op_name == "argmax"
+        dt = distribute_tensor(tensor, mesh, layout)
+        op = getattr(torch, op_name)
+        with self.assertRaisesRegex(NotImplementedError, "[Bb]ool"):
+            op(tensor, dim=0)
+        context = ExplicitRedistributionContext() if strict else nullcontext()
+        with context, CommDebugMode() as comm_mode:
+            with self.assertRaisesRegex(NotImplementedError, "[Bb]ool"):
+                op(dt, dim=0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        if not self.is_local_tensor_enabled:
+            context = ExplicitRedistributionContext() if strict else nullcontext()
+            with context:
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported, "does not support bool input"
+                ):
+                    torch.compile(lambda x: op(x, dim=0), fullgraph=True)(dt)
+
+    @parametrize("op_name", ["argmax", "argmin"])
+    @parametrize("placement", [Shard(0), Partial()])
+    def test_argmax_argmin_implicit_redistribution(self, op_name, placement):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        tensor = torch.arange(64.0, device=self.device_type).reshape(8, 8)
+        dt = distribute_tensor(tensor, mesh, [placement])
+        op = getattr(torch, op_name)
+        with CommDebugMode() as comm_mode:
+            with ExplicitRedistributionContext():
+                with self.assertRaisesRegex(
+                    RuntimeError, "Implicit redistribution occurred"
+                ):
+                    op(dt, dim=0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        with DebugMode(record_torchfunction=False) as debug_mode:
+            result = op(dt, dim=0)
+        redistributions = [
+            c for c in debug_mode.logs if isinstance(c, _RedistributeCall)
+        ]
+        self.assertTrue(redistributions)
+        self.assertTrue(any(c.is_outer_call for c in redistributions))
+        self.assertTrue(all(not c.is_explicit for c in redistributions))
+        self.assertEqual(result.full_tensor(), op(tensor, dim=0))
+
     def build_device_mesh(self):
         return init_device_mesh(self.device_type, (2, 2))
 
 
+instantiate_parametrized_tests(DistArgMaxArgMinTest)
 DistArgMaxArgMinTestWithLocalTensor = create_local_tensor_test_class(
     DistArgMaxArgMinTest,
     base_class=LocalDTensorContinuousTestBase,

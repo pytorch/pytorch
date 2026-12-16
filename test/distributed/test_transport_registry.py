@@ -9,20 +9,25 @@ from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.distributed._transport import (
     _api,
     _registry,
     available_transports,
+    Memory,
     MemoryView,
     MutableMemoryView,
     new_transport,
     register_transport,
+    RemoteBuffer,
+    Storage,
+    StorageView,
     Transport,
     wait_all,
 )
+from torch.distributed._transport._api import _StreamTransfer
 from torch.distributed._transport._serialization import _WireDescriptor
 from torch.distributed._transport._work import _FutureWork
 from torch.testing._internal.common_utils import (
@@ -334,6 +339,102 @@ class TestTransportWork(TestCase):
         with _TestTransport() as transport:
             with self.assertRaisesRegex(NotImplementedError, "async close"):
                 asyncio.run(transport.close_async())
+
+    def test_storage_protocols_are_distinct(self):
+        class _Memory:
+            def to_view(self, offset=None, length=None): ...
+
+            def to_mutable_view(self, offset=None, length=None): ...
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        class _MemoryView:
+            def size(self):
+                return 8
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        class _RemoteBuffer:
+            peer_id = "peer"
+            memory_type = "DRAM"
+            length = 8
+
+            def serialize(self):
+                return b""
+
+            @classmethod
+            def deserialize(cls, data):
+                return cls()
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        class _Storage:
+            memory_type = "FILE"
+            length = 8
+
+            def to_view(self, offset=None, length=None): ...
+
+        class _StorageView:
+            memory_type = "FILE"
+            offset = 0
+            length = 8
+
+            def slice(self, offset=None, length=None):
+                return self
+
+            def __getitem__(self, key):
+                return self
+
+        mem, mem_view, remote, storage, storage_view = (
+            _Memory(),
+            _MemoryView(),
+            _RemoteBuffer(),
+            _Storage(),
+            _StorageView(),
+        )
+        self.assertIsInstance(mem, Memory)
+        self.assertNotIsInstance(mem, Storage)
+        self.assertIsInstance(storage, Storage)
+        self.assertNotIsInstance(storage, Memory)
+        self.assertNotIsInstance(storage, StorageView)
+        self.assertIsInstance(storage_view, StorageView)
+        self.assertNotIsInstance(storage_view, MemoryView)
+        self.assertNotIsInstance(storage_view, RemoteBuffer)
+        self.assertNotIsInstance(storage_view, Storage)
+        self.assertNotIsInstance(mem_view, StorageView)
+        self.assertNotIsInstance(remote, StorageView)
+
+    def test_stream_transfers_retain_buffers(self):
+        transport = _TestTransport()
+        ordering = MagicMock()
+        with patch.object(transport, "_cuda_stream", return_value=ordering):
+            transport.write_stream("view", "remote", stream=MagicMock(), timeout=1.0)
+            transport.read_stream("view", "remote", stream=MagicMock())
+        write, read = (call.args[0] for call in ordering.enqueue.call_args_list)
+        self.assertEqual(
+            write, _StreamTransfer(transport.write_async, "view", "remote", 1.0)
+        )
+        self.assertEqual(
+            read, _StreamTransfer(transport.read_async, "view", "remote", None)
+        )
+        ordering.retained_transfers.return_value = [write]
+        transport._cuda_streams[0, 0] = ordering
+        self.assertEqual(transport._cuda_stream_transfers(), [write])
+
+    def test_storage_requires_backend_support(self):
+        with _TestTransport() as transport:
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.register_storage("FILE", "/tmp/x", 1)
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.unregister_storage(None)
 
     def test_future_only_work_does_not_poll(self):
         future = torch.futures.Future()
