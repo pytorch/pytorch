@@ -22734,7 +22734,7 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
                 check()
 
 
-if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
+if RUN_CPU or (RUN_GPU and GPU_TYPE in ("cuda", "xpu")) or HAS_MPS:
 
     class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
@@ -22839,7 +22839,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
     _scalar_add_sub_devices = (
         (("cpu",) if RUN_CPU else ())
-        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
+        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE in ("cuda", "xpu") else ())
         + (("mps",) if HAS_MPS else ())
     )
     instantiate_device_type_tests(
@@ -22847,6 +22847,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
         globals(),
         only_for=_scalar_add_sub_devices,
         allow_mps=True,
+        allow_xpu=True,
     )
 
 
