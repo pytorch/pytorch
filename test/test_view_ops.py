@@ -31,6 +31,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     IS_FBCODE,
     numpy_to_torch_dtype_dict,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     suppress_warnings,
@@ -627,6 +628,19 @@ class TestViewOps(TestCase):
 
         v[2, 2] = 0
         self.assertEqual(t[2, 0], v[2, 2])
+
+    @parametrize("size", [2**40, 2**24 - 1])
+    def test_expand_numel_overflow(self, device, size):
+        t = torch.tensor(1.0, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError, "numel: integer multiplication overflow"
+        ):
+            t.expand(2**40, size)
+
+    def test_expand_large_numel(self, device):
+        size = 2**31 + 1
+        t = torch.tensor(1.0, device=device)
+        self.assertEqual(t.expand(size, size).numel(), size**2)
 
     def test_expand_as_view(self, device):
         t = torch.ones((5, 1), device=device)
