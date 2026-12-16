@@ -1998,7 +1998,6 @@ class TestIndexingDevice(TestCase):
             torch.take_along_dim(t, indices, dim=7)
 
     @onlyAccelerator
-    @expectedFailureMPS
     @dtypes(torch.float)
     def test_gather_take_along_dim_cross_device(self, device, dtype):
         shape = (2, 3, 1, 4)
@@ -2554,7 +2553,7 @@ class TestIndexingDevice(TestCase):
         if device_type == "cuda":
             sm = dp.multi_processor_count
         elif device_type == "xpu":
-            sm = dp.gpu_subslice_count
+            sm = dp.xe_core_count
         else:
             raise RuntimeError(f"Unsupported device type {device_type}")
 
