@@ -979,6 +979,11 @@ def pointless_convert(match: Match, arg, dtype1: torch.dtype, dtype2: torch.dtyp
             arg_val.dtype, dtype1
         ):
             return
+        # Like eager, float64 -> float32 -> float16 rounds twice, unlike float64
+        # -> float16 (also for bfloat16).
+        low = (torch.float16, torch.bfloat16)
+        if arg_val.dtype == torch.float64 and dtype1 == torch.float32 and dtype2 in low:
+            return
         repl = graph.call_function(
             torch.ops.prims.convert_element_type.default, (arg, dtype2)
         )
