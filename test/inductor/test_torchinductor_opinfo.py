@@ -648,9 +648,11 @@ inductor_override_kwargs["xpu"] = {
     ("linalg.vecdot", f16): {"atol": 1e-5, "rtol": 2e-2},
     "log_normal": {"reference_in_float": True},
     ("logsumexp", f16): {"atol": 1e-5, "rtol": 1e-2},
-    # The forward matches the fp32 reference exactly. The fp16 grads do not: the
-    # reversed cumsum in cumprod_backward cancels and amplifies the rounding of the
-    # fp16 forward output, so the grads need an absolute tolerance.
+    # The forward matches the fp32 reference exactly on B580; rtol is headroom for
+    # other GPUs. The fp16 grads do not: the reversed cumsum in cumprod_backward
+    # cancels and amplifies the rounding of the fp16 forward output. The grad tol
+    # copies CUDA's masked.cumprod OpInfo override but is checked against the fp32
+    # reference, with ~2x margin on these inputs.
     ("masked.cumprod", f16): {
         "reference_in_float": True,
         "atol": 1e-5,
