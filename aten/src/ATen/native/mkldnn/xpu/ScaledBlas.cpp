@@ -489,6 +489,29 @@ Tensor& _scaled_mm_out_xpu(
     return out;
   }
 
+  // oneDNN does not support src scales grouped along both M and K, so we
+  // have to compute out^T = mat2^T @ mat1^T to put the 128x128 scales on the
+  // weights.
+  if (scaling_choice_a == ScalingType::BlockWise128x128 &&
+      scaling_choice_b == ScalingType::BlockWise1x128) {
+    Tensor out_t = out.t();
+    std::optional<Tensor> bias_t;
+    if (bias) {
+      bias_t = (bias->dim() == 1 ? bias->unsqueeze(0) : *bias).t();
+    }
+    _scaled_gemm(
+        mat2.t(),
+        mat1.t(),
+        scale_b.t().contiguous(),
+        scale_a.t().contiguous(),
+        ScalingType::BlockWise1x128,
+        ScalingType::BlockWise128x128,
+        bias_t,
+        false /* use_fast_accum */,
+        out_t);
+    return out;
+  }
+
   // API shapes match CUDA v1. oneDNN needs row-major contiguous.
   // scale_a: [M, K//128] or [M//128, K//128] or [M, K//32] or [M, K//16]
   // scale_b: [K//128, N] or [K//128, N//128] or [K//32, N] or [K//16, N]
@@ -819,27 +842,27 @@ Tensor& _scaled_block128x128_block1x128(
       " Float or Float8_e8m0fnu elements, got ",
       scale_b.sizes());
 
-  // Convert to oneDNN row-major layout:
-  //   scale_a [K//128, M//128] → transpose to [M//128, K//128], then contiguous
-  //   scale_b [N, K//128] → transpose to [K//128, N], then contiguous
-  auto sa_t = scale_a.t();
-  auto sa = sa_t.is_contiguous() ? sa_t : sa_t.contiguous();
-  auto sb_t = scale_b.t();
-  auto sb = sb_t.is_contiguous() ? sb_t : sb_t.contiguous();
-
-  auto scaling_choice_a = ScalingType::BlockWise128x128;
-  auto scaling_choice_b = ScalingType::BlockWise1x128;
+  // oneDNN does not support src scales grouped along both M and K, so we
+  // have to compute out^T = mat_b^T @ mat_a^T. scale_b [N, K//128] and
+  // scale_a [K//128, M//128] are then the src and weight scales as-is.
+  auto src_scale = scale_b.is_contiguous() ? scale_b : scale_b.contiguous();
+  auto wei_scale = scale_a.is_contiguous() ? scale_a : scale_a.contiguous();
+  Tensor out_t = out.t();
+  std::optional<Tensor> bias_t;
+  if (bias) {
+    bias_t = (bias->dim() == 1 ? bias->unsqueeze(0) : *bias).t();
+  }
 
   _scaled_gemm(
-      mat_a,
-      mat_b,
-      sa,
-      sb,
-      scaling_choice_a,
-      scaling_choice_b,
-      bias,
+      mat_b.t(),
+      mat_a.t(),
+      src_scale,
+      wei_scale,
+      ScalingType::BlockWise1x128,
+      ScalingType::BlockWise128x128,
+      bias_t,
       use_fast_accum,
-      out,
+      out_t,
       std::nullopt,
       epilogue);
 
