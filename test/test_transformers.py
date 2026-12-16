@@ -6775,6 +6775,46 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertTrue(0.4 < kept.float().mean().item() < 0.6)
         self.assertEqual(kept, grad_v.transpose(-2, -1) != 0)
 
+    @unittest.skipIf(not TEST_WITH_ROCM, "The ROCm SDPA backwards read the philox seed/offset on the GPU")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("fa_library", ["aotriton", "ck"])
+    @parametrize("kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
+    def test_sdpa_backward_rejects_cpu_philox_seed_offset(self, device, fa_library: str, kernel: SDPBackend):
+        # The ROCm backwards hand the philox seed/offset to the kernel by pointer, so a
+        # CPU seed/offset would give the GPU a host address. They must be rejected before
+        # any launch. If this check regresses, this test faults the GPU instead of failing.
+        if kernel == SDPBackend.EFFICIENT_ATTENTION and not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION:
+            self.skipTest("Does not support Efficient Attention")
+        torch.backends.cuda.preferred_rocm_fa_library(fa_library)
+        if fa_library == "ck" and torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK SDPA backend not available")
+        aten = torch.ops.aten
+        p = 0.2
+        q = torch.randn(2, 128, 4, 64, device=device, dtype=torch.float16)
+        k = torch.randn(2, 96, 4, 64, device=device, dtype=torch.float16)
+        v = torch.randn(2, 96, 4, 64, device=device, dtype=torch.float16)
+        if kernel == SDPBackend.FLASH_ATTENTION:
+            out, lse, seed, offset, _ = aten._flash_attention_forward(q, k, v, None, None, 128, 96, p, False, False)
+
+            def backward(seed, offset):
+                return aten._flash_attention_backward(
+                    torch.ones_like(out), q, k, v, out, lse, None, None, 128, 96, p, False, seed, offset)
+        else:
+            out, lse, seed, offset = aten._efficient_attention_forward(
+                q, k, v, None, None, None, None, None, p, 0, True)[:4]
+
+            def backward(seed, offset):
+                return aten._efficient_attention_backward(
+                    torch.ones_like(out), q, k, v, None, out, None, None, 128, 96, lse, p, seed, offset, 0, False)
+
+        backward(seed, offset)
+        # Mixed devices may also be rejected by the mem-efficient backward's same-device check.
+        msg = "philox_seed and philox_offset (on the GPU|must be on the same device)"
+        for bad_seed, bad_offset in ((seed.cpu(), offset.cpu()), (seed.cpu(), offset), (seed, offset.cpu())):
+            with self.assertRaisesRegex(RuntimeError, msg):
+                backward(bad_seed, bad_offset)
+
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_CK_SDPA,
         "Regression is specific to the ROCm CK SDPA backend",

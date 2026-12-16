@@ -135,6 +135,16 @@ std::tuple<Tensor, Tensor, Tensor> _flash_attention_backward(
       "_flash_attention_backward: ", grad_logsumexp_unsupported,
       ". If the lse does not reach the loss, detach it (for example before ",
       "returning it from a torch.compile region)");
+#if defined(USE_ROCM)
+  // The ROCm backends (AOTriton and CK) read the seed/offset through these
+  // tensors' pointers on the GPU, so a CPU tensor would hand the kernel a host
+  // address.
+  TORCH_CHECK(
+      dropout_p == 0.0 || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+      "_flash_attention_backward with dropout needs philox_seed and philox_offset on the GPU "
+      "(the tensors the forward returned), got ", philox_seed.device(), " and ",
+      philox_offset.device());
+#endif
   //  CUDA code assumes that dout is contiguous and 16-byte aligned. Autograd
   //  may pass a misaligned grad_out view (e.g. from cat backward).
   auto contiguous_grad_out =
@@ -586,6 +596,14 @@ _efficient_attention_backward(
     }
     return std::make_tuple(std::move(grad_q), std::move(grad_k), std::move(grad_v), std::move(grad_bias));
   }
+  // The CUDA kernel can take a CPU seed/offset by value (rng_engine_inputs
+  // above), but both ROCm backends read them through these tensors' pointers on
+  // the GPU, so a CPU tensor would hand the kernel a host address.
+  TORCH_CHECK(
+      !use_dropout || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+      "_efficient_attention_backward with dropout needs philox_seed and philox_offset on the GPU "
+      "(the tensors the forward returned), got ", philox_seed.device(), " and ",
+      philox_offset.device());
   if(at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck)
   {
 #if defined(USE_ROCM_CK_SDPA)
