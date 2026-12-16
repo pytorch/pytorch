@@ -39,6 +39,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfTorchDynamo,
     unMarkDynamoStrictTest,
 )
 
@@ -181,6 +182,7 @@ class TestComplexTensor(TestCase):
         dtypes=OpDTypes.supported,
         allowed_dtypes=list(COMPLEX_DTYPES),
     )
+    @skipIfTorchDynamo("uses torch.compile")
     def test_compiled(self, device, dtype, op: OpInfo):
         self.check_consistency_compiled(device, dtype, op, Variant.Op)
 
@@ -189,6 +191,7 @@ class TestComplexTensor(TestCase):
         dtypes=OpDTypes.supported,
         allowed_dtypes=list(COMPLEX_DTYPES),
     )
+    @skipIfTorchDynamo("uses torch.compile")
     def test_decompositions_compiled(self, device, dtype, op: OpInfo):
         self.check_consistency_compiled(device, dtype, op, Variant.Op)
 
@@ -820,6 +823,7 @@ class TestComplexBwdGradients(TestCase):
         dtypes=OpDTypes.supported_backward,
         allowed_dtypes=[torch.complex128],
     )
+    @skipIfTorchDynamo("uses torch.compile")
     def test_fn_grad_compiled(
         self, device: str, dtype: torch.dtype, op: OpInfo
     ) -> None:
