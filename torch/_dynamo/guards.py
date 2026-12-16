@@ -178,6 +178,7 @@ from .source import (
     CurrentStreamSource,
     DataclassFieldsSource,
     DefaultsSource,
+    DequeIteratorBackingDequeSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
@@ -229,6 +230,8 @@ from .utils import (
     common_constant_types,
     constants_identical,
     dataclass_fields,
+    deque_iterator_backing_deque,
+    deque_iterator_len,
     dict_keys,
     enumerate_items_with_dict_position,
     get_current_stream,
@@ -482,6 +485,8 @@ def _get_closure_vars() -> dict[str, object]:
             "___tuple_iterator_getitem": tuple_iterator_getitem,
             "___list_reverseiterator_len": list_reverseiterator_len,
             "___list_reverseiterator_backing_list": list_reverseiterator_backing_list,
+            "___deque_iterator_len": deque_iterator_len,
+            "___deque_iterator_backing_deque": deque_iterator_backing_deque,
             "___set_getitem": set_getitem,
             "___dataclass_fields": dataclass_fields,
             "___namedtuple_fields": lambda x: x._fields,
@@ -862,6 +867,7 @@ _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
     CallMethodItemSource: lambda x: x.item(),
     FloatTensorSource: torch._as_tensor_fullprec,
     ListReverseIteratorBackingListSource: list_reverseiterator_backing_list,
+    DequeIteratorBackingDequeSource: deque_iterator_backing_deque,
     DataclassFieldsSource: dataclass_fields,
     NamedTupleFieldsSource: lambda x: x._fields,
     DynamicScalarSource: int,
@@ -953,6 +959,7 @@ class GuardBuilder(GuardBuilderBase):
         # Save the guard managers to avoid repeatedly traversing sources.
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
+        self._cached_not_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
@@ -2880,6 +2887,31 @@ class GuardBuilder(GuardBuilderBase):
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: (
+            type(value),
+            deque_iterator_len(value),
+        ),
+        eval_fn=lambda value, metadata: (
+            type(value) is metadata[0]
+            and deque_iterator_len(value) == metadata[1]
+        ),
+    )
+    def DEQUE_ITERATOR_LEN(self, guard: Guard) -> None:
+        ref = self.arg_ref(guard)
+        value = self.get(guard)
+        it_type = type(value)
+        length = deque_iterator_len(value)
+
+        def guard_fn(x: object) -> bool:
+            return type(x) is it_type and deque_iterator_len(x) == length
+
+        code = [f"___deque_iterator_len({ref}) == {length}"]
+        self._set_guard_export_info(guard, code)
+        self.get_guard_manager(guard).add_lambda_guard(
+            guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
     # Multi-source guard (two inputs aliasing) — not expressible as a
     # single source → value check.
     # TODO(voz): Deduplicate w/ AOTAutograd dupe input guards
@@ -2929,6 +2961,40 @@ class GuardBuilder(GuardBuilderBase):
                 get_verbose_code_parts(code, guard),
                 guard.user_stack,
             )
+
+    @skip_guard_check_spec
+    def NOT_DUPLICATE_INPUT(self, guard: Guard, source_b: Source) -> None:
+        if is_from_skip_guard_source(
+            guard.originating_source
+        ) or is_from_skip_guard_source(source_b):
+            return
+
+        if self.save_guards:
+            if name := get_local_source_name(source_b):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(source_b):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+
+        ref_a = self.arg_ref(guard)
+        ref_b = self.arg_ref(source_b.name)
+
+        if is_from_optimizer_source(
+            guard.originating_source
+        ) or is_from_optimizer_source(source_b):
+            return
+
+        key = (ref_a, ref_b)
+        if key in self._cached_not_duplicate_input_guards:
+            return
+
+        self._cached_not_duplicate_input_guards.add((ref_a, ref_b))
+        self._cached_not_duplicate_input_guards.add((ref_b, ref_a))
+
+        code = [f"{ref_b} is not {ref_a}"]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,

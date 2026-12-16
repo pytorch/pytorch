@@ -130,6 +130,7 @@ from ..source import (
     ChainedSource,
     ConstDictKeySource,
     ConvertIntSource,
+    DequeIteratorBackingDequeSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
@@ -170,6 +171,10 @@ from ..utils import (
     bytecode_tracing_timed,
     clone_input,
     common_constant_types,
+    deque_iterator,
+    deque_iterator_backing_deque,
+    deque_iterator_len,
+    deque_rev_iterator,
     dict_keys,
     enumerate_items_with_dict_position,
     find_bound_builtin_method_descriptor,
@@ -276,6 +281,8 @@ from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
     BaseListVariable,
     ByteArrayVariable,
+    DequeIteratorVariable,
+    DequeReverseIteratorVariable,
     DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
@@ -1079,6 +1086,7 @@ class VariableBuilder:
             (itertools.count, cls.wrap_itertools_count),
             (tuple_iterator, cls.wrap_tuple_iterator),
             (list_reverseiterator, cls.wrap_list_reverseiterator),
+            ((deque_iterator, deque_rev_iterator), cls.wrap_deque_iterator),
             (range_iterator, cls.wrap_range_iterator),
             ((slice, range), cls.wrap_slice_range),
             (tuple(common_constant_types), cls.wrap_literal),
@@ -2807,6 +2815,31 @@ class VariableBuilder:
             it_index=length - 1,
             source=self.source,
         )
+        return self.tx.output.side_effects.track_mutable(value, result)
+
+    def wrap_deque_iterator(self, value: Any) -> VariableTracker:
+        self.install_guards(GuardBuilder.DEQUE_ITERATOR_LEN)
+        remaining = deque_iterator_len(value)
+        backing_deque = deque_iterator_backing_deque(value)
+        backing_len = len(backing_deque)
+        backing_source = DequeIteratorBackingDequeSource(self.get_source())
+        backing_vt = VariableBuilder(self.tx, backing_source)(backing_deque)
+        if not isinstance(backing_vt, DequeVariable):
+            return self.wrap_user_defined(value)
+        is_reverse = type(value) is deque_rev_iterator
+        cls = DequeReverseIteratorVariable if is_reverse else DequeIteratorVariable
+        # `backing_vt` starts at state 0 on frame entry and may already have
+        # been mutated before this iterator was lazily realized. Use frame-entry
+        # state (0, or -1 if visibly invalidated by a prior shrink) and length.
+        saved_state = -1 if remaining > backing_len else 0
+        result = cls(
+            backing_vt,
+            saved_state=saved_state,
+            index=max(backing_len - remaining, 0),
+            source=self.source,
+        )
+        result.size = backing_len
+        result.remaining = remaining
         return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_range_iterator(self, value: range_iterator) -> VariableTracker:

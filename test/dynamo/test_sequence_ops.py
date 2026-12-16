@@ -799,7 +799,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         if count == 1:
             self.assertEqual(list(it), [1, 2])
         else:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
                 next(it)
 
         empty = collections.deque()
@@ -818,7 +818,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         single = collections.deque([1], maxlen=1)
         single_it = iter(single)
         single *= 2
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
             next(single_it)
 
     @make_dynamo_test
@@ -871,7 +871,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
     def test_deque_extend_consumes_own_iterator_one_at_a_time(self, method, expected):
         d = collections.deque([1, 2])
         it = iter(d)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
             getattr(d, method)(it)
         self.assertEqual(list(d), expected)
 

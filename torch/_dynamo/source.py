@@ -1138,6 +1138,22 @@ class ListReverseIteratorBackingListSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class DequeIteratorBackingDequeSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                utils.__name__, "deque_iterator_backing_deque"
+            )
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return "___deque_iterator_backing_deque({0})"
+
+
+@dataclass_with_cached_hash(frozen=True)
 class NamedTupleFieldsSource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
