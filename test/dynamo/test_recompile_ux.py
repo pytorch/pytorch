@@ -1,8 +1,12 @@
 # Owner(s): ["module: dynamo"]
 import collections
+import enum
 import functools
 import operator
+import random
+import re
 import types
+import typing
 import unittest
 import weakref
 from functools import cache
@@ -346,6 +350,80 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertIn("Dynamo unrolled", reasons[0])
         self.assertIn("captured its positional layout", reasons[0])
         self.assertIn("Changing the length forces a recompile", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=2)
+    def test_stateful_object_recompile_hints(self):
+        Color = enum.Enum("Color", "RED BLUE")
+        FirstError = type("FirstError", (Exception,), {})
+        SecondError = type("SecondError", (Exception,), {})
+
+        cases = [
+            (
+                lambda: re.compile("a"),
+                lambda: re.compile("b"),
+                "exact regex object",
+            ),
+            (
+                lambda: torch.profiler.record_function("first"),
+                lambda: torch.profiler.record_function("second"),
+                "profiler record object",
+            ),
+            (lambda: Color.RED, lambda: Color.BLUE, "enum-like value"),
+            (
+                lambda: typing.List,  # noqa: UP006
+                lambda: typing.Dict,  # noqa: UP006
+                "typing form",
+            ),
+            (
+                lambda: torch.optim.SGD([torch.nn.Parameter(torch.randn(3))], lr=0.01),
+                lambda: torch.optim.SGD([torch.nn.Parameter(torch.randn(3))], lr=0.02),
+                "optimizer",
+            ),
+            (lambda: FirstError, lambda: SecondError, "exception class"),
+            (
+                lambda: random.Random(),
+                lambda: random.SystemRandom(),
+                "random-number-generator type",
+            ),
+            (
+                lambda: property(lambda self: 1),
+                lambda: classmethod(lambda cls: 1),
+                "descriptor type",
+            ),
+            (
+                lambda: types.SimpleNamespace(),
+                lambda: object(),
+                "user-defined object",
+            ),
+            (lambda: object(), lambda: 1, "plain `object` instance"),
+            (lambda: torch.Event(), lambda: object(), "event type"),
+            (
+                lambda: torch._C.DispatchKeySet(torch._C.DispatchKey.CPU),
+                lambda: torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU),
+                "dispatch key set",
+            ),
+        ]
+
+        for first_factory, second_factory, expected_hint in cases:
+            with self.subTest(expected_hint):
+                torch._dynamo.reset()
+                reasons = []
+                first = first_factory()
+
+                def fn(x, obj):
+                    return x + int(obj is first)
+
+                compiled = torch._dynamo.optimize(
+                    "eager",
+                    guard_fail_fn=lambda failure: reasons.append(failure.reason),
+                    dynamic=True,
+                )(fn)
+                x = torch.randn(3)
+                compiled(x, first)
+                compiled(x, second_factory())
+
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(expected_hint, reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_list_tensor_index_recompile_hint(self):

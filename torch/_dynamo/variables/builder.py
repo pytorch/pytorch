@@ -1155,11 +1155,27 @@ class VariableBuilder:
         self, value: re.Pattern[Any] | re.Match[Any]
     ) -> ConstantLikeVariable:
         # TODO(jansel): something like a REPR_MATCH might be more robust here
-        self.install_guards(GuardBuilder.ID_MATCH)
+        self.install_guards(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                f"Dynamo traced `{self.source.name}` as the exact regex object "
+                f"`{value!r}`. Replacing it with another regex changes which text "
+                "the compiled code matches. Keep the same regex object across "
+                "calls."
+            ),
+        )
         return ConstantLikeVariable(value)
 
     def wrap_weakref(self, value: weakref.ReferenceType[Any]) -> WeakRefVariable:
-        self.install_guards(GuardBuilder.TYPE_MATCH)
+        self.install_guards(
+            GuardBuilder.TYPE_MATCH,
+            recompile_hint=(
+                f"Dynamo traced `{self.source.name}` as a "
+                f"`{type(value).__name__}`. Passing a different weak-reference "
+                "type changes how the referenced object is resolved. Keep the "
+                "same weak-reference type across calls."
+            ),
+        )
         return WeakRefVariable.build(self.tx, value, source=self.source)
 
     def wrap_removable_handle(
@@ -1186,7 +1202,15 @@ class VariableBuilder:
                 "but the object does not have one.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        self.install_guards(GuardBuilder.TYPE_MATCH)
+        self.install_guards(
+            GuardBuilder.TYPE_MATCH,
+            recompile_hint=(
+                f"Dynamo traced `{self.source.name}` as a "
+                f"`{type(value).__name__}`. Passing a different JIT-wrapper type "
+                "changes how the wrapped function is invoked. Keep the same "
+                "wrapper type across calls."
+            ),
+        )
         return WrapperUserFunctionVariable(
             value,
             "_torchdynamo_inline",
@@ -1358,7 +1382,15 @@ class VariableBuilder:
                 return self.wrap_tensor(value)
 
         if isinstance(value, torch.profiler.record_function):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the profiler record "
+                    f"object `{value!r}`. Replacing it with a different record "
+                    "object changes profiling scope and metadata. Keep the same "
+                    "record object across calls."
+                ),
+            )
             return RecordFunctionVariable(value)
         if is_namedtuple(value):
             self.install_guards(
@@ -1571,7 +1603,15 @@ class VariableBuilder:
             value,
             (enum.Enum, torch.DispatchKey, torch._C._functorch.TransformType),
         ) or is_pybind11_enum_member(value):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the enum-like value "
+                    f"`{value!r}`. Replacing it with another member changes the "
+                    "branch or value the compiled code uses. Keep the same "
+                    "member across calls."
+                ),
+            )
             # __call__ registers this object with SideEffects after _wrap returns,
             # so sourced enum members support attribute mutation.
             return UserDefinedObjectVariable(value, source=self.source)
@@ -1601,7 +1641,15 @@ class VariableBuilder:
             )
             return IgnoredFunctionVariable(value, source=self.source)
         elif isinstance(value, logging.Logger):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a `logging.Logger`. "
+                    "Passing a different logger type changes how log records "
+                    "are produced and handled. Keep the same logger type "
+                    "across calls."
+                ),
+            )
             return LoggingLoggerVariable(value, source=self.source)
         elif is_utils_checkpoint(value):
             return build_checkpoint_variable(source=self.source)
@@ -1694,7 +1742,15 @@ class VariableBuilder:
             )
         elif is_typing(value):
             # typing.List, typing.Mapping, etc.
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the typing form "
+                    f"`{value!r}`. Replacing it with another typing form "
+                    "changes runtime type checks and annotations. Keep the "
+                    "same typing object across calls."
+                ),
+            )
             return TypingVariable(
                 value,
                 source=self.source,
@@ -1975,16 +2031,41 @@ class VariableBuilder:
                     explanation="Directly using invoke_subgraph is not supported. Use nested_compile_region",
                     hints=[],
                 )
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the higher-order "
+                    f"operator type `{type(value).__name__}`. Passing a different "
+                    "operator type changes which captured computation the "
+                    "compiled graph runs. Keep the same operator type across "
+                    "calls."
+                ),
+            )
             return TorchHigherOrderOperatorVariable.make(value, source=self.source)
         elif isinstance(value, torch.cuda.StreamContext):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the stream context "
+                    f"`{value!r}`. Replacing it with another stream context "
+                    "changes which stream kernels execute on. Keep the same "
+                    "stream context across calls."
+                ),
+            )
             stream_source = AttrSource(self.source, "stream")
             stream_var = VariableBuilder(self.tx, stream_source)(value.stream)
             # type: ignore[arg-type]
             return StreamContextVariable.create(self.tx, stream_var)
         elif isinstance(value, torch.Stream):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different stream type "
+                    "changes synchronization and execution ordering. Keep the "
+                    "same stream type across calls."
+                ),
+            )
             if self.source == self.tx.symbolic_stream_state.current_stream_source:
                 # Reuse the index pre-allocated in SymbolicStreamState.__init__
                 index = CURRENT_STREAM_INDEX
@@ -1999,7 +2080,15 @@ class VariableBuilder:
             )
             return self.tx.output.side_effects.track_object_existing(value, var)
         elif isinstance(value, torch.cuda.MemPool):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different memory-pool "
+                    "type changes allocator behavior. Keep the same pool type "
+                    "across calls."
+                ),
+            )
             index = register_user_object(value, self.source)
             mempool_proxy = self.tx.output.create_proxy(
                 "call_function", get_external_object_by_index, (index,), {}
@@ -2010,13 +2099,38 @@ class VariableBuilder:
             )
             return self.tx.output.side_effects.track_object_existing(value, var)
         elif isinstance(value, (torch._C._SDPAParams)):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different scaled-dot-"
+                    "product-attention parameter type changes which attention "
+                    "path the compiled graph uses. Keep the same parameter type "
+                    "across calls."
+                ),
+            )
             return SDPAParamsVariable.create(self.tx, value, self.source)
         elif isinstance(value, torch._functorch.pyfunctorch.FuncTorchInterpreter):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the functorch "
+                    f"interpreter `{value!r}`. Replacing it with another "
+                    "interpreter changes transform semantics. Keep the same "
+                    "interpreter object across calls."
+                ),
+            )
             return FuncTorchInterpreterVariable(value)
         elif isinstance(value, torch.Event):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different event type "
+                    "changes synchronization behavior. Keep the same event type "
+                    "across calls."
+                ),
+            )
             index = register_user_object(value, self.source)
             event_proxy = self.tx.output.create_proxy(
                 "call_function",
@@ -2035,15 +2149,39 @@ class VariableBuilder:
             istype(value, contextlib.nullcontext)
             and inspect.getattr_static(value, "enter_result", None) is None
         ):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different context-"
+                    "manager type changes enter and exit behavior. Keep the "
+                    "same context-manager type across calls."
+                ),
+            )
             return NullContextVariable(source=self.source)
         elif KeyedJaggedTensorVariable.is_matching_object(value):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different keyed-jagged-"
+                    "tensor type changes layout and operations. Keep the same "
+                    "tensor type across calls."
+                ),
+            )
             result = KeyedJaggedTensorVariable(value, source=self.source)
             # TODO: this doing it manually is bad
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, torch.optim.Optimizer):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the optimizer "
+                    f"`{value!r}`. Replacing it with another optimizer changes "
+                    "parameter groups, state, and update behavior. Keep the "
+                    "same optimizer object across calls."
+                ),
+            )
             self.source = OptimizerSource(self.source)
             return OptimizerVariable(
                 value,
@@ -2051,7 +2189,14 @@ class VariableBuilder:
                 mutation_type=AttributeMutationExisting(),
             )
         elif isinstance(value, torch.DispatchKeySet):
-            self.install_guards(GuardBuilder.DISPATCH_KEY_SET_MATCH)
+            self.install_guards(
+                GuardBuilder.DISPATCH_KEY_SET_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the dispatch key "
+                    f"set `{value!r}`. A different key set selects different "
+                    "kernels. Keep the same key set across calls."
+                ),
+            )
             return DispatchKeySetVariable(value)
         elif WorldMetaClassVariable.is_group_member_type(value):
             return WorldMetaClassVariable(value, source=self.source)
@@ -2455,7 +2600,15 @@ class VariableBuilder:
         elif istype(value, random.Random) and RandomVariable.is_supported_random_obj(
             value
         ):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different random-number-"
+                    "generator type changes how random values are produced. "
+                    "Keep the same RNG type across calls."
+                ),
+            )
             result = RandomVariable(value, source=self.source)
             self.tx.output.side_effects.track_mutable(value, result)
             return result
@@ -2500,7 +2653,15 @@ class VariableBuilder:
             istype(value, types.GeneratorType)
             and inspect.getgeneratorstate(value) == inspect.GEN_CREATED
         ):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the generator "
+                    f"`{value!r}`. Replacing it with another generator changes "
+                    "which values are produced and where execution resumes. "
+                    "Keep the same generator object across calls."
+                ),
+            )
             code = value.gi_code
             frame = value.gi_frame
             if frame is None:
@@ -2519,7 +2680,15 @@ class VariableBuilder:
         elif isinstance(value, contextvars.ContextVar):
             from .misc import ContextVarVariable
 
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the context variable "
+                    f"`{value!r}`. Replacing it with another `ContextVar` changes "
+                    "which context value is read or set. Keep the same ContextVar "
+                    "object across calls."
+                ),
+            )
             return ContextVarVariable(
                 cv_obj=value,
                 source=self.source,
@@ -2546,7 +2715,15 @@ class VariableBuilder:
         elif isinstance(value, types.MemberDescriptorType):
             return MemberDescriptorVariable(value)
         elif type(value) is property:
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different descriptor "
+                    "type changes how attribute access is interpreted. Keep the "
+                    "same descriptor type across calls."
+                ),
+            )
             result = PropertyVariable(value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, types.MethodWrapperType):
@@ -2600,7 +2777,15 @@ class VariableBuilder:
             return MethodWrapperVariable(descriptor, obj_vt)
         elif issubclass(type(value), type) and issubclass(value, BaseException):
             # match user defined exceptions
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the exception class "
+                    f"`{value.__name__!r}`. Replacing it with another class "
+                    "changes exception construction and matching. Keep the same "
+                    "class across calls."
+                ),
+            )
             return UserDefinedExceptionClassVariable(value)
         elif issubclass(type(value), type):
             if value in (
@@ -2751,8 +2936,26 @@ class VariableBuilder:
                 # Use FAKE_SCRIPT_TYPE_MATCH because at runtime the source may
                 # resolve to either a FakeScriptObject (during outer
                 # AOTAutograd tracing) or the underlying real opaque object.
-                self.install_guards(GuardBuilder.FAKE_SCRIPT_TYPE_MATCH)
-                self.install_guards(GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH)
+                self.install_guards(
+                    GuardBuilder.FAKE_SCRIPT_TYPE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as an opaque custom "
+                        f"object of type `{type(value).__name__!r}`. Passing a "
+                        "different registered type changes how the object is "
+                        "represented in the compiled graph. Keep the same "
+                        "registered type across calls."
+                    ),
+                )
+                self.install_guards(
+                    GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` through its custom "
+                        "opaque-object validity check. A different object whose "
+                        "check returns false changes the semantics the compiled "
+                        "graph relies on. Keep the same object semantics across "
+                        "calls."
+                    ),
+                )
             elif not hasattr(value, "__obj_flatten__"):
                 # This exists to allow a smoother transition.
                 # The implications are:
@@ -3098,13 +3301,28 @@ class VariableBuilder:
             else:
                 raise RuntimeError(f"Undefined dynamism {value.dynamism}")
         elif istype(value, object):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a plain "
+                    f"`{type(value).__name__}` instance. Passing a different "
+                    "object type changes attribute access and method dispatch. "
+                    "Keep the same object type across calls."
+                ),
+            )
             return VariableTracker(value=value, source=self.source)
         elif (
             sys.version_info >= (3, 15)
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
         ):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the Python sentinel "
+                    "object. Replacing it with another sentinel changes control "
+                    "flow. Keep the same sentinel across calls."
+                ),
+            )
             return SentinelVariable(value, source=self.source)
         else:
             return self.wrap_user_defined(value)
@@ -3113,7 +3331,15 @@ class VariableBuilder:
         from .ctx_manager import GenericContextWrappingVariable
         from .user_defined import _CONSTANT_BASE_TYPES, is_generic_ctx_manager_cls
 
-        self.install_guards(GuardBuilder.TYPE_MATCH)
+        self.install_guards(
+            GuardBuilder.TYPE_MATCH,
+            recompile_hint=(
+                f"Dynamo traced `{self.source.name}` as a user-defined object "
+                f"of type `{type(value).__name__!r}`. Passing a different object "
+                "type changes attribute access, method dispatch, and mutation "
+                "behavior. Keep the same object type across calls."
+            ),
+        )
         if InspectVariable.is_matching_object(value):
             # Skip guards on inspect related variable trackers because they are
             # not important for recompiles (something else will also change to
