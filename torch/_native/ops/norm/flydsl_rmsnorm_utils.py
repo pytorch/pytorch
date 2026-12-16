@@ -1,13 +1,15 @@
-"""Helpers shared by the FlyDSL RMSNorm dispatcher and kernel wrapper.
+"""Helpers shared by the FlyDSL RMSNorm dispatcher and kernel wrappers.
 
-Deliberately free of flydsl imports: the dispatcher predicate runs on every
-_fused_rms_norm call, including ones that fall back to ATen, so it must not
-pull in the kernel module.
+Deliberately free of flydsl imports: the dispatcher predicates run on every
+_fused_rms_norm and _fused_rms_norm_backward call, including ones that fall
+back to ATen, so they must not pull in the kernel modules.
 """
 
 # mypy: allow-untyped-defs
 
 from __future__ import annotations
+
+import functools
 
 import torch
 
@@ -20,6 +22,12 @@ SUPPORTED_DTYPES: dict[torch.dtype, str] = {
     torch.float16: "f16",
     torch.bfloat16: "bf16",
 }
+
+
+@functools.cache
+def compute_unit_count(device_index: int) -> int:
+    """Compute units on a device. The backward sizes its grid by it."""
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def normalized_shape_1d(normalized_shape) -> int | None:
