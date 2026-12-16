@@ -781,20 +781,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupXCCL::alltoall(
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupXCCL::barrier(
     const ::c10d::BarrierOptions& opts) {
-  // Resolve a device for lazy init: prefer an explicit device id, then the
-  // bound device, then the conventional rank-to-device mapping.
-  if (init_state_ != InitializationState::INITIALIZED) {
-    const auto device_count = c10::xpu::device_count_ensure_non_zero();
-    at::Device dev = at::Device(
-        at::kXPU, static_cast<c10::DeviceIndex>(getRank() % device_count));
-    if (!opts.device_ids.empty()) {
-      dev = at::Device(
-          at::kXPU, static_cast<c10::DeviceIndex>(opts.device_ids[0]));
-    } else if (getBoundDeviceId().has_value()) {
-      dev = getBoundDeviceId().value();
-    }
-    ensureInitialized(dev);
-  }
+  // As in nccl2, no device is guessed here: every xccl2 group is bound and
+  // initialized at construction (see setBoundDeviceId), and barrierImpl()'s
+  // checkInitialized() reports one that is not.
   ++sequence_number_;
   return barrierImpl(opts.asyncOp, operationTimeout(opts.timeout));
 }
