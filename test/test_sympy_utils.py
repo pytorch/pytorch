@@ -1027,7 +1027,7 @@ class TestSympySolve(TestCase):
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
             (op(a * pos, c), c / pos),
-            # 'b' and 'c' may both be zero, and then any 'a' satisfies it.
+            # 'b' may be zero, and then the relation doesn't depend on 'a'.
             (op(a * b, c), None),
             (op(a * b + b, 0), None),
         ]
@@ -1039,6 +1039,7 @@ class TestSympySolve(TestCase):
         a, b, _ = self._create_integer_symbols()
         intneg = sympy.Symbol("neg", integer=True, negative=True)
         intpos = sympy.Symbol("pos", integer=True, positive=True)
+        intnonneg = sympy.Symbol("nonneg", integer=True, nonnegative=True)
 
         cases = [
             # Divide/multiply both sides by positive number.
@@ -1050,6 +1051,8 @@ class TestSympySolve(TestCase):
             (op(a * b, 1), None),
             (op(a / b, 1), None),
             (op(a * b * intpos, 1), None),
+            # 'nonneg' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * intnonneg, 1), None),
         ]
 
         mirror_cases = [
@@ -1064,6 +1067,27 @@ class TestSympySolve(TestCase):
 
         self._test_cases(cases, a, op)
         self._test_cases(mirror_cases, a, mirror_op)
+
+    @parametrize_relational_types()
+    def test_multiplication_division_with_bounds(self, op):
+        a, b, c = self._create_integer_symbols()
+
+        def bounds(expr):
+            return bound_sympy(expr, {b: ValueRanges(1, 5)})
+
+        cases = [
+            # 'b' is positive by its range.
+            (op(a * b, c), c / b),
+            # 'b - 1' may be zero.
+            (op(a * (b - 1), c), None),
+        ]
+        mirror_cases = [
+            # '-b' is negative by its range.
+            (op(a * -b, c), -c / b),
+        ]
+
+        self._test_cases(cases, a, op, bounds=bounds)
+        self._test_cases(mirror_cases, a, mirror_rel_op(op), bounds=bounds)
 
     @parametrize_relational_types()
     def test_floordiv(self, op):

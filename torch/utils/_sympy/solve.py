@@ -1,8 +1,14 @@
 import logging
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import sympy
 
 from torch.utils._sympy.functions import FloorDiv
+
+
+if TYPE_CHECKING:
+    from torch.utils._sympy.value_ranges import ValueRanges
 
 
 log = logging.getLogger(__name__)
@@ -37,11 +43,15 @@ def mirror_rel_op(type: type) -> type[sympy.Rel] | None:
 #
 # 'floordiv_inequality': flag to enable conversion of 'FloorDiv' into
 # inequalities.
+#
+# 'bounds': optional function that returns the range of values of an
+# expression, used to tell the sign of a factor when SymPy's assumptions can't.
 def try_solve(
     expr: sympy.Basic,
     thing: sympy.Basic,
     trials: int = 5,
     floordiv_inequality: bool = True,
+    bounds: Callable[[sympy.Expr], "ValueRanges[sympy.Expr]"] | None = None,
 ) -> tuple[sympy.Rel, sympy.Expr] | None:
     mirror = mirror_rel_op(type(expr))
 
@@ -84,7 +94,9 @@ def try_solve(
             raise AssertionError("expected sympy.Rel")
 
         for _ in range(trials):
-            trial = _try_isolate_lhs(e, thing, floordiv_inequality=floordiv_inequality)
+            trial = _try_isolate_lhs(
+                e, thing, floordiv_inequality=floordiv_inequality, bounds=bounds
+            )
             # Stop if there was no change in this trial.
             if trial == e:
                 break
@@ -99,7 +111,10 @@ def try_solve(
 
 
 def _try_isolate_lhs(
-    e: sympy.Basic, thing: sympy.Basic, floordiv_inequality: bool
+    e: sympy.Basic,
+    thing: sympy.Basic,
+    floordiv_inequality: bool,
+    bounds: Callable[[sympy.Expr], "ValueRanges[sympy.Expr]"] | None = None,
 ) -> sympy.Basic:
     op = type(e)
 
@@ -117,22 +132,31 @@ def _try_isolate_lhs(
         lhs, rhs = e.args
         other = sympy.Mul(*[a for a in lhs.args if not a.has(thing)])
 
-        # If we can't tell whether 'other' is negative or positive, we do nothing.
-        # That is because we don't know whether we have mirror the operation or not.
-        # We also divide only when we know 'rhs' is not zero.
-        # For Eq and Ne, 'other' must be non-zero too, or 'thing' wouldn't affect
-        # the relation. For Eq, a non-zero 'rhs' implies a non-zero 'other'.
-        if not (isinstance(e, INEQUALITY_TYPES) and other.is_negative is None) and not (
-            not isinstance(e, INEQUALITY_TYPES)
-            and (rhs.is_zero or (rhs.is_zero is None and other.is_zero is not False))
-        ):
+        positive, negative = other.is_positive, other.is_negative
+        if not (positive or negative) and bounds is not None:
+            vr = bounds(other)
+            positive, negative = bool(vr.lower > 0), bool(vr.upper < 0)
+
+        # 'other' must be non-zero, or 'thing' wouldn't affect the relation.
+        if isinstance(e, INEQUALITY_TYPES):
+            # We also need to know whether 'other' is negative or positive, to
+            # know whether we have to mirror the operation.
+            can_divide = bool(positive or negative)
+        else:
+            # For Eq, a non-zero 'rhs' implies a non-zero 'other'. For Ne, a zero
+            # 'other' makes the relation always true, and so is Ne(thing, zoo).
+            can_divide = rhs.is_zero is False or (
+                rhs.is_zero is None
+                and (other.is_zero is False or bool(positive or negative))
+            )
+        if can_divide:
             # Divide both sides by 'other'.
             lhs = lhs / other
             rhs = rhs / other
 
             # If 'e' is an inequality and 'other' is negative, we have to
             # mirror the expression.
-            if isinstance(e, INEQUALITY_TYPES) and other.is_negative:
+            if isinstance(e, INEQUALITY_TYPES) and negative:
                 op = mirror_rel_op(op)  # type: ignore[assignment]
 
             if op is None:
