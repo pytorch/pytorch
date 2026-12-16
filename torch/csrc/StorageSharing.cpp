@@ -309,11 +309,11 @@ static PyObject* THPStorage_shareDevice(PyObject* self, PyObject* /*noargs*/) {
 
     // Put Storage Data behind new ref counting context
     // See Note [CUDA IPC Refcounting implementation explained]
-    at::DataPtr sent_data_ptr =
-        at::GetNewRefCountedSentData(storage.mutable_data(), storage.device());
+    at::DataPtr sent_data_ptr = at::detail::GetNewRefCountedSentData(
+        storage.mutable_data(), storage.device());
     auto old_data_ptr = storage.set_data_ptr(std::move(sent_data_ptr));
     auto sent_data =
-        static_cast<at::IPCSentData*>(storage.data_ptr().get_context());
+        static_cast<at::detail::IPCSentData*>(storage.data_ptr().get_context());
     sent_data->set_original_ptr(std::move(old_data_ptr));
     _ref_counter = PyBytes_FromString((sent_data->handle()).c_str());
     _ref_counter_offset = THPUtils_packUInt64(sent_data->offset());
@@ -382,7 +382,7 @@ static PyObject* THPStorage_releaseIPCCounter(
     auto sptr = at::RefcountedMapAllocator::makeDataPtr(
         ref_counter_handle.c_str(),
         flags,
-        sizeof(int64_t) * at::IPC_REF_COUNTER_FILE_SIZE,
+        sizeof(int64_t) * at::detail::IPC_REF_COUNTER_FILE_SIZE,
         nullptr);
     *(static_cast<int64_t*>(sptr.get()) + ref_counter_offset) -= 1;
   } catch (c10::Error&) {
@@ -469,7 +469,7 @@ static PyObject* THPStorage_newSharedDevice(
     std::string ref_counter_handle;
     ptrdiff_t ref_counter_offset{};
     c10::DeviceIndex device{-1};
-    at::IPCReceivedData received_data;
+    at::detail::IPCReceivedData received_data;
   };
 
   auto ctx = std::make_unique<IpcDeleterContext>();
@@ -514,7 +514,7 @@ static PyObject* THPStorage_newSharedDevice(
           auto sptr = at::RefcountedMapAllocator::makeDataPtr(
               ctx->ref_counter_handle.c_str(),
               flags,
-              sizeof(int64_t) * at::IPC_REF_COUNTER_FILE_SIZE,
+              sizeof(int64_t) * at::detail::IPC_REF_COUNTER_FILE_SIZE,
               nullptr);
           *(static_cast<int64_t*>(sptr.get()) + ctx->ref_counter_offset) -= 1;
         } catch (c10::Error&) {
