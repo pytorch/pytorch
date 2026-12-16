@@ -13618,6 +13618,26 @@ metadata incorrectly.
         self.assertEqual(a_ref_base.grad.a, a_test_base.grad.a)
         self.assertEqual(a_ref_base.grad.b, a_test_base.grad.b)
 
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_data_dependent_view_of_mutated_input(self):
+        def f(x):
+            transposed = x.t()
+            _, chunk = transposed.chunk(2, dim=1)
+            chunk.add_(3)
+            index = (transposed[0] > 0).nonzero().shape[0] % chunk.shape[1]
+            return transposed, chunk[index], chunk[0]
+
+        x = (-4 - torch.arange(12, dtype=torch.int32)).repeat(13, 1)
+        x[:4, 0] = 1
+        eager_input = x.clone()
+        expected = f(eager_input)
+        compiled = torch.compile(f, backend="aot_eager", dynamic=True, fullgraph=True)
+        actual = compiled(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(x, eager_input)
+        self.assertTrue(torch._C._is_alias_of(actual[1], x))
+
     def test_aot_dispatch_output_requires_grad_in_no_grad(self):
         def fn(x):
             out1 = x.sin()

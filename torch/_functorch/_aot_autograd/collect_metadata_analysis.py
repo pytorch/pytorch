@@ -229,10 +229,13 @@ def run_functionalized_fw_and_collect_metadata(
             _allow_token_discovery=True,
             _keep_input_mutations=keep_input_mutations,
         )
-        suppress_pending = contextlib.nullcontext()
         fake_mode = detect_fake_mode()
-        if fake_mode and (shape_env := fake_mode.shape_env):
-            suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
+        shape_env = fake_mode.shape_env if fake_mode else None
+        suppress_pending = (
+            shape_env.ignore_fresh_unbacked_symbols
+            if shape_env is not None
+            else contextlib.nullcontext
+        )
         # Autocast tracing-state contract for this metadata pass:
         # - dtype / enabled: must balance across the traced region; mismatch
         #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
@@ -247,7 +250,7 @@ def run_functionalized_fw_and_collect_metadata(
             _preserve_autocast_nesting(),
             _preserve_autocast_dtypes() as prior_autocast_dtypes,
             mode,
-            suppress_pending,
+            suppress_pending(),
             disable_autocast_cache(),
         ):
             # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
@@ -878,7 +881,8 @@ from a multi-output view call"
         )
 
         # TODO: I'm pretty sure you don't need a tree_map here
-        traced_tangents = pytree.tree_map(from_fun, f_tangents)
+        with suppress_pending():
+            traced_tangents = pytree.tree_map(from_fun, f_tangents)
         traced_tangents = pytree.tree_map(
             view_avoid_dupes_with_primals, traced_tangents
         )
@@ -918,7 +922,10 @@ from a multi-output view call"
         # `assert not req_subclass_dispatch` (aot_autograd.py), so the subclass
         # wrapping code that consumes subclass_fw_graph_out_meta never sees them.
         f_fw_graph_outs = [*f_mutated_inputs, *flat_f_outs, *intermediate_bases]
-        fw_graph_outs = pytree.tree_map(from_fun, f_fw_graph_outs)
+        # Unwrapping functional tensors can replay views for metadata and
+        # create symbols that the subsequent graph trace cannot bind.
+        with suppress_pending():
+            fw_graph_outs = pytree.tree_map(from_fun, f_fw_graph_outs)
 
         grad_enabled_mutation = None
         if torch.is_grad_enabled() != prior_grad_enabled:
