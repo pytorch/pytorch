@@ -435,7 +435,13 @@ static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> dev
     return convert(self);
   }
   static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("aten::_to_dtype_rounded", "out");
-  const auto has_kernel = [](Device d) {
+  const auto has_kernel = [&](Device d) {
+    // Convert unsupported source dtypes before transferring to MPS.
+    if (d.is_mps() && self.scalar_type() != at::kFloat && self.scalar_type() != at::kHalf &&
+        self.scalar_type() != at::kBFloat16 && self.scalar_type() != at::kFloat8_e4m3fn &&
+        self.scalar_type() != at::kFloat8_e8m0fnu) {
+      return false;
+    }
     return op.hasKernelForDispatchKey(c10::computeDispatchKey(std::nullopt, std::nullopt, d));
   };
   const auto target = *device;

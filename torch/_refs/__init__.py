@@ -2370,6 +2370,14 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
             )
 
         def has_kernel(device):
+            if device.type == "mps" and a.dtype not in (
+                torch.float32,
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e8m0fnu,
+            ):
+                return False
             key = torch._C._dispatch_key_for_device(device.type)
             return torch._C._dispatch_has_kernel_for_dispatch_key(
                 "aten::_to_dtype_rounded.out", key
