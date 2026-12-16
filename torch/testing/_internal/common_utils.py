@@ -2461,6 +2461,25 @@ def serialTest(condition=True):
         return fn
     return decorator
 
+def _record_backend_errors(backend):
+    """Wraps a Dynamo backend to collect its errors, which suppress_errors would hide.
+
+    Exceptions Dynamo uses for control flow (e.g. restarting analysis) are not errors.
+    """
+    errors = []
+
+    def recording_backend(gm, example_inputs):
+        try:
+            return backend(gm, example_inputs)
+        except (torch._dynamo.exc.RestartAnalysis, torch._dynamo.exc.SkipFrame, torch._dynamo.exc.ShortenTraceback):
+            raise
+        except Exception as e:
+            errors.append(e)
+            raise
+
+    return recording_backend, errors
+
+
 def unMarkDynamoStrictTest(cls=None):
     def decorator(cls):
         cls.dynamo_strict = False
@@ -4488,6 +4507,9 @@ class TestCase(expecttest.TestCase):
         # It's not a big deal since these problems are captured by
         # test_torchinductor_opinfo.py as well.
         should_disable_size_asserts = False
+        # Under Inductor these files compile the op under test, so an Inductor error
+        # must fail the test even though suppress_errors would fall back to eager.
+        compiles_op = False
         if compiled:
             try:
                 path = inspect.getfile(type(test_cls))
@@ -4501,6 +4523,7 @@ class TestCase(expecttest.TestCase):
 
                         if filename == "test_ops":
                             should_disable_size_asserts = True
+                        compiles_op = filename in ("test_ops", "test_ops_gradients")
             # inspect.getfile can fail with these
             except (OSError, TypeError):
                 pass
@@ -4545,16 +4568,35 @@ class TestCase(expecttest.TestCase):
             else contextlib.nullcontext()
         )
 
-        with unittest.mock.patch("torch._dynamo.config.suppress_errors", suppress_errors), maybe_disable_size_asserts:
+        # Each OpInfo input may need several graphs (out=, views). Data-dependent
+        # output shapes would otherwise graph break and run eagerly.
+        compile_op_config = torch._dynamo.config.patch(
+            recompile_limit=4 * INDUCTOR_MAX_INPUTS, capture_dynamic_output_shape_ops=True
+        ) if compiles_op else contextlib.nullcontext()
+
+        with unittest.mock.patch("torch._dynamo.config.suppress_errors", suppress_errors), maybe_disable_size_asserts, compile_op_config:
             if TEST_WITH_AOT_EAGER:
                 super_run = self.compile_fn(super_run, "aot_eager_decomp_partition", nopython)
             elif TEST_WITH_TORCHDYNAMO or TEST_WITH_TORCHINDUCTOR:
                 if TEST_WITH_TORCHINDUCTOR:
-                    super_run = self.compile_fn(super_run, "inductor", nopython)
+                    backend = "inductor"
+                    if compiles_op:
+                        backend, backend_errors = _record_backend_errors(torch._dynamo.lookup_backend(backend))
+                    super_run = self.compile_fn(super_run, backend, nopython)
                 else:
                     # Assume eager-generated GraphModules will not error out.
                     # If we do, this is probably a Dynamo bug!
                     super_run = self.compile_fn(super_run, "eager_noexcept", nopython)
+
+                if TEST_WITH_TORCHINDUCTOR and compiles_op:
+                    method = getattr(self, self._testMethodName)
+
+                    @wraps(method)
+                    def raise_backend_errors(*args, **kwargs):
+                        method(*args, **kwargs)
+                        if backend_errors:
+                            raise backend_errors[0]
+                    setattr(self, self._testMethodName, raise_backend_errors)
 
                 key = self._dynamo_test_key()
 
