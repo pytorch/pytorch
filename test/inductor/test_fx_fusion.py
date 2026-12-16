@@ -193,9 +193,11 @@ class TestFxFusion(TestCase):
 
         torch.testing.assert_close(module(input), traced(input))
 
-    @parametrize("op", (torch.bmm, torch.matmul))
+    @parametrize("op", ["bmm", "matmul"])
     @parametrize("permute_side", ("left", "right"))
     def test_permute_matmul_fusion_kwargs(self, op, permute_side):
+        op = getattr(torch, op)
+
         def fn(a, b):
             if permute_side == "left":
                 a = a.permute(0, 2, 1)
