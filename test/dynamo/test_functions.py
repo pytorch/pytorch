@@ -934,6 +934,25 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.tensor(0)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    @parametrize("repeat", ["index", "negative", "float", "str", "too_large"])
+    def test_itertools_product_repeat_conversion(self, repeat):
+        r = {
+            "index": WithIndex(),
+            "negative": -1,
+            "float": 1.5,
+            "str": "x",
+            "too_large": 2**80,
+        }[repeat]
+
+        def fn(x):
+            try:
+                return x + len(list(itertools.product([1, 2], repeat=r))), None
+            except (TypeError, ValueError, OverflowError) as e:
+                return x, (type(e).__name__, str(e))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_itertools_permutations_basic(self):
         def fn():
             return torch.tensor(list(itertools.permutations([1, 2, 3], 2)))
