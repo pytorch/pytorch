@@ -151,6 +151,7 @@ from .object_protocol import (
     mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
+    pycallable_check,
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
@@ -1837,6 +1838,17 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
             rest_args = args[1:]
+            try:
+                fn_type = fn.python_type()
+            except NotImplementedError:
+                fn_type = None
+            # A descriptor type (property, classmethod, ...) is usually the raw
+            # class attribute a VT reports in place of the bound value
+            # (super().cm reports classmethod), so it is not trusted.
+            if hasattr(fn_type, "__get__"):
+                fn_type = None
+            if fn_type is not None and not pycallable_check(fn_type):
+                raise_type_error(tx, "the first argument must be callable")
             if isinstance(fn, variables.functions.FunctoolsPartialVariable):
                 inner_func, inner_args, inner_keywords = fn.native_fields or (
                     fn.func,
