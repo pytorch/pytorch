@@ -1558,24 +1558,73 @@ if(USE_ROCM)
 
         target_link_libraries(torch_rocshmem PRIVATE roc::rocshmem)
 
-        # The ASAN ROCm SDK ships the __device__ implementations of the rocSHMEM
-        # API in per-arch bitcode (librocshmem_device_<arch>.bc), separate from
-        # the host archive. Pass it straight to the device (offload) linker so it
-        # joins the device LTO link as bitcode and the symbols our kernels
-        # reference stay live. Routing it through the normal HIP input path
-        # instead recompiles it in isolation with -fvisibility=hidden and
-        # -amdgpu-internalize-symbols, which dead-strips the library symbols
-        # before the consumer's references are ever seen.
+        # The ASAN ROCm SDK ships the rocSHMEM __device__ code as per-arch
+        # bitcode (librocshmem_device_<arch>.bc), not in librocshmem.a. Adding
+        # it as a HIP source would recompile it in isolation with
+        # -fvisibility=hidden and -amdgpu-internalize-symbols, dead-stripping
+        # the symbols our kernels reference. Passing it with -Xoffload-linker
+        # feeds every arch's bitcode into every arch's device link, duplicating
+        # symbols in multi-arch builds. So package one image per arch and embed
+        # it in a host object, letting the device linker match it to its arch.
         if(USE_ASAN)
+          # One --image per arch with a bitcode file; skip duplicate arches.
+          set(_rocshmem_bc_images)
+          set(_rocshmem_bc_arches)
+          set(_rocshmem_bc_files)
           foreach(_arch ${_torch_rocshmem_build_arches})
-            string(REGEX REPLACE ":.*" "" _arch_base "${_arch}")
-            set(_dev_bc "${ROCM_PATH}/lib/librocshmem_device_${_arch_base}.bc")
-            if(EXISTS "${_dev_bc}")
-              target_link_options(torch_rocshmem PRIVATE "SHELL:-Xoffload-linker ${_dev_bc}")
-            else()
-              message(WARNING "rocSHMEM device bitcode not found for ${_arch_base}: ${_dev_bc}")
+            if(_arch IN_LIST _rocshmem_bc_arches)
+              continue()
             endif()
+            set(_dev_bc "${ROCM_PATH}/lib/librocshmem_device_${_arch}.bc")
+            if(NOT EXISTS "${_dev_bc}")
+              message(WARNING "rocSHMEM device bitcode not found for ${_arch}: ${_dev_bc}")
+              continue()
+            endif()
+            list(APPEND _rocshmem_bc_arches "${_arch}")
+            list(APPEND _rocshmem_bc_files "${_dev_bc}")
+            list(APPEND _rocshmem_bc_images
+              "--image=file=${_dev_bc},kind=hip,triple=amdgcn-amd-amdhsa,arch=${_arch}")
           endforeach()
+
+          if(_rocshmem_bc_images)
+            # The package must come from the same LLVM that does the device link.
+            get_filename_component(_hip_bin_dir "${CMAKE_HIP_COMPILER}" DIRECTORY)
+            find_program(_rocshmem_packager NAMES clang-offload-packager llvm-offload-binary
+              HINTS "${_hip_bin_dir}" NO_DEFAULT_PATH)
+            if(NOT _rocshmem_packager)
+              message(FATAL_ERROR
+                "ASAN rocSHMEM device bitcode requires clang-offload-packager "
+                "or llvm-offload-binary in ${_hip_bin_dir}")
+            endif()
+
+            set(_rocshmem_bc_dir "${CMAKE_CURRENT_BINARY_DIR}/rocshmem_device_bitcode")
+            set(_rocshmem_images_list "${_rocshmem_bc_dir}/images.txt")
+            set(_rocshmem_package "${_rocshmem_bc_dir}/package.bin")
+            set(_rocshmem_anchor_src "${_rocshmem_bc_dir}/anchor.cpp")
+            set(_rocshmem_anchor_obj "${_rocshmem_bc_dir}/anchor.o")
+
+            # Makefile generators don't rerun a rule when its COMMAND changes,
+            # so depend on the image list to repackage when the arches change.
+            file(GENERATE OUTPUT "${_rocshmem_images_list}" CONTENT "${_rocshmem_bc_images}")
+            # Empty host function; carries the embedded package. "used" keeps it.
+            file(GENERATE OUTPUT "${_rocshmem_anchor_src}"
+              CONTENT "extern \"C\" __attribute__((used)) void torch_rocshmem_asan_device_bitcode_anchor() {}\n")
+
+            add_custom_command(
+              OUTPUT "${_rocshmem_package}"
+              COMMAND "${_rocshmem_packager}" -o "${_rocshmem_package}" ${_rocshmem_bc_images}
+              DEPENDS ${_rocshmem_bc_files} "${_rocshmem_images_list}"
+              COMMENT "Packaging rocSHMEM ASAN device bitcode"
+              VERBATIM)
+            add_custom_command(
+              OUTPUT "${_rocshmem_anchor_obj}"
+              COMMAND "${CMAKE_HIP_COMPILER}" -c "${_rocshmem_anchor_src}" -o "${_rocshmem_anchor_obj}"
+                      "-Xclang" "-fembed-offload-object=${_rocshmem_package}"
+              DEPENDS "${_rocshmem_anchor_src}" "${_rocshmem_package}"
+              COMMENT "Embedding rocSHMEM ASAN device bitcode"
+              VERBATIM)
+            target_sources(torch_rocshmem PRIVATE "${_rocshmem_anchor_obj}")
+          endif()
         endif()
 
         target_link_libraries(torch_hip PRIVATE torch_rocshmem)

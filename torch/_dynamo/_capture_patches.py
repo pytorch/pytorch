@@ -107,8 +107,27 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
         )
 
 
+def _inductor_setting(options: Mapping[str, object], key: str) -> object:
+    # An Inductor setting as a capture's compiles see it: the capture's options
+    # over the ambient config.
+    import torch._inductor.config as inductor_config
+
+    return options.get(key, getattr(inductor_config, key))
+
+
+def _graph_capture_available() -> bool:
+    # Whether this process has an accelerator Inductor can capture graphs on
+    # (CUDA, or one with a registered Graph Trees backend): without one, no
+    # graph compiled here runs as a CUDA graph.
+    from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+    return torch.accelerator.is_available() and is_graph_tree_backend_available()
+
+
 @contextlib.contextmanager
-def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
+def _capture_config(
+    *, lowers_kernels: bool, inductor_pins: Mapping[str, bool] | None = None
+) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
     Backends serialize into the artifact (``bundled_autograd_cache``) rather
@@ -147,6 +166,8 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     holds -- with it on, a weakref callback on a value the frame captured does
     not fire when the caller drops its reference (test/dynamo/test_repros.py
     ReproTests.test_weakref_callback).
+    ``inductor_pins`` are the Inductor settings a session reads once, when it
+    is created, and holds every captured call to.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -188,6 +209,7 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
             {
                 **CAPTURE_INDUCTOR_PATCH,
                 **(_frozen_kernel_config() if lowers_kernels else {}),
+                **(inductor_pins or {}),
             }
         ),
         torch._dynamo.config.patch(allow_empty_graphs=True),

@@ -67,7 +67,7 @@ from torch import Size, SymBool, SymInt, Tensor
 from torch._C import DispatchKey, DispatchKeySet, ScriptObject
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
 from torch._ops import OpOverload
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeCopyMode, FakeTensor
 from torch.distributed import DeviceMesh, ProcessGroup
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.distributed_c10d import _get_default_group
@@ -91,6 +91,71 @@ from . import _c10d
 def _is_in_fake_tensor_mode() -> bool:
     mode_key = torch._C._TorchDispatchModeKey.FAKE
     return torch._C._get_dispatch_mode(mode_key) is not None
+
+
+@contextlib.contextmanager
+def _without_torch_function_modes() -> Generator[None, None, None]:
+    """
+    Temporarily pops active ``TorchFunctionMode``s from the stack and restores
+    them on exit, leaving newly entered inner modes (such as ``torch.device``)
+    and tensor-subclass ``__torch_function__`` enabled.
+    """
+    n = torch._C._len_torch_function_stack()
+    if n == 0:
+        yield
+        return
+    modes = [torch._C._pop_torch_function_stack() for _ in range(n)]
+    try:
+        yield
+    finally:
+        for mode in reversed(modes):
+            torch._C._push_on_torch_function_stack(mode)
+
+
+def _hide_from_torch_function(fn: Callable[_P, _R], /) -> Callable[_P, _R]:
+    """
+    Runs ``fn`` with active ``TorchFunctionMode``s temporarily popped.
+
+    Applied to LocalTensor's simulator work: fanning an op or collective out
+    to every rank, inspecting or comparing the per-rank tensors, saving,
+    restoring and copying the RNG state around each rank's work, and computing
+    every rank's DeviceMesh coordinates (a real rank reads its own from an
+    attribute). None of this per-rank work exists on a real rank, so outer
+    TorchFunctionModes (e.g. a type checker that rejects tensors it has not
+    seen) must not observe it. This matters even inside ``__torch_dispatch__``:
+    a user mode is only inactive there when dispatch was entered through a
+    torch function call, not when C++ calls an op directly (e.g. the DTensor
+    constructor reading ``storage_offset``).
+
+    Per-rank callback helpers (``maybe_run_for_local_tensor``, ``rank_map``,
+    ``tensor_map``) are not wrapped, since they execute code once per rank.
+
+    TODO:
+    - The DTensor RNG helpers (``_LocalOffsetBasedRNGTracker``,
+      ``_LocalPhiloxState``, ``_LocalDeviceHandle``) and
+      ``get_generator_seed_for_device_type`` still expose their per-rank
+      RNG-state ops; their real-rank counterparts expose similar ops on their
+      own RNG state.
+    - ``LocalTensor`` Python method overrides (``__deepcopy__``, ``contiguous``,
+      ``is_contiguous``, ``tolist``, ``numpy``, ``__repr__``) do not forward
+      to ``__torch_function__`` before hiding their per-rank work (aside from
+      ``__deepcopy__`` preserving ``FakeCopyMode``), so other active modes
+      observe zero calls instead of the single ``Tensor`` call seen on a real
+      rank.
+    - DTensor helpers using ``maybe_run_for_local_tensor`` (e.g. padding and
+      splitting in ``Shard`` / ``redistribute`` / ``full_tensor``) and
+      plain-tensor replication in ``distribute_tensor`` run with outer modes
+      active and expose per-rank plain tensors.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if torch._C._len_torch_function_stack() == 0:
+            return fn(*args, **kwargs)
+        with _without_torch_function_modes():
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _reduce_multidim_lists(
@@ -258,6 +323,7 @@ def _set_accelerator_rng_states(rng_states: dict[int, torch.Tensor]) -> None:
                 torch.get_device_module().set_rng_state(device_rng_state)
 
 
+@_hide_from_torch_function
 def _get_rng_state() -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     """
     Gets CPU and accelerator (e.g., CUDA, XPU device) rng states from all devices.
@@ -265,6 +331,7 @@ def _get_rng_state() -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     return (torch.get_rng_state(), _collect_accelerator_rng_states())
 
 
+@_hide_from_torch_function
 def _set_rng_state(
     cpu_state: torch.Tensor, accelerator_states: dict[int, torch.Tensor]
 ) -> None:
@@ -466,6 +533,9 @@ class LocalIntNode:
         return False
 
     def is_constant(self) -> bool:
+        return False
+
+    def has_hint(self) -> bool:
         return False
 
     def sym_max(
@@ -940,6 +1010,7 @@ class LocalTensor(torch.Tensor):
 
     @staticmethod
     @torch._disable_dynamo
+    @_hide_from_torch_function
     def __new__(
         cls,
         local_tensors: dict[int, torch.Tensor],
@@ -994,12 +1065,37 @@ class LocalTensor(torch.Tensor):
         super().__init__()
 
     def __deepcopy__(self, memo: dict[Any, Any] | None) -> "LocalTensor":
-        local_tensors_copy = {
-            r: copy.deepcopy(t, memo) for r, t in self._local_tensors.items()
-        }
-        # pyrefly: ignore [bad-argument-type, bad-argument-count]
-        return LocalTensor(local_tensors_copy, self.requires_grad)
+        if memo is None:
+            memo = {}
+        if id(self) in memo:
+            return memo[id(self)]
+        fake_copy_mode: FakeCopyMode | None = None
+        if torch._C._is_torch_function_mode_enabled():
+            for i in range(torch._C._len_torch_function_stack() - 1, -1, -1):
+                mode = torch._C._get_function_stack_at(i)
+                if isinstance(mode, FakeCopyMode):
+                    fake_copy_mode = mode
+                    break
+        with _without_torch_function_modes():
+            ctx: contextlib.AbstractContextManager[Any] = (
+                fake_copy_mode
+                if fake_copy_mode is not None
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                local_tensors_copy = {
+                    r: copy.deepcopy(t, memo) for r, t in self._local_tensors.items()
+                }
+            # pyrefly: ignore [bad-argument-type, bad-argument-count]
+            res = LocalTensor(local_tensors_copy, self.requires_grad)
+            memo[id(self)] = res
+            self._clear_non_serializable_cached_data()
+            if self.__dict__:
+                with ctx:
+                    res.__dict__ = copy.deepcopy(self.__dict__, memo)
+            return res
 
+    @_hide_from_torch_function
     def __repr__(self) -> str:  # type: ignore[override]
         parts = []
         for k, v in self._local_tensors.items():
@@ -1042,6 +1138,7 @@ class LocalTensor(torch.Tensor):
 
     @classmethod
     @torch._disable_dynamo
+    @_hide_from_torch_function
     def __torch_dispatch__(  # type: ignore[override]
         cls,
         func: Any,
@@ -1077,6 +1174,7 @@ class LocalTensor(torch.Tensor):
         with LocalTensorMode(local_tensor._ranks):
             return func(*args, **kwargs)
 
+    @_hide_from_torch_function
     def numpy(self, *, force: bool = False) -> Any:
         if HAS_NUMPY:
             return self.reconcile().numpy(force=force)
@@ -1089,6 +1187,7 @@ class LocalTensor(torch.Tensor):
     ) -> torch.Tensor:
         return _LocalContiguous.apply(self, memory_format)
 
+    @_hide_from_torch_function
     def is_contiguous(
         self,
         memory_format: torch.memory_format = torch.contiguous_format,
@@ -1098,6 +1197,7 @@ class LocalTensor(torch.Tensor):
             for t in self._local_tensors.values()
         )
 
+    @_hide_from_torch_function
     def tolist(self) -> list[Any]:
         """
         Try to reconcile, if successful convert to list, otherwise if dtype is integer,
@@ -1119,6 +1219,7 @@ class LocalTensor(torch.Tensor):
 
         raise RuntimeError("Cannot convert local tensor to list")
 
+    @_hide_from_torch_function
     def reconcile(self) -> torch.Tensor:
         """
         Reconciles the LocalTensor into a single torch.Tensor by ensuring all local
@@ -1147,6 +1248,7 @@ class LocalTensor(torch.Tensor):
             return t1.shape
         return None
 
+    @_hide_from_torch_function
     def _sync_meta(self) -> None:
         with no_dispatch():
             (shape, strides, device, dtype, layout, extra_dispatch_keys) = (
@@ -1164,15 +1266,16 @@ class _LocalContiguous(torch.autograd.Function):
         input: LocalTensor,
         memory_format: torch.memory_format,
     ) -> LocalTensor:
-        # pyrefly: ignore [bad-argument-type]
-        return LocalTensor(
-            # pyrefly: ignore [bad-argument-count]
-            {
-                r: t.contiguous(memory_format=memory_format)
-                for r, t in input._local_tensors.items()
-            },
-            input.requires_grad,
-        )
+        with _without_torch_function_modes():
+            # pyrefly: ignore [bad-argument-type]
+            return LocalTensor(
+                # pyrefly: ignore [bad-argument-count]
+                {
+                    r: t.contiguous(memory_format=memory_format)
+                    for r, t in input._local_tensors.items()
+                },
+                input.requires_grad,
+            )
 
     @staticmethod
     def backward(  # type: ignore[override]
@@ -1278,12 +1381,7 @@ class LocalTensorMode(TorchDispatchMode):
         # _distribute_region will compute correct per-shard offsets
         # but we want all ranks to start with the same state
         if not _is_in_fake_tensor_mode():
-            cpu_state, cuda_states = _get_rng_state()
-            for rank in self.ranks:
-                self._per_rank_rng_states[rank] = (
-                    cpu_state.clone(),
-                    {idx: state.clone() for idx, state in cuda_states.items()},
-                )
+            self._copy_rng_state_to_all_ranks()
 
         return super().__enter__()
 
@@ -1303,6 +1401,7 @@ class LocalTensorMode(TorchDispatchMode):
                 local_tensor_mode_list[-1].enable_()
         super().__exit__(exc_type, exc_val, exc_tb)
 
+    @_hide_from_torch_function
     def __torch_dispatch__(
         self,
         func: Any,
@@ -1523,6 +1622,16 @@ class LocalTensorMode(TorchDispatchMode):
     def _any_local_rng_state(self) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         return self._per_rank_rng_states[next(iter(self.ranks))]
 
+    @_hide_from_torch_function
+    def _copy_rng_state_to_all_ranks(self) -> None:
+        """Sets every rank's RNG state to a copy of the current global RNG state."""
+        cpu_state, cuda_states = _get_rng_state()
+        for rank in self.ranks:
+            self._per_rank_rng_states[rank] = (
+                cpu_state.clone(),
+                {idx: state.clone() for idx, state in cuda_states.items()},
+            )
+
     def _patch_device_mesh(self) -> None:
         if self._old_device_mesh_methods is not None:
             raise AssertionError
@@ -1613,12 +1722,7 @@ class _LocalRandom:
         result = _manual_seed_impl(seed)
 
         if lm is not None and len(lm._per_rank_rng_states) > 0:
-            cpu_state, cuda_states = _get_rng_state()
-            for rank in lm.ranks:
-                lm._per_rank_rng_states[rank] = (
-                    cpu_state.clone(),
-                    {idx: state.clone() for idx, state in cuda_states.items()},
-                )
+            lm._copy_rng_state_to_all_ranks()
 
         return result
 
@@ -1650,6 +1754,7 @@ class _LocalDeviceMesh:
     """
 
     @staticmethod
+    @_hide_from_torch_function
     def get_coordinate(self: DeviceMesh) -> list[SymInt] | None:
         # NB: In order to support submeshes the code below recreates for each
         # rank submesh with the same mesh dimensions as current mesh. We are

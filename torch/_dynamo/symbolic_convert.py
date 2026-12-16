@@ -72,6 +72,8 @@ from . import (
     trace_rules,
     variables,
 )
+from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
+from ._source_range_format import get_instruction_source_311
 from .bytecode_analysis import (
     get_indexof,
     JUMP_OPNAMES,
@@ -152,7 +154,6 @@ from .utils import (
     counters,
     FrameState,
     get_fake_value,
-    get_instruction_source_311,
     get_metrics_context,
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
@@ -227,6 +228,7 @@ from .variables.object_protocol import (
     pyexception_class_check,
     pyexception_instance_check,
     pyiter_send,
+    pyobject_format,
     pysequence_contains,
     type_is_immutable,
 )
@@ -520,7 +522,8 @@ class BlockStackEntry:
     with_context: ContextWrappingVariable | GenericContextWrappingVariable | None = None
 
     def can_restore(self) -> bool:
-        return self.with_context is not None
+        ctx = self.with_context
+        return ctx is not None and ctx.supports_graph_breaks()
 
     def resume_fn(self) -> ReenterWith:
         if self.stack_index is None:
@@ -1353,184 +1356,6 @@ class BytecodeDispatchTableMeta(type):
         cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
 
 
-def pyerr_given_exception_match(err: VariableTracker, exc: type[BaseException]) -> bool:
-    # Mirror's PyErr_GivenExceptionMatch
-    if pyexception_class_check(err):
-        return issubclass(err.as_python_constant(), exc)
-    if pyexception_instance_check(err):
-        return issubclass(err.python_type(), exc)
-    return False
-
-
-def pygen_fetch_stopiteration_value(val: ExceptionVals) -> VariableTracker:
-    # Mirror's CPython PyGen_FetchStopIterationValue
-    if issubclass(val.exc_type, StopIteration):
-        return val.args[0] if val.args else ConstantVariable.create(None)
-    return ConstantVariable.create(None)
-
-
-@dataclasses.dataclass
-class Segment:
-    """
-    One frame's slice of the exception stack, mirroring CPython's
-    `_PyErr_StackItem` (`gi_exc_state`).
-
-    CPython represents the exc_state as a linked list of `_PyErr_StackItem`s,
-    where each item contains the exception type, value, and traceback for the
-    frame. We simulate this with a linked list of `Segment`s, where each
-    `Segment` is a list of `ExceptionVals`
-    """
-
-    items: list[ExceptionVals] = dataclasses.field(default_factory=list)
-    prev: Segment | None = dataclasses.field(default=None)
-
-
-@dataclasses.dataclass
-class ExceptionStack:
-    """
-    Exception stack that it is shared among all InstructionTranslator instances
-    """
-
-    # Exception handling in CPython is a bit confusing and some of the bytecode
-    # have a slightly different behavior than what is documented. While reading
-    # the documentation, is important to notice that the terms "current exception"
-    # and "stack" sometimes refers to a C variable with the same name and the
-    # exception stack, respectively.
-    #
-    # The lifetime of an exception is (Python 3.11+):
-    #  + tx._raise_exception_variable(...) := sets the current_exception variable
-    #  + PUSH_EXC_INFO := pushes the current_exception to the *exception stack*
-    #  + POP_EXCEPT := pops TOS from the *exception stack*
-
-    _exc_stack: Segment = dataclasses.field(default_factory=Segment)
-    _current_exception: ExceptionVals | None = dataclasses.field(default=None)
-
-    def push_segment(self, segment: Segment) -> None:
-        """Make `segment` the head, linking it to the current head (resume)."""
-        segment.prev = self._exc_stack
-        self._exc_stack = segment
-
-    def pop_segment(self) -> Segment:
-        """Restore the head to the segment below (suspend)."""
-        segment = self._exc_stack
-        if segment.prev is None:
-            raise AssertionError("cannot pop the base exception segment")
-        self._exc_stack = segment.prev
-        segment.prev = None
-        return segment
-
-    def clear_current_exception(self) -> None:
-        self._current_exception = None
-
-    def set_raised_exception(self, val: ExceptionVals) -> None:
-        # Mirrors CPython's PyErr_SetRaisedException
-        self._current_exception = val
-
-    def get_topmost_exception(self) -> ExceptionVals:
-        if not len(self):
-            raise AssertionError("expected len(self.exn_vt_stack) to be true")
-        return self.__getitem__(-1)
-
-    def move_current_exception_to_stack(self) -> None:
-        if self._current_exception is None:
-            raise AssertionError(
-                "expected self._current_exception is not None to be true"
-            )
-        self.append(self._current_exception)
-        self.clear_current_exception()
-
-    def get_raised_exception(self) -> ExceptionVals:
-        # Mirrors CPython's PyErr_GetRaisedException()
-        if self._current_exception is None:
-            raise AssertionError(
-                "expected self._current_exception is not None to be true"
-            )
-        return self._current_exception
-
-    def _set_context_recursive(
-        self, val: ExceptionVals, prev_idx: int
-    ) -> ExceptionVals:
-        if (ctx := val.__context__) and not ctx.is_constant_none():  # type: ignore[union-attr]
-            return val
-        if len(self) + prev_idx > 0:
-            prev = self[prev_idx]
-            self._set_context_recursive(prev, prev_idx - 1)
-            if prev is not val:
-                val.set_context(prev)  # type: ignore[union-attr, arg-type]
-        return val
-
-    def _break_context_reference_cycle(self, val: ExceptionVals) -> None:
-        # See test_exceptions::test_raise_does_not_create_context_chain_cycle
-        # Based on https://github.com/python/cpython/blob/e635bf2e49797ecb976ce45a67fce2201a25ca68/Python/errors.c#L207-L228
-        # As noted on CPython, this is O(chain length) but the context chains
-        # are usually very small
-        o = slow_o = val
-        slow_update_toggle = False  # floyd's algorithm for detecting cycle
-        while True:
-            context = o.__context__  # type: ignore[union-attr]
-            if context.is_constant_none():
-                break
-
-            if context is val:
-                o.set_context(ConstantVariable.create(None))  # type: ignore[union-attr, arg-type]
-                break
-
-            o = context  # type: ignore[assignment]
-            if o is slow_o:
-                # pre-existing cycle - all exceptions on the path were
-                # visited and checked
-                break
-
-            if slow_update_toggle:
-                # visited all exceptions
-                slow_o = slow_o.__context__  # type: ignore[union-attr, assignment]
-            slow_update_toggle = not slow_update_toggle
-
-    def _set_context_and_break_context_reference_cycle(
-        self, val: ExceptionVals
-    ) -> None:
-        # set Exception.__context__
-        self._set_context_recursive(val, len(self) - 1)
-        self._break_context_reference_cycle(val)
-
-    def pop(self) -> ExceptionVals:
-        return self._exc_stack.items.pop()
-
-    def append(self, val: ExceptionVals) -> None:
-        self._exc_stack.items.append(val)
-
-    def __len__(self) -> int:
-        n = 0
-        segment: Segment | None = self._exc_stack
-        while segment is not None:
-            n += len(segment.items)
-            segment = segment.prev
-        return n
-
-    def __getitem__(self, index: int) -> ExceptionVals:
-        # Global indexing over the segment chain: `prev` segments (lower)
-        # concatenated with the head segment (upper), so `[-1]` falls through
-        # to the caller when the head segment is empty.
-        n = len(self)
-        if index < 0:
-            index += n
-        if not 0 <= index < n:
-            raise IndexError("exception stack index out of range")
-        segment = self._exc_stack
-        base = n - len(segment.items)
-        while index < base:
-            if segment.prev is None:
-                raise AssertionError("expected segment.prev to not be None")
-            segment = segment.prev
-            base -= len(segment.items)
-        return segment.items[index - base]
-
-    def __str__(self) -> str:
-        return f"{self._exc_stack=} - {self._current_exception=}"
-
-    __repr__ = __str__
-
-
 class InstructionTranslatorBase(
     metaclass=BytecodeDispatchTableMeta,
 ):
@@ -1885,6 +1710,16 @@ class InstructionTranslatorBase(
 
         if (
             not self.stack
+            # Entry RESUME does no user work; defer only to an unprotected immediate successor.
+            # A protected successor cannot checkpoint, so retain this frame's entry checkpoint.
+            and not (
+                inst.opname == "RESUME"
+                and inst.arg == 0
+                and not self.block_stack
+                and inst.exn_tab_entry is None
+                and self.instruction_pointer < len(self.instructions)
+                and self.next_instruction.exn_tab_entry is None
+            )
             and self.should_compile_partial_graph()
             and self.is_non_empty_graph()
         ):
@@ -4473,41 +4308,13 @@ class InstructionTranslatorBase(
             return
 
         value = self._convert_value(value, flags & 0x03)
-
-        # For plain f"{obj}" (no conversion, empty format spec, default
-        # __format__), eagerly evaluate str() via generic_str to capture
-        # the current symbolic state.  This avoids deferring to
-        # StringFormatVariable whose reconstruct runs before mutations
-        # are replayed in the epilogue.
-        # Skip when __format__ is overridden since format(obj, "") may
-        # differ from str(obj) in that case.
-        if (
-            (flags & 0x03) == 0
-            and fmt_spec.is_python_constant()
-            and fmt_spec.as_python_constant() == ""
-        ):
-            realized = value.realize()
-            try:
-                py_type = realized.python_type()
-            except NotImplementedError:
-                py_type = None
-            if py_type is not None and py_type.__format__ is object.__format__:
-                try:
-                    from .variables.object_protocol import generic_str
-
-                    str_result = generic_str(self, realized)
-                    self.push(str_result)
-                    return
-                except Unsupported:
-                    if self.output.should_exit:
-                        raise
-
-        fmt_var = VariableTracker.build(
-            self, "{:" + fmt_spec.as_python_constant() + "}"
-        )
-
-        format_fn = VariableTracker.build(self, str.format)
-        self.call_function(format_fn, [fmt_var, value], {})
+        try:
+            self.push(pyobject_format(self, value, fmt_spec))
+        except Unsupported:
+            if self.output.should_exit:
+                raise
+            fmt = "{:" + fmt_spec.as_python_constant() + "}"
+            self.push(variables.StringFormatVariable.create(self, fmt, [value], {}))
 
     @break_graph_if_unsupported(
         push=True,
@@ -5349,10 +5156,14 @@ class InstructionTranslatorBase(
         self.push(VariableTracker.build(self, self._common_constants[inst.arg]))
 
     def is_non_empty_graph(self) -> bool:
-        if self.output.count_calls() > 1:
-            # perf optimization only
-            self.is_non_empty_graph = lambda: True  # type: ignore[method-assign]
-            return True
+        calls = 0
+        for node in self.output.graph.nodes:
+            if "call" in node.op:
+                calls += 1
+                if calls > 1:
+                    # perf optimization only
+                    self.is_non_empty_graph = lambda: True  # type: ignore[method-assign]
+                    return True
         return False
 
     def format_frame_summary(

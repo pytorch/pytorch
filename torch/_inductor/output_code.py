@@ -22,7 +22,6 @@ serialized format:
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
 import logging
@@ -648,6 +647,7 @@ class CompiledFxGraph(OutputCode):
     kernel_free_cudagraph: bool
 
     cudagraph_info: CudagraphCachedInfo | None
+    cudagraphs_requested: bool
     partition_maps: list[GraphPartitionMap] | None
     partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
@@ -757,6 +757,10 @@ class CompiledFxGraph(OutputCode):
         self.inputs_to_check = ()
 
         cudagraph_info = None
+        # Whether the graph compiled with CUDA graphs asked for. Lowering can
+        # still keep it out of them (disabled_cudagraphs_reason), which leaves
+        # no cudagraph_info, as when they were not asked for.
+        self.cudagraphs_requested = bool(cudagraphs)
         if cudagraphs:
             # check cudagraph disabling reasons from inductor lowering
             if self.disabled_cudagraphs_reason:
@@ -894,6 +898,15 @@ class CompiledFxGraph(OutputCode):
         if self.current_callable is None:
             raise AssertionError("self.current_callable must not be None")
 
+        # Autotune cache writes happen during the first call
+        if (ctx := self._compile_context) is not None:
+            self._compile_context = None
+            with compile_context(ctx):
+                try:
+                    return self(inputs)
+                finally:
+                    AutotuneCacheBundler.end_compile()
+
         if (
             torch._inductor.debug.RECORD_GRAPH_EXECUTION
             and torch._inductor.debug.GRAPH_EXECUTION_ORDER is not None
@@ -910,45 +923,20 @@ class CompiledFxGraph(OutputCode):
                     "compile_id": compile_id,
                 }
             )
-        compile_context_for_autotune_cache = self._compile_context
-        has_active_autotune_cache_bundler = AutotuneCacheBundler.has_active_compile(
-            compile_context_for_autotune_cache
-        )
-        autotune_cache_context = (
-            compile_context(compile_context_for_autotune_cache)
-            if has_active_autotune_cache_bundler
-            else contextlib.nullcontext()
-        )
-        # Autotune cache writes happen during the first call. End the bundler
-        # while its saved compile context is restored, then clear the saved
-        # context after leaving the compile_context manager.
         try:
-            with autotune_cache_context:
-                try:
-                    # Checking the profiler directly is faster than nullcontext
-                    if (
-                        torch.autograd.profiler._is_profiler_enabled
-                        or self._always_enter_call_range
-                    ):
-                        with torch._C._profiler._RecordFunctionFast(
-                            f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
-                            keyword_values={"scope": "user_scope"},
-                        ):
-                            return self.current_callable(inputs)
-                    else:
-                        return self.current_callable(inputs)
-                finally:
-                    get_runtime_metrics_context().finish()
-                    if has_active_autotune_cache_bundler:
-                        AutotuneCacheBundler.end_compile()
-        finally:
+            # Checking the profiler directly is faster than nullcontext
             if (
-                has_active_autotune_cache_bundler
-                and not AutotuneCacheBundler.has_active_compile(
-                    compile_context_for_autotune_cache
-                )
+                torch.autograd.profiler._is_profiler_enabled
+                or self._always_enter_call_range
             ):
-                self._compile_context = None
+                with torch._C._profiler._RecordFunctionFast(
+                    f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
+                    keyword_values={"scope": "user_scope"},
+                ):
+                    return self.current_callable(inputs)
+            return self.current_callable(inputs)
+        finally:
+            get_runtime_metrics_context().finish()
 
     def device_index(self) -> int:
         if torch.compiler.config.compile_on_one_rank:
