@@ -718,7 +718,7 @@ names = {row.aten.split('.')[0] for row in POINTWISE_DEF_TABLE}
 names.update(('arange', 'linspace', 'full', 'full_like', 'fill', 'zero', 'copy', '_to_copy', 'zeros', 'zeros_like', 'ones', 'ones_like'))
 selected = {op.formatted_name for op in op_db if op.aten_name in names or op.name.replace('.', '_') in names}
 selected.update(('arange', 'linspace', 'full', 'fill', 'zero', 'copy', 'to'))
-print(' or '.join([f'_{name}_' for name in sorted(selected)] + ['test_copy_', 'test_to_', 'test_div_rounding_', 'test_divide_by_zero_rounding_', 'test_floor_div_']))
+print(' or '.join([f'_{name}_' for name in sorted(selected)] + ['test_copy_', 'test_to_', 'test_div_rounding_', 'test_division_by_scalar_']))
 PY
 )"
   time env TORCH_NATIVE_POINTWISE_TESTING=1 TORCH_DISABLE_NATIVE_JIT=0 TORCH_DISABLE_NATIVE_AOT=1 PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda python test/run_test.py \

@@ -1409,10 +1409,13 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertEqual(actual, expect)
 
     @dtypes(torch.bfloat16, torch.half, torch.float32, torch.float64)
-    def test_divide_by_zero_rounding(self, device, dtype):
+    @parametrize("rounding_mode", (None, "floor", "trunc"))
+    @parametrize("denominator", ("scalar", "cpu_tensor", "device_tensor"))
+    def test_divide_by_zero_rounding(self, device, dtype, rounding_mode, denominator):
         a = torch.tensor(
             [1.0, -1.0, 0, 0.1, -0.1, np.pi, -np.pi, np.inf, -np.inf, np.nan],
             dtype=dtype,
+            device=device,
         )
         exact_dtype = dtype != torch.bfloat16
         if exact_dtype:
@@ -1420,17 +1423,16 @@ class TestBinaryUfuncsDevice(TestCase):
         else:
             an = a.float().cpu().numpy()
 
-        zero = torch.zeros_like(a)
-
-        # NOTE: NumPy's floor_divide rounding changed in 1.20.0 to be consistent with divide
+        zero = (
+            0
+            if denominator == "scalar"
+            else torch.tensor(0.0, dtype=dtype)
+            if denominator == "cpu_tensor"
+            else torch.zeros_like(a)
+        )
         expect = np.divide(an, 0)
-        for rounding_mode in (None, "floor"):
-            # CPU scalar
-            actual = torch.divide(a, 0, rounding_mode=rounding_mode)
-            self.assertEqual(actual, expect, exact_dtype=exact_dtype)
-            # Device tensor
-            actual = torch.divide(a, zero, rounding_mode=rounding_mode)
-            self.assertEqual(actual, expect, exact_dtype=exact_dtype)
+        actual = torch.divide(a, zero, rounding_mode=rounding_mode)
+        self.assertEqual(actual, expect, exact_dtype=exact_dtype)
 
     @dtypes(*all_types_and(torch.half))
     @dtypesIfXPU(*all_types())
