@@ -1360,7 +1360,7 @@ def get_gencode_flags() -> str:
     arch_list_ = [arch.split("_") for arch in arch_list]
     return " ".join(
         [
-            f"-gencode compute=compute_{arch},code={kind}_{arch}"
+            f"-gencode arch=compute_{arch},code={kind}_{arch}"
             for (kind, arch) in arch_list_
         ]
     )
@@ -1368,7 +1368,8 @@ def get_gencode_flags() -> str:
 
 def current_device() -> int:
     r"""Return the index of a currently selected device."""
-    _lazy_init()
+    if not _initialized or _is_in_bad_fork():
+        _lazy_init()
     return torch._C._cuda_getDevice()
 
 
