@@ -10,14 +10,17 @@ import torch
 from torch import nn
 from torch._dynamo.testing import reset_rng_state
 from torch._dynamo.utils import counters
-from torch._inductor import config, test_operators
+from torch._inductor import config, metrics, test_operators
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.codegen.multi_kernel import MultiKernelCall
+from torch._inductor.codegen.multi_kernel import (
+    MultiKernelCall,
+    SizeHintMultiKernelCall,
+)
 from torch._inductor.runtime.benchmarking import set_gpu_benchmark_lock_context
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.nn import functional as F
-from torch.testing import make_tensor
+from torch.testing import FileCheck, make_tensor
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -128,6 +131,56 @@ class MultiKernelTest(TestCase):
         split.run("a", "b", "c")
         self.assertIsNone(split._bound_run)
         self.assertEqual(events, ["run_1", "run_1", "run_0"])
+
+    def test_size_hint_multi_kernel_call_dispatch(self):
+        def make_call(keys, num_args):
+            events: list[str] = []
+            kernels = self._benchmark_lock_call(events)._kernels
+            for i, k in enumerate(kernels):
+                k.inductor_meta = {"kernel_name": f"k{i}"}
+            arg_index = {i: [slice(0, num_args)] for i in range(len(keys))}
+            return (
+                SizeHintMultiKernelCall(
+                    "multi_kernel_test", dict(zip(keys, kernels)), arg_index
+                ),
+                events,
+            )
+
+        # A key that disagrees with the runtime args (slot 2 is 0-d) must not IndexError.
+        call, events = make_call(
+            [
+                ((64, 128), (128, 128), (64, 128)),
+                ((4096, 128), (128, 128), (4096, 128)),
+            ],
+            num_args=4,
+        )
+        b = torch.empty(128, 128, device="meta")
+        scale = torch.empty((), device="meta")
+        call.run(
+            torch.empty(4096, 128, device="meta"),
+            b,
+            scale,
+            torch.empty(4096, 128, device="meta"),
+        )
+        call.run(
+            torch.empty(64, 128, device="meta"),
+            b,
+            scale,
+            torch.empty(64, 128, device="meta"),
+        )
+        self.assertEqual(events, ["run_1", "run_0"])
+
+        # Dropping an earlier rank-0 slot keeps hint_logs aligned with surviving dims.
+        call, events = make_call([((4096,), (64,)), ((64,), (4096,))], num_args=2)
+        call.run(scale, torch.empty(4096, device="meta"))
+        call.run(scale, torch.empty(64, device="meta"))
+        self.assertEqual(events, ["run_1", "run_0"])
+
+        # LRU cache stays bounded at 1024 entries across distinct runtime shapes.
+        call, _ = make_call([((64,),), ((4096,),)], num_args=1)
+        for n in range(1, 1101):
+            call.run(torch.empty(n, device="meta"))
+        self.assertEqual(call._pick.cache_info().currsize, 1024)
 
     @parametrize("baseline_us,picked", [(15, 0), (30, 1)])
     def test_tma_pick_needs_a_20us_baseline(self, baseline_us, picked):
@@ -395,7 +448,105 @@ class MultiKernelTest(TestCase):
         # hipblasLt at K=4096; measured and derived in issue #196494.
         rocm_tol = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM else {}
         self.assertEqual(ref, act, **rocm_tol)
-        self.assertTrue(_contains_size_hint_multi_kernel_code(wrapper_code))
+        # Template keys cover every tensor arg, including the static y.
+        FileCheck().check("size_hint_multi_kernel(").check(
+            "((64, 4096), (4096, 4096), (64, 4096)):"
+        ).run(wrapper_code)
+
+    @requires_triton()
+    @config.patch("triton.multi_kernel", 0)
+    @parametrize("reduction", (False, True))
+    @parametrize("unbacked", (False, True))
+    def test_size_hint_multi_kernel_pointwise_reduction(self, reduction, unbacked):
+        hints = [64, 256, 4096]
+        decorators = torch._dynamo.decorators
+        mark = decorators.mark_unbacked if unbacked else decorators.mark_dynamic
+
+        # Include a 0-d CPU unspec scalar on reduction so shapes omit it as runtime does.
+        def f(s, x):
+            if reduction:
+                return (s * x.relu() + 1).sum(-1)
+            return x.view(-1).relu() + 1
+
+        picked: list[int | None] = []
+        orig_run = SizeHintMultiKernelCall.run
+
+        def recording_run(mk, *args, **kwargs):
+            out = orig_run(mk, *args, **kwargs)
+            picked.append(mk.picked_kernel)
+            return out
+
+        s = torch.tensor(2.0, device="cpu")
+        with unittest.mock.patch.object(SizeHintMultiKernelCall, "run", recording_run):
+            compiled_fn = torch.compile(f)
+            x = torch.randn(4096, 1024, device=GPU_TYPE)
+            mark(x, 0, multi_kernel_hints=hints)
+            metrics.reset()
+            act, (wrapper_code,) = run_and_get_code(compiled_fn, s, x)
+            self.assertEqual(f(s, x), act)
+            self.assertEqual(metrics.generated_kernel_count, len(hints))
+            mid = torch.randn(256, 1024, device=GPU_TYPE)
+            self.assertEqual(f(s, mid), compiled_fn(s, mid))
+            small = torch.randn(64, 1024, device=GPU_TYPE)
+            self.assertEqual(f(s, small), compiled_fn(s, small))
+
+            # A warm start rebuilds the dispatch from the FX graph cache.
+            torch._dynamo.reset()
+            counters.clear()
+            mark(small, 0, multi_kernel_hints=hints)
+            self.assertEqual(f(s, small), torch.compile(f)(s, small))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        self.assertEqual(picked, [2, 1, 0, 0])
+
+        # Each hint's kernel is tuned and keyed at the shapes with that many rows.
+        tuned, keyed = FileCheck(), FileCheck().check("size_hint_multi_kernel(")
+        for rows in hints:
+            if reduction:
+                size_hints, out_shape = {"x": rows, "r0_": 1024}, (rows,)
+            else:
+                size_hints, out_shape = {"x": rows * 1024}, (rows * 1024,)
+            tuned.check(f"size_hints={size_hints!r}")
+            keyed.check(f"{((rows, 1024), out_shape)!r}:")
+        tuned.run(wrapper_code)
+        keyed.run(wrapper_code)
+
+    @requires_triton()
+    @config.patch("triton.multi_kernel", 0)
+    def test_size_hint_multi_kernel_gating(self):
+        hints = [64, 256, 4096]
+
+        def built(fn, *args):
+            act, (code,) = run_and_get_code(torch.compile(fn), *args)
+            self.assertEqual(fn(*args), act)
+            return _contains_size_hint_multi_kernel_code(code)
+
+        # Only x's dim is marked: s0*s1 gets copies, dispatched on x's dim alone.
+        x = torch.randn(4096, device=GPU_TYPE)
+        y = torch.randn(1024, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0, multi_kernel_hints=hints)
+        torch._dynamo.mark_dynamic(y, 0)
+        self.assertTrue(built(lambda a, b: a[:, None] + b, x, y))
+
+        # Two marked symbols in one kernel: no copies.
+        x2 = torch.randn(4096, device=GPU_TYPE)
+        y2 = torch.randn(1024, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x2, 0, multi_kernel_hints=hints)
+        torch._dynamo.mark_dynamic(y2, 0, multi_kernel_hints=hints)
+        self.assertFalse(built(lambda a, b: a[:, None] * b, x2, y2))
+
+        # Lone surviving hint (s0 - 1024 > 0 only at 4096): keeps one kernel.
+        z = torch.randn(4096, 1024, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(z, 0, multi_kernel_hints=hints)
+        self.assertFalse(built(lambda a: a[1024:].relu() + 1, z))
+
+        # Compile-time autotuning (precompile / standalone_compile) skips multi-kernel dispatch.
+        with config.patch("triton.autotune_at_compile_time", True):
+            self.assertFalse(built(lambda a: a.relu() + 1, z))
+
+        # batch_invariant keeps one kernel so results don't depend on the batch size.
+        with config.patch("batch_invariant", True):
+            self.assertFalse(built(lambda a: a.relu() + 1, z))
 
     @parametrize("force_kernel", (0, 1))
     @unittest.mock.patch.dict(

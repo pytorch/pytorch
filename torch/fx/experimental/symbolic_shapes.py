@@ -4172,6 +4172,9 @@ class ShapeEnv:
         # want them to always be stored here, since this dict is used as
         # part of the FxGraphCache key.
         self.var_to_hint_override: dict[sympy.Symbol, int] = {}
+        # Per-symbol sizes from mark_dynamic/mark_unbacked(multi_kernel_hints=...) that
+        # Inductor builds one copy of each dependent pointwise/reduction kernel for.
+        self.var_to_multi_kernel_hints: dict[sympy.Symbol, tuple[int, ...]] = {}
         # When the compiler input is a fake tensor with unbacked symints, we
         # create new unbacked symints internally in the traced graph.
         # While doing so, we try to preserve the relations from the original
@@ -5314,6 +5317,7 @@ class ShapeEnv:
         *,
         symbolic_context: SymbolicContext | None = None,
         hint_overrides: dict[int, int] | None = None,
+        multi_kernel_hints: dict[int, tuple[int, ...]] | None = None,
     ) -> tuple[
         tuple[IntLikeType, ...],
         tuple[IntLikeType, ...],
@@ -5407,6 +5411,13 @@ class ShapeEnv:
         for i, sym in enumerate(sym_sizes):
             if isinstance(sym, torch.SymInt) and i in hint_overrides:
                 self.var_to_hint_override[sym.node.expr] = hint_overrides[i]
+            if (
+                multi_kernel_hints
+                and i in multi_kernel_hints
+                and isinstance(sym, torch.SymInt)
+                and isinstance(sym.node.expr, sympy.Symbol)
+            ):
+                self.var_to_multi_kernel_hints[sym.node.expr] = multi_kernel_hints[i]
 
         sym_stride = []
         for i, stride_expr in enumerate(stride):

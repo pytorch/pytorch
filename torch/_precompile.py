@@ -994,9 +994,11 @@ def _writes_a_parameter(gm: torch.fx.GraphModule, num_params: int) -> bool:
 # torch._dynamo.decorators.mark_unbacked stamps onto a tensor: it consumes
 # _dynamo_unbacked_indices / _dynamo_strict_unbacked_indices / _dynamo_shape_ids /
 # _dynamo_unbacked_bounds / _dynamo_hint_overrides, and rejects _dynamo_dynamic_indices
-# / _specialize_on (marks it cannot honor). This is a deliberate coupling to a private
-# dynamo contract -- mark_unbacked is the documented entry point, and precompile reads
-# what it leaves behind rather than exposing its own dynamic-shape kwarg. A stable
+# / _specialize_on (marks it cannot honor). It ignores _dynamo_multi_kernel_hints:
+# capture compiles with triton.autotune_at_compile_time, which keeps one kernel anyway.
+# This is a deliberate coupling to a private dynamo contract -- mark_unbacked is the
+# documented entry point, and precompile reads what it leaves behind rather than
+# exposing its own dynamic-shape kwarg. A stable
 # dynamo-owned accessor is the eventual home; until then these names are load-bearing.
 def _has_unbacked_marks(args: tuple[object, ...]) -> bool:
     """True if any tensor reachable in ``args`` carries a mark_unbacked dim (backed or
