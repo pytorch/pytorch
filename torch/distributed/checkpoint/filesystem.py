@@ -380,36 +380,42 @@ def _write_files_from_queue(
     transforms: _StorageWriterTransforms,
     inflight_threshhold: int,
     use_fsync: bool,
-    thread_count: int,
     serialization_format: SerializationFormat,
+    caller_ready_event: object = None,
+    caller_device_index: int | None = None,
 ) -> None:
+    # Create one side stream per worker thread.  Each file processed by this
+    # thread reuses the same stream so that D2H copies for different files are
+    # still serialized on a single stream, while copies in different worker
+    # threads run concurrently on independent streams.
+    side_stream = None
+    device_type = _get_available_device_type()
+    if device_type is not None and inflight_threshhold > 0:
+        try:
+            device_module = _get_device_module(device_type)
+            if caller_device_index is not None:
+                device_module.set_device(caller_device_index)
+            side_stream = device_module.Stream()
+            # Wait for any pending GPU work on the caller's stream before
+            # starting async D2H copies so we don't race in-flight kernels.
+            if caller_ready_event is not None:
+                side_stream.wait_event(caller_ready_event)
+        except (AttributeError, RuntimeError):
+            side_stream = None
+
     try:
         while True:
             file_name, storage_key, write_items = file_queue.get_nowait()
             loader: _TensorLoader
 
-            custom_backend_name = torch._C._get_privateuse1_backend_name()
-            custom_device_mod = getattr(torch, custom_backend_name, None)
-
-            # TODO: Using the OverlappingCpuLoader with multiple threads creates significant
-            # performance degradation, observed as being related to cuda stream syncs. We
-            # should try to fix this and use _OverlappingCpuLoader for all threaded cases
-            if (
-                thread_count == 1
-                and (
-                    torch.cuda.is_available()
-                    or (custom_device_mod and custom_device_mod.is_available())
-                )
-                and inflight_threshhold > 0
-            ):
+            if side_stream is not None:
                 loader = _OverlappingCpuLoader(
                     planner.resolve_data,
+                    stream=side_stream,
                     inflight_threshhold=inflight_threshhold,
                 )
             else:
-                loader = _SerialCpuLoader(
-                    planner.resolve_data,
-                )
+                loader = _SerialCpuLoader(planner.resolve_data)
 
             tensor_w = [wi for wi in write_items if wi.type != WriteItemType.BYTE_IO]
             for write_item in tensor_w:
@@ -452,10 +458,11 @@ def _write_files_from_queue(
                             serialization_format,
                         )
                     )
-                    tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
-                    metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
-                        "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
-                    }
+                    if serialization_format == SerializationFormat.SAFETENSORS:
+                        tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
+                        metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
+                            "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
+                        }
 
                 if serialization_format == SerializationFormat.SAFETENSORS:
                     from safetensors.torch import save  # type: ignore[import-not-found]
@@ -721,6 +728,23 @@ class _FileSystemWriter(StorageWriter):
         result_queue: queue.Queue = queue.Queue()
         error_queue: queue.Queue = queue.Queue()
 
+        # Capture the caller's device context before spawning worker threads.
+        # Each worker will create its own side stream and wait on this event so
+        # async D2H copies don't race any in-flight GPU work from the caller.
+        caller_ready_event = None
+        caller_device_index = None
+        if self.per_thread_copy_ahead > 0:
+            device_type = _get_available_device_type()
+            if device_type is not None:
+                try:
+                    device_module = _get_device_module(device_type)
+                    caller_device_index = device_module.current_device()
+                    caller_ready_event = device_module.Event()
+                    caller_ready_event.record()
+                except (AttributeError, RuntimeError):
+                    caller_ready_event = None
+                    caller_device_index = None
+
         def _target():
             try:
                 _write_files_from_queue(
@@ -731,8 +755,9 @@ class _FileSystemWriter(StorageWriter):
                     transforms=self.transforms,
                     inflight_threshhold=self.per_thread_copy_ahead,
                     use_fsync=self.sync_files,
-                    thread_count=self.thread_count,
                     serialization_format=self.serialization_format,
+                    caller_ready_event=caller_ready_event,
+                    caller_device_index=caller_device_index,
                 )
             except Exception as e:
                 error_queue.put(e)
