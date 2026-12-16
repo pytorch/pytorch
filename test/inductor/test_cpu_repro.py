@@ -4776,6 +4776,24 @@ class CPUReproTests(TestCase):
         x[1, 3] = 100
         self.common(argmin_argmax_fn, (x,))
 
+    def test_argmax_argmin_dynamic_shape_index(self):
+        # https://github.com/pytorch/pytorch/issues/209197
+        def fn(x):
+            y = F.interpolate(x, scale_factor=0.5, mode="nearest")
+            return torch.argmax(y), torch.argmin(y)
+
+        x = torch.randn(3, 2, 4, 5)
+        for simdlen in simd_lengths_to_test():
+            with config.patch({"cpp.simdlen": simdlen}):
+                torch._dynamo.reset()
+                metrics.reset()
+                compiled = torch.compile(
+                    fn, backend="inductor", fullgraph=True, dynamic=True
+                )
+                self.assertEqual(compiled(x), fn(x))
+                # Both reductions fuse into one vectorized kernel.
+                check_metrics_vec_kernel_count(1)
+
     @requires_vectorization
     def test_argmax_argmin_cpptile2d_2d_input(self):
         def fn(a, b):
