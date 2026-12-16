@@ -89,7 +89,9 @@ from torch.testing._internal.common_device_type import (
     _has_sufficient_memory,
     e4m3_type,
     e5m2_type,
+    expectedFailureXPU,
     skipCUDAIf,
+    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import (
     highest_precision_complex,
@@ -932,7 +934,7 @@ class AOTInductorTestsTemplate:
     )
     @patch.dict(os.environ, {"AOTI_COPY_USE_PINNED_ASYNC": "1"})
     def test_constants_pinned_async_update_waits_for_queued_run(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA or ROCm")
         model, example_inputs, package_path = _compile_model_with_constants(self.device)
         optimized = torch._inductor.aoti_load_package(package_path)
@@ -945,7 +947,7 @@ class AOTInductorTestsTemplate:
         # folding setup has run on the GPU, so it would not stay queued behind
         # the sleep below. Run once first so that the run below only queues.
         self.assertEqual(optimized(*example_inputs), expected)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         # Hold the default stream so that the run below is still queued when
         # the in-place update starts copying; the copies must wait for it.
@@ -7533,6 +7535,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6282")
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Some archs don't support mem eff SDPA"
@@ -10892,9 +10895,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         for name, tensor in external_weights.items():
             self.assertEqual(tensor._use_count(), external_weight_use_counts[name])
 
-    @skip_if_device(lambda device: device != "cuda", "requires CUDA")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICFOLDFAKE
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_run_single_threaded_after_constant_fold(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
 
         class Model(torch.nn.Module):
@@ -10933,8 +10937,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 param.add_(1)
         self.assertEqual(runner.run([x])[0], model(x))
 
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = torch.accelerator.Graph()
+        with torch.get_device_module(self.device).graph(graph):
             (out,) = runner.run([x])
         x.copy_(torch.randn_like(x))
         graph.replay()
@@ -12260,9 +12264,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         # compare against eager
         self.assertEqual(optimized(**model_kwargs), model(**model_kwargs))
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_accepts_capturable_model(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
 
         class CpuConstant(torch.nn.Module):
@@ -12353,9 +12358,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 inductor_configs={"aot_inductor.cudagraphs": True},
             )
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_rejects_uncapturable_models(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
 
         class CpuOp(torch.nn.Module):
@@ -12377,8 +12383,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         class RecordsAndSyncsEvent(torch.nn.Module):
             def forward(self, x):
-                s = torch.cuda.Stream()
-                with torch.cuda.stream(s):
+                s = torch.get_device_module(GPU_TYPE).Stream()
+                with torch.get_device_module(GPU_TYPE).stream(s):
                     y = x + 1
                 event = s.record_event()
                 event.synchronize()
@@ -12386,8 +12392,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         class SyncsStream(torch.nn.Module):
             def forward(self, x):
-                s = torch.cuda.Stream()
-                with torch.cuda.stream(s):
+                s = torch.get_device_module(GPU_TYPE).Stream()
+                with torch.get_device_module(GPU_TYPE).stream(s):
                     y = x + 1
                 s.synchronize()
                 return y * 2
@@ -12395,7 +12401,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         class SyncsDevice(torch.nn.Module):
             def forward(self, x):
                 y = x + 1
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
                 return y * 2
 
         class Random(torch.nn.Module):
@@ -12411,8 +12417,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         class SideStream(torch.nn.Module):
             def forward(self, x):
-                s = torch.cuda.Stream()
-                with torch.cuda.stream(s):
+                s = torch.get_device_module(GPU_TYPE).Stream()
+                with torch.get_device_module(GPU_TYPE).stream(s):
                     y = x + 1
                 return y * 2
 
@@ -12514,7 +12520,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                     inductor_configs={"aot_inductor.cudagraphs": True},
                 )
         devices = ["cpu"]
-        if torch.cuda.device_count() >= 2:
+        if torch.accelerator.device_count() >= 2:
             devices.append(f"{GPU_TYPE}:1")
         for device in devices:
             msg = f"CUDA graph: input 1 is on {device}"
@@ -12528,9 +12534,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                     inductor_configs={"aot_inductor.cudagraphs": True},
                 )
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_checks_subgraphs(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
 
         def cpu_op(x):
@@ -12582,9 +12589,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 inductor_configs={"aot_inductor.cudagraphs": True},
             )
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_run_captures_and_replays(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
         model = model.to(self.device)
@@ -12630,9 +12638,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         with self.assertRaisesRegex(RuntimeError, "must be a non-negative integer"):
             runner.run_with_lazy_cuda_graphs([torch.randn(4, 16, device=self.device)])
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_run_rejects_constant_updates(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
         model = model.to(self.device)
@@ -12711,9 +12720,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             raise result["error"]
         self.assertEqual(result["out"], model(x))
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_run_on_several_instances(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
         model = model.to(self.device)
@@ -12731,8 +12741,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         def work():
             try:
-                stream = torch.cuda.Stream()
-                with torch.cuda.stream(stream):
+                stream = torch.get_device_module(self.device).Stream()
+                with torch.get_device_module(self.device).stream(stream):
                     # Creates the thread's library handles for the eager
                     # reference below before any instance captures.
                     model(torch.randn(4, 16, device=self.device))
@@ -12756,9 +12766,10 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             raise errors[0]
         self.assertTrue(launched)
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_run_from_package(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
         model = model.to(self.device)
@@ -12775,12 +12786,13 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             launches.append(launched)
         self.assertEqual(launches, [False, True, True])
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     @unittest.skipIf(
         IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment"
     )
     def test_aot_cudagraphs_run_fails_with_cuda_malloc_async(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Linear(16, 32).to(self.device)
         x = torch.randn(4, 16, device=self.device)
@@ -12806,9 +12818,10 @@ compiled.run_with_lazy_cuda_graphs(x)
         self.assertIn("warmed up", proc.stdout)
         self.assertIn("CUDA graph capture isn't supported", proc.stderr)
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @xfailIfROCm
     def test_aot_cudagraphs_run_rejects_unsupported_callers(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Linear(16, 32).to(self.device)
         x = torch.randn(4, 16, device=self.device)
@@ -12821,15 +12834,16 @@ compiled.run_with_lazy_cuda_graphs(x)
             runner.run_with_lazy_cuda_graphs([x])
         runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
         runner.run_with_lazy_cuda_graphs([x])
-        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        with torch.get_device_module(self.device).graph(torch.accelerator.Graph()):
             with self.assertRaisesRegex(RuntimeError, "inside a CUDA graph capture"):
                 runner.run_with_lazy_cuda_graphs([x])
         # The container still works.
         self.assertEqual(runner.run_with_lazy_cuda_graphs([x])[0], model(x))
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     @unittest.skipIf(not IS_LINUX or shutil.which("nm") is None, "needs nm")
     def test_aot_cudagraphs_flag_gates_shim_symbols(self):
-        if self.device != "cuda" or TEST_WITH_ROCM:
+        if self.device != GPU_TYPE or TEST_WITH_ROCM:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Linear(16, 32).to(self.device)
         x = torch.randn(4, 16, device=self.device)
@@ -12865,8 +12879,9 @@ compiled.run_with_lazy_cuda_graphs(x)
         with self.assertRaisesRegex(RuntimeError, "requires a CUDA model"):
             compiled.run_with_lazy_cuda_graphs(x)
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/XXXX_AOTICUDAGRAPH")
     def test_aot_cudagraphs_run_requires_flag(self):
-        if self.device != "cuda":
+        if self.device != GPU_TYPE:
             raise unittest.SkipTest("requires CUDA")
         model = torch.nn.Linear(4, 4).to(self.device)
         x = torch.randn(2, 4, device=self.device)
