@@ -134,6 +134,7 @@ def _quantize_blockscaled_tiled_kernel(
     DUAL: tl.constexpr,
     SQUARE: tl.constexpr,
 ):
+    tl.static_assert(not (SQUARE and PACK_FP4), "MXFP4 does not support square scaling")
     PACK: tl.constexpr = 2 if PACK_FP4 else 1
     row_tiles = tl.full((), row_tiles, tl.int64)
     col_tiles = tl.full((), col_tiles, tl.int64)

@@ -7701,6 +7701,9 @@ def sample_inputs_triton_quantize_tensor(op_info, device, dtype, requires_grad, 
     }
     for dim in ((-2, -1), (-1, -2)):
         yield SampleInput(input, kwargs={**recipe, "dim": dim})
+    recipe = {**recipe, "dim": (-2, -1)}
+    yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
+    yield SampleInput(input, kwargs={**recipe, "scaling_type_use_square_block_size": True})
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):

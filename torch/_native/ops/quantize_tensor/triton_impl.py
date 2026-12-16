@@ -23,11 +23,11 @@ def _validate_blockscaled_xpu(
     *,
     dual: bool = False,
 ) -> tuple[tuple[int, int], tuple[int, int]]:
-    quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     torch._check_value(
         input.dtype in (torch.float16, torch.bfloat16, torch.float32),
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
     )
+    quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     square = scaling_type_use_square_block_size
     if dual:
         axes = _quantize_tensor_dual_validate_inputs(

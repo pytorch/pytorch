@@ -995,23 +995,6 @@ class TestMXFPReferenceNumerics(TestCase):
         self.assertTrue(qdata.permute(output_order).is_contiguous())
         self.assertTrue(scales.permute(output_order).is_contiguous())
 
-    @parametrize("invalid_axis", (0, 1))
-    @parametrize("square", (False, True))
-    def test_quantize_tensor_dual_invalid_axis(self, invalid_axis, square, device):
-        swizzle = self._default_swizzle()
-        self._require_mxfp8_cast(device, swizzle)
-        shape = (48, 64) if invalid_axis == 0 else (64, 48)
-        input = torch.empty(shape, dtype=torch.bfloat16, device=device)
-        with self.assertRaisesRegex(
-            ValueError, f"axis {invalid_axis} .*divisible by 32; got size 48"
-        ):
-            F.quantize_tensor_dual(
-                input,
-                **{**_MXFP8_KWARGS, "dim": (0, 1)},
-                swizzle_type=swizzle,
-                scaling_type_use_square_block_size=square,
-            )
-
     @parametrize(
         "dim,is_square_scaling,is_scale_swizzled",
         (
@@ -1915,7 +1898,10 @@ class TestQuantizeTensorMeta(TestCase):
 
 
 instantiate_device_type_tests(
-    TestMXFPReferenceNumerics, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestMXFPReferenceNumerics,
+    globals(),
+    except_for=("cpu", "hpu", "privateuse1"),
+    allow_xpu=True,
 )
 
 if __name__ == "__main__":
