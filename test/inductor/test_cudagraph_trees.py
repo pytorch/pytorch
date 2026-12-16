@@ -565,6 +565,28 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
 
         @onlyCUDA
+        def test_managed_mempool_untracked_allocation(self):
+            from torch._inductor.cudagraph_trees import (
+                check_memory_pool,
+                StorageWeakRefWrapper,
+            )
+
+            private, empty, external = (torch.cuda.MemPool() for _ in range(3))
+            with torch.cuda.use_mem_pool(private):
+                output = torch.ones(32, device="cuda")
+            tracked = [StorageWeakRefWrapper(output.untyped_storage())]
+            pools = [private.id, empty.id, external.id]
+            check_memory_pool(self.device_idx, pools, tracked)
+
+            with torch.cuda.use_mem_pool(external):
+                extra = torch.ones(32, device="cuda")
+            with self.assertRaisesRegex(RuntimeError, "not tracked as outputs"):
+                check_memory_pool(self.device_idx, pools, tracked)
+
+            tracked.append(StorageWeakRefWrapper(extra.untyped_storage()))
+            check_memory_pool(self.device_idx, pools, tracked)
+
+        @onlyCUDA
         @parametrize("asserts", (False, True))
         def test_managed_mempool_checkpoint(self, asserts):
             # Allocations made in the pool outside cudagraph trees never land in its

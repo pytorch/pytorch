@@ -2375,12 +2375,18 @@ def check_memory_pool(
         tree_backend.DataPtr(stor.data_ptr()) for stor in live_storages_ptrs if stor()
     }
 
-    # check if there is a divergence first, then do the expensive snapshot call after
-    # we know it will error. This fast check covers the private pool (pool_ids[0])
-    # only, so it passes when all tracked outputs are there.
+    # If the private pool accounts for every tracked storage, any live
+    # allocation in another managed pool is untracked.
     allocator = tree_backend.get_allocator_interface()
     if allocator.check_pool_live_allocations(device, pool_ids[0], unique_storages):
-        return
+        if (
+            len(pool_ids) == 1
+            or all(
+                allocator.check_pool_live_allocations(device, pool_id, set())  # noqa: set_linter
+                for pool_id in pool_ids[1:]
+            )
+        ):
+            return
 
     # at this point we are past the fast-path. we have seen rare cases where a dead tensor is dead,
     # but hasn't been gc'd yet, and gives false positive for allocated_not_in_live_storages
