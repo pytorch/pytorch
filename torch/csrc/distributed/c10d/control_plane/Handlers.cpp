@@ -3,7 +3,6 @@
 #include <c10/core/Event.h>
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/FlightRecorder.hpp>
-#include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 
 #include <fmt/format.h>
 #include <chrono>
@@ -99,9 +98,7 @@ RegisterHandler frDumpFileHandler(
         return;
       }
 
-      // Preserve FlightRecorderHook's failure dump (which includes stack
-      // traces).
-      if (::c10d::flightRecorderHookDumped()) {
+      if (::c10d::detail::flightRecorderHookDumped()) {
         res.setStatus(200);
         res.setContent(
             fmt::format(
@@ -117,8 +114,7 @@ RegisterHandler frDumpFileHandler(
       // The previous future's state is the signal - once wait_for(0) reports
       // ready the worker has exited, so reassigning cannot block on a join;
       // otherwise a dump is still running and we coalesce into it.
-      // Intentionally leaked: detached health-check futures may outlive static
-      // teardown.
+      // Intentionally leaked: pending dump futures may outlive static teardown.
       static auto& dumpFutureMutex = *new std::mutex();
       static auto& dumpFutures =
           *new std::unordered_map<std::string, std::future<void>>();
@@ -136,16 +132,17 @@ RegisterHandler frDumpFileHandler(
               "text/plain");
           return;
         }
-        // std::launch::async so health checks can poll wait_for(0); dumpFutures
-        // is leaked above so static teardown does not block on it.
+        // std::launch::async so health checks can poll wait_for(0).
         dumpFuture = std::async(std::launch::async, [rank, backend]() {
-          ::c10d::dump_fr_trace_file(
+          ::c10d::detail::FrDumpOptions opts;
+          opts.skipIfHookDumped = true;
+          ::c10d::detail::dump_fr_trace_file(
               rank,
               /*includeCollectives=*/true,
               /*includeStackTraces=*/false,
               /*onlyActive=*/false,
               backend,
-              /*skipIfHookDumped=*/true);
+              opts);
         });
       }
 

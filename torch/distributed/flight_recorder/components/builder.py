@@ -36,7 +36,6 @@ from torch.distributed.flight_recorder.components.utils import (
     just_print_entries,
     match_coalesced_groups as match_coalesced_groups_p2p_only,
     match_coalesced_groups_with_non_p2p,
-    tabulate as _tabulate,
 )
 
 
@@ -49,6 +48,16 @@ __all__ = [
 
 # Set up logging
 logger: FlightRecorderLogger = FlightRecorderLogger()
+
+
+try:
+    from tabulate import tabulate as _tabulate
+except ModuleNotFoundError:
+    logger.warning("tabulate is not installed. Proceeding without it.")
+
+    # Define a no-op tabulate function
+    def _tabulate(data: Any, headers: Any = None) -> Any:  # type: ignore[misc]
+        return data
 
 
 """
@@ -286,8 +295,7 @@ def build_collectives(
                     missing_dump_counts=missing_dump_counts,
                 )
 
-            # After an earlier mismatch in the PG a matching batch gets no
-            # collective; its NCCL calls must not point at an unrelated one.
+            # Skip collective_id after an earlier PG mismatch.
             collective_id = None
             if match and mismatch[pg_name] == 0:
                 # We treat coalesced collectives as a single collective.
@@ -313,7 +321,6 @@ def build_collectives(
                     )
                 )
                 # This extra cleanup is needed because we need to pop all collectives within a coalesced collective.
-                # The first entry was already removed above; pop the rest in reverse index order.
                 for i in idx_map:
                     for entry_idx, _ in reversed(all_coalesced_entries[i][1:]):
                         all_entries[i].pop(entry_idx - 1)
@@ -377,7 +384,8 @@ def build_collectives(
                 )
                 if missing_ranks:
                     collective = collective._replace(
-                        pass_check=False, missing_ranks=missing_ranks
+                        pass_check=False,
+                        missing_ranks=expected_ranks - match_record.candidate_ranks,
                     )
                 collectives.append(collective)
                 nccl_calls.extend(

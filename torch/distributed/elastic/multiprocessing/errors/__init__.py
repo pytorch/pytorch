@@ -53,7 +53,6 @@ import json
 import os
 import signal
 import socket
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -329,17 +328,6 @@ class ChildFailedError(Exception):
         return fmt, width
 
 
-def _dump_flight_recorder(e: Exception) -> None:
-    # Best-effort Flight Recorder dump + peer signal; never masks `e`.
-    c10d = sys.modules.get("torch.distributed.distributed_c10d")
-    if c10d is None:
-        return
-    try:
-        c10d._flight_recorder_on_fatal_error(e)
-    except Exception:
-        logger.warning("flight recorder dump on error failed", exc_info=True)
-
-
 def record(
     fn: Callable[_P, _R], error_handler: ErrorHandler | None = None
 ) -> Callable[_P, _R | None]:
@@ -416,10 +404,7 @@ def record(
                     )
                 raise
             except Exception as e:
-                try:
-                    error_handler.record_exception(e)
-                finally:
-                    _dump_flight_recorder(e)
+                error_handler.record_exception(e)
                 raise
             # Reached only when f() returned without raising. Kept outside the
             # try so a subclass record_success() that raises is NOT caught by the

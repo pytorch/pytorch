@@ -486,7 +486,12 @@ class TestAsyncCheckpointProcessEnv(TestCase):
         parent_conn = Mock()
         sentinel = RuntimeError("stop after env setup")
         with (
-            patch.dict(os.environ, {}, clear=False),
+            patch.dict(
+                os.environ,
+                {"TORCH_FR_DUMP_ON_TIMEOUT": "1", "TORCH_FR_BUFFER_SIZE": "2000"},
+                clear=False,
+            ),
+            patch("faulthandler.enable"),
             patch.object(dist, "init_process_group", side_effect=sentinel),
             patch("torch.distributed.checkpoint._async_process_executor._init_logger"),
         ):

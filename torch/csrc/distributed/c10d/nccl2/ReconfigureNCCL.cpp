@@ -30,7 +30,6 @@
 #include <c10/util/irange.h>
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
-#include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLBootstrap.hpp>
 
@@ -561,8 +560,6 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // The old comm is aborted, so its kernels no longer use the queued inputs.
   finalizeOnError.release();
   workq_.finalize();
-  // Dump on the next failure; before the watchdog restarts.
-  ::c10d::FlightRecorderHook::rearm(*this);
   initNcclResources();
   init_state_ = InitializationState::INITIALIZED;
   TORCH_CHECK(

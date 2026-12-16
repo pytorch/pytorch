@@ -5536,26 +5536,14 @@ fabricating 0..size-1, which would collide the dump files of a subgroup.)")
           py::call_guard<py::gil_scoped_release>(),
           R"(
 Allow this process to dump and broadcast the dump signal again after a
-failure it survived. Backends that reconfigure (nccl2) call it themselves;
-dump signals sent before the call are ignored. Only the given backend's abort
-hooks are rearmed: a backend that failed earlier and was not rearmed since
-keeps reporting the failure already handled. The next dump overwrites the
-previous trace file.)")
-      .def(
-          "_on_fatal_error",
-          &::c10d::FlightRecorderHook::onFatalError,
-          py::arg("reason"),
-          py::arg("expected_ranks") = 0,
-          py::call_guard<py::gil_scoped_release>(),
-          R"(
-Dump this group's trace and signal the other ranks to dump theirs, as on a
-collective failure, then wait until at least ``max(group.size(), expected_ranks)``
-ranks have acknowledged (or until TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC after this
-process's signal). For an error the process is about to exit with; called by
-torch.distributed.elastic's @record. Returns False if the hook cannot dump
-(dump on timeout off, or no recorder).)");
-  // Holds interpreter shutdown for a dump in progress (e.g. on SIGTERM),
-  // which may still need the GIL for stack traces.
+failure it survived. Reconfigured process groups call it automatically;
+dump signals sent before the call are ignored. Process-wide dumping and
+signaling are rearmed; only the given backend's repeated-failure suppression is
+cleared, so another backend that failed earlier and was not rearmed since keeps
+having its repeated abort ticks ignored. The next dump overwrites the previous
+trace file.)");
+  // Holds interpreter shutdown for a dump in progress, which may still need
+  // the GIL for stack traces.
   py::module_::import("atexit").attr("register")(py::cpp_function(
       []() { ::c10d::FlightRecorderHook::atInterpreterExit(); },
       py::call_guard<py::gil_scoped_release>()));

@@ -12,7 +12,6 @@ import operator
 import os
 import pickle
 import sys
-import threading
 import time
 import types
 import warnings
@@ -1333,7 +1332,6 @@ class _World:
 
 _world = _World()
 """Holds the singleton instance of ``_World`` used by c10. Experimental extension point to override it"""
-_pg_flight_recorder_hooks_lock = threading.Lock()
 
 
 class _WorldMeta(type):
@@ -2724,34 +2722,14 @@ def _maybe_attach_flight_recorder(
     # callbacks capture only a weak_ptr, so the hook detaches the moment the
     # handle returned by attach() is dropped. Park it with the rest of the
     # group's state, which destroy_process_group tears down.
-    hook = FlightRecorderHook.attach(pg, global_ranks)
-    with _pg_flight_recorder_hooks_lock:
-        _world.pg_flight_recorder_hooks[pg] = hook
-
-
-def _flight_recorder_on_fatal_error(exc: BaseException) -> None:
-    # Dump and signal peers before exit; prefer accelerator PGs, then default_pg.
-    with _pg_flight_recorder_hooks_lock:
-        snapshot = list(_world.pg_flight_recorder_hooks.items())
-    hooks = sorted(
-        snapshot,
-        key=lambda item: (
-            not any(d.type != "cpu" for d in item[0]._device_types),
-            item[0] is not _world.default_pg,
-        ),
-    )
-    world_size = _world.default_pg.size() if _world.default_pg is not None else 0
-    for _, hook in hooks:
-        if hook._on_fatal_error(f"fatal {type(exc).__name__}", world_size):
-            return
+    _world.pg_flight_recorder_hooks[pg] = FlightRecorderHook.attach(pg, global_ranks)
 
 
 def _remove_flight_recorder_hook(pg: ProcessGroup) -> None:
     # remove() rather than drop the handle: the hook may hold Works, and once
     # dropped it can be destroyed by a running result callback, on the
     # backend's watchdog.
-    with _pg_flight_recorder_hooks_lock:
-        hook = _world.pg_flight_recorder_hooks.pop(pg, None)
+    hook = _world.pg_flight_recorder_hooks.pop(pg, None)
     if hook is not None:
         hook.remove()
 
@@ -3084,9 +3062,7 @@ def destroy_process_group(
         _world.pg_to_tag.clear()
         _world.tags_to_pg.clear()
         _world.pg_coalesce_state.clear()
-        with _pg_flight_recorder_hooks_lock:
-            hooked_pgs = list(_world.pg_flight_recorder_hooks)
-        for hooked_pg in hooked_pgs:
+        for hooked_pg in list(_world.pg_flight_recorder_hooks):
             _remove_flight_recorder_hook(hooked_pg)
         _unregister_all_process_groups()
 
@@ -3196,9 +3172,7 @@ def _abort_process_group(
         _world.pg_to_tag.clear()
         _world.tags_to_pg.clear()
         _world.pg_coalesce_state.clear()
-        with _pg_flight_recorder_hooks_lock:
-            hooked_pgs = list(_world.pg_flight_recorder_hooks)
-        for hooked_pg in hooked_pgs:
+        for hooked_pg in list(_world.pg_flight_recorder_hooks):
             _remove_flight_recorder_hook(hooked_pg)
         _unregister_all_process_groups()
 
