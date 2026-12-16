@@ -1,5 +1,7 @@
 # Owner(s): ["module: dynamo"]
+import collections
 import operator
+import types
 import unittest
 import weakref
 from functools import cache
@@ -21,6 +23,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.logging_utils import kwargs_to_settings, log_settings
+from torch.utils._ordered_set import OrderedSet
 
 
 device_type = (
@@ -322,6 +325,375 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
             for line in ["len(x) == 2", "len(x) == 3"]:
                 self.assertIn(line, filter_reasons())
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_helper_forwarded_recompile_hint(self):
+        reasons = []
+
+        def fn(xs):
+            return torch.stack(xs)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        compiled([torch.randn(3), torch.randn(3)])
+        compiled([torch.randn(3)])
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("Dynamo unrolled", reasons[0])
+        self.assertIn("captured its positional layout", reasons[0])
+        self.assertIn("Changing the length forces a recompile", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_list_tensor_index_recompile_hint(self):
+        reasons = []
+
+        def fn(x, idx):
+            return x[idx]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.arange(12).reshape(4, 3)
+        compiled(x, [0, 2])
+        compiled(x, [0, 1, 2])
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("For list/tuple tensor indexing", reasons[0])
+        self.assertIn("part of the result shape", reasons[0])
+        self.assertIn("positional layout", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_list_partial_use_recompile_hint(self):
+        reasons = []
+
+        def fn(x, items):
+            return x + items[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = [1, 2]
+        compiled(x, items)
+        items.append(99)
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("full-layout guard may be overconservative", reasons[0])
+        self.assertIn("positional layout", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_alias_recompile_hint(self):
+        reasons = []
+
+        def fn(x, y):
+            return x + y
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, x)
+        compiled(x, torch.randn(3))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("used one tracked value for both", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_mapping_proxy_type_recompile_hint(self):
+        reasons = []
+
+        def fn(x, m):
+            return x + m["a"]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, types.MappingProxyType({"a": 2}))
+        compiled(x, {"a": 2})
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("Dynamo traced", reasons[0])
+        self.assertIn("`mappingproxy`", reasons[0])
+        self.assertNotIn("keys", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_mapping_proxy_keys_recompile_hint(self):
+        reasons = []
+
+        def fn(x, m):
+            return x + m["a"]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        mapping = {"a": 2, "b": 3}
+        proxy = types.MappingProxyType(mapping)
+        compiled(x, proxy)
+        mapping["c"] = 4
+        compiled(x, proxy)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("full-key guard may be overconservative", reasons[0])
+        self.assertIn("please open a PyTorch issue", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_dict_subclass_unrelated_attribute_recompile_hint(self):
+        reasons = []
+        exported_guards = []
+
+        class MyDict(dict):
+            def __init__(self, *args, foo=1, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.foo = foo
+
+        def fn(x, d):
+            return x + d.foo
+
+        compiled = torch._dynamo.optimize(
+            "eager",
+            guard_fail_fn=lambda failure: reasons.append(failure.reason),
+            guard_export_fn=lambda guards: exported_guards.extend(guards),
+        )(fn)
+        x = torch.randn(3)
+        d = MyDict({"a": 1, "b": 2}, foo=3)
+        compiled(x, d)
+        d["unused"] = 99
+        compiled(x, d)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("len(d) != 2", reasons[0])
+        matching_hints = [
+            guard.recompile_hint
+            for guard in exported_guards
+            if guard.recompile_hint is not None
+            and "full mapping layout" in guard.recompile_hint
+            and "unrelated attributes" in guard.recompile_hint
+        ]
+        self.assertEqual(len(matching_hints), 1)
+        self.assertIn("with its key set", matching_hints[0])
+        self.assertNotIn("with 2 keys", matching_hints[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_namedtuple_type_recompile_hint(self):
+        reasons = []
+        first = collections.namedtuple("A", ["x", "y"])
+        second = collections.namedtuple("A", ["y", "x"])
+
+        def fn(x, t):
+            return x + t.x
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        tensor = torch.randn(3)
+        compiled(tensor, first(1, 2))
+        compiled(tensor, second(2, 1))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("exact namedtuple type/layout", reasons[0])
+        self.assertIn("type/layout. Passing a different", reasons[0])
+        self.assertIn("different namedtuple class", reasons[0])
+        self.assertNotIn("with 2 fields", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_namedtuple_length_recompile_hint(self):
+        reasons = []
+        named = collections.namedtuple("A", ["x", "y"])
+
+        def fn(x, t):
+            return x + t[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        tensor = torch.randn(3)
+        compiled(tensor, named(1, 2))
+        compiled(tensor, (1, 2, 3))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("exact namedtuple type/layout", reasons[0])
+        self.assertIn("type/layout. Passing a different", reasons[0])
+        self.assertIn("different-length sequence", reasons[0])
+        self.assertNotIn("with 2 fields", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_tuple_length_recompile_hint(self):
+        reasons = []
+
+        def fn(t):
+            return t[0] + t[1]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        compiled((torch.randn(3), torch.randn(3)))
+        compiled((torch.randn(3), torch.randn(3), torch.randn(3)))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("Dynamo unrolled", reasons[0])
+        self.assertIn("positional layout", reasons[0])
+        self.assertIn("full-layout guard may be overconservative", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_user_defined_tuple_layout_recompile_hint(self):
+        reasons = []
+
+        class MyTuple(tuple):
+            __slots__ = ()
+
+        def fn(x, items):
+            return x + items[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, MyTuple((1, 2)))
+        compiled(x, MyTuple((1, 2, 99)))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("positional layout", reasons[0])
+        self.assertIn("full-layout guard may be overconservative", reasons[0])
+        self.assertNotIn("2-item layout", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_user_defined_list_layout_recompile_hint(self):
+        reasons = []
+
+        class MyList(list):
+            pass
+
+        def fn(x, items):
+            return x + items[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = MyList([1, 2])
+        compiled(x, items)
+        items.append(99)
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("positional layout", reasons[0])
+        self.assertIn("full-layout guard may be overconservative", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_user_defined_deque_layout_recompile_hint(self):
+        reasons = []
+
+        class MyDeque(collections.deque):
+            pass
+
+        def fn(x, items):
+            return x + items[0]
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = MyDeque([1, 2])
+        compiled(x, items)
+        items.append(99)
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("positional layout", reasons[0])
+        self.assertIn("uses only part of the deque", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_user_defined_set_layout_recompile_hint(self):
+        reasons = []
+
+        class MySet(set):
+            pass
+
+        def fn(x, items):
+            return x + (1 in items)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = MySet([1, 2])
+        compiled(x, items)
+        items.add(99)
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("as a set", reasons[0])
+        self.assertIn("uses only part of the set", reasons[0])
+
+    @parametrize("set_type", [set, OrderedSet])
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_exact_set_non_literal_layout_recompile_hint(self, set_type):
+        reasons = []
+
+        class Marker:
+            pass
+
+        marker = Marker()
+
+        def fn(x, items):
+            return x + int(marker in items)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        items = set_type((marker, Marker()))
+        compiled(x, items)
+        items.add(Marker())
+        compiled(x, items)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("with its item layout", reasons[0])
+        self.assertIn("different number of items", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_special_frozenset_layout_recompile_hint(self):
+        reasons = []
+
+        def fn(x, ops):
+            if torch.add in ops:
+                return x + 1
+            return x + 2
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, frozenset([torch.add]))
+        compiled(x, frozenset([torch.mul]))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("exact contents of the frozenset", reasons[0])
+        self.assertIn("different frozenset", reasons[0])
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_slice_range_type_recompile_hint(self):
+        reasons = []
+
+        def fn(x, value):
+            return x + value.start + value.stop + value.step
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, range(0, 3, 1))
+        compiled(x, slice(0, 3, 1))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("Dynamo traced", reasons[0])
+        self.assertIn("as a 'range'", reasons[0])
+        self.assertIn("Replacing it with a different type", reasons[0])
+        self.assertNotIn("bounds", reasons[0])
 
     @parametrize(
         "first, next_calls, second, remaining, expected_items",
