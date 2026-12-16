@@ -22487,6 +22487,15 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
             # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
                          "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
+            # test_fn_grad_nn_functional_grid_sample_xpu_float64 under inductor:
+            # https://github.com/intel/torch-xpu-ops/issues/6705
+            DecorateInfo(unittest.expectedFailure, "TestBwdGradients", "test_fn_grad",
+                         device_type="xpu", dtypes=(torch.float64,), active_if=TEST_WITH_TORCHINDUCTOR),
+            # test_fn_gradgrad_nn_functional_grid_sample_xpu_float64 under inductor; skip, not
+            # xfail: it can segfault the process when run after test_fn_grad
+            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6706"),
+                         "TestBwdGradients", "test_fn_gradgrad", dtypes=(torch.float64,),
+                         device_type="xpu", active_if=TEST_WITH_TORCHINDUCTOR),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
