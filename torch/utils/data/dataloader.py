@@ -1453,9 +1453,20 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
             if success:
                 return data
             else:
-                raise RuntimeError(
-                    f"DataLoader timed out after {self._timeout} seconds"
+                msg = f"DataLoader timed out after {self._timeout} seconds"
+                pending_workers = sorted(
+                    {
+                        info[0]
+                        for info in self._task_info.values()
+                        if len(info) == 1 and self._workers_status[info[0]]
+                    }
                 )
+                if pending_workers:
+                    msg += " waiting for " + ", ".join(
+                        f"worker {i} (pid {self._workers[i].pid})"
+                        for i in pending_workers
+                    )
+                raise RuntimeError(msg)
         elif self._pin_memory:
             while self._pin_memory_thread.is_alive():
                 success, data = self._try_get_data()

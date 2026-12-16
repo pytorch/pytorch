@@ -1568,6 +1568,18 @@ except RuntimeError as e:
             finally:
                 p.terminate()
 
+    def test_timeout_reports_pending_worker(self):
+        # With a single sample, only worker 0 gets a task.
+        loader = self._get_data_loader(SleepDataset(1, 3), num_workers=2, timeout=1)
+        it = iter(loader)
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, rf"waiting for worker 0 \(pid {it._workers[0].pid}\)$"
+            ):
+                next(it)
+        finally:
+            it._shutdown_workers()
+
     @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
     def test_timeout_with_stuck_worker_ignoring_sigterm(self):
         p = ErrorTrackingProcess(
