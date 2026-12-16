@@ -824,6 +824,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   // Record start event before NCCL operation
   work->recordStart("send", tensor);
 
+  // A group even for a single call: see GroupGuard.
   auto group = ncclGroup(timeout);
   NCCL_CHECK_NONBLOCKING(
       nccl_api_,
@@ -867,6 +868,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
   // Record start event before NCCL operation
   work->recordStart("recv", tensor);
 
+  // A group even for a single call: see GroupGuard.
   auto group = ncclGroup(timeout);
   NCCL_CHECK_NONBLOCKING(
       nccl_api_,
