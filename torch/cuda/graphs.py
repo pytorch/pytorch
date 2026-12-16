@@ -144,6 +144,78 @@ _dma_buf_supported_cache: dict[int, bool] = {}
 # TODO: remove once the minimum supported cuda-bindings version is >= 13.4.3.
 _driver_raw_fns_lock = threading.Lock()
 _raw_driver_attr_fns: tuple[Any, Any] | None = None
+_raw_graph_batch_fns: tuple[Any, Any] | None = None
+_CU_GRAPH_NODE_TYPE_MEMCPY_BATCH = 14
+
+
+class _CUmemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CUmemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _CUmemLocation),
+        ("dstLocHint", _CUmemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+class _CUDA_MEMCPY_BATCH_NODE_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("count", ctypes.c_size_t),
+        ("dsts", ctypes.POINTER(ctypes.c_uint64)),
+        ("srcs", ctypes.POINTER(ctypes.c_uint64)),
+        ("sizes", ctypes.POINTER(ctypes.c_size_t)),
+        ("attrs", ctypes.POINTER(_CUmemcpyAttributes)),
+        ("attrsIdxs", ctypes.POINTER(ctypes.c_size_t)),
+        ("numAttrs", ctypes.c_size_t),
+        ("ctx", ctypes.c_void_p),
+    ]
+
+
+class _CUgraphNodeParamsUnion(ctypes.Union):
+    _fields_ = [
+        ("memcpyBatch", _CUDA_MEMCPY_BATCH_NODE_PARAMS),
+        ("asBytes", ctypes.c_char * 232),
+    ]
+
+
+class _CUgraphNodeParams(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("reserved0", ctypes.c_int * 3),
+        ("u", _CUgraphNodeParamsUnion),
+        ("reserved2", ctypes.c_longlong),
+    ]
+
+
+def _get_raw_graph_batch_fns() -> tuple[Any, Any]:
+    """Return cached raw (cuGraphNodeGetParams, cuGraphNodeSetParams) ctypes
+    callables so ``CU_GRAPH_NODE_TYPE_MEMCPY_BATCH`` (14) nodes work on both
+    ``cuda-bindings <= 13.4.x`` and ``13.5+``."""
+    global _raw_graph_batch_fns
+    fns = _raw_graph_batch_fns
+    if fns is not None:
+        return fns
+    with _driver_raw_fns_lock:
+        if _raw_graph_batch_fns is None:
+            drv: Any = _cuda_driver
+            flags = drv.CUdriverProcAddress_flags.CU_GET_PROC_ADDRESS_DEFAULT
+            cu_ok = drv.CUresult.CUDA_SUCCESS
+            sig = ctypes.CFUNCTYPE(
+                ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_CUgraphNodeParams)
+            )
+            err_g, fn_g, _ = drv.cuGetProcAddress(b"cuGraphNodeGetParams", 13020, flags)
+            get_fn: Any = sig(int(fn_g)) if err_g == cu_ok and fn_g else False
+            err_s, fn_s, _ = drv.cuGetProcAddress(b"cuGraphNodeSetParams", 13050, flags)
+            if err_s != cu_ok or not fn_s:
+                err_s, fn_s, _ = drv.cuGetProcAddress(
+                    b"cuGraphNodeSetParams", 13020, flags
+                )
+            set_fn: Any = sig(int(fn_s)) if err_s == cu_ok and fn_s else False
+            _raw_graph_batch_fns = (get_fn, set_fn)
+        return _raw_graph_batch_fns
 
 
 def _get_graph_fill_kernel(device: int) -> int:
@@ -208,6 +280,82 @@ def _query_ptr_attr(raw_ptr_fn: Any, attr: Any, ptr: int, ctype: Any) -> int | N
     return int(out.value or 0)
 
 
+_KernelSpec = tuple[int, int, int, list[ctypes._SimpleCData]]
+
+
+def _replace_node_with_kernels(
+    raw: Any,
+    node: Any,
+    kernel_specs: list[_KernelSpec],
+    carry_annotations: bool,
+    *,
+    keep_old: bool = False,
+) -> list[Any]:
+    """Add one or more parallel 1-D kernel nodes to ``raw`` inheriting ``node``'s
+    incoming and outgoing dependencies, edge data, and ``mark_kernels`` annotations.
+
+    When ``keep_old`` is False, ``node`` is destroyed after the new nodes are wired.
+    When ``keep_old`` is True (e.g. a mixed ``MEMCPY_BATCH`` node shrunk in place),
+    ``node`` is kept and annotations are copied rather than moved.
+    """
+    from torch.cuda._graph_annotations import transfer_node_annotations
+
+    drv: Any = _cuda_driver
+    rt: Any = _cuda_runtime
+    _, _, nd = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+    deps, dep_edges, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, nd))
+    _, _, no = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+    outs, out_edges, _ = _check_cuda_bindings(
+        drv.cuGraphNodeGetDependentNodes(node, no)
+    )
+    old_tools_id = (
+        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
+        if carry_annotations
+        else None
+    )
+
+    added: list[Any] = []
+    try:
+        for func, grid_x, block_x, arg_bufs in kernel_specs:
+            arg_ptrs = (ctypes.c_void_p * len(arg_bufs))(
+                *[ctypes.addressof(b) for b in arg_bufs]
+            )
+            params = drv.CUgraphNodeParams()
+            params.type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+            k = params.kernel
+            k.func = drv.CUfunction(func)
+            k.gridDimX, k.gridDimY, k.gridDimZ = grid_x, 1, 1
+            k.blockDimX, k.blockDimY, k.blockDimZ = block_x, 1, 1
+            k.sharedMemBytes = 0
+            k.kernelParams = ctypes.addressof(arg_ptrs)
+            k.extra = 0
+            kernel_node = _check_cuda_bindings(
+                drv.cuGraphAddNode(
+                    raw, deps, dep_edges if deps else None, len(deps), params
+                )
+            )
+            added.append(kernel_node)
+            if no:
+                _check_cuda_bindings(
+                    drv.cuGraphAddDependencies(
+                        raw, [kernel_node] * no, outs, out_edges, no
+                    )
+                )
+        if not keep_old:
+            _check_cuda_bindings(drv.cuGraphDestroyNode(node))
+    except Exception:
+        for kn in added:
+            drv.cuGraphDestroyNode(kn)
+        raise
+
+    if old_tools_id is not None:
+        new_tools_ids = [
+            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kn)) for kn in added
+        ]
+        transfer_node_annotations(old_tools_id, new_tools_ids, keep_old=keep_old)
+    return added
+
+
 def _replace_node_with_kernel(
     raw: Any,
     node: Any,
@@ -219,67 +367,30 @@ def _replace_node_with_kernel(
 ) -> Any:
     """Replace ``node`` in ``raw`` with a 1-D kernel node, preserving incoming
     and outgoing dependencies, edge data, and ``mark_kernels`` annotations."""
-    from torch.cuda._graph_annotations import transfer_node_annotation
-
-    drv: Any = _cuda_driver
-    rt: Any = _cuda_runtime
-    _, _, nd = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
-    deps, dep_edges, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, nd))
-    _, _, no = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-    outs, out_edges, _ = _check_cuda_bindings(
-        drv.cuGraphNodeGetDependentNodes(node, no)
-    )
-
-    arg_ptrs = (ctypes.c_void_p * len(arg_bufs))(
-        *[ctypes.addressof(b) for b in arg_bufs]
-    )
-    params = drv.CUgraphNodeParams()
-    params.type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-    k = params.kernel
-    k.func = drv.CUfunction(func)
-    k.gridDimX, k.gridDimY, k.gridDimZ = grid_x, 1, 1
-    k.blockDimX, k.blockDimY, k.blockDimZ = block_x, 1, 1
-    k.sharedMemBytes = 0
-    k.kernelParams = ctypes.addressof(arg_ptrs)
-    k.extra = 0
-    kernel_node = _check_cuda_bindings(
-        drv.cuGraphAddNode(raw, deps, dep_edges if deps else None, len(deps), params)
-    )
-    if no:
-        _check_cuda_bindings(
-            drv.cuGraphAddDependencies(raw, [kernel_node] * no, outs, out_edges, no)
-        )
-    old_tools_id = (
-        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
-        if carry_annotations
-        else None
-    )
-    _check_cuda_bindings(drv.cuGraphDestroyNode(node))
-    if old_tools_id is not None:
-        transfer_node_annotation(
-            old_tools_id,
-            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kernel_node)),
-        )
-    return kernel_node
+    return _replace_node_with_kernels(
+        raw, node, [(func, grid_x, block_x, arg_bufs)], carry_annotations
+    )[0]
 
 
-def _get_rewritable_graph_nodes(raw: Any, target_type: Any) -> list[Any]:
-    """Return nodes of ``target_type`` in ``raw``, raising before any mutation if
-    the graph contains memory allocation/free nodes (which forbid node destruction)."""
+def _get_rewritable_graph_nodes(raw: Any, target_types: Any) -> list[tuple[Any, Any]]:
+    """Return ``(node, node_type)`` pairs matching ``target_types`` in ``raw``,
+    raising before any mutation if the graph contains memory allocation/free
+    nodes (which forbid node destruction)."""
     from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
 
     drv: Any = _cuda_driver
+    targets = target_types if isinstance(target_types, tuple) else (target_types,)
     mem_types = (
         drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_ALLOC,
         drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEM_FREE,
     )
-    matches = []
+    matches: list[tuple[Any, Any]] = []
     has_mem_node = False
     for node in _get_graph_nodes(raw):
         # Driver node-type query: the runtime one fails on batch-mem-op nodes.
         ntype = _get_node_type(node)
-        if ntype == target_type:
-            matches.append(node)
+        if ntype in targets:
+            matches.append((node, ntype))
         elif ntype in mem_types:
             has_mem_node = True
     if matches and has_mem_node:
@@ -303,7 +414,7 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
         _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
     )
     rewritten = 0
-    for node in _get_rewritable_graph_nodes(
+    for node, _ in _get_rewritable_graph_nodes(
         raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
     ):
         p = _check_cuda_bindings(rt.cudaGraphMemsetNodeGetParams(node))
@@ -525,9 +636,275 @@ def _ensure_dma_buf_supported(device: int) -> None:
     _dma_buf_supported_cache[device] = True
 
 
+def _prepare_d2d_copy_kernel(
+    dst: int,
+    src: int,
+    nbytes: int,
+    raw_ptr_fn: Any,
+    page_size: int,
+    seg_cache: dict[tuple[int, int], bool],
+) -> _KernelSpec | None:
+    """Validate that ``(dst, src, nbytes)`` is an eligible non-overlapping
+    intra-device local GPU copy and return ``(func, grid_x, block_x, arg_bufs)``
+    or ``None`` if ineligible."""
+    if nbytes == 0 or src == 0 or dst == 0:
+        return None
+    # Leave overlapping ranges (including src == dst) on the original node.
+    if src < dst + nbytes and dst < src + nbytes:
+        return None
+
+    drv: Any = _cuda_driver
+    pa = drv.CUpointer_attribute
+    dev_mem = int(drv.CUmemorytype.CU_MEMORYTYPE_DEVICE)
+    if (
+        _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, dst, ctypes.c_uint
+        )
+        != dev_mem
+        or _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, src, ctypes.c_uint
+        )
+        != dev_mem
+    ):
+        return None
+    device = _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, dst, ctypes.c_int
+    )
+    if device is None:
+        return None
+    if (
+        _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, src, ctypes.c_int
+        )
+        != device
+    ):
+        return None
+
+    with torch.cuda.device(device):
+        if not _is_local_gpu_range(dst, nbytes, device, page_size, seg_cache):
+            return None
+        if not _is_local_gpu_range(src, nbytes, device, page_size, seg_cache):
+            return None
+
+    (
+        small_1b_func,
+        small_4b_func,
+        small_16b_func,
+        aligned_func,
+        misaligned_func,
+    ) = _get_graph_memcpy_kernels(device)
+    block_x = torch._C._cuda_graph_memcpy_block_size
+    bulk_shift = torch._C._cuda_graph_memcpy_bulk_shift
+    bulk_mask = (1 << bulk_shift) - 1
+    edge_bytes = block_x * 16
+    arg_bufs: list[ctypes._SimpleCData]
+    if nbytes <= (2 << 20):
+        if nbytes >= (256 << 10) and ((dst - src) & 15) == 0:
+            vs, func = 4, small_16b_func
+        elif ((dst - src) & 3) == 0:
+            vs, func = 2, small_4b_func
+        else:
+            vs, func = 0, small_1b_func
+        block_bytes = block_x << vs
+        grid_x = (nbytes + block_bytes - 1) // block_bytes
+        arg_bufs = [
+            ctypes.c_uint64(dst),
+            ctypes.c_uint64(src),
+            ctypes.c_uint64(nbytes),
+        ]
+    elif ((dst - src) & 15) == 0:
+        prefix = (32 - (dst & 31)) & 31
+        body = nbytes - prefix
+        full_blocks = body >> bulk_shift
+        tail = body - (full_blocks << bulk_shift)
+        edge_blocks = (
+            max(1, (tail + edge_bytes - 1) // edge_bytes) if (prefix or tail) else 0
+        )
+        grid_x, func = full_blocks + edge_blocks, aligned_func
+        arg_bufs = [
+            ctypes.c_uint64(dst),
+            ctypes.c_uint64(src),
+            ctypes.c_uint64(nbytes),
+            ctypes.c_uint64(full_blocks),
+            ctypes.c_uint32(edge_blocks),
+        ]
+    else:
+        prefix = (16 - (dst & 15)) & 15
+        body = nbytes - prefix
+        full_blocks = body >> bulk_shift
+        if (body & bulk_mask) < 16 and full_blocks > 0:
+            full_blocks -= 1
+        tail = body - (full_blocks << bulk_shift)
+        edge_blocks = max(1, (tail + edge_bytes - 1) // edge_bytes)
+        grid_x, func = full_blocks + edge_blocks, misaligned_func
+        arg_bufs = [
+            ctypes.c_uint64(dst),
+            ctypes.c_uint64(src),
+            ctypes.c_uint64(nbytes),
+            ctypes.c_uint64(full_blocks),
+            ctypes.c_uint32(edge_blocks),
+        ]
+
+    if grid_x > 0x7FFFFFFF:
+        return None
+    return func, grid_x, block_x, arg_bufs
+
+
+def _rewrite_d2d_memcpy_batch_node(
+    raw: Any,
+    node: Any,
+    raw_ptr_fn: Any,
+    get_params_fn: Any,
+    set_params_fn: Any,
+    page_size: int,
+    seg_cache: dict[tuple[int, int], bool],
+    carry_annotations: bool,
+) -> int:
+    """Rewrite eligible ``flags == 0`` local D2D entries of a ``MEMCPY_BATCH``
+    node (from ``cudaMemcpyWithAttributesAsync`` / ``cudaMemcpyBatchAsync``)
+    into parallel single-kernel copy nodes.
+
+    If every active entry is rewritten, the batch node is destroyed; if some
+    entries remain ineligible (e.g. ``PreferOverlapWithCompute`` or remote/host
+    copies), the batch node is shrunk in place via ``cuGraphNodeSetParams`` to
+    hold only those remaining entries.
+    """
+    node_params = _CUgraphNodeParams()
+    if get_params_fn(int(node), ctypes.byref(node_params)) != 0:
+        return 0
+    if node_params.type != _CU_GRAPH_NODE_TYPE_MEMCPY_BATCH:
+        return 0
+    mb = node_params.u.memcpyBatch
+    count, num_attrs = int(mb.count), int(mb.numAttrs)
+    if (
+        count == 0
+        or num_attrs == 0
+        or not mb.dsts
+        or not mb.srcs
+        or not mb.sizes
+        or not mb.attrs
+        or not mb.attrsIdxs
+    ):
+        return 0
+
+    # Copy all driver-owned parameter arrays into Python before any mutation.
+    attr_idxs = [int(mb.attrsIdxs[k]) for k in range(num_attrs)]
+    if (
+        attr_idxs[0] != 0
+        or any(attr_idxs[k] >= attr_idxs[k + 1] for k in range(num_attrs - 1))
+        or attr_idxs[-1] >= count
+    ):
+        return 0
+    attr_tuples = [
+        (
+            int(mb.attrs[k].srcAccessOrder),
+            int(mb.attrs[k].srcLocHint.type),
+            int(mb.attrs[k].srcLocHint.id),
+            int(mb.attrs[k].dstLocHint.type),
+            int(mb.attrs[k].dstLocHint.id),
+            int(mb.attrs[k].flags),
+        )
+        for k in range(num_attrs)
+    ]
+    ctx_val = mb.ctx
+
+    rewritable: list[_KernelSpec] = []
+    kept: list[tuple[int, int, int, tuple[int, int, int, int, int, int]]] = []
+    attr_k = 0
+    for i in range(count):
+        if attr_k + 1 < num_attrs and i == attr_idxs[attr_k + 1]:
+            attr_k += 1
+        sz = int(mb.sizes[i])
+        if sz == 0:
+            continue
+        dst, src = int(mb.dsts[i]), int(mb.srcs[i])
+        attr = attr_tuples[attr_k]
+        if attr[5] == 0:
+            spec = _prepare_d2d_copy_kernel(
+                dst, src, sz, raw_ptr_fn, page_size, seg_cache
+            )
+            if spec is not None:
+                rewritable.append(spec)
+                continue
+        kept.append((dst, src, sz, attr))
+
+    if not rewritable:
+        return 0
+
+    if not kept:
+        _replace_node_with_kernels(
+            raw, node, rewritable, carry_annotations, keep_old=False
+        )
+        return len(rewritable)
+
+    if not set_params_fn:
+        return 0
+
+    # Mixed batch: add replacement kernels first (without transferring
+    # annotations yet), shrink the batch node in place, and roll back the added
+    # kernels if cuGraphNodeSetParams fails.
+    from torch.cuda._graph_annotations import transfer_node_annotations
+
+    drv: Any = _cuda_driver
+    rt: Any = _cuda_runtime
+    old_tools_id = (
+        _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
+        if carry_annotations
+        else None
+    )
+    added = _replace_node_with_kernels(
+        raw, node, rewritable, carry_annotations=False, keep_old=True
+    )
+    kept_n = len(kept)
+    dst_arr = (ctypes.c_uint64 * kept_n)(*(e[0] for e in kept))
+    src_arr = (ctypes.c_uint64 * kept_n)(*(e[1] for e in kept))
+    sz_arr = (ctypes.c_size_t * kept_n)(*(e[2] for e in kept))
+    packed_attrs: list[_CUmemcpyAttributes] = []
+    packed_idxs: list[int] = []
+    prev_attr: tuple[int, int, int, int, int, int] | None = None
+    for idx, (_, _, _, attr) in enumerate(kept):
+        if attr != prev_attr:
+            a = _CUmemcpyAttributes()
+            a.srcAccessOrder = attr[0]
+            a.srcLocHint.type, a.srcLocHint.id = attr[1], attr[2]
+            a.dstLocHint.type, a.dstLocHint.id = attr[3], attr[4]
+            a.flags = attr[5]
+            packed_attrs.append(a)
+            packed_idxs.append(idx)
+            prev_attr = attr
+    attr_arr = (_CUmemcpyAttributes * len(packed_attrs))(*packed_attrs)
+    idx_arr = (ctypes.c_size_t * len(packed_idxs))(*packed_idxs)
+    shrunk = _CUgraphNodeParams()
+    shrunk.type = _CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
+    smb = shrunk.u.memcpyBatch
+    smb.count = kept_n
+    smb.dsts = dst_arr
+    smb.srcs = src_arr
+    smb.sizes = sz_arr
+    smb.attrs = attr_arr
+    smb.attrsIdxs = idx_arr
+    smb.numAttrs = len(packed_attrs)
+    smb.ctx = ctx_val
+    rc = set_params_fn(int(node), ctypes.byref(shrunk))
+    if rc != 0:
+        for kn in added:
+            drv.cuGraphDestroyNode(kn)
+        raise RuntimeError(
+            f"cuGraphNodeSetParams(MEMCPY_BATCH) failed with CUresult {rc}"
+        )
+
+    if old_tools_id is not None:
+        new_tools_ids = [
+            _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(kn)) for kn in added
+        ]
+        transfer_node_annotations(old_tools_id, new_tools_ids, keep_old=True)
+    return len(rewritable)
+
+
 def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
-    """Replace intra-device 1-D D2D memcpy nodes in ``graph``'s captured
-    ``cudaGraph_t`` with single-kernel copy nodes; returns the count rewritten."""
+    """Replace intra-device 1-D D2D memcpy nodes (and ``flags == 0`` local D2D
+    entries of ``MEMCPY_BATCH`` nodes) in ``graph``'s captured ``cudaGraph_t``
+    with single-kernel copy nodes; returns the count of copies rewritten."""
     from torch.cuda import _graph_annotations
     from torch.cuda._graph_annotations import _is_tools_id_unavailable
 
@@ -537,17 +914,38 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
     if not raw_ptr_fn:
         return 0
     raw = graph.raw_cuda_graph()
-    ord_attr = drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
+    memcpy_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+    batch_type = getattr(
+        drv.CUgraphNodeType,
+        "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH",
+        _CU_GRAPH_NODE_TYPE_MEMCPY_BATCH,
+    )
     carry_annotations = (
         _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
     )
     page_size = os.sysconf("SC_PAGESIZE")
     seg_cache: dict[tuple[int, int], bool] = {}
+    batch_fns: tuple[Any, Any] | None = None
 
     rewritten = 0
-    for node in _get_rewritable_graph_nodes(
-        raw, drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
-    ):
+    for node, ntype in _get_rewritable_graph_nodes(raw, (memcpy_type, batch_type)):
+        if ntype == batch_type:
+            if batch_fns is None:
+                batch_fns = _get_raw_graph_batch_fns()
+            get_params_fn, set_params_fn = batch_fns
+            if get_params_fn:
+                rewritten += _rewrite_d2d_memcpy_batch_node(
+                    raw,
+                    node,
+                    raw_ptr_fn,
+                    get_params_fn,
+                    set_params_fn,
+                    page_size,
+                    seg_cache,
+                    carry_annotations,
+                )
+            continue
+
         p = _check_cuda_bindings(rt.cudaGraphMemcpyNodeGetParams(node))
         # Do not filter on p.kind: CUDA lowers copies between local device
         # pointers to two compute kernels even when recorded as H2D or D2H.
@@ -567,86 +965,17 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
             )
         ):
             continue
-        nbytes, src, dst = int(p.extent.width), int(p.srcPtr.ptr), int(p.dstPtr.ptr)
-        if nbytes == 0 or src == 0 or dst == 0:
-            continue
-        # Leave overlapping ranges (including src == dst) on the original node.
-        if src < dst + nbytes and dst < src + nbytes:
-            continue
-
-        device = _query_ptr_attr(raw_ptr_fn, ord_attr, dst, ctypes.c_int)
-        if device is None:
-            continue
-        with torch.cuda.device(device):
-            if not _is_local_gpu_range(dst, nbytes, device, page_size, seg_cache):
-                continue
-            if not _is_local_gpu_range(src, nbytes, device, page_size, seg_cache):
-                continue
-
-        (
-            small_1b_func,
-            small_4b_func,
-            small_16b_func,
-            aligned_func,
-            misaligned_func,
-        ) = _get_graph_memcpy_kernels(device)
-        block_x = torch._C._cuda_graph_memcpy_block_size
-        bulk_shift = torch._C._cuda_graph_memcpy_bulk_shift
-        bulk_mask = (1 << bulk_shift) - 1
-        edge_bytes = block_x * 16
-        arg_bufs: list[ctypes._SimpleCData]
-        if nbytes <= (2 << 20):
-            if nbytes >= (256 << 10) and ((dst - src) & 15) == 0:
-                vs, func = 4, small_16b_func
-            elif ((dst - src) & 3) == 0:
-                vs, func = 2, small_4b_func
-            else:
-                vs, func = 0, small_1b_func
-            block_bytes = block_x << vs
-            grid_x = (nbytes + block_bytes - 1) // block_bytes
-            arg_bufs = [
-                ctypes.c_uint64(dst),
-                ctypes.c_uint64(src),
-                ctypes.c_uint64(nbytes),
-            ]
-        elif ((dst - src) & 15) == 0:
-            prefix = (32 - (dst & 31)) & 31
-            body = nbytes - prefix
-            full_blocks = body >> bulk_shift
-            tail = body - (full_blocks << bulk_shift)
-            edge_blocks = (
-                max(1, (tail + edge_bytes - 1) // edge_bytes) if (prefix or tail) else 0
-            )
-            grid_x, func = full_blocks + edge_blocks, aligned_func
-            arg_bufs = [
-                ctypes.c_uint64(dst),
-                ctypes.c_uint64(src),
-                ctypes.c_uint64(nbytes),
-                ctypes.c_uint64(full_blocks),
-                ctypes.c_uint32(edge_blocks),
-            ]
-        else:
-            prefix = (16 - (dst & 15)) & 15
-            body = nbytes - prefix
-            full_blocks = body >> bulk_shift
-            if (body & bulk_mask) < 16 and full_blocks > 0:
-                full_blocks -= 1
-            tail = body - (full_blocks << bulk_shift)
-            edge_blocks = max(1, (tail + edge_bytes - 1) // edge_bytes)
-            grid_x, func = full_blocks + edge_blocks, misaligned_func
-            arg_bufs = [
-                ctypes.c_uint64(dst),
-                ctypes.c_uint64(src),
-                ctypes.c_uint64(nbytes),
-                ctypes.c_uint64(full_blocks),
-                ctypes.c_uint32(edge_blocks),
-            ]
-
-        if grid_x > 0x7FFFFFFF:
-            continue
-        _replace_node_with_kernel(
-            raw, node, func, grid_x, block_x, arg_bufs, carry_annotations
+        spec = _prepare_d2d_copy_kernel(
+            int(p.dstPtr.ptr),
+            int(p.srcPtr.ptr),
+            int(p.extent.width),
+            raw_ptr_fn,
+            page_size,
+            seg_cache,
         )
+        if spec is None:
+            continue
+        _replace_node_with_kernel(raw, node, *spec, carry_annotations)
         rewritten += 1
     return rewritten
 
@@ -656,13 +985,18 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
     memcpy nodes in the captured graph with single-kernel copy nodes, keeping their
     dependencies, edge data and ``mark_kernels`` annotations.
 
-    CUDA graph instantiation normally lowers each intra-device D2D memcpy node to two
+    CUDA graph instantiation normally lowers each intra-device D2D memcpy node (and
+    each ``flags == 0`` local D2D entry of a ``CU_GRAPH_NODE_TYPE_MEMCPY_BATCH`` node
+    from ``cudaMemcpyWithAttributesAsync`` / ``cudaMemcpyBatchAsync``) to two
     executable compute-kernel nodes (marking the second inactive when unused, which
     still adds launch overhead and breaks 1-to-1 CUPTI attribution). Replacing local
-    D2D memcpy nodes with a single copy kernel avoids the 2-node expansion while
-    leaving host transfers, peer-to-peer transfers (including cross-host MNNVL peer
-    GPU-0 imports), multicast mappings, overlapping ranges, and 2-D/3-D copies on the
-    original memcpy nodes.
+    D2D copies with a single copy kernel avoids the 2-node expansion while leaving
+    host transfers, peer-to-peer transfers (including cross-host MNNVL peer GPU-0
+    imports), multicast mappings, ``PreferOverlapWithCompute`` copies (``flags != 0``),
+    overlapping ranges, and 2-D/3-D copies on the original memcpy nodes. When a
+    ``MEMCPY_BATCH`` node mixes eligible local ``flags == 0`` entries with ineligible
+    ones, only the eligible entries are split out as parallel kernel nodes and the
+    batch node is shrunk in place to retain the rest.
 
     Nothing registers this hook by default. Register it on the graphs that should be
     rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of
@@ -671,12 +1005,12 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
         g = torch.cuda.CUDAGraph()
         g.register_capture_end_hook(torch.cuda.graphs.rewrite_d2d_memcpys())
 
-    Nodes inside child or conditional graphs are left alone. Ineligible copies (host,
-    peer-to-peer, multicast, overlapping, or 2-D/3-D) are left on the original memcpy
-    nodes; an eligible node that cannot be rewritten raises (for example, a graph
-    holding memory allocation or free nodes forbids node destruction). Annotations are
-    carried over when captured with ``enable_annotations=True``. Memcpy nodes captured
-    on a green-context stream are neither detected nor supported.
+    Nodes inside child or conditional graphs are left alone. Eligibility is determined
+    from pointer attributes (not ``cudaMemcpyKind``). Graphs containing both memcpy
+    nodes and memory allocation or free nodes raise :class:`RuntimeError` before
+    mutating the graph. Annotations are carried over when captured with
+    ``enable_annotations=True``. Memcpy nodes captured on a green-context stream are
+    neither detected nor supported.
 
     Requires Linux with DMA-BUF support (``CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED``),
     the cuda-bindings package (13.2 or newer), and a CUDA 13.2 or newer driver; raises

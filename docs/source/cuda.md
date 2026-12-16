@@ -152,8 +152,10 @@ counterpart on {class}`torch.cuda.CUDAGraph`. Live in `torch.cuda.graphs`.
 replaces small memset nodes -- what `zero_()` on a small dense tensor records -- with
 fill-kernel nodes, which can replay faster inside a graph of kernels.
 {func}`torch.cuda.graphs.rewrite_d2d_memcpys` replaces intra-device 1-D device-to-device
-memcpy nodes with single-kernel copy nodes, avoiding CUDA's 2-exec-node lowering while
-keeping host, peer-to-peer, and multicast copies on copy engines. Both are opt-in: register
+memcpy nodes (including ``flags == 0`` local copies inside ``MEMCPY_BATCH`` nodes from
+``cudaMemcpyWithAttributesAsync`` / ``cudaMemcpyBatchAsync``) with single-kernel copy
+nodes, avoiding CUDA's 2-exec-node lowering while keeping host, peer-to-peer, multicast,
+and ``PreferOverlapWithCompute`` copies on copy engines. Both are opt-in: register
 them on the graphs, or globally in the application, that were measured to benefit.
 
 ```{eval-rst}

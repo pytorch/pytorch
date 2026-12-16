@@ -5615,6 +5615,223 @@ torch.cuda.synchronize()
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
+    def test_graph_rewrite_d2d_memcpys_batch(self):
+        # CUDA 13.5+ captures cuMemcpyBatchAsync / cudaMemcpyWithAttributesAsync
+        # as CU_GRAPH_NODE_TYPE_MEMCPY_BATCH (14). Local flags==0 entries are
+        # rewritten to parallel single-kernel copy nodes; PreferOverlapWithCompute
+        # and host/P2P entries stay on the batch node (shrinking mixed batches in
+        # place).
+        hook = self._memcpy_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+        from torch.cuda._utils import _check_cuda_bindings
+
+        drv_ver = _check_cuda_bindings(drv.cuDriverGetVersion())
+        if drv_ver < 13050 or not hasattr(drv, "cuMemcpyBatchAsync"):
+            self.skipTest("MEMCPY_BATCH graph capture requires CUDA 13.5+ driver")
+
+        batch_type = getattr(drv.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", 14)
+        kern_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        overlap_flag = int(drv.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE)
+
+        def make_attr(flags=0):
+            a = drv.CUmemcpyAttributes()
+            a.srcAccessOrder = (
+                drv.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            a.flags = flags
+            return a
+
+        def batch_count(g):
+            return sum(
+                _get_node_type(nd) == batch_type
+                for nd in _get_graph_nodes(g.raw_cuda_graph())
+            )
+
+        def record_batch(stream, dst_ptrs, src_ptrs, sizes, attrs, attr_idxs):
+            _check_cuda_bindings(
+                drv.cuMemcpyBatchAsync(
+                    [drv.CUdeviceptr(p) for p in dst_ptrs],
+                    [drv.CUdeviceptr(p) for p in src_ptrs],
+                    sizes,
+                    len(sizes),
+                    attrs,
+                    attr_idxs,
+                    len(attrs),
+                    stream.cuda_stream,
+                )
+            )
+
+        # 1. Single-element batch (flags=0, same node as cudaMemcpyWithAttributesAsync).
+        s = torch.cuda.Stream()
+        guard = 64
+        s1_buf = torch.randint(0, 256, (8192,), dtype=torch.uint8, device="cuda")
+        d1_buf = torch.full((8192,), 0x5A, dtype=torch.uint8, device="cuda")
+        g1 = torch.cuda.CUDAGraph(keep_graph=True)
+        g1.register_capture_end_hook(hook)
+        with torch.cuda.graph(g1, stream=s):
+            record_batch(
+                s,
+                [d1_buf[guard : guard + 4099].data_ptr()],
+                [s1_buf[guard + 3 : guard + 3 + 4099].data_ptr()],
+                [4099],
+                [make_attr(0)],
+                [0],
+            )
+        self.assertEqual(batch_count(g1), 0)
+        self.assertEqual(len(_get_graph_nodes(g1.raw_cuda_graph())), 1)
+        d1_buf.fill_(0x5A)
+        g1.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(
+            d1_buf[guard : guard + 4099], s1_buf[guard + 3 : guard + 3 + 4099]
+        )
+        self.assertTrue((d1_buf[:guard] == 0x5A).all())
+        self.assertTrue((d1_buf[guard + 4099 :] == 0x5A).all())
+
+        # 2. Multi-element local batch (flags=0) covering small/large/misaligned +
+        # a disabled size=0 entry, with cross-stream producer -> batch -> consumer.
+        big_sz = (3 << 20) + 17
+        sb = torch.randint(0, 256, (big_sz + 128,), dtype=torch.uint8, device="cuda")
+        mid = torch.ones(256, dtype=torch.float32, device="cuda")
+        out = torch.zeros(256, dtype=torch.float32, device="cuda")
+        # 5 active copies (1B, 4B, 16B, aligned 128B, misaligned 128B) + 1 size=0
+        d_slices = [
+            torch.zeros(64, dtype=torch.uint8, device="cuda"),
+            torch.zeros(2048, dtype=torch.uint8, device="cuda"),
+            torch.zeros(512 << 10, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+        ]
+        s_slices = [
+            sb[3:20],
+            sb[4:1028],
+            sb[16 : 16 + (512 << 10)],
+            sb[0:big_sz],
+            sb[1 : 1 + big_sz],
+        ]
+        e_dst = [t.data_ptr() for t in d_slices] + [d_slices[0].data_ptr()]
+        e_src = [t.data_ptr() for t in s_slices] + [s_slices[0].data_ptr()]
+        e_sz = [t.numel() for t in s_slices] + [0]
+
+        g_multi = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_multi, stream=s_a):
+            mid.mul_(2)
+            s_b.wait_stream(s_a)
+            with torch.cuda.stream(s_b):
+                record_batch(s_b, e_dst, e_src, e_sz, [make_attr(0)], [0])
+            s_a.wait_stream(s_b)
+            out.add_(mid)
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw_m = g_multi.raw_cuda_graph()
+        before_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        bnodes = [nd for nd in before_m.values() if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(bnodes), 1)
+        deps_m, outs_m = self._graph_node_neighbours(bnodes[0])
+        self.assertTrue(deps_m and outs_m)
+
+        hook(g_multi)
+        after_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        self.assertNotIn(int(bnodes[0]), after_m)
+        added_m = [nd for h, nd in after_m.items() if h not in before_m]
+        self.assertEqual(len(added_m), 5)
+        for kn in added_m:
+            self.assertEqual(_get_node_type(kn), kern_type)
+            self.assertEqual(self._graph_node_neighbours(kn), (deps_m, outs_m))
+        for t in d_slices:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        g_multi.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        for dt, st in zip(d_slices, s_slices):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 3. PreferOverlapWithCompute batch stays untouched on CE, and
+        # rewrite_small_memsets coexists with a MEMCPY_BATCH node in the same graph.
+        z_small = torch.ones(152, device="cuda")
+        g_ov = torch.cuda.CUDAGraph(keep_graph=True)
+        g_ov.register_capture_end_hook(self._memset_rewrite_hook())
+        g_ov.register_capture_end_hook(hook)
+        with torch.cuda.graph(g_ov, stream=s):
+            z_small.zero_()
+            record_batch(
+                s,
+                [d_slices[1].data_ptr()],
+                [s_slices[1].data_ptr()],
+                [s_slices[1].numel()],
+                [make_attr(overlap_flag)],
+                [0],
+            )
+        self.assertEqual(self._memset_node_count(g_ov), 0)
+        self.assertEqual(batch_count(g_ov), 1)
+
+        # 4. Mixed batch: 2 local flags=0 entries + 1 PreferOverlapWithCompute +
+        # 1 H2D pinned-CPU entry -> 2 kernels added, batch node shrunk to 2 entries.
+        cpu_src = torch.randint(0, 256, (2048,), dtype=torch.uint8, pin_memory=True)
+        m_srcs = [
+            torch.randint(0, 256, (1024,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (2048,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (1536,), dtype=torch.uint8, device="cuda"),
+            cpu_src,
+        ]
+        m_dsts = [
+            torch.zeros(t.numel(), dtype=torch.uint8, device="cuda") for t in m_srcs
+        ]
+        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_mix, stream=s):
+            record_batch(
+                s,
+                [t.data_ptr() for t in m_dsts],
+                [t.data_ptr() for t in m_srcs],
+                [t.numel() for t in m_srcs],
+                [make_attr(0), make_attr(overlap_flag), make_attr(0)],
+                [0, 2, 3],
+            )
+        self.assertEqual(len(_get_graph_nodes(g_mix.raw_cuda_graph())), 1)
+        hook(g_mix)
+        mix_nodes = _get_graph_nodes(g_mix.raw_cuda_graph())
+        self.assertEqual(len(mix_nodes), 3)
+        self.assertEqual(sum(_get_node_type(nd) == kern_type for nd in mix_nodes), 2)
+        shrunk_bnodes = [nd for nd in mix_nodes if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(shrunk_bnodes), 1)
+        get_fn, _ = torch.cuda.graphs._get_raw_graph_batch_fns()
+        p_chk = torch.cuda.graphs._CUgraphNodeParams()
+        self.assertEqual(get_fn(int(shrunk_bnodes[0]), ctypes.byref(p_chk)), 0)
+        self.assertEqual(int(p_chk.u.memcpyBatch.count), 2)
+        for t in m_dsts:
+            t.zero_()
+        g_mix.replay()
+        torch.cuda.synchronize()
+        for dt, st in zip(m_dsts, m_srcs):
+            self.assertEqual(dt.cpu(), st.cpu())
+
+        # 5. MEM_ALLOC node in a graph with a MEMCPY_BATCH node raises without mutation.
+        g_alloc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_alloc, stream=s):
+            record_batch(
+                s,
+                [m_dsts[0].data_ptr()],
+                [m_srcs[0].data_ptr()],
+                [m_srcs[0].numel()],
+                [make_attr(0)],
+                [0],
+            )
+        self._add_graph_mem_alloc_node(g_alloc, 0)
+        n_before = len(_get_graph_nodes(g_alloc.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
+            hook(g_alloc)
+        self.assertEqual(batch_count(g_alloc), 1)
+        self.assertEqual(len(_get_graph_nodes(g_alloc.raw_cuda_graph())), n_before)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
     def test_graph_rewrite_d2d_memcpys_raises_with_mem_alloc_node(self):
         hook = self._memcpy_rewrite_hook()
         from torch.cuda._graph_annotations import _get_graph_nodes
