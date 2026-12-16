@@ -1182,7 +1182,6 @@ def q_embedding_bag_byte_unpack_decomp(packed: torch.Tensor) -> torch.Tensor:
 
 
 @register_decomposition([aten.grid_sampler_2d])
-@pw_cast_for_opmath
 def grid_sampler_2d(
     a: torch.Tensor,
     grid: torch.Tensor,
@@ -1190,6 +1189,23 @@ def grid_sampler_2d(
     padding_mode: int = 0,
     align_corners: bool = False,
 ) -> torch.Tensor:
+    # Eager CPU rejects mismatched dtypes between input and grid.  The
+    # @pw_cast_for_opmath decorator that was previously here silently promoted
+    # grid to match a's dtype, hiding the mismatch.  Enforce the same check as
+    # eager before doing anything else.
+    torch._check(
+        a.dtype == grid.dtype,
+        lambda: f"expected scalar type {a.dtype} but found {grid.dtype}",
+    )
+
+    # For low-precision inputs (float16/bfloat16), promote both tensors to
+    # float32 for numerically stable computation, then cast back.  This is what
+    # @pw_cast_for_opmath did for the matching-dtype case.
+    compute_dtype = a.dtype
+    if a.dtype in (torch.float16, torch.bfloat16):
+        a = a.to(torch.float32)
+        grid = grid.to(torch.float32)
+
     # We do not expand the grid (_expand_grid=False) on cpu for performance reasons
     # Experimenting locally it was found that compiled CUDA code is accelerated by ~5x
     # and CPU code by ~2x on bicubic mode, if we expand the grid from (N, H, W, 2) into (N, C, H, W, 2)
@@ -1209,7 +1225,7 @@ def grid_sampler_2d(
         align_corners=align_corners,
         _expand_grid=_expand_grid,
     )
-    return output
+    return output.to(compute_dtype)
 
     # _foreach_addcmul and _foreach_addcdiv decompositions removed —
     # the inductor lowering in lowering.py handles these with FMA.
