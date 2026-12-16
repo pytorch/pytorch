@@ -9025,8 +9025,8 @@ class Scheduler:
             def benchmark_epilogue_tma_plans(
                 choice: torch._inductor.select_algorithm.TritonTemplateCaller,
             ) -> tuple[ir.ChoiceCaller, float]:
-                """The faster of choice's all-TMA and no-TMA epilogue variants, with its
-                fused time (choice and inf if both fail)."""
+                """The faster of choice's all-TMA and no-TMA extra-output variants, with
+                its fused time (choice and inf if both fail)."""
                 best: tuple[ir.ChoiceCaller, float] = (choice, float("inf"))
                 for plan in ("plain", "all"):
                     variant = choice.with_epilogue_tma_plan(plan)
