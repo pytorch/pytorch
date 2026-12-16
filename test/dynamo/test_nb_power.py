@@ -1,11 +1,17 @@
 # Owner(s): ["module: dynamo"]
 
+import enum
+
 import torch
 import torch._dynamo.test_case
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     make_dynamo_test,
 )
+
+
+class Level(enum.IntEnum):
+    HIGH = 3
 
 
 @torch._dynamo.config.patch(enable_trace_unittest=True)
@@ -208,6 +214,10 @@ class TestNbPower(torch._dynamo.test_case.TestCase):
     def test_three_arg_pow_constants(self):
         self.assertEqual(pow(2, 10, 1000), 24)
         self.assertEqual(pow(3, 4, 7), 4)
+
+    @make_dynamo_test
+    def test_three_arg_pow_int_enum(self):
+        self.assertEqual(pow(Level.HIGH, 2, 7), 2)
 
     @make_dynamo_test
     def test_three_arg_pow_user_defined(self):

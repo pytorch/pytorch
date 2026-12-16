@@ -3548,6 +3548,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self.inherits_base_slot("__pow__"):
                 return super().nb_power_impl(tx, other, z, reverse)
             base, exp = (other, self) if reverse else (self, other)
+            if isinstance(base, UserDefinedObjectVariable):
+                return base._vectorcall_maybe(tx, "__pow__", [exp, z])
             return base.call_method(tx, "__pow__", [exp, z], {})
         return self.SLOT1BIN(
             tx,
