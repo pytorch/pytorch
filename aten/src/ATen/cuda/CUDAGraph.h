@@ -46,9 +46,11 @@ inline constexpr uint32_t kGraphMemcpyBlockSize = 256;
 inline constexpr uint32_t kGraphMemcpyBulkShift = 15; // 32 KiB per bulk block
 
 struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
-  cudaFunction_t small = nullptr;
-  cudaFunction_t aligned = nullptr;
-  cudaFunction_t misaligned = nullptr;
+  cudaFunction_t small_1b = nullptr;
+  cudaFunction_t small_4b = nullptr;
+  cudaFunction_t small_16b = nullptr;
+  cudaFunction_t aligned_128b = nullptr;
+  cudaFunction_t misaligned_128b = nullptr;
 };
 
 TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels

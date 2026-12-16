@@ -131,8 +131,8 @@ def _require_cuda_bindings() -> None:
 # ---------------------------------------------------------------------------
 _graph_fill_kernel_cache: dict[int, int] = {}
 _graph_fill_kernel_lock = threading.Lock()
-# device -> (memcpy_small, memcpy_aligned, memcpy_misaligned) CUfunction ints
-_graph_memcpy_kernels_cache: dict[int, tuple[int, int, int]] = {}
+# device -> (small_1b, small_4b, small_16b, aligned_128b, misaligned_128b) CUfunction ints
+_graph_memcpy_kernels_cache: dict[int, tuple[int, int, int, int, int]] = {}
 _graph_memcpy_kernels_lock = threading.Lock()
 
 # Workaround for cuda-bindings <= 13.4.2 bugs (fixed in 13.4.3):
@@ -153,8 +153,9 @@ def _get_graph_fill_kernel(device: int) -> int:
         return func
 
 
-def _get_graph_memcpy_kernels(device: int) -> tuple[int, int, int]:
-    """Return cached (small, aligned, misaligned) CUfunction handles for ``device``."""
+def _get_graph_memcpy_kernels(device: int) -> tuple[int, int, int, int, int]:
+    """Return cached (small_1b, small_4b, small_16b, aligned_128b, misaligned_128b)
+    CUfunction handles for ``device``."""
     with _graph_memcpy_kernels_lock:
         kernels = _graph_memcpy_kernels_cache.get(device)
         if kernels is None:
@@ -587,7 +588,13 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
             if not _is_local_gpu_range(src, nbytes, device, page_size, seg_cache):
                 continue
 
-        small_func, aligned_func, misaligned_func = _get_graph_memcpy_kernels(device)
+        (
+            small_1b_func,
+            small_4b_func,
+            small_16b_func,
+            aligned_func,
+            misaligned_func,
+        ) = _get_graph_memcpy_kernels(device)
         block_x = torch._C._cuda_graph_memcpy_block_size
         bulk_shift = torch._C._cuda_graph_memcpy_bulk_shift
         bulk_mask = (1 << bulk_shift) - 1
@@ -595,19 +602,17 @@ def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
         arg_bufs: list[ctypes._SimpleCData]
         if nbytes <= (2 << 20):
             if nbytes >= (256 << 10) and ((dst - src) & 15) == 0:
-                vs = 4
+                vs, func = 4, small_16b_func
             elif ((dst - src) & 3) == 0:
-                vs = 2
+                vs, func = 2, small_4b_func
             else:
-                vs = 0
+                vs, func = 0, small_1b_func
             block_bytes = block_x << vs
             grid_x = (nbytes + block_bytes - 1) // block_bytes
-            func = small_func
             arg_bufs = [
                 ctypes.c_uint64(dst),
                 ctypes.c_uint64(src),
                 ctypes.c_uint64(nbytes),
-                ctypes.c_uint32(vs),
             ]
         elif ((dst - src) & 15) == 0:
             prefix = (32 - (dst & 31)) & 31

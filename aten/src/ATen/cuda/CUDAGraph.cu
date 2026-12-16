@@ -16,8 +16,8 @@ __global__ void set_conditional_handle_kernel(
 
 #if !defined(USE_ROCM)
 
-// Byte-granular fill kernel used by rewrite_small_memsets.
-__global__ __launch_bounds__(kGraphFillBlockSize, 8) void graph_fill_kernel(
+// Byte-granular fill kernel (16 B/thread) used by rewrite_small_memsets.
+__global__ __launch_bounds__(kGraphFillBlockSize, 8) void graph_fill_16B_kernel(
     uint8_t* __restrict__ dst,
     uint8_t value,
     uint64_t nbytes) {
@@ -110,58 +110,83 @@ static_assert(
     (1u << kGraphMemcpyBulkShift) == kGraphMemcpyBlockSize * 128u,
     "bulk block size must be 128 bytes per thread");
 
-// Single-kernel D2D copy for small/medium transfers (<= 2 MiB).
-// vec_shift selects vector width: 4 = 16B, 2 = 4B, 0 = 1B.
-__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
-    graph_memcpy_small_kernel(
-        uint8_t* __restrict__ dst,
-        const uint8_t* __restrict__ src,
-        uint64_t nbytes,
-        uint32_t vec_shift) {
+// Single-kernel D2D copy for small/medium transfers (<= 2 MiB), specialized by
+// bytes per thread (1 << kVecShift: 1B, 4B, or 16B) so profiler traces expose
+// bytes/thread directly in the kernel name.
+template <uint32_t kVecShift>
+__device__ __forceinline__ void graph_memcpy_small_impl(
+    uint8_t* __restrict__ dst,
+    const uint8_t* __restrict__ src,
+    uint64_t nbytes) {
   const uint64_t idx =
       static_cast<uint64_t>(blockIdx.x) * kGraphMemcpyBlockSize + threadIdx.x;
-  if (vec_shift == 0) {
+  if constexpr (kVecShift == 0) {
     if (idx < nbytes) {
       dst[idx] = src[idx];
     }
-    return;
-  }
-  const uint32_t align_mask = (1u << vec_shift) - 1u;
-  const uint32_t prefix = static_cast<uint32_t>(
-      ((1u << vec_shift) - (reinterpret_cast<uintptr_t>(dst) & align_mask)) &
-      align_mask);
-  if (blockIdx.x == 0 && threadIdx.x < prefix && threadIdx.x < nbytes) {
-    dst[threadIdx.x] = src[threadIdx.x];
-  }
-  if (nbytes <= prefix) {
-    return;
-  }
-  uint8_t* const d = dst + prefix;
-  const uint8_t* const s = src + prefix;
-  const uint64_t body = nbytes - prefix;
-  const uint64_t nvec = body >> vec_shift;
-  if (idx < nvec) {
-    if (vec_shift == 4) {
-      reinterpret_cast<uint4*>(d)[idx] =
-          reinterpret_cast<const uint4*>(s)[idx];
-    } else {
-      reinterpret_cast<uint32_t*>(d)[idx] =
-          reinterpret_cast<const uint32_t*>(s)[idx];
+  } else {
+    constexpr uint32_t kAlign = 1u << kVecShift;
+    constexpr uint32_t kAlignMask = kAlign - 1u;
+    const uint32_t prefix = static_cast<uint32_t>(
+        (kAlign - (reinterpret_cast<uintptr_t>(dst) & kAlignMask)) &
+        kAlignMask);
+    if (blockIdx.x == 0 && threadIdx.x < prefix && threadIdx.x < nbytes) {
+      dst[threadIdx.x] = src[threadIdx.x];
     }
-  }
-  if (blockIdx.x == 0) {
-    const uint64_t rem = nvec << vec_shift;
-    if (rem + threadIdx.x < body) {
-      d[rem + threadIdx.x] = s[rem + threadIdx.x];
+    if (nbytes <= prefix) {
+      return;
+    }
+    uint8_t* const d = dst + prefix;
+    const uint8_t* const s = src + prefix;
+    const uint64_t body = nbytes - prefix;
+    const uint64_t nvec = body >> kVecShift;
+    if (idx < nvec) {
+      if constexpr (kVecShift == 4) {
+        reinterpret_cast<uint4*>(d)[idx] =
+            reinterpret_cast<const uint4*>(s)[idx];
+      } else {
+        reinterpret_cast<uint32_t*>(d)[idx] =
+            reinterpret_cast<const uint32_t*>(s)[idx];
+      }
+    }
+    if (blockIdx.x == 0) {
+      const uint64_t rem = nvec << kVecShift;
+      if (rem + threadIdx.x < body) {
+        d[rem + threadIdx.x] = s[rem + threadIdx.x];
+      }
     }
   }
 }
 
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
+    graph_memcpy_small_1B_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes) {
+  graph_memcpy_small_impl<0>(dst, src, nbytes);
+}
+
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
+    graph_memcpy_small_4B_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes) {
+  graph_memcpy_small_impl<2>(dst, src, nbytes);
+}
+
+__global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
+    graph_memcpy_small_16B_kernel(
+        uint8_t* __restrict__ dst,
+        const uint8_t* __restrict__ src,
+        uint64_t nbytes) {
+  graph_memcpy_small_impl<4>(dst, src, nbytes);
+}
+
 // Single-kernel D2D copy for large transfers (> 2 MiB) with (src - dst) % 16 == 0.
 // Wave-0 blocks [0, edge_blocks) copy prefix (<32B) and tail (<32KiB);
-// bulk blocks [edge_blocks, ...) copy (1 << kGraphMemcpyBulkShift) bytes each.
+// bulk blocks [edge_blocks, ...) copy 128 B/thread (1 << kGraphMemcpyBulkShift).
 __global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
-    graph_memcpy_aligned_kernel(
+    graph_memcpy_aligned_128B_kernel(
         uint8_t* __restrict__ dst,
         const uint8_t* __restrict__ src,
         uint64_t nbytes,
@@ -229,7 +254,7 @@ __global__ __launch_bounds__(kGraphMemcpyBlockSize, 8) void
 // Uses coalesced 16B loads (4-deep MLP) + __shfl_down_sync + __funnelshift_r +
 // aligned 16B stores, zero shared memory, and Wave-0 edge blocks.
 __global__ __launch_bounds__(kGraphMemcpyBlockSize, 4) void
-    graph_memcpy_misaligned_kernel(
+    graph_memcpy_misaligned_128B_kernel(
         uint8_t* __restrict__ dst,
         const uint8_t* __restrict__ src,
         uint64_t nbytes,
@@ -333,7 +358,7 @@ cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device) {
   CUDAGuard device_guard(device);
   cudaFunction_t fn = nullptr;
   C10_CUDA_CHECK(cudaGetFuncBySymbol(
-      &fn, reinterpret_cast<const void*>(&graph_fill_kernel)));
+      &fn, reinterpret_cast<const void*>(&graph_fill_16B_kernel)));
   return fn;
 }
 
@@ -345,9 +370,12 @@ CUDAGraphMemcpyKernels get_graph_memcpy_kernels(c10::DeviceIndex device) {
     return fn;
   };
   return {
-      resolve(reinterpret_cast<const void*>(&graph_memcpy_small_kernel)),
-      resolve(reinterpret_cast<const void*>(&graph_memcpy_aligned_kernel)),
-      resolve(reinterpret_cast<const void*>(&graph_memcpy_misaligned_kernel))};
+      resolve(reinterpret_cast<const void*>(&graph_memcpy_small_1B_kernel)),
+      resolve(reinterpret_cast<const void*>(&graph_memcpy_small_4B_kernel)),
+      resolve(reinterpret_cast<const void*>(&graph_memcpy_small_16B_kernel)),
+      resolve(reinterpret_cast<const void*>(&graph_memcpy_aligned_128B_kernel)),
+      resolve(reinterpret_cast<const void*>(
+          &graph_memcpy_misaligned_128B_kernel))};
 }
 #endif // !defined(USE_ROCM)
 
