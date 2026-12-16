@@ -1981,24 +1981,6 @@ def _codegen_list_iterator_mutation(ctx: SideEffectReplayContext) -> None:
 
 
 @register_side_effect_replay_handler(
-    name="deque_iterator_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.lists.BaseDequeIteratorVariable),
-    priority=25,
-)
-def _codegen_deque_iterator_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
-    var = ctx.var
-    if not isinstance(var, variables.lists.BaseDequeIteratorVariable):
-        raise AssertionError(type(var))
-    for _ in range(var.advance_count):
-        cg.add_push_null(lambda: cg.load_import_from(utils.__name__, "iter_next"))
-        cg(var.source)  # type: ignore[attr-defined]
-        cg.call_function(1, False)
-        cg.pop_top()
-    ctx.log(var)
-
-
-@register_side_effect_replay_handler(
     name="count_iterator_mutation",
     matcher=lambda ctx: isinstance(ctx.var, variables.CountIteratorVariable),
     priority=20,

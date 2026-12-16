@@ -1813,8 +1813,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         # https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L472-L514
         if not self.is_mutable():
             return None
-        # A subclass can change its capacity while snapshotting self-extension.
-        if istype(self, DequeVariable) and self.maxlen.as_python_constant() == 0:
+        if self.maxlen.as_python_constant() == 0:
             unpack_and_apply_fn(tx, args[0], lambda _: None)
             return ConstantVariable.create(None)
         if self._extend_from_own_iterator(tx, args[0], left=False):
@@ -1846,7 +1845,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not (self.is_mutable() and len(args) > 0):
             return None
-        if istype(self, DequeVariable) and self.maxlen.as_python_constant() == 0:
+        if self.maxlen.as_python_constant() == 0:
             unpack_and_apply_fn(tx, args[0], lambda _: None)
         elif not self._extend_from_own_iterator(tx, args[0], left=True):
             unpack_and_apply_fn(
@@ -3813,8 +3812,6 @@ class BaseDequeIteratorVariable(IteratorVariable):
         "saved_state",
         "size",
         "remaining",
-        "advance_count",
-        "_reconstructing",
         *IteratorVariable._nonvar_fields,
     }
 
@@ -3831,8 +3828,6 @@ class BaseDequeIteratorVariable(IteratorVariable):
         self.saved_state = saved_state
         self.size = len(source_deque.items)
         self.remaining = max(self.size - max(index, 0), 0)
-        self.advance_count = 0
-        self._reconstructing = False
 
     def _check_mutation(self, tx: "InstructionTranslatorBase") -> None:
         # dequeiter_next checks state before counter; dequereviter_next checks
@@ -3856,7 +3851,6 @@ class BaseDequeIteratorVariable(IteratorVariable):
         tx.output.side_effects.mutation(self)
         index = self.remaining - 1 if self._reverse else self.size - self.remaining
         self.remaining -= 1
-        self.advance_count += 1
         return self.source_deque.items[index]
 
     def unpack_var_sequence(
@@ -3872,7 +3866,6 @@ class BaseDequeIteratorVariable(IteratorVariable):
             remaining_items = items[self.remaining - 1 :: -1]
         else:
             remaining_items = items[start : self.size]
-        self.advance_count += self.remaining
         self.remaining = 0
         return remaining_items
 
@@ -3890,16 +3883,6 @@ class BaseDequeIteratorVariable(IteratorVariable):
         return self._cpython_type
 
     def _reconstruct_snapshot(self, codegen: "PyCodegen") -> None:
-        if self._reconstructing:
-            unimplemented(
-                gb_type="Reconstructing a self-referential deque iterator",
-                context="",
-                explanation=(
-                    "Cannot reconstruct a deque iterator that is referenced by "
-                    "its own remaining elements."
-                ),
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
         items = self.source_deque.items
         if not self.remaining:
             remaining_items: list[VariableTracker] = []
@@ -3909,26 +3892,22 @@ class BaseDequeIteratorVariable(IteratorVariable):
             start = self.size - self.remaining
             remaining_items = items[start : self.size]
 
-        self._reconstructing = True
-        try:
-            codegen.add_push_null(
-                lambda: codegen.load_import_from(
-                    "torch._dynamo.utils",
-                    "deque_rev_iterator" if self._reverse else "deque_iterator",
-                )
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                "torch._dynamo.utils",
+                "deque_rev_iterator" if self._reverse else "deque_iterator",
             )
-            codegen.add_push_null(
-                lambda: codegen.load_import_from("collections", "deque")
-            )
-            codegen.foreach(remaining_items)
-            codegen.append_output(
-                create_instruction("BUILD_LIST", arg=len(remaining_items))
-            )
-            codegen.extend_output(create_call_function(1, False))
-            codegen.append_output(codegen.create_load_const(0))
-            codegen.extend_output(create_call_function(2, False))
-        finally:
-            self._reconstructing = False
+        )
+        codegen.add_push_null(
+            lambda: codegen.load_import_from("collections", "deque")
+        )
+        codegen.foreach(remaining_items)
+        codegen.append_output(
+            create_instruction("BUILD_LIST", arg=len(remaining_items))
+        )
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(0))
+        codegen.extend_output(create_call_function(2, False))
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         deque = self.source_deque
@@ -3956,7 +3935,7 @@ class BaseDequeIteratorVariable(IteratorVariable):
         elif (
             deque.source is not None
             and codegen.tx.output.side_effects.is_modified(deque)
-        ) or getattr(deque, "_reconstructing", False):
+        ) or deque._reconstructing:
             # Dynamo replays sourced deque mutations after stack reconstruction
             # (which would invalidate a live iterator bound to `deque`), and a
             # deque mid-reconstruct is still an empty placeholder. Fall back to

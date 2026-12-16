@@ -3381,16 +3381,6 @@ def list_reverseiterator_setstate(it: Any, it_index: int) -> Any:
     return it
 
 
-def deque_iterator_len(it: Any) -> int:
-    if type(it) is deque_rev_iterator:
-        return deque_rev_iterator.__length_hint__(it)  # type: ignore[attr-defined]
-    return deque_iterator.__length_hint__(it)  # type: ignore[attr-defined]
-
-
-def deque_iterator_backing_deque(it: Any) -> collections.deque[Any]:
-    return it.__reduce__()[1][0]
-
-
 def dataclass_fields(cls: Any) -> Any:
     return torch._dynamo.disable(dataclasses.fields)(cls)
 
