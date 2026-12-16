@@ -403,6 +403,9 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
 
         cases = {
             "list_in": lambda: Eq([1]) in [1],
+            "int_in": lambda: Eq(2) in [1],
+            "one_in": lambda: Eq(1) in [1],
+            "int_items_in": lambda: (1, Eq(2)) in {1: 1}.items(),
             "tuple_in": lambda: Eq([1]) in (1,),
             "deque_in": lambda: Eq([1]) in collections.deque([1]),
             "falsy_in": lambda: Eq(Falsy()) in [1, 2],
