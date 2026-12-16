@@ -9,7 +9,10 @@ from torch import distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.nn import Linear
 from torch.optim import SGD
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -65,8 +68,10 @@ class TestUnevenParamShard(FSDPTestContinuous):
 
         return ref_forward_output_my_rank, ref_weight_out
 
-    def test_one_iteration(self, device):
+    @deviceCountAtLeast(2)
+    def test_one_iteration(self, devices):
         """Test FSDP with uneven divide of parameter shards."""
+        device = devices[self.rank]
         device_type = torch.device(device).type
         model = Linear(3, 3, bias=False)
         input = torch.rand(self.world_size, 3)
@@ -90,8 +95,6 @@ class TestUnevenParamShard(FSDPTestContinuous):
             weight_out = model.module.weight.T.clone()
             self.assertEqual(ref_forward_output_my_rank, out)
             self.assertEqual(ref_weight_out, weight_out)
-
-    test_one_iteration._min_gpus_required = 2
 
 
 instantiate_device_type_tests(
