@@ -37,6 +37,7 @@ from torch.testing._internal.common_fsdp import (
     compiled_fsdp_test,
     DEVICE_TYPE,
     FSDPTest,
+    FSDPTestContinuous,
     FSDPTestMultiThread,
     MLP,
     MLPStack,
@@ -75,25 +76,14 @@ class _SkipIfAcceleratorBackendMismatch:
 
     def setUp(self):
         # Skip before FSDPTest.setUp() (re)spawns any workers. Variant classes
-        # carry device_type as a plain string from the device base; the CPU
-        # variant skips here so CPU-only hosts keep a discoverable variant
-        # without spawning, and accelerator variants are gated on the backend
-        # mismatch below via the primary device resolved by the base's
-        # setUpClass.
-        device_type = type(self).device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(type(self))
-        if device_type == "cpu":
-            self.skipTest(
-                "accelerator distributed tests skip the CPU variant; "
-                "the accelerator variants keep their own coverage"
-            )
-        primary = getattr(self, "primary_device", None)
-        if primary is not None and torch.device(primary).type != DEVICE_TYPE:
+        # carry device_type as a plain string from the device base, and the
+        # device base's setUpClass resolves primary_device, so the mismatch
+        # check below reads both directly.
+        if torch.device(self.primary_device).type != DEVICE_TYPE:
             self.skipTest(
                 f"worker infrastructure follows the {DEVICE_TYPE!r} accelerator "
                 f"selected in this process; skipping the "
-                f"{torch.device(primary).type!r} variant"
+                f"{torch.device(self.primary_device).type!r} variant"
             )
         super().setUp()
 
@@ -434,55 +424,6 @@ class TestReplicate1DTrainingCore(_SkipIfAcceleratorBackendMismatch, FSDPTest):
             self.assertEqual(losses[0], losses[1])
 
     @skip_if_lt_x_gpu(2)
-    def test_non_root_forward_backward(self, device):
-        """
-        Tests running forward/backward through the root and then through a
-        non-root. The non-root needs to synchronize streams/queue the callback.
-        """
-        device_type = torch.device(device).type
-        torch.manual_seed(42)
-        lin_dim = 32
-        model = nn.Sequential(*[MLP(lin_dim, torch.device("cpu")) for _ in range(3)])
-        ref_model = copy.deepcopy(model).to(torch.device(device_type))
-        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
-        for mlp in model:
-            replicate(mlp)
-        replicate(model)
-        optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
-        torch.manual_seed(42 + self.rank)
-        inp = torch.randn((8, lin_dim), device=device_type)
-
-        ref_root_loss = ref_model(inp).sum()
-        ref_root_loss.backward()
-        for param in ref_model.parameters():
-            dist.all_reduce(param.grad)
-            param.grad.detach().div_(self.world_size)
-        ref_optim.step()
-        ref_optim.zero_grad()
-        ref_nonroot_loss = ref_model[0](inp).sum()
-        ref_nonroot_loss.backward()
-        for param in ref_model.parameters():
-            if param.grad is not None:
-                dist.all_reduce(param.grad)
-                param.grad.detach().div_(self.world_size)
-        ref_optim.step()
-
-        root_loss = model(inp).sum()
-        root_loss.backward()
-        torch.get_device_module(device_type)._sleep(
-            int(100 * get_cycles_per_ms(device_type))
-        )
-        optim.step()
-        optim.zero_grad()
-        nonroot_loss = model[0](inp).sum()
-        nonroot_loss.backward()
-        optim.step()
-
-        self.assertEqual(ref_root_loss, root_loss)
-        self.assertEqual(ref_nonroot_loss, nonroot_loss)
-        self.assertEqual(ref_model(inp).sum(), model(inp).sum())
-
-    @skip_if_lt_x_gpu(2)
     def test_explicit_prefetching(self, device):
         device_type = torch.device(device).type
         torch.manual_seed(42)
@@ -569,6 +510,55 @@ class TestReplicate1DTrainingCoreNoHpu(_SkipIfAcceleratorBackendMismatch, FSDPTe
             self._test_train_parity_multi_group,
             device=device,
         )
+
+    @skip_if_lt_x_gpu(2)
+    def test_non_root_forward_backward(self, device):
+        """
+        Tests running forward/backward through the root and then through a
+        non-root. The non-root needs to synchronize streams/queue the callback.
+        """
+        device_type = torch.device(device).type
+        torch.manual_seed(42)
+        lin_dim = 32
+        model = nn.Sequential(*[MLP(lin_dim, torch.device("cpu")) for _ in range(3)])
+        ref_model = copy.deepcopy(model).to(torch.device(device_type))
+        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
+        for mlp in model:
+            replicate(mlp)
+        replicate(model)
+        optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
+        torch.manual_seed(42 + self.rank)
+        inp = torch.randn((8, lin_dim), device=device_type)
+
+        ref_root_loss = ref_model(inp).sum()
+        ref_root_loss.backward()
+        for param in ref_model.parameters():
+            dist.all_reduce(param.grad)
+            param.grad.detach().div_(self.world_size)
+        ref_optim.step()
+        ref_optim.zero_grad()
+        ref_nonroot_loss = ref_model[0](inp).sum()
+        ref_nonroot_loss.backward()
+        for param in ref_model.parameters():
+            if param.grad is not None:
+                dist.all_reduce(param.grad)
+                param.grad.detach().div_(self.world_size)
+        ref_optim.step()
+
+        root_loss = model(inp).sum()
+        root_loss.backward()
+        torch.get_device_module(device_type)._sleep(
+            int(100 * get_cycles_per_ms(device_type))
+        )
+        optim.step()
+        optim.zero_grad()
+        nonroot_loss = model[0](inp).sum()
+        nonroot_loss.backward()
+        optim.step()
+
+        self.assertEqual(ref_root_loss, root_loss)
+        self.assertEqual(ref_nonroot_loss, nonroot_loss)
+        self.assertEqual(ref_model(inp).sum(), model(inp).sum())
 
     @skip_if_lt_x_gpu(2)
     def test_train_parity_multi_group_cpu_offload_eager(self, device):
@@ -742,6 +732,8 @@ class TestReplicate1DTrainingCoreNoHpu(_SkipIfAcceleratorBackendMismatch, FSDPTe
             losses.append(model(inp).sum())
             losses[-1].backward()
             optim.step()
+            # Sleep after the optimizer step to allow CPU to run ahead into the
+            # next iteration's forward, exercising the post-optim stream sync
             torch.get_device_module(device_type)._sleep(
                 int(25 * get_cycles_per_ms(device_type))
             )
@@ -970,12 +962,29 @@ instantiate_device_type_tests(
 )
 
 
-class TestReplicateGradientAccumulation(_SkipIfAcceleratorBackendMismatch, FSDPTest):
+class TestReplicateGradientAccumulation(
+    _SkipIfAcceleratorBackendMismatch, FSDPTestContinuous
+):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return min(4, torch.accelerator.device_count())
+
+    @classmethod
+    def _get_world_size(cls, device_type: str) -> int:
+        world_size = min(4, torch.get_device_module(device_type).device_count())
+        return world_size
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        # Bind each worker through the backend selected for this test (the
+        # device type resolved from the injected device), so the gate in
+        # _get_world_size and the rank binding follow the same backend as
+        # the mesh instead of the process-wide accelerator.
+        device_mod = torch.get_device_module(cls.device_type)
+        device_mod.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
 
     @skip_if_lt_x_gpu(2)
     def test_gradient_accumulation(self, device):
