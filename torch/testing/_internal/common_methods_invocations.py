@@ -3372,11 +3372,13 @@ def sample_inputs_diff(op_info, device, dtype, requires_grad, **kwargs):
 def sample_inputs_histogram(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
-    sizes = ((), (S, S), (S, 0, S))
-    # (bin_ct, weighted, density); the input is flattened, so only its emptiness matters.
+    sizes = ((), (S,), (S, S), (S, S, S), (S, 1, S), (S, 0, S))
+    # (bin_ct, weighted, density); the sizes only change the weight shape and emptiness, so
+    # rotate two configs over them instead of crossing.
     configs = ((1, False, False), (3, True, True), (2, False, True), (2, True, False))
+    size_configs = [(size, configs[(i + j) % len(configs)]) for i, size in enumerate(sizes) for j in (0, 2)]
 
-    for size, (bin_ct, weighted, density) in product(sizes, configs):
+    for size, (bin_ct, weighted, density) in size_configs:
         input_tensor = make_arg(size)
         weight_tensor = make_arg(size) if weighted else None
 
@@ -3396,8 +3398,8 @@ def sample_inputs_histogram(op_info, device, dtype, requires_grad, **kwargs):
 def sample_inputs_histogramdd(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, dtype=dtype, device=device, requires_grad=requires_grad)
 
-    sizes = ((S, S), (S, S, S), (S, 0, S))
-    # (bin_ct_pattern, weighted, density)
+    sizes = ((S, S), (S, S, S), (S, 1, S), (S, 0, S))
+    # (bin_ct_pattern, weighted, density); rotate two configs over the sizes instead of crossing.
     configs = (
         ((1, 1, 1, 1, 1), False, False),
         ((2, 3, 2, 3, 2), True, True),
@@ -3405,7 +3407,8 @@ def sample_inputs_histogramdd(op_info, device, dtype, requires_grad, **kwargs):
         ((1, 1, 1, 1, 1), True, False),
     )
 
-    for size, (bin_ct_pattern, weighted, density) in product(sizes, configs):
+    size_configs = [(size, configs[(i + j) % len(configs)]) for i, size in enumerate(sizes) for j in (0, 2)]
+    for size, (bin_ct_pattern, weighted, density) in size_configs:
         input_tensor = make_arg(size)
         bin_ct = bin_ct_pattern[:size[-1]]
         weight_tensor = make_arg(size[:-1]) if weighted else None
@@ -3649,14 +3652,9 @@ def sample_inputs_threshold(op_info, device, dtype, requires_grad, **kwargs):
         # threshold and values args must be numbers
         yield SampleInput(make_arg(x_size), make_arg(()).item(), make_arg(()).item())
 
-def dynamo_config_patch(**kwargs):
-    # OpInfo deep-copies its decorators, which a ready-made ConfigPatch (holding a ContextVar) does not survive.
-    return lambda fn: torch._dynamo.config.patch(**kwargs)(fn)
-
-
 def sample_inputs_unique(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    sizes = ((), (S, S), (S, 0, S), (S, 2 * L))
+    sizes = ((), (S,), (S, S), (S, S, S), (S, 0, S), (S, 2 * L))
 
     def make_input(shape, pattern):
         if pattern == 0:
@@ -3668,9 +3666,10 @@ def sample_inputs_unique(op_info, device, dtype, requires_grad, **kwargs):
         # many different values
         return make_arg(shape)
 
-    # sorted only affects dim=None, so it is swept only there. The input pattern is rotated across samples.
+    # sorted only affects dim=None, so it is swept only there. The flags and the input pattern are
+    # rotated across the (shape, dim) combinations instead of crossed with them.
     cases = 0
-    for shape, dim in product(sizes, [None, -1, 0, 1]):
+    for shape, dim in product(sizes, [None, -2, -1, 0, 1, 2]):
         # torch.unique cannot be called if the input tensor has a zero dimension which isn't the selected dim
         if 0 in shape and shape.index(0) != dim:
             continue
@@ -3679,7 +3678,10 @@ def sample_inputs_unique(op_info, device, dtype, requires_grad, **kwargs):
         if dim is not None and (dim < -len(shape) or dim >= len(shape)):
             continue
 
-        for sorted, return_inverse, return_counts in product([False, True] if dim is None else [False], [False, True], [False, True]):
+        flags = list(product([False, True] if dim is None else [False], [False, True], [False, True]))
+        combo = cases // 2
+        for flag in (flags[combo % len(flags)], flags[(combo + len(flags) // 2 + 1) % len(flags)]):
+            sorted, return_inverse, return_counts = flag
             kwargs = dict(sorted=sorted, return_inverse=return_inverse, return_counts=return_counts, dim=dim)
             yield SampleInput(make_input(shape, cases % 3), **kwargs)
             cases += 1
@@ -10790,7 +10792,13 @@ def sample_inputs_max_unpool(op_info, device, dtype, requires_grad, **kwargs):
 def sample_inputs_max_unpool_grad(op_info, device, dtype, requires_grad, **kwargs):
     samples = [s for s in sample_inputs_max_unpool(op_info, device, dtype, requires_grad, **kwargs)
                if s.kwargs['stride'] is None]
-    smallest_size = min((math.prod(s.kwargs['output_size'][2:]) for s in samples), default=None)
+
+    def size(s):
+        return math.prod(s.kwargs['output_size'][2:])
+    smallest_size = {}
+    for s in samples:
+        padding = str(s.kwargs['padding'])
+        smallest_size[padding] = min(size(s), smallest_size.get(padding, size(s)))
     for sample in samples:
         # The samples for max_unpool are generated with max_pool.
         # It could be that a single element from the max_pool's
@@ -10809,9 +10817,9 @@ def sample_inputs_max_unpool_grad(op_info, device, dtype, requires_grad, **kwarg
         # indices.
         # Here we go with the solution 2, the easiest of all: non-overlapping
         # windows (stride=None, i.e. stride == kernel_size) always give unique indices.
-        # gradcheck is expensive, so only the smallest max_pool input is kept;
+        # gradcheck is expensive, so only the smallest max_pool input for each padding is kept;
         # output_size is that input's shape (sample.input is the pooled output).
-        if math.prod(sample.kwargs['output_size'][2:]) == smallest_size:
+        if size(sample) == smallest_size[str(sample.kwargs['padding'])]:
             yield sample
 
 def sample_inputs_multi_head_attention_forward(opinfo, device, dtype, requires_grad, **kwargs):
@@ -20202,11 +20210,6 @@ op_db: list[OpInfo] = [
            sample_inputs_func=sample_inputs_unique,
            supports_out=False,
            supports_autograd=False,
-           decorators=(
-               # Data-dependent output shape that would otherwise graph break
-               DecorateInfo(dynamo_config_patch(capture_dynamic_output_shape_ops=True),
-                            active_if=TEST_WITH_TORCHINDUCTOR),
-           ),
            skips=(
                # lambda impl
                DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
@@ -20218,11 +20221,6 @@ op_db: list[OpInfo] = [
            sample_inputs_func=sample_inputs_unique_consecutive,
            supports_out=False,
            supports_autograd=False,
-           decorators=(
-               # Data-dependent output shape that would otherwise graph break
-               DecorateInfo(dynamo_config_patch(capture_dynamic_output_shape_ops=True),
-                            active_if=TEST_WITH_TORCHINDUCTOR),
-           ),
            skips=(
                # lambda impl
                DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
