@@ -976,6 +976,67 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         )
         self.assertEqual(counters["inductor"]["fuse_attention"], 0)
 
+    def _test_pattern_fails_with_broadcast_batch(self):
+        # https://github.com/pytorch/pytorch/issues/208734
+        # The matmul chain broadcasts the batch dims of all operands, while
+        # SDPA returns query's batch dims when value is empty, so a zero-batch
+        # value or mask broadcast against a batch-1 query must not fuse.
+        def dot_prod_attention(query, key, value):
+            return (
+                torch.matmul(query, key.transpose(-2, -1))
+                .div(4.0)
+                .softmax(dim=-1)
+                .matmul(value)
+            )
+
+        def permuted_dot_prod_attention(query, key, value):
+            q, k, v = (t.permute(0, 2, 1, 3) for t in (query, key, value))
+            return dot_prod_attention(q, k, v)
+
+        def masked_dot_prod_attention(query, key, value, attn_mask):
+            scores = query @ key.transpose(-2, -1) / 4.0
+            return torch.softmax(scores + attn_mask, dim=-1) @ value
+
+        def make_args(*shapes, mask_shape=None):
+            args = [torch.randn(shape, device=self.device) for shape in shapes]
+            if mask_shape is not None:
+                # a bool mask keeps requires_grad off the mask in the training run
+                args.append(torch.rand(mask_shape, device=self.device) > 0.5)
+            return args
+
+        cases = [
+            (dot_prod_attention, [(1, 2, 8, 16), (1, 2, 8, 16), (0, 2, 8, 16)], None),
+            (
+                permuted_dot_prod_attention,
+                [(1, 8, 2, 16), (1, 8, 2, 16), (0, 8, 2, 16)],
+                None,
+            ),
+            (
+                masked_dot_prod_attention,
+                [(1, 2, 8, 16), (1, 2, 8, 16), (1, 2, 8, 0)],
+                (3, 1, 8, 8),
+            ),
+        ]
+        for fn, shapes, mask_shape in cases:
+            self._check_common(
+                fn,
+                args1=make_args(*shapes, mask_shape=mask_shape),
+                contains=False,
+                has_fuse_pattern=False,
+            )
+            self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+        # value and mask batch dims that broadcast to query's must still fuse
+        self._check_common(
+            dot_prod_attention,
+            args1=make_args((2, 2, 8, 16), (2, 2, 8, 16), (2, 2, 8, 16)),
+        )
+        self._check_common(
+            masked_dot_prod_attention,
+            args1=make_args(
+                (2, 2, 8, 16), (2, 2, 8, 16), (2, 2, 8, 16), mask_shape=(1, 1, 8, 8)
+            ),
+        )
+
     def _test_sdpa_rewriter_stacked_layers_with_mask(self):
         # HF BERT shape: stacked attention layers share the batch dim.  Under
         # dynamic shapes the s0*heads size from matmul's reshape is one sym
@@ -2301,8 +2362,8 @@ class TestAttentionFusionDeviceRouting(TestCase):
 
     def _match_for(self, device, **extra_kwargs):
         dev = torch.device(device)
-        tensor = SimpleNamespace(dtype=torch.float32, device=dev)
-        node = SimpleNamespace(meta={"val": tensor})
+        tensor = SimpleNamespace(dtype=torch.float32, device=dev, shape=(2, 4, 8, 16))
+        node = SimpleNamespace(meta={"val": tensor}, users={})
         return SimpleNamespace(
             kwargs={"query": node, "key": node, "value": node, **extra_kwargs},
             nodes=[],
@@ -2475,6 +2536,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         test_pattern_fails_with_mismatched_view_grouping_gpu = TestSDPAPatternRewriterTemplate._test_pattern_fails_with_mismatched_view_grouping
         test_pattern_fails_with_lower_rank_inputs_gpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_lower_rank_inputs
+        )
+        test_pattern_fails_with_broadcast_batch_gpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_broadcast_batch
         )
         test_sdpa_rewriter_stacked_layers_with_mask_gpu = (
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_stacked_layers_with_mask
@@ -2649,6 +2713,9 @@ if RUN_CPU:
         test_pattern_fails_with_mismatched_view_grouping_cpu = TestSDPAPatternRewriterTemplate._test_pattern_fails_with_mismatched_view_grouping
         test_pattern_fails_with_lower_rank_inputs_cpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_lower_rank_inputs
+        )
+        test_pattern_fails_with_broadcast_batch_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_broadcast_batch
         )
         test_sdpa_rewriter_stacked_layers_with_mask_cpu = (
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_stacked_layers_with_mask

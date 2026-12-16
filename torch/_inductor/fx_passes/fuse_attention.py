@@ -4,6 +4,7 @@ import inspect
 import logging
 
 import torch
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from torch.utils._ordered_set import OrderedSet
 
 from ..._dynamo.device_interface import DeviceInterface, get_interface_for_device
@@ -1006,6 +1007,44 @@ def _is_zero_scale(scale) -> bool:
     return isinstance(scale, (float, int)) and scale == 0
 
 
+def _sdpa_layout_val(match, name):
+    # Patterns written for (B, S, H, D) inputs permute them to SDPA's
+    # (B, H, S, D) layout inside the pattern.
+    node = match.kwargs[name]
+    for user in node.users:
+        if (
+            user.target == aten.permute.default
+            and list(user.args[1]) == [0, 2, 1, 3]
+            and user in match.nodes
+        ):
+            return user.meta["val"]
+    return node.meta["val"]
+
+
+def _batch_dims_broadcast_to_query(match) -> bool:
+    # The matmul chain broadcasts the batch dims of all operands, but SDPA's
+    # empty-input early exit returns query's batch dims (e.g. a zero-batch
+    # value broadcast against a batch-1 query), so only fuse when the other
+    # operands broadcast to query's batch dims.
+    query_batch = _sdpa_layout_val(match, "query").shape[:-2]
+    others = [_sdpa_layout_val(match, "key"), _sdpa_layout_val(match, "value")]
+    others += [
+        node.meta["val"]
+        for name, node in match.kwargs.items()
+        if name not in ("query", "key", "value")
+        and isinstance(node, torch.fx.Node)
+        and isinstance(node.meta.get("val"), torch.Tensor)
+    ]
+    for other in others:
+        batch = other.shape[:-2]
+        if len(batch) > len(query_batch):
+            return False
+        for size, query_size in zip(reversed(batch), reversed(query_batch)):
+            if not (guard_or_false(size == query_size) or guard_or_false(size == 1)):
+                return False
+    return True
+
+
 def _sfdp_params_check(match, *, reject_zero_scale=False):
     if not all(k in match.kwargs for k in ("query", "key", "value")):
         raise AssertionError("expected query, key, value in match.kwargs")
@@ -1020,6 +1059,8 @@ def _sfdp_params_check(match, *, reject_zero_scale=False):
     if not (query.dtype == key.dtype == value.dtype) or not (
         query.device == key.device == value.device
     ):
+        return False
+    if not _batch_dims_broadcast_to_query(match):
         return False
     # fused kernels use tf32
     iface = _attention_iface(query.device.type)
