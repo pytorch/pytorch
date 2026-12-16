@@ -9,7 +9,7 @@ import torch
 from torch._inductor.utils import do_bench_using_profiling
 from torch.nn import functional as F
 from torch.nn.functional import SwizzleType
-from torch.testing._internal.common_quantized import mxfp8_32x32_swizzle_f, to_mxfp
+from torch.testing._internal.common_quantized import mxfp8_32x32_f, to_mxfp
 
 
 _KERNELS = {
@@ -51,7 +51,7 @@ def _parse_sizes(value, name):
 
 def _reference_dim_k(input, square, swizzled, qformat):
     if square:
-        return mxfp8_32x32_swizzle_f(input)
+        return mxfp8_32x32_f(input)
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
     scales, qdata = to_mxfp(input, format=qformat, swizzle_type=swizzle_type)
     return qdata, scales

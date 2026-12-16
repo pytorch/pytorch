@@ -828,7 +828,7 @@ def to_mxfp(
     return scale_e8m0_biased, data_lp
 
 
-def mxfp8_32x32_swizzle_f(x, *, swizzle_type=SwizzleType.SWIZZLE_32_4_4):
+def mxfp8_32x32_f(x, *, swizzle_type=SwizzleType.SWIZZLE_32_4_4):
     *lead, d1, d2 = x.shape
     n1, n2 = d1 // 32, d2 // 32
     x_b = (
@@ -854,11 +854,11 @@ def mxfp8_32x32_swizzle_f(x, *, swizzle_type=SwizzleType.SWIZZLE_32_4_4):
     scale_e8m0 = scale_e8m0.squeeze(-1).repeat_interleave(32, dim=0)
     if swizzle_type == SwizzleType.NO_SWIZZLE:
         return qdata, scale_e8m0.view(torch.float8_e8m0fnu)
-    if swizzle_type != SwizzleType.SWIZZLE_32_4_4:
+    elif swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        scale_e8m0 = to_blocked(scale_e8m0).view(torch.float8_e8m0fnu).unsqueeze(0)
+        return qdata, scale_e8m0
+    else:
         raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
-    scale_e8m0 = to_blocked(scale_e8m0).view(torch.float8_e8m0fnu).unsqueeze(0)
-
-    return qdata, scale_e8m0
 
 # Source: https://github.com/pytorch/ao/blob/568c1932a16ae9f30d48da214a88dc0013e98ed8/torchao/prototype/moe_training/utils.py#L310
 def generate_jagged_offs(E, M, multiple_of=16, dtype=torch.int32, device="cuda"):

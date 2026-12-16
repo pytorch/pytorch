@@ -21,7 +21,7 @@ from torch.testing._internal.common_quantized import (
     FP4_MBITS,
     from_blocked,
     from_blocked_format,
-    mxfp8_32x32_swizzle_f,
+    mxfp8_32x32_f,
     to_blocked,
     to_mxfp as to_mxfp_reference,
 )
@@ -64,7 +64,7 @@ def _quantize_mxfp_reference_inner(
     )
     source = (input if dim == 1 else input.t()).contiguous()
     if is_square_scaling:
-        qdata, scales = mxfp8_32x32_swizzle_f(source, swizzle_type=swizzle)
+        qdata, scales = mxfp8_32x32_f(source, swizzle_type=swizzle)
     else:
         mx_format = {torch.float8_e4m3fn: "mxfp8", torch.float4_e2m1fn_x2: "mxfp4"}[
             qdata_dtype
@@ -721,7 +721,7 @@ class TestMXFPReferenceNumerics(TestCase):
         swizzled = swizzle != SwizzleType.NO_SWIZZLE
         data_hp = torch.randn(64, 64, device=device, dtype=input_dtype)
         data_hp[0, 0] = float("nan")
-        qdata_ref, scales_ref = mxfp8_32x32_swizzle_f(data_hp, swizzle_type=swizzle)
+        qdata_ref, scales_ref = mxfp8_32x32_f(data_hp, swizzle_type=swizzle)
         qdata, scales = F.quantize_tensor(
             data_hp,
             **_MXFP8_KWARGS,
@@ -850,7 +850,7 @@ class TestMXFPReferenceNumerics(TestCase):
         swizzle = self._default_swizzle()
         self._require_mxfp8_cast(device, swizzle)
         data_hp = torch.randn(64, 128, dtype=torch.bfloat16, device=device).t()
-        qdata_ref, scales_ref = mxfp8_32x32_swizzle_f(data_hp.t(), swizzle_type=swizzle)
+        qdata_ref, scales_ref = mxfp8_32x32_f(data_hp.t(), swizzle_type=swizzle)
         qdata, scales = F.quantize_tensor(
             data_hp,
             **{**_MXFP8_KWARGS, "dim": (-1, -2)},
