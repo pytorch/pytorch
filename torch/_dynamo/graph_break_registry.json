@@ -3919,6 +3919,16 @@
       ]
     }
   ],
+  "GB6883": [
+    {
+      "Gb_type": "torch.cuda.use_mem_pool with no_grow",
+      "Context": "no_grow={no_grow}",
+      "Explanation": "Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+      "Hints": [
+        "Enter the context outside the compiled region."
+      ]
+    }
+  ],
   "GB0203": [
     {
       "Gb_type": "non-const keys in dict_keys",
