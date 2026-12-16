@@ -1,6 +1,8 @@
 # Owner(s): ["module: tests"]
 
 import gc
+import warnings
+from typing import Any
 
 import torch
 from torch._tensor_iterator import (
@@ -281,13 +283,42 @@ class TestTensorIteratorDevice(TestCase):
         it = TensorIterator(outputs=[None], const_inputs=[a, b])
         self.assertEqual(it.common_dtype, torch.float64)
 
-    def test_resize_outputs(self, device):
+    @parametrize("case", ("empty", "warn", "error", "resize_error"))
+    def test_resize_outputs(self, device: str, case: str) -> None:
         a = torch.zeros(3, 4, device=device)
-        b = torch.zeros(3, 4, device=device)
-        # Pre-allocated zero-element output is reshaped to the broadcast
-        # shape (the docs-recommended pattern for resizable outputs).
-        out = torch.empty(0, device=device)
-        binary_op(out, a, b)
+        b = torch.zeros_like(a)
+        out = torch.empty(0 if case == "empty" else 1, device=device)
+        if case == "resize_error":
+
+            class FailingResize(torch.Tensor):
+                @classmethod
+                def __torch_dispatch__(
+                    cls,
+                    func: torch._ops.OpOverload,
+                    types: tuple[type, ...],
+                    args: tuple[Any, ...] = (),
+                    kwargs: dict[str, Any] | None = None,
+                ) -> Any:
+                    if func is torch.ops.aten.resize_.default:
+                        raise RuntimeError("resize failed")
+                    with torch._C._DisableTorchDispatch():
+                        return func(*args, **(kwargs or {}))
+
+            out = torch.Tensor._make_subclass(FailingResize, out)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            if case == "error":
+                with self.assertRaisesRegex(UserWarning, "was resized"):
+                    binary_op(out, a, b)
+            elif case == "resize_error":
+                with self.assertRaisesRegex(RuntimeError, "resize failed"):
+                    binary_op(out, a, b)
+                return
+            elif case == "warn":
+                with self.assertWarnsRegex(UserWarning, "was resized"):
+                    binary_op(out, a, b)
+            else:
+                binary_op(out, a, b)
         self.assertEqual(tuple(out.shape), (3, 4))
 
     def test_no_resize_outputs(self, device):
