@@ -2223,6 +2223,26 @@ else:
         )
         if torch.version.cuda is not None:
             set_libdevice.assert_called()
+        if config.use_static_triton_launcher:
+            # Without those options, the same int64 version is statically launched.
+            torch._dynamo.reset()
+            launched.clear()
+            compiled = torch.compile(
+                fn, dynamic=True, options={"dual_index_dtype_kernels": True}
+            )
+            with _lowered_int32_limit():
+                self.assertEqual(compiled(x), fn(x))
+                with unittest.mock.patch.object(CachingAutotuner, "run", record):
+                    self._assert_dual_launch(compiled, fn, (y,), y.numel())
+            (int64,) = [
+                k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]
+            ]
+            self.assertTrue(
+                any(
+                    isinstance(r, StaticTritonCompileResult)
+                    for r in int64.compile_results
+                )
+            )
 
     @onlyAccelerator
     @parametrize("form", ["def", "string"])
@@ -2259,12 +2279,23 @@ else:
                 self.assertTrue(os.path.exists(get_path(key, "py")[2]), key)
 
     @onlyAccelerator
-    def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(self, device):
+    @parametrize("fx_compile", ["in_process", "subprocess"])
+    def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(
+        self, device, fx_compile
+    ):
         """A compile saved into an artifact (bundled_autograd_cache: precompile
         capture, AOT compile) compiles the int64 version with the graph's other
         kernels, not on its first launch: the artifact ships only the kernels its
-        compile compiled."""
+        compile compiled. Also when the FX compile runs in a subprocess, which gets the
+        parent's functorch config."""
+        from torch._inductor.compile_fx import FxCompileMode
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        mode = (
+            FxCompileMode.SUBPROCESS
+            if fx_compile == "subprocess"
+            else FxCompileMode.NORMAL
+        )
 
         compiled_kernels = []
         precompile = CachingAutotuner.precompile
@@ -2282,13 +2313,15 @@ else:
             torch._functorch.config.patch(bundled_autograd_cache=True),
             _lowered_int32_limit(),
             unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
+            unittest.mock.patch("torch._inductor.compile_fx.fx_compile_mode", mode),
         ):
             x = torch.randn(64, 512, device=device)
             actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
         self.assertEqual(actual, fn(x))
         self.assertIn("_i64_", code)
         self.assertNotIn("compile_on_first_launch", code)
-        self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+        if fx_compile == "in_process":
+            self.assertTrue(any("_i64_" in name for name in compiled_kernels))
 
     @onlyAccelerator
     def test_dual_index_dtype_int64_compile_forbidden(self, device):
