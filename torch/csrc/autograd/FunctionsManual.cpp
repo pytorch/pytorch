@@ -5049,6 +5049,7 @@ std::tuple<Tensor, Tensor> linalg_solve_triangular_backward(
   const Tensor G_B =
       at::linalg_solve_triangular(A_H, grad, !upper, left, unitriangular);
 
+  // X can be undefined when only B requires a gradient.
   if (A_requires_grad) {
     const Tensor X_H = X.mH();
     Tensor G_A = left ? -at::matmul(G_B, X_H) : -at::matmul(X_H, G_B);
