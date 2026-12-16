@@ -521,45 +521,80 @@ class DeterministicTest(TestCase):
         compiled_sub(a2)
         self.assertEqual(cnt_sub.frame_count, 1)
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    @parametrize("hkv", [8, 1])
-    def test_batch_invariant_flex_decoding(self, hkv):
-        from torch._inductor.utils import run_and_get_code
+    def _flex_decode_inputs(self, q_len, hkv, batch=8):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
         hq = 8
-        enable_gqa = hkv != hq
         bm = create_block_mask(
             lambda b, h, q_idx, kv_idx: kv_idx >= 0,
             None,
             None,
-            1,
+            q_len,
             2048,
             device=GPU_TYPE,
         )
-        q = torch.randn(8, hq, 1, 64, device=GPU_TYPE)
-        k = torch.randn(8, hkv, 2048, 64, device=GPU_TYPE)
-        v = torch.randn(8, hkv, 2048, 64, device=GPU_TYPE)
+
+        def fn(xq, xk, xv):
+            return flex_attention(xq, xk, xv, block_mask=bm, enable_gqa=hkv != hq)
+
+        q = torch.randn(batch, hq, q_len, 64, device=GPU_TYPE)
+        k = torch.randn(batch, hkv, 2048, 64, device=GPU_TYPE)
+        v = torch.randn(batch, hkv, 2048, 64, device=GPU_TYPE)
+        return fn, (q, k, v)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @parametrize("hkv", [8, 1])
+    @parametrize("q_len", [1, 16, 64])
+    def test_batch_invariant_flex_decoding(self, hkv, q_len):
+        from torch._inductor.utils import run_and_get_code
+
+        fn, args = self._flex_decode_inputs(q_len, hkv)
         cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
-
         with inductor_config.patch(batch_invariant=True):
-            compiled = torch.compile(
-                lambda xq, xk, xv: flex_attention(
-                    xq, xk, xv, block_mask=bm, enable_gqa=enable_gqa
-                ),
-                backend=cnt,
-                fullgraph=True,
-            )
-            o8, codes = run_and_get_code(compiled, q, k, v)
-            o5 = compiled(q[:5].clone(), k[:5].clone(), v[:5].clone())
-            o2 = compiled(q[:2].clone(), k[:2].clone(), v[:2].clone())
-            o1 = compiled(q[:1].clone(), k[:1].clone(), v[:1].clone())
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            o8, codes = run_and_get_code(compiled, *args)
+            outs = [compiled(*(t[:b].clone() for t in args)) for b in (5, 2, 1)]
 
+        # The auto-marked batch is dynamic: it takes flex_decoding only for
+        # single-token decode, and the general flex_attention kernel otherwise.
+        self.assertEqual("BLOCK_M_PER_HQ" in "\n".join(codes), q_len == 1)
         self.assertEqual(cnt.frame_count, 1)
-        self.assertIn("BLOCK_M_PER_HQ", "\n".join(codes))
-        self.assertTrue(torch.equal(o1, o8[:1]))
-        self.assertTrue(torch.equal(o2, o8[:2]))
-        self.assertTrue(torch.equal(o5, o8[:5]))
+        for o in outs:
+            self.assertEqual(o.view(torch.int32), o8[: len(o)].view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @parametrize("q_len", [1, 16, 64])
+    def test_batch_invariant_flex_decoding_static_batch(self, q_len):
+        import torch._inductor.kernel.flex.flex_decoding as flex_decoding
+        from torch._inductor.utils import run_and_get_code
+
+        fn, args = self._flex_decode_inputs(q_len, hkv=1)
+        get_split_k = flex_decoding.get_split_k
+        split_batches = []
+
+        def spy(B, H, Mk, device):
+            split_batches.append(B)
+            return get_split_k(B, H, Mk, device)
+
+        outs, used_decode = {}, []
+        with (
+            inductor_config.patch(batch_invariant=True),
+            unittest.mock.patch.object(flex_decoding, "get_split_k", spy),
+        ):
+            for b in (8, 5):
+                torch._dynamo.reset()
+                sliced = [t[:b].clone() for t in args]
+                for t in sliced:
+                    torch._dynamo.mark_static(t, 0)
+                outs[b], codes = run_and_get_code(torch.compile(fn), *sliced)
+                used_decode.append("BLOCK_M_PER_HQ" in "\n".join(codes))
+
+        # A static batch takes flex_decoding as on main. Only single-token decode
+        # splits KV as for B=1; longer queries use main's B-dependent split.
+        self.assertEqual(used_decode, [True, True])
+        self.assertEqual(split_batches, [1, 1] if q_len == 1 else [8, 5])
+        if q_len == 1:
+            self.assertEqual(outs[5].view(torch.int32), outs[8][:5].view(torch.int32))
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
