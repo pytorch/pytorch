@@ -2528,6 +2528,9 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         if (extern_libs_key := FxGraphCache._current_extern_libs_key()) is not None:
             compiled_graph.extern_libs_key = extern_libs_key
         disk_compiled_graph = copy(compiled_graph)
+        # The debug lines are about 60% of an entry. A cache hit recomputes
+        # them from the key, so the stored copy is never read.
+        disk_compiled_graph._fx_graph_cache_debug_lines = None
         disk_compiled_graph.prepare_for_serialization()
 
         try:

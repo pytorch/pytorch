@@ -956,6 +956,40 @@ class TestFxGraphCache(TestCase):
             any("example_inputs[0]" in line for line in cache_payloads[0]["components"])
         )
 
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @functorch_config.patch({"enable_autograd_cache": False})
+    def test_fx_graph_cache_entry_omits_hash_components(self):
+        def fn(x):
+            return x.sin() + 1
+
+        def compile_and_get_cache_payload():
+            torch._dynamo.reset()
+            with mock.patch("torch._inductor.compile_fx.trace_structured") as trace:
+                torch.compile(fn, backend="inductor")(torch.ones(2))
+            [payload] = [
+                json.loads(call.kwargs["payload_fn"]())
+                for call in trace.call_args_list
+                if "metadata_fn" in call.kwargs
+                and call.kwargs["metadata_fn"]()["name"].startswith("fx_graph_cache_")
+            ]
+            return payload
+
+        with fresh_cache():
+            miss = compile_and_get_cache_payload()
+            [entry_path] = [
+                os.path.join(dir, name)
+                for dir, _, names in os.walk(FxGraphCache._get_tmp_dir())
+                for name in names
+            ]
+            with open(entry_path, "rb") as f:
+                self.assertIsNone(pickle.load(f)._fx_graph_cache_debug_lines)
+            hit = compile_and_get_cache_payload()
+
+        self.assertEqual((miss["cache_state"], hit["cache_state"]), ("miss", "hit"))
+        # A hit recomputes the components from the key instead of the entry.
+        self.assertTrue(hit["components"])
+        self.assertEqual(hit["components"], miss["components"])
+
     @_skip_if_gpu_unavailable
     @_skip_if_cuda_bfloat16_unsupported
     @decorateIf(
