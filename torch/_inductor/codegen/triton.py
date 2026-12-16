@@ -28,7 +28,6 @@ import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
 from torch._prims_common import is_integer_dtype, type_to_dtype
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
@@ -9761,17 +9760,8 @@ def template_reduction_epilogue_supported(
     ):
         return False
     size = template.get_size()
-    # N sets whether a tile spans the rows, so it must be static; a dynamic M
-    # must be backed for hints. SizeHintMultiKernel is untested here.
-    # The batched (bmm) template specializes dynamic sizes.
-    if not all(isinstance(s, sympy.Integer) for s in size[1:]) or (
-        not isinstance(size[0], sympy.Integer)
-        and (
-            len(size) == 3
-            or free_unbacked_symbols(size[0])
-            or config.multi_kernel_hints
-        )
-    ):
+    # Dynamic sizes are untested: the Blackwell templates specialize them.
+    if not all(isinstance(s, sympy.Integer) for s in size):
         return False
     if template.get_stride() != ir.FlexibleLayout.contiguous_strides(size):
         return False
