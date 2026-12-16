@@ -666,6 +666,14 @@ class TestPruningNN(NNTestCase):
         expected_nweight = torch.tensor([[0, 0, -2]]).to(dtype=n.weight.dtype)
         self.assertEqual(expected_nweight, n.weight)
 
+    def test_global_pruning_generator(self):
+        m = nn.Linear(4, 4)
+        params_to_prune = ((m, "weight") for _ in range(1))
+        prune.global_unstructured(
+            params_to_prune, pruning_method=prune.L1Unstructured, amount=0.5
+        )
+        self.assertTrue(prune.is_pruned(m))
+
     def test_global_pruning_importance_scores(self):
         r"""Test that global l1 unstructured pruning over 2 parameters removes
         the `amount=4` smallest global weights across the 2 parameters.
