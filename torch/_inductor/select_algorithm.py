@@ -44,7 +44,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._filelock import FileLock
 from torch.utils._ordered_set import OrderedSet
 
-from ..utils._sympy.functions import CeilDiv, FloorDiv, Max, Min
+from ..utils._sympy.functions import CeilDiv, FloorDiv, Max, Min, ModularIndexing
 from ..utils._sympy.symbol import symbol_is_type, SymT
 from . import config, ir
 from .autotune_process import (
@@ -856,6 +856,21 @@ class TritonTemplateKernel(TritonKernel):
         # shape and, for a batched output, rows per batch M (see _tile_tma_store).
         self._tile_tma_store_ctx: (
             tuple[list[sympy.Symbol], list[sympy.Expr], tuple[int, int], int | None]
+            | None
+        ) = None
+        # In a row reduction pass with tma_load_epilogue_inputs: the tile's
+        # index symbols, origin in the [B * M, N] view of the output, origin
+        # within a batch (None unless batched), rows per batch and tile shape.
+        # Unlike stores, loads also cover batched and partial tiles, as rows a
+        # tile doesn't own are masked out. See _tile_tma_load.
+        self._tile_tma_load_ctx: (
+            tuple[
+                list[sympy.Symbol],
+                tuple[sympy.Expr, sympy.Expr],
+                tuple[sympy.Expr, sympy.Expr] | None,
+                int | None,
+                tuple[int, int],
+            ]
             | None
         ) = None
         # Epilogue nodes codegen'd after the kernel call instead of fused into it.
@@ -2632,20 +2647,80 @@ class TritonTemplateKernel(TritonKernel):
         _tile_tma_store writes full-tile outputs; None falls back to tl.load."""
         if name not in self.tma_load_epilogue_inputs:
             return None
-        access = self._tile_tma_descriptor(name, index, self.args.input(name))
-        ctx = self._tile_tma_store_ctx
+        access = self._tile_tma_load_descriptor(name, index, self.args.input(name))
+        ctx = self._tile_tma_load_ctx
         if access is None or ctx is None:
             return None
-        desc, offsets, block = access
+        desc, offsets = access
         line, dtype = f"{desc}.load([{offsets}])", V.graph.get_buffer(name).get_dtype()
-        if len(block) == 3:
-            line = f"tl.reshape({line}, [{ctx[2][0]}, {ctx[2][1]}])"
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
         ):
             line, dtype = f"{line}.to(tl.float32)", torch.float32
-        return self.cse.generate(self.loads, line, dtype=dtype, shape=ctx[2])
+        return self.cse.generate(self.loads, line, dtype=dtype, shape=ctx[4])
+
+    def _tile_tma_load_descriptor(
+        self, name: str, index: sympy.Expr, var: str
+    ) -> tuple[str, str] | None:
+        """The rank-2 tensor descriptor of input name (kernel arg var) over the
+        row pass's tile, and its offsets. An input the size of the output is
+        read as its [B * M, N] view at the tile's flat origin: rows past a
+        batch's M read the next batch's, or TMA's zeros past the end, which the
+        row pass masks out. A row-major [M, N] input broadcast over the batches
+        is read at the tile's origin within its batch. None if index is
+        neither."""
+        ctx = self._tile_tma_load_ctx
+        if ctx is None:
+            return None
+        (x, r), flat, within, rows_per_batch, (rows, cols) = ctx
+        layout = V.graph.get_buffer(name).get_layout()
+        tile_index = index.xreplace(
+            {s: e.expr for s, e in self.range_tree_nodes.items()}
+        )
+        shape = [sympy_product(layout.size[:-1]), layout.size[-1]]
+        strides = [layout.stride[-2], layout.stride[-1]]
+        # A [B, M, N] input indexed by batch and row within it, e.g.
+        # 12288 * (x // 96) + 128 * ModularIndexing(x, 1, 96), is row-major in x.
+        flat_index = sympy.expand(
+            tile_index.replace(
+                lambda e: isinstance(e, ModularIndexing) and e.args[1] == 1,
+                lambda e: e.args[0] - e.args[2] * FloorDiv(e.args[0], e.args[2]),
+            )
+        )
+        if flat_index == sympy.expand(strides[0] * x + r):
+            origin = flat
+        elif (
+            within is not None
+            and len(layout.size) == 2
+            and V.graph.sizevars.statically_known_equals(layout.size[0], rows_per_batch)
+            and tile_index == strides[0] * ModularIndexing(x, 1, rows_per_batch) + r
+        ):
+            origin = within
+        else:
+            return None
+        if not all(self._tma_dim_fits_int32(name, size) for size in shape):
+            return None
+        offsets = ", ".join(
+            texpr(o) if self.index_dtype == "tl.int32" else f"({texpr(o)}).to(tl.int32)"
+            for o in origin
+        )
+        # Keyed apart from a template descriptor of the same arg, e.g. rank 3.
+        key = f"{var}:tile"
+        desc = self.prologue_cache.get(key)
+        if desc is None:
+            desc = f"tma_descriptor{next(self.block_ptr_id)}"
+            self.prologue.writeline(
+                DeferredLine(
+                    name,
+                    f"{desc} = tl.make_tensor_descriptor({var}, "
+                    f"shape={self.index_to_str(shape)}, strides={strides}, "
+                    f"block_shape=[{rows}, {cols}])",
+                )
+            )
+            self.prologue_cache[key] = desc
+        self._device_tma_buffers.add(name)
+        return desc, offsets
 
     def _tile_tma_descriptor(
         self, name: str, index: sympy.Expr, var: str
@@ -2672,8 +2747,8 @@ class TritonTemplateKernel(TritonKernel):
         block, key = [rows, cols], var
         if len(origin) == 3:
             # A batched tile may end past its batch's M: a [B, M, N] view with a
-            # (1, rows, cols) block makes TMA clip (store) or zero-fill (load) those
-            # rows instead of touching the next batch.
+            # (1, rows, cols) block makes TMA clip those rows instead of writing
+            # the next batch.
             if rows_per_batch is None:
                 raise AssertionError("a batched tile origin needs rows_per_batch")
             sizevars = V.graph.sizevars
@@ -2925,7 +3000,7 @@ class TritonTemplateKernel(TritonKernel):
         """The other buffers the epilogue reads that a TMA load can read whole,
         with their staged bytes; smaller inputs (e.g. a norm weight) keep tl.load."""
         staged = self._staged_tile_elems()
-        if staged is None or self.meta.get("EPILOGUE_SUBTILE", 1) != 1:
+        if staged is None:
             return []
         produced = OrderedSet(
             [self.output_node.get_name(), *template_node.get_buffer_names()]
@@ -2941,12 +3016,33 @@ class TritonTemplateKernel(TritonKernel):
                 if (
                     buf is not None
                     and not ir.is_unaligned(buf)
-                    and self._is_full_tile_tma_layout(
-                        dep.name, layout := buf.get_layout()
+                    and (
+                        self._is_full_tile_tma_layout(
+                            dep.name, layout := buf.get_layout()
+                        )
+                        or self._is_batch_broadcast_tma_layout(layout)
                     )
                 ):
                     inputs[dep.name] = staged * layout.dtype.itemsize
         return list(inputs.items())
+
+    def _is_batch_broadcast_tma_layout(self, layout: ir.Layout) -> bool:
+        """Whether layout is a static row-major [M, N] input broadcast over the
+        batches of a [B, M, N] output, which a rank-2 descriptor reads."""
+        size = self.output_node.get_size()
+        return (
+            len(size) == 3
+            and len(layout.size) == 2
+            and all(
+                isinstance(x, (int, sympy.Integer))
+                for x in (*size[1:], *layout.size, *layout.stride, layout.offset)
+            )
+            and list(layout.size) == list(size[1:])
+            and layout.offset == 0
+            and layout.stride[-1] == 1
+            and layout.stride[0] == layout.size[1]
+            and can_use_tma(output_layout=layout)
+        )
 
     def _is_full_tile_tma_layout(self, name: str, layout: ir.Layout) -> bool:
         """Whether a TMA descriptor can cover the buffer in template output tiles:
@@ -3682,11 +3778,19 @@ class TritonTemplateKernel(TritonKernel):
                 (rows, cols),
                 rows_per_batch,
             )
-            if (self.tma_store or self.tma_load_epilogue_inputs)
-            and not partial
-            and subtiles == 1
+            if self.tma_store and not partial and subtiles == 1
             else None
         )
+        tile_tma_load_ctx = None
+        if self.tma_load_epilogue_inputs and not (columns or per_batch):
+            within = origin[1:] if len(origin) == 3 else None
+            tile_tma_load_ctx = (
+                tile_syms,
+                offsets,
+                within,
+                rows_per_batch,
+                (rows, cols),
+            )
         with (
             self.use_range_trees(range_trees),
             patch.object(self.cse, "store_cache", store_cache),
@@ -3703,6 +3807,7 @@ class TritonTemplateKernel(TritonKernel):
                 tma_store=False,
                 tma_load_for_template_epilogue=False,
                 _tile_tma_store_ctx=tile_tma_store_ctx,
+                _tile_tma_load_ctx=tile_tma_load_ctx,
             ),
         ):
             for tree in range_trees:
