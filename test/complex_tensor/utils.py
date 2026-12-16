@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from enum import auto, Flag
 from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.complex_tensor._ops.common import (
     _as_complex_tensor,
     _as_interleaved,
@@ -41,6 +42,7 @@ class Variant(Flag):
     OpInterleaved = auto()
     GradCheck = auto()
     Distributed = auto()
+    Compiled = auto()
 
 
 def _as_local(arg: DTensor | Any) -> torch.Tensor | Any:
@@ -209,6 +211,15 @@ class TestCase(PytorchTestCase):
 
             self.assertSameResult(expected, actual, **kwargs)
 
+    def run_compiled(self, fn: Callable[..., Any], run: Callable[..., Any]) -> Any:
+        """Call `run` on the compiled `fn`, checking that it didn't fall back to eager."""
+        # Each sample recompiles; reset so the recompile limit isn't hit.
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        result = run(torch.compile(fn, backend=counter, fullgraph=True))
+        self.assertGreater(counter.frame_count, 0)
+        return result
+
     def check_consistency_compiled(
         self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant
     ):
@@ -223,27 +234,25 @@ class TestCase(PytorchTestCase):
             variant=variant,
         )
         self.conditional_skip(desc)
+        self.conditional_skip(replace(desc, variant=Variant.Compiled))
         kwargs = self.get_extra_kwargs(desc)
 
         sample_inputs = op.sample_inputs(device, dtype)
 
         for sample_input in sample_inputs:
 
-            def expected(sample_input=sample_input):
-                return op(
+            def run(f, sample_input=sample_input):
+                return f(
                     sample_input.input,
                     *sample_input.args,
                     **sample_input.kwargs,
                 )
 
-            def actual(sample_input=sample_input):
-                return torch.compile(op)(
-                    sample_input.input,
-                    *sample_input.args,
-                    **sample_input.kwargs,
-                )
-
-            self.assertSameResult(expected, actual, **kwargs)
+            self.assertSameResult(
+                lambda run=run: run(op),
+                lambda run=run: self.run_compiled(op, run),
+                **kwargs,
+            )
 
     @classmethod
     def setUpClass(cls):
@@ -357,9 +366,7 @@ class TestCase(PytorchTestCase):
                 return outs, grads
 
             def actual(fn=fn, run=run) -> Any:
-                # Each sample recompiles; reset so the recompile limit isn't hit.
-                torch._dynamo.reset()
-                return run(torch.compile(fn))
+                return self.run_compiled(fn, run)
 
             self.assertSameResult(lambda run=run, fn=fn: run(fn), actual, **tol)
 

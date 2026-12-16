@@ -379,7 +379,7 @@ def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch
     if fmt != torch.contiguous_format:
         end = end.contiguous(memory_format=fmt)
     diff = end - start
-    if weight >= 0.5 or weight <= -0.5:
+    if abs(weight) >= 0.5:
         return torch.add(end, diff, alpha=-(1.0 - weight))
     return torch.add(start, diff, alpha=weight)
 

@@ -106,6 +106,12 @@ SKIPS = {
     Descriptor(
         op=aten.index_fill, variant=Variant.OpInterleaved
     ): "prims.copy_strided not implemented",
+    Descriptor(op=aten.allclose, variant=Variant.Compiled): "Data-dependent output",
+    Descriptor(op=aten.item, variant=Variant.Compiled): "Graph break",
+    Descriptor(op=aten.resize_, variant=Variant.Compiled): "Graph break",
+    Descriptor(
+        op=aten.randn, variant=Variant.Compiled
+    ): "Graph break in the OpInfo's `freeze_rng_state`",
 }
 
 EXTRA_KWARGS = {
@@ -646,6 +652,69 @@ class TestComplexTensorGeneric(TestCase):
         self.assertEqual(x.shape, (3, 4))
         self.assertEqual(x.as_interleaved().shape, (3, 4))
         self.assertEqual(x.as_interleaved().flatten()[:2], t)
+
+    def test_interleaved_unsqueeze_inplace(self):
+        from torch._subclasses.complex_tensor import InterleavedComplexTensor
+
+        t = torch.randn(2, 3, dtype=torch.complex64)
+        x = InterleavedComplexTensor(t)
+        x.unsqueeze_(0)
+
+        self.assertEqual(x.shape, (1, 2, 3))
+        self.assertEqual(x.stride(), x.as_interleaved().stride())
+        self.assertEqual(x.as_interleaved(), t.unsqueeze(0))
+
+    @parametrize("inference_mode", [False, True])
+    @parametrize("conj", [False, True])
+    @parametrize("neg", [False, True])
+    @parametrize(
+        "op",
+        [
+            "conj",
+            "_neg_view",
+            "resolve_conj",
+            "resolve_neg",
+            "view_as_real",
+            "real",
+            "imag",
+            "vdot",
+            "unsqueeze_",
+            "copy_",
+            "add_",
+            "mul_",
+            "fill_",
+        ],
+    )
+    def test_conj_neg_bits(self, op: str, neg: bool, conj: bool, inference_mode: bool):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        other = torch.tensor([5 + 6j, 7 + 8j])
+        fn = {
+            "vdot": lambda t: torch.vdot(t, other),
+            "view_as_real": lambda t: torch.view_as_real(t.resolve_conj()),
+            "unsqueeze_": lambda t: t.unsqueeze_(0),
+            "copy_": lambda t: t.copy_(other),
+            "add_": lambda t: t.add_(other),
+            "mul_": lambda t: t.mul_(other),
+            "fill_": lambda t: t.fill_(2j),
+        }.get(op, getattr(torch, op, None))
+
+        with torch.inference_mode(inference_mode):
+            expected = torch.tensor([1 + 2j, 3 - 4j])
+            re, im = expected.real.clone(), expected.imag.clone()
+            x = ComplexTensor(
+                torch._neg_view(-re) if neg else re,
+                torch._neg_view(-im) if neg != conj else im,
+            )
+            self.assertEqual(x.is_neg(), neg)
+            self.assertEqual(x.is_conj(), conj)
+
+            out, ref = fn(x), fn(expected)
+            if op.endswith("_"):
+                out, ref = x, expected
+            if isinstance(out, ComplexTensor):
+                out = out.as_interleaved()
+            self.assertEqual(out, ref)
 
     def test_interleaved_rejects_invalid_input(self):
         from torch._subclasses.complex_tensor import InterleavedComplexTensor
