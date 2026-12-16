@@ -4110,7 +4110,7 @@ make_fallback(aten._fused_rms_norm, warn=False)  # (MPS-only and faster than dec
 if torch.xpu._is_compiled() or torch.cuda._is_compiled():
     make_fallback(
         aten.embedding_dense_backward, warn=False
-    )  # (always on XPU; on CUDA in deterministic mode)
+    )  # (always on XPU; on CUDA in deterministic mode or for large fp16/bf16 tables)
 
 if torch.mtia._is_compiled():
     make_fallback(
