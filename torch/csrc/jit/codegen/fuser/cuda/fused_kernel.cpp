@@ -186,9 +186,6 @@ void FusedKernelCUDA::launch_raw(
     const uint32_t numel,
     std::vector<void*>& arguments) const {
   at::cuda::CUDAGuard guard{device_};
-  // Hacked at::DeviceGuard (see note above)
-  const auto prior_device = at::cuda::current_device();
-  at::cuda::set_device(device_);
 
   const auto nBlocks = std::min(maxBlocks_, ceilDiv(numel, kBlockSize));
 
@@ -225,9 +222,6 @@ void FusedKernelCUDA::launch_raw(
       stream,
       arguments.data(),
       nullptr));
-
-  // Resets device (see at::DeviceGuard notes above)
-  at::cuda::set_device(prior_device);
 }
 
 FusedKernelCUDA::~FusedKernelCUDA() {
