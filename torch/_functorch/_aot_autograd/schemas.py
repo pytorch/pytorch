@@ -17,6 +17,11 @@ import torch
 import torch.utils._pytree as pytree
 from torch import SymInt, Tensor
 from torch._custom_class_base import CustomClassBase
+from torch._prims_common import (
+    compute_elementwise_output_strides,
+    is_non_overlapping_and_dense_or_false,
+    suggest_memory_format,
+)
 from torch._subclasses.fake_tensor import is_fake, is_fake_tensor
 from torch.fx.experimental._backward_state import BackwardState
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
@@ -203,7 +208,7 @@ def _has_internal_overlap(t: torch.Tensor) -> bool:
 
 @dataclass
 class MemoryFormatMeta:
-    # For static shapes we assume tangents have the same strideness as outputs
+    # For static shapes we guess the output's strides; see Note [Tangents memory format].
     size: Sequence[int] | None = None
     stride: Sequence[int] | None = None
 
@@ -240,13 +245,17 @@ class MemoryFormatMeta:
 
         if use_memory_format:
             return MemoryFormatMeta(
-                # pyrefly: ignore [unbound-name]
-                memory_format=torch._prims_common.suggest_memory_format(t),
+                memory_format=suggest_memory_format(t),
             )
+
+        stride = t.stride()
+        if not is_non_overlapping_and_dense_or_false(t):
+            # See Note [Tangents memory format].
+            stride = compute_elementwise_output_strides(t)
 
         return MemoryFormatMeta(
             size=t.size(),
-            stride=t.stride(),
+            stride=stride,
         )
 
 

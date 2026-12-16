@@ -48,7 +48,7 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_quantized import (
-    _bfloat16_to_float4_e2m1fn_x2,
+    _float32_to_float4_e2m1fn_x2,
     data_to_nvfp4_scale,
     from_blocked,
     to_blocked as to_blocked_reference,
@@ -844,10 +844,14 @@ class TestFlexGemmRuntimeHelpers(TestCase):
             tile_m=128, tile_n=128, cluster_m=1, pingpong=False, device_capacity=10
         )
         sm120 = dataclasses.replace(sm100, pingpong=True, device_capacity=12)
+        sm120_coop = dataclasses.replace(sm100, pingpong=False, device_capacity=12)
         self.assertTrue(grouped_reduce_supports_config(sm100, axis=1, group=32))
         self.assertFalse(grouped_reduce_supports_config(sm120, axis=1, group=16))
         self.assertFalse(grouped_reduce_supports_config(sm120, axis=1, group=32))
-        self.assertTrue(grouped_reduce_supports_config(sm120, axis=0, group=32))
+        self.assertFalse(grouped_reduce_supports_config(sm120, axis=0, group=32))
+        self.assertTrue(grouped_reduce_supports_config(sm120, axis=0, group=16))
+        self.assertTrue(grouped_reduce_supports_config(sm120, axis=0, group=64))
+        self.assertTrue(grouped_reduce_supports_config(sm120_coop, axis=0, group=32))
 
     @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
     @parametrize("capacity", (9, 10, 11, 12))
@@ -885,6 +889,76 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         expected = capacity in (10, 11) and not swap_ab
         self.assertEqual(InterleavedMainStore("out").supports_config(config), expected)
         self.assertEqual(InterleavedTileLoad("h").supports_config(config), expected)
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    def test_grouped_main_store_sm90_legality(self):
+        _skip_unless_quack_deps(self, block_copy=True)
+        from torch._inductor.kernel.flex_gemm.quack_ops.main_store import (
+            GroupedMainStore,
+        )
+        from torch._vendor.quack.gemm_config import GemmConfig
+
+        sm90 = GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=True, device_capacity=9
+        )
+        pair = GroupedMainStore("main", 2)
+        self.assertTrue(pair.supports_config(sm90))
+        self.assertTrue(pair.supports_config(dataclasses.replace(sm90, tile_n=192)))
+        # The SM90 STSM store needs tile_n % 32; group 4 and paired fragment
+        # reductions are not supported on SM90.
+        self.assertFalse(pair.supports_config(dataclasses.replace(sm90, tile_n=208)))
+        self.assertFalse(pair.supports_config(dataclasses.replace(sm90, swap_ab=True)))
+        self.assertFalse(GroupedMainStore("main", 4).supports_config(sm90))
+        self.assertFalse(
+            GroupedMainStore("main", 2, min_fragment_n=64).supports_config(sm90)
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    def test_grouped_reduce_sm90_legality(self):
+        _skip_unless_quack_deps(self, block_copy=True)
+        from torch._inductor.kernel.flex_gemm.quack_ops.grouped_reduce import (
+            GroupedLocalReduce,
+            GroupedLocalReduceFeed,
+        )
+        from torch._vendor.quack.gemm_config import GemmConfig
+
+        pingpong = GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=2, pingpong=True, device_capacity=9
+        )
+        coop = dataclasses.replace(
+            pingpong, tile_n=256, cluster_m=1, cluster_n=2, pingpong=False
+        )
+
+        def feed(group):
+            return GroupedLocalReduceFeed("r", axis=0, group=group, combine="max")
+
+        def sink(axis, group):
+            return GroupedLocalReduce("r", axis=axis, group=group)
+
+        sm120 = dataclasses.replace(coop, tile_n=128, cluster_n=1, device_capacity=12)
+        sm100 = dataclasses.replace(sm120, device_capacity=10)
+        split_n = dataclasses.replace(coop, tile_m=192, tile_n=192)
+        for op, cfg, expected in (
+            # WGMMA threads own rows r and r + 8; in-pass feed shuffles 8 row lanes.
+            (feed(8), coop, True),
+            (feed(16), coop, False),
+            (feed(8), sm120, True),
+            (feed(16), sm120, False),
+            (feed(32), sm100, True),
+            # Wide M sinks stitch warps inside one 64-row (pingpong/SM120) or 128-row (coop) subtile.
+            (sink(0, 16), pingpong, True),
+            (sink(0, 64), pingpong, True),
+            (sink(0, 128), pingpong, False),
+            (sink(0, 128), coop, True),
+            (sink(0, 64), sm120, True),
+            (sink(0, 128), sm120, False),
+            # N sinks fold interleaved column runs; cooperative N-split tiles are unsupported.
+            (sink(1, 4), coop, True),
+            (sink(1, 128), coop, True),
+            (sink(1, 32), split_n, False),
+        ):
+            self.assertEqual(op.supports_config(cfg), expected)
+        self.assertIn("axis-0 groups <= 8", feed(16).config_support_error([coop]))
 
     def test_post_grad_addmm_fusion_preserves_flex_gemm_body_mm(self):
         from torch._higher_order_ops.flex_gemm import mark_flex_gemm_body_gemm_node
@@ -1287,6 +1361,116 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         )
         self.assertEqual(len(shape_env.guards), 1)
 
+    @parametrize(
+        "case",
+        (
+            ("capture", 1, lambda x, r, acc, row, col: r - x * col.view(1, 8, 2), None),
+            ("transform", 1, lambda x, r, acc, row, col: r - x.exp(), None),
+            ("sibling", 1, lambda x, r, acc, row, col: r - acc.view(4, 8, 2) * 2, None),
+            ("m_scale", 0, lambda x, r, acc, row, col: x * 2.0 - r, None),
+            (
+                "m_row_capture",
+                0,
+                lambda x, r, acc, row, col: x * row.view(2, 2, 1) - r,
+                None,
+            ),
+            (
+                "m_column_capture",
+                0,
+                lambda x, r, acc, row, col: x * col.view(1, 1, 16) - r,
+                "different grouped layouts",
+            ),
+            (
+                "mixed_views",
+                1,
+                lambda x, r, acc, row, col: r - x * acc.view(4, 8, 2).exp(),
+                "recognized broadcast",
+            ),
+            (
+                "second_reduction",
+                1,
+                lambda x, r, acc, row, col: r - x * x.amax(-1, keepdim=True),
+                "one generated physical reduction",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_feed_main_scaled_source_analysis(self, case):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        _, axis, combine, error = case
+        shape, dim = ((2, 2, 16), 1) if axis == 0 else ((4, 8, 2), -1)
+
+        def body(a, b, row, col):
+            acc = torch.mm(a, b)
+            x = acc.view(shape)
+            return combine(x, x.sum(dim, keepdim=True), acc, row, col).view(4, 16)
+
+        a, b = torch.randn(4, 8), torch.randn(8, 16)
+        graph_module = make_fx(body)(a, b, torch.randn(4, 1), torch.randn(1, 16))
+        gemm = gemm_node(graph_module, torch.ops.aten.mm.default)
+        if error is not None:
+            with self.assertRaisesRegex(NotImplementedError, error):
+                analyze_flex_gemm_epilogue(graph_module, gemm)
+            return
+        analysis = analyze_flex_gemm_epilogue(graph_module, gemm)
+        local_reduce = analysis.outputs.local_reduce
+        self.assertTrue(local_reduce.feeds_main)
+        self.assertEqual(local_reduce.match.geometry.axis, axis)
+
+    def test_m_axis_pointwise_main_with_large_group_aux_not_rejected_as_feed_main(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def body(a, b):
+            acc = torch.mm(a, b)
+            x = acc.view(2, 64, 16)
+            return (x.exp() * x.sigmoid()).view(128, 16), x.abs().amax(1)
+
+        graph_module = make_fx(body)(torch.randn(128, 8), torch.randn(8, 16))
+        analysis = analyze_flex_gemm_epilogue(
+            graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+        )
+        local_reduce = analysis.outputs.local_reduce
+        self.assertIsNotNone(local_reduce)
+        self.assertFalse(local_reduce.feeds_main)
+        self.assertEqual(local_reduce.match.geometry.axis, 0)
+        self.assertEqual(local_reduce.match.geometry.group, 64)
+
+    def test_n_axis_grouped_rejects_unviewed_col_capture_when_m_equals_n_groups(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for expr in (
+            lambda x, r, col: (r - x * col).view(8, 16),
+            lambda x, r, col: (x - r * col).view(8, 16),
+        ):
+
+            def body(a, b, col):
+                acc = torch.mm(a, b)
+                x = acc.view(8, 8, 2)
+                return expr(x, x.sum(-1, keepdim=True), col)
+
+            graph_module = make_fx(body)(
+                torch.randn(8, 8), torch.randn(8, 16), torch.randn(8, 1)
+            )
+            with self.assertRaisesRegex(
+                NotImplementedError, "different grouped layouts"
+            ):
+                analyze_flex_gemm_epilogue(
+                    graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+                )
+
     def test_output_contraction_does_not_contract_other_axes(self):
         from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
             analyze_flex_gemm_epilogue,
@@ -1578,20 +1762,18 @@ class FlexGemmTestCase(TestCase):
         """Return quantized tensors, scales, public options, and a native GEMM reference."""
 
         global_a, global_b = (None, None) if global_scales is None else global_scales
-        a = torch.randn(m, k, device=device, dtype=torch.bfloat16)
-        b = torch.randn(n, k, device=device, dtype=torch.bfloat16) / math.sqrt(k)
+        a = torch.randn(m, k, device=device, dtype=torch.float32)
+        b = torch.randn(n, k, device=device, dtype=torch.float32) / math.sqrt(k)
         operands, scales = [], []
         for value, global_scale in zip((a, b), (global_a, global_b)):
             if global_scale is not None:
-                value = value.float() / global_scale
+                value = value / global_scale
             if format_name == "mxfp8_e4m3":
                 scale, quantized = to_mxfp(value)
             else:
                 scale = data_to_nvfp4_scale(value)
                 normalized = value.unflatten(-1, (-1, 16)) / scale.float().unsqueeze(-1)
-                quantized = _bfloat16_to_float4_e2m1fn_x2(
-                    normalized.flatten(-2).bfloat16()
-                )
+                quantized = _float32_to_float4_e2m1fn_x2(normalized.flatten(-2))
             operands.append(quantized)
             scales.append([to_blocked_reference(scale)])
             if global_scale is not None:
@@ -2603,6 +2785,175 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
 
         with self.assertRaisesRegex(Exception, "currently support only aten.mm"):
             torch.compile(addmm_fn, backend="inductor", fullgraph=True)(bias, a, b)
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @parametrize(
+        "case",
+        (
+            # QuACK reads tiles per batch; a batch-shared tile is not a bmm capture.
+            (
+                "shared_tile",
+                torch.bmm,
+                lambda acc, t: acc * t,
+                (4, 5),
+                "captured tensor epilogue args must match",
+            ),
+            (
+                "aux",
+                torch.bmm,
+                lambda acc, t: (acc * t, acc + 1),
+                (2, 1, 5),
+                "generic aux tuple epilogues currently support only",
+            ),
+            (
+                "baddbmm",
+                torch.baddbmm,
+                lambda acc, t: acc * t,
+                (2, 1, 5),
+                "captured tensor reads currently support only aten.mm, aten.bmm",
+            ),
+            # An expanded [B, M, 2N] main output would read the row in the wrong domain.
+            (
+                "output_transform",
+                torch.bmm,
+                lambda acc, t: torch.cat([acc * t, acc], -1),
+                (2, 1, 8),
+                "shape-preserving main output",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_generated_bmm_capture_rejects_unsupported_scope(self, case):
+        _, gemm, epilogue, capture_shape, error = case
+        n = capture_shape[-1]
+        a, b = torch.randn(2, 4, 8), torch.randn(2, 8, n)
+        operands = (torch.randn(2, 4, n), a, b) if gemm is torch.baddbmm else (a, b)
+
+        def fn(capture, *operands):
+            return flex_gemm(
+                gemm,
+                operands,
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        with self.assertRaisesRegex(Exception, error):
+            torch.compile(fn, backend="inductor", fullgraph=True)(
+                torch.randn(capture_shape), *operands
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("cutlass"), "requires CuTeDSL")
+    @parametrize(
+        "case",
+        (
+            (
+                "vector",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * c.view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "cast_column",
+                torch.bmm,
+                (8, 1),
+                lambda acc, c: acc * c.bfloat16().float().view(8, 1, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "squeezed_row",
+                torch.bmm,
+                (8, 1, 8),
+                lambda acc, c: acc * c.squeeze(1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "prims_reshape",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * torch.ops.prims.reshape.default(c, [8, 1, 1]),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "dtype_view",
+                torch.bmm,
+                (8,),
+                lambda acc, c: acc * c.view(torch.int32).float(),
+                "reshape or reinterpret captures",
+            ),
+            # Eager scales each batch; a [B, 1] capture would read as a column.
+            (
+                "flattened_acc",
+                torch.bmm,
+                (8, 1),
+                lambda acc, c: (acc.view(8, 64) * c).view(8, 8, 8),
+                r"keep the \[B, M, N\] axes",
+            ),
+            # Non-bmm epilogues also drop non-terminal dtype views and axis flips.
+            (
+                "mm_axis_flip",
+                torch.mm,
+                (1, 8),
+                lambda acc, c: acc * c.view(8, 1),
+                "reshape or reinterpret captures",
+            ),
+            (
+                "mm_nonterminal_dtype_view",
+                torch.mm,
+                (1, 8),
+                lambda acc, c: acc.view(torch.int32).float() + c,
+                "GEMM-derived dtype views must be terminal",
+            ),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_epilogue_rejects_axis_and_dtype_views(self, case):
+        _, gemm, shape, epilogue, fix = case
+        gemm_shape = (8, 8) if gemm is torch.mm else (8, 8, 8)
+        a, b = torch.randn(gemm_shape), torch.randn(gemm_shape)
+
+        def fn(a, b, capture):
+            return flex_gemm(
+                gemm,
+                (a, b),
+                lambda acc: epilogue(acc, capture),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        with self.assertRaisesRegex(
+            InductorError, f"preserve broadcast axes and dtype.*{fix}"
+        ):
+            torch.compile(fn, fullgraph=True)(a, b, torch.randn(shape))
+
+    def test_capture_view_preserves_axes_nd_splits(self):
+        from torch._inductor.kernel.flex_gemm.lowering import (
+            _capture_view_preserves_axes,
+        )
+
+        # Varlen-K interleaved captures split the last axis of a 3-D tensor.
+        self.assertTrue(
+            _capture_view_preserves_axes(
+                (6, 72, 192), (6, 72, 96, 2), bmm_captures=False
+            )
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes(
+                (6, 72, 192), (6, 72, 96, 2), bmm_captures=True
+            )
+        )
+        # Normalized 1-D [N] captures have [1, N] metadata before w.view(N/g, g).
+        self.assertTrue(
+            _capture_view_preserves_axes((1, 64), (8, 8), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (1, 8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((4, 4), (4, 4, 1), bmm_captures=False)
+        )
 
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
@@ -5828,6 +6179,99 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @parametrize("form", ("r_minus_xw", "xw_minus_r", "affine"))
+    def test_mm_local_reduce_feeds_main_through_scaled_source(self, form):
+        # A 2-point Hadamard per column pair: y0 = (x0 + x1) / sqrt(2) and
+        # y1 = (x0 - x1) / sqrt(2) = (r - 2 * x1) / sqrt(2), with r the pair sum.
+        m, n, k = 256, 256, 64
+        odd = (torch.arange(n, device="cuda") % 2).float()[None, :]
+        scale = 2**-0.5
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, 2)
+            r = x.sum(-1, keepdim=True)
+            w = (2 * odd).view(1, -1, 2)
+            if form == "r_minus_xw":
+                y = (r - x * w) * scale
+            elif form == "xw_minus_r":
+                y = (x * w - r) * -scale
+            else:
+                y = r * scale + x * (-w * scale)
+            return y.view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        FileCheck().check("feeds_main=True").check("combine='add'").run(code)
+
+        pairs = (a.double() @ b.double()).view(m, -1, 2)
+        hadamard = torch.stack(
+            (pairs[..., 0] + pairs[..., 1], pairs[..., 0] - pairs[..., 1]), -1
+        ).view(m, n)
+        self.assertMatchesLowPrecisionEager(
+            actual, epilogue_fn(a @ b), hadamard * scale, k
+        )
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    def test_mm_local_m_reduce_feeds_main_through_scaled_source(self):
+        m, n, k, group = 256, 128, 64, 8
+
+        def epilogue_fn(acc):
+            x = acc.float().view(-1, group, n)
+            r = x.sum(1, keepdim=True)
+            return (x * 2.0 - r).view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(k, n, device="cuda", dtype=torch.bfloat16)
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b
+        )
+        self.assertPhysicalFeedMainCode(code, group)
+        self.assertMatchesLowPrecisionEager(
+            actual, epilogue_fn(a @ b), epilogue_fn(a.double() @ b.double()), k
+        )
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    def test_mm_local_reduce_feed_main_rejects_source_mixing_grouped_views(self):
+        m, n = 128, 128
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, -1, 2)
+            r = x.sum(-1, keepdim=True)
+            # The operand multiplies two grouped views; neither is "the" source.
+            return (r - x * acc.float().view(m, -1, 2).exp()).view(m, n)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(64, n, device="cuda", dtype=torch.bfloat16)
+        with self.assertRaisesRegex(
+            InductorError, "feed the main output through a recognized broadcast"
+        ):
+            torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not TEST_CUDA, "CUDA required")
+    @unittest.skipIf(not SM100OrLater, "SM100+ required")
     @parametrize("group", (2, 4, 8, 16, 32))
     def test_mm_local_m_reduce_result_feeds_main_output(self, group):
         m = 128
@@ -8406,11 +8850,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
     def test_nvfp4_scaled_mm_global_scale_product_avoids_overflow(self, device):
         m = n = 128
         k = 256
-        a = _bfloat16_to_float4_e2m1fn_x2(
-            torch.ones(m, k, device=device, dtype=torch.bfloat16)
+        a = _float32_to_float4_e2m1fn_x2(
+            torch.ones(m, k, device=device, dtype=torch.float32)
         )
-        b = _bfloat16_to_float4_e2m1fn_x2(
-            torch.ones(n, k, device=device, dtype=torch.bfloat16)
+        b = _float32_to_float4_e2m1fn_x2(
+            torch.ones(n, k, device=device, dtype=torch.float32)
         ).t()
         block_a = to_blocked_reference(
             torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
@@ -9498,6 +9942,459 @@ instantiate_device_type_tests(TestFlexGemmGroupedMmDevice, globals(), only_for="
 
 @skipIfNoCuteDSL
 @unittest.skipIf(not SM100OrLater, "SM100+ required")
+class TestFlexGemmBatchedCaptureDevice(FlexGemmTestCase):
+    """bmm captures read per batch or shared across batches."""
+
+    B, M, K, N = 3, 201, 64, 256
+
+    def makeCaptures(self, case, device):
+        B, M, N = self.B, self.M, self.N
+        # Offset each batch so reading another batch's capture is a large error.
+        offset = torch.arange(B, device=device).view(B, 1, 1)
+        if case == "per_batch":
+            # ACE-style gate sliced from modulation[B, 6, N]: batch stride 6N.
+            modulation = self.makeTensor(B, 6, N, device=device) + offset
+            residual = self.makeTensor(B, M, N, device=device) + offset
+            col = torch.rand(B, M, 1, device=device) + offset
+            return modulation[:, 5:6, :], residual, col
+        row = self.makeTensor(N, device=device) + 1
+        col = torch.rand(1, M, 1, device=device)
+        scalar = torch.full((1, 1, 1), 0.5, device=device)
+        return row, col, scalar
+
+    @parametrize("case", ("per_batch", "shared"))
+    def test_bmm_captures_match_reference(self, device, case):
+        a = self.makeTensor(self.B, self.M, self.K, device=device)
+        b = self.makeTensor(self.B, self.K, self.N, device=device)
+        x, y, z = self.makeCaptures(case, device)
+
+        def epilogue_fn(acc, x, y, z):
+            if case == "shared":
+                x = x.view(1, 1, self.N)
+            return (acc.float() * x + y) * z
+
+        def fn(a, b, x, y, z):
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue_fn(acc, x, y, z),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b, x, y, z
+        )
+
+        self.assertWorstElementMatchesLowPrecisionEager(
+            actual,
+            epilogue_fn(torch.bmm(a, b), x, y, z),
+            (torch.bmm(a.double(), b.double()) * x.double() + y.double()) * z.double(),
+            self.K,
+        )
+        self.assertFlexGemmGeneratedCode(code)
+        self.assertNotIn("extern_kernels.bmm(", code)
+
+    def test_bmm_captures_dynamic_batch(self, device):
+        def epilogue(acc, gate, residual):
+            return (acc.float() * gate.float() + residual.float()).to(acc.dtype)
+
+        def fn(a, weight, gate, residual):
+            b = weight.t().unsqueeze(0).expand(a.shape[0], -1, -1)
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: epilogue(acc, gate, residual),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        weight = self.makeTensor(self.N, self.K, device=device)
+        for index, (batch, rows) in enumerate(((2, 125), (4, 201))):
+            a = self.makeTensor(batch, rows, self.K, device=device)
+            modulation = self.makeTensor(batch, 6, self.N, device=device)
+            gate = modulation[:, 5:6, :]
+            residual = self.makeTensor(batch, rows, self.N, device=device)
+            if index == 0:
+                actual, (code,) = run_and_get_code(compiled, a, weight, gate, residual)
+                self.assertFlexGemmGeneratedCode(code)
+                self.assertNotIn("extern_kernels.bmm(", code)
+            else:
+                actual = compiled(a, weight, gate, residual)
+            self.assertMatchesLowPrecisionEager(
+                actual,
+                epilogue(a @ weight.t(), gate, residual),
+                (a.double() @ weight.double().t()) * gate.double() + residual.double(),
+                self.K,
+            )
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_bmm_capture_terminal_dtype_view(self, device):
+        # A terminal storage view of a GEMM-derived value is not a capture view.
+        a = self.makeTensor(self.B, self.M, self.K, device=device)
+        b = self.makeTensor(self.B, self.K, self.N, device=device)
+        row = self.makeTensor(self.B, 1, self.N, device=device)
+
+        def fn(a, b, row):
+            return flex_gemm(
+                torch.bmm,
+                (a, b),
+                lambda acc: (acc * row).view(torch.float16),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), a, b, row
+        )
+        self.assertFlexGemmGeneratedCode(code)
+        self.assertEqual(actual.dtype, torch.float16)
+        self.assertMatchesLowPrecisionEager(
+            actual.view(torch.bfloat16),
+            torch.bmm(a, b) * row,
+            torch.bmm(a.double(), b.double()) * row.double(),
+            self.K,
+        )
+
+
+instantiate_device_type_tests(
+    TestFlexGemmBatchedCaptureDevice, globals(), only_for="cuda"
+)
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(not SM100OrLater, "SM100+ required")
+class TestFlexGemmPackedSelectDevice(FlexGemmTestCase):
+    """A terminal BF16 ``where`` against a scalar selects packed BF16 words."""
+
+    B, M, K, N = 3, 200, 64, 272
+    # name: (batched, gate shape, epilogue, uses packed select)
+    CASES = {
+        "bmm_col_gate": (
+            True,
+            (B, M, 1),
+            lambda acc, gate: torch.where(gate, acc, -1024.0),
+            True,
+        ),
+        "col_gate_nan_fill": (
+            False,
+            (M, 1),
+            lambda acc, gate: torch.where(gate, acc, float("nan")),
+            True,
+        ),
+        "tile_gate_signed_zero": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, acc.float(), -0.0).to(torch.bfloat16),
+            True,
+        ),
+        # Neighboring lanes of one packed word take different predicates.
+        "tile_gate_true_arm": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, float("-inf"), acc),
+            True,
+        ),
+        "compare_cast_chain": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(acc > 0, acc.float() * 0.3, 0.1).to(
+                torch.bfloat16
+            ),
+            True,
+        ),
+        # Exact BF16 halfway tie (1 + 3*2^-8 rounds up to 1 + 2^-6) on the true arm.
+        "inexact_true_arm_tie": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, 1.0 + 3 * 2**-8, acc.float() * 0.3).to(
+                torch.bfloat16
+            ),
+            True,
+        ),
+        # Finite FP32 fill above BF16 max overflows to inf on conversion.
+        "bf16_overflow_fill": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, acc.float() * 0.3, 3.4e38).to(
+                torch.bfloat16
+            ),
+            True,
+        ),
+        "later_fp32_math": (
+            False,
+            (M, N),
+            lambda acc, gate: (
+                torch.where(gate, acc.float() + 2**-8, -1.0) - acc.float()
+            ).to(torch.bfloat16),
+            False,
+        ),
+        "fp32_output": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, acc.float(), -1.0),
+            False,
+        ),
+        "intervening_fp16_cast": (
+            False,
+            (M, N),
+            lambda acc, gate: torch.where(gate, acc.float(), -1.0)
+            .to(torch.float16)
+            .to(torch.bfloat16),
+            False,
+        ),
+        "aux_output": (
+            False,
+            (M, N),
+            lambda acc, gate: (torch.where(gate, acc, -1.0), acc.float()),
+            False,
+        ),
+    }
+
+    @parametrize("case", tuple(CASES))
+    def test_terminal_bf16_where_matches_exact_reference(self, device, case):
+        batched, gate_shape, epilogue, packed = self.CASES[case]
+        gemm = torch.bmm if batched else torch.mm
+        batch = (self.B,) if batched else ()
+        # Integer operands keep every FP32 accumulation order exact.
+        a = torch.randint(-4, 5, (*batch, self.M, self.K), device=device).bfloat16()
+        b = torch.randint(-4, 5, (*batch, self.K, self.N), device=device).bfloat16()
+        gate = torch.rand(gate_shape, device=device) > 0.5
+
+        def fn(a, b, gate):
+            return flex_gemm(
+                gemm,
+                (a, b),
+                lambda acc: epilogue(acc, gate),
+                kernel_options={"backend": "QUACK"},
+            )
+
+        # Keep the intervening FP16 cast visible to exercise the lowering guard.
+        with inductor_config.patch(
+            emulate_precision_casts=case == "intervening_fp16_cast"
+        ):
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), a, b, gate
+            )
+
+        # FlexGEMM evaluates the epilogue in FP32 and rounds once when storing.
+        expected = epilogue(gemm(a.double(), b.double()).float(), gate)
+        if not isinstance(actual, tuple):
+            actual, expected = (actual,), (expected,)
+        for result, reference in zip(actual, expected, strict=True):
+            reference = reference.to(result.dtype)
+            self.assertEqual(result, reference, atol=0, rtol=0)
+            if result.dtype is torch.bfloat16 and case != "col_gate_nan_fill":
+                self.assertEqual(result.view(torch.int16), reference.view(torch.int16))
+        self.assertFlexGemmGeneratedCode(code)
+        self.assertEqual("flex_gemm_packed_bf16_select(" in code, packed)
+
+
+instantiate_device_type_tests(
+    TestFlexGemmPackedSelectDevice, globals(), only_for="cuda"
+)
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(
+    not TEST_CUDA or torch.cuda.get_device_capability() != (9, 0), "SM90 required"
+)
+@instantiate_parametrized_tests
+class TestFlexGemmSm90GroupedMainDevice(FlexGemmTestCase):
+    """Paired (SwiGLU-style) grouped-main outputs on Hopper's WGMMA fragments."""
+
+    @parametrize("chunked", (False, True))
+    @parametrize("autotune", (False, True))
+    def test_paired_output_matches_reference(self, chunked, autotune):
+        m, k, n = 333, 256, 1024
+        a = self.makeTensor(m, k)
+        w = self.makeTensor(n, k)
+        b = w.t() if chunked else w.t().contiguous()
+        row_scale = self.makeTensor(m, 1, dtype=torch.float32)
+
+        def epilogue_fn(acc, row_scale):
+            if chunked:
+                gate, up = acc.float().chunk(2, dim=-1)
+            else:
+                lanes = acc.float().view(acc.shape[0], -1, 2)
+                gate, up = lanes[..., 0], lanes[..., 1]
+            # Asymmetric in the lanes so a gate/up swap fails; the column
+            # capture broadcasts across both lanes.
+            return (F.silu(gate) * up * row_scale - 2 * up).to(acc.dtype)
+
+        def fn(a, b, row_scale):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                lambda acc: epilogue_fn(acc, row_scale),
+                kernel_options={"backend": "QUACK", "autotune": autotune},
+            )
+
+        tune_context = (
+            self.limitEpiModAutotune() if autotune else contextlib.nullcontext()
+        )
+        with tune_context:
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn, fullgraph=True), a, b, row_scale
+            )
+        expected = epilogue_fn(a.double() @ b.double(), row_scale.double())
+        self.assertMatchesLowPrecisionEager(
+            actual, epilogue_fn(a @ b, row_scale), expected, k
+        )
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    @recover_orig_fp32_precision
+    @parametrize(
+        "case",
+        (
+            (
+                "tf32_operands",
+                torch.float32,
+                torch.bfloat16,
+                256,
+                r"TF32\) GEMMs are not supported",
+            ),
+            (
+                "paired_small_n",
+                torch.bfloat16,
+                torch.bfloat16,
+                96,
+                "need GEMM N >= 128",
+            ),
+            ("fp32_output", torch.bfloat16, torch.float32, 256, "SM90 must be 16-bit"),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_rejects_unsupported_sm90_forms(self, case):
+        _, dtype, out_dtype, n, error = case
+        torch.set_float32_matmul_precision("high")
+
+        def epilogue_fn(acc):
+            lanes = acc.float().view(acc.shape[0], -1, 2)
+            return (lanes[..., 0] * lanes[..., 1]).to(out_dtype)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a = self.makeTensor(128, 64, dtype=dtype)
+        b = self.makeTensor(64, n, dtype=dtype)
+        with self.assertRaisesRegex(Exception, error):
+            torch.compile(fn, fullgraph=True)(a, b)
+
+    def test_paired_fragment_reduction_names_sm90_limit(self):
+        # Only the paired main store rejects this on SM90, so its message survives.
+        m, k, n = 256, 64, 512
+
+        def epilogue_fn(acc):
+            lanes = acc.float().view(m, n // 2, 2)
+            y = (lanes[..., 0] * lanes[..., 1]).view(m, -1, 2)
+            r = y.amax(-1, keepdim=True)
+            return (y - r).view(m, n // 2).to(acc.dtype), r.squeeze(-1)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+        with self.assertRaisesRegex(Exception, "paired fragment reductions require"):
+            torch.compile(fn, fullgraph=True)(a, b)
+
+    @parametrize(
+        "case",
+        (
+            # (name, axis, group, feeds_main, stores, tile_m, tile_n, pingpong)
+            ("m_feed_8", 0, 8, True, True, 128, 128, True),
+            ("m_store_16", 0, 16, False, True, 128, 128, True),
+            # Warp stitch inside a 64-row pingpong / 128-row cooperative subtile.
+            ("m_store_64_pingpong", 0, 64, False, True, 128, 128, True),
+            ("m_store_128_coop", 0, 128, False, True, 256, 128, False),
+            # Interleaved column runs: lane pair, full subtile, subtile combine.
+            ("n_store_4", 1, 4, False, True, 128, 128, True),
+            ("n_store_32", 1, 32, False, True, 256, 128, False),
+            ("n_store_128", 1, 128, False, True, 128, 256, False),
+            ("n_feed_store_16", 1, 16, True, True, 128, 128, True),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    # amax is idempotent, so it hides a lane combined with itself or twice; sum does not.
+    @parametrize("op", ("amax", "sum"))
+    def test_grouped_reduce_matches_reference(self, case, op):
+        _, axis, group, feeds_main, stores, tile_m, tile_n, pingpong = case
+        config = {"tile_m": tile_m, "tile_n": tile_n, "pingpong": pingpong}
+        m, k, n = 512, 256, 1024
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+
+        def epilogue_fn(acc):
+            shape = (m // group, group, n) if axis == 0 else (m, n // group, group)
+            x = acc.float().view(shape)
+            r = getattr(x, op)(axis + 1, keepdim=True)
+            main = (x - r).view(m, n).to(acc.dtype) if feeds_main else acc
+            return (main, r.squeeze(axis + 1)) if stores else main
+
+        def fn(a, b):
+            options = {"backend": "QUACK", "config": config}
+            return flex_gemm(torch.mm, (a, b), epilogue_fn, kernel_options=options)
+
+        def outputs(result):
+            return result if stores else (result,)
+
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        low = outputs(epilogue_fn(a @ b))
+        high = outputs(epilogue_fn(a.double() @ b.double()))
+        for out, lo, hi in zip(outputs(actual), low, high, strict=True):
+            self.assertMatchesLowPrecisionEager(out, lo, hi, k)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    def test_grouped_reduce_logsumexp_n_matches_reference(self):
+        # Exercises GroupedLocalReduceWithFinalizeArg's column-lane butterfly on SM90.
+        m, k, n, group = 256, 128, 512, 16
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m, n // group, group)
+            return acc, torch.logsumexp(x, dim=-1)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm,
+                (a, b),
+                epilogue_fn,
+                kernel_options={
+                    "backend": "QUACK",
+                    "config": {"tile_m": 128, "tile_n": 128, "pingpong": True},
+                },
+            )
+
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        low = epilogue_fn(a @ b)
+        high = epilogue_fn(a.double() @ b.double())
+        for out, lo, hi in zip(actual, low, high, strict=True):
+            self.assertMatchesLowPrecisionEager(out, lo, hi, k)
+        self.assertIn("flex_gemm_epilogue(", code)
+
+    def test_feed_main_rejects_m_group_spanning_thread_rows(self):
+        m, k, n = 256, 64, 256
+
+        def epilogue_fn(acc):
+            x = acc.float().view(m // 16, 16, n)
+            return (x - x.amax(1, keepdim=True)).view(m, n).to(acc.dtype)
+
+        def fn(a, b):
+            return flex_gemm(
+                torch.mm, (a, b), epilogue_fn, kernel_options={"backend": "QUACK"}
+            )
+
+        a, b = self.makeTensor(m, k), self.makeTensor(k, n)
+        with self.assertRaisesRegex(Exception, "axis-0 groups <= 8"):
+            torch.compile(fn, fullgraph=True)(a, b)
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(not SM100OrLater, "SM100+ required")
 class TestFlexGemmInterleavedDevice(FlexGemmTestCase):
     """Dense ``torch.mm`` reading an interleaved ``[M, 2N]`` capture and writing one."""
 
@@ -10228,27 +11125,40 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             torch.compile(fn, fullgraph=True)(a, b, bias)
 
     @parametrize(
-        "case", ("invalid", "swapped", "partial", "k_major_b", "one_cta", "bf16")
+        "case",
+        (
+            # (name, two-CTA config overrides or None to pin only tile_m,
+            #  column-major operand or "", rejected)
+            ("invalid", {}, "", True),
+            ("swapped", dict(swap_ab=True), "a", True),
+            ("partial", None, "", False),
+            ("k_major_b", {}, "b", False),
+            # Each CTA holds 80 of B's N columns (cta_n * 32 = 2560, not % 1024).
+            ("k_major_b_partial_atom", dict(tile_n=160), "b", True),
+            ("swapped_k_major_partial_atom", dict(tile_n=160, swap_ab=True), "", True),
+            ("k_major_b_whole_atoms", dict(tile_n=128), "b", False),
+            ("one_cta", dict(tile_m=128, cluster_m=1), "", False),
+            ("bf16", {}, "", False),
+        ),
+        name_fn=lambda case: case[0],
     )
     @recover_orig_fp32_precision
     def test_tf32_config_respects_mn_smem_atom(self, device, case):
         if torch.cuda.get_device_capability()[0] not in (10, 11):
             self.skipTest("requires the SM100/SM110 TF32 mainloop")
+        name, overrides, col_major, rejected = case
         torch.set_float32_matmul_precision("high")
-        dtype = torch.bfloat16 if case == "bf16" else torch.float32
+        dtype = torch.bfloat16 if name == "bf16" else torch.float32
         a = self.makeTensor(128, 64, device=device, dtype=dtype).sign_()
         b = self.makeTensor(64, 128, device=device, dtype=dtype).sign_()
-        config = {"tile_m": 256, "is_dynamic_persistent": False}
-        if case != "partial":
-            config.update(
-                tile_n=32, cluster_m=2, cluster_n=1, swap_ab=case == "swapped"
-            )
-        if case == "one_cta":
-            config.update(tile_m=128, cluster_m=1)
-        if case == "k_major_b":
-            b = b.t().contiguous().t()
-        if case == "swapped":
+        if col_major == "a":
             a = a.t().contiguous().t()
+        if col_major == "b":
+            b = b.t().contiguous().t()
+        config = {"tile_m": 256, "is_dynamic_persistent": False}
+        if overrides is not None:
+            two_cta = dict(tile_n=32, cluster_m=2, cluster_n=1, swap_ab=False)
+            config |= two_cta | overrides
 
         def fn(a, b):
             return F.flex_mm(
@@ -10259,7 +11169,7 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
             )
 
         compiled = torch.compile(fn, fullgraph=True)
-        if case in ("invalid", "swapped"):
+        if rejected:
             with self.assertRaisesRegex(
                 InductorError, "no supported GemmConfig matches"
             ):

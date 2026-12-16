@@ -8,9 +8,9 @@ the rows of one mm whenever the weight requires grad. The rewrite needs T's lead
 batch group and a row group that each merge into one stride, and every user of the copy to be such a
 GEMM, so the copy dies. The output keeps the mm's layout, so nothing downstream changes.
 
-Runs in the joint graph before pad_mm, which may then pad the bmm; padding it materializes the expanded
-weight per batch, as for the bmm matmul emits itself with a weight that does not require grad. In training
-the copy usually also feeds the weight gradient, so it has another user and stays.
+Runs at the end of post_grad, after pad_mm (a K it padded hides the copy, so the GEMM stays an mm) and
+after unfuse_bias_add_to_pointwise (an addmm still here keeps its bias). In training the copy usually also
+feeds the weight gradient, so it has another user and stays.
 """
 
 import itertools
@@ -32,7 +32,7 @@ from ..pattern_matcher import (
     PatternMatcherPass,
     register_graph_pattern,
 )
-from ..utils import is_pointwise_use, is_view
+from ..utils import is_view
 
 
 aten = torch.ops.aten
@@ -70,8 +70,8 @@ def should_rewrite(match: Match) -> bool:
     if not (
         clone_val.device.type == "cuda"
         and clone_val.is_floating_point()
-        and clone_val.is_contiguous()
         and clone_val.dim() >= 3
+        and _known_contiguous(clone_val)
     ):
         return False
     K = clone_val.shape[-1]
@@ -85,7 +85,8 @@ def should_rewrite(match: Match) -> bool:
     if R is None or R < MIN_BATCH_ROWS:
         return False
     # the precision Inductor's bmm lowering reads (kernel/bmm.py)
-    tf32 = torch.backends.cuda.matmul.allow_tf32
+    # (the legacy allow_tf32 getter raises once fp32_precision has been set)
+    tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
     if (
         clone_val.dtype == torch.float32
         and not tf32
@@ -97,7 +98,7 @@ def should_rewrite(match: Match) -> bool:
     cost = 0.0
     for gemm, M in gemms:
         cost += 2 * K * M / WEIGHT_REREAD_C
-        if gemm.target is aten.addmm.default and not _will_unfuse_bias(gemm):
+        if gemm.target is aten.addmm.default:
             cost += ADDMM_BIAS_COST * R * M
     return _copy_elements_saved(src, R, K) > cost
 
@@ -120,9 +121,12 @@ _copy = CallFunction(
 )
 def strided_mm_to_bmm(match: Match, *, src, w):
     R = _batch_rows(src.meta["val"])
+    if R is None:
+        raise AssertionError("should_rewrite accepted a copy with no batch/row split")
+    batched = _is_batched(src.meta["val"], R)
 
     def repl(src, w):
-        x = src.view(-1, R, src.shape[-1])
+        x = src if batched else src.view(-1, R, src.shape[-1])
         w = w.expand(x.shape[0], *w.shape)
         return torch.bmm(x, w).view(-1, w.shape[-1])
 
@@ -138,9 +142,12 @@ def strided_mm_to_bmm(match: Match, *, src, w):
 )
 def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
     R = _batch_rows(src.meta["val"])
+    if R is None:
+        raise AssertionError("should_rewrite accepted a copy with no batch/row split")
+    batched = _is_batched(src.meta["val"], R)
 
     def repl(bias, src, w):
-        x = src.view(-1, R, src.shape[-1])
+        x = src if batched else src.view(-1, R, src.shape[-1])
         w = w.expand(x.shape[0], *w.shape)
         return torch.baddbmm(bias, x, w).view(-1, w.shape[-1])
 
@@ -192,7 +199,13 @@ def _gemms_on_copy(
                     return None
                 bias_val = bias.meta["val"]
                 # the bias shapes that broadcast the same way against [P, M] and [B, R, M]
-                if bias_val.dtype != dtype or list(bias_val.shape) not in ([M], [1, M]):
+                bshape = bias_val.shape
+                if not (
+                    bias_val.dtype == dtype
+                    and len(bshape) in (1, 2)
+                    and known(bshape[-1] == M)
+                    and (len(bshape) == 1 or known(bshape[0] == 1))
+                ):
                     return None
             gemms.append((gemm, M))
     return gemms
@@ -236,21 +249,27 @@ def _batch_rows(t: torch.Tensor) -> int | None:
     return None
 
 
-def _will_unfuse_bias(addmm: torch.fx.Node) -> bool:
-    """
-    Whether post_grad's unfuse_bias_add_to_pointwise (unfuse_bias_baddbmm_to_pointwise for the baddbmm
-    replacing it) moves the bias into a pointwise add; mirrors should_prefer_unfused_addmm.
-    """
-    half = addmm.meta["val"].dtype in (torch.float16, torch.bfloat16)
-    if half and config.keep_addmm_fused_for_half_dtypes:
-        return False
-    return all(is_pointwise_use(u) for u in addmm.users)
+def _known_contiguous(t: torch.Tensor) -> bool:
+    # Tensor.is_contiguous() guards on symbolic sizes (and raises on unbacked ones)
+    expected = 1
+    for n, s in reversed(list(zip(t.shape, t.stride()))):
+        if not statically_known_true(n == 1) and not statically_known_true(
+            s == expected
+        ):
+            return False
+        expected = expected * n
+    return True
+
+
+def _is_batched(t: torch.Tensor, R: int) -> bool:
+    # t is already [B, R, K]: viewing it as [-1, R, K] again would guard on a symbolic B
+    return t.dim() == 3 and statically_known_true(t.shape[1] == R)
 
 
 def _copy_elements_saved(src: torch.fx.Node, R: int, K: int) -> int:
     """
     HBM elements per batch the copy of src costs, i.e. what removing it saves:
-    - src comes from a pointwise kernel (through views; an addmm whose bias post_grad unfuses counts):
+    - src comes from a pointwise kernel (through views):
       the copy fuses into that kernel, which then writes the contiguous layout directly. Free (0), unless
       src is also used elsewhere, in which case the copy is one extra write (R * K).
     - otherwise, including reductions: the copy is its own kernel, a read and a write (2 * R * K).
@@ -265,10 +284,6 @@ def _copy_elements_saved(src: torch.fx.Node, R: int, K: int) -> int:
         n = n.args[0]  # pyrefly: ignore [bad-assignment]
     target = n.target
     tags = getattr(target, "tags", ())
-    pointwise = torch.Tag.pointwise in tags and target not in lowering_fallbacks
-    fuses_with_producer = pointwise or (
-        target is aten.addmm.default and _will_unfuse_bias(n)
-    )
-    if fuses_with_producer:
+    if torch.Tag.pointwise in tags and target not in lowering_fallbacks:
         return R * K if shared else 0
     return 2 * R * K
