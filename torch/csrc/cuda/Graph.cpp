@@ -24,6 +24,24 @@ void THCPGraph_init(PyObject* module) {
   auto torch_C_m = py::handle(module).cast<py::module>();
 
   torch_C_m.def("_graph_pool_handle", &::at::cuda::graph_pool_handle);
+#if !defined(USE_ROCM)
+  torch_C_m.attr("_cuda_graph_fill_block_size") =
+      ::at::cuda::kGraphFillBlockSize;
+#endif
+  torch_C_m.def(
+      "_cuda_get_graph_fill_kernel",
+      [](c10::DeviceIndex device) -> uintptr_t {
+#if !defined(USE_ROCM)
+        return reinterpret_cast<uintptr_t>(
+            ::at::cuda::get_graph_fill_kernel(device));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_fill_kernel is only supported on Nvidia CUDA");
+#endif
+      },
+      py::arg("device"),
+      py::call_guard<py::gil_scoped_release>());
 
   shared_ptr_class_<::at::cuda::CUDAGraph>(torch_C_m, "_CUDAGraph")
       .def(
