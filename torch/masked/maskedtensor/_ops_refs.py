@@ -73,10 +73,10 @@ class _MaskedToDense(torch.autograd.Function):
         if not is_masked_tensor(input):
             raise ValueError("MaskedToDense forward: input must be a MaskedTensor.")
 
+        ctx.layout = input.layout
         if input.layout == torch.strided:
             return input
 
-        ctx.layout = input.layout
         data = input.get_data()
         mask = input.get_mask()
 
