@@ -8,9 +8,9 @@
 
 namespace torch {
 
-[[deprecated("Use at::IPCCollect() instead.")]]
+[[deprecated("Use at::detail::IPCCollect() instead.")]]
 inline bool CudaIPCCollect() {
-  return at::IPCCollect();
+  return at::detail::IPCCollect();
 }
 
 } // namespace torch

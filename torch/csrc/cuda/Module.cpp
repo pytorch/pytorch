@@ -498,7 +498,7 @@ PyObject* THCPModule_cudaSynchronize(PyObject* _unused, PyObject* noargs) {
 
 PyObject* THCPModule_cudaIPCCollect(PyObject* _unused, PyObject* noargs) {
   HANDLE_TH_ERRORS
-  at::IPCCollect();
+  at::detail::IPCCollect();
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
