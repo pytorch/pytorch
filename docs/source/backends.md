@@ -491,8 +491,12 @@ On CUDA GPUs with compute capability 10.x and a supported CuTeDSL runtime versio
 installed, `torch.sum`, `torch.mean`, `torch.amax` and `torch.amin`, and `torch.prod` with
 `dim`, are overridden by default for float16, bfloat16 and float32 inputs. `sum`, `mean`
 and `prod` results can differ bitwise from ATen's, since the kernels accumulate in FP32 in
-a different reduction order; `amax` and `amin` results are equal in value, though the sign
-of zero and NaN payloads can differ. The overrides replace the ATen CUDA kernels, so
+a different reduction order, so code that switches between the overrides and ATen should
+not expect bitwise-equal results. When a row's width or stride is not a multiple of 16 bytes,
+rows start at different alignments and can fold their unaligned edges separately, so
+identical rows can also differ from each other in the last bits. `amax` and `amin` results
+are equal in value, though the sign of zero and NaN payloads
+can differ. The overrides replace the ATen CUDA kernels, so
 internal callers such as autograd's `sum_to` are served too, CUDA graph captures and
 profiler traces show the CuTeDSL kernels in place of ATen's, and a CuTeDSL compile or
 launch failure on a served call raises rather than falling back to ATen. Full `prod()`
