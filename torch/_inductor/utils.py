@@ -3122,6 +3122,14 @@ def use_flex_tdm_descriptor(
     return True
 
 
+def _descriptor_max_offset(
+    sizes: Sequence[sympy.Expr], strides: Sequence[sympy.Expr]
+) -> sympy.Expr | int:
+    """The largest element offset a descriptor over `sizes` and `strides` addresses,
+    which can overflow int32 even when every size fits."""
+    return sum((size - 1) * stride for size, stride in zip(sizes, strides))
+
+
 def _tma_descriptor_max_offset_fits_in_int32(
     mat: IRNode, add_guards: bool = False
 ) -> bool:
@@ -3129,9 +3137,7 @@ def _tma_descriptor_max_offset_fits_in_int32(
     # descriptor's max addressable offset even when every per-dim size
     # fits.
     int32_max = torch.iinfo(torch.int32).max
-    max_offset = sum(
-        (size - 1) * stride for size, stride in zip(mat.get_size(), mat.get_stride())
-    )
+    max_offset = _descriptor_max_offset(mat.get_size(), mat.get_stride())
     if isinstance(max_offset, (int, sympy.Integer)):
         return max_offset <= int32_max
 

@@ -1813,6 +1813,18 @@ class TritonTemplateKernel(TritonKernel):
         """
         return f"{output_name} = {index_name} < {shape_val}"
 
+    # Note [store_output shape_override]
+    # A template whose output tile can reach elements another program stores, e.g.
+    # a grouped GEMM tile past its group's last row, passes shape_override with
+    # block_indexing: per output dim, None or the name of a kernel variable that
+    # holds an exclusive bound at most the output size. The bound replaces the
+    # output size in the epilogue masks, and indexing() puts it in the shape of
+    # every block descriptor of the epilogue along that dim, so loads past it read
+    # zeros and stores past it are dropped. Those descriptors depend on the variable,
+    # so they are built where they are used, never hoisted or built on the host. An
+    # access whose descriptor mixes a bounded offset into another dim can't be
+    # bounded, so it falls back to pointer indexing under the bounded masks.
+    # Reduction epilogues are not fused into such a store.
     def store_output(
         self,
         indices: list[Any] | tuple[Any],
@@ -1840,11 +1852,9 @@ class TritonTemplateKernel(TritonKernel):
             subtile_loop (Optional[Tuple[str, str]]): (index, count) of an enclosing unrolled
                 `tl.static_range` loop in which this call stores subtile `index` of `count`
                 subtiles that split the output tile's columns.
-            shape_override (Optional[Tuple[Optional[str], ...]]): With block_indexing, one template
-                expression per output dim that ends the output there for this store instead of at
-                the output size (None keeps the size), e.g. at a group's last row in a grouped GEMM.
-                The epilogue masks and block descriptor shapes use it, so elements past it are not
-                stored.
+            shape_override (Optional[Tuple[Optional[str], ...]]): With block_indexing, per output
+                dim None or a kernel variable that ends the output there for this store, e.g. at a
+                group's last row in a grouped GEMM. See Note [store_output shape_override].
         """
         subgraph_idx = next(self.store_output_ctr)
         subgraph_name = self._get_store_output_subgraph_name(subgraph_idx)
@@ -1870,9 +1880,18 @@ class TritonTemplateKernel(TritonKernel):
             if shape_override is not None and not (
                 block_indexing
                 and len(shape_override) == len(self.output_node.get_size())
+                and all(
+                    bound is None
+                    or (
+                        bound.isidentifier()
+                        and not symbol_is_type(sympy.Symbol(bound), tuple(SymT))
+                    )
+                    for bound in shape_override
+                )
             ):
                 raise AssertionError(
-                    f"shape_override needs block_indexing and one entry per output dim, got {shape_override}"
+                    "shape_override needs block_indexing and, per output dim, None or a kernel "
+                    f"variable name without an Inductor symbol prefix, got {shape_override}"
                 )
             if self.template_mask is not None:
                 raise AssertionError("template_mask must be None")
@@ -2264,7 +2283,8 @@ class TritonTemplateKernel(TritonKernel):
     ):
         """
         Override the default indexing to use our custom mask and output shape, and to
-        end block descriptors where store_output's shape_override ends the output.
+        end block descriptors where store_output's shape_override ends the output, see
+        Note [store_output shape_override].
         """
         kwargs = {
             "dense_indexing": False,
@@ -2284,12 +2304,15 @@ class TritonTemplateKernel(TritonKernel):
         bounds = self.output_shape_override
         if not bounds or not isinstance(result, BlockDescriptorOptions):
             return result
-        # A dim whose offset mixes in a bounded offset can't be bounded, so the
-        # masks, which are bounded too, guard such an access instead.
         if any(
             offset not in bounds and sympy.sympify(offset).free_symbols & bounds.keys()
             for offset in result.offsets
         ):
+            log.debug(
+                "shape_override: pointer indexing for %s, whose descriptor mixes a "
+                "bounded offset into another dim",
+                index,
+            )
             return super().indexing(
                 index, block_ptr=False, tma_compatibility_checker=None, **kwargs
             )

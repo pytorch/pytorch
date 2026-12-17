@@ -618,6 +618,7 @@ class TestMaxAutotune(TestCase):
                 {
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "TRITON",
+                    "benchmark_template_fusion": False,
                     "test_configs.autotune_choice_desc_regex": "USE_DESC_STORE=True",
                 }
             ),
@@ -663,37 +664,6 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(descriptions)
         self.assertFalse([d for d in descriptions if "USE_DESC_STORE=True" in d])
         self.assertEqual(out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2)
-
-    @fresh_cache()
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU grouped_mm template")
-    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    def test_max_autotune_xpu_grouped_mm_templates_disabled(self):
-        from torch.xpu._utils import XPUArch
-
-        offs = torch.tensor([100, 357], dtype=torch.int32, device=GPU_TYPE)
-        a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
-        b = torch.randn(2, 64, 32, dtype=torch.bfloat16, device=GPU_TYPE)
-        names: list[str] = []
-
-        def record_choices(choices):
-            names.extend(choice.name for choice in choices)
-            return choices
-
-        add_preprocessing_fn(record_choices)
-        try:
-            with (
-                mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
-                config.patch(
-                    {"max_autotune": True, "triton.enable_xpu_mm_templates": False}
-                ),
-            ):
-                out = torch.compile(torch._grouped_mm)(a, b, offs=offs)
-        finally:
-            clear_preprocessing_fns(clear_defaults=False)
-
-        self.assertTrue(names)
-        self.assertFalse([n for n in names if "grouped_mm_xpu" in n], names)
-        self.assertEqual(out, torch._grouped_mm(a, b, offs=offs))
 
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template

@@ -24,6 +24,7 @@ from ..select_algorithm import (
     TritonTemplate,
 )
 from ..utils import (
+    _descriptor_max_offset,
     _descriptor_shape_fits_in_int32,
     _descriptor_shapes_fit_in_int32,
     _tma_descriptor_max_offset_fits_in_int32,
@@ -324,12 +325,6 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def _descriptor_sizes_and_max_offset(sizes, strides) -> list[Any]:
-    """The values of a tensor descriptor that must fit in int32: its sizes, and its
-    max element offset, which can overflow even when every size fits."""
-    return [*sizes, sum((size - 1) * stride for size, stride in zip(sizes, strides))]
-
-
 def _use_xpu_descriptor_store(layout: Layout, a_is_2d: bool, b_is_2d: bool) -> bool:
     """Whether a ragged-M grouped GEMM can store its output tiles through a
     descriptor ending at each group's last row: XPU masked pointer stores bound
@@ -346,7 +341,7 @@ def _use_xpu_descriptor_store(layout: Layout, a_is_2d: bool, b_is_2d: bool) -> b
         and sizevars.statically_known_multiple_of(layout.stride[-2] * itemsize, 16)
         and sizevars.statically_known_equals(layout.offset, 0)
         and _descriptor_shapes_fit_in_int32(
-            [_descriptor_sizes_and_max_offset(layout.size, layout.stride)],
+            [[*layout.size, _descriptor_max_offset(layout.size, layout.stride)]],
             add_guards=True,
         )
     )
@@ -385,11 +380,9 @@ def _append_xpu_grouped_mm_choices(
 ) -> None:
     # The XPU template only loads through tensor descriptors. One range check
     # installs at most one guard, and none if it fails.
+    operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
     if not _descriptor_shapes_fit_in_int32(
-        [
-            _descriptor_sizes_and_max_offset(mat.get_size(), mat.get_stride())
-            for mat in (mat_a, mat_b)
-        ],
+        [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
         add_guards=True,
     ):
         return
@@ -559,11 +552,12 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     device = mat_a.get_device_or_error()
-    if not has_grouped_mm_triton_support(device):
+    if device.type == "xpu":
+        if not xpu_mm_templates_enabled(device, mat_a.get_dtype()):
+            return False
+    elif not has_grouped_mm_triton_support(device):
         return False
     if not has_triton():
-        return False
-    if device.type == "xpu" and not xpu_mm_templates_enabled(device, mat_a.get_dtype()):
         return False
 
     # The _grouped_mm()/_scaled_grouped_mm() operator do not support
