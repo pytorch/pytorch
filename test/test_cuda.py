@@ -3361,19 +3361,37 @@ raise RuntimeError("device assert did not fire")
         torch._assert_async(torch.tensor(-0.1, device="cuda"))
         torch._assert_async(torch.tensor(True, device="cuda"))
         torch._assert_async(torch.tensor(0 + 0.1j, device="cuda"))
+        torch._assert_async(torch.tensor(1, device="cuda"), "should not fail")
+        torch._assert_async(
+            torch.tensor(0 + 0.1j, dtype=torch.complex128, device="cuda"),
+            "should not fail",
+        )
+        torch.cuda.synchronize()
 
-        fail_stmts = [
-            "torch._assert_async(torch.tensor(0, device='cuda'))",
-            "torch._assert_async(torch.tensor(0.0, device='cuda'))",
-            "torch._assert_async(torch.tensor(False, device='cuda'))",
-            "torch._assert_async(torch.tensor(0 + 0j, device='cuda'))",
+        fail_cases = [
+            ("torch._assert_async(torch.tensor(0, device='cuda'))", None),
+            ("torch._assert_async(torch.tensor(0.0, device='cuda'))", None),
+            ("torch._assert_async(torch.tensor(False, device='cuda'))", None),
+            ("torch._assert_async(torch.tensor(0 + 0j, device='cuda'))", None),
+            (
+                "torch._assert_async(torch.tensor(0, device='cuda'), 'custom scalar msg')",
+                "custom scalar msg",
+            ),
+            (
+                "torch._assert_async(torch.tensor(0 + 0j, dtype=torch.complex64, device='cuda'), 'custom complex64 msg')",
+                "custom complex64 msg",
+            ),
+            (
+                "torch._assert_async(torch.tensor(0 + 0j, dtype=torch.complex128, device='cuda'), 'custom complex128 msg')",
+                "custom complex128 msg",
+            ),
         ]
 
         import subprocess
 
-        for stmt in fail_stmts:
+        for stmt, expected_msg in fail_cases:
             with self.subTest(stmt=stmt):
-                r = subprocess.call(
+                r = subprocess.run(
                     [
                         sys.executable,
                         "-c",
@@ -3383,9 +3401,13 @@ import torch
 {stmt}
 torch.cuda.synchronize()
 """,
-                    ]
+                    ],
+                    capture_output=True,
+                    text=True,
                 )
-                self.assertTrue(r != 0)
+                self.assertNotEqual(r.returncode, 0)
+                if expected_msg is not None and not IS_WINDOWS and not TEST_WITH_ROCM:
+                    self.assertIn(expected_msg, r.stderr)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "FAIL")
     def test_cublas_multiple_threads_same_device(self):
