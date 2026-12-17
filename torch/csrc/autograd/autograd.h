@@ -40,8 +40,8 @@ namespace torch::autograd {
 ///     compute param `tensors`.
 ///     For a non-leaf input, backward runs its grad_fn only if another
 ///     requested gradient needs it. When that grad_fn is skipped,
-///     retain_graph=false does not free its saved tensors until the graph is
-///     released.
+///     retain_graph=false does not free its saved tensors; they are kept
+///     alive until that node is no longer referenced.
 TORCH_API void backward(
     const variable_list& tensors,
     const variable_list& grad_tensors = {},

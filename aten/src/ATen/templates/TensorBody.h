@@ -430,8 +430,8 @@ class TORCH_API Tensor: public TensorBase {
   ///     that were used to compute the current tensor.
   ///     For a non-leaf input, backward runs its grad_fn only if another
   ///     requested gradient needs it. When that grad_fn is skipped,
-  ///     retain_graph=false does not free its saved tensors until the graph is
-  ///     released.
+  ///     retain_graph=false does not free its saved tensors; they are kept
+  ///     alive until that node is no longer referenced.
   void backward(const Tensor & gradient={}, std::optional<bool> retain_graph=std::nullopt, bool create_graph=false, std::optional<TensorList> inputs=std::nullopt) const {
     // NB: Adding this wrapper to _backward here because we'd like our
     // 'backwards' api to accept the 'inputs' argument optionally. Since code gen

@@ -609,8 +609,10 @@ class Tensor(torch._C.TensorBase):
                 This argument can be omitted if ``self`` is a scalar. Defaults to ``None``.
             retain_graph (bool, optional): If ``False``, the graph used to compute the grads will be freed;
                 If ``True``, it will be retained. The default is ``None``, in which case the value is inferred from ``create_graph``
-                (i.e., the graph is retained only when higher-order derivative tracking is requested). When a non-leaf input's
-                ``grad_fn`` is skipped, ``retain_graph=False`` does not free its saved tensors until the graph is released.
+                (i.e., the graph is retained only when higher-order derivative tracking
+                is requested). When a non-leaf input's ``grad_fn`` is skipped,
+                ``retain_graph=False`` does not free its saved tensors; they are kept
+                alive until that node is no longer referenced.
                 Note that in nearly all cases setting this option to True is not needed and often can be worked around in a much
                 more efficient way.
             create_graph (bool, optional): If ``True``, graph of the derivative will

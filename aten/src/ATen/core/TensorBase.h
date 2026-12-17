@@ -752,8 +752,8 @@ class TORCH_API TensorBase {
   ///     that were used to compute the current tensor.
   ///     For a non-leaf input, backward runs its grad_fn only if another
   ///     requested gradient needs it. When that grad_fn is skipped,
-  ///     retain_graph=false does not free its saved tensors until the graph is
-  ///     released.
+  ///     retain_graph=false does not free its saved tensors; they are kept
+  ///     alive until that node is no longer referenced.
 
   /// \fn Tensor detach() const;
   ///
