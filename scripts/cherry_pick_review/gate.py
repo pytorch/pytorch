@@ -20,11 +20,16 @@ and not reverted, does the release PR target the tracker's branch, is it a
 clean cherry-pick of the trunk PR, what does its CI say) and writes everything
 under --out for the model and the publisher:
 
-    facts.json          the checks and metadata (trusted, computed here)
-    trunk_pr_<n>.md     title and body of each trunk PR (untrusted text)
-    release_pr_<n>.md   title and body of each release PR (untrusted text)
+    facts.json          computed facts only: booleans, counts, numbers, states,
+                        validated SHAs and repo-defined label names. No text a
+                        requester, PR author or issue reporter wrote (titles,
+                        logins, branch names, file paths) goes in here.
+    request.md          the request comment and who posted it (untrusted text)
+    trunk_pr_<n>.md     title, author and body of each trunk PR (untrusted)
+    release_pr_<n>.md   title, author, base branch and body of each release PR
+                        (untrusted)
     issue_<n>.md        title, labels and body of each linked issue (untrusted)
-    request.md          the request comment (untrusted text)
+    diff_comparison.md  the file paths behind the diff comparison (untrusted)
     trunk.diff          the trunk PRs' diffs (untrusted)
     release.diff        the release PRs' diffs (untrusted)
 
@@ -290,6 +295,29 @@ def compare_diffs(
     }
 
 
+def comparison_facts(comparison: dict[str, Any]) -> dict[str, Any]:
+    """The comparison without file paths, which a PR author chooses."""
+    return {
+        "status": comparison["status"],
+        "files_only_in_release": len(comparison["files_only_in_release"]),
+        "files_only_in_trunk": len(comparison["files_only_in_trunk"]),
+        "files_differing": len(comparison["files_differing"]),
+    }
+
+
+def comparison_markdown(comparison: dict[str, Any]) -> str:
+    lines = [f"# Diff comparison: {comparison['status']}", ""]
+    for key, title in (
+        ("files_differing", "Files changed differently"),
+        ("files_only_in_release", "Files only in the release PRs"),
+        ("files_only_in_trunk", "Files only in the trunk PRs"),
+    ):
+        lines.append(f"## {title}")
+        lines += [f"- `{path}`" for path in comparison[key]] or ["- none"]
+        lines.append("")
+    return "\n".join(lines)
+
+
 def revert_state(labels: list[str], comments: list[dict[str, Any]]) -> str:
     """`never`, `reverted`, or `relanded` (reverted, then merged again).
 
@@ -403,6 +431,7 @@ class GitHub:
             )
         except urllib.error.HTTPError as e:
             if e.code in (406, 422):
+                e.close()
                 return "", True
             raise
         return raw[:MAX_DIFF].decode("utf-8", "replace"), len(raw) > MAX_DIFF
@@ -434,11 +463,7 @@ def collect(
     comment = gh.json(f"/issues/comments/{comment_id}")
     facts: dict[str, Any] = {
         "tracker": {"number": issue_number},
-        "request": {
-            "comment_id": comment_id,
-            "url": comment["html_url"],
-            "author": comment["user"]["login"],
-        },
+        "request": {"comment_id": comment_id},
         "skip": False,
         "skip_reason": "",
     }
@@ -476,7 +501,11 @@ def collect(
     if is_release_only(request):
         return skip("release_branch_only_change")
     facts["request"]["imitates_review"] = imitates_review(body)
-    _write(out, "request.md", body[:MAX_BODY])
+    _write(
+        out,
+        "request.md",
+        f"Posted by: {comment['user']['login']}\n\n{body[:MAX_BODY]}",
+    )
 
     issue_numbers = list(request["issue_refs"])
     trunk_diffs = []
@@ -485,7 +514,11 @@ def collect(
         pr = gh.json(f"/issues/{number}")
         labels = _labels(pr)
         body = pr.get("body") or ""
-        _write(out, f"trunk_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
+        _write(
+            out,
+            f"trunk_pr_{number}.md",
+            f"# {pr['title']}\n\nAuthor: {pr['user']['login']}\n\n{body[:MAX_BODY]}",
+        )
         issues = linked_issues(body[:MAX_BODY])
         issue_numbers += issues
         diff, truncated = gh.diff(number)
@@ -499,9 +532,7 @@ def collect(
         facts["trunk_prs"].append(
             {
                 "number": number,
-                "title": pr["title"][:300],
                 "state": pr["state"],
-                "author": pr["user"]["login"],
                 "labels": labels,
                 "landed": MERGED_LABEL in labels,
                 "reverted": reverts == "reverted",
@@ -520,7 +551,12 @@ def collect(
     for number in request["release_prs"]:
         pr = gh.json(f"/pulls/{number}")
         body = pr.get("body") or ""
-        _write(out, f"release_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
+        _write(
+            out,
+            f"release_pr_{number}.md",
+            f"# {pr['title']}\n\nAuthor: {pr['user']['login']}\n"
+            f"Base branch: {pr['base']['ref']}\n\n{body[:MAX_BODY]}",
+        )
         diff, truncated = gh.diff(number)
         release_diffs.append(diff)
         commits = gh.json(f"/pulls/{number}/commits?per_page=100")
@@ -545,9 +581,7 @@ def collect(
         facts["release_prs"].append(
             {
                 "number": number,
-                "title": pr["title"][:300],
                 "state": pr["state"],
-                "base": pr["base"]["ref"],
                 "base_matches_tracker": pr["base"]["ref"] == release["release_branch"],
                 # The commit this review covers. publish re-reads the PR and
                 # does not publish a verdict for a head that has moved since.
@@ -570,7 +604,9 @@ def collect(
     complete = all(
         pr["diff_complete"] for pr in facts["trunk_prs"] + facts["release_prs"]
     )
-    facts["diff_comparison"] = compare_diffs(trunk_diff, release_diff, complete)
+    comparison = compare_diffs(trunk_diff, release_diff, complete)
+    facts["diff_comparison"] = comparison_facts(comparison)
+    _write(out, "diff_comparison.md", comparison_markdown(comparison))
 
     facts["issues"] = []
     for number in _unique(issue_numbers)[:MAX_ISSUES]:
@@ -588,12 +624,7 @@ def collect(
             f"{(issue.get('body') or '')[:MAX_ISSUE_BODY]}",
         )
         facts["issues"].append(
-            {
-                "number": number,
-                "title": issue["title"][:300],
-                "state": issue["state"],
-                "labels": labels,
-            }
+            {"number": number, "state": issue["state"], "labels": labels}
         )
     return facts
 

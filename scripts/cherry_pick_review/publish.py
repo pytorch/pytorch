@@ -83,7 +83,7 @@ def validate(raw: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise Rejected("structured output is not an object")
     if set(obj) != REQUIRED:
-        raise Rejected(f"unexpected keys: {sorted(set(obj) ^ REQUIRED)[:5]}")
+        raise Rejected("unexpected or missing keys")
     if obj["verdict"] not in VERDICTS:
         raise Rejected("verdict is not an allowed value")
     if obj["criterion"] not in CRITERIA:
@@ -129,16 +129,92 @@ def diff_incomplete(facts: dict[str, Any]) -> bool:
     return facts.get("diff_comparison", {}).get("status") == "incomplete"
 
 
-def enforce_policy(verdict: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
-    """Rules the model's verdict cannot override.
+PHASE1_CRITERIA = {
+    "regression",
+    "critical_fix",
+    "new_feature_fix",
+    "test_ci",
+    "docs",
+    "build_compat",
+    # A release-blocking critical fix is also a Phase 1 critical fix.
+    "phase2_release_blocking",
+}
+PHASE2_CRITERIA = {"phase2_release_blocking"}
 
-    When a diff could not be read in full, neither the gate nor the model saw the
-    whole change, so the bot cannot say the release PR matches the trunk PR or
-    meets the criteria: `likely_approve` becomes `needs_info`.
+
+def policy_failures(
+    verdict: dict[str, Any], facts: dict[str, Any], files_read: list[str]
+) -> list[str]:
+    """The deterministic checks this request fails, as fixed sentences.
+
+    Python decides what needs no judgment (has the trunk PR landed, does the
+    release PR target the branch, is the verdict consistent with the phase, did
+    the review read the diff); the model decides what does (is it critical, is
+    it low-risk, is the justification convincing). Each sentence is built only
+    from numbers and fixed labels, never from model or requester text.
     """
-    if diff_incomplete(facts) and verdict["verdict"] == "likely_approve":
-        return {**verdict, "verdict": "needs_info"}
-    return verdict
+    failures = []
+    tracker = facts["tracker"]
+    branch = tracker["release_branch"]
+    for pr in facts.get("trunk_prs", []):
+        n = int(pr["number"])
+        if not pr.get("landed"):
+            failures.append(f"Trunk PR #{n} has not landed in main.")
+        if pr.get("reverted"):
+            failures.append(f"Trunk PR #{n} was reverted and has not been relanded.")
+    for pr in facts.get("release_prs", []):
+        n = int(pr["number"])
+        if pr.get("state") != "open":
+            failures.append(f"Release PR #{n} is not open.")
+        if not pr.get("base_matches_tracker"):
+            failures.append(
+                f"Release PR #{n} does not target {branch} (a stacked PR needs a "
+                "manual check)."
+            )
+        if not pr.get("cherry_picks_landed_trunk_pr"):
+            failures.append(
+                f"Release PR #{n} does not cherry-pick the landed trunk commit (a "
+                "manual port needs a manual check of its changes)."
+            )
+    if diff_incomplete(facts):
+        failures.append("A diff was too large to read in full.")
+
+    criterion = verdict["criterion"]
+    phase = int(tracker["phase"])
+    allowed = PHASE2_CRITERIA if phase == 2 else PHASE1_CRITERIA
+    if criterion == "special_dispensation":
+        failures.append("Special dispensation is granted only by the release managers.")
+    elif criterion == "none":
+        failures.append("No cherry-pick criterion matches.")
+    elif criterion not in allowed:
+        failures.append(f"{CRITERIA[criterion]} is not accepted in Phase {phase}.")
+    if verdict["risk"] == "high":
+        failures.append("The change is rated high risk.")
+
+    if "release.diff" not in files_read:
+        failures.append("The review did not read the release PR's diff.")
+    status = facts.get("diff_comparison", {}).get("status")
+    if status == "differs" and "trunk.diff" not in files_read:
+        failures.append(
+            "The diffs differ, and the review did not read the trunk PR's diff."
+        )
+    return failures
+
+
+def enforce_policy(
+    verdict: dict[str, Any], facts: dict[str, Any], files_read: list[str]
+) -> dict[str, Any]:
+    """Apply the checks: a failed one turns `likely_approve` into `needs_info`.
+
+    Failures are not denials: a stacked PR or a manual port can be legitimate,
+    so the request goes to a release manager with the reasons listed. The model
+    can never raise a verdict past what the checks allow.
+    """
+    failures = policy_failures(verdict, facts, files_read)
+    result = {**verdict, "policy_failures": failures}
+    if failures and verdict["verdict"] == "likely_approve":
+        result["verdict"] = "needs_info"
+    return result
 
 
 def _sha(value: object) -> str:
@@ -205,6 +281,11 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         + ". A later push to the release PR is not covered by this review.",
         "",
     ]
+    failures = verdict.get("policy_failures", [])
+    if failures:
+        lines += ["Checks that need a release manager:"]
+        lines += [f"- {text}" for text in failures]
+        lines.append("")
     if diff_incomplete(facts):
         lines += [
             "**Manual review required:** a diff was too large to read in full, so "
@@ -242,9 +323,9 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
     status = {
         "identical": "identical to the trunk PR",
         "differs": (
-            f"differs: {len(comparison.get('files_differing', []))} files changed differently, "
-            f"{len(comparison.get('files_only_in_release', []))} only in the release PR, "
-            f"{len(comparison.get('files_only_in_trunk', []))} only in the trunk PR"
+            f"differs: {int(comparison.get('files_differing', 0))} files changed differently, "
+            f"{int(comparison.get('files_only_in_release', 0))} only in the release PR, "
+            f"{int(comparison.get('files_only_in_trunk', 0))} only in the trunk PR"
         ),
         "no_trunk_diff": "no trunk diff to compare",
         "incomplete": "incomplete: a diff was too large to read in full; manual review required",
@@ -308,6 +389,21 @@ def post(gh: GitHub, comment_id: int, block: str) -> None:
         gh.call("PATCH", f"/issues/comments/{comment_id}", {"body": new_body})
 
 
+def load_files_read(path: Path | None) -> list[str]:
+    """The review inputs the model opened; [] (so: none) if unknown."""
+    if path is None or not path.is_file():
+        return []
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return []
+    if not isinstance(value, list):
+        return []
+    return [
+        v for v in value if v in ("release.diff", "trunk.diff", "diff_comparison.md")
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--facts", type=Path, required=True)
@@ -315,6 +411,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-url", required=True)
     parser.add_argument(
         "--repo", default=os.environ.get("GITHUB_REPOSITORY", "pytorch/pytorch")
+    )
+    parser.add_argument(
+        "--files-read",
+        type=Path,
+        help="JSON list of the review inputs the model opened (transcript.py)",
     )
     parser.add_argument("--post", action="store_true")
     args = parser.parse_args(argv)
@@ -326,18 +427,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.structured_output.is_file()
         else ""
     )
+    # Nothing the model wrote goes to stdout: the runner reads `::command::`
+    # lines there, and the sanitizer does not neutralize them. The review goes
+    # to the job summary, and stdout carries only fixed messages.
     try:
         verdict = validate(raw)
     except Rejected as e:
-        message = f"Cherry-pick review not published: {e}"
-        print(f"::warning::{message}")
+        print("::warning::Cherry-pick review not published: the verdict was rejected.")
         if summary_path:
-            Path(summary_path).write_text(message + "\n", encoding="utf-8")
+            Path(summary_path).write_text(
+                f"Cherry-pick review not published: {e}\n", encoding="utf-8"
+            )
         return 0
 
-    verdict = enforce_policy(verdict, facts)
+    verdict = enforce_policy(verdict, facts, load_files_read(args.files_read))
     comment = render(verdict, facts, args.run_url)
-    print(comment)
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(comment)
