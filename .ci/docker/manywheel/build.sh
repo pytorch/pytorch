@@ -18,7 +18,7 @@ DOCKER_TAG_PREFIX=$(echo "${image}" | awk -F':' '{print $2}')
 
 GPU_ARCH_VERSION=""
 if [[ "${DOCKER_TAG_PREFIX}" == cuda* ]]; then
-    # extract cuda version from image name.  e.g. manylinux2_28-builder:cuda12.8 returns 12.8
+    # extract cuda version from image name.  e.g. manylinux2_28-builder:cuda13.2 returns 13.2
     GPU_ARCH_VERSION=$(echo "${DOCKER_TAG_PREFIX}" | awk -F'cuda' '{print $2}')
 elif [[ "${DOCKER_TAG_PREFIX}" == rocm* ]]; then
     # extract rocm version from image name.  e.g. manylinux2_28-builder:rocm6.2.4 returns 6.2.4

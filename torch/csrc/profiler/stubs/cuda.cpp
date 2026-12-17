@@ -9,6 +9,7 @@
 #else // ROCM_ON_WINDOWS
 #include <c10/util/Exception.h>
 #endif // ROCM_ON_WINDOWS
+#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ApproximateClock.h>
 #include <c10/util/irange.h>
@@ -46,30 +47,27 @@ struct CUDAMethods : public ProfilerStubs {
       c10::DeviceIndex* device,
       ProfilerVoidEventStub* event,
       int64_t* cpu_ns) const override {
-    if (device) {
-      TORCH_CUDA_CHECK(c10::cuda::GetDevice(device));
-    }
-    CUevent_st* cuda_event_ptr{nullptr};
-    TORCH_CUDA_CHECK(cudaEventCreate(&cuda_event_ptr));
-    *event = std::shared_ptr<CUevent_st>(cuda_event_ptr, [](CUevent_st* ptr) {
-      TORCH_CUDA_CHECK(cudaEventDestroy(ptr));
-    });
     auto stream = at::cuda::getCurrentCUDAStream();
+    if (device) {
+      *device = stream.device_index();
+    }
+    auto cuda_event = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDefault);
+    cuda_event->create(stream.device_index());
+    *event = cuda_event;
     if (cpu_ns) {
       *cpu_ns = c10::getTime();
     }
-    TORCH_CUDA_CHECK(cudaEventRecord(cuda_event_ptr, stream));
+    cuda_event->record(stream);
   }
 
   float elapsed(
       const ProfilerVoidEventStub* event_,
       const ProfilerVoidEventStub* event2_) const override {
-    auto event = (const ProfilerEventStub*)event_;
-    auto event2 = (const ProfilerEventStub*)event2_;
-    TORCH_CUDA_CHECK(cudaEventSynchronize(event->get()));
-    TORCH_CUDA_CHECK(cudaEventSynchronize(event2->get()));
-    float ms = 0;
-    TORCH_CUDA_CHECK(cudaEventElapsedTime(&ms, event->get(), event2->get()));
+    auto event = std::static_pointer_cast<c10::cuda::CUDAEvent>(*event_);
+    auto event2 = std::static_pointer_cast<c10::cuda::CUDAEvent>(*event2_);
+    event->synchronize();
+    event2->synchronize();
+    float ms = event->elapsed_time(*event2);
     // NOLINTNEXTLINE(bugprone-narrowing-conversions,cppcoreguidelines-avoid-magic-numbers,cppcoreguidelines-narrowing-conversions)
     return ms * 1000.0;
   }

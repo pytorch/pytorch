@@ -1846,8 +1846,9 @@ class HostMemPool(_HostMemPool):
     Pinned allocations of a thread inside ``use_mem_pool(host_pool)`` come from
     this pool, and blocks freed by any thread return to it. The pool keeps its
     cached blocks apart from other pools; it does not choose where memory is
-    placed. A typical use is one pool per NUMA node, entered by the loader
-    threads bound to that node; see :ref:`cuda-pinned-host-memory-pools`.
+    placed, unless :meth:`from_py_allocator` created it. A typical use is one
+    pool per NUMA node, entered by the loader threads bound to that node; see
+    :ref:`cuda-pinned-host-memory-pools`.
 
     Creating a pool allocates no memory. A HostMemPool cannot be a CUDA graph's
     ``pool``, but a graph keeps the pool until it is reset if the pool's
@@ -1856,6 +1857,36 @@ class HostMemPool(_HostMemPool):
     the reset of the last such graph does; what remains is freed by a later
     :func:`torch.accelerator.empty_host_cache`.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    @classmethod
+    def from_py_allocator(
+        cls,
+        alloc_fn: Callable[[int], int | None],
+        free_fn: Callable[[int, int], None],
+    ) -> "HostMemPool":
+        r"""Create a HostMemPool whose blocks Python callbacks allocate and free.
+
+        ``alloc_fn(size)`` allocates ``size`` bytes of pinned host memory, such
+        as memory from ``cudaHostAlloc``, memory registered with
+        ``cudaHostRegister``, or memory from a CUDA memory pool on a host NUMA
+        node. It returns the address as an integer, or ``None`` or zero on
+        failure. ``free_fn(ptr, size)`` frees the memory, possibly later and on
+        another thread.
+
+        Memory that is not pinned host memory is given back to ``free_fn``, and
+        the allocation raises an error. The pool's blocks never come from the
+        pinned reserve segment, and ``pinned_use_cuda_host_register`` does not
+        apply to them. During a CUDA graph capture the callbacks run in relaxed
+        capture mode.
+
+        See :ref:`cuda-host-mem-pool-allocators` for an example.
+        """
+        pool = cls.__new__(cls)
+        _HostMemPool.__init__(pool, alloc_fn, free_fn)
+        return pool
 
     @property
     def id(self) -> tuple[int, int]:
@@ -1900,6 +1931,11 @@ class use_mem_pool(contextlib.ContextDecorator):
             the current device, given by :func:`~torch.cuda.current_device`,
             if :attr:`device` is ``None`` (default). Must be ``None`` for a
             HostMemPool.
+        no_grow (bool, optional): if ``True``, an allocation that finds no
+            free block in the pool falls back to the enclosing allocation
+            scope. Not supported during :class:`~torch.cuda.CUDAGraph` capture,
+            for a HostMemPool, or for a pool with a custom allocator.
+            Default: ``False``.
 
     .. note::
         This context manager makes only current thread's allocations route to
@@ -1920,17 +1956,31 @@ class use_mem_pool(contextlib.ContextDecorator):
         changes nothing.
     """
 
-    def __init__(self, pool: "MemPool | HostMemPool", device: "Device" = None) -> None:
+    def __init__(
+        self,
+        pool: "MemPool | HostMemPool",
+        device: "Device" = None,
+        *,
+        no_grow: bool = False,
+    ) -> None:
         if isinstance(pool, HostMemPool) and device is not None:
             raise ValueError("device does not apply to a HostMemPool")
+        if no_grow:
+            if isinstance(pool, HostMemPool):
+                raise ValueError("no_grow does not apply to a HostMemPool")
+            if pool.allocator_device is not None:
+                raise ValueError(
+                    "no_grow does not apply to a MemPool with a custom allocator"
+                )
         self._args = (pool, device)
+        self._no_grow = no_grow
         self._pool = pool
         # The device of each open entry, for a MemPool: the same context can be
         # re-entered on another device.
         self._device_indices: list[int] = []
 
     def _recreate_cm(self) -> "use_mem_pool":
-        return type(self)(*self._args)
+        return type(self)(*self._args, no_grow=self._no_grow)
 
     def __enter__(self) -> None:
         if isinstance(self._pool, HostMemPool):
@@ -1944,7 +1994,9 @@ class use_mem_pool(contextlib.ContextDecorator):
                 device = torch.cuda.current_device()
             device_index = _get_device_index(device)
             _check_mem_pool_device(self._pool, device_index)
-            _cuda_beginAllocateCurrentThreadToPool(device_index, self._pool.id)
+            _cuda_beginAllocateCurrentThreadToPool(
+                device_index, self._pool.id, no_grow=self._no_grow
+            )
             self._device_indices.append(device_index)
         if torch.cuda.is_current_stream_capturing():
             try:
