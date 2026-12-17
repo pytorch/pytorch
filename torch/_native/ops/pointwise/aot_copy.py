@@ -52,6 +52,19 @@ class Copy(NativeCoverage):
                 )
             ]
             + [
+                dict(
+                    op=self.ATEN_OP,
+                    word=size,
+                    layout="convert",
+                    src_dtype=src,
+                    dst_dtype=dst,
+                    eligible=True,
+                )
+                for src, (_, size) in _CFG.POINTWISE_AOT_DTYPES.items()
+                for dst in _CFG.POINTWISE_AOT_DTYPES
+                if src != dst
+            ]
+            + [
                 dict(op=self.ATEN_OP, word=word, layout="generic", eligible=True)
                 for word in (0, 2, 4)
             ]
@@ -197,14 +210,16 @@ auto p = transpose_aot_match(self, src, _naot_props, iterator);
 if (!p.layout) {{
   p.word = !src._is_zerotensor() && src.scalar_type() == self.scalar_type() ? self.element_size() : 0;
   p.layout = {self.LAYOUT_IDS["generic"]};
-  const bool dense = p.word && self.is_contiguous() && src.is_contiguous() && self.numel() == src.numel();
+  p.full = !src._is_zerotensor() && (reinterpret_cast<uintptr_t>(src.const_data_ptr()) |
+      reinterpret_cast<uintptr_t>(self.const_data_ptr())) % 16 == 0;
+  const bool convert = !p.word && p.full && !src.is_neg() && !self.is_neg();
+  const bool dense = (p.word || convert) && self.is_contiguous() && src.is_contiguous() && self.numel() == src.numel();
   if (!dense && !iterator.ntensors()) {{
     iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src._is_zerotensor() ? self : src)
         .resize_outputs(false).check_all_same_dtype(false).set_check_mem_overlap(!src._is_zerotensor()).build();
   }}
-  if (p.word && (dense || iterator.is_contiguous())) {{
-    p.layout = {self.LAYOUT_IDS["dense"]};
-    p.full = (reinterpret_cast<uintptr_t>(src.const_data_ptr()) | reinterpret_cast<uintptr_t>(self.const_data_ptr())) % 16 == 0;
+  if ((p.word || convert) && (dense || iterator.is_contiguous())) {{
+    p.layout = convert ? {self.LAYOUT_IDS["convert"]} : {self.LAYOUT_IDS["dense"]};
     const double fill = _naot_props->multiProcessorCount * _naot_props->maxThreadsPerMultiProcessor / double({_CFG.POINTWISE_REFERENCE_LANES});
     p.work_per_thread = self.nbytes() >= {_CFG.COPY_DENSE_MIN_BYTES} * fill ? {_CFG.COPY_DENSE_WORK_PER_THREAD} : 1;
   }}
@@ -214,6 +229,12 @@ if (!p.layout) {{
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
         mode = self.LAYOUT_IDS[spec["layout"]]
+        if spec["layout"] == "convert":
+            src, dst = (
+                _CFG.POINTWISE_AOT_DTYPES[spec[key]][0]
+                for key in ("src_dtype", "dst_dtype")
+            )
+            return f"p.layout == {mode} && src.scalar_type() == {src} && self.scalar_type() == {dst}"
         if spec["layout"] == "generic":
             return f"p.layout == {mode} && p.word == {spec['word']}"
         if spec["layout"] == "dense":
@@ -226,8 +247,10 @@ if (!p.layout) {{
         return match
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:
-        if spec["layout"] == "dense":
+        if spec["layout"] in ("dense", "convert"):
             word = spec["word"]
+            if spec["layout"] == "convert":
+                word = max(word, _CFG.POINTWISE_AOT_DTYPES[spec["dst_dtype"]][1])
             return f"""
 const float mask = float((src.is_neg() != self.is_neg()) ? uint64_t(1) << {word * 8 - 1} : 0);
 const int64_t chunk_size = (int64_t(INT32_MAX) / 16) * (16 / {word});

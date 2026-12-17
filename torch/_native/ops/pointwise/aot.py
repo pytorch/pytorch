@@ -47,11 +47,13 @@ class Arithmetic(NativeCoverage):
         self.EXACT: bool = op == "round"
 
     def _presets(
-        self, dtype: str, *, scalar: bool = False
+        self, dtype: str, *, scalar: bool = False, host: bool = False
     ) -> tuple[tuple[int, int, int], ...]:
         bits = _DTYPES[dtype][1] * 8
+        # CPU-denominator division launches multiplication by the reciprocal.
+        op = "mul" if host and self.ATEN_OP == "div.Tensor" else self.ATEN_OP
         return _CFG.pointwise_presets(
-            self.ATEN_OP, max(bits, 32), bits, 1 if scalar else self.nin, dtype=dtype
+            op, max(bits, 32), bits, 1 if scalar else self.nin, dtype=dtype
         )
 
     def kernel_precompile_grid(self) -> list[dict[str, Any]]:
@@ -74,6 +76,12 @@ class Arithmetic(NativeCoverage):
                 (e, b) for _, e, b in self._presets(dtype)
             )
         ]
+        if self.ATEN_OP == "add.Tensor":
+            grid += [
+                dict(spec, bf16_input=[0, 1])
+                for spec in grid
+                if spec["dtype"] == "float32"
+            ]
         if self.ATEN_OP in _SCALAR_OPS:
             grid += [
                 dict(
@@ -90,7 +98,7 @@ class Arithmetic(NativeCoverage):
                 for index in range(2)
                 for host in ((False, True) if index == 1 else (False,))
                 for work, bits in dict.fromkeys(
-                    (w, b) for _, w, b in self._presets(dtype, scalar=True)
+                    (w, b) for _, w, b in self._presets(dtype, scalar=True, host=host)
                 )
             ]
         if self.ATEN_OP != "rsub.Tensor":
@@ -155,7 +163,7 @@ inline PointwiseAotScalar pointwise_aot_scalar_args(const at::Tensor& t, bool re
 inline PointwiseAotMatch pointwise_aot_match(
     std::initializer_list<const at::Tensor*> ins, const at::Tensor* out,
     const cudaDeviceProp* props, std::initializer_list<PointwiseAotPreset> presets,
-    std::initializer_list<PointwiseAotPreset> scalar_presets = {{}}, bool splitting=false, bool chosen_tma=false) {{
+    std::initializer_list<PointwiseAotPreset> scalar_presets = {{}}, bool splitting=false, bool chosen_tma=false, bool mixed=false) {{
   const auto& ref = **ins.begin();
   PointwiseAotMatch m;
   if (scalar_presets.size() && ins.size() == 2) {{
@@ -181,31 +189,32 @@ inline PointwiseAotMatch pointwise_aot_match(
   if (!ref.is_cuda() || ref.layout() != at::kStrided) return m;
   const auto n = ref.numel();
   if (n == 0 || (!splitting && n >= std::numeric_limits<int32_t>::max())) return m;
-  if (out && (out->sizes() != ref.sizes() || out->scalar_type() != ref.scalar_type() ||
+  const auto dtype = mixed ? at::kFloat : ref.scalar_type();
+  if (out && (out->sizes() != ref.sizes() || out->scalar_type() != dtype ||
       out->device() != ref.device() || out->is_neg() || out->is_conj() || out->_is_zerotensor() ||
       c10::impl::cow::is_cow_data_ptr(out->storage().data_ptr()))) return m;
   bool dense = ref.is_non_overlapping_and_dense();
   if (out) dense = dense && out->is_non_overlapping_and_dense() && out->strides() == ref.strides();
   for (const auto* t : ins) {{
     if (t->layout() != at::kStrided || t->device() != ref.device() ||
-        t->sizes() != ref.sizes() || t->scalar_type() != ref.scalar_type() ||
+        t->sizes() != ref.sizes() || (!mixed && t->scalar_type() != dtype) ||
         t->is_neg() || t->is_conj() || t->_is_zerotensor() ||
         reinterpret_cast<uintptr_t>(t->const_data_ptr()) % 16) return m;
     dense = dense && t->is_non_overlapping_and_dense() && t->strides() == ref.strides();
     if (out && out->is_alias_of(*t) && at::get_overlap_status(*out, *t) != at::MemOverlapStatus::No &&
-        !(out->const_data_ptr() == t->const_data_ptr() && out->strides() == t->strides())) return m;
+        !(out->scalar_type() == t->scalar_type() && out->const_data_ptr() == t->const_data_ptr() && out->strides() == t->strides())) return m;
   }}
   if (out && reinterpret_cast<uintptr_t>(out->const_data_ptr()) % 16) return m;
   if (dense) {{
-    const auto bits = ref.element_size() * 8;
+    const auto bits = c10::elementSize(dtype) * 8;
     const double fill = props->multiProcessorCount * props->maxThreadsPerMultiProcessor / double({_CFG.POINTWISE_REFERENCE_LANES});
-    for (const auto& p : presets) if (p.dtype == ref.scalar_type() && n >= p.min_n * fill) {{
+    for (const auto& p : presets) if (p.dtype == dtype && n >= p.min_n * fill) {{
       m.work_per_thread = p.work_per_thread; m.vec_bits = p.vec_bits;
     }}
-    if (n % (m.vec_bits / bits) == 0) m.layout = 1;
+    if (n % (m.vec_bits / bits) == 0) m.layout = mixed ? 4 : 1;
     return m;
   }}
-  if (ref.dim() != 2 || (out ? !out->is_contiguous() : ref.stride(1) != 1)) return m;
+  if (mixed || ref.dim() != 2 || (out ? !out->is_contiguous() : ref.stride(1) != 1)) return m;
   if (out) for (const auto* t : ins) if (out->is_alias_of(*t)) return m;
   const auto rows = ref.size(0), cols = ref.size(1), width = ref.element_size();
 {shapes}
@@ -234,28 +243,35 @@ struct PointwiseAotPlan {{ PointwiseAotMatch match; std::vector<PointwiseAotChun
 inline PointwiseAotPlan pointwise_aot_plan(
     std::initializer_list<const at::Tensor*> ins, const at::Tensor* out,
     const cudaDeviceProp* props, std::initializer_list<PointwiseAotPreset> presets,
-    std::initializer_list<PointwiseAotPreset> scalar_presets = {{}}) {{
+    std::initializer_list<PointwiseAotPreset> scalar_presets = {{}}, bool mixed_add=false) {{
   PointwiseAotPlan plan;
-  plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets, true);
-  if (!plan.match.layout) return plan;
   const auto& ref = **ins.begin();
+  bool mixed = false;
+  if (mixed_add) {{
+    const auto& rhs = **(ins.begin() + 1);
+    mixed = ref.dim() && rhs.dim() &&
+        ((ref.scalar_type() == at::kFloat && rhs.scalar_type() == at::kBFloat16) ||
+         (ref.scalar_type() == at::kBFloat16 && rhs.scalar_type() == at::kFloat));
+  }}
+  plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets, true, false, mixed);
+  if (!plan.match.layout) return plan;
   const auto& dst = out ? *out : ref;
   if (plan.match.layout == 3) return plan;
   bool small = ref.numel() < std::numeric_limits<int32_t>::max();
   for (const auto* t : ins) small = small && at::native::canUse32BitIndexMath(*t, std::numeric_limits<int32_t>::max() / t->element_size());
   small = small && at::native::canUse32BitIndexMath(dst, std::numeric_limits<int32_t>::max() / dst.element_size());
   if (small) {{
-    plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets);
+    plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets, false, false, mixed);
     return plan;
   }}
-  const bool dense = plan.match.layout == 1;
-  const auto unit = dense ? 16 / ref.element_size() : {_CFG.TMA_TILE};
+  const bool dense = plan.match.layout != 2;
+  const auto unit = dense ? 16 / (mixed ? 2 : ref.element_size()) : {_CFG.TMA_TILE};
   auto unit_view = [&](const at::Tensor& t) {{
     return dense ? t.as_strided({{t.numel() / unit}}, {{unit}})
         : t.as_strided({{t.size(0) / unit, t.size(1) / unit}}, {{t.stride(0) * unit, t.stride(1) * unit}});
   }};
   at::TensorIteratorConfig cfg;
-  cfg.set_check_mem_overlap(false).enforce_linear_iteration(true);
+  cfg.set_check_mem_overlap(false).check_all_same_dtype(false).enforce_linear_iteration(true);
   for (const auto* t : ins) cfg.add_owned_const_input(unit_view(*t));
   cfg.add_owned_const_input(unit_view(dst));
   auto iterator = cfg.build();
@@ -270,9 +286,9 @@ inline PointwiseAotPlan pointwise_aot_plan(
         dst.storage_offset() + offsets[i]);
     const auto* target = out ? &chunk.output : nullptr;
     PointwiseAotMatch match;
-    const auto preset = PointwiseAotPreset{{ref.scalar_type(), 0, plan.match.work_per_thread, plan.match.vec_bits}};
+    const auto preset = PointwiseAotPreset{{mixed ? at::kFloat : ref.scalar_type(), 0, plan.match.work_per_thread, plan.match.vec_bits}};
     if (ins.size() == 1) match = pointwise_aot_match({{&chunk.inputs[0]}}, target, props, {{preset}}, {{}}, false, true);
-    else if (ins.size() == 2) match = pointwise_aot_match({{&chunk.inputs[0], &chunk.inputs[1]}}, target, props, {{preset}}, {{}}, false, true);
+    else if (ins.size() == 2) match = pointwise_aot_match({{&chunk.inputs[0], &chunk.inputs[1]}}, target, props, {{preset}}, {{}}, false, true, mixed);
     else match = pointwise_aot_match({{&chunk.inputs[0], &chunk.inputs[1], &chunk.inputs[2]}}, target, props, {{preset}}, {{}}, false, true);
     if (match.layout != plan.match.layout || match.transpose != plan.match.transpose) return false;
     plan.chunks.push_back(std::move(chunk));
@@ -284,7 +300,7 @@ inline PointwiseAotPlan pointwise_aot_plan(
     for (auto& size : shape) size *= unit;
     for (int i = 0; i < sub.ntensors(); ++i) {{
       offsets.push_back((static_cast<const char*>(sub.data_ptr(i)) -
-          static_cast<const char*>(sub.tensor(i).const_data_ptr())) / ref.element_size());
+          static_cast<const char*>(sub.tensor(i).const_data_ptr())) / sub.tensor(i).element_size());
     }}
     if (!append(shape, offsets)) return PointwiseAotPlan{{}};
   }}
@@ -403,20 +419,23 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
 
     def _plan_call(self, out: str) -> str:
         inputs = ", ".join("&" + n for n in self._argument_names("Tensor"))
-        presets = ", ".join(
-            f"{{{ctype}, {n}, {e}, {b}}}"
-            for dtype, (ctype, _) in _DTYPES.items()
-            for n, e, b in self._presets(dtype)
-        )
-        scalar_presets = ""
-        if self.ATEN_OP in _SCALAR_OPS:
+
+        def table(*, scalar: bool = False, host: bool = False) -> str:
             entries = ", ".join(
                 f"{{{ctype}, {n}, {w}, {b}}}"
                 for dtype, (ctype, _) in _DTYPES.items()
-                for n, w, b in self._presets(dtype, scalar=True)
+                for n, w, b in self._presets(dtype, scalar=scalar, host=host)
             )
-            scalar_presets = f", {{{entries}}}"
-        return f"pointwise_aot_plan({{{inputs}}}, {out}, _naot_props, {{{presets}}}{scalar_presets})"
+            return f"std::initializer_list<PointwiseAotPreset>{{{entries}}}"
+
+        scalar_presets = table(scalar=True) if self.ATEN_OP in _SCALAR_OPS else "{}"
+        if self.ATEN_OP == "div.Tensor":
+            rhs = self._argument_names("Tensor")[1]
+            scalar_presets = (
+                f"{rhs}.is_cpu() ? {table(scalar=True, host=True)} : {scalar_presets}"
+            )
+        mixed = str(self.ATEN_OP == "add.Tensor").lower()
+        return f"pointwise_aot_plan({{{inputs}}}, {out}, _naot_props, {table()}, {scalar_presets}, {mixed})"
 
     def _checks(self) -> str:
         names = self._argument_names("Tensor")
@@ -520,7 +539,11 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         if spec["layout"] == "scalar":
             layout = f"match.layout == 3 && match.scalar == {spec['scalar']} && match.host == {str(spec['host']).lower()} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
         elif spec["layout"] == "dense":
-            layout = f"match.layout == 1 && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
+            mixed = "bf16_input" in spec
+            if mixed:
+                operand = self._argument_names("Tensor")[spec["bf16_input"]]
+                dtype = f"{operand}.scalar_type() == at::kBFloat16"
+            layout = f"match.layout == {4 if mixed else 1} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
         else:
             layout = f"match.layout == 2 && match.transpose == {spec['transpose']} && match.shape == {spec['shape']}"
         if (

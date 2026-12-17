@@ -61,9 +61,7 @@ def _probe(
                 else torch.float32
             )
             if case.startswith("dense"):
-                dtype = getattr(
-                    torch, case.removeprefix("dense_").removesuffix("_large")
-                )
+                dtype = getattr(torch, case.removesuffix("_large").rsplit("_", 1)[-1])
             if case.startswith("tma_arithmetic"):
                 rows = 1024 if case == "tma_arithmetic_specialized" else 64
                 cols = (
@@ -89,8 +87,12 @@ def _probe(
             else:
                 size = 8 * 1024**2 if case.endswith("_large") else 4096
                 x = torch.randn(size, device=device, dtype=dtype)
-                y = torch.randn_like(x)
-            target = torch.full(x.shape, -127.0, device=device, dtype=dtype)
+                rhs_dtype = dtype
+                if case.startswith("dense_mixed_"):
+                    rhs_dtype = (
+                        torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
+                    )
+                y = torch.randn_like(x, dtype=rhs_dtype)
             if op == "pow.Tensor_Tensor":
                 x.abs_().add_(0.25)
             expected = (
@@ -98,6 +100,7 @@ def _probe(
                 if op == "pow.Tensor_Tensor"
                 else torch.add(x, y, alpha=0.375)
             )
+            target = torch.full(x.shape, -127.0, device=device, dtype=expected.dtype)
 
             def fn() -> torch.Tensor:
                 return (
@@ -114,7 +117,7 @@ def _probe(
                 x[:4] = torch.tensor(
                     [0.0, -0.0, float("inf"), float("nan")], device=device, dtype=dtype
                 )
-                if layout == "tail":
+                if layout in ("tail", "convert"):
                     x = x[:-1]
                 elif layout == "offset":
                     x = x[1:]
@@ -122,8 +125,10 @@ def _probe(
                     x = x.reshape(1, 16, 16, 16).to(memory_format=torch.channels_last)
                 elif layout == "negative":
                     x = x._neg_view()
-                target = torch.full_like(x, 7)
-                expected = x.clone()
+                if layout == "convert":
+                    dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
+                target = torch.full_like(x, 7, dtype=dtype)
+                expected = torch.empty_like(target).copy_(x)
             elif case == "copy_tma":
                 base = torch.randn(2, 2048, 1024, device=device, dtype=torch.bfloat16)
                 x = base.transpose(1, 2)
@@ -265,8 +270,9 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
                 device=device,
                 dtype=dtype,
             )
-        elif case in ("dense", "generic_count"):
-            source = torch.full((2**31 + 16,), 1.25, dtype=dtype, device=device)
+        elif case in ("dense", "mixed_count"):
+            count = 2**31 + (20 if case == "mixed_count" else 16)
+            source = torch.full((count,), 1.25, dtype=dtype, device=device)
             boundary = (
                 (torch.iinfo(torch.int32).max // 16) * (16 // dtype.itemsize)
                 if variant == "copy"
@@ -296,11 +302,10 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
             ).reshape(-1, cols)
         if case != "high_rank":
             other_dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
-            rhs = (
-                torch.full_like(source, 1.25, dtype=other_dtype)
-                if case == "generic_count"
-                else source
-            )
+            rhs = source
+            if case == "mixed_count":
+                rhs = torch.full_like(source, 1.25, dtype=other_dtype)
+                rhs[indices] = source[indices].flip((0,)).to(other_dtype)
             expected = (
                 source[indices]
                 if variant == "copy"
@@ -329,9 +334,10 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     expected_kernel = (
         "RuntimeStrided"
-        if case in ("generic", "generic_count", "preflight", "high_rank")
+        if case in ("generic", "preflight", "high_rank")
+        or (case == "mixed_count" and dtype is torch.bfloat16)
         else "ElementwiseVec"
-        if variant == "copy"
+        if variant == "copy" or case == "mixed_count"
         else "Elementwise"
     )
     check.assertTrue(any(expected_kernel in name for name in kernels))
@@ -483,6 +489,8 @@ class TestPointwiseAot(TestCase):
                 "dense_bfloat16",
                 "dense_bfloat16_large",
                 "dense_float32",
+                "dense_mixed_float32",
+                "dense_mixed_bfloat16",
                 "tma_arithmetic",
                 "tma_arithmetic_square",
                 "tma_arithmetic_both",
@@ -504,7 +512,14 @@ class TestPointwiseAot(TestCase):
         ]
         + [
             (f"copy_dense_{layout}_{dtype}", False, "copy_")
-            for layout in ("aligned", "tail", "offset", "channels", "negative")
+            for layout in (
+                "aligned",
+                "tail",
+                "offset",
+                "channels",
+                "negative",
+                "convert",
+            )
             for dtype in ("float32", "bfloat16")
         ]
         + [(case, False, "copy_") for case in ("zero_copy_shape", "zero_copy_overlap")]
@@ -579,7 +594,7 @@ class TestPointwiseAot(TestCase):
                 ("strided", "out"),
                 ("generic", "out"),
                 ("generic", "inplace"),
-                ("generic_count", "out"),
+                ("mixed_count", "out"),
                 ("preflight", "out"),
             )
         ]
