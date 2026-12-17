@@ -949,6 +949,16 @@ def generic_delitem(
     )
 
 
+def pylong_copy(obj: VariableTracker) -> VariableTracker:
+    """Mirrors _PyLong_Copy, which PyNumber_Long and PyNumber_Index use to turn
+    a strict int subclass result into an exact int."""
+    from .constant import ConstantVariable
+
+    if obj.python_type() is int or not obj.is_python_constant():
+        return obj
+    return ConstantVariable.create(int.__int__(obj.as_python_constant()))
+
+
 def pynumber_int(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -970,15 +980,17 @@ def pynumber_int(
 
     if obj.tp_as_number.nb_int is not None:
         res = obj.nb_int_impl(tx)
-        if res.python_type() is not int:
+        if not pylong_check(res.python_type()):
             raise_type_error(
                 tx,
                 f"__int__ returned non-int (type {res.python_type_name()})",
             )
-        return res
+        # A strict int subclass is accepted (CPython also emits a
+        # DeprecationWarning, which Dynamo does not model).
+        return pylong_copy(res)
 
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        return pylong_copy(pynumber_index(tx, obj))
 
     # String/bytes/bytearray parsing fallback.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1598-L1612
