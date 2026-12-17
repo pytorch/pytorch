@@ -42,7 +42,7 @@ import weakref
 from copy import deepcopy
 from inspect import currentframe
 from typing import Any, cast, LiteralString, NamedTuple, NoReturn, TYPE_CHECKING
-from typing_extensions import TypeAliasType, TypeVar
+from typing_extensions import TypeVar
 from weakref import ReferenceType
 
 import torch
@@ -88,10 +88,9 @@ from torch._dynamo._guard_check_specs import (
     unsupported_guard_check_spec,
 )
 from torch._dynamo._guard_codegen import build_guard_function
-from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
-from torch._dynamo._guard_source_lookup import (
-    _GuardSourceLookupError,
-    _raise_if_unavailable_guard_source,
+from torch._dynamo._guard_manager_wrapper import (
+    DeletedGuardManagerWrapper,
+    GuardManagerWrapper,
 )
 from torch._dynamo._guards_pickle_support import (
     _FAKE_TENSOR_OWNED_ATTRIBUTES,
@@ -100,6 +99,10 @@ from torch._dynamo._guards_pickle_support import (
     _live_builtins,
     _NN_MODULE_STATE_ATTRS,
     _pickles_from_dict,
+)
+from torch._dynamo._recompile_reasons import (
+    get_guard_fail_reason_helper,
+    strip_local_scope,
 )
 from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
@@ -121,7 +124,6 @@ from torch._dynamo.utils import (
 )
 from torch._guards import (
     CompileContext,
-    CompileId,
     DuplicateInputs,
     Guard,
     GuardBuilderBase,
@@ -156,7 +158,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._traceback import format_frame, report_compile_source_on_error
+from torch.utils._traceback import format_frame
 from torch.utils.weak import TensorWeakRef
 
 from . import config, convert_frame, exc
@@ -223,6 +225,7 @@ from .types import (  # noqa: F401
 )
 from .utils import (
     builtin_dict_keys,
+    bytecode_tracing_timed,
     common_constant_types,
     constants_identical,
     dataclass_fields,
@@ -231,7 +234,6 @@ from .utils import (
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
-    guard_failures,
     InvalidOrderedDict,
     istype,
     key_is_id,
@@ -240,7 +242,6 @@ from .utils import (
     list_reverseiterator_len,
     normalize_count_iter,
     normalize_range_iter,
-    orig_code_map,
     set_getitem,
     tuple_iterator_getitem,
     tuple_iterator_len,
@@ -272,10 +273,6 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 log = logging.getLogger(__name__)
 guards_log = torch._logging.getArtifactLogger(__name__, "guards")
-recompiles_log = torch._logging.getArtifactLogger(__name__, "recompiles")
-recompiles_verbose_log = torch._logging.getArtifactLogger(
-    __name__, "recompiles_verbose"
-)
 verbose_guards_log = torch._logging.getArtifactLogger(__name__, "verbose_guards")
 
 
@@ -840,6 +837,25 @@ def code_framelocals_names_reversed_cached(code: types.CodeType) -> list[str]:
     return list(reversed(code_framelocals_names(code)))
 
 
+def _native_subscript_matches(
+    value: object, metadata: tuple[types.WrapperDescriptorType, str | None]
+) -> bool:
+    slot, absent_key = metadata
+    cls = slot.__objclass__
+    if (
+        type(value) is not cls
+        or get_type_dict_no_user_code(cls).get("__getitem__") is not slot
+    ):
+        return False
+    if absent_key is None:
+        return True
+    try:
+        slot(value, absent_key)
+    except KeyError:
+        return True
+    return False
+
+
 def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
     if not issubclass(type(value), collections.OrderedDict):
         return None
@@ -848,6 +864,27 @@ def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
         return tuple(index for index, _, _ in enumerate_items_with_dict_position(value))
     except InvalidOrderedDict:
         return None
+
+
+# Chained sources whose value is a plain Python function of the base value.
+# Their guard manager is a lambda_manager hung off the base's manager.
+_CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
+    NumpyTensorSource: from_numpy,
+    SubclassAttrListSource: lambda x: x.__tensor_flatten__()[0],
+    UnwrapCollectiveTensorSource: unwrap_async_collective_tensor,
+    FlattenScriptObjectSource: lambda x: x.__obj_flatten__(),
+    ScriptObjectQualifiedNameSource: lambda x: x._type().qualified_name(),
+    FunctoolsPartialStateSource: _functools_partial_state,
+    # TODO: migrate this to a C++ accessor that reads the proxy's mapping.
+    MappingProxyMappingSource: _mapping_proxy_mapping,
+    AttrProxySource: lambda x: x.get_base(),
+    CallMethodItemSource: lambda x: x.item(),
+    FloatTensorSource: torch._as_tensor_fullprec,
+    ListReverseIteratorBackingListSource: list_reverseiterator_backing_list,
+    DataclassFieldsSource: dataclass_fields,
+    NamedTupleFieldsSource: lambda x: x._fields,
+    DynamicScalarSource: int,
+}
 
 
 class GuardBuilder(GuardBuilderBase):
@@ -1263,21 +1300,12 @@ class GuardBuilder(GuardBuilderBase):
 
         guard_manager_enum = self.get_guard_manager_type(source, example_value)
 
-        # Get base manager related information
-        base_source_name = None
-        base_example_value = None
-        base_guard_manager = None
-        base_guard_manager_enum = GuardManagerType.GUARD_MANAGER
         if isinstance(source, ChainedSource):
-            base_source_name = source.base.name
-            base_example_value = self.get(source.base)
-            base_guard_manager = self.get_guard_manager_from_source(source.base)
-            base_guard_manager_enum = self.get_guard_manager_type(
-                source.base, base_example_value
+            out = self._get_chained_guard_manager(
+                source, source_name, example_value, guard_manager_enum
             )
-
         # Use istype instead of isinstance to check for exact type of source.
-        if istype(source, LocalSource):
+        elif istype(source, LocalSource):
             framelocals_idx = get_framelocals_idx(self.f_code, source.local_name)
             out = root_guard_manager.framelocals_manager(
                 key=(source.local_name, framelocals_idx),
@@ -1302,49 +1330,10 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, GlobalStateSource):
+        elif istype(source, (GlobalStateSource, ShapeEnvSource)):
             # Don't do anything here. We guard on global state completely in
             # C++. So just return the root mgr.
             return root_guard_manager
-        elif istype(source, ShapeEnvSource):
-            return root_guard_manager
-        elif istype(source, TypeSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.type_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, TypeDictSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.type_dict_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, TypeMROSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.type_mro_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(
-            source,
-            (
-                OptimizerSource,
-                NNModuleSource,
-                UnspecializedNNModuleSource,
-                UnspecializedBuiltinNNModuleSource,
-                FSDPNNModuleSource,
-            ),
-        ):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager
         elif istype(source, ImportSource):
             module = importlib.import_module(source.module_name)
             out = root_guard_manager.lambda_manager(
@@ -1369,34 +1358,89 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, GradSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.grad_manager(
+        else:
+            raise AssertionError(
+                f"missing guard manager builder {source} - {source.name}"
+            )
+
+        self._cached_guard_managers[source.name] = out
+        return out
+
+    def _get_chained_guard_manager(
+        self,
+        source: ChainedSource,
+        source_name: str,
+        example_value: Any,
+        guard_manager_enum: GuardManagerType,
+    ) -> GuardManager:
+        base_source_name = source.base.name
+        base_example_value = self.get(source.base)
+        base_guard_manager = self.get_guard_manager_from_source(source.base)
+        base_guard_manager_enum = self.get_guard_manager_type(
+            source.base, base_example_value
+        )
+
+        python_lambda = _CHAINED_SOURCE_LAMBDAS.get(type(source))
+        if python_lambda is not None:
+            return base_guard_manager.lambda_manager(
+                python_lambda=python_lambda,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, GenericAttrSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.generic_getattr_manager(
+
+        # Use istype instead of isinstance to check for exact type of source.
+        if istype(source, TypeSource):
+            return base_guard_manager.type_manager(
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, TypeDictSource):
+            return base_guard_manager.type_dict_manager(
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, TypeMROSource):
+            return base_guard_manager.type_mro_manager(
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(
+            source,
+            (
+                OptimizerSource,
+                NNModuleSource,
+                UnspecializedNNModuleSource,
+                UnspecializedBuiltinNNModuleSource,
+                FSDPNNModuleSource,
+            ),
+        ):
+            return base_guard_manager
+        if istype(source, GradSource):
+            return base_guard_manager.grad_manager(
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, GenericAttrSource):
+            return base_guard_manager.generic_getattr_manager(
                 attr=source.member,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(
+        if istype(
             source, (AttrSource, CellContentsSource, UnspecializedParamBufferSource)
         ):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
             if not isinstance(source, AttrSource):
                 raise AssertionError(f"Expected AttrSource, got {type(source)}")
             if should_optimize_getattr_on_nn_module(base_example_value):
                 if not base_source_name:
                     raise AssertionError("base_source_name must not be empty")
-                out = self.getattr_on_nn_module(
+                return self.getattr_on_nn_module(
                     source,
                     base_guard_manager,
                     base_example_value,
@@ -1405,16 +1449,13 @@ class GuardBuilder(GuardBuilderBase):
                     source_name,
                     guard_manager_enum,
                 )
-            else:
-                out = base_guard_manager.getattr_manager(
-                    attr=source.member,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-        elif istype(source, (DictGetItemSource, DictSubclassGetItemSource)):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
+            return base_guard_manager.getattr_manager(
+                attr=source.member,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, (DictGetItemSource, DictSubclassGetItemSource)):
             if not isinstance(base_example_value, (dict, collections.OrderedDict)):
                 raise AssertionError(
                     f"Expected dict or OrderedDict, got {type(base_example_value)}"
@@ -1426,27 +1467,26 @@ class GuardBuilder(GuardBuilderBase):
             if isinstance(base_guard_manager, DictGuardManager):
                 if not self.manager_guards_on_keys(base_guard_manager_enum):
                     raise AssertionError("DictGuardManager must guard on keys")
-                out = getitem_on_dict_manager(
+                return getitem_on_dict_manager(
                     source,
                     base_guard_manager,
                     base_example_value,
                     example_value,
                     guard_manager_enum,
                 )
-            else:
-                if isinstance(source.index, ConstDictKeySource):
-                    raise RuntimeError(
-                        "Expecting clean index here. Likely Dynamo forgot to mark"
-                        " a dict as guard_on_key_order"
-                    )
-                out = base_guard_manager.dict_getitem_manager(
-                    key=source.index,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
+            if isinstance(source.index, ConstDictKeySource):
+                raise RuntimeError(
+                    "Expecting clean index here. Likely Dynamo forgot to mark"
+                    " a dict as guard_on_key_order"
                 )
-        elif istype(source, TensorPropertySource):
-            out = getattr(
+            return base_guard_manager.dict_getitem_manager(
+                key=source.index,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, TensorPropertySource):
+            return getattr(
                 base_guard_manager,
                 f"tensor_property_{source.prop.name.lower()}_manager",
             )(
@@ -1455,63 +1495,53 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, IndexedSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-
-            out = base_guard_manager.indexed_manager(
+        if istype(source, IndexedSource):
+            return base_guard_manager.indexed_manager(
                 idx=source.idx,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, ListGetItemSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.list_getitem_manager(
+        if istype(source, ListGetItemSource):
+            return base_guard_manager.list_getitem_manager(
                 key=source.index,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, GetItemSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
+        if istype(source, GetItemSource):
             if isinstance(base_example_value, (dict, collections.OrderedDict)):
                 raise AssertionError("Use DictGetItemSource")
             if isinstance(base_example_value, list) and not source.index_is_slice:
-                out = base_guard_manager.list_getitem_manager(
+                return base_guard_manager.list_getitem_manager(
                     key=source.index,
                     source=source_name,
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
-            elif isinstance(base_example_value, tuple) and not source.index_is_slice:
-                out = base_guard_manager.tuple_getitem_manager(
+            if isinstance(base_example_value, tuple) and not source.index_is_slice:
+                return base_guard_manager.tuple_getitem_manager(
                     key=source.index,
                     source=source_name,
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
-            else:
-                index = source.index
-                if source.index_is_slice:
-                    index = source.unpack_slice()
-                out = base_guard_manager.getitem_manager(
-                    key=index,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-        elif istype(source, DefaultsSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
+            index = source.index
+            if source.index_is_slice:
+                index = source.unpack_slice()
+            return base_guard_manager.getitem_manager(
+                key=index,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        if istype(source, DefaultsSource):
             if not base_source_name:
                 raise AssertionError("base_source_name must not be empty")
             if not callable(base_example_value):
                 raise AssertionError("base_example_value must be callable")
             if not source.is_kw:
-                out = base_guard_manager.func_defaults_manager(
+                return base_guard_manager.func_defaults_manager(
                     source=base_source_name,
                     example_value=base_example_value.__defaults__,
                     guard_manager_enum=GuardManagerType.GUARD_MANAGER,
@@ -1521,241 +1551,83 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
-            else:
-                # kwdefauts is a dict, so use a DictGuardManager
-                kwdefaults = base_example_value.__kwdefaults__
-                if base_source_name is None:
-                    raise AssertionError("base_source_name must not be None")
-                kw_source = base_source_name + ".__kwdefaults__"
-
-                # kwdefaults is a dict. No need to guard on dict order.
-                dict_mgr = base_guard_manager.func_kwdefaults_manager(
-                    source=kw_source,
-                    example_value=kwdefaults,
-                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
-                )
-                if isinstance(dict_mgr, DictGuardManager):
-                    raise AssertionError("Expected non-DictGuardManager for kwdefaults")
-
-                out = dict_mgr.dict_getitem_manager(
-                    key=source.idx_key,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-        elif istype(source, NumpyTensorSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=from_numpy,
+            # kwdefaults is a dict. No need to guard on dict order, so use a
+            # plain GuardManager rather than a DictGuardManager.
+            dict_mgr = base_guard_manager.func_kwdefaults_manager(
+                source=base_source_name + ".__kwdefaults__",
+                example_value=base_example_value.__kwdefaults__,
+                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            )
+            if isinstance(dict_mgr, DictGuardManager):
+                raise AssertionError("Expected non-DictGuardManager for kwdefaults")
+            return dict_mgr.dict_getitem_manager(
+                key=source.idx_key,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, SubclassAttrListSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x.__tensor_flatten__()[0],
+        if istype(source, ContextVarGetSource):
+            default = source.default_value
+            return base_guard_manager.lambda_manager(
+                python_lambda=(
+                    (lambda x, d=default: x.get(d))
+                    if source.has_default
+                    else (lambda x: x.get())
+                ),
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, UnwrapCollectiveTensorSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=unwrap_async_collective_tensor,
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, FlattenScriptObjectSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x.__obj_flatten__(),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, ScriptObjectQualifiedNameSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x._type().qualified_name(),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, FunctoolsPartialStateSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=_functools_partial_state,
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, MappingProxyMappingSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            # TODO: migrate this to a C++ accessor that reads the proxy's mapping.
-            out = base_guard_manager.lambda_manager(
-                python_lambda=_mapping_proxy_mapping,
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, AttrProxySource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x.get_base(),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, CallMethodItemSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x.item(),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, ContextVarGetSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            if source.has_default:
-                default_val = source.default_value
-                out = base_guard_manager.lambda_manager(
-                    python_lambda=lambda x, d=default_val: x.get(d),
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-            else:
-                out = base_guard_manager.lambda_manager(
-                    python_lambda=lambda x: x.get(),
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-        elif istype(source, FloatTensorSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: torch._as_tensor_fullprec(x),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, TupleIteratorGetItemSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.tuple_iterator_getitem_manager(
+        if istype(source, TupleIteratorGetItemSource):
+            return base_guard_manager.tuple_iterator_getitem_manager(
                 index=source.index,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, ListReverseIteratorBackingListSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=list_reverseiterator_backing_list,
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif isinstance(source, ConstDictKeySource):
+        if isinstance(source, ConstDictKeySource):
             if not isinstance(base_guard_manager, DictGuardManager):
                 raise AssertionError(
                     "ConstDictKeySource can only work on DictGuardManager"
                 )
-            out = base_guard_manager.get_key_manager(
+            return base_guard_manager.get_key_manager(
                 index=source.index,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, NonSerializableSetGetItemSource):
-            if not base_guard_manager:
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.set_getitem_manager(
+        if istype(source, NonSerializableSetGetItemSource):
+            return base_guard_manager.set_getitem_manager(
                 index=source.index,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, WeakRefCallSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.weakref_call_manager(
+        if istype(source, WeakRefCallSource):
+            return base_guard_manager.weakref_call_manager(
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, CallFunctionNoArgsSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.call_function_no_args_manager(
+        if istype(source, CallFunctionNoArgsSource):
+            return base_guard_manager.call_function_no_args_manager(
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, DataclassFieldsSource):
-            if not base_guard_manager:
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: dataclass_fields(x),
+        if istype(source, CodeSource):
+            return base_guard_manager.code_manager(
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, NamedTupleFieldsSource):
-            if not base_guard_manager:
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: x._fields,
+        if istype(source, ClosureSource):
+            return base_guard_manager.closure_manager(
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, CodeSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.code_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, ClosureSource):
-            if not base_guard_manager:  # to make mypy happy
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.closure_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        elif istype(source, DynamicScalarSource):
-            if not base_guard_manager:
-                raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.lambda_manager(
-                python_lambda=lambda x: int(x),
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        else:
-            raise AssertionError(
-                f"missing guard manager builder {source} - {source.name}"
-            )
-
-        self._cached_guard_managers[source.name] = out
-        return out
+        raise AssertionError(f"missing guard manager builder {source} - {source.name}")
 
     def get_guard_manager(self, guard: Guard) -> GuardManager:
         return self.get_guard_manager_from_source(guard.originating_source)
@@ -1785,13 +1657,13 @@ class GuardBuilder(GuardBuilderBase):
             # Epilogue guards are run after all the other guards have finished.
             # If epilogue guards contain a getattr or getitem access, one of the
             # other guards would fail preventing the epilogue guards to run.
-            self.guard_manager.root.add_epilogue_lambda_guard(
+            self.guard_manager.root.add_epilogue_lambda_guard(  # noqa: LAMBDA_GUARD
                 guard_fn,
                 verbose_code_parts,
                 None,
             )
         else:
-            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)
+            self.guard_manager.root.add_lambda_guard(guard_fn, verbose_code_parts, None)  # noqa: LAMBDA_GUARD
 
     # Warning: use this with care!  This lets you access what the current
     # value of the value you are guarding on is.  You probably don't want
@@ -2080,6 +1952,33 @@ class GuardBuilder(GuardBuilderBase):
         self.already_added_code_parts.add(code)
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: (
+            _guard_create_fn_keyword(guard, "slot"),
+            _guard_create_fn_keyword(guard, "absent_key"),
+        ),
+        eval_fn=_native_subscript_matches,
+    )
+    def NATIVE_SUBSCRIPT_MATCH(
+        self,
+        guard: Guard,
+        slot: types.WrapperDescriptorType,
+        absent_key: str | None,
+    ) -> None:
+        """Guard a modeled native slot before accessing its sourced results."""
+        ref = self.arg_ref(guard)
+        code = f"native_subscript_matches({ref}, {absent_key!r})"
+        if code in self.already_added_code_parts:
+            return
+
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            functools.partial(_native_subscript_matches, metadata=(slot, absent_key)),
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
+        )
+        self.already_added_code_parts.add(code)
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),
         eval_fn=lambda value, metadata: metadata in value,
     )
@@ -2167,7 +2066,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = f"___cow_tensor_matches({self.arg_ref(guard)}, {expected!r})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -2201,7 +2100,7 @@ class GuardBuilder(GuardBuilderBase):
     def NO_TANGENT_MATCH(self, guard: Guard) -> None:
         code = f"___has_no_tangent({self.arg_ref(guard)})"
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             _has_no_tangent, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2332,11 +2231,8 @@ class GuardBuilder(GuardBuilderBase):
 
         # TODO(anijain2305) - Consider this moving this guard to C++
         compare_fn = torch._functorch.pyfunctorch.compare_functorch_state
-
-        def fn(x: object) -> bool:
-            return compare_fn(states)
-
-        self.guard_manager.root.add_lambda_guard(
+        fn = functools.partial(compare_fn, states)
+        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2396,7 +2292,7 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
         last: list[tuple[tuple[weakref.ref[Any], ...], bool]] = []
 
-        def fn(x: object) -> bool:
+        def fn() -> bool:
             hooks = get_hooks()
             if not are_inline_hooks(hooks):
                 return hooks_fingerprint is None
@@ -2411,7 +2307,7 @@ class GuardBuilder(GuardBuilderBase):
             last[:] = [(tuple(weakref.ref(h) for h in hooks), result)]
             return result
 
-        self.guard_manager.root.add_lambda_guard(
+        self.guard_manager.root.add_lambda_guard_no_args(  # noqa: LAMBDA_GUARD
             fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2473,7 +2369,7 @@ class GuardBuilder(GuardBuilderBase):
                 return x.__tensor_flatten__()[1] == original_metadata
 
         global_name = f"___check_metadata_{id(metadata_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             metadata_checker,
             get_verbose_code_parts(global_name, guard, recompile_hint=reason),
             guard.user_stack,
@@ -2492,7 +2388,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_dtensor_spec(x, expected)
 
         code = f"__dtensor_spec_{id(guard_fn)}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2513,7 +2409,7 @@ class GuardBuilder(GuardBuilderBase):
             return check_opaque_obj(x, original_values)
 
         global_name = f"___check_opaque_guard_fn_{id(opaque_guard_checker)}_c{CompileContext.current_compile_id()}"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             opaque_guard_checker,
             get_verbose_code_parts(global_name, guard),
             guard.user_stack,
@@ -2665,7 +2561,7 @@ class GuardBuilder(GuardBuilderBase):
 
         relation = "==" if expected else "!="
         code = f"{ref} {relation} ___get_current_stream(torch.device('{device_type}'))"
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
         self._set_guard_export_info(guard, [code])
@@ -2721,7 +2617,7 @@ class GuardBuilder(GuardBuilderBase):
             # pyrefly: ignore[bad-argument-type, no-matching-overload]
             return base_type(x) == base_value
 
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             check_fn,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
@@ -2838,7 +2734,7 @@ class GuardBuilder(GuardBuilderBase):
             f"{expected.qualified_name()})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2866,7 +2762,7 @@ class GuardBuilder(GuardBuilderBase):
             f"{expected.receiver.__module__}.{expected.receiver.__qualname__}.{expected.name})"
         )
         self._set_guard_export_info(guard, [code])
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -2998,7 +2894,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___normalize_count_iter({ref}) == {normalized_count_iter}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3023,7 +2919,7 @@ class GuardBuilder(GuardBuilderBase):
 
         code = [f"___list_reverseiterator_len({ref}) == {length}"]
         self._set_guard_export_info(guard, code)
-        self.get_guard_manager(guard).add_lambda_guard(
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
@@ -3261,16 +3157,8 @@ class GuardBuilder(GuardBuilderBase):
         annotation = output_graph.fx_annotation
         code = [f"torch.fx.traceback._get_current_annotation() == {annotation!r}"]
         self._set_guard_export_info(guard, code)
-
-        get_annotation = torch.fx.traceback._get_current_annotation
-
-        # If == raises (e.g. multi-element tensor values), LAMBDA_GUARD treats it
-        # as a guard failure, so the frame recompiles.
-        def fn(x: object) -> bool:
-            return get_annotation() == annotation
-
-        self.guard_manager.root.add_lambda_guard(
-            fn, get_verbose_code_parts(code, guard), guard.user_stack
+        self.guard_manager.root.add_fx_annotation_guard(
+            annotation, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
     # Global state guard — not source-specific, checked separately at runtime.
@@ -3881,15 +3769,6 @@ def must_add_nn_module_guards(guard: Guard) -> bool:
             and guard.create_fn is GuardBuilder.NN_MODULE
         )
     )
-
-
-class DeletedGuardManagerWrapper(GuardManagerWrapper):
-    def __init__(self, reason: str) -> None:
-        super().__init__()
-        self.invalidation_reason = reason
-
-    def populate_diff_guard_manager(self) -> None:
-        self.diff_guard_root = None
 
 
 @dataclasses.dataclass
@@ -5909,14 +5788,6 @@ class CheckFunctionManager:
         return None
 
 
-def is_recompiles_enabled() -> bool:
-    return torch._logging._internal.log_state.is_artifact_enabled("recompiles")
-
-
-def is_recompiles_verbose_enabled() -> bool:
-    return torch._logging._internal.log_state.is_artifact_enabled("recompiles_verbose")
-
-
 # this will only be used if cpp guards are disabled
 def make_torch_function_mode_stack_guard(
     initial_stack: list[torch.overrides.TorchFunctionMode],
@@ -5936,348 +5807,6 @@ def make_torch_function_mode_stack_guard(
         return True
 
     return check_torch_function_mode_stack
-
-
-Scope = TypeAliasType("Scope", dict[str, object])
-
-
-def recompilation_reason_for_no_tensor_aliasing_guard(
-    guard_manager: GuardManagerWrapper, scope: Scope
-) -> list[str]:
-    if guard_manager.global_scope is None:
-        raise AssertionError("guard_manager.global_scope must not be None")
-    global_scope = dict(guard_manager.global_scope)
-    ids_to_source = collections.defaultdict(list)
-    source_eval_failures: list[str] = []
-    cache: dict[Source, Any] = {}
-    for tensor_source in guard_manager.no_tensor_aliasing_sources:
-        tensor_source_name = tensor_source.name
-        global_scope["__compile_source__"] = tensor_source_name
-        try:
-            tensor = tensor_source.get_value(
-                global_scope,
-                dict(scope),
-                cache,
-                on_error=_raise_if_unavailable_guard_source,
-            )
-        except _GuardSourceLookupError as e:
-            # The compiled source path may no longer exist after container
-            # structure or object type changes; keep explaining other sources.
-            error = e.error
-            source_eval_failures.append(
-                f"{tensor_source_name} ({type(error).__name__}: {error})"
-            )
-            continue
-        tensor_id = id(tensor)
-        ids_to_source[tensor_id].append(tensor_source_name)
-
-    duplicate_tensors = [
-        f"{ids_to_source[key]}" for key in ids_to_source if len(ids_to_source[key]) > 1
-    ]
-
-    reasons: list[str] = []
-    if duplicate_tensors:
-        reason = ", ".join(duplicate_tensors)
-        reasons.append(f"Duplicate tensors found: {reason}")
-    if source_eval_failures:
-        reason = ", ".join(source_eval_failures)
-        reasons.append(
-            "NO_TENSOR_ALIASING guard source(s) no longer evaluate: " + reason
-        )
-    if not reasons:
-        reasons.append("NO_TENSOR_ALIASING guard failed")
-    return reasons
-
-
-def strip_local_scope(s: str) -> str:
-    """
-    Replace occurrences of L[...] with just the inner content.
-    Handles both single and double quotes.
-
-    This is to generate user friendly recompilation messages.
-    """
-    import re
-
-    pattern = r"L\[\s*['\"](.*?)['\"]\s*\]"
-    return re.sub(pattern, r"\1", s)
-
-
-def format_user_stack_trace(
-    user_stack: traceback.StackSummary | None,
-) -> str:
-    """
-    Format the user stack trace for display in guard failure messages.
-
-    Returns a formatted string representation of the stack trace,
-    or an empty string if no user stack is available.
-    """
-    if user_stack is None or len(user_stack) == 0:
-        return ""
-
-    lines: list[str] = []
-    for frame in user_stack:
-        filename = frame.filename
-        lineno = frame.lineno
-        name = frame.name
-        source_line = frame.line.strip() if frame.line else ""
-        lines.append(f'  File "{filename}", line {lineno}, in {name}')
-        if source_line:
-            lines.append(f"    {source_line}")
-    return "\n".join(lines)
-
-
-def describe_backend(backend: Callable[..., object] | None) -> str:
-    """Return a human-readable string describing a backend callable for debugging."""
-    if backend is None:
-        return "None"
-
-    # _TorchCompileWrapper is the internal wrapper created by torch.compile().
-    # It has structured fields that are more informative than generic introspection.
-    from torch import _TorchCompileWrapper
-
-    if isinstance(backend, _TorchCompileWrapper):
-        details = f"compiler={backend.compiler_name!r}, dynamic={backend.dynamic!r}"
-        if backend.kwargs:
-            details += f", kwargs={backend.kwargs!r}"
-        return f"_TorchCompileWrapper({details}) (id={id(backend):#x})"
-
-    actual = backend
-    prefix = ""
-    if isinstance(actual, functools.partial):
-        prefix = "functools.partial wrapping "
-        actual = actual.func
-
-    qualname = getattr(actual, "__qualname__", None)
-    module = getattr(actual, "__module__", None)
-
-    if qualname and module:
-        name = f"{module}.{qualname}"
-    elif qualname:
-        name = qualname
-    elif hasattr(actual, "__name__"):
-        name = actual.__name__
-    else:
-        name = type(actual).__name__
-
-    code = getattr(actual, "__code__", None)
-    location = (
-        f" defined at {code.co_filename}:{code.co_firstlineno}"
-        if code is not None
-        else ""
-    )
-
-    return f"{prefix}{name}{location} (id={id(backend):#x})"
-
-
-def get_guard_fail_reason_helper(
-    guard_manager: GuardManagerWrapper,
-    f_locals: dict[str, object],
-    compile_id: CompileId | None,
-    backend: Callable[..., object] | None,
-    cache_entry_backend: Callable[..., object] | None = None,
-) -> str:
-    """
-    Return the reason why `guard_manager` failed.
-    Updates `guard_failures` with the generated reason.
-    Only the first failed check of guard_manager is reported.
-    """
-
-    if guard_manager.global_scope is None:
-        raise AssertionError("guard_manager.global_scope must not be None")
-    if guard_manager.closure_vars is None:
-        raise AssertionError("guard_manager.closure_vars must not be None")
-    scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
-    scope.update(guard_manager.closure_vars)
-    reasons: list[str] = []
-
-    no_tensor_aliasing_check_failed = False
-
-    verbose_code_parts: list[str] = []
-    guard_debug_info = guard_manager.check_verbose(f_locals)
-    user_stack_str = ""
-
-    # For test_export_with_map_cond, the check_verbose fail even without the
-    # C++ guard manager. We need to fix the issue to remove the comment.
-    # assert not guard_debug_info.result
-    if not guard_debug_info.result:
-        verbose_code_parts = guard_debug_info.verbose_code_parts
-        # verbose_code_parts is either the actual reason (e.g. in case of
-        # TENSOR_MATCH) or it could be a list of verbose_code_part that we
-        # passed to the leaf guard at construction time. If its a list, we
-        # walk through this list and find the guard that failed. This is
-        # very important for symbolic shape guards which are currently
-        # installed as a lambda guard and can encompass a long list of code_parts.
-
-        if len(verbose_code_parts) == 1:
-            if "Duplicate tensor found" in verbose_code_parts[0]:
-                no_tensor_aliasing_check_failed = True
-            else:
-                reasons = verbose_code_parts
-                verbose_code_parts = []
-
-        # Format user stack trace if available and recompile logging is enabled
-        if guard_debug_info.user_stack:
-            user_stack_str = format_user_stack_trace(guard_debug_info.user_stack)
-    elif cache_entry_backend != backend:
-        # None of the guard entries failed - a backend match issue
-        cached_desc = describe_backend(cache_entry_backend)
-        new_desc = describe_backend(backend)
-        reason = (
-            f"BACKEND_MATCH failure: torch.compile detected different backend callables."
-            f" Cached backend: {cached_desc}."
-            f" New backend: {new_desc}."
-            " If this is unexpected, wrap your backend in functools.partial (or reuse the"
-            " same cached backend) to avoid creating a new backend function each time."
-            " More details: https://github.com/pytorch/pytorch/issues/168373"
-        )
-        reasons.append(reason)
-    else:
-        # Unexpected recompilation - points to a bug
-        reason = (
-            "Unexpected recompilation: runtime guards failed even though they passed"
-            " during recompilation-reason analysis."
-            " Please open an issue with a minimal repro:"
-            " https://github.com/pytorch/pytorch"
-        )
-        reasons.append(reason)
-
-    if no_tensor_aliasing_check_failed:
-        reasons = recompilation_reason_for_no_tensor_aliasing_guard(
-            guard_manager, scope
-        )
-    else:
-        for part in verbose_code_parts:
-            global_scope = dict(guard_manager.global_scope)
-            global_scope["__compile_source__"] = part
-            with report_compile_source_on_error():
-                try:
-                    fail_reason = eval(part, global_scope, scope)
-                except Exception:
-                    if is_recompiles_verbose_enabled():
-                        continue
-                    else:
-                        raise
-            # Only ___check_tensors knows how to return a fancy fail reason;
-            # for everything else we just report the code that failed
-
-            if isinstance(fail_reason, bool) and not fail_reason:
-                fail_reason = part
-            if isinstance(fail_reason, str):
-                reasons.append(fail_reason)
-                if not is_recompiles_verbose_enabled():
-                    break
-
-    # Build reason string - simple format for normal logging
-    # Use singular "reason" when there's only one, plural "reasons" for multiple
-    if len(reasons) == 1:
-        reason_str = f"{compile_id}: {reasons[0]}"
-    else:
-        reason_str = f"{compile_id}: " + "; ".join(reasons)
-    if user_stack_str:
-        reason_str += f"\nUser stack trace:\n{user_stack_str}"
-    return strip_local_scope(reason_str)
-
-
-def get_guard_fail_reason(
-    guard_manager: GuardManagerWrapper,
-    code: types.CodeType,
-    f_locals: dict[str, object],
-    compile_id: CompileId,
-    backend: Callable[..., object],
-    skip_logging: bool = False,
-    cache_entry_backend: Callable[..., object] | None = None,
-) -> str:
-    if isinstance(guard_manager, DeletedGuardManagerWrapper):
-        return f"{compile_id}: {guard_manager.invalidation_reason}"
-    reason_str = get_guard_fail_reason_helper(
-        guard_manager, f_locals, compile_id, backend, cache_entry_backend
-    )
-    # A reset clears orig_code_map, and can run after a compile but before its
-    # entry is cached, leaving the entry with nothing to attribute it to.
-    orig_code = orig_code_map.get(code)
-    if skip_logging or orig_code is None:
-        return reason_str
-    guard_failures[orig_code].append(reason_str)
-
-    try:
-        if guard_manager.guard_fail_fn is not None:
-            guard_manager.guard_fail_fn(
-                GuardFail(reason_str or "unknown reason", orig_code)
-            )
-    except Exception:
-        log.exception(
-            "Failure in guard_fail_fn callback - raising here will cause a NULL Error on guard eval",
-        )
-
-    return reason_str
-
-
-def get_and_maybe_log_recompilation_reasons(
-    cache_entries: list[CacheEntry],
-    frame: DynamoFrameType,
-    backend: Callable[..., object],
-    skip_logging: bool = False,
-) -> list[str]:
-    """
-    Return the list of guard failure reasons using cache entries.
-    Logs the recompilation reason if `recompiles` logging is enabled.
-    Raises a RecompileError if `config.error_on_recompile` is enabled.
-    """
-    # pyrefly: ignore [implicit-any]
-    reasons = []
-    for cache_entry in cache_entries:
-        reason = get_guard_fail_reason(
-            cache_entry.guard_manager,
-            cache_entry.code,
-            frame.f_locals,
-            cache_entry.compile_id,
-            backend,
-            skip_logging,
-            cache_entry.backend,
-        )
-        if reason:
-            reasons.append(reason)
-
-    code = frame.f_code
-
-    if skip_logging:
-        return reasons
-    # at least one of "recompiles" or "recompiles_verbose" is enabled
-    do_recompiles_log = is_recompiles_enabled() or is_recompiles_verbose_enabled()
-
-    if do_recompiles_log or config.error_on_recompile:
-        if is_recompiles_verbose_enabled():
-            failures = "\n\n".join(
-                f"guard {i} failures:\n" + textwrap.indent(reason, "- ")
-                for i, reason in enumerate(reasons)
-            )
-        else:
-            failures = textwrap.indent("\n".join(reasons), "- ")
-        guard_failure_details = (
-            f"triggered by the following guard failure(s):\n{failures}"
-        )
-        message = (
-            f"Recompiling function {code.co_name} in {code.co_filename}:{code.co_firstlineno}\n"
-            f"{textwrap.indent(guard_failure_details, '    ')}"
-        )
-        if do_recompiles_log:
-            if is_recompiles_verbose_enabled():
-                recompiles_verbose_log.debug(message)
-            else:
-                recompiles_log.debug(message)
-        if config.error_on_recompile:
-            raise exc.RecompileError(message)
-
-    torch._logging.trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "recompile_reasons",
-            "encoding": "json",
-        },
-        payload_fn=lambda: reasons[0] if len(reasons) == 1 else reasons,
-    )
-
-    return reasons
 
 
 def update_diff_guard_managers_for_existing_cache_entries(
@@ -6386,6 +5915,10 @@ def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
     )
 
 
+@bytecode_tracing_timed(
+    "install_guard",
+    name_inside={"variable_builder_call": "variable_builder_install_guard"},
+)
 def install_guard(
     *guards: Guard, skip: int = 0, recompile_hint: str | None = None
 ) -> None:

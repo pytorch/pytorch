@@ -104,6 +104,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -514,6 +515,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             )
         GraphTransformObserver(gm, "post_grad_custom_post_pass").apply_graph_pass(
             post_grad_custom_post_pass
+        )
+
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
         )
 
     if config.fallback_random:
@@ -2754,6 +2761,9 @@ def should_prefer_unfused_addmm(match):
     # tuned_addmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
         return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
+        return False
 
     output = match.output_node()
     if not _is_bias_like_addmm_input(inp, output):
@@ -2769,6 +2779,9 @@ def should_prefer_unfused_baddbmm(match):
         return False
     # tuned_baddbmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
+        return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
         return False
 
     output = match.output_node()

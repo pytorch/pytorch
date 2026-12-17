@@ -7,15 +7,13 @@ mkdir -p "$PYTORCH_FINAL_PACKAGE_DIR"
 
 if [[ "$OS" != "windows-arm64" ]]; then
     export CUDA_VERSION="${DESIRED_CUDA/cu/}"
-    export USE_SCCACHE=1
-    export SCCACHE_BUCKET=ossci-compiler-cache
-    export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    # Release wheels are compiled without a compiler cache.
+    export USE_SCCACHE=0
     export VC_YEAR=2022
 fi
 
 if [[ "$DESIRED_CUDA" == 'xpu' ]]; then
     export VC_YEAR=2022
-    export USE_SCCACHE=0
     export XPU_VERSION=2026.2
 fi
 
@@ -28,6 +26,9 @@ export NIGHTLIES_PYTORCH_ROOT="$PYTORCH_ROOT"
 if [[ "$OS" == "windows-arm64" ]]; then
     if [[ "$PACKAGE_TYPE" == 'libtorch' ]]; then
         ./windows/arm64/build_libtorch.bat
+    elif [[ "$PACKAGE_TYPE" == 'wheel' && -n "${DESIRED_PYTHONS:-}" ]]; then
+        # Every Python in DESIRED_PYTHONS on this runner, reusing build/.
+        bash ../wheel/windows/build_all.sh
     elif [[ "$PACKAGE_TYPE" == 'wheel' ]]; then
         ./windows/arm64/build_pytorch.bat
     fi

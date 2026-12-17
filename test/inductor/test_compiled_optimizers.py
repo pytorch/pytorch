@@ -64,7 +64,6 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     skipIfRocm,
-    skipIfWindows,
     skipIfXpu,
     TEST_WITH_ROCM,
 )
@@ -125,7 +124,7 @@ def foreach_map_adam(
         torch._foreach_copy_(steps, updated_steps)
 
         if weight_decay != 0:
-            foreach_map(torch.add, (grads,), alpha=weight_decay)
+            grads = foreach_map(torch.add, grads, params, alpha=weight_decay)
 
         # HOPS cannot have multiple outputs at the moment
         # need to call foreach_map once for each output
@@ -759,7 +758,6 @@ class CompiledOptimizerTests(TestCase):
         SGD, kernel_count=1, lr=0.01, foreach=True
     )
 
-    @skipIfWindows
     @requires_gpu
     def test_static_address_finalizer(self):
         import gc
