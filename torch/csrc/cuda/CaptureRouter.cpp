@@ -28,7 +28,6 @@ using c10::cuda::CaptureId_t;
 using c10::cuda::MempoolId_t;
 using c10::cuda::CUDAGraphMemory::CaptureRegistration;
 using torch::cuda::CUDAPluggableAllocator::CUDAPluggableAllocator;
-using torch::cuda::CUDAPluggableAllocator::swapCurrentAllocator;
 
 // The DataPtr context of a tensor made by the allocator a capture routes to.
 struct Owned {
@@ -78,9 +77,13 @@ class CaptureRouter final : public CUDAPluggableAllocator {
         "routing a CUDA graph capture's allocations must begin before the "
         "capture begins, not during a CUDA graph capture");
     native_.store(current);
-    route_ = Route{std::move(allocator), pool};
     // (under mutex_: two begins can't both swap)
-    swapCurrentAllocator(this);
+    CCA::CUDAAllocator* expected = current;
+    TORCH_CHECK(
+        CCA::allocator.compare_exchange_strong(expected, this),
+        "routing a CUDA graph capture's allocations: the current CUDA "
+        "allocator changed while routing began");
+    route_ = Route{std::move(allocator), pool};
   }
   // Idempotent. Returns whether a conditional node began while routing.
   // Always makes the caching allocator current again, also mid-capture on an
@@ -89,9 +92,8 @@ class CaptureRouter final : public CUDAPluggableAllocator {
     std::optional<Route> released; // dropped after the lock: may run Python
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (CCA::allocator.load() == this) {
-        swapCurrentAllocator(native());
-      }
+      CCA::CUDAAllocator* expected = this;
+      CCA::allocator.compare_exchange_strong(expected, native());
       released = std::move(route_);
       route_.reset();
     }
