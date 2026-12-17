@@ -11,6 +11,8 @@ from trace_parity import assert_chrome_traces_equal, ChromeTrace, load_chrome_tr
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -43,6 +45,28 @@ _SMALL_TRACE: dict[str, object] = {
     "traceName": "trace.json",
 }
 
+# Each pair is an event of ``_SMALL_TRACE`` and the events that take its place
+# to make a trace that differs from it.
+_DIFFERENCES: dict[str, tuple[_Event, list[_Event]]] = {
+    "name": (_OP, [{**_OP, "name": "aten::sub"}]),
+    "start_one_nanosecond_later": (_OP, [{**_OP, "ts": 100.001}]),
+    "no_duration": (_KERNEL, [{k: v for k, v in _KERNEL.items() if k != "dur"}]),
+    "arg_value": (
+        _KERNEL,
+        [{**_KERNEL, "args": {"External id": 7, "correlation": 12}}],
+    ),
+    "arg_true_for_one": (
+        _OP,
+        [{**_OP, "args": {"External id": 7, "Sequence number": True}}],
+    ),
+    "number_with_other_digits": (
+        _KERNEL,
+        [{**_KERNEL, "args": {"External id": 7, "correlation": 11.0}}],
+    ),
+    "event_missing": (_THREAD_NAME, []),
+    "event_twice": (_THREAD_NAME, [_THREAD_NAME, _THREAD_NAME]),
+}
+
 
 def _load_chrome_trace_from_dict(trace: dict[str, object]) -> ChromeTrace:
     """Writes ``trace`` to a file as JSON and reads that file as
@@ -54,6 +78,20 @@ def _load_chrome_trace_from_dict(trace: dict[str, object]) -> ChromeTrace:
             json.dump(trace, file)
 
         return load_chrome_trace(path)
+
+
+def _load_small_trace_with_event_replaced(
+    replaced: _Event, by: list[_Event]
+) -> ChromeTrace:
+    """Loads ``_SMALL_TRACE`` with the events ``by`` in the place of its event
+    ``replaced``."""
+    events = [
+        event
+        for original in _SMALL_TRACE_EVENTS
+        for event in (by if original is replaced else [original])
+    ]
+
+    return _load_chrome_trace_from_dict({**_SMALL_TRACE, "traceEvents": events})
 
 
 class TestChromeTraceComparison(TestCase):
@@ -71,6 +109,47 @@ class TestChromeTraceComparison(TestCase):
                 {**_SMALL_TRACE, "traceEvents": reversed_events}
             ),
         )
+
+    def test_order_of_the_keys_of_an_event_and_of_its_args_does_not_count(self) -> None:
+        kernel = dict(reversed(_KERNEL.items()))
+        kernel["args"] = {"correlation": 11, "External id": 7}
+
+        assert_chrome_traces_equal(
+            _load_chrome_trace_from_dict(_SMALL_TRACE),
+            _load_small_trace_with_event_replaced(_KERNEL, [kernel]),
+        )
+
+    @parametrize("change", sorted(_DIFFERENCES))
+    def test_difference_raises(self, change: str) -> None:
+        with self.assertRaises(AssertionError):
+            assert_chrome_traces_equal(
+                _load_chrome_trace_from_dict(_SMALL_TRACE),
+                _load_small_trace_with_event_replaced(*_DIFFERENCES[change]),
+            )
+
+    def test_difference_outside_the_events_raises(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "differ outside their events"):
+            assert_chrome_traces_equal(
+                _load_chrome_trace_from_dict(_SMALL_TRACE),
+                _load_chrome_trace_from_dict({**_SMALL_TRACE, "displayTimeUnit": "ns"}),
+            )
+
+    def test_error_shows_the_first_differing_pair_how_it_differs_and_the_count(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"(?s)1 events differ; the old trace has 6 events, the new one 6\. "
+            r'The first:\nold: .*"aten::add".*\nnew: .*"aten::sub".*\n'
+            r'name: "aten::add" in the old one, "aten::sub" in the new one$',
+        ):
+            assert_chrome_traces_equal(
+                _load_chrome_trace_from_dict(_SMALL_TRACE),
+                _load_small_trace_with_event_replaced(*_DIFFERENCES["name"]),
+            )
+
+
+instantiate_parametrized_tests(TestChromeTraceComparison)
 
 
 if __name__ == "__main__":
