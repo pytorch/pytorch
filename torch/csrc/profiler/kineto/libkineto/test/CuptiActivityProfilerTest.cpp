@@ -387,10 +387,13 @@ TEST(CuptiActivityApiTest, ParsesBooleanEnvironmentValues) {
   constexpr auto* kTestEnvVar = "KINETO_TEST_BOOLEAN_ENV_VAR";
   EXPECT_EQ(unsetenv(kTestEnvVar), 0);
   EXPECT_FALSE(isEnvVarSetToOne(kTestEnvVar));
+  EXPECT_FALSE(isEnvVarSetToZero(kTestEnvVar));
   EXPECT_EQ(setenv(kTestEnvVar, "0", 1), 0);
   EXPECT_FALSE(isEnvVarSetToOne(kTestEnvVar));
+  EXPECT_TRUE(isEnvVarSetToZero(kTestEnvVar));
   EXPECT_EQ(setenv(kTestEnvVar, "1", 1), 0);
   EXPECT_TRUE(isEnvVarSetToOne(kTestEnvVar));
+  EXPECT_FALSE(isEnvVarSetToZero(kTestEnvVar));
   EXPECT_EQ(unsetenv(kTestEnvVar), 0);
 }
 #endif // !_WIN32

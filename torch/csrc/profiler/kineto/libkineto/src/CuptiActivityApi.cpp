@@ -31,8 +31,9 @@ namespace KINETO_NAMESPACE {
 constexpr size_t kBufSize(size_t{4} * 1024 * 1024);
 constexpr uint32_t kCuptiBufferRejectionMinVersion = 27;
 
+// On unless TEARDOWN_CUPTI=0.
 static inline bool cuptiTearDown_() {
-  return isEnvVarSetToOne("TEARDOWN_CUPTI");
+  return !isEnvVarSetToZero("TEARDOWN_CUPTI");
 }
 
 static inline bool cuptiLazyInit_() {
