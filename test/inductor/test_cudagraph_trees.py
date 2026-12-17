@@ -6358,6 +6358,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # index_put reads CPU indices, so it runs between two graphs.
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
+        # The complex wrapper would avoid the `index_put` fallback under test
+        @torch._functorch.config.patch("enable_complex_wrapper", False)
         @config.patch("graph_partition", True)
         @parametrize("dtype", (torch.complex64, torch.complex128))
         @parametrize("copy_to_cpu", (False, True))
