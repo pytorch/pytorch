@@ -101,6 +101,8 @@ def get_freeable_input_buf(
     This is a naming-based ownership estimate.
     Assumptions:
     Inputs that ``is_nonfreeable_buffers`` are treated as persistent
+    Inputs read only through fake WeakDeps are never freed by Inductor, so they are
+    treated as persistent too.
     All other graph inputs are assumed freeable after their last use.
 
     Returns:
@@ -127,13 +129,13 @@ def get_freeable_input_buf(
                     # All deps contribute to ordering, but fake weak deps do not contribute to
                     # memory liveness
                     dep_name_to_succ_nodes_for_ordering[dep.name].add(node)
-                    dep_name_to_size[dep.name] = _dep_size_hint(dep)
                     if not (isinstance(dep, WeakDep) and dep.is_fake):
                         dep_name_to_succ_nodes[dep.name].add(node)
+                        dep_name_to_size[dep.name] = _dep_size_hint(dep)
 
     # create FreeableInputBuffer objects and add them to the returned dictionary
     name_to_freeable_input_buf: dict[str, FreeableInputBuffer] = dict()
-    for dep_name in dep_name_to_succ_nodes_for_ordering:
+    for dep_name in dep_name_to_succ_nodes:
         name_to_freeable_input_buf[dep_name] = FreeableInputBuffer(
             dep_name,
             MemoryPlanningInfoForBuffer(
