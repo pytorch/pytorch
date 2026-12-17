@@ -6,7 +6,6 @@ from typing import NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
 import re
@@ -77,7 +76,6 @@ class TestCuTeDSLRng(TestCase):
         n: int,
         case: _DrawCase,
         native: bool,
-        replay: Callable[[torch.cuda.CUDAGraph], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with _disabled() if native else nullcontext():
             self.gen.manual_seed(case.seed)
@@ -96,8 +94,10 @@ class TestCuTeDSLRng(TestCase):
                 out = torch._neg_view(out)
             elif case.layout == "cow":
                 out = out._lazy_clone()
-            elif case.layout == "large":
+            elif case.layout in ("large", "large_negative"):
                 out = torch.empty_strided((3, 7), (2**30 + 32, 2), device=device)
+                if case.layout == "large_negative":
+                    out = torch._neg_view(out)
             first, second = case.bounds
             scale = second - first if case.kind == "uniform" else second
             upper = second if case.kind == "uniform" else 0.0
@@ -107,7 +107,12 @@ class TestCuTeDSLRng(TestCase):
                     from torch._native.ops.rng import cutedsl_kernels
 
                     return cutedsl_kernels.fill_random(
-                        out, case.kind, scale, first, upper
+                        out,
+                        case.kind,
+                        scale,
+                        first,
+                        upper,
+                        generator=self.gen if case.explicit_generator else None,
                     )
                 kwargs = {"generator": self.gen} if case.explicit_generator else {}
                 result = getattr(out, case.kind + "_")(*case.bounds, **kwargs)
@@ -129,15 +134,25 @@ class TestCuTeDSLRng(TestCase):
             if case.offset or not case.capture:
                 self.gen.manual_seed(case.seed)
                 self.gen.set_offset(case.offset)
+            from torch.profiler import profile, ProfilerActivity
+
+            draw = graph.replay if graph is not None else fill
             values = []
-            for _ in range(case.draws):
-                if graph is None:
-                    fill()
+            for i in range(case.draws):
+                if i == 0 and not native and case.entrypoint == "registered":
+                    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                        draw()
+                        torch.cuda.synchronize()
+                    self.assertEqual(
+                        any(
+                            "Distribution" in e.name
+                            for e in prof.events()
+                            if e.device_type.name == "CUDA"
+                        ),
+                        bool(n),
+                    )
                 else:
-                    if replay is None:
-                        graph.replay()
-                    else:
-                        replay(graph)
+                    draw()
                 values.append(out.clone())
             return torch.stack(values), self.gen.get_state()
 
@@ -213,13 +228,12 @@ class TestCuTeDSLRng(TestCase):
         device: str,
         n: int,
         case: _DrawCase,
-        replay: Callable[[torch.cuda.CUDAGraph], None] | None = None,
     ) -> None:
         default = torch.cuda.default_generators[torch.cuda.current_device()]
         default_state = default.get_state() if case.explicit_generator else None
         if case.explicit_generator:
             self.gen = torch.Generator(device=device)
-        actual, state = self._draw_sequence(device, n, case, False, replay)
+        actual, state = self._draw_sequence(device, n, case, False)
         if default_state is not None:
             self.assertEqual(default.get_state(), default_state)
         expected, native_state = self._draw_sequence(device, n, case, True)
@@ -235,11 +249,17 @@ class TestCuTeDSLRng(TestCase):
     @largeTensorTest("9GB")
     @parametrize("kind", ("uniform", "normal"))
     @parametrize("capture", (False, True))
+    @parametrize("layout", ("large", "large_negative"))
     def test_large_strides_and_generator_state(
-        self, device: str, kind: str, capture: bool
+        self, device: str, kind: str, capture: bool, layout: str
     ) -> None:
         case = _DrawCase(
-            kind, layout="large", capture=capture, draws=2, explicit_generator=True
+            kind,
+            layout=layout,
+            capture=capture,
+            draws=2,
+            explicit_generator=True,
+            entrypoint="kernel" if layout == "large_negative" else "registered",
         )
         self._check_draws(device, 21, case)
 
@@ -272,6 +292,9 @@ class TestCuTeDSLRng(TestCase):
         initial = out.clone()
         state = self.gen.get_state()
         calls = {
+            "cpu_generator": lambda: out.uniform_(
+                generator=torch.Generator(device="cpu")
+            ),
             "reversed": lambda: out.uniform_(2.0, 1.0),
             "nan_from": lambda: out.uniform_(float("nan"), 1.0),
             "nan_to": lambda: out.uniform_(0.0, float("nan")),
@@ -288,7 +311,10 @@ class TestCuTeDSLRng(TestCase):
         self.assertEqual(out, initial)
         self.assertEqual(self.gen.get_state(), state)
 
-    @parametrize("case", ("reversed", "nan_from", "nan_to", "overflow", "nan_std"))
+    @parametrize(
+        "case",
+        ("reversed", "nan_from", "nan_to", "overflow", "nan_std", "cpu_generator"),
+    )
     def test_invalid_parameters_preserve_output_and_generator(
         self, device: str, case: str
     ) -> None:

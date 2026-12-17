@@ -134,7 +134,11 @@ bool {op}_{key_lc}_covers({params}) {{
 }}
 """
 
-COVERS_REG_TMPL = '  m.def("{schema}", &::{op}_{key_lc}_covers);'
+# Coverage reads tensor metadata. Resolving lazy bits here can re-enter copy_.
+COVERS_REG_TMPL = """  m.def("{schema}", &::{op}_{key_lc}_covers);
+  for (auto key : {{c10::DispatchKey::Conjugate, c10::DispatchKey::Negative, c10::DispatchKey::ZeroTensor}}) {{
+    m.impl("covers_{op}", torch::dispatch(key, torch::CppFunction::makeFallthrough()));
+  }}"""
 
 
 from tools.native_aot import toolchains

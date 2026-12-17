@@ -254,10 +254,16 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
                 sum(strides) + 1, device=device, dtype=dtype
             ).as_strided((2,) * 33, strides)
             rhs = torch.tensor(1.25, dtype=torch.float64)
-            target = torch.empty(source.shape, device=device, dtype=dtype)
-            indices = torch.tensor([0, 1, 2**32, source.numel() - 1], device=device)
-            expected = (
-                torch.tensor([0, 0, 0, sum(strides)], device=device, dtype=dtype) + 1.25
+            target = torch.full(source.shape, -127, device=device, dtype=dtype)
+            positions = [
+                i + j for i in range(0, source.numel(), 2**30) for j in (0, 2**30 - 1)
+            ]
+            indices = torch.tensor(positions, device=device)
+            mask = int("".join(map(str, strides)), 2)
+            expected = torch.tensor(
+                [(p & mask).bit_count() + 1.25 for p in positions],
+                device=device,
+                dtype=dtype,
             )
         elif case in ("dense", "generic_count"):
             source = torch.full((2**31 + 16,), 1.25, dtype=dtype, device=device)
@@ -266,11 +272,12 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
                 if variant == "copy"
                 else 2**31
             )
-            indices = torch.tensor(
-                [0, boundary - 1, boundary, source.numel() - 1], device=device
-            )
-            source[indices] = torch.tensor(
-                [2.0, 3.0, 4.0, 5.0], dtype=dtype, device=device
+            positions = [
+                i for b in range(boundary, source.numel(), boundary) for i in (b - 1, b)
+            ]
+            indices = torch.tensor([0, *positions, source.numel() - 1], device=device)
+            source[indices] = torch.arange(
+                2, 2 + len(indices), dtype=dtype, device=device
             )
             check.assertGreater(source.numel(), torch.iinfo(torch.int32).max)
         else:
@@ -281,7 +288,12 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
                 (rows, cols), (pitch, inner), dtype=dtype, device=device
             )
             source.fill_(1.25)
-            indices = torch.tensor([0, rows // 2, rows - 1], device=device)
+            block = rows // 16
+            positions = [i for b in range(block, rows, block) for i in (b - 1, b)]
+            indices = torch.tensor([0, *positions, rows - 1], device=device)
+            source[indices] = torch.arange(
+                len(indices) * cols, dtype=dtype, device=device
+            ).reshape(-1, cols)
         if case != "high_rank":
             other_dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
             rhs = (
@@ -318,6 +330,8 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     expected_kernel = (
         "RuntimeStrided"
         if case in ("generic", "generic_count", "preflight", "high_rank")
+        else "ElementwiseVec"
+        if variant == "copy"
         else "Elementwise"
     )
     check.assertTrue(any(expected_kernel in name for name in kernels))
@@ -410,21 +424,7 @@ def _rng_state(
         explicit_generator=explicit,
         layout=layout,
     )
-    from torch.profiler import profile, ProfilerActivity
-
-    def replay(graph: torch.cuda.CUDAGraph) -> None:
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            graph.replay()
-            torch.cuda.synchronize()
-        check.assertTrue(any("Distribution" in e.name for e in prof.events()))
-
-    if capture:
-        check._check_draws(device, 4096, case, replay=replay)
-    else:
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            check._check_draws(device, 4096, case)
-            torch.cuda.synchronize()
-        check.assertTrue(any("Distribution" in e.name for e in prof.events()))
+    check._check_draws(device, 4096, case)
 
 
 @unittest.skipUnless(TEST_CUDA, "CUDA required")
@@ -436,16 +436,20 @@ class TestPointwiseAot(TestCase):
         enable_pointwise_test_device(self)
 
     def _require_coverage(self, op: str, device: str) -> None:
-        from torch._native import aot_manifest
+        from torch._native import _native_aot_embedded, aot_manifest
 
         if (
             torch.cuda.get_device_capability(device)
             not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         ):
             self.skipTest("pointwise AOT overrides require a supported architecture")
+        if not _native_aot_embedded():
+            self.skipTest("this build has no embedded native AOT kernels")
         coverage = aot_manifest.get_coverage(op, "CUDA")
-        if coverage is None or not coverage.is_available(torch.device(device)):
-            self.skipTest("AOT artifacts do not cover this CUDA device")
+        self.assertTrue(
+            coverage is not None and coverage.is_available(torch.device(device)),
+            f"missing AOT kernels for {op} on {device}",
+        )
 
     def _run_probe(
         self,
@@ -457,7 +461,7 @@ class TestPointwiseAot(TestCase):
         call = f"{name}{args!r}"
         if without_dsl:
             call = f"{name}(*{args!r}, without_dsl=True)"
-        source = f"from python_native.test_pointwise_aot import {name}; {call}"
+        source = f"import torch; torch.manual_seed(0); from python_native.test_pointwise_aot import {name}; {call}"
         env = dict(
             os.environ,
             TORCH_DISABLE_NATIVE_JIT="0" if jit_enabled else "1",
