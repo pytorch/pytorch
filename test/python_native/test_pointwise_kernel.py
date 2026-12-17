@@ -448,8 +448,7 @@ class TestPointwiseKernel(TestCase):
             expected = torch.add(x, y)
             if out is not None:
                 expected = expected.to(out.dtype)
-        if case == "cuda_scalar_input":
-            self.assertTrue(overrides._make_cond(row, variant)(x, y, **kwargs))
+        self.assertTrue(overrides._make_cond(row, variant)(x, y, **kwargs))
         actual = overrides._make_impl(row, variant)(x, y, **kwargs)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
@@ -800,13 +799,26 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_indexed_factory_writes_strided_output(self, device: str) -> None:
+    @parametrize(
+        "shape,strides",
+        [
+            ((3, 257), (517, 2)),
+            subtest(
+                ((2, 3, 3), (2**31, 4, 3)),
+                name="split",
+                decorators=[largeTensorTest("9GB")],
+            ),
+        ],
+    )
+    def test_indexed_factory_writes_strided_output(
+        self, device: str, shape: tuple[int, ...], strides: tuple[int, ...]
+    ) -> None:
         import cutlass
 
         from torch._native.ops.pointwise import ops
 
         with torch.backends.python_native.cutedsl.disabled():
-            out = torch.empty_strided((3, 257), (517, 2), device=device)
+            out = torch.empty_strided(shape, strides, device=device)
             expected = torch.arange(out.numel(), device=device).reshape(out.shape)
             expected = expected * 0.25 + 1.5
             (actual,) = self._run_kernel(
