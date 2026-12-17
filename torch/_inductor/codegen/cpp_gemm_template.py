@@ -937,15 +937,24 @@ class CppGemmTemplate(CppTemplate):
         return GemmBlocking(*get_cache_blocking(register_blocking, thread_blocking))
 
     def log_blockings(self):
+        if not log.isEnabledFor(logging.DEBUG):
+            return
         log.debug(f"Register blocking: {self.register_blocking}")  # noqa: G004
         if self.is_dynamic_M:
             # thread and cache blockings are determined at runtime for dynamic shapes
             return
+        thread_blocking = self.thread_blocking(self.num_threads)
+        log.debug(f"Thread blocking: {thread_blocking}")  # noqa: G004
+        if 0 in (
+            thread_blocking.block_m,
+            thread_blocking.block_n,
+            thread_blocking.block_k,
+        ):
+            # Zero-sized GEMMs have no meaningful cache blocking or occupancy.
+            return
         log.debug(
             f"Cache blocking: {self.cache_blocking(self.num_threads)}"  # noqa: G004
         )
-        thread_blocking = self.thread_blocking(self.num_threads)
-        log.debug(f"Thread blocking: {thread_blocking}")  # noqa: G004
 
         def get_occupancy():
             m_blocks = math.ceil(self.m / self.register_blocking.block_m)
