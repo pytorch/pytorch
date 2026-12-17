@@ -8480,7 +8480,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         kernel_meta: dict[str, Any],
     ) -> None:
         """Ask V.choices for extra configs and pass them to the runtime heuristic
-        as plain Triton kwargs in inductor_meta["extra_autotune_configs"]."""
+        as plain Triton kwargs in inductor_meta["extra_autotune_configs"], plus
+        "replace": True for configs that set replace."""
         kind = {
             "pointwise": KernelKind.POINTWISE,
             "reduction": KernelKind.REDUCTION,
@@ -8519,9 +8520,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             blocks = {
                 f"{prefix.upper()}BLOCK": size for prefix, size in c.block.items()
             }
-            configs.append(
-                {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
-            )
+            kwargs = {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
+            if c.waves_per_eu is not None:
+                kwargs["waves_per_eu"] = c.waves_per_eu
+            if c.replace:
+                kwargs["replace"] = True
+            configs.append(kwargs)
         if configs:
             self.inductor_meta["extra_autotune_configs"] = configs
 
