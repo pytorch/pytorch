@@ -339,7 +339,7 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
             improve initialization speed if ``module`` is on CPU. Since the
             current CUDA device should already be set (e.g. via
             ``torch.cuda.set_device``, see above), the user may pass
-            ``torch.cuda.current_device`` to this.
+            ``torch.cuda.current_device()`` to this.
             (Default: ``None``)
         sync_module_states (bool): If ``True``, then each FSDP module will
             broadcast module parameters and buffers from rank 0 to ensure that
