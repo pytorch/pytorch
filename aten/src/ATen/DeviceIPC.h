@@ -2,7 +2,6 @@
 #include <c10/core/Allocator.h>
 #include <c10/core/Event.h>
 #include <c10/macros/Export.h>
-#include <c10/util/Logging.h>
 #include <cstddef>
 
 namespace at::detail {
