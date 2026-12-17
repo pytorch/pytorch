@@ -1346,6 +1346,8 @@ class TestLocalizationCudagraphs(TestCase):
         refs = [model(x) for x in inputs]
         torch.cuda.localize(model)
         with torch.cuda.device(1 if inputs[0].device.index == 0 else 0):
+            # TODO: Also verify CUDA graph replay once non-current device capture works.
+            # https://github.com/pytorch/pytorch/issues/209871
             compiled = torch.compile(model, mode="reduce-overhead", fullgraph=True)
             for x, ref in zip(inputs, refs):
                 torch.compiler.cudagraph_mark_step_begin()

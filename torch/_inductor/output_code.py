@@ -297,6 +297,8 @@ def _get_mempool_cudagraph_fail_reason(compiled_graph: CompiledFxGraph) -> str |
             # Not compiled within its trace, e.g. a lazily compiled backward.
             pools = []
         if pools and all(isinstance(p, _LocalizationMemPool) for p in pools):
+            # TODO: Remove the non-current device restriction once this is fixed:
+            # https://github.com/pytorch/pytorch/issues/209871
             # Capture replaces only CURRENT_STREAM_INDEX. A non-current device's
             # caller stream has a separate binding, leaving branch work uncaptured.
             if compiled_graph.device_index() != torch.cuda.current_device():
