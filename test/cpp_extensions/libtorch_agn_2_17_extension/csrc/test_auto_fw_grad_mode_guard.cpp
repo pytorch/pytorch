@@ -1,3 +1,4 @@
+#include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/grad_mode.h>
 #include <torch/csrc/stable/library.h>
 
