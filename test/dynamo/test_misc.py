@@ -2245,6 +2245,56 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 opt = torch.compile(fn, backend="eager", fullgraph=True)
                 self.assertEqual(opt(torch.zeros(1)), fn(None))
 
+    def test_min_max_rich_comparison(self):
+        # builtin_min_max compares each item (or its key) against the best so
+        # far with item > best for max and item < best for min, so an object
+        # defining only one comparison, or only the reflected one, works.
+        class Gt:
+            def __init__(self, v):
+                self.v = v
+
+            def __gt__(self, other):
+                return self.v > other.v
+
+        class Lt:
+            def __init__(self, v):
+                self.v = v
+
+            def __lt__(self, other):
+                return self.v < other.v
+
+        class LtRaises(Gt):
+            def __lt__(self, other):
+                raise KeyError("__lt__")
+
+        class NoCompare:
+            pass
+
+        cases = {
+            "max_gt": lambda: max(Gt(1), Gt(3), Gt(2)).v,
+            "min_lt": lambda: min([Lt(2), Lt(1), Lt(3)]).v,
+            "max_reflected": lambda: max(Lt(1), Lt(3)).v,
+            "min_reflected": lambda: min(Gt(2), Gt(1)).v,
+            "max_key_uses_gt": lambda: max(
+                [LtRaises(1), LtRaises(3)], key=lambda o: o
+            ).v,
+            "min_uses_lt": lambda: min(LtRaises(1), LtRaises(3)).v,
+            "tuples": lambda: (max([(1, 2), (1, 3)]), min([[2], [1, 5]])),
+            "no_compare": lambda: max(NoCompare(), NoCompare()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except (KeyError, TypeError) as e:
+                    return type(e), str(e)
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_constant_folded_class_call_raises_observed_exception(self):
         class Color(enum.Enum):
             RED = 1
