@@ -5552,6 +5552,21 @@ def _fx_node_is_input_dependent_cudagraph_unsafe(fx_node: torch.fx.Node) -> bool
                 ):
                     return True
 
+    # _grouped_mm reads `offs` on the host unless ATen's kernel selection finds
+    # a fused grouped GEMM for this dtype on this GPU; the copy from
+    # `_grouped_mm_fallback` cannot be captured. The 3D x 3D form takes no
+    # offsets and falls through to `bmm`, so it stays capturable.
+    if target is torch.ops.aten._grouped_mm.default:
+        normalized = normalize_function(
+            target, fx_node.args, fx_node.kwargs, normalize_to_only_use_kwargs=True
+        )
+        if normalized is not None:
+            _, kwargs = normalized
+            if kwargs["offs"] is not None:
+                from .kernel.mm_grouped import grouped_mm_needs_offsets_on_host
+
+                return grouped_mm_needs_offsets_on_host(kwargs["input"].meta["val"].dtype)
+
     return False
 
 

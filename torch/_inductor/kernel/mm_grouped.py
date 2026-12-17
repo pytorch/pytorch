@@ -275,6 +275,40 @@ def has_grouped_mm_triton_support() -> bool:
     return torch.cuda.get_device_capability() >= (9, 0)
 
 
+def _cuda_version_at_least(major: int, minor: int) -> bool:
+    version = torch.version.cuda
+    if version is None:
+        return False
+    return tuple(int(v) for v in version.split(".")[:2]) >= (major, minor)
+
+
+def grouped_mm_needs_offsets_on_host(dtype: torch.dtype) -> bool:
+    """Whether ATen's `_grouped_mm` must read `offs` on the host for `dtype` here.
+
+    `select_grouped_mm_kernel` in GroupedBlas.cpp picks a fused kernel on arch
+    and dtype alone. Everything else lands in `_grouped_mm_fallback`, which does
+    `offs.cpu()` followed by one `mm` per group (GroupedMMUtils.h), and that
+    device-to-host copy cannot be captured by a CUDA graph. The 3D x 3D case is
+    exempt: it has no `offs` and falls through to a plain `bmm`.
+    """
+    if not torch.cuda.is_available() or torch.version.hip:
+        # ROCm picks between CK-Tile and CK with a cost model over the group
+        # shapes, so the safe answer is per call, not per dtype.
+        return False
+    major = torch.cuda.get_device_capability()[0]
+    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only.
+    if major in (9, 10) and dtype == torch.bfloat16:
+        return False
+    # cuBLASLt grouped GEMM: fp16 everywhere in sm90-sm110, bf16 behind the
+    # `prefer_cublaslt_grouped_gemm` opt-in. Both need CUDA >= 13.3.
+    if 9 <= major <= 11 and _cuda_version_at_least(13, 3):
+        if dtype == torch.float16:
+            return False
+        if dtype == torch.bfloat16:
+            return not torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+    return True
+
+
 def _rocm_gcn_arch() -> str:
     return torch.cuda.get_device_properties(
         torch.cuda.current_device()

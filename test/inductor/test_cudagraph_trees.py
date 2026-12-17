@@ -6446,6 +6446,68 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "Created 2 graph partitions: 1 cudagraphable, 1 non-cudagraphable"
             ).run(log_stream.getvalue())
 
+        @skipIfRocm
+        def test_graph_partition_skips_grouped_mm_offsets_on_host(self, device):
+            # `_grouped_mm` with `offs` copies `offs` to the host in ATen's
+            # fallback (GroupedMMUtils.h), which a CUDA graph cannot record.
+            # The op has to land in a non-cudagraphable partition while the
+            # pointwise op next to it stays captured.
+            import torch.nn.functional as F
+            import torch.profiler
+
+            from torch._inductor.utils import is_cudagraph_unsafe_fx_node
+
+            dtype = torch.bfloat16
+            weight = torch.randn(4, 64, 32, device=device, dtype=dtype)
+            x = torch.randn(8, 64, device=device, dtype=dtype)
+            offs = torch.tensor([2, 4, 6, 8], device=device, dtype=torch.int32)
+
+            def f(x, offs):
+                return F.grouped_mm(x, weight, offs=offs) * 2.0
+
+            # Ground truth from ATen, not from the predicate under test: the
+            # fallback is the only path that issues a device-to-host copy here.
+            def copies_offs_to_host():
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    torch._grouped_mm(x, weight, offs=offs)
+                    torch.cuda.synchronize()
+                return any(
+                    "DtoH" in event.key for event in prof.key_averages()
+                )
+
+            needs_host_copy = copies_offs_to_host()
+
+            gm = make_fx(f)(x, offs)
+            grouped_node = next(
+                node
+                for node in gm.graph.nodes
+                if node.target is torch.ops.aten._grouped_mm.default
+            )
+            self.assertEqual(
+                is_cudagraph_unsafe_fx_node(grouped_node), needs_host_copy
+            )
+
+            expected = f(x, offs)
+            compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
+            log_stream, ctx = logs_to_string("torch._inductor.scheduler", "cudagraphs")
+            with ctx():
+                for _ in range(3):
+                    actual = compiled_f(x, offs)
+                    self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+
+            if needs_host_copy:
+                # This is the case that used to raise "Cannot copy between CPU
+                # and CUDA tensors during CUDA graph capture".
+                FileCheck().check(
+                    "Created 2 graph partitions: 1 cudagraphable, 1 non-cudagraphable"
+                ).run(log_stream.getvalue())
+            else:
+                FileCheck().check("Created 1 graph partitions").check_not(
+                    "non-cudagraphable"
+                ).run(log_stream.getvalue())
+
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_log_message(self, device):
             def foo(x, y):
