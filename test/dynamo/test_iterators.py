@@ -435,6 +435,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_yield_from_deque_iterator(self):
         """yield from over a deque iterator still traces after the VT split."""
+
         def gen():
             yield from iter(collections.deque([1, 2, 3]))
 
@@ -465,6 +466,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_yield_from_deque_reverse_iterator(self):
         """yield from over a reverse deque iterator still traces after the VT split."""
+
         def gen():
             yield from reversed(collections.deque([1, 2, 3]))
 
@@ -602,7 +604,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x, a1, b1), x + 1)
         self.assertEqual(counter.frame_count, 1)
 
-        # Fresh non-aliasing deques must reuse the compiled frame without recompiling.
+        # Fresh non-aliasing deque inputs must reuse the compiled frame.
         a2 = collections.deque([1, 2])
         b2 = collections.deque([3, 4])
         self.assertEqual(compiled(x, a2, b2), x + 1)

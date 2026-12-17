@@ -3806,7 +3806,6 @@ def _rebuild_invalidated_deque_iterator(reverse: bool, remaining: int) -> Any:
 
 class BaseDequeIteratorVariable(IteratorVariable):
     _reverse = False
-    _cpython_type: type
 
     _nonvar_fields = {
         "saved_state",
@@ -3880,7 +3879,7 @@ class BaseDequeIteratorVariable(IteratorVariable):
     tp_methods = {"__length_hint__": Method(length_hint)}
 
     def python_type(self) -> type:
-        return self._cpython_type
+        return deque_rev_iterator if self._reverse else deque_iterator
 
     def _reconstruct_snapshot(self, codegen: "PyCodegen") -> None:
         items = self.source_deque.items
@@ -3898,9 +3897,7 @@ class BaseDequeIteratorVariable(IteratorVariable):
                 "deque_rev_iterator" if self._reverse else "deque_iterator",
             )
         )
-        codegen.add_push_null(
-            lambda: codegen.load_import_from("collections", "deque")
-        )
+        codegen.add_push_null(lambda: codegen.load_import_from("collections", "deque"))
         codegen.foreach(remaining_items)
         codegen.append_output(
             create_instruction("BUILD_LIST", arg=len(remaining_items))

@@ -785,7 +785,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
             elif consumer == "tuple":
                 tuple(it)
             else:
-                [*it]
+                _ = [*it]
         self.assertEqual(it.__length_hint__(), 0)
         with self.assertRaises(RuntimeError if factory is iter else StopIteration):
             next(it)
