@@ -3007,6 +3007,34 @@ def _release_nvshmem_team_pool_after_abort(group_name: str) -> None:
         )
 
 
+def _release_nccl_ep_process_group(pg: ProcessGroup, abort: bool = False) -> None:
+    # torch._nccl_ep is an optional extension; read sys.modules directly so
+    # teardown never imports it eagerly.
+    ep = sys.modules.get("torch._nccl_ep")
+    release = getattr(ep, "_release_process_group", None)
+    if release is not None:
+        release(pg, abort)
+
+
+def _abort_nccl_ep_and_process_group(pg: ProcessGroup) -> None:
+    try:
+        _release_nccl_ep_process_group(pg, abort=True)
+    except Exception:
+        logger.warning(
+            "Failed to abandon NCCL EP resources for group %s",
+            _world.pg_names.get(pg, pg.group_name),
+            exc_info=True,
+        )
+    try:
+        pg.abort()
+    except Exception:
+        logger.warning(
+            "Failed to abort process group %s after NCCL EP cleanup failed",
+            _world.pg_names.get(pg, pg.group_name),
+            exc_info=True,
+        )
+
+
 def destroy_process_group(
     group: ProcessGroup | _NonGroupMember | None = None,
 ) -> None:
@@ -3048,11 +3076,19 @@ def destroy_process_group(
     if group is None or group == GroupMember.WORLD:
         # shutdown all backends in the order of pg names. shutting down in order because
         # ncclCommAbort() was a 'collective' call in some versions of NCCL.
+        first_ep_exc: Exception | None = None
         for pg_to_shutdown in sorted(
             _world.pg_names, key=lambda x: _world.pg_names[x], reverse=True
         ):
             _release_nvshmem_team_pool(_world.pg_names[pg_to_shutdown])
-            pg_to_shutdown.shutdown()
+            try:
+                _release_nccl_ep_process_group(pg_to_shutdown, abort=False)
+            except Exception as exc:
+                if first_ep_exc is None:
+                    first_ep_exc = exc
+                _abort_nccl_ep_and_process_group(pg_to_shutdown)
+            else:
+                pg_to_shutdown.shutdown()
 
         _update_default_pg(None)
         _world.pg_map.clear()
@@ -3075,9 +3111,18 @@ def destroy_process_group(
         # We only reset this when WORLD is being destroyed because if this
         # process group is in good state, we aren't dealing with failures.
         _world.group_count = 0
+        if first_ep_exc is not None:
+            raise first_ep_exc
     else:
+        ep_exc: Exception | None = None
         _release_nvshmem_team_pool(_world.pg_names[pg])
-        pg.shutdown()
+        try:
+            _release_nccl_ep_process_group(pg, abort=False)
+        except Exception as exc:
+            ep_exc = exc
+            _abort_nccl_ep_and_process_group(pg)
+        else:
+            pg.shutdown()
         del _world.pg_map[pg]
         del _world.pg_names[pg]
         del _world.pg_group_ranks[pg]
@@ -3101,6 +3146,8 @@ def destroy_process_group(
             except Exception:
                 pass
         _unregister_process_group(pg.group_name)
+        if ep_exc is not None:
+            raise ep_exc
 
 
 def _abort_process_group(
@@ -3157,6 +3204,7 @@ def _abort_process_group(
             for pg_to_abort in sorted(
                 _world.pg_names, key=lambda x: _world.pg_names[x], reverse=True
             ):
+                _release_nccl_ep_process_group(pg_to_abort, abort=True)
                 pg_to_abort.abort()
 
         # Only after the aborts: the NVSHMEM release synchronizes the device,
@@ -3186,6 +3234,7 @@ def _abort_process_group(
         # process group is in good state, we aren't dealing with failures.
         _world.group_count = 0
     else:
+        _release_nccl_ep_process_group(pg, abort=True)
         pg.abort()
         # As for WORLD above, only after the abort.
         _release_nvshmem_team_pool_after_abort(_world.pg_names[pg])

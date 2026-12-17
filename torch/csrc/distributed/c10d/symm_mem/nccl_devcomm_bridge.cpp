@@ -31,7 +31,7 @@ const bool kNcclCommRegistrationHooksInstalled = [] {
        },
        // on_unregister
        [](const std::string& group_name, void* comm, c10::Device device) {
-         NCCLDevCommManager::get(device).unregister_comm(
+         return NCCLDevCommManager::get(device).unregister_comm(
              group_name, reinterpret_cast<ncclComm_t>(comm));
        }});
   return true;
