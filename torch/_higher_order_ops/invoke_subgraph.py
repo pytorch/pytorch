@@ -84,6 +84,9 @@ _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
         # Same, for the reduction families only; None follows
         # max_autotune_pointwise.
         "max_autotune_reduction",
+        # Same, for the foreach heuristic (non-autotuned combo kernels) only;
+        # None follows max_autotune_pointwise.
+        "max_autotune_foreach",
     }
 )
 

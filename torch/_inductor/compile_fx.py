@@ -971,6 +971,7 @@ def maybe_disable_const_graph_autotune() -> AbstractContextManager[None, None]:
             "max_autotune": False,
             "max_autotune_pointwise": False,
             "max_autotune_reduction": False,
+            "max_autotune_foreach": False,
             "max_autotune_gemm": False,
             "benchmark_combo_kernel": False,
             "combo_kernels_autotune": 0,

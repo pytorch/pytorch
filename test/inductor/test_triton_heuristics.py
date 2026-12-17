@@ -902,6 +902,71 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    def test_max_autotune_foreach_tristate(self):
+        from torch._higher_order_ops.invoke_subgraph import (
+            _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS,
+        )
+        from torch._inductor.codegen.triton import TritonKernel
+        from torch._inductor.compile_fx import maybe_disable_const_graph_autotune
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_compat import triton
+
+        @triton.jit
+        def _dummy_foreach(in_ptr0, out_ptr0):
+            pass
+
+        triton_meta = {
+            "device": self._fake_cuda_device_properties(),
+            "signature": {"in_ptr0": "*fp32", "out_ptr0": "*fp32"},
+            "constants": {},
+            "configs": [],
+        }
+
+        def warps_for(meta):
+            tuner = triton_heuristics.foreach(
+                triton_meta={**triton_meta},
+                filename="/tmp/fake_foreach.py",
+                inductor_meta={**meta, "force_disable_caches": True},
+            )(_dummy_foreach)
+            return [c.num_warps for c in tuner.configs]
+
+        self.assertEqual(warps_for({}), [8])
+        self.assertEqual(warps_for({"max_autotune_pointwise": True}), [1, 2, 4, 8])
+        self.assertEqual(
+            warps_for({"max_autotune_pointwise": True, "max_autotune_foreach": False}),
+            [8],
+        )
+        self.assertEqual(warps_for({"max_autotune_foreach": True}), [1, 2, 4, 8])
+        self.assertEqual(
+            warps_for({"max_autotune": True, "max_autotune_foreach": False}),
+            [1, 2, 4, 8],
+        )
+
+        for pw, fe, expected in (
+            (False, None, False),
+            (True, None, True),
+            (True, False, False),
+            (False, True, True),
+        ):
+            with config.patch(
+                max_autotune=False,
+                max_autotune_pointwise=pw,
+                max_autotune_foreach=fe,
+            ):
+                meta = TritonKernel.inductor_meta_common()
+                self.assertIs(meta["max_autotune_foreach"], expected)
+                self.assertEqual(warps_for(meta), [1, 2, 4, 8] if expected else [8])
+
+        with config.patch(
+            {"max_autotune_foreach": True, "aot_inductor.autotune_const_graph": False}
+        ):
+            with maybe_disable_const_graph_autotune():
+                self.assertIs(config.max_autotune_foreach, False)
+
+        self.assertIn(
+            "max_autotune_foreach", _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS
+        )
+
     def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
         size_hints = {"x": 2048, "y": 16, "r0_": 512}
         triton_meta = {"device": self._fake_rocm_device_properties()}
