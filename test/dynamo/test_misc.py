@@ -2146,6 +2146,73 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             expected_ops_dynamic=ifdynstaticdefault(1, 7),
         )
 
+    def _check_min_max(self, fn, cases, *, dynamic=True, frames=1):
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
+        for args in cases:
+            actual = compiled(*args)
+            expected = fn(*args)
+            self.assertEqual(actual, expected)
+            self.assertEqual(
+                python_pytree.tree_map(type, actual),
+                python_pytree.tree_map(type, expected),
+            )
+        self.assertEqual(counter.frame_count, frames)
+
+    @torch._dynamo.config.patch(automatic_dynamic_shapes=True)
+    def test_builtin_min_max_automatic_dynamic(self):
+        def fn(x, a, b):
+            return x + 1, max(a / 2, b), min(b, a * 1.0), max(b, 0.5)
+
+        x = torch.zeros(1)
+        # With static shapes by default, both integers become symbolic on the second call.
+        cases = [(x, 9, 5), (x, 8, 7), (x, 2, 3)]
+        self._check_min_max(fn, cases, dynamic=None, frames=ifdynstaticdefault(2, 1))
+
+    @parametrize("op", [min, max], name_fn=lambda op: op.__name__)
+    def test_builtin_min_max_mixed_int_float(self, op):
+        def fn(x, a, b):
+            return x + 1, op(a / 2, b), op(b, a / 2), op([b, 4.5]), op(4.5, b, a / 2)
+
+        x = torch.zeros(1)
+        # Include a tie and a pair that would tie only after rounding b to float.
+        cases = [(x, 9, 5), (x, 8, 7), (x, 6, 3), (x, 7, 3), (x, 2**54, 2**53 + 1)]
+        self._check_min_max(fn, cases)
+
+    def test_builtin_min_max_nested_scalar_return(self):
+        def fn(a, b):
+            return max(min(a / 2, b), 0.5, key=None)
+
+        self._check_min_max(fn, [(9, 5), (8, 3), (6, 3), (7, -3)])
+
+    def test_builtin_min_max_mark_dynamic(self):
+        def fn(x):
+            value = max(x.size(0), 2.5)
+            return x + value, value, min(x.size(0), 4.5)
+
+        cases = [(torch.zeros(n),) for n in (2, 5)]
+        for (x,) in cases:
+            torch._dynamo.mark_dynamic(x, 0, min=2, max=9)
+        self._check_min_max(fn, cases)
+
+    def test_builtin_min_max_bool(self):
+        def fn(x, n):
+            return x + 1, bool(max(n, 0.0))
+
+        x = torch.zeros(1)
+        self._check_min_max(fn, [(x, 3), (x, -2)])
+
+    def test_builtin_min_max_checkpoint(self):
+        from torch.utils.checkpoint import checkpoint
+
+        def fn(x, n):
+            result = max(n, 0.5)
+            value = n * 1.0
+            y = checkpoint(lambda t: t + value, x, use_reentrant=False)
+            return y + value, result
+
+        self._check_min_max(fn, [(torch.ones(3, requires_grad=True), 2)])
+
     def test_min_max_tuple_const(self):
         # min/max on tuple constants should use ConstantVariable.create
         # to properly handle the tuple return type

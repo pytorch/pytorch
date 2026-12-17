@@ -334,8 +334,10 @@ def _try_computed_lazy_constant(
         return None
     any_unrealized = False
     for arg in args:
+        # Only these exact types cache Python values. LazyMinMaxVariable
+        # caches a symbolic result that cannot be constant-folded.
         if (
-            isinstance(arg, (LazyConstantVariable, ComputedLazyConstantVariable))
+            type(arg) in (LazyConstantVariable, ComputedLazyConstantVariable)
             and not arg.is_realized()
         ):
             any_unrealized = True
@@ -1443,6 +1445,7 @@ class BuiltinVariable(TypeVariable):
         from .lazy import (
             ComputedLazyConstantVariable,
             LazyConstantVariable,
+            LazyMinMaxVariable,
             LazyVariableTracker,
         )
 
@@ -1464,6 +1467,22 @@ class BuiltinVariable(TypeVariable):
                         and not isinstance(a, lazy_constant_types)
                         else a
                         for a in args
+                    ],
+                    kwargs,
+                )
+
+            if (
+                LazyMinMaxVariable in arg_types
+                and obj.can_insert_in_graph()
+                and obj.tensor_args_type(arg_types)
+            ):
+                # A tensor operation can use the promoted graph value without
+                # losing the Python result if the same scalar is returned.
+                return lambda tx, args, kwargs: obj.call_function(
+                    tx,
+                    [
+                        v.graph_result if isinstance(v, LazyMinMaxVariable) else v
+                        for v in args
                     ],
                     kwargs,
                 )
@@ -1492,6 +1511,16 @@ class BuiltinVariable(TypeVariable):
                     result = _try_computed_lazy_constant(fn, args)
                     if result is not None:
                         return result
+                if (
+                    fn in (min, max)
+                    and not tx.export
+                    and len(args) > 1
+                    and kwargs.keys() <= {"key"}
+                    and ("key" not in kwargs or kwargs["key"].is_constant_none())
+                ):
+                    # Preserve lazy operands until we know if the result needs
+                    # Python min/max reconstruction.
+                    return inner_handler(tx, args, kwargs)
                 for a in args:
                     if isinstance(a, lazy_constant_types):
                         if a.get_handler_type_for_dispatch() is not ConstantVariable:
@@ -2239,6 +2268,11 @@ class BuiltinVariable(TypeVariable):
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
         if key is None:
+            from .lazy import LazyMinMaxVariable
+
+            mixed = LazyMinMaxVariable.maybe_create(tx, self, items)
+            if mixed is not None:
+                return mixed
             return self._call_min_max_seq(tx, items)
         return self._call_min_max_seq_with_key(tx, items, key)
 

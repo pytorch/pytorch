@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import builtins
 import collections
+import copy
 import functools
 import inspect
+import math
 import operator
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 from torch._guards import ReconstructionStatus
 
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 
     from ..codegen import PyCodegen
     from ..symbolic_convert import InstructionTranslatorBase
+    from .builtin import BuiltinVariable
     from .tensor import SymNodeVariable
 
 
@@ -109,7 +112,9 @@ class ComputedLazyCache:
             if isinstance(lazy_var.realize(), SymNodeVariable):
                 any_symbolic = True
 
-        if any_symbolic and self.op is str:
+        if isinstance(self.value, SymNodeVariable):
+            self.vt = self.value
+        elif any_symbolic and self.op is str:
             # SymNodeVariable has no tp_repr_impl; specialize instead
             (arg,) = (arg.realize() for arg in self.args)
             value = (
@@ -725,6 +730,111 @@ class ComputedLazyConstantVariable(LazyVariableTracker):
         for arg in cache.args:
             codegen(arg)
         codegen.extend_output(create_call_function(len(cache.args), False))
+
+    @classmethod
+    def _copy_for_reconstruction(
+        cls, arg: VariableTracker, memo: dict[VariableTracker, VariableTracker]
+    ) -> VariableTracker:
+        # Keep the Python arithmetic available after the original operands
+        # have been realized for the graph. Share source-backed leaves.
+        if type(arg) is not cls or arg.is_realized():
+            return arg
+        if arg not in memo:
+            cache = copy.copy(arg._cache)
+            cache.args = [
+                cls._copy_for_reconstruction(child, memo) for child in cache.args
+            ]
+            memo[arg] = cls(cache)
+        return memo[arg]
+
+
+class LazyMinMaxVariable(ComputedLazyConstantVariable):
+    """Reconstruct mixed min/max on return, preserving the winning Python operand.
+
+    Graph consumers still need the promoted symbolic result. Keep it in the
+    cache so a nested graph can use it without tracing the operation again.
+    """
+
+    @property
+    def graph_result(self) -> SymNodeVariable:
+        return cast("SymNodeVariable", self._cache.value)
+
+    @classmethod
+    def maybe_create(
+        cls,
+        tx: InstructionTranslatorBase,
+        builtin: BuiltinVariable,
+        args: list[VariableTracker],
+    ) -> VariableTracker | None:
+        from .constant import ConstantVariable
+        from .tensor import SymNodeVariable
+
+        max_nodes = config.computed_lazy_constant_max_nodes
+        if tx.export or len(args) < 2 or max_nodes <= 0:
+            return None
+
+        kinds: set[type] = set()
+        num_nodes = 1
+        for arg in args:
+            if isinstance(arg, ComputedLazyConstantVariable) and not arg.is_realized():
+                num_nodes += arg._cache.num_nodes
+                if isinstance(arg, cls):
+                    kinds.update((int, float))
+                    continue
+                kind = arg.peek_type()
+            elif isinstance(arg, LazyConstantVariable) and not arg.is_realized():
+                kind = arg.peek_type()
+            elif isinstance(arg, (ConstantVariable, SymNodeVariable)):
+                kind = arg.python_type()
+            else:
+                return None
+            if kind is not int and kind is not float:
+                return None
+            kinds.add(kind)
+        if len(kinds) < 2 or num_nodes > max_nodes:
+            return None
+
+        # Python keeps the winning operand (the first on ties). Reconstruct it
+        # on return so the winner can change without a guard.
+        memo: dict[VariableTracker, VariableTracker] = {}
+        operands = [
+            ComputedLazyConstantVariable._copy_for_reconstruction(arg, memo)
+            for arg in args
+        ]
+        # Build the promoted result in the owning graph, even if a nested
+        # graph (e.g. checkpoint) is the first to consume it.
+        graph_items = [
+            arg.graph_result if isinstance(arg, cls) else arg.realize() for arg in args
+        ]
+
+        def is_nan(value: VariableTracker) -> bool:
+            return (
+                isinstance(value, ConstantVariable)
+                and type(value.value) is float
+                and math.isnan(value.value)
+            )
+
+        # A NaN wins only in first position. Avoid passing it to SymPy.
+        if is_nan(graph_items[0]):
+            return graph_items[0]
+        result = builtin._call_min_max_seq(
+            tx, [v for v in graph_items if not is_nan(v)]
+        )
+        if not isinstance(result, SymNodeVariable) or result.python_type() is not float:
+            return result
+        return cls(ComputedLazyCache(result, [], operands, builtin.fn, num_nodes))
+
+    def as_proxy(self) -> Any:
+        return self.graph_result.as_proxy()
+
+    def lazy_isinstance(self, cls: type) -> bool:
+        return isinstance(self.graph_result, cls)
+
+    def python_type(self) -> type:
+        return self.graph_result.python_type()
+
+    def _might_realize_symbolic(self) -> bool:
+        return True
 
 
 class LazySymNodeFormatString:
