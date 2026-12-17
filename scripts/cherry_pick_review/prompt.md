@@ -15,12 +15,15 @@ review.
   - `trunk_prs[]`: per trunk PR, its labels, `landed` (merged into main),
     `reverted` (reverted and not relanded; `revert_state` is `never`,
     `reverted` or `relanded`), and the issues its description links.
-  - `release_prs[]`: per release-branch PR, whether its base is the tracker's
-    branch (`base_matches_tracker`), its size, the commits it cherry-picks
-    (`cherry_picked_from`), whether those are the landed trunk PR
-    (`cherry_picks_landed_trunk_pr`), and its CI counts.
+  - `release_prs[]`: per release-branch PR, the commit reviewed (`head_sha`),
+    whether its base is the tracker's branch (`base_matches_tracker`), its
+    size, the commits it cherry-picks (`cherry_picked_from`), which of those
+    are on main and landed a trunk PR from the request, by their
+    `Pull Request resolved:` line (`landed_commits`,
+    `cherry_picks_landed_trunk_pr`), and its CI counts.
   - `diff_comparison`: whether the release PRs change exactly the lines the
-    trunk PRs changed (`identical`), or `differs`, with the files that differ,
+    trunk PRs changed, in the same order (`identical`), or `differs`, with the
+    files that differ,
     or `incomplete` when a diff was too large to read in full (see
     `diff_complete` on each PR). The diff files then hold only part of the
     change, and what is missing may be where the release PR differs: do not

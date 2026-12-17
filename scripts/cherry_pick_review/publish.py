@@ -141,6 +141,46 @@ def enforce_policy(verdict: dict[str, Any], facts: dict[str, Any]) -> dict[str, 
     return verdict
 
 
+def _sha(value: object) -> str:
+    """A head SHA from facts.json, checked to be 40 hex digits."""
+    text = str(value)
+    if len(text) != 40 or any(c not in "0123456789abcdef" for c in text):
+        raise ValueError("facts.json holds a malformed head SHA")
+    return text
+
+
+def moved_heads(gh: GitHub, facts: dict[str, Any]) -> list[tuple[int, str, str]]:
+    """Release PRs whose head moved since the gate read them: (number, then, now)."""
+    moved = []
+    for pr in facts.get("release_prs", []):
+        number = int(pr["number"])
+        reviewed = _sha(pr["head_sha"])
+        now = gh.call("GET", f"/pulls/{number}")["head"]["sha"]
+        if now != reviewed:
+            moved.append((number, reviewed, _sha(now)))
+    return moved
+
+
+def render_moved(moved: list[tuple[int, str, str]], run_url: str) -> str:
+    """The block that replaces a verdict for a PR that changed during review."""
+    lines = [
+        START,
+        "**Automated cherry-pick review (advisory): not reviewed.** The release PR "
+        "changed while this review was running, so its result would describe code "
+        "that is no longer there:",
+        "",
+    ]
+    lines += [f"- #{n}: reviewed {then}, now {now}" for n, then, now in moved]
+    lines += [
+        "",
+        "Edit this request (any change) to review the current commits.",
+        "",
+        f"<sub>Added by a bot. [Workflow run]({run_url})</sub>",
+        END,
+    ]
+    return "\n".join(lines)
+
+
 def _files(n: int) -> str:
     return f"{n} file" if n == 1 else f"{n} files"
 
@@ -156,6 +196,13 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         f"Claimed category matches the change: {_yes_no(verdict['category_matches_claim'])}.",
         "",
         verdict["summary"],
+        "",
+        "Reviewed: "
+        + ", ".join(
+            f"#{int(pr['number'])} at {_sha(pr['head_sha'])}"
+            for pr in facts.get("release_prs", [])
+        )
+        + ". A later push to the release PR is not covered by this review.",
         "",
     ]
     if diff_incomplete(facts):
@@ -301,6 +348,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     gh = GitHub(args.repo, os.environ["GH_TOKEN"])
+    # Re-read each release PR just before writing: a push after the gate read it
+    # means the verdict describes old code, so it is replaced by a notice.
+    moved = moved_heads(gh, facts)
+    if moved:
+        comment = render_moved(moved, args.run_url)
+        print(
+            "::warning::release PR changed during review; publishing a notice instead"
+        )
     post(gh, int(facts["request"]["comment_id"]), comment)
     return 0
 

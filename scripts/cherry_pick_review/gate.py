@@ -41,7 +41,6 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -69,13 +68,15 @@ MAX_TRAILERS = 10
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
 
 _TRACKER_TITLE = re.compile(r"\[v\.?(\d+)\.(\d+)\.(\d+)\]")
-_TRUNK_SECTION = re.compile(
-    r"Link to landed trunk PR[^\n]*?:(.*?)(?=Link to release branch PR)", re.S | re.I
-)
-_RELEASE_SECTION = re.compile(
-    r"Link to release branch PR[^\n]*?:(.*?)(?=Criteria Category)", re.S | re.I
-)
-_CATEGORY_SECTION = re.compile(r"Criteria Category[^\n]*?:(.*)", re.S | re.I)
+# The request template's three headings, matched at the start of a line (after
+# list or emphasis markup) by a line-by-line parser rather than a regex over the
+# whole comment, which could backtrack badly on malformed input.
+_HEADINGS = {
+    "link to landed trunk pr": "trunk",
+    "link to release branch pr": "release",
+    "criteria category": "category",
+}
+_HEADING_MARKUP = "*#>_ \t"
 _PR_REF = re.compile(
     r"(?:https?://github\.com/pytorch/pytorch/pull/|(?<![\w/#])#)(\d+)", re.I
 )
@@ -87,13 +88,18 @@ _CLOSING_REF = re.compile(
 )
 _RELEASE_ONLY = re.compile(r"release[\s_-]*(?:branch[\s_-]*)?(?:only|specific)", re.I)
 _CHERRY_PICK_TRAILER = re.compile(r"\(cherry picked from commit ([0-9a-f]{7,40})\)")
+# The trailer pytorchmergebot writes on every commit it lands on main. Only this
+# line identifies the PR a commit landed; other PR references in a message (a
+# ghstack stack list, "see #123") do not.
+_PR_RESOLVED = "Pull Request resolved: https://github.com/pytorch/pytorch/pull/"
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+MAX_COMMIT_MESSAGE = 20_000
 
 # The publisher writes its review into the request comment between these
 # markers. The gate reads the request without it, so a re-review never takes
 # the previous verdict for part of the request.
 START = "<!-- cherry-pick-review:start -->"
 END = "<!-- cherry-pick-review:end -->"
-_REVIEW_BLOCK = re.compile(re.escape(START) + r".*?" + re.escape(END), re.S)
 
 
 # ---------------------------------------------------------------------------
@@ -101,15 +107,46 @@ _REVIEW_BLOCK = re.compile(re.escape(START) + r".*?" + re.escape(END), re.S)
 # ---------------------------------------------------------------------------
 
 
+def _review_spans(body: str) -> list[tuple[int, int]]:
+    """Start and end offsets of each START...END block, in one linear scan."""
+    spans = []
+    i = 0
+    while (start := body.find(START, i)) != -1:
+        end = body.find(END, start + len(START))
+        if end == -1:
+            break  # no END after this START means none after a later one either
+        spans.append((start, end + len(END)))
+        i = end + len(END)
+    return spans
+
+
 def strip_review(body: str) -> str:
-    """The comment without the bot's review block."""
-    return _REVIEW_BLOCK.sub("", body).rstrip()
+    """The comment without the bot's review block(s)."""
+    parts = []
+    i = 0
+    for start, end in _review_spans(body):
+        parts.append(body[i:start])
+        i = end
+    parts.append(body[i:])
+    return "".join(parts).rstrip()
 
 
 def review_block(body: str) -> str:
     """The bot's review block in the comment, or "" if there is none."""
-    match = _REVIEW_BLOCK.search(body)
-    return match.group(0) if match else ""
+    spans = _review_spans(body)
+    return body[spans[0][0] : spans[0][1]] if spans else ""
+
+
+def resolved_prs(message: str) -> set[int]:
+    """PRs named on `Pull Request resolved:` lines of a landed commit message."""
+    prs = set()
+    for line in message[:MAX_COMMIT_MESSAGE].splitlines():
+        line = line.strip()
+        if line.startswith(_PR_RESOLVED):
+            number = line[len(_PR_RESOLVED) :].rstrip("/")
+            if number.isdigit():
+                prs.add(int(number))
+    return prs
 
 
 def edit_changes_nothing(previous: str, current: str) -> bool:
@@ -134,21 +171,35 @@ def imitates_review(request_text: str) -> bool:
 def parse_request(body: str) -> dict[str, Any] | None:
     """Split a request comment into its three template fields.
 
+    Reads the comment line by line, after capping it at MAX_BODY: a line that
+    starts with a template heading opens that field (text after the heading's
+    colon belongs to it), and every other line belongs to the field opened last.
     Returns None when the comment is not a request (no release-branch field).
     """
-    release = _RELEASE_SECTION.search(body)
-    if not release:
+    fields: dict[str, list[str]] = {}
+    current = None
+    body = body[:MAX_BODY]
+    for line in body.splitlines():
+        heading = line.lstrip(_HEADING_MARKUP)
+        lowered = heading.lower()
+        key = next((v for k, v in _HEADINGS.items() if lowered.startswith(k)), None)
+        if key is not None and key not in fields:
+            current = key
+            _, _, rest = heading.partition(":")
+            fields[current] = [rest]
+        elif current is not None:
+            fields[current].append(line)
+    if "release" not in fields:
         return None
-    trunk = _TRUNK_SECTION.search(body)
-    category = _CATEGORY_SECTION.search(body)
-    trunk_text = trunk.group(1) if trunk else ""
-    category_text = category.group(1).strip() if category else ""
+
+    def prs(key: str) -> list[int]:
+        text = "\n".join(fields.get(key, []))
+        return _unique(int(n) for n in _PR_REF.findall(text))[:MAX_PRS]
+
     return {
-        "trunk_prs": _unique(int(n) for n in _PR_REF.findall(trunk_text))[:MAX_PRS],
-        "release_prs": _unique(int(n) for n in _PR_REF.findall(release.group(1)))[
-            :MAX_PRS
-        ],
-        "category": category_text,
+        "trunk_prs": prs("trunk"),
+        "release_prs": prs("release"),
+        "category": "\n".join(fields.get("category", [])).strip(),
         "issue_refs": _unique(int(n) for n in _ISSUE_URL.findall(body)),
     }
 
@@ -169,18 +220,32 @@ def linked_issues(text: str) -> list[int]:
     )
 
 
-def parse_diff(diff_text: str) -> dict[str, Counter]:
-    """Map each file in a unified diff to the multiset of its changed lines."""
-    files: dict[str, Counter] = {}
-    current: Counter | None = None
+def parse_diff(diff_text: str) -> dict[str, list[str]]:
+    """Map each file in a unified diff to its changed lines, in order.
+
+    Keeps the `+`/`-` lines in the order they appear, so reordered changes do
+    not compare equal, and drops the hunk headers, so the same change at other
+    line numbers, or split into hunks differently because the surrounding lines
+    differ on the release branch, compares equal. `+++`/`---` are file headers
+    only before a file's first hunk; after it they are changed lines whose text
+    starts with `++` or `--`.
+    """
+    files: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    in_header = False
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             path = line.rsplit(" b/", 1)[-1]
-            current = files.setdefault(path, Counter())
-        elif current is None or line.startswith(("+++", "---")):
+            current = files.setdefault(path, [])
+            in_header = True
+        elif current is None:
+            continue
+        elif line.startswith("@@"):
+            in_header = False
+        elif in_header:
             continue
         elif line.startswith(("+", "-")):
-            current[line] += 1
+            current.append(line)
     return files
 
 
@@ -421,7 +486,7 @@ def collect(
         labels = _labels(pr)
         body = pr.get("body") or ""
         _write(out, f"trunk_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
-        issues = linked_issues(body)
+        issues = linked_issues(body[:MAX_BODY])
         issue_numbers += issues
         diff, truncated = gh.diff(number)
         trunk_diffs.append(diff)
@@ -462,14 +527,21 @@ def collect(
         picked = []
         for commit in commits:
             picked += _CHERRY_PICK_TRAILER.findall(commit["commit"]["message"])
-        trailer_prs = set()
+        # A cherry-picked commit counts only if it is on main and its own
+        # `Pull Request resolved:` line names a trunk PR from the request: that
+        # is the commit pytorchmergebot landed for that PR.
+        landed_commits = []
         picked = picked[:MAX_TRAILERS]
         for sha in picked:
-            if not gh.is_on_main(sha):
+            if len(sha) != 40 or not gh.is_on_main(sha):
                 continue
             message = gh.json(f"/commits/{sha}")["commit"]["message"]
-            trailer_prs |= {int(n) for n in _PR_REF.findall(message)}
-        runs = gh.check_runs(pr["head"]["sha"])
+            if resolved_prs(message) & trunk_numbers:
+                landed_commits.append(sha)
+        head_sha = pr["head"]["sha"]
+        if not _SHA.match(head_sha):
+            raise ValueError(f"unexpected head SHA for #{number}")
+        runs = gh.check_runs(head_sha)
         facts["release_prs"].append(
             {
                 "number": number,
@@ -477,13 +549,17 @@ def collect(
                 "state": pr["state"],
                 "base": pr["base"]["ref"],
                 "base_matches_tracker": pr["base"]["ref"] == release["release_branch"],
+                # The commit this review covers. publish re-reads the PR and
+                # does not publish a verdict for a head that has moved since.
+                "head_sha": head_sha,
                 "additions": pr["additions"],
                 "deletions": pr["deletions"],
                 "changed_files": pr["changed_files"],
                 "diff_complete": diff_is_complete(diff, truncated, pr["changed_files"]),
                 "commits": len(commits),
                 "cherry_picked_from": picked,
-                "cherry_picks_landed_trunk_pr": bool(trunk_numbers & trailer_prs),
+                "landed_commits": landed_commits,
+                "cherry_picks_landed_trunk_pr": bool(landed_commits),
                 "ci": ci_summary(
                     runs.get("check_runs", []), runs.get("total_count", 0)
                 ),

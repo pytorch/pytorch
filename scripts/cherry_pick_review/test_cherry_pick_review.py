@@ -6,7 +6,9 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import io
 import json
+import time
 import unittest
 import urllib.error
 
@@ -21,6 +23,7 @@ from scripts.cherry_pick_review.gate import (
     linked_issues,
     MAX_DIFF,
     parse_request,
+    resolved_prs,
     revert_state,
     strip_review,
     tracker_release,
@@ -28,7 +31,9 @@ from scripts.cherry_pick_review.gate import (
 from scripts.cherry_pick_review.publish import (
     END,
     enforce_policy,
+    moved_heads,
     render,
+    render_moved,
     START,
     validate,
     with_review,
@@ -103,6 +108,7 @@ FACTS = {
     "release_prs": [
         {
             "number": 207225,
+            "head_sha": "a" * 40,
             "base_matches_tracker": True,
             "cherry_picks_landed_trunk_pr": True,
             "changed_files": 2,
@@ -171,6 +177,35 @@ class TestGateHelpers(unittest.TestCase):
 
     def test_compare_identical_despite_hunk_positions(self) -> None:
         self.assertEqual(compare_diffs(DIFF_A, DIFF_A_MOVED)["status"], "identical")
+
+    def test_compare_reordered_lines_differ(self) -> None:
+        a = DIFF_A.replace(
+            "+    return x + 1\n", "+    x = x + 1\n+    x = x * 2\n+    return x\n"
+        )
+        b = DIFF_A.replace(
+            "+    return x + 1\n", "+    x = x * 2\n+    x = x + 1\n+    return x\n"
+        )
+        self.assertEqual(compare_diffs(a, a)["status"], "identical")
+        self.assertEqual(compare_diffs(a, b)["files_differing"], ["torch/foo.py"])
+
+    def test_compare_ignores_how_changes_split_into_hunks(self) -> None:
+        one_hunk = (
+            "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            "@@ -1,5 +1,5 @@\n-a\n+b\n ctx\n-c\n+d\n"
+        )
+        two_hunks = (
+            "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n"
+            "@@ -1 +1 @@\n-a\n+b\n@@ -30 +30 @@\n-c\n+d\n"
+        )
+        self.assertEqual(compare_diffs(one_hunk, two_hunks)["status"], "identical")
+
+    def test_changed_lines_that_look_like_file_headers_count(self) -> None:
+        base = "diff --git a/f.md b/f.md\n--- a/f.md\n+++ b/f.md\n@@ -1 +1 @@\n"
+        removed_rule = base + "--- old rule\n+new\n"
+        removed_other = base + "--- other rule\n+new\n"
+        self.assertEqual(
+            compare_diffs(removed_rule, removed_other)["files_differing"], ["f.md"]
+        )
 
     def test_compare_extra_file(self) -> None:
         result = compare_diffs(DIFF_A, DIFF_A + DIFF_B)
@@ -395,7 +430,9 @@ class FakeGitHub(GitHub):
 
     def _request(self, path: str, accept: str = "") -> bytes:
         if isinstance(self.response, int):
-            raise urllib.error.HTTPError(path, self.response, "too large", {}, None)
+            raise urllib.error.HTTPError(
+                path, self.response, "too large", {}, io.BytesIO()
+            )
         return self.response
 
 
@@ -441,6 +478,105 @@ class TestIncompleteDiffs(unittest.TestCase):
         verdict = validate(json.dumps(VERDICT))
         self.assertEqual(enforce_policy(verdict, FACTS), verdict)
         self.assertNotIn("Manual review", render(verdict, FACTS, "RUN_URL"))
+
+
+LANDED_GHSTACK = """[inductor] Fix a crash (#222)
+
+Stack from [ghstack](https://github.com/ezyang/ghstack):
+* #333
+* __->__ #222
+* #111
+
+See also #444.
+
+Pull Request resolved: https://github.com/pytorch/pytorch/pull/222
+Approved by: https://github.com/someone
+"""
+
+
+class TestLandedCommit(unittest.TestCase):
+    def test_only_the_pull_request_resolved_line_counts(self) -> None:
+        self.assertEqual(resolved_prs(LANDED_GHSTACK), {222})
+
+    def test_a_stack_neighbour_is_not_a_match(self) -> None:
+        # Before, any reference matched, so a cherry-pick of #222 "matched" a
+        # request for #333 or #111 from the same ghstack stack.
+        self.assertFalse(resolved_prs(LANDED_GHSTACK) & {333, 111, 444})
+
+    def test_malformed_trailers_are_ignored(self) -> None:
+        message = (
+            "Pull Request resolved: https://github.com/pytorch/pytorch/pull/12x\n"
+            "Pull Request resolved: https://github.com/other/repo/pull/5\n"
+            "  Pull Request resolved: https://github.com/pytorch/pytorch/pull/7/\n"
+        )
+        self.assertEqual(resolved_prs(message), {7})
+
+
+class TestLineParser(unittest.TestCase):
+    def test_inline_values_and_markup(self) -> None:
+        body = (
+            "**Link to landed trunk PR:** #10\n"
+            "### Link to release branch PR: https://github.com/pytorch/pytorch/pull/20\n"
+            "> Criteria Category: Critical - crash\n"
+        )
+        request = parse_request(body)
+        self.assertEqual(request["trunk_prs"], [10])
+        self.assertEqual(request["release_prs"], [20])
+        self.assertEqual(request["category"], "Critical - crash")
+
+    def test_the_first_heading_of_each_kind_wins(self) -> None:
+        body = BOT_REQUEST + "\nLink to release branch PR:\n* #999\n"
+        self.assertEqual(parse_request(body)["release_prs"], [207225])
+
+    def test_malformed_input_is_linear(self) -> None:
+        bodies = [
+            "Link to landed trunk PR:" * 50_000,
+            ("Link to landed trunk PR: x\n" * 20_000) + "Criteria Category",
+            START * 50_000,
+            (START + "x") * 20_000 + END,
+        ]
+        begin = time.monotonic()
+        for body in bodies:
+            parse_request(body)
+            strip_review(body)
+        self.assertLess(time.monotonic() - begin, 2.0)
+
+    def test_an_unterminated_block_is_left_alone(self) -> None:
+        body = ANNOTATED + "\n" + START + "\nno end"
+        self.assertEqual(strip_review(body), body.rstrip())
+
+
+class FakePulls:
+    def __init__(self, heads: dict[int, str]) -> None:
+        self.heads = heads
+
+    def call(self, method: str, path: str, body: object = None) -> dict:
+        return {"head": {"sha": self.heads[int(path.rsplit("/", 1)[-1])]}}
+
+
+class TestHeadSha(unittest.TestCase):
+    def test_the_reviewed_commit_is_shown(self) -> None:
+        block = render(validate(json.dumps(VERDICT)), FACTS, "RUN_URL")
+        self.assertIn(f"Reviewed: #207225 at {'a' * 40}.", block)
+
+    def test_an_unchanged_head_publishes_the_verdict(self) -> None:
+        self.assertEqual(moved_heads(FakePulls({207225: "a" * 40}), FACTS), [])
+
+    def test_a_moved_head_replaces_the_verdict(self) -> None:
+        moved = moved_heads(FakePulls({207225: "b" * 40}), FACTS)
+        self.assertEqual(moved, [(207225, "a" * 40, "b" * 40)])
+        block = render_moved(moved, "RUN_URL")
+        self.assertTrue(block.startswith(START) and block.endswith(END))
+        self.assertIn("not reviewed", block)
+        self.assertNotIn("Likely", block)
+
+    def test_a_malformed_sha_is_refused(self) -> None:
+        facts = {
+            **FACTS,
+            "release_prs": [{**FACTS["release_prs"][0], "head_sha": "<img src=x>"}],
+        }
+        with self.assertRaises(ValueError):
+            render(validate(json.dumps(VERDICT)), facts, "RUN_URL")
 
 
 if __name__ == "__main__":
