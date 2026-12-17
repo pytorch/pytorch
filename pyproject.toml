@@ -5,10 +5,9 @@ requires = [
     "numpy",
     "packaging>=24.2",  # required by setuptools>=77 to validate PEP 639 license expressions
     "pyyaml",
-    # The floor usually names a minor release; this one needs the patch level
-    # too. CI pins the exact version we test against in
+    # CI pins the exact version we test against in
     # .ci/docker/requirements-ci.txt.
-    "scikit-build-core>=1.1.1",
+    "scikit-build-core>=1.2",
     # Imported by torchgen at build time (cmake/Codegen.cmake runs
     # `python -m torchgen.gen`, and torchgen/utils.py uses `Self` /
     # `assert_never`). Currently also pulled in transitively through
@@ -323,11 +322,13 @@ exclude = [
 
 [tool.scikit-build.editable]
 # Editable installs use redirect mode: Python files come from the source tree,
-# CMake-built artifacts from a persistent install tree, rebuild-dir, under
-# build/. Installing straight into that tree keeps the artifacts out of the
-# editable wheel, which otherwise had to be zipped and unpacked once per install
-# (several GB and minutes on a debug build, #196619). The tree is keyed by wheel
-# tag so editable installs for several interpreters can share one checkout.
+# CMake-built artifacts from a persistent install tree, rebuild-dir, under the
+# build directory. Installing straight into that tree keeps the artifacts out of
+# the editable wheel, which otherwise had to be zipped and unpacked once per
+# install (several GB and minutes on a debug build, #196619). It is keyed by wheel
+# tag so editable installs for several interpreters can share one checkout, and
+# it follows the build directory, so a second build tree (SKBUILD_BUILD_DIR)
+# gets its own install tree.
 # Auto-rebuild-on-import is left OFF: scikit-build-core's redirect finder
 # otherwise re-runs cmake/ninja on every import (~7x, ~25s per `import torch`
 # with no source change, plus build chatter on captured stderr). Rebuild
@@ -336,7 +337,7 @@ exclude = [
 # `torch.__loader__.rebuild()` refreshes the tree on demand.
 mode = "redirect"
 rebuild = false
-rebuild-dir = "build/install/{wheel_tag}"
+rebuild-dir = "{build_dir}/install/{wheel_tag}"
 
 [dependency-groups]
 dev = [
@@ -344,7 +345,7 @@ dev = [
     # in PyTorch root until the project fully migrates to pyproject.toml
     # after which this can be removed as it is already specified in the
     # [build-system] section
-    "scikit-build-core>=1.1.1",
+    "scikit-build-core>=1.2",
     "setuptools>=77.0.0,<82",  # 77.0 is the first release with PEP 639 license-files support
     "spin",
     "cmake>=3.27",
