@@ -1034,7 +1034,9 @@ def check_dtype(
         and _is_runtime_triton_assert_target()
     ):
         written = (
-            V.kernel.index_dtype if var.index_dtype_derived else triton_type(dtype)
+            V.kernel.index_dtype_or_placeholder
+            if var.index_dtype_derived
+            else triton_type(dtype)
         )
         buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
