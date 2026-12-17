@@ -2786,6 +2786,10 @@ namespace memory_planner {
 void initMemoryPlannerBindings(PyObject* module);
 } // namespace memory_planner
 
+namespace capture_router {
+void initCaptureRouterBindings(PyObject* module);
+} // namespace capture_router
+
 void initModule(PyObject* module) {
   python::initCommMethods(module);
   // As weird as it seems, this file is also compiled for ROCm,
@@ -2802,6 +2806,7 @@ void initModule(PyObject* module) {
   registerCudaDeviceProperties(module);
   registerCudaPluggableAllocator(module);
   memory_planner::initMemoryPlannerBindings(module);
+  capture_router::initCaptureRouterBindings(module);
   initCudaMethodBindings(module);
 }
 
