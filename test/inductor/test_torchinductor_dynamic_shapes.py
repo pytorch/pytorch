@@ -1934,7 +1934,7 @@ else:
     @parametrize(
         "check", ["op_outside_allowlist", "index_dtype_read", "index_and_int32_value"]
     )
-    def test_dual_index_dtype_shared_body_fails_closed(self, device, check):
+    def test_dual_index_dtype_unsafe_body_not_reused(self, device, check):
         """A body that depends on the index dtype beyond the placeholders is not
         shared: an op outside _INDEX_DTYPE_AGNOSTIC_OPS on a value computed from the
         index arithmetic (here a cat's >=, with >= taken off the list), or a read of
