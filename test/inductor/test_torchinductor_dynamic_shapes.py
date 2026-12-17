@@ -1360,8 +1360,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @onlyAccelerator
     @parametrize("persistent_version", ["int32", "int64"])
-    # The two versions make different choices here, which needs a separate int64
-    # body.
+    # The test forces the two versions to make different choices, and a shared body
+    # would give the int64 version the int32 version's choice, so it is turned off.
     @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_same_buffers(self, device, persistent_version):
         """The int32 and int64 kernels can make different reduction choices, forced
@@ -1528,8 +1528,8 @@ else:
 
     @onlyAccelerator
     @parametrize("persistent_version", ["int32", "int64"])
-    # The two versions make different choices here, which needs a separate int64
-    # body.
+    # The test forces the two versions to make different choices, and a shared body
+    # would give the int64 version the int32 version's choice, so it is turned off.
     @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_inplace_kept_in_registers(
         self, device, persistent_version
@@ -1710,8 +1710,8 @@ else:
 
     @onlyAccelerator
     @parametrize("cooperative_version", ["int32", "int64"])
-    # The two versions make different choices here, which needs a separate int64
-    # body.
+    # The test forces the two versions to make different choices, and a shared body
+    # would give the int64 version the int32 version's choice, so it is turned off.
     @config.patch(dual_index_dtype_shared_body=False)
     def test_dual_index_dtype_workspace_in_branch(self, device, cooperative_version):
         """When only one version of a reduction is a cooperative reduction, the
