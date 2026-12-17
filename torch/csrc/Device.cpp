@@ -6,6 +6,7 @@
 #include <torch/csrc/utils/python_numbers.h>
 #include <torch/csrc/utils/python_strings.h>
 
+#include <c10/core/DeviceType.h>
 #include <c10/util/Exception.h>
 
 #include <limits>
@@ -86,10 +87,8 @@ static PyObject* THPDevice_pynew(
 
 static PyObject* THPDevice_type(THPDevice* self, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
-  std::ostringstream oss;
-  oss << self->device.type();
-  return THPUtils_packString(std::move(oss).str().c_str());
-  Py_RETURN_NONE;
+  return THPUtils_packString(
+      c10::DeviceTypeName(self->device.type(), /*lower_case=*/true));
   END_HANDLE_TH_ERRORS
 }
 

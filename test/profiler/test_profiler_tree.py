@@ -4,6 +4,8 @@ import functools
 import os
 import re
 import textwrap
+import threading
+import time
 import traceback
 import unittest
 
@@ -417,11 +419,11 @@ class TestProfilerTree(_TestProfilerTreeBase):
                   aten::fill_
               nn.Module: MyModule_0
                 torch/nn/modules/module.py(...): _call_impl
-                  <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                  <built-in function _is_tracing>
                   test_profiler_tree.py(...): forward
                     nn.Module: ReLU_0
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/activation.py(...): forward
                           torch/nn/functional.py(...): relu
                             <built-in function _has_torch_function_unary>
@@ -430,7 +432,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                                 aten::clamp_min
                     nn.Module: Linear_0
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/linear.py(...): forward
                           torch/nn/modules/module.py(...): __getattr__
                           torch/nn/modules/module.py(...): __getattr__
@@ -450,7 +452,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                               aten::_unsafe_view
                     nn.Module: ReLU_1
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/activation.py(...): forward
                           torch/nn/functional.py(...): relu
                             <built-in function _has_torch_function_unary>
@@ -463,11 +465,11 @@ class TestProfilerTree(_TestProfilerTreeBase):
                   aten::fill_
               nn.Module: MyModule_0
                 torch/nn/modules/module.py(...): _call_impl
-                  <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                  <built-in function _is_tracing>
                   test_profiler_tree.py(...): forward
                     nn.Module: ReLU_0
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/activation.py(...): forward
                           torch/nn/functional.py(...): relu
                             <built-in function _has_torch_function_unary>
@@ -476,7 +478,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                                 aten::clamp_min
                     nn.Module: Linear_0
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/linear.py(...): forward
                           torch/nn/modules/module.py(...): __getattr__
                           torch/nn/modules/module.py(...): __getattr__
@@ -496,7 +498,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                               aten::_unsafe_view
                     nn.Module: ReLU_1
                       torch/nn/modules/module.py(...): _call_impl
-                        <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                        <built-in function _is_tracing>
                         torch/nn/modules/activation.py(...): forward
                           torch/nn/functional.py(...): relu
                             <built-in function _has_torch_function_unary>
@@ -591,6 +593,36 @@ class TestProfilerTree(_TestProfilerTreeBase):
                 torch/profiler/profiler.py(...): stop
                   ...""",
         )
+
+    @skipIfTorchDynamo("too slow")
+    @disable_gc()
+    def test_profiler_experimental_tree_with_idle_threads(self):
+        # Python threads that make no calls while profiling have no system TID.
+        # Their frames must still end up in a tree per thread: in one shared
+        # tree, a frame's parent is another thread's frame.
+        stop = threading.Event()
+        started = [threading.Event(), threading.Event()]
+
+        def idle(started):
+            started.set()
+            stop.wait()
+
+        threads = [threading.Thread(target=idle, args=(s,)) for s in started]
+        for t in threads:
+            t.start()
+        try:
+            for s in started:
+                s.wait()
+            # Let both threads block in stop.wait().
+            time.sleep(0.1)
+            with torch.profiler.profile(with_stack=True) as p:
+                torch.ones(1)
+            # Checks every frame's parent against its caller.
+            ProfilerTree.format(p.profiler)
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
 
 
 @unittest.skipIf(IS_ARM64, "Not working on ARM")
@@ -935,7 +967,7 @@ class TestProfilerTreeCUDA(_TestProfilerTreeBase):
                       cudaLaunchKernel
                         void at::native::vectorized_elementwise_kernel<...>(...)
                 nn.Module: Linear_0
-                  <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                  <built-in function _is_tracing>
                   torch/nn/modules/linear.py(...): forward
                     torch/nn/modules/module.py(...): __getattr__
                     torch/nn/modules/module.py(...): __getattr__
@@ -1385,14 +1417,8 @@ class TestProfilerTreeXPU(_TestProfilerTreeBase):
               aten::_foreach_add_
                 urEnqueueUSMMemcpy
                   Memcpy H2D (Host (Driver Allocated) -> Device)
-                urEnqueueUSMMemcpy
-                  Memcpy H2D (Host (Driver Allocated) -> Device)
                 urEnqueueKernelLaunchWithArgsExp
                   at::native::xpu::multi_tensor_apply_kernel<...>
-                aten::empty
-                  [memory]
-                aten::empty
-                  [memory]
                 [memory]
                 [memory]""",
         )

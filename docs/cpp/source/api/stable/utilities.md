@@ -44,6 +44,12 @@ in PyTorch 2.16+ headers). `torch/csrc/stable/ops.h` also includes this header.
 :members:
 ```
 
+## SymInt Class
+
+```{doxygenclass} torch::stable::SymInt
+:members:
+```
+
 ## InferenceMode Class
 
 ```{doxygenclass} torch::stable::InferenceMode
