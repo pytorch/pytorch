@@ -23,6 +23,7 @@ from torch.testing._internal.common_quantized import (
     mxfp8_32x32_swizzle_f,
     to_blocked,
     to_mxfp as to_mxfp_reference,
+    to_nvfp4,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -42,6 +43,11 @@ from torch.testing._internal.mxfp8_test_utils import (
     assert_mxfp8_semantics,
     make_f32_to_e8m0_rceil_cases,
     make_mxfp8_semantic_cases,
+)
+from torch.testing._internal.nvfp4_test_utils import (
+    assert_nvfp4_semantics,
+    make_nvfp4_outer_scale_cases,
+    make_nvfp4_semantic_cases,
 )
 
 
@@ -382,6 +388,105 @@ def _assert_bitwise_eq(a: torch.Tensor, b: torch.Tensor) -> None:
     # on floats misses wrong signs on zero and NaN encodings.
     # TODO: Use this helper for other qdata checks in a future PR.
     torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
+
+
+class TestNVFP4ReferenceNumerics(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
+    def test_nvfp4_reference_swizzle(self, dtype, device):
+        rows, blocks = 160, 6
+        row = torch.arange(rows, device=device).unsqueeze(1)
+        block = torch.arange(blocks, device=device).unsqueeze(0)
+        exponent = (row + block) % 4
+        input = (6 * 2.0**exponent).repeat_interleave(16, dim=-1).to(dtype)
+        scales, qdata = to_nvfp4(
+            input, torch.ones((), device=device), SwizzleType.SWIZZLE_32_4_4
+        )
+        # Place known scales 1, 2, 4, and 8 using the documented 128x4 tile offsets.
+        offset = (
+            ((row // 128) * 2 + block // 4) * 512
+            + (row % 32) * 16
+            + ((row % 128) // 32) * 4
+            + block % 4
+        )
+        expected_scales = torch.zeros((1, 2048), dtype=torch.uint8, device=device)
+        expected_scales[0, offset] = (0x38 + 8 * exponent).to(torch.uint8)
+        _assert_bitwise_eq(scales, expected_scales)
+        _assert_bitwise_eq(
+            qdata,
+            torch.full((rows, blocks * 8), 0x77, dtype=torch.uint8, device=device),
+        )
+
+    @parametrize(
+        "case",
+        (
+            "dtype",
+            "width",
+            "scalar",
+            "swizzle",
+            "swizzled_rank",
+            "scale_rank",
+            "scale_shape",
+            "scale_dtype",
+            "scale_device",
+        ),
+    )
+    def test_nvfp4_reference_invalid_input(self, case, device):
+        input = torch.ones((32, 32), device=device)
+        scale = torch.ones((), device=device)
+        swizzle = SwizzleType.NO_SWIZZLE
+        if case == "dtype":
+            input = input.to(torch.int32)
+            message = "unsupported NVFP4 input dtype"
+        elif case == "width":
+            input = input[:, :17]
+            message = "last dimension divisible by 16"
+        elif case == "scalar":
+            input = input[0, 0]
+            message = "last dimension divisible by 16"
+        elif case == "swizzle":
+            swizzle = -1
+            message = "unsupported NVFP4 swizzle type"
+        elif case == "swizzled_rank":
+            input = input.unsqueeze(0)
+            swizzle = SwizzleType.SWIZZLE_32_4_4
+            message = "requires a 2D input"
+        elif case == "scale_rank":
+            scale = scale.reshape(1, 1, 1)
+            swizzle = SwizzleType.SWIZZLE_32_4_4
+            message = "precalculated_scale must broadcast"
+        elif case == "scale_shape":
+            scale = torch.ones((32, 3), device=device)
+            message = "precalculated_scale must broadcast"
+        elif case == "scale_dtype":
+            scale = scale.to(torch.float64)
+            message = "precalculated_scale must have dtype float32"
+        elif case == "scale_device":
+            scale = scale.cpu()
+            message = "precalculated_scale must be on the input device"
+        else:
+            raise RuntimeError(f"Bad case: {case}")
+        with self.assertRaisesRegex(ValueError, message):
+            to_nvfp4(input, scale, swizzle)
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_corner_case_bytes(self, dtype, device):
+        cases = make_nvfp4_semantic_cases(dtype, device=device)
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        assert_nvfp4_semantics(qdata, scales, cases)
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_outer_scale_bytes(self, dtype, device):
+        cases = make_nvfp4_outer_scale_cases(dtype, device=device)
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        assert_nvfp4_semantics(qdata, scales, cases)
 
 
 class TestMXFPReferenceNumerics(TestCase):
@@ -1864,6 +1969,7 @@ class TestQuantizeTensorMeta(TestCase):
 
 
 instantiate_device_type_tests(TestMXFPReferenceNumerics, globals(), only_for="cuda")
+instantiate_device_type_tests(TestNVFP4ReferenceNumerics, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
