@@ -1186,7 +1186,8 @@ def register_onednn_fusion_ops():
                     # change after this point. A flexible x2 is frozen contiguous,
                     # the order the ATen choice requires, so it needs no copy.
                     if isinstance(x2.maybe_get_layout(), ir.FlexibleLayout):
-                        x2 = ir.ExternKernel.require_contiguous(x2)
+                        order = list(reversed(range(len(x2.get_size()))))
+                        ir.as_storage_and_layout(x2, stride_order=order)
                     else:
                         ir.as_storage_and_layout(x2)
                 if (
