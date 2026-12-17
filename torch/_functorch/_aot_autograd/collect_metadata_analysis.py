@@ -89,6 +89,10 @@ static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_input
 # their own strides would copy every dense gradient, and with overlap lose values during coercion.
 # If runtime specified tangents will not have the same memory format as predicted traced tangents,
 # we coerce them at runtime to traced tangents memory format.
+#
+# Plain tensor tangents never carry conj/neg bits: they are resolved both here and at runtime in
+# `AOTDispatchAutograd.process_runtime_tangent`. The bits of a runtime tangent need not match those
+# of the output, and compiled backwards may read its storage directly.
 
 
 # Coercing and collecting traced tangents memory format in one recursive traversal
@@ -105,12 +109,18 @@ def coerce_tangent_and_suggest_memory_format(
 
     memory_format = MemoryFormatMeta.from_tensor(out)
 
+    if not is_subclass:
+        # After `from_tensor`, since resolving may change the strides.
+        was = out
+        out = out.resolve_conj().resolve_neg()
+        updated = was is not out
+
     # pyrefly: ignore [missing-attribute]
     if memory_format.memory_format is not None:
         was = out
         # pyrefly: ignore [bad-argument-type]
         out = out.contiguous(memory_format=memory_format.memory_format)
-        updated = was is not out
+        updated = updated or was is not out
     # pyrefly: ignore [missing-attribute]
     elif memory_format.stride != out.stride():
         # from_tensor guessed strides the output does not have: trace the tangent with them.
