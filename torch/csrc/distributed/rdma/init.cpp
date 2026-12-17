@@ -10,6 +10,17 @@ namespace {
 
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
+constexpr unsigned int kLocalWrite = 1 << 0;
+constexpr unsigned int kRemoteWrite = 1 << 1;
+constexpr unsigned int kRemoteRead = 1 << 2;
+constexpr unsigned int kRemoteAtomic = 1 << 3;
+constexpr unsigned int kRelaxedOrdering = abi::IBV_ACCESS_RELAXED_ORDERING;
+constexpr unsigned int kQpAccess =
+    kLocalWrite | kRemoteWrite | kRemoteRead | kRemoteAtomic;
+// Without relaxed ordering, NIC writes into GPU memory on GB200 can stall
+// behind each other and overflow the RoCE receive buffer.
+constexpr unsigned int kMrAccess = kQpAccess | kRelaxedOrdering;
+
 py::handle rdmaErrorType;
 
 // Destroying a verbs object can block, so the last reference that Python
@@ -69,6 +80,9 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       PyErr_SetObject(rdmaErrorType.ptr(), args.ptr());
     }
   });
+
+  m.attr("DEFAULT_QP_ACCESS") = kQpAccess;
+  m.attr("DEFAULT_MR_ACCESS") = kMrAccess;
 
   m.def("is_available", &isAvailable)
       .def("unavailable_reason", &unavailableReason)
@@ -145,9 +159,58 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("port"),
           py::arg("index"))
       .def("query_device", &Context::queryDevice, NoGil())
+      .def(
+          "alloc_pd",
+          [](Context& c) { return releaseGilOnDelete(c.allocPd()); },
+          NoGil())
       .def("__repr__", [](Context& c) {
         return "Context(name='" + c.name() + "')";
       });
+
+  closeable(py::class_<ProtectionDomain, std::shared_ptr<ProtectionDomain>>(
+                m, "ProtectionDomain"))
+      .def_property_readonly("context", &ProtectionDomain::context)
+      .def_property_readonly("closed", &ProtectionDomain::closed)
+      .def("close", &ProtectionDomain::close, NoGil())
+      .def(
+          "reg_mr",
+          [](ProtectionDomain& pd,
+             uint64_t addr,
+             size_t length,
+             unsigned int access) {
+            return releaseGilOnDelete(pd.regMr(addr, length, access));
+          },
+          py::arg("addr"),
+          py::arg("length"),
+          py::arg("access") = kMrAccess,
+          NoGil())
+      .def(
+          "reg_dmabuf_mr",
+          [](ProtectionDomain& pd,
+             uint64_t offset,
+             size_t length,
+             uint64_t iova,
+             int fd,
+             unsigned int access) {
+            return releaseGilOnDelete(
+                pd.regDmabufMr(offset, length, iova, fd, access));
+          },
+          py::arg("offset"),
+          py::arg("length"),
+          py::arg("iova"),
+          py::arg("fd"),
+          py::arg("access") = kMrAccess,
+          NoGil());
+
+  closeable(py::class_<MemoryRegion, std::shared_ptr<MemoryRegion>>(
+                m, "MemoryRegion"))
+      .def_property_readonly("closed", &MemoryRegion::closed)
+      .def("close", &MemoryRegion::close, NoGil())
+      .def_property_readonly("iova", &MemoryRegion::iova)
+      .def_property_readonly("addr", &MemoryRegion::addr)
+      .def_property_readonly("length", &MemoryRegion::length)
+      .def_property_readonly("lkey", &MemoryRegion::lkey)
+      .def_property_readonly("rkey", &MemoryRegion::rkey);
 
   Py_RETURN_TRUE;
 }

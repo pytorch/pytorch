@@ -151,12 +151,32 @@ int lastErrno() {
   return errno != 0 ? errno : EIO;
 }
 
+std::string hint(const std::string& call, int err) {
+  if (call.rfind("ibv_reg", 0) == 0) {
+    if (err == ENOMEM) {
+      return " Examine the locked memory limit (ulimit -l).";
+    }
+    if (call == "ibv_reg_dmabuf_mr" &&
+        (err == EOPNOTSUPP || err == EPROTONOSUPPORT)) {
+      return " The kernel or the RDMA driver does not support DMA-BUF memory"
+             " regions (Linux 5.12 or later is necessary).";
+    }
+    if (err == EFAULT || err == EINVAL) {
+      return " Make sure that the address range is correct and that the"
+             " memory can be registered.";
+    }
+  }
+  return "";
+}
+
 [[noreturn]] void fail(
     const std::string& device,
     const std::string& call,
     int err) {
   throw RdmaError(
-      err, device + ": " + call + " failed: " + std::strerror(err) + ".");
+      err,
+      device + ": " + call + " failed: " + std::strerror(err) + "." +
+          hint(call, err));
 }
 
 } // namespace
@@ -246,6 +266,13 @@ void Context::close() {
   if (ctx_ == nullptr) {
     return;
   }
+  int open = children_.load();
+  TORCH_CHECK(
+      open == 0,
+      name_,
+      ": cannot close the context because ",
+      open,
+      " protection domains that use it are open. Close them first.");
   int rc = verbs().close_device(ctx_);
   if (rc != 0) {
     fail(name_, "ibv_close_device", errnoOf(rc));
@@ -257,6 +284,16 @@ abi::ibv_context* Context::handle() {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
   return ctx_;
+}
+
+void Context::addChild() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
+  children_++;
+}
+
+void Context::removeChild() {
+  children_--;
 }
 
 PortAttr Context::queryPort(uint8_t port) {
@@ -327,6 +364,191 @@ DeviceAttr Context::queryDevice() {
       a.max_qp_init_rd_atom,
       a.atomic_cap,
       a.phys_port_cnt};
+}
+
+std::shared_ptr<ProtectionDomain> Context::allocPd() {
+  const auto& lib = verbs();
+  addChild();
+  errno = 0;
+  abi::ibv_pd* pd = lib.alloc_pd(ctx_);
+  if (pd == nullptr) {
+    int err = lastErrno();
+    removeChild();
+    fail(name_, "ibv_alloc_pd", err);
+  }
+  return std::make_shared<ProtectionDomain>(shared_from_this(), pd);
+}
+
+ProtectionDomain::ProtectionDomain(
+    std::shared_ptr<Context> context,
+    abi::ibv_pd* pd)
+    : context_(std::move(context)), pd_(pd) {}
+
+ProtectionDomain::~ProtectionDomain() {
+  if (pd_ != nullptr) {
+    if (verbsLib().dealloc_pd(pd_) != 0) {
+      LOG(WARNING) << context_->name() << ": ibv_dealloc_pd failed";
+    }
+    context_->removeChild();
+  }
+}
+
+bool ProtectionDomain::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pd_ == nullptr;
+}
+
+void ProtectionDomain::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pd_ == nullptr) {
+    return;
+  }
+  int open = children_.load();
+  TORCH_CHECK(
+      open == 0,
+      context_->name(),
+      ": cannot close the protection domain because ",
+      open,
+      " memory regions that use it are open. Close them first.");
+  int rc = verbs().dealloc_pd(pd_);
+  if (rc != 0) {
+    fail(context_->name(), "ibv_dealloc_pd", errnoOf(rc));
+  }
+  pd_ = nullptr;
+  context_->removeChild();
+}
+
+abi::ibv_pd* ProtectionDomain::handle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      pd_ != nullptr, context_->name(), ": the protection domain is closed");
+  return pd_;
+}
+
+void ProtectionDomain::addChild() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(
+      pd_ != nullptr, context_->name(), ": the protection domain is closed");
+  children_++;
+}
+
+void ProtectionDomain::removeChild() {
+  children_--;
+}
+
+std::shared_ptr<MemoryRegion> ProtectionDomain::regMr(
+    uint64_t addr,
+    size_t length,
+    unsigned int access) {
+  TORCH_CHECK_VALUE(length > 0, "the memory region length must be positive");
+  const auto& lib = verbs();
+  if (lib.reg_mr_iova2 == nullptr) {
+    throw RdmaError(
+        ENOSYS,
+        context_->name() +
+            ": ibv_reg_mr_iova2 is not available. It needs libibverbs with"
+            " ibv_reg_mr_iova2@IBVERBS_1.8 (rdma-core 28 or later).");
+  }
+  addChild();
+  errno = 0;
+  // ibv_reg_mr_iova2 accepts the optional access flags (for example relaxed
+  // ordering) and removes them when the kernel does not support them.
+  abi::ibv_mr* mr = lib.reg_mr_iova2(
+      pd_, reinterpret_cast<void*>(addr), length, addr, access);
+  if (mr == nullptr) {
+    int err = lastErrno();
+    removeChild();
+    fail(context_->name(), "ibv_reg_mr", err);
+  }
+  return std::make_shared<MemoryRegion>(shared_from_this(), mr, addr);
+}
+
+std::shared_ptr<MemoryRegion> ProtectionDomain::regDmabufMr(
+    uint64_t offset,
+    size_t length,
+    uint64_t iova,
+    int fd,
+    unsigned int access) {
+  TORCH_CHECK_VALUE(length > 0, "the memory region length must be positive");
+  TORCH_CHECK_VALUE(
+      fd >= 0, "the DMA-BUF file descriptor must not be negative");
+  const auto& lib = verbs();
+  if (lib.reg_dmabuf_mr == nullptr) {
+    throw RdmaError(
+        ENOSYS,
+        context_->name() +
+            ": ibv_reg_dmabuf_mr is not available. It needs libibverbs with"
+            " ibv_reg_dmabuf_mr@IBVERBS_1.12 (rdma-core 34 or later).");
+  }
+  addChild();
+  errno = 0;
+  abi::ibv_mr* mr = lib.reg_dmabuf_mr(
+      pd_, offset, length, iova, fd, static_cast<int>(access));
+  if (mr == nullptr) {
+    int err = lastErrno();
+    removeChild();
+    fail(context_->name(), "ibv_reg_dmabuf_mr", err);
+  }
+  return std::make_shared<MemoryRegion>(shared_from_this(), mr, iova);
+}
+
+MemoryRegion::MemoryRegion(
+    std::shared_ptr<ProtectionDomain> pd,
+    abi::ibv_mr* mr,
+    uint64_t iova)
+    : pd_(std::move(pd)), iova_(iova), mr_(mr) {}
+
+MemoryRegion::~MemoryRegion() {
+  if (mr_ != nullptr) {
+    if (verbsLib().dereg_mr(mr_) != 0) {
+      LOG(WARNING) << pd_->context()->name() << ": ibv_dereg_mr failed";
+    }
+    pd_->removeChild();
+  }
+}
+
+bool MemoryRegion::closed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return mr_ == nullptr;
+}
+
+void MemoryRegion::close() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (mr_ == nullptr) {
+    return;
+  }
+  int rc = verbs().dereg_mr(mr_);
+  if (rc != 0) {
+    fail(pd_->context()->name(), "ibv_dereg_mr", errnoOf(rc));
+  }
+  mr_ = nullptr;
+  pd_->removeChild();
+}
+
+abi::ibv_mr* MemoryRegion::checked() {
+  TORCH_CHECK(
+      mr_ != nullptr, pd_->context()->name(), ": the memory region is closed");
+  return mr_;
+}
+
+uint64_t MemoryRegion::addr() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return reinterpret_cast<uint64_t>(checked()->addr);
+}
+
+size_t MemoryRegion::length() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return checked()->length;
+}
+
+uint32_t MemoryRegion::lkey() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return checked()->lkey;
+}
+
+uint32_t MemoryRegion::rkey() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return checked()->rkey;
 }
 
 } // namespace torch::distributed::rdma
