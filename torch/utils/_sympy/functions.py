@@ -50,6 +50,32 @@ def safe_gcd(a: sympy.Basic, b: sympy.Basic) -> sympy.Basic:
     return sympy.gcd(a, b)
 
 
+def _divide_out(expr: sympy.Expr, factor: sympy.Expr) -> sympy.Expr:
+    """Divide out a factor that divides expr exactly.
+
+    Divides term by term so that the result keeps the structure of expr (e.g.
+    factored products), and falls back to sympy.cancel for a polynomial factor
+    from sympy.gcd that does not divide each term syntactically. Avoids
+    sympy.simplify, which recurses into the arguments of every nested function
+    and is exponential in the nesting depth of shape expressions (#206153).
+
+    Like sympy.simplify, pulls common factors out of a sum (s*x + x -> x*(s + 1)),
+    because later divisibility checks such as the period check in
+    ModularIndexing only recognize multiples in factored form. gcd_terms only
+    looks at the top-level terms, so this stays cheap. It gets the list of
+    quotient terms rather than their sum, because sympy.Add would flatten a term
+    like (b + 1) into the sum and hide the common factor in a*(b + 1) + (b + 1).
+    """
+    terms = [term / factor for term in sympy.Add.make_args(expr)]
+    if not all(sympy.fraction(term)[1] == 1 for term in terms):
+        terms = list(sympy.Add.make_args(sympy.cancel(expr / factor)))
+    if len(terms) == 1:
+        return terms[0]
+    factored = sympy.gcd_terms(terms, clear=False, fraction=False)
+    # Re-evaluate so that a pure numeric content distributes again (2*x + 2).
+    return sympy.Mul(*factored.args) if isinstance(factored, sympy.Mul) else factored
+
+
 # Portions of this file are adapted from the Sympy codebase, which was
 # licensed as follows:
 #
@@ -337,9 +363,7 @@ class FloorDiv(sympy.Function):
             if equal_valued(gcd, 1) and isinstance(divisor, sympy.Add):
                 gcd = safe_gcd(base, divisor)
             if not equal_valued(gcd, 1):
-                return FloorDiv(
-                    sympy.simplify(base / gcd), sympy.simplify(divisor / gcd)
-                )
+                return FloorDiv(_divide_out(base, gcd), _divide_out(divisor, gcd))
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
 
@@ -379,9 +403,7 @@ class ModularIndexing(sympy.Function):
                 gcd = safe_gcd(base, divisor)
                 if gcd != 1:
                     return ModularIndexing(
-                        sympy.simplify(base / gcd),
-                        sympy.simplify(divisor / gcd),
-                        modulus,
+                        _divide_out(base, gcd), _divide_out(divisor, gcd), modulus
                     )
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276

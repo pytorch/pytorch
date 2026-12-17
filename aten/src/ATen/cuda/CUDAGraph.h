@@ -33,6 +33,14 @@ namespace cuda {
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
+
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
+
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
 // hipEventQuery during active capture on HIP runtimes without the

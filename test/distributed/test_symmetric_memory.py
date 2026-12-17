@@ -46,7 +46,11 @@ from torch.distributed._symmetric_memory._nccl import (
     register_external_nccl_comm,
 )
 from torch.nn.functional import ScalingType, SwizzleType
-from torch.testing._internal.common_cuda import SM100OrLater, SM89OrLater, SM90OrLater
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_ASYNC_INPUT_MM,
+    PLATFORM_SUPPORTS_FP8,
+    SM100OrLater,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     e4m3_type,
@@ -189,7 +193,7 @@ _DEVICE_TYPE_ENUM = getattr(DeviceType, device_type.upper(), None)
 class SymmetricMemoryTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
@@ -200,9 +204,6 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         self.assertFalse(_SymmetricMemory.has_multicast_support(DeviceType.CPU, 0))
         # NOTE: DeviceType.CUDA is implicitly tested through @requires_multicast_support
 
-    @skipIfXpu(
-        msg="XPUSymmetricMemoryAllocator does not override has_allocation: https://github.com/intel/torch-xpu-ops/issues/5404"
-    )
     @requires_accelerator
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
@@ -1843,7 +1844,7 @@ skip_if_no_rocm_async_mm = lazy_skip_if(
 class AsyncTPTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
@@ -1909,7 +1910,7 @@ class AsyncTPTest(MultiProcContinuousTest):
                 )
 
     @skipIf(
-        not SM90OrLater,
+        not PLATFORM_SUPPORTS_ASYNC_INPUT_MM,
         "_fused_all_gather_matmul_native currently only supports sm>=90",
     )
     @skip_if_lt_x_gpu(2)
@@ -2060,7 +2061,9 @@ class AsyncTPTest(MultiProcContinuousTest):
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )
     @skip_if_lt_x_gpu(2)
-    @skipUnless(SM89OrLater, "Requires compute capability >= 8.9")
+    @skipUnless(
+        PLATFORM_SUPPORTS_FP8 and not TEST_XPU, "Requires compute capability >= 8.9"
+    )
     @parametrize("gather_dim", [0, 1])
     @parametrize(
         "scale_mode", ["tensor-wise", "row-wise-replicated", "row-wise-sharded"]
@@ -2234,7 +2237,9 @@ class AsyncTPTest(MultiProcContinuousTest):
         self.assertEqual(output_0.stride(), output_2.stride())
 
     @skip_if_lt_x_gpu(2)
-    @skipUnless(SM89OrLater, "Requires compute capability >= 8.9")
+    @skipUnless(
+        PLATFORM_SUPPORTS_FP8 and not TEST_XPU, "Requires compute capability >= 8.9"
+    )
     @parametrize("scatter_dim", [0, 1])
     @parametrize("rowwise", [True, False])
     @skipIf(
@@ -2539,7 +2544,7 @@ class SymmMemEmptySetDeviceTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self, set_device: bool):
         if set_device:
@@ -2853,7 +2858,7 @@ class SymmMemNegativeTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
@@ -3068,7 +3073,7 @@ class SymmMemNegativeTest(MultiProcessTestCase):
 class SymmMemCollectiveTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
@@ -3362,14 +3367,22 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
 
 @requires_accelerator_p2p_access()
 class SymmMemAllReduceOrderingTest(MultiProcContinuousTest):
+    @property
+    def device(self) -> torch.device:
+        return torch.device(device_type, self.local_rank)
+
+    def _init_process(self):
+        device_module.set_device(self.device)
+
     @skip_if_lt_x_gpu(2)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("numel", [2048, 65536])
     @parametrize("op", ["two_shot", "one_shot_copy"])
     def test_all_reduce_ordering(self, device, dtype, numel, op):
-        device = torch.device(torch.device(device).type, self.rank)
-        device_module.set_device(device)
+        # device parameter unused. `instantiate_device_type_tests` requires it.
+        self._init_process()
+        device = self.device
         if TEST_WITH_ROCM:
             if not symm_mem.is_nvshmem_available():
                 self.skipTest("rocSHMEM is not available")
@@ -3432,7 +3445,7 @@ instantiate_device_type_tests(SymmMemAllReduceOrderingTest, globals(), only_for=
 class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
@@ -3594,7 +3607,7 @@ class LoweringTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     @skipIfXpu(
         msg="symm_mem::one_shot_all_reduce_out is not implemented for XPU: https://github.com/intel/torch-xpu-ops/issues/5404"
@@ -4066,9 +4079,6 @@ class LoweringTest(MultiProcContinuousTest):
             msg="Compiled and eager do not match",
         )
 
-    @skipIfXpu(
-        msg="is_symm_mem_tensor is always False on XPU (has_allocation not overridden): https://github.com/intel/torch-xpu-ops/issues/5404"
-    )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )
@@ -4260,6 +4270,14 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
             "CUDA_LAUNCH_BLOCKING": "0",
             **(env_overrides or {}),
         }
+        if backend == "NVSHMEM":
+            # These tests are single-node. When the container has no accessible
+            # IMEX channel, NVSHMEM's default fabric-handle VMM allocation fails
+            # with CUDA_ERROR_NOT_PERMITTED and aborts init, so use POSIX file
+            # descriptor handles unless the caller chose a handle type. Machines
+            # with an accessible IMEX channel (fabric handles work) keep the default.
+            if not os.access("/dev/nvidia-caps-imex-channels/channel0", os.R_OK):
+                env.setdefault("NVSHMEM_CUMEM_HANDLE_TYPE", "FILE_DESCRIPTOR")
         result = subprocess.run(
             [sys.executable, "-c", script + textwrap.dedent(body)],
             env=env,
@@ -4445,14 +4463,14 @@ class SymmMemSingleProcTest(TestCase):
 class SymmMemPoolTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
     @skipIfXpu(
-        msg="SymmetricMemory MemPool has no XPU backend: https://github.com/intel/torch-xpu-ops/issues/5404"
+        msg="symm_mem::one_shot_all_reduce is not implemented for XPU: https://github.com/intel/torch-xpu-ops/issues/6000"
     )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
@@ -4485,7 +4503,7 @@ class SymmMemPoolTest(MultiProcContinuousTest):
         self.assertEqual(tensor, expected)
 
     @skipIfXpu(
-        msg="SymmetricMemory MemPool has no XPU backend: https://github.com/intel/torch-xpu-ops/issues/5404"
+        msg="symm_mem::one_shot_all_reduce is not implemented for XPU: https://github.com/intel/torch-xpu-ops/issues/6000"
     )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
@@ -4494,7 +4512,8 @@ class SymmMemPoolTest(MultiProcContinuousTest):
     def test_mempool_other_device_current(self):
         # A pool routes allocations only on its own device.
         self._init_process()
-        other = torch.device(device_type, (self.rank + 1) % self.world_size)
+        ndev = device_module.device_count()
+        other = torch.device(device_type, (self.local_rank + 1) % ndev)
         get_pool = symm_mem.get_mem_pool
         with device_module.device(other):
             t = symm_mem.empty(64, device=self.device)
@@ -4545,9 +4564,6 @@ class SymmMemPoolTest(MultiProcContinuousTest):
         hdl.barrier(timeout_ms=60000)
         return t, hdl
 
-    @skipIfXpu(
-        msg="SymmetricMemory MemPool has no XPU backend: https://github.com/intel/torch-xpu-ops/issues/5404"
-    )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )
@@ -4576,9 +4592,6 @@ class SymmMemPoolTest(MultiProcContinuousTest):
         t2, hdl2 = self._mempool_barrier_roundtrip(mempool, numel, dtype, group_name)
         del hdl2, t2
 
-    @skipIfXpu(
-        msg="SymmetricMemory MemPool has no XPU backend: https://github.com/intel/torch-xpu-ops/issues/5404"
-    )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )
@@ -4599,9 +4612,6 @@ class SymmMemPoolTest(MultiProcContinuousTest):
         numel, dtype = 4 * 1024 * 1024, torch.float
         self._mempool_barrier_roundtrip(mempool, numel, dtype, group_name)
 
-    @skipIfXpu(
-        msg="SymmetricMemory MemPool has no XPU backend: https://github.com/intel/torch-xpu-ops/issues/5404"
-    )
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )

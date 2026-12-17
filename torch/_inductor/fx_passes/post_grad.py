@@ -50,7 +50,7 @@ from torch.fx.passes.runtime_assert import _get_sym_val
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
-from ..codegen.common import custom_backend_passes
+from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -104,6 +104,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -516,6 +517,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             post_grad_custom_post_pass
         )
 
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
+        )
+
     if config.fallback_random:
         GraphTransformObserver(gm, "chain_random_ops_ordering").apply_graph_pass(
             _chain_random_ops_for_ordering
@@ -764,14 +771,13 @@ def prepare_softmax_replacement(x, dim):
 
 
 def prepare_softmax_extra_check(match):
-    """
-    We only have triton online softmax kernels currently.
-    """
-    device_type = match.kwargs["x"].meta["val"].device.type
+    x = match.kwargs["x"].meta["val"]
+    # The lowering of prepare_softmax_online reduces in x's dtype, not a float one
     return (
         config.online_softmax
-        and device_type in ["cuda", "xpu"]
-        and getattr(config, f"{device_type}_backend") == "triton"
+        and x.dtype.is_floating_point
+        and x.device.type in ["cuda", "xpu"]
+        and has_backend_feature(x.device, BackendFeature.ONLINE_SOFTMAX)
     )
 
 
@@ -2755,6 +2761,9 @@ def should_prefer_unfused_addmm(match):
     # tuned_addmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
         return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
+        return False
 
     output = match.output_node()
     if not _is_bias_like_addmm_input(inp, output):
@@ -2770,6 +2779,9 @@ def should_prefer_unfused_baddbmm(match):
         return False
     # tuned_baddbmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
+        return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
         return False
 
     output = match.output_node()
