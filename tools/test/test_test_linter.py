@@ -405,6 +405,42 @@ class TestHwClassificationLinter(unittest.TestCase):
             """
             self.assertEqual(self._run(src), [], f"failed with {param}")
 
+    def test_shared_device_templates(self) -> None:
+        src = """\
+            class Shared:
+                hw_classification = HardwareClassification.ACCELERATOR
+                def test_x(self, device): pass
+            class Extra:
+                hw_classification = HardwareClassification.ACCELERATOR
+                def test_y(self, device): pass
+            class Host:
+                hw_classification = HardwareClassification.ACCELERATOR
+                def test_z(self, device): pass
+            test_torchinductor.instantiate_device_type_tests_from_templates(
+                Host, globals(), templates=(Shared, Extra), except_for=("cpu",)
+            )
+            instantiate_device_type_tests_from_templates(
+                CudaHost, globals(), templates=(Shared,), only_for="cuda"
+            )
+        """
+        self.assertEqual(self._run(src), [])
+
+    def test_restricted_and_unregistered_templates(self) -> None:
+        src = """\
+            class Restricted:
+                hw_classification = HardwareClassification.ACCELERATOR
+                def test_x(self, device): pass
+            class Unregistered:
+                hw_classification = HardwareClassification.ACCELERATOR
+                def test_y(self, device): pass
+            classes = instantiate_device_type_tests_from_templates(
+                Host, globals(), templates=(Restricted,), only_for="cuda"
+            )
+        """
+        self.assertCountEqual(
+            [msg.name for msg in self._run(src)], ["[only_for]", "[instantiation]"]
+        )
+
     def test_valid_accelerator_only_accelerator_decorator(self) -> None:
         src = """\
             from torch.testing._internal.common_device_type import instantiate_device_type_tests, onlyAccelerator

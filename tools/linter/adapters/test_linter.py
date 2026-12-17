@@ -33,7 +33,8 @@ The requirements for each `hw_classification` are summarized below:
       or torch.cuda.synchronize().
 
   ACCELERATOR
-    - Class must be used with instantiate_device_type_tests.
+    - Class must be used with instantiate_device_type_tests or registered
+      through instantiate_device_type_tests_from_templates.
     - Every test method must accept device/devices parameter.
     - Test methods must not use device-specific @only* decorators (except @onlyAccelerator).
     - instantiate_device_type_tests must not use only_for (use except_for
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
 LINTER_CODE = "TEST_LINTER"
 HW_CLASSIFICATION_ATTR = "hw_classification"
 INSTANTIATE_FN_NAME = "instantiate_device_type_tests"
+TEMPLATE_FN_NAME = "instantiate_device_type_tests_from_templates"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -316,14 +318,11 @@ class ClassEntry:
     instantiation: ast.Call | None = None
 
 
-def _is_instantiate_call(call: ast.Call) -> bool:
-    """True for direct ``instantiate_device_type_tests(...)`` and attribute-form
-    ``common_device_type.instantiate_device_type_tests(...)`` calls."""
-    if isinstance(call.func, ast.Name):
-        return call.func.id == INSTANTIATE_FN_NAME
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr == INSTANTIATE_FN_NAME
-    return False
+def _template_names(call: ast.Call) -> list[str]:
+    for kw in call.keywords:
+        if kw.arg == "templates" and isinstance(kw.value, (ast.Tuple, ast.List)):
+            return [item.id for item in kw.value.elts if isinstance(item, ast.Name)]
+    return []
 
 
 def _collect_test_classes(tree: ast.Module) -> dict[str, ClassEntry]:
@@ -333,14 +332,26 @@ def _collect_test_classes(tree: ast.Module) -> dict[str, ClassEntry]:
     for stmt in _scanned_statements(tree):
         if isinstance(stmt, ast.ClassDef) and _is_test_class(stmt):
             class_defs[stmt.name] = stmt
-        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        elif isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and isinstance(
+            stmt.value, ast.Call
+        ):
             call = stmt.value
-            if (
-                _is_instantiate_call(call)
-                and call.args
-                and isinstance(call.args[0], ast.Name)
-            ):
-                instantiations[call.args[0].id] = call
+            if isinstance(call.func, ast.Name):
+                name = call.func.id
+            elif isinstance(call.func, ast.Attribute):
+                name = call.func.attr
+            else:
+                continue
+            if not call.args or not isinstance(call.args[0], ast.Name):
+                continue
+            if name not in (INSTANTIATE_FN_NAME, TEMPLATE_FN_NAME):
+                continue
+            instantiations[call.args[0].id] = call
+            if name == TEMPLATE_FN_NAME:
+                for template in _template_names(call):
+                    # Shared templates may also serve device-specific hosts.
+                    if template not in instantiations or not _has_only_for(call):
+                        instantiations[template] = call
     return {
         name: ClassEntry(class_defs[name], instantiations.get(name))
         for name in class_defs

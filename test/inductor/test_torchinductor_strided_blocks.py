@@ -39,6 +39,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    skipIf,
 )
 from torch.testing._internal.common_utils import (
     decorateIf,
@@ -2965,10 +2966,7 @@ test_torchinductor.instantiate_device_type_tests_from_templates(
 class TestTilingExtra(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not HAS_TRITON, "requires triton", device_type=("cuda", "xpu"))
     def test_tiling_split_valid(self, device):
         import torch.nn.functional as F
 
