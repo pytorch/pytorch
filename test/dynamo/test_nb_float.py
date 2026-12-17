@@ -264,6 +264,49 @@ class NbFloatTests(TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0)), 42.0
         )
 
+    def test_float_result_is_exact_float(self):
+        class IntSub(int):
+            pass
+
+        class FloatSub(float):
+            pass
+
+        class Index:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        class FloatSubResult:
+            def __float__(self):
+                return FloatSub(2.5)
+
+        class IntResult:
+            def __float__(self):
+                return 1
+
+        cases = {
+            "index": lambda: float(Index(4)),
+            "index_int_subclass": lambda: float(Index(IntSub(3))),
+            "index_non_int": lambda: float(Index(1.5)),
+            "index_overflow": lambda: float(Index(2**2000)),
+            "float_subclass_result": lambda: float(FloatSubResult()),
+            "int_result": lambda: float(IntResult()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    result = case()
+                except (TypeError, OverflowError) as e:
+                    return type(e), str(e)
+                return type(result), result
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.tensor(0)), fn(None))
+
     def test_index_fallback_no_float_no_index_raises(self):
         class NoSlots:
             pass
