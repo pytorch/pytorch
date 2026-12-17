@@ -150,6 +150,7 @@ class ProtectionDomain:
         self,
         send_cq: CompletionQueue,
         recv_cq: CompletionQueue,
+        *,
         max_send_wr: int = 256,
         max_recv_wr: int = 256,
         max_send_sge: int = 1,
