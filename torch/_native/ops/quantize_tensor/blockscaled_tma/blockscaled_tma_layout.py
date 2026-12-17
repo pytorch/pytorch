@@ -472,7 +472,7 @@ def _build_blockscaled_tma_spec(
     M, K = (layout.shape[1], layout.shape[3]) if is_batched else layout.shape
     B_product = layout.shape[0] * layout.shape[2] if is_batched else 1
 
-    if is_nvfp4:
+    if is_nvfp4 and dual:
         slow_axis, fast_axis = layout.matrix_axes
         # The compact output packs two FP4 values per byte. TMA needs aligned row strides.
         packed_store_alignment = _TMA_ALIGNMENT_BYTES * _PACK_FACTOR[qdata_dtype]
