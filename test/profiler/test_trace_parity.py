@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -9,11 +10,14 @@ from typing import TypeAlias
 
 from trace_parity import (
     assert_chrome_traces_equal,
+    assert_function_events_equal,
     ChromeTrace,
     EXPECTED_DIFFERENCES,
     load_chrome_trace,
 )
 
+import torch
+from torch.profiler import profile, ProfilerActivity, record_function
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -201,6 +205,43 @@ class TestChromeTraceComparison(TestCase):
 
 
 instantiate_parametrized_tests(TestChromeTraceComparison)
+
+
+class TestEventComparison(TestCase):
+    """Tests ``assert_function_events_equal`` and ``assert_key_averages_equal``
+    on a CPU profile."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            with record_function("region"):
+                torch.ones(4).add(1).mul(2)
+
+        self.cpu_profile = prof
+
+    def test_events_equal_themselves_and_not_a_changed_reordered_or_shorter_list(
+        self,
+    ) -> None:
+        events = self.cpu_profile.events()
+
+        assert_function_events_equal(events, events)
+
+        changed = copy.deepcopy(events)
+        next(event for event in changed if event.name == "aten::add").thread += 1
+
+        with self.assertRaisesRegex(AssertionError, r"(?s)1 events differ.*'thread'"):
+            assert_function_events_equal(events, changed)
+
+        with self.assertRaises(AssertionError):
+            assert_function_events_equal(events, events[::-1])
+
+        with self.assertRaises(AssertionError):
+            assert_function_events_equal(
+                events, [event for event in events if event.name != "aten::mul"]
+            )
 
 
 if __name__ == "__main__":
