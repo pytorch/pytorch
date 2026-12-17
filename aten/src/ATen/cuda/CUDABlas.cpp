@@ -1533,8 +1533,12 @@ void gemm_internal<float>(CUDABLAS_GEMM_ARGTYPES(float))
   auto preferred = at::globalContext().blasPreferredBackend();
 #if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
   if (preferred == BlasBackend::Ck) {
-    // gfx11 and gfx12 have no CK fp32 GEMM
-    if (!at::detail::getCUDAHooks().isGPUArch({"gfx11", "gfx12"}) &&
+    // gfx11 and gfx12 have no CK fp32 GEMM, except gfx1250. isGPUArch("gfx12")
+    // also matches gfx1250-strict, while "gfx1250" does not, so name both.
+    const auto& hooks = at::detail::getCUDAHooks();
+    const bool no_ck_fp32 = hooks.isGPUArch({"gfx11", "gfx12"}) &&
+        !hooks.isGPUArch({"gfx1250", "gfx1250-strict"});
+    if (!no_ck_fp32 &&
         at::native::gemm_internal_ck<float>(CUDABLAS_GEMM_ARGS(float))) {
       return;
     }
