@@ -350,7 +350,7 @@ jobs:
         env:
           MATRIX_RUNNER: ${{ matrix.runner }}
         run: |
-          bash .github/scripts/rocm_gpu_partition.sh --with-monitor || true
+          bash .github/scripts/amd/rocm_gpu_partition.sh --with-monitor || true
           free -m || true
           [[ -z "${CONTAINER_NAME:-}" ]] || docker exec "${CONTAINER_NAME}" ps -eo pid,etime,rss,comm --sort=-rss | head -30 || true
 

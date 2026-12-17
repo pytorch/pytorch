@@ -24,6 +24,7 @@ if command -v amd-smi >/dev/null; then
   smi_list=$(timeout -k 5 30 amd-smi list 2>/dev/null)
   smi_vram=$(timeout -k 5 30 amd-smi monitor -ptumv 2>/dev/null)
   smi_proc=$(timeout -k 5 30 amd-smi process 2>&1) && [[ -n "${smi_proc}" ]] && proc_ok=1
+  echo "${smi_list}"
   [[ "${1:-}" != --with-monitor ]] || echo "${smi_vram}"
   echo "${smi_proc}"
 fi
@@ -81,7 +82,7 @@ for name in "${devs[@]}"; do
   # reading covers the whole device (all sibling partitions), so do not derive in use / free from it.
   part=""
   whole_device=""
-  if read -r part <"${drm}/${name}/device/current_compute_partition" 2>/dev/null; then
+  if { read -r part <"${drm}/${name}/device/current_compute_partition"; } 2>/dev/null; then
     [[ -n "${part}" && "${part}" != "SPX" && "${part}" != "N/A" ]] && whole_device=1
   fi
 

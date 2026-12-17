@@ -234,13 +234,14 @@ jobs:
       # memory, not the pod's, so read the pod's cgroup values instead.
       - name: Job pod GPU diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         timeout-minutes: 5
         env:
           MATRIX_RUNNER: ${{ matrix.runner }}
         run: |
           source /etc/rocm_env.sh || true
-          bash .github/scripts/rocm_gpu_partition.sh || true
+          bash .github/scripts/amd/rocm_gpu_partition.sh || true
           ls -l /dev/kfd /dev/dri || true
           grep -H . /sys/fs/cgroup/memory.{current,max} /sys/fs/cgroup/memory/memory.{usage,limit}_in_bytes 2>/dev/null || true
 
@@ -419,7 +420,7 @@ jobs:
           MATRIX_RUNNER: ${{ matrix.runner }}
         run: |
           source /etc/rocm_env.sh || true
-          bash .github/scripts/rocm_gpu_partition.sh --with-monitor || true
+          bash .github/scripts/amd/rocm_gpu_partition.sh --with-monitor || true
           grep -H . /sys/fs/cgroup/memory.{current,max} /sys/fs/cgroup/memory/memory.{usage,limit}_in_bytes 2>/dev/null || true
           ps -eo pid,etime,rss,comm --sort=-rss | head -30 || true
 
