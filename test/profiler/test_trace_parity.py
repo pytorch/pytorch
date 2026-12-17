@@ -7,7 +7,12 @@ import os
 import tempfile
 from typing import TypeAlias
 
-from trace_parity import assert_chrome_traces_equal, ChromeTrace, load_chrome_trace
+from trace_parity import (
+    assert_chrome_traces_equal,
+    ChromeTrace,
+    EXPECTED_DIFFERENCES,
+    load_chrome_trace,
+)
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -65,6 +70,37 @@ _DIFFERENCES: dict[str, tuple[_Event, list[_Event]]] = {
     ),
     "event_missing": (_THREAD_NAME, []),
     "event_twice": (_THREAD_NAME, [_THREAD_NAME, _THREAD_NAME]),
+}
+
+# An allocation, which the profiler writes as an instant event.
+_ALLOCATION: _Event = {"ph": "i", "s": "t", "name": "[memory]", "pid": 1, "tid": 2, "ts": 103.0, "args": {"Bytes": 16}}  # fmt: skip
+
+# For each expected difference, by name: an event of ``_SMALL_TRACE``, and the
+# events that take its place in the old trace and in the new trace to make a
+# pair of traces that differ in that way.
+_PAIRS_WITH_AN_EXPECTED_DIFFERENCE: dict[
+    str, tuple[_Event, list[_Event], list[_Event]]
+] = {
+    "never-ended-op-duration": (
+        _OP,
+        [{**_OP, "dur": 100.0, "args": {"External id": 7, "finished": False}}],
+        [{**_OP, "dur": 5.0, "args": {"External id": 7, "finished": False}}],
+    ),
+    "instant-event-finished": (
+        _WINDOW_END,
+        [_WINDOW_END, {**_ALLOCATION, "args": {"Bytes": 16, "finished": False}}],
+        [_WINDOW_END, _ALLOCATION],
+    ),
+    "ev-idx": (
+        _OP,
+        [{**_OP, "args": {"External id": 7, "Sequence number": 1, "Ev Idx": 0}}],
+        [_OP],
+    ),
+    "overhead-process-row": (
+        _THREAD_NAME,
+        [_THREAD_NAME],
+        [_THREAD_NAME, {**_THREAD_NAME, "pid": -1}],
+    ),
 }
 
 
@@ -146,6 +182,21 @@ class TestChromeTraceComparison(TestCase):
             assert_chrome_traces_equal(
                 _load_chrome_trace_from_dict(_SMALL_TRACE),
                 _load_small_trace_with_event_replaced(*_DIFFERENCES["name"]),
+            )
+
+    @parametrize("name", [difference.name for difference in EXPECTED_DIFFERENCES])
+    def test_expected_difference_is_no_difference_only_while_it_is_listed(
+        self, name: str
+    ) -> None:
+        replaced, in_old, in_new = _PAIRS_WITH_AN_EXPECTED_DIFFERENCE[name]
+        old = _load_small_trace_with_event_replaced(replaced, in_old)
+        new = _load_small_trace_with_event_replaced(replaced, in_new)
+
+        assert_chrome_traces_equal(old, new, EXPECTED_DIFFERENCES)
+
+        with self.assertRaises(AssertionError):
+            assert_chrome_traces_equal(
+                old, new, [d for d in EXPECTED_DIFFERENCES if d.name != name]
             )
 
 

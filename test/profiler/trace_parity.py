@@ -8,16 +8,17 @@ apart from the ``EXPECTED_DIFFERENCES``. The same holds for ``events()`` and
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import itertools
 import json
 from decimal import Decimal
-from typing import cast, TYPE_CHECKING, TypeAlias, Union
+from typing import cast, Literal, TYPE_CHECKING, TypeAlias, Union
 from typing_extensions import TypedDict
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 
 # What ``load_chrome_trace`` makes of JSON text. A number with a fraction or
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
 JsonValue: TypeAlias = Union[  # noqa: UP007
     int, Decimal, bool, str, list["JsonValue"], dict[str, "JsonValue"], None
 ]
+
+# Which of the two outputs of a profile something is.
+Side: TypeAlias = Literal["old", "new"]
 
 
 class TraceEvent(TypedDict, total=False):
@@ -143,7 +147,145 @@ def load_chrome_trace(path: str) -> ChromeTrace:
 
 @dataclasses.dataclass(frozen=True)
 class ExpectedDifference:
-    """A way in which the new trace differs from the old one that is not a bug."""
+    """A way in which the new trace differs from the old one that is not a bug.
+
+    ``remove`` edits a trace so that the difference is gone, and returns how
+    many events it changed. It is run on the traces that ``sides`` names.
+
+    Example::
+
+        >>> # Only the old trace says of an allocation that it never finished.
+        >>> finished = ExpectedDifference(
+        ...     name="instant-event-finished",
+        ...     reason="Kineto never sets the end of an instant event.",
+        ...     remove=_drop_finished_arg_of_instant_events,
+        ...     sides=("old",),
+        ... )
+
+        >>> # It is taken out of a trace before the traces are compared.
+        >>> old = ChromeTrace(
+        ...     events=[
+        ...         {
+        ...             "ph": "i",
+        ...             "name": "[memory]",
+        ...             "args": {"Bytes": 16, "finished": False},
+        ...         },
+        ...     ],
+        ...     members={},
+        ... )
+        >>> finished.remove(old)
+        1
+        >>> old.events[0]["args"]
+        {'Bytes': 16}
+    """
+
+    name: str
+    reason: str
+    remove: Callable[[ChromeTrace], int]
+    sides: tuple[Side, ...] = ("old", "new")
+
+
+def _drop_duration_of_never_ended_ops(trace: ChromeTrace) -> int:
+    """Removes "dur" from every complete ("X") event whose args say
+    ``"finished": false``. Returns how many events had one."""
+    changed = 0
+
+    for event in trace.events:
+        if (
+            event["ph"] == "X"
+            and event.get("args", {}).get("finished") is False
+            and "dur" in event
+        ):
+            del event["dur"]
+            changed += 1
+
+    return changed
+
+
+def _drop_finished_arg_of_instant_events(trace: ChromeTrace) -> int:
+    """Removes the arg ``"finished": false`` from every instant ("i") event.
+    Returns how many events had it."""
+    changed = 0
+
+    for event in trace.events:
+        if event["ph"] == "i" and event.get("args", {}).get("finished") is False:
+            del event["args"]["finished"]
+            changed += 1
+
+    return changed
+
+
+def _drop_ev_idx_arg_of_events(trace: ChromeTrace) -> int:
+    """Removes the arg "Ev Idx" from every event. Returns how many events had
+    it."""
+    changed = 0
+
+    for event in trace.events:
+        if "Ev Idx" in event.get("args", {}):
+            del event["args"]["Ev Idx"]
+            changed += 1
+
+    return changed
+
+
+def _drop_metadata_events_of_overhead_process(trace: ChromeTrace) -> int:
+    """Removes the metadata ("M") events of the overhead process, pid -1.
+    Returns how many events that were."""
+    kept = [
+        event
+        for event in trace.events
+        if not (event["ph"] == "M" and event["pid"] == -1)
+    ]
+    changed = len(trace.events) - len(kept)
+    trace.events = kept
+
+    return changed
+
+
+EXPECTED_DIFFERENCES: tuple[ExpectedDifference, ...] = (
+    ExpectedDifference(
+        "never-ended-op-duration",
+        "Kineto extends an op that never ended to the window end; PyTorch does not.",
+        _drop_duration_of_never_ended_ops,
+    ),
+    ExpectedDifference(
+        "instant-event-finished",
+        "Kineto never sets an instant event's end time, so it marks each unfinished.",
+        _drop_finished_arg_of_instant_events,
+        sides=("old",),
+    ),
+    ExpectedDifference(
+        "ev-idx",
+        "The tag only exists to find CPU events again after their trip through Kineto.",
+        _drop_ev_idx_arg_of_events,
+        sides=("old",),
+    ),
+    ExpectedDifference(
+        "overhead-process-row",
+        "Kineto's buffered logger drops the name of the overhead process (pid -1); "
+        "its streaming logger, used for on-demand traces, writes it.",
+        _drop_metadata_events_of_overhead_process,
+        sides=("new",),
+    ),
+)
+
+
+def remove_expected_differences(
+    trace: ChromeTrace,
+    side: Side,
+    expected: Sequence[ExpectedDifference],
+) -> dict[str, int]:
+    """Edits the old or the new trace of a profile, as ``side`` says, so that
+    the expected differences are gone.
+
+    Returns how many events each expected difference of that side changed, by
+    its name.
+    """
+    return {
+        difference.name: difference.remove(trace)
+        for difference in expected
+        if side in difference.sides
+    }
 
 
 def _to_json_with_sorted_keys(value: JsonValue | TraceEvent) -> str:
@@ -225,6 +367,11 @@ def assert_chrome_traces_equal(
     The error shows the first pair of events that differ, in start order, says
     in which keys they differ, and how many pairs do.
     """
+    old, new = copy.deepcopy(old), copy.deepcopy(new)
+
+    remove_expected_differences(old, "old", expected)
+    remove_expected_differences(new, "new", expected)
+
     old_members = _to_json_with_sorted_keys(old.members)
     new_members = _to_json_with_sorted_keys(new.members)
 
