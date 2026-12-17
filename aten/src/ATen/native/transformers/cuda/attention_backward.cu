@@ -673,7 +673,11 @@ _efficient_attention_backward(
     at::Tensor dq_t = grad_q.permute({0,2,1,3});
     at::Tensor dk_t = grad_k.permute({0,2,1,3});
     at::Tensor dv_t = grad_v.permute({0,2,1,3});
-    at::Tensor dout_t = grad_out.permute({0,2,1,3});
+    at::Tensor grad_out_cast =
+        (grad_out.scalar_type() == at::kFloat && query.scalar_type() != at::kFloat)
+            ? grad_out.to(query.scalar_type())
+            : grad_out;
+    at::Tensor dout_t = grad_out_cast.permute({0,2,1,3});
     const auto lse_batch_size =
         cu_seqlens_q.has_value() ? cu_seqlens_q->size(0) - 1 : B;
     at::Tensor softmax_lse = logsumexp.view({lse_batch_size * nH, max_seqlen_q});

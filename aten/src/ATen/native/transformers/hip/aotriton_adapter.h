@@ -29,6 +29,15 @@ namespace sdp {
 
 namespace aotriton_adapter {
 
+constexpr bool supports_fp32_out() {
+#if AOTRITON_V3_API
+  return aotriton::v3::flash::attn_fwd_params::kVersion >= 6 &&
+         aotriton::v3::flash::attn_bwd_params::kVersion >= 9;
+#else
+  return false;
+#endif
+}
+
 inline aotriton::DType cast_dtype(caffe2::TypeMeta t_dtype)
 {
 #define CAST_TYPE(aname, dtname) if (t_dtype == at::aname) return aotriton::DType::dtname

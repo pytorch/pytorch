@@ -6696,6 +6696,23 @@ def meta__scaled_dot_product_flash_attention(
     )
 
 
+@register_meta([aten._scaled_dot_product_flash_attention_fp32_output.default])
+def meta__scaled_dot_product_flash_attention_fp32_output(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    return_debug_mask: bool = False,
+    scale: float | None = None,
+):
+    res = meta__scaled_dot_product_flash_attention(
+        query, key, value, dropout_p, is_causal, return_debug_mask, scale
+    )
+    out_fp32 = res[0].new_empty(res[0].shape, dtype=torch.float32)
+    return (*res[:-1], out_fp32)
+
+
 @register_meta([aten._scaled_dot_product_flash_attention.quantized])
 def meta__scaled_dot_product_flash_attention_quantized(
     query: Tensor,
@@ -7038,6 +7055,24 @@ def meta__scaled_dot_product_efficient_attention(
     res = res.transpose(1, 2)
 
     return res, logsum_exp, seed, offset
+
+
+@register_meta([aten._scaled_dot_product_efficient_attention_fp32_output.default])
+def meta__scaled_dot_product_efficient_attention_fp32_output(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    attn_bias: Tensor | None,
+    compute_log_sumexp: bool,
+    dropout_p=0.0,
+    is_causal: bool = False,
+    scale: float | None = None,
+):
+    res = meta__scaled_dot_product_efficient_attention(
+        query, key, value, attn_bias, compute_log_sumexp, dropout_p, is_causal, scale
+    )
+    out_fp32 = res[0].new_empty(res[0].shape, dtype=torch.float32)
+    return (*res, out_fp32)
 
 
 @register_meta(

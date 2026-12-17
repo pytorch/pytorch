@@ -959,6 +959,68 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt, Tensor, Ten
   return std::make_tuple(std::move(attention), std::move(logsumexp), Tensor(), Tensor(), max_seqlen_batch_q, max_seqlen_batch_k, std::move(philox_seed), std::move(philox_offset), std::move(debug_attn_mask));
 }
 
+std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt, Tensor, Tensor, Tensor> _scaled_dot_product_flash_attention_cuda_fp32_output(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    double dropout_p,
+    bool is_causal,
+    bool return_debug_mask,
+    std::optional<double> scale) {
+#if defined(USE_ROCM) && defined(USE_FLASH_ATTENTION) && !defined(DISABLE_AOTRITON)
+  const bool use_aotriton_fp32_out =
+      sdp::aotriton_adapter::supports_fp32_out() &&
+      at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck &&
+      (query.scalar_type() == at::kBFloat16 || query.scalar_type() == at::kHalf);
+  if (use_aotriton_fp32_out) {
+    C10_LOG_API_USAGE_ONCE("torch.sdpa.flash_attention");
+    const int64_t max_seqlen_batch_q = query.size(2);
+    const int64_t max_seqlen_batch_k = key.size(2);
+    const int64_t max_seqlen_batch_v = value.size(2);
+    TORCH_CHECK(
+        max_seqlen_batch_k == max_seqlen_batch_v,
+        "Key and Value must have the same sequence length");
+    Tensor q_t = query.transpose(1, 2);
+    Tensor k_t = key.transpose(1, 2);
+    Tensor v_t = value.transpose(1, 2);
+    const auto softmax_scale = sdp::calculate_scale(q_t, scale).expect_float();
+    std::optional<Tensor> out_fp32_opt =
+        at::empty_like(q_t, q_t.options().dtype(at::kFloat));
+    std::optional<Tensor> alibi_slopes = std::nullopt;
+    auto [out_fp32_t, q_pad, k_pad, v_pad, logsumexp, philox_seed, philox_offset, debug_attn_mask] =
+        pytorch_flash::mha_fwd_aot(
+            q_t,
+            k_t,
+            v_t,
+            out_fp32_opt,
+            alibi_slopes,
+            static_cast<float>(dropout_p),
+            softmax_scale,
+            is_causal,
+            -1,
+            -1,
+            return_debug_mask,
+            std::nullopt);
+    Tensor out_fp32 = out_fp32_t.transpose(1, 2);
+    Tensor attention = out_fp32.to(query.dtype());
+    return std::make_tuple(
+        std::move(attention),
+        std::move(logsumexp),
+        Tensor(),
+        Tensor(),
+        max_seqlen_batch_q,
+        max_seqlen_batch_k,
+        std::move(philox_seed),
+        std::move(philox_offset),
+        std::move(out_fp32));
+  }
+#endif
+  auto res = _scaled_dot_product_flash_attention_cuda(
+      query, key, value, dropout_p, is_causal, return_debug_mask, scale);
+  std::get<8>(res) = std::get<0>(res);
+  return res;
+}
+
 std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt, Tensor, Tensor, Tensor> _scaled_dot_product_flash_attention_cuda_quantized(
   const Tensor& query,
   const Tensor& key,
@@ -1454,6 +1516,78 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   return process_chunk(query, key, value, attn_bias);
 }
 
+static std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_attention_forward_impl(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& seqstart_q,
+    const std::optional<at::Tensor>& seqstart_k,
+    const std::optional<int64_t> max_seqlen_q_,
+    const std::optional<int64_t> max_seqlen_k_,
+    double dropout_p,
+    int64_t custom_mask_type,
+    bool compute_logsumexp,
+    std::optional<double> scale,
+    const std::optional<at::Tensor>& seqlen_k,
+    const std::optional<int64_t> window_size,
+    bool fp32_out);
+
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attention_cuda_fp32_output(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const std::optional<at::Tensor>& attn_bias,
+    bool compute_log_sumexp,
+    double dropout_p,
+    bool is_causal,
+    std::optional<double> scale) {
+#if defined(USE_ROCM) && !defined(DISABLE_AOTRITON)
+  const bool use_aotriton_fp32_out =
+      sdp::aotriton_adapter::supports_fp32_out() &&
+      at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck &&
+      (query.scalar_type() == at::kBFloat16 || query.scalar_type() == at::kHalf);
+  if (use_aotriton_fp32_out) {
+    C10_LOG_API_USAGE_ONCE("torch.sdpa.mem_efficient_attention");
+    Tensor q_t = query.transpose(1, 2);
+    Tensor k_t = key.transpose(1, 2);
+    Tensor v_t = value.transpose(1, 2);
+    sdp::CustomMaskType custom_mask_type = is_causal
+        ? sdp::CustomMaskType::CausalFromTopLeft
+        : sdp::CustomMaskType::NoCustomMask;
+    auto [out_fp32_t, log_sumexp, seed, offset, max_seqlen_batch_q, max_seqlen_batch_kv] =
+        _efficient_attention_forward_impl(
+            q_t,
+            k_t,
+            v_t,
+            attn_bias,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            dropout_p,
+            static_cast<int64_t>(custom_mask_type),
+            compute_log_sumexp,
+            scale,
+            std::nullopt,
+            std::nullopt,
+            /*fp32_out=*/true);
+    Tensor out_fp32 = out_fp32_t.transpose(1, 2);
+    Tensor attention = out_fp32.to(query.dtype());
+    return std::make_tuple(
+        std::move(attention),
+        std::move(log_sumexp),
+        std::move(seed),
+        std::move(offset),
+        std::move(out_fp32));
+  }
+#endif
+  auto res = _scaled_dot_product_efficient_attention_cuda(
+      query, key, value, attn_bias, compute_log_sumexp, dropout_p, is_causal, scale);
+  Tensor out_copy = std::get<0>(res);
+  return std::tuple_cat(std::move(res), std::make_tuple(std::move(out_copy)));
+}
+
 int64_t _fused_sdp_choice_cuda(const Tensor& query_, const Tensor& key, const Tensor& value,
         const std::optional<Tensor>& attn_mask_, double dropout_p, bool is_causal, std::optional<double> scale, bool enable_gqa){
   auto kernel_params = sdp::normalize_unbatched_input({
@@ -1585,6 +1719,28 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
     std::optional<double> scale,
     const std::optional<at::Tensor>& seqlen_k,
     const std::optional<int64_t> window_size) {
+  return _efficient_attention_forward_impl(
+      query, key, value, bias, seqstart_q, seqstart_k, max_seqlen_q_, max_seqlen_k_,
+      dropout_p, custom_mask_type, compute_logsumexp, scale, seqlen_k, window_size,
+      /*fp32_out=*/false);
+}
+
+static std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_attention_forward_impl(
+    const at::Tensor& query, // [b, seqlen, num_heads, K]
+    const at::Tensor& key, // [b, seqlen, num_heads, K]
+    const at::Tensor& value, // [b, seqlen, num_heads, Kv]
+    const std::optional<at::Tensor>& bias, // [b, num_heads, seqlen, seqlen]
+    const std::optional<at::Tensor>& seqstart_q,
+    const std::optional<at::Tensor>& seqstart_k,
+    const std::optional<int64_t> max_seqlen_q_,
+    const std::optional<int64_t> max_seqlen_k_,
+    double dropout_p, // attention matrix dropout probability
+    int64_t custom_mask_type,
+    bool compute_logsumexp,
+    std::optional<double> scale,
+    const std::optional<at::Tensor>& seqlen_k,
+    const std::optional<int64_t> window_size,
+    bool fp32_out) {
 #if defined(USE_MEM_EFF_ATTENTION)
 // TODO In theory it is possible to compile with _CUDA_ARCH < 5.0 and run on a
 // machine that is >= 5.0. In practice, this is not a problem but since
@@ -1792,7 +1948,11 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
     // performance, but for now it requires compact logsumexp tensor, even if
     // compute_logsumexp is false
     constexpr int kAlignLSE = 1;
-    res = at::empty({B, M, num_heads, Kv}, query.options());
+    res = at::empty(
+        {B, M, num_heads, Kv},
+        (fp32_out && sdp::aotriton_adapter::supports_fp32_out())
+            ? query.options().dtype(at::kFloat)
+            : query.options());
     const auto lse_batch_size =
         seqstart_q.has_value() ? seqstart_q->size(0) - 1 : B;
     at::Tensor softmax_lse;

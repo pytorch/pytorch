@@ -245,11 +245,14 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
   at::Tensor out;
   if (out_.has_value()) {
     out = out_.value();
-    TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+    const bool allow_fp32_out =
+        sdp::aotriton_adapter::supports_fp32_out() && out.dtype() == at::kFloat;
+    TORCH_CHECK(out.dtype() == q_dtype || allow_fp32_out,
+                "Output must have the same dtype as inputs (or float32 with AOTriton >= v6)");
     CHECK_DEVICE(out);
     TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
     CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_og);
-    if (head_size_og % 8 != 0) { out = at::empty_like(q_padded); }
+    if (head_size_og % 8 != 0) { out = at::empty_like(q_padded, q_padded.options().dtype(out.dtype())); }
   } else {
     out = at::empty_like(q_padded);
   }
@@ -628,17 +631,22 @@ mha_bwd_aot(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x hea
               "FlashAttention only support fp16 and bf16 data type");
   TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
   TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
-  TORCH_CHECK(out.dtype() == q_dtype, "query and out must have the same dtype");
-  TORCH_CHECK(dout.dtype() == q_dtype, "query and dout must have the same dtype");
+  const bool allow_fp32_out =
+      sdp::aotriton_adapter::supports_fp32_out() && out.dtype() == at::kFloat;
+  TORCH_CHECK(out.dtype() == q_dtype || allow_fp32_out,
+              "query and out must have the same dtype (or float32 out with AOTriton >= v9)");
+  at::Tensor dout_cast =
+      (dout.dtype() == at::kFloat && q_dtype != at::kFloat) ? dout.to(q_dtype) : dout;
+  TORCH_CHECK(dout_cast.dtype() == q_dtype, "query and dout must have the same dtype");
 
   CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
-  CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
+  CHECK_DEVICE(out); CHECK_DEVICE(dout_cast); CHECK_DEVICE(softmax_lse);
 
   TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
   TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
   TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
   TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
-  TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+  TORCH_CHECK(dout_cast.stride(-1) == 1, "dout tensor must have contiguous last dimension");
 
   const auto sizes = q.sizes();
 
@@ -720,7 +728,7 @@ mha_bwd_aot(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x hea
   at::Tensor dq_t = dq.permute({0,2,1,3});
   at::Tensor dk_t = dk.permute({0,2,1,3});
   at::Tensor dv_t = dv.permute({0,2,1,3});
-  at::Tensor dout_t = dout.permute({0,2,1,3});
+  at::Tensor dout_t = dout_cast.permute({0,2,1,3});
 
   at::Tensor softmax_lse_cont = softmax_lse.view({batch_size * num_heads, seqlen_q}).contiguous();
 

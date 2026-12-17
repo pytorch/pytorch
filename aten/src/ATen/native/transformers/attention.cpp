@@ -36,7 +36,9 @@
 #include <ATen/ops/_scaled_dot_product_attention_math.h>
 #include <ATen/ops/_scaled_dot_product_attention_math_native.h>
 #include <ATen/ops/_scaled_dot_product_efficient_attention.h>
+#include <ATen/ops/_scaled_dot_product_efficient_attention_fp32_output.h>
 #include <ATen/ops/_scaled_dot_product_flash_attention.h>
+#include <ATen/ops/_scaled_dot_product_flash_attention_fp32_output.h>
 #include <ATen/ops/_scaled_dot_product_cudnn_attention.h>
 #include <ATen/ops/_scaled_dot_product_flash_attention_for_cpu.h>
 #include <ATen/ops/_scaled_dot_product_flash_attention_for_cpu_native.h>
@@ -902,6 +904,17 @@ Tensor scaled_dot_product_attention(
         }
         // We need to calculate the scale based off the OG head dim size
         auto og_scale = sdp::calculate_scale(query_, scale);
+#ifdef USE_ROCM
+        const bool use_fp32_out =
+            query_device_type == DeviceType::CUDA &&
+            (query_.scalar_type() == at::kBFloat16 || query_.scalar_type() == at::kHalf) &&
+            should_compute_logsumexp(query_, key, value);
+        if (use_fp32_out) {
+          auto out_lse_softmax = at::_scaled_dot_product_flash_attention_fp32_output(
+              query_padded, key_padded, value_padded, dropout_p, is_causal, false /*return_debug_mask*/, og_scale.guard_float("attention.cpp", 735));
+          return post_process_flash_output(std::get<0>(out_lse_softmax), og_size);
+        }
+#endif
         auto out_lse_softmax = at::_scaled_dot_product_flash_attention(
             query_padded, key_padded, value_padded, dropout_p, is_causal, false /*return_debug_mask*/, og_scale.guard_float("attention.cpp", 735));
         return post_process_flash_output(std::get<0>(out_lse_softmax), og_size);
@@ -916,6 +929,17 @@ Tensor scaled_dot_product_attention(
         attn_mask.value() = preprocess_mask(attn_mask.value(), q, k, v);
       }
       bool compute_logsumexp = should_compute_logsumexp_with_attn_mask(q, k, v, attn_mask);
+#ifdef USE_ROCM
+      const bool use_fp32_out =
+          q.is_cuda() &&
+          (q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kHalf) &&
+          compute_logsumexp;
+      if (use_fp32_out) {
+        auto out_and_lse = at::_scaled_dot_product_efficient_attention_fp32_output(
+            q, k, v, attn_mask, compute_logsumexp, dropout_p, is_causal, scale);
+        return std::get<0>(std::move(out_and_lse));
+      }
+#endif
       auto out_and_lse = at::_scaled_dot_product_efficient_attention(
           q, k, v, attn_mask, compute_logsumexp, dropout_p, is_causal, scale);
       return std::get<0>(std::move(out_and_lse));
