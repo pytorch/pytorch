@@ -1683,11 +1683,7 @@ class ops(_TestParametrizer):
     ):
         self.op_list = list(op_list)
         self.opinfo_dtypes = dtypes
-        self.allowed_dtypes = (
-            set(allowed_dtypes)
-            if allowed_dtypes is not None and not callable(allowed_dtypes)
-            else allowed_dtypes
-        )
+        self.allowed_dtypes = allowed_dtypes
         self.skip_if_dynamo = skip_if_dynamo
 
     def _parametrize_test(self, test, generic_cls, device_cls):
@@ -1759,10 +1755,11 @@ class ops(_TestParametrizer):
             else:
                 raise RuntimeError(f"Unknown OpDType: {self.opinfo_dtypes}")
 
-            if callable(self.allowed_dtypes):
-                dtypes = dtypes.intersection(self.allowed_dtypes(op))
-            elif self.allowed_dtypes is not None:
-                dtypes = dtypes.intersection(self.allowed_dtypes)
+            allowed = self.allowed_dtypes
+            if callable(allowed):
+                allowed = allowed(op)
+            if allowed is not None:
+                dtypes = dtypes.intersection(allowed)
 
             # Construct the test name; device / dtype parts are handled outside.
             # See [Note: device and dtype suffix placement]
