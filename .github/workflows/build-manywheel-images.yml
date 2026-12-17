@@ -73,9 +73,10 @@ jobs:
           docker-build-dir: manywheel
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
           DOCKER_ID: ${{ secrets.DOCKER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-      # ROCm test runners pull the builder as the job container before any step
-      # can log in to ECR, so ciflow/docker ROCm builders are also mirrored to GHCR.
+      # ciflow/docker publishes the ROCm builder to ECR only. Copy that tag to
+      # public ghcr.io/pytorch/ci-image so it can be pulled with no registry login.
       - name: Login to GHCR
         if: startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -97,10 +98,12 @@ jobs:
           # Mirror into public ci-image under a builder-prefixed tag: pytorch/pytorch
           # can already push there (docker-builds), unlike a new package.
           ecr="308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${NAME}:${TAG}-${hash}"
+          # The build step already selected this remote builder (no host dockerd).
+          docker buildx use remote-buildkit
           # Server-side cross-registry copy, so the GHCR tag has the ECR digest.
           docker buildx imagetools create -t "ghcr.io/pytorch/ci-image:${NAME}-${TAG}-${hash}" "${ecr}"
 
-  # Pin-bump PRs get ciflow/docker, which runs no preview tests, so catch an unmirrored
+  # Pin-bump PRs get ciflow/docker but skip preview tests, so catch an unmirrored
   # rocm-preview pin before merge; the fix is a test-infra admin running
   # update-s3-dependencies with torch_rocm.
   rocm-preview-mirror-check:
