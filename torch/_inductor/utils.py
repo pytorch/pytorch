@@ -1077,6 +1077,7 @@ def _type_of(key: torch.dtype | None) -> str:
         # TODO: remove when support is added in triton
         # https://github.com/triton-lang/triton/issues/6054
         "float8_e8m0fnu": "u8",
+        "float8_e5m3fnu": "u8",
         "float4_e2m1fn_x2": "u8",
         "float16": "fp16",
         "bfloat16": "bf16",
@@ -2320,7 +2321,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -3185,11 +3186,9 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
-    """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not config.triton.enable_xpu_mm_templates:
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+    """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
+    if not config.triton.enable_xpu_mm_templates:
         return False
     if layout.device.type != "xpu" or layout.dtype not in (
         torch.bfloat16,
@@ -3199,9 +3198,46 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    arch = get_xpu_arch(layout.device)
+    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this BF16/FP16 mm.
+    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
+    BMG only, where the configs were tuned); other devices keep the default templates."""
+    if not matrices or not _use_xpu_descriptor_template_for_layout(layout):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
+
+
+def xpu_descriptor_store_compatible(layout: Layout) -> bool:
+    """Whether the XPU mm templates can write this 2D output through a tensor
+    descriptor (unit inner stride, 16-byte aligned row stride and offset).
+
+    Operand admission does not imply this: with a column-major mat2 nothing
+    constrains N, so the output row pitch can be unaligned.
+    """
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    strides = layout.stride
+    if len(strides) != 2 or sizevars.replace_backed_symbols_with_hints(strides[1]) != 1:
+        return False
+    itemsize = layout.dtype.itemsize
+    conditions = [sympy.Eq(strides[1], 1)]
+    for nbytes in (strides[0] * itemsize, layout.offset * itemsize):
+        if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+            return False
+        conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_tma_template(
@@ -3804,6 +3840,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3852,6 +3889,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
@@ -5002,6 +5042,42 @@ def run_and_get_cpp_code(
     return result, s
 
 
+def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
+    """Symbols of input dims under a strict user min/max (``mark_dynamic(min=, max=)``).
+
+    The shape env doesn't record which ranges came from the user (a min-only
+    ``min=2`` range equals the default), so read the constraints Dynamo kept in
+    the tracing context; produce_guards raises if a guard narrows them.
+    warn_only constraints (``maybe_mark_dynamic``) only log, so they're skipped.
+    """
+    from torch._dynamo.source import TensorProperty, TensorPropertySource
+    from torch._guards import TracingContext
+    from torch.fx.experimental.symbolic_shapes import (
+        StatefulSymbolicContext,
+        StrictMinMaxConstraint,
+    )
+
+    syms: OrderedSet[sympy.Symbol] = OrderedSet()
+    tracing_context = TracingContext.try_get()
+    if tracing_context is None:
+        return syms
+    for ctx in tracing_context.tensor_to_context.values():
+        if not isinstance(ctx, StatefulSymbolicContext):
+            continue
+        for idx, constraint in enumerate(ctx.constraint_sizes or ()):
+            if (
+                not isinstance(constraint, StrictMinMaxConstraint)
+                or constraint.warn_only
+            ):
+                continue
+            name = TensorPropertySource(
+                ctx.tensor_source, TensorProperty.SIZE, idx
+            ).name
+            if (sym := shape_env.source_to_var.get(name)) is not None:
+                syms.update(shape_env.replace(sym).free_symbols)
+    return syms
+
+
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
     fake_mode = detect_fake_mode(inputs)
 
@@ -5226,6 +5302,7 @@ _triton_type_mapping = {
     # TODO: remove when support is added in triton
     # https://github.com/triton-lang/triton/issues/6054
     "tl.float8_e8m0fnu": "tl.uint8",
+    "tl.float8_e5m3fnu": "tl.uint8",
     "tl.float4_e2m1fn_x2": "tl.uint8",
 }
 _torch_triton_mapping = {v: k for k, v in _triton_type_mapping.items()}

@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import functools
 import re
@@ -56,7 +57,6 @@ from torch.profiler import kineto_available
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     MI300_ARCH,
     parametrize,
     skipIfRocmArch,
@@ -1077,6 +1077,16 @@ class TestBenchmarkChoiceFailures(TestCase):
                 failure = self._pool_failure(job)
                 self.assertIs(type(failure.__cause__), RuntimeError)
                 timings, bad, good = self._benchmark(failure)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    @requires_triton()
+    def test_triton_compilation_error_drops_choice(self):
+        from triton.compiler.errors import CompilationError
+
+        error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
+        for exc in (error, self._pool_failure(functools.partial(_raise, error))):
+            with self.subTest(type(exc).__name__):
+                timings, bad, good = self._benchmark(exc)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):
@@ -2411,5 +2421,5 @@ instantiate_parametrized_tests(TestSmallBmmTemplate)
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and is_big_gpu():
+    if HAS_GPU and is_big_gpu():
         run_tests()

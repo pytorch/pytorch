@@ -1129,7 +1129,33 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  return grad * (self - result).exp().conj();
+  // The gradient is grad * softmax(self). exp(self - result) is softmax(self)
+  // only if result is exact; rounding result scales every entry of a slice by
+  // the same factor, which is far from 1 when |result| is large. A slice whose
+  // result is not finite gets 0 if every input is finite (the forward
+  // overflowed) and NaN otherwise.
+  //
+  // softmax is fused over the last dim. Its backward has no legacy vmap
+  // batching rule, so when this gradient will itself be differentiated,
+  // normalize exp(self - result) by its sum instead. On CPU the softmax kernel
+  // is slower than that formula for rows narrower than about 64 elements in
+  // float32 and 128 in other dtypes.
+  const int64_t min_cpu_softmax_width =
+      self.scalar_type() == at::kFloat ? 64 : 128;
+  if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
+      at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
+      !self.is_complex() && !at::isTensorSubclassLike(self) &&
+      (!self.is_cpu() || self.sym_size(-1) >= min_cpu_softmax_width)) {
+    return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
+        (grad * result.isfinite());
+  }
+  // The sum is 0 when the forward overflowed or every exponential underflowed,
+  // and adding 1 keeps those gradients 0. It is NaN for the other non-finite
+  // results. The sum can be well below 1, so normalize before multiplying by
+  // grad, or grad / sums can overflow in float16.
+  auto exps = (self - result).exp();
+  auto sums = exps.sum(dim, /*keepdim=*/true);
+  return grad * (exps / (sums + (sums == 0))).conj();
 }
 
 Tensor logcumsumexp_backward(
@@ -1707,7 +1733,8 @@ Tensor mm_mat1_backward(
   if (grad.layout() == c10::kStrided && mat2.layout() == c10::kStrided &&
       mat1_layout == c10::kStrided) {
     // if input was column-major, return grad as column-order for efficiency
-    if (mat1_strides[0] == 1 && mat1_strides[1] == mat1_sizes[0]) {
+    if (TORCH_GUARD_OR_FALSE(mat1_strides[0].sym_eq(1)) &&
+        TORCH_GUARD_OR_FALSE(mat1_strides[1].sym_eq(mat1_sizes[0]))) {
       return maybe_multiply(mat2.conj().mm(grad.t()).t(), alpha.conj());
     }
   }
@@ -1726,7 +1753,8 @@ Tensor mm_mat2_backward(
   if (grad.layout() == c10::kStrided && mat1.layout() == c10::kStrided &&
       mat2_layout == c10::kStrided) {
     // if input was column-major, return grad as column-order for efficiency
-    if (mat2_strides[0] == 1 && mat2_strides[1] == mat2_sizes[0]) {
+    if (TORCH_GUARD_OR_FALSE(mat2_strides[0].sym_eq(1)) &&
+        TORCH_GUARD_OR_FALSE(mat2_strides[1].sym_eq(mat2_sizes[0]))) {
       return maybe_multiply(grad.t().mm(mat1.conj()).t(), alpha.conj());
     }
   }
@@ -1752,8 +1780,9 @@ Tensor _grouped_mm_mat1_backward(
     offs = std::nullopt;
   }
   auto mat1_dim = mat1_sizes.size();
-  if (mat1_strides[mat1_dim - 2] == 1 &&
-      mat1_strides[mat1_dim - 1] == mat1_sizes[mat1_dim - 2]) {
+  if (TORCH_GUARD_OR_FALSE(mat1_strides[mat1_dim - 2].sym_eq(1)) &&
+      TORCH_GUARD_OR_FALSE(
+          mat1_strides[mat1_dim - 1].sym_eq(mat1_sizes[mat1_dim - 2]))) {
     auto grad_inp =
         (at::_grouped_mm(mat2, grad.transpose(-2, -1), offs)).transpose(-2, -1);
     return maybe_multiply(grad_inp, alpha.conj());
@@ -1780,8 +1809,9 @@ Tensor _grouped_mm_mat2_backward(
   if (offs.has_value() && !offs->defined()) {
     offs = std::nullopt;
   }
-  if (mat2_strides[mat2_dim - 2] == 1 &&
-      mat2_strides[mat2_dim - 1] == mat2_sizes[mat2_dim - 2]) {
+  if (TORCH_GUARD_OR_FALSE(mat2_strides[mat2_dim - 2].sym_eq(1)) &&
+      TORCH_GUARD_OR_FALSE(
+          mat2_strides[mat2_dim - 1].sym_eq(mat2_sizes[mat2_dim - 2]))) {
     auto grad_inp =
         at::_grouped_mm(grad.transpose(-2, -1), mat1, offs).transpose(-2, -1);
     return maybe_multiply(grad_inp, alpha.conj());
@@ -7565,7 +7595,11 @@ Tensor logsumexp_jvp(
     }
   }();
 
-  auto sumexp_p = self_p_exp.sum(dim, keepdim);
+  // Use opmath for the reductions to avoid reduced-precision overflow
+  // (#208440).
+  const auto dtype = self_p.scalar_type();
+  const auto opmath_dtype = at::toOpMathType(dtype);
+  auto sumexp_p = self_p_exp.sum(dim, keepdim, /*dtype=*/opmath_dtype);
 
   // NB: it's OK for logsumexp_jvp to be reused for formulas like
   // softmax/log_softmax
@@ -7573,14 +7607,13 @@ Tensor logsumexp_jvp(
   //     never zerotensors
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
   if (areAnyTensorSubclassLike({self_p, self_t})) {
-    auto result = (self_p_exp * self_t).sum(dim, keepdim);
-    result /= sumexp_p;
-    return result;
+    self_p_exp = self_p_exp * self_t;
   } else {
     self_p_exp *= self_t;
-    auto sumexp_t = self_p_exp.sum(dim, keepdim);
-    return sumexp_t /= sumexp_p;
   }
+  auto result = self_p_exp.sum(dim, keepdim, /*dtype=*/opmath_dtype);
+  result /= sumexp_p;
+  return opmath_dtype != dtype ? result.to(dtype) : result;
 }
 
 Tensor safe_logsumexp_jvp(
