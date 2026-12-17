@@ -1057,6 +1057,149 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertEqual(mm_out_4["output_shape"], [10, 30])
             self.assertEqual(mm_out_4["output_dtype"], "torch.float32")
 
+    def _aoti_compile_and_load(self, model, inputs, temp_dir):
+        ep = torch.export.export(model, inputs, strict=False)
+        pt2_file = os.path.join(temp_dir, "model.pt2")
+        torch._inductor.aoti_compile_and_package(ep, package_path=pt2_file)
+        with zipfile.ZipFile(pt2_file) as zip_ref:
+            names = [
+                n for n in zip_ref.namelist() if n.endswith("/kernel_information.json")
+            ]
+            self.assertEqual(len(names), 1, "expected one kernel_information.json")
+            kernel_info = json.loads(zip_ref.read(names[0]))
+            (cpp,) = [n for n in zip_ref.namelist() if n.endswith(".wrapper.cpp")]
+            wrapper_src = zip_ref.read(cpp).decode()
+        return torch._inductor.aoti_load_package(pt2_file), kernel_info, wrapper_src
+
+    def _call_site_records(self, prof):
+        records = sorted(
+            (e for e in prof.events() if e.name.startswith("inductor_provenance:")),
+            key=lambda e: e.time_range.start,
+        )
+        (wrapper,) = [e for e in prof.events() if e.name == "inductor_wrapper_call"]
+        # Each record ends before the next starts, and the last inside the wrapper call.
+        next_starts = [e.time_range.start for e in records[1:]]
+        for e, bound in zip(records, next_starts + [wrapper.time_range.end]):
+            self.assertLessEqual(e.time_range.end, bound, e.name)
+        return records
+
+    @requires_cuda_and_triton
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    @config.patch(
+        {
+            "trace.provenance_tracking_level": 1,
+            "trace.provenance_profiler_markers": True,
+            "profiler_mark_wrapper_call": True,
+            "force_disable_caches": True,
+        }
+    )
+    def test_provenance_profiler_markers_aoti_links_launches_to_call_sites(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc = torch.nn.Linear(32, 32)
+
+            def forward(self, x, y):
+                # Identical pointwise source: one kernel name, two call sites.
+                return self.fc(x.sin()), y.sin()
+
+        inputs = (torch.randn(8, 32, device="cuda"), torch.randn(8, 32, device="cuda"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner, kernel_info, _ = self._aoti_compile_and_load(
+                Model().cuda(), inputs, temp_dir
+            )
+            runner(*inputs)
+            torch.cuda.synchronize()
+            with torch.profiler.profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+            ) as prof:
+                runner(*inputs)
+                torch.cuda.synchronize()
+            trace_path = os.path.join(temp_dir, "trace.json")
+            prof.export_chrome_trace(trace_path)
+            with open(trace_path) as f:
+                events = json.load(f)["traceEvents"]
+
+        self._call_site_records(prof)
+        prefix = "inductor_provenance:"
+        records = [
+            e
+            for e in events
+            if e.get("cat") == "cpu_op" and e["name"].startswith(prefix)
+        ]
+        key_by_id = {
+            e["args"]["External id"]: e["name"].removeprefix(prefix) for e in records
+        }
+        launch_keys = set()
+        for launch in (e for e in events if e.get("cat") == "kernel"):
+            key = key_by_id.get(launch["args"].get("External id"))
+            self.assertIn(key, kernel_info, launch["name"])
+            kernel = key.rpartition(":")[0]
+            if launch["name"].startswith("triton_"):
+                self.assertEqual(kernel, launch["name"].removesuffix(".kd"))
+            else:
+                self.assertTrue(kernel.startswith("aoti_torch_"), key)
+            launch_keys.add(key)
+        # Both call sites of the deduplicated sin kernel, plus the GEMM's.
+        self.assertEqual(launch_keys, set(kernel_info))
+        triton_kernels = [k.rpartition(":")[0] for k in kernel_info if "triton_" in k]
+        self.assertEqual(len(triton_kernels), 2)
+        self.assertEqual(len(set(triton_kernels)), 1)
+
+    @config.patch(
+        {
+            "trace.provenance_tracking_level": 1,
+            "trace.provenance_profiler_markers": True,
+            "profiler_mark_wrapper_call": True,
+            "force_disable_caches": True,
+        }
+    )
+    @parametrize("wrapper", ["default", "array_ref", "minimal_array_ref"])
+    def test_provenance_profiler_markers_aoti_cpu(self, wrapper):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("scale", torch.randn(8, 16))
+
+            def forward(self, x, y):
+                # Two kernels and an extern mm, so one record replaces another.
+                # Returning a constant clones it after the last call site.
+                return torch.mm(x.sin(), y.t()).relu(), (y * 2).cos(), self.scale
+
+        model = Model()
+        inputs = (torch.randn(8, 16), torch.randn(8, 16))
+        patches = {
+            "aot_inductor.allow_stack_allocation": wrapper != "default",
+            "aot_inductor.use_minimal_arrayref_interface": wrapper
+            == "minimal_array_ref",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with config.patch(patches):
+                runner, kernel_info, wrapper_src = self._aoti_compile_and_load(
+                    model, inputs, temp_dir
+                )
+            self.assertEqual(runner(*inputs), model(*inputs))
+            with torch.profiler.profile(activities=[ProfilerActivity.CPU]) as prof:
+                runner(*inputs)
+        self.assertEqual("get_data_ptr_wrapper(" in wrapper_src, wrapper != "default")
+        # One handle per entry point, declared right after the wrapper record.
+        decl = "RAIIAtenRecordFunctionHandle call_site_record_;"
+        num_entry_points = 2 if wrapper == "minimal_array_ref" else 1
+        check = FileCheck()
+        for _ in range(num_entry_points):
+            check = check.check("record_inductor_wrapper_call_(").check_next(decl)
+        check.run(wrapper_src)
+        FileCheck().check_count(decl, num_entry_points, exactly=True).run(wrapper_src)
+        self.assertTrue(any(k.startswith("aoti_torch_cpu_") for k in kernel_info))
+        self.assertGreater(sum(k.startswith("cpp_") for k in kernel_info), 1)
+        records = self._call_site_records(prof)
+        self.assertEqual(
+            {e.name.removeprefix("inductor_provenance:") for e in records},
+            set(kernel_info),
+        )
+        (clone,) = [e for e in prof.events() if e.name == "aten::clone"]
+        self.assertLessEqual(records[-1].time_range.end, clone.time_range.start)
+
     @torch._inductor.config.patch("trace.provenance_tracking_level", 0)
     def test_no_kernel_information_without_provenance_tracking(self):
         """Test that kernel_information.json is not generated without provenance tracking."""
@@ -1370,6 +1513,9 @@ class TestProvenanceTracingStackTraces(TestCase):
             )
             self.assertNotIn("output_shape", non_tensor_output_metadata)
             self.assertNotIn("output_dtype", non_tensor_output_metadata)
+
+
+instantiate_parametrized_tests(TestProvenanceTracingStackTraces)
 
 
 class ProvenanceTracingKernelContextTemplate:

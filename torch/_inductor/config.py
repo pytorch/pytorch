@@ -3790,9 +3790,10 @@ class trace:
         os.environ.get("TORCH_COMPILE_DEBUG_EXTEND", "0") == "1"
     )
 
-    # Emit a zero-length profiler event "inductor_provenance:<kernel>:<debug_handle>"
-    # before each Python wrapper kernel launch that has a provenance debug handle,
-    # so kernels in any profiler trace can be joined to the provenance artifacts.
+    # Emit a profiler event "inductor_provenance:<kernel>:<debug_handle>" at each
+    # kernel launch with a provenance debug handle (needs provenance tracking), so
+    # profiler traces can be joined to the provenance artifacts. AOTInductor records
+    # cost a RecordFunction per call site even with no profiler attached.
     provenance_profiler_markers = (
         os.environ.get("TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS", "0") == "1"
     )
