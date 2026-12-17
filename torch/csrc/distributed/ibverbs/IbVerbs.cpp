@@ -1215,7 +1215,29 @@ void QueuePair::postRecv(
   }
 }
 
-void QueuePair::takeDataPath(const DataPathInit& init) {
+QueuePair::DataPathGuard::~DataPathGuard() {
+  release();
+}
+
+QueuePair::DataPathGuard::DataPathGuard(DataPathGuard&& other) noexcept
+    : qp_(std::exchange(other.qp_, {})) {}
+
+QueuePair::DataPathGuard& QueuePair::DataPathGuard::operator=(
+    DataPathGuard&& other) noexcept {
+  if (this != &other) {
+    release();
+    qp_ = std::exchange(other.qp_, {});
+  }
+  return *this;
+}
+
+void QueuePair::DataPathGuard::release() {
+  if (auto qp = std::exchange(qp_, {})) {
+    qp->releaseDataPath();
+  }
+}
+
+QueuePair::DataPathGuard QueuePair::takeDataPath(const DataPathInit& init) {
   std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
   std::unique_lock<std::mutex> sendLock(sendCq_->mutex_, std::defer_lock);
   std::unique_lock<std::mutex> recvLock(recvCq_->mutex_, std::defer_lock);
@@ -1247,11 +1269,15 @@ void QueuePair::takeDataPath(const DataPathInit& init) {
   held_ = true;
   sendCq_->external_ = true;
   recvCq_->external_ = true;
+  return DataPathGuard(
+      c10::intrusive_ptr<QueuePair>::unsafe_reclaim_from_nonowning(this));
 }
 
 void QueuePair::releaseDataPath() {
   std::lock_guard<std::mutex> lock(mutex_);
-  held_ = false;
+  if (held_) {
+    held_ = false;
+  }
 }
 
 } // namespace torch::distributed::ibverbs

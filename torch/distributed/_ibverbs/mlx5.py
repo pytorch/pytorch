@@ -5,14 +5,16 @@ and polls completion queue entries (CQEs).
 
 :func:`export_queue` gives the queues of a queue pair to such code and returns
 an :class:`ExportedQueue` with their host addresses (libmlx5 allocates them in
-host memory). From then on the host cannot post to the queue pair or poll its
-completion queues, no other queue pair can use those completion queues, and
-the queue pair cannot close until the exported queue closes. A queue pair can
-be exported once. It cannot be exported after the host posted work requests
-that complete on its completion queues, or while another queue pair uses one
-of them. The state changes of the queue pair (``to_init``, ``to_rtr``,
-``to_rts``) do not touch the queues, so they can come before or after
-:func:`export_queue`.
+host memory). From then on the host permanently cannot post to the queue pair
+or poll its completion queues and no other queue pair can use those completion
+queues (even after the export closes). The queue pair cannot close until the
+:class:`ExportedQueue` is closed or garbage-collected; keep the returned handle
+alive until every external user (e.g. GPU kernel) has finished referencing its
+exported addresses. A queue pair can be exported once. It cannot be exported
+after the host posted work requests that complete on its completion queues, or
+while another queue pair uses one of them. The state changes of the queue pair
+(``to_init``, ``to_rtr``, ``to_rts``) do not touch the queues, so they can come
+before or after :func:`export_queue`.
 
 The fields of :class:`ExportedQueue`:
 
@@ -24,7 +26,9 @@ The fields of :class:`ExportedQueue`:
   of the context can share, so register that page once. A ``bf_size`` of 0
   means a plain doorbell. Otherwise the register is a BlueFlame buffer of
   ``bf_size`` bytes, and libmlx5 alternates between two such buffers. An
-  8-byte doorbell write works for both.
+  8-byte doorbell write works for both; if host queue pairs on the same context
+  may share this register, set ``MLX5_SHUT_UP_BF=1`` so host 64-byte BlueFlame
+  writes do not collide with external 8-byte doorbell writes.
 - ``send_cq``, ``recv_cq``: the CQ rings (``buf``) of ``cqe_cnt`` entries of
   ``cqe_size`` bytes. They are the same CQ if the queue pair has one CQ.
 """
