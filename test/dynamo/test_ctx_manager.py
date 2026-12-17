@@ -103,6 +103,33 @@ def _graph_break(x):
 
 
 class CtxManagerTests(torch._dynamo.test_case.TestCase):
+    def test_enable_grad_module_decorator(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 8)
+
+            def forward(self, x):
+                return torch.enable_grad()(self.linear)(x)
+
+        model = Model()
+        x = torch.randn(1, 8, requires_grad=True)
+        with torch.no_grad():
+            expected = model(x)
+            actual = torch.compile(model, backend="eager")(x)
+            self.assertFalse(torch.is_grad_enabled())
+        self.assertEqual(actual, expected)
+        inputs = (x, *model.parameters())
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+        )
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Grad mode decorator applied to an nn.Module"
+        ):
+            torch.compile(model, backend="eager", fullgraph=True)(x)
+
     def test_no_grad(self):
         def fn1(a, b):
             x = a + 1

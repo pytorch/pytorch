@@ -3420,6 +3420,17 @@
       ]
     }
   ],
+  "GB6100": [
+    {
+      "Gb_type": "Grad mode decorator applied to an nn.Module instance",
+      "Context": "Decorator: {self}, target: {args[0]}",
+      "Explanation": "Dynamo expects a function or method as the decorator target, but received an nn.Module instance. This works in eager mode, including gradient computation with torch.enable_grad(), but requires a graph break, which fullgraph=True disallows.",
+      "Hints": [
+        "Use a with block around the module call, for example ",
+        "with torch.enable_grad(): out = module(x)."
+      ]
+    }
+  ],
   "GB0182": [
     {
       "Gb_type": "failed to broadcast when attempting Tensor comparison op",
