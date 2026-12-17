@@ -23,6 +23,8 @@ TMA_THREADS = 128
 TMA_SMEM_ALIGNMENT = 1024
 RNG_BLOCK = 256
 ITERATION_DIMS = 32
+# Threads per block and vectors per thread, by input dtype.
+COPY_CONVERSION_LAUNCH = {"bfloat16": (128, 2), "float32": (128, 4)}
 TRANSPOSE_VECTOR_MIN_BYTES = {1: 256 * 1024, 2: 256 * 1024, 4: 4 * 1024 * 1024}
 TRANSPOSE_TMA_MIN_ELEMS = {1: 4 * 1024 * 1024, 2: 4 * 1024 * 1024, 4: 32 * 1024 * 1024}
 
@@ -120,6 +122,8 @@ def pointwise_presets(
         if name == "sin" and dtype == "float16":
             return ((0, 1, 128), (4 * 1024**2, 2, 128))
         if storage_bits < 32 and nin == 1:
+            if dtype == "bfloat16" and name in ("neg", "add", "mul"):
+                return ((0, 1, 64), (_M, 1, 128), (POINTWISE_DENSE_MIN, 4, 128))
             return ((0, 1, 64), (POINTWISE_DENSE_MIN, 4, 128))
         return ((0, 1, 128), (POINTWISE_DENSE_MIN, 2, 128))
     return ((0, 1, 128), (384 * 1024, 2, 128), (768 * 1024, 4, 128))
