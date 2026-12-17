@@ -107,7 +107,7 @@ from .triton_utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
-    from types import BuiltinFunctionType, FunctionType
+    from types import BuiltinFunctionType, CodeType, FunctionType
 
     import triton
 
@@ -692,6 +692,15 @@ class TritonKernelSource:
     symbol_map: dict[str, str]
 
 
+@functools.lru_cache(maxsize=256)
+def _triton_global_load_names(code: CodeType) -> frozenset[str]:
+    return frozenset(
+        instruction.argval
+        for instruction in dis.get_instructions(code)
+        if instruction.opname == "LOAD_GLOBAL"
+    )
+
+
 def user_defined_triton_kernel_transitive_closure(
     kernel, epilogue_fusion: tuple[ir.ComputedBuffer, str] | None = None
 ) -> list[TritonKernelSource]:
@@ -759,11 +768,7 @@ def user_defined_triton_kernel_transitive_closure(
         # without prepended module name) loaded in the kernel code, which
         # are matched with the co_names and __globals__ below to codegen
         # the respective imports necessary for the kernel compilation
-        unqualified_loads = OrderedSet(
-            inst.argval
-            for inst in dis.Bytecode(cur_kernel.fn)
-            if inst.opname == "LOAD_GLOBAL"
-        )
+        unqualified_loads = _triton_global_load_names(cur_kernel.fn.__code__)
         global_annotations = cur_kernel.fn.__globals__.get("__annotations__", {})
         for symbol_name in cur_kernel.fn.__code__.co_names:
             if symbol_name in symbols_included:
