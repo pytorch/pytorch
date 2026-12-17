@@ -11841,6 +11841,38 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             inputs = (torch.ones(batch * 1496, 2, device=self.device),)
             self.assertEqual(optimized(*inputs), model(*inputs))
 
+    def test_dynamic_reshape_guard_with_zero_factor(self):
+        # https://github.com/pytorch/pytorch/issues/209364
+        # The second flatten's guard multiplies a factor that is zero at the
+        # sample input. The guard solver used to divide by it and narrow an
+        # unrelated symbol's range to exclude its own sample value.
+        class Model(torch.nn.Module):
+            def forward(self, x, w, w2):
+                y = torch.nn.functional.conv3d(x, w, stride=2, padding=1)
+                y = torch.nn.functional.conv_transpose3d(y, w2, padding=1)
+                y = torch.flatten(y, 3, 4)
+                return torch.flatten(y.transpose(1, 2), 2, 3)
+
+        model = Model()
+        example_inputs = (
+            torch.randn(3, 2, 3, 4, 3, device=self.device),
+            torch.randn(1, 2, 2, 3, 3, device=self.device),
+            torch.randn(1, 2, 2, 2, 2, device=self.device),
+        )
+        dynamic_shapes = {"x": [Dim.AUTO] * 5, "w": [Dim.AUTO] * 5, "w2": None}
+        # Export directly: AOTIRunnerUtil exports with
+        # prefer_deferred_runtime_asserts_over_guards=True, which skips the guard.
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = AOTIRunnerUtil.load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
     def test_boolean_indexing(self):
         class Model(torch.nn.Module):
             def forward(self, x, y, z, x1, z1):
