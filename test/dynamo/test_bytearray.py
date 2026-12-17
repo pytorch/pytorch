@@ -2286,6 +2286,50 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(bytearray(b"abc")), (99, 98, 97))
 
 
+class WithBytes:
+    def __bytes__(self):
+        return b"hi"
+
+
+class IndexableWithBytes(Indexable):
+    def __bytes__(self):
+        return b"z"
+
+
+class BytesReturnsStr:
+    def __bytes__(self):
+        return "hi"  # noqa: PLE0308
+
+
+class BytesIsNone:
+    __bytes__ = None
+
+
+@torch._dynamo.config.patch(enable_trace_unittest=True)
+class BytesConstructorTest(torch._dynamo.test_case.TestCase):
+    """bytes() shares the size-or-iterable logic of bytearray() and adds __bytes__."""
+
+    @make_dynamo_test
+    def test_from_index_object(self):
+        self.assertEqual(bytes(Indexable(3)), bytes(3))
+        self.assertEqual(bytes(IterableIndexable(2)), bytes(2))
+        self.assertEqual(bytes(TypeErrorIndexable()), bytes([5]))
+        self.assertEqual(bytes([Indexable(1), 2]), bytes([1, 2]))
+        self.assertEqual(bytes((Indexable(1), 2)), bytes([1, 2]))
+        self.assertRaises(ValueError, bytes, Indexable(-1))
+        self.assertRaises(ValueError, bytes, [Indexable(256)])
+        self.assertRaises(OverflowError, bytes, Indexable(2**70))
+
+    @make_dynamo_test
+    def test_dunder_bytes(self):
+        self.assertEqual(bytes(WithBytes()), b"hi")
+        self.assertEqual(bytes(IndexableWithBytes(3)), b"z")
+        with self.assertRaisesRegex(TypeError, "__bytes__ returned non-bytes"):
+            bytes(BytesReturnsStr())
+        with self.assertRaisesRegex(TypeError, "'NoneType' object is not callable"):
+            bytes(BytesIsNone())
+
+
 instantiate_parametrized_tests(ByteArrayTest)
 
 
