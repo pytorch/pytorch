@@ -264,8 +264,15 @@ def guard_to_detect_forward_partial_value(
     elif type(value) is types.FunctionType:
         install_guard(value_source.make_guard(GuardBuilder.CLOSURE_MATCH))
     elif is_safe_constant(value):
+        # VariableBuilder also guards a bound int with EQUALS_MATCH on this
+        # source; use the same builder so the hinted guard wins the sort_key tie.
+        guard_fn = (
+            GuardBuilder.EQUALS_MATCH
+            if type(value) is int
+            else GuardBuilder.CONSTANT_MATCH
+        )
         install_guard(
-            value_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+            value_source.make_guard(guard_fn),
             recompile_hint=(
                 "This module's forward was replaced with a functools.partial "
                 f"that binds the constant {value!r} at {value_source.name}. "

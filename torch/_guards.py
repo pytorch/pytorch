@@ -302,27 +302,24 @@ class Guard:
             self._hash = hash((self.name, self.source, id(self.create_fn)))
         return self._hash
 
-    def sort_key(self) -> tuple[bool, int, int, str, bool, bool, int]:
+    def sort_key(self) -> tuple[bool, int, int, str, int, bool]:
         # Put the duplicate input guards at the end. The duplicate guards have
         # two sources while guard.name only considers one source.
 
-        GuardBuilder = torch._dynamo.guards.GuardBuilder
         is_duplicate_input = (
             isinstance(self.create_fn, functools.partial)
-            and self.create_fn.func is GuardBuilder.DUPLICATE_INPUT
+            and self.create_fn.func is torch._dynamo.guards.GuardBuilder.DUPLICATE_INPUT
         )
         return (
             is_duplicate_input,
             self.source.value if self.source else -1,
             len(self.name),
             self.name,
-            # A failing TYPE_MATCH is the clearest reason, so it stays first.
-            self.inner_create_fn() is not GuardBuilder.TYPE_MATCH,
-            # The guard manager keeps the first leaf of a type on a source
-            # (SKIP_IF_GUARD_ALREADY_PRESENT), so a hinted guard sorts before
-            # an unhinted duplicate and its specific message survives.
-            self.recompile_hint is None,
             self.inner_create_fn().__code__.co_firstlineno,
+            # The guard manager keeps only the first leaf of a type on a source
+            # (SKIP_IF_GUARD_ALREADY_PRESENT), so among duplicates from the same
+            # builder, the hinted guard sorts first and its message survives.
+            self.recompile_hint is None,
         )
 
     def __lt__(self, other: Guard) -> bool:
