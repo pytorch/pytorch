@@ -1,4 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/ceil_div.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/BatchLinearAlgebra.h>
 #include <ATen/native/mps/OperationUtils.h>
@@ -12,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <limits>
 
 namespace at::native {
 namespace mps {
@@ -35,20 +37,12 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
   const auto dtype = eigenvectors.scalar_type();
   const int64_t n = eigenvectors.size(-1);
   const int64_t batch = c10::multiply_integers(eigenvectors.sizes().slice(0, eigenvectors.dim() - 2));
-  const int64_t elem_size = eigenvectors.element_size();
-  const int64_t staging_bytes = n * n * elem_size;
+  const int64_t staging_bytes = ceil_div<int64_t>(n * n * eigenvectors.element_size(), 16) * 16;
   const int64_t tg_limit = static_cast<int64_t>([MPSDevice::getInstance()->device() maxThreadgroupMemoryLength]);
-  const bool fits = (2 * staging_bytes) <= tg_limit;
   const bool unsupported_dtype = (dtype != kFloat && dtype != kComplexFloat);
 
-  if (unsupported_dtype || !fits) {
-    if (!fits) {
-      TORCH_WARN_ONCE("linalg.eigh: matrix too large to stage in MPS threadgroup memory (",
-                      2 * staging_bytes,
-                      " > ",
-                      tg_limit,
-                      " bytes); falling back to CPU.");
-    }
+  TORCH_CHECK(!unsupported_dtype, "unsupported dtype");
+  if (unsupported_dtype) {
     auto [L_cpu, V_cpu] = at::_linalg_eigh(eigenvectors.to(at::kCPU), upper ? "U" : "L", compute_eigenvectors);
     const_cast<Tensor&>(eigenvalues).copy_(L_cpu);
     if (compute_eigenvectors) {
@@ -58,12 +52,37 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
     return;
   }
 
+  TORCH_CHECK(
+      n * n <= std::numeric_limits<uint32_t>::max(), "linalg.eigh: matrix of size ", n, " is too large for MPS");
+  const auto options = eigenvectors.options();
+  const auto type_str = scalarToMetalTypeString(eigenvectors);
+  const int64_t q_tg_bytes = compute_eigenvectors ? staging_bytes : 16;
+  // The workspaces go in threadgroup memory if they fit next to the kernel's
+  // static threadgroup arrays, and in device memory otherwise
+  auto staged_pso = lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_staged_{}", type_str));
+  const int64_t static_tg_bytes = static_cast<int64_t>(staged_pso.staticThreadgroupMemoryLength);
+  const bool stage = n <= kEighMaxStagedN && staging_bytes + q_tg_bytes + static_tg_bytes <= tg_limit;
+  auto pso = stage ? staged_pso : lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_device_{}", type_str));
+
   Tensor V = eigenvectors.reshape({batch, n, n});
+  // Unused workspaces bind V rather than allocating a placeholder
+  Tensor A_work = V, Q_work = V, S_work = V, F_work = V, U_work = V;
+  if (!stage) {
+    const int64_t n_pairs = (n + 1) / 2;
+    A_work = at::empty({batch, n, n}, options);
+    if (compute_eigenvectors) {
+      Q_work = at::empty({batch, n, n}, options);
+    }
+    S_work = at::empty({batch, n_pairs}, options);
+    F_work = at::empty({batch, n_pairs + n}, options.dtype(kFloat));
+    U_work = at::empty({batch, 2 * n_pairs + n}, options.dtype(kInt));
+  }
+
   const bool W_direct = eigenvalues.is_contiguous() && eigenvalues.scalar_type() == c10::toRealValueType(dtype);
   const bool info_direct = infos.is_contiguous() && infos.scalar_type() == kInt;
-  Tensor W = W_direct ? eigenvalues.reshape({batch, n})
-                      : at::empty({batch, n}, eigenvectors.options().dtype(c10::toRealValueType(dtype)));
-  Tensor info_b = info_direct ? infos.reshape({batch}) : at::empty({batch}, eigenvectors.options().dtype(kInt));
+  Tensor W =
+      W_direct ? eigenvalues.reshape({batch, n}) : at::empty({batch, n}, options.dtype(c10::toRealValueType(dtype)));
+  Tensor info_b = info_direct ? infos.reshape({batch}) : at::empty({batch}, options.dtype(kInt));
 
   EighParams params{static_cast<uint32_t>(n),
                     /*max_sweeps=*/80u,
@@ -75,16 +94,15 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
-      auto pso = lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_{}", scalarToMetalTypeString(eigenvectors)));
       getMPSProfiler().beginProfileKernel(pso, "eigh_jacobi", {eigenvectors}, stream);
       [enc setComputePipelineState:pso];
-      // V binds to both A (in) and Q (out): safe since all reads stage into
-      // threadgroup memory before any device writeback.
-      mtl_setArgs(enc, V, W, V, info_b, params);
-      [enc setThreadgroupMemoryLength:n * n * elem_size atIndex:0];
-      [enc setThreadgroupMemoryLength:(compute_eigenvectors ? n * n * elem_size : elem_size) atIndex:1];
+      // V binds to both A (in) and Q (out): safe since all reads copy into the
+      // workspace before any writeback.
+      mtl_setArgs(enc, V, W, V, info_b, A_work, Q_work, S_work, F_work, U_work, params);
+      [enc setThreadgroupMemoryLength:(stage ? staging_bytes : 16) atIndex:0];
+      [enc setThreadgroupMemoryLength:(stage ? q_tg_bytes : 16) atIndex:1];
       const NSUInteger simd = 32;
-      const NSUInteger kMaxSimdGroups = 16;
+      const NSUInteger kMaxSimdGroups = stage ? kEighMaxSimdGroupsStaged : kEighMaxSimdGroupsDevice;
       const NSUInteger maxThreads = pso.maxTotalThreadsPerThreadgroup;
       const NSUInteger nPairs = (n + 1) / 2;
       const NSUInteger wantSG = std::min<NSUInteger>(std::max<NSUInteger>(nPairs, 1), kMaxSimdGroups);
