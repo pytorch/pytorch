@@ -971,9 +971,9 @@ class LSTM(RNNBase):
 
     .. note::
         For batched input, ``h_n.view(num_layers, num_directions, batch, H_out)[-1]``
-        gives the final layer's hidden state for each direction, regardless of ``batch_first``.
-        Use ``c_n.view(num_layers, num_directions, batch, hidden_size)[-1]`` for its cell state.
-        Here :math:`H_{out}` is ``proj_size`` if positive and ``hidden_size`` otherwise.
+        gives the final layer's hidden state for each direction, regardless of ``batch_first``,
+        and ``c_n.view(num_layers, num_directions, batch, H_cell)[-1]`` gives the final layer's
+        cell state for each direction.
 
     .. note::
         For bidirectional LSTMs, `h_n` is not equivalent to the last element of `output`; the
