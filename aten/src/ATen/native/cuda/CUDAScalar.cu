@@ -25,7 +25,16 @@ bool is_cuda_caching_allocator_tensor(const Tensor& self) {
   // SymmMem/NVSHMEM/rocSHMEM tensors are typically backed by custom
   // from_blob-style deleters, so this check filters them out and keeps
   // the direct dereference path limited to allocator-managed CUDA memory.
-  return self.storage().data_ptr().get_deleter() == cuda_allocator->raw_deleter();
+  // MemPool custom allocators (e.g. ncclMemAlloc with cuMem) share the
+  // deleter but map memory themselves, possibly without host access. HIP
+  // cannot tell us whether the host may read a VMM mapping (hipMemGetAccess
+  // rejects host locations, https://github.com/ROCm/rocm-systems/issues/17614),
+  // and treating every VMM mapping as unreadable would also send expandable
+  // segments down the slower memcpy path, so ask the native allocator instead.
+  const auto& data_ptr = self.storage().data_ptr();
+  return data_ptr.get_deleter() == cuda_allocator->raw_deleter() &&
+      c10::cuda::CUDACachingAllocator::isMappedByNativeAllocator(
+          data_ptr.get());
 }
 #endif
 
