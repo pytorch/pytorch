@@ -477,31 +477,34 @@ class TestPointwiseKernel(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     @parametrize("case", ("float64_inputs", "integer_output", "cuda_scalar_input"))
-    def test_adapter_declines_double_rounding(self, device: str, case: str) -> None:
+    def test_adapter_matches_native_narrowing(self, device: str, case: str) -> None:
         from torch._native.ops.pointwise import overrides, table
 
-        if (
-            torch.cuda.get_device_capability(device)
-            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
-        ):
-            self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == "add.Tensor")
         with torch.backends.python_native.cutedsl.disabled():
             dtype = torch.int32 if case == "integer_output" else torch.float64
-            x = torch.ones(32, device=device, dtype=dtype)
+            value = (
+                2**24 + 2**16 + 1 if case == "integer_output" else 1 + 2**-11 + 2**-40
+            )
+            x = torch.full((32,), value, device=device, dtype=dtype)
             y = torch.zeros_like(x)
             out = torch.empty_like(
                 x, dtype=torch.bfloat16 if case == "integer_output" else torch.float16
             )
             if case == "cuda_scalar_input":
-                x = x.half()
-                y = torch.zeros((), device=device, dtype=torch.float64)
+                x = torch.zeros(32, device=device, dtype=torch.float16)
+                y = torch.tensor(value, device=device, dtype=torch.float64)
                 out = None
         variant = "functional" if out is None else "out"
         kwargs = {} if out is None else {"out": out}
-        cond = overrides._make_cond(row, variant)
-        self.assertFalse(cond(x, y, **kwargs))
-        self.assertTrue(cond(x.float(), y.float(), **kwargs))
+        with torch.backends.python_native.cutedsl.disabled():
+            expected = torch.add(x, y)
+            if out is not None:
+                expected = expected.to(out.dtype)
+        if case == "cuda_scalar_input":
+            self.assertTrue(overrides._make_cond(row, variant)(x, y, **kwargs))
+        actual = overrides._make_impl(row, variant)(x, y, **kwargs)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @onlyCUDA
     @skipIfNoCuteDSL
