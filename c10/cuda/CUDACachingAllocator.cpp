@@ -5699,12 +5699,16 @@ class NativeCachingAllocator : public CUDAAllocator {
           block->pool->owner_PrivatePool->allocator());
   }
 
-  ShareableHandle shareIpcHandle(void* ptr) override {
+  ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->shareIpcHandle(block);
+  }
+
+  ShareableHandle shareIpcHandle(void* ptr) override {
+    return getShareIpcHandle(ptr);
   }
 
   void recordStream(const DataPtr& ptr, cuda::CUDAStream stream) override {
