@@ -13,10 +13,13 @@ descriptions, diffs), so nothing it returns is trusted:
   * everything else in the comment comes from facts.json, which the gate
     computed, and only its numbers, booleans and fixed enums are rendered.
 
-The comment is advisory: a reply on the release tracker issue, next to the
-request. This script never touches the release pull request, and never approves
-or merges anything. With --post it creates the reply, or updates it when the
-request is edited; without it the reply only goes to the job summary.
+The review is advisory and lives in the request comment itself: with --post this
+script edits the comment in place and adds the review after the request's `---`
+separator (adding one if missing), below any notes already there, between
+START and END markers. A later run replaces only that block, and everything
+else in the comment is kept as it is. Without --post the review only goes to
+the job summary. This script never touches the release pull request, and never
+approves or merges anything.
 """
 
 from __future__ import annotations
@@ -25,11 +28,11 @@ import argparse
 import json
 import os
 import sys
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from scripts.cherry_pick_review.gate import END, START, strip_review
 from scripts.pr_review.extract_verdict import (
     check_no_encoded_blob,
     check_value_charset,
@@ -67,11 +70,6 @@ MAX_SUMMARY = 900
 MAX_QUESTION = 300
 MAX_QUESTIONS = 3
 MAX_STRUCTURED_BYTES = 64 * 1024
-
-MARKER = "<!-- cherry-pick-review tracker={tracker} comment={comment} -->"
-# GITHUB_TOKEN posts as this account. Only its comments are updated in place, so
-# a person who copies the marker into a comment cannot have it overwritten.
-BOT_LOGIN = "github-actions[bot]"
 
 
 def validate(raw: str) -> dict[str, Any]:
@@ -127,30 +125,23 @@ def _yes_no(value: object) -> str:
     return "yes" if value is True else "no" if value is False else "unknown"
 
 
+def _files(n: int) -> str:
+    return f"{n} file" if n == 1 else f"{n} files"
+
+
 def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
-    """The advisory comment. Only enums, numbers and booleans come from facts."""
+    """The review block. Only enums, numbers and booleans come from facts."""
     tracker = facts["tracker"]
-    request_id = int(facts["request"]["comment_id"])
-    release_prs = ", ".join(
-        f"#{int(pr['number'])}" for pr in facts.get("release_prs", [])
-    )
     lines = [
-        MARKER.format(
-            tracker=int(tracker["number"]), comment=int(facts["request"]["comment_id"])
-        ),
-        "## Automated cherry-pick review (advisory)",
-        "",
-        f"Review of [this request](#issuecomment-{request_id}) "
-        f"(release PR {release_prs}).",
-        "",
-        f"**{VERDICTS[verdict['verdict']]}**, judged against the Phase {int(tracker['phase'])} "
-        f"cherry-pick criteria for {tracker['release_branch']}.",
-        "",
-        f"- Criterion: {CRITERIA[verdict['criterion']]}",
-        f"- Claimed category matches the change: {_yes_no(verdict['category_matches_claim'])}",
-        f"- Risk: {verdict['risk']}",
+        START,
+        f"**Automated cherry-pick review (advisory): {VERDICTS[verdict['verdict']]}.** "
+        f"Phase {int(tracker['phase'])} criteria for {tracker['release_branch']}. "
+        f"Criterion: {CRITERIA[verdict['criterion']]}. Risk: {verdict['risk']}. "
+        f"Claimed category matches the change: {_yes_no(verdict['category_matches_claim'])}.",
         "",
         verdict["summary"],
+        "",
+        "<details><summary>Checks</summary>",
         "",
         "| Check | Result |",
         "| --- | --- |",
@@ -165,7 +156,7 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         lines += [
             f"| #{n} targets {tracker['release_branch']} | {_yes_no(pr['base_matches_tracker'])} |",
             f"| #{n} cherry-picks the landed trunk PR | {_yes_no(pr['cherry_picks_landed_trunk_pr'])} |",
-            f"| #{n} size | {int(pr['changed_files'])} files, +{int(pr['additions'])} / -{int(pr['deletions'])} |",
+            f"| #{n} size | {_files(int(pr['changed_files']))}, +{int(pr['additions'])} / -{int(pr['deletions'])} |",
             f"| #{n} CI ({int(ci['total'])} checks) | {int(ci['success'])} passed, "
             f"{int(ci['failure'])} failed, {int(ci['pending'])} pending |",
         ]
@@ -179,16 +170,32 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         ),
         "no_trunk_diff": "no trunk diff to compare",
     }.get(comparison.get("status", ""), "not compared")
-    lines.append(f"| Release diff vs trunk diff | {status} |")
+    lines += [f"| Release diff vs trunk diff | {status} |", "", "</details>"]
     if verdict["questions_for_author"]:
         lines += ["", "Questions for the requester:"]
         lines += [f"- {q}" for q in verdict["questions_for_author"]]
     lines += [
         "",
-        "<sub>This review is generated by a bot and is only a recommendation; the release "
-        f"managers approve or deny cherry-picks. [Workflow run]({run_url})</sub>",
+        "<sub>Added by a bot; only a recommendation, the release managers approve or deny "
+        f"cherry-picks. [Workflow run]({run_url})</sub>",
+        END,
     ]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines)
+
+
+def with_review(body: str, block: str) -> str:
+    """The comment with `block` after its `---` separator, replacing any old one.
+
+    The block goes at the end, below any notes already written after `---`
+    (for example a release manager's "@x wrote: ..."). If the comment has no
+    `---` line, one is added. Line endings follow the comment's own.
+    """
+    newline = "\r\n" if "\r\n" in body else "\n"
+    base = strip_review(body)
+    if not any(line.strip() == "---" for line in base.splitlines()):
+        # A blank line first: `---` right under text would make it a heading.
+        base = f"{base}{newline}{newline}---"
+    return f"{base}{newline}{newline}{block.replace(chr(10), newline)}{newline}"
 
 
 class GitHub:
@@ -213,28 +220,13 @@ class GitHub:
         return json.loads(raw) if raw else None
 
 
-def post(gh: GitHub, issue: int, comment: str, marker: str) -> None:
-    """Create the reply on the tracker, or update the one for this request."""
-    existing = None
-    page = 1
-    while existing is None:
-        batch = gh.call("GET", f"/issues/{issue}/comments?per_page=100&page={page}")
-        if not batch:
-            break
-        existing = next(
-            (
-                c
-                for c in batch
-                if marker in (c.get("body") or "")
-                and c.get("user", {}).get("login") == BOT_LOGIN
-            ),
-            None,
-        )
-        page += 1
-    if existing:
-        gh.call("PATCH", f"/issues/comments/{existing['id']}", {"body": comment})
-    else:
-        gh.call("POST", f"/issues/{issue}/comments", {"body": comment})
+def post(gh: GitHub, comment_id: int, block: str) -> None:
+    """Add or replace the review block in the request comment."""
+    current = gh.call("GET", f"/issues/comments/{comment_id}")
+    body = current.get("body") or ""
+    new_body = with_review(body, block)
+    if new_body != body:
+        gh.call("PATCH", f"/issues/comments/{comment_id}", {"body": new_body})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -276,11 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     gh = GitHub(args.repo, os.environ["GH_TOKEN"])
-    marker = MARKER.format(
-        tracker=int(facts["tracker"]["number"]),
-        comment=int(facts["request"]["comment_id"]),
-    )
-    post(gh, int(facts["tracker"]["number"]), comment, marker)
+    post(gh, int(facts["request"]["comment_id"]), comment)
     return 0
 
 

@@ -82,10 +82,22 @@ _CLOSING_REF = re.compile(
 _RELEASE_ONLY = re.compile(r"release[\s_-]*(?:branch[\s_-]*)?(?:only|specific)", re.I)
 _CHERRY_PICK_TRAILER = re.compile(r"\(cherry picked from commit ([0-9a-f]{7,40})\)")
 
+# The publisher writes its review into the request comment between these
+# markers. The gate reads the request without it, so a re-review never takes
+# the previous verdict for part of the request.
+START = "<!-- cherry-pick-review:start -->"
+END = "<!-- cherry-pick-review:end -->"
+_REVIEW_BLOCK = re.compile(re.escape(START) + r".*?" + re.escape(END), re.S)
+
 
 # ---------------------------------------------------------------------------
 # Pure helpers (unit tested)
 # ---------------------------------------------------------------------------
+
+
+def strip_review(body: str) -> str:
+    """The comment without the bot's review block."""
+    return _REVIEW_BLOCK.sub("", body).rstrip()
 
 
 def parse_request(body: str) -> dict[str, Any] | None:
@@ -316,7 +328,8 @@ def collect(
     facts["tracker"].update(release)
     facts["tracker"]["phase"] = 2 if PHASE2_LABEL in _labels(tracker) else 1
 
-    request = parse_request(comment["body"] or "")
+    body = strip_review(comment["body"] or "")
+    request = parse_request(body)
     if request is None or not request["release_prs"]:
         return skip("not_a_cherry_pick_request")
     facts["request"].update(
@@ -324,7 +337,7 @@ def collect(
     )
     if is_release_only(request):
         return skip("release_branch_only_change")
-    _write(out, "request.md", comment["body"][:MAX_BODY])
+    _write(out, "request.md", body[:MAX_BODY])
 
     issue_numbers = list(request["issue_refs"])
     trunk_diffs = []

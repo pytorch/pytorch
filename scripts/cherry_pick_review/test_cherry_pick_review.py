@@ -16,9 +16,10 @@ from scripts.cherry_pick_review.gate import (
     linked_issues,
     parse_request,
     revert_state,
+    strip_review,
     tracker_release,
 )
-from scripts.cherry_pick_review.publish import render, validate
+from scripts.cherry_pick_review.publish import END, render, START, validate, with_review
 from scripts.pr_review.extract_verdict import Rejected
 
 
@@ -43,6 +44,19 @@ Critical - A nested_compile_region traced under one autocast state is reused und
 
 ---
 @someone wrote: see https://github.com/pytorch/pytorch/issues/200905"""
+
+# pytorch/pytorch#207155 (comment 7292811802), with a release manager's note.
+ANNOTATED = """Link to landed trunk PR (if applicable):
+* https://github.com/pytorch/pytorch/pull/206889
+
+Link to release branch PR:
+* https://github.com/pytorch/pytorch/pull/207186
+
+Criteria Category:
+Critical
+
+---
+@atalman wrote: looks like this affects Linux aarch64 builds and possibly Windows builds."""
 
 DIFF_A = """diff --git a/torch/foo.py b/torch/foo.py
 index 111..222 100644
@@ -255,21 +269,21 @@ class TestValidate(unittest.TestCase):
 
 
 class TestRender(unittest.TestCase):
-    def test_comment_carries_marker_checks_and_disclaimer(self) -> None:
-        comment = render(validate(json.dumps(VERDICT)), FACTS, "https://run")
-        self.assertTrue(
-            comment.startswith("<!-- cherry-pick-review tracker=207155 comment=123 -->")
-        )
-        self.assertIn("Likely meets the criteria", comment)
+    def test_block_carries_markers_checks_and_disclaimer(self) -> None:
+        block = render(validate(json.dumps(VERDICT)), FACTS, "https://run")
+        self.assertTrue(block.startswith(START))
+        self.assertTrue(block.endswith(END))
         self.assertIn(
-            "Review of [this request](#issuecomment-123) (release PR #207225).", comment
+            "Automated cherry-pick review (advisory): Likely meets the criteria.", block
         )
-        self.assertIn("| Trunk PR #207152 landed in main | yes |", comment)
+        self.assertIn("Phase 1 criteria for release/2.16.", block)
+        self.assertIn("| Trunk PR #207152 landed in main | yes |", block)
         self.assertIn(
-            "| #207225 CI (5 checks) | 4 passed, 1 failed, 0 pending |", comment
+            "| #207225 CI (5 checks) | 4 passed, 1 failed, 0 pending |", block
         )
-        self.assertIn("identical to the trunk PR", comment)
-        self.assertIn("only a recommendation", comment)
+        self.assertIn("identical to the trunk PR", block)
+        self.assertIn("only a recommendation", block)
+        self.assertNotIn("---", block.replace("| --- | --- |", ""))
 
     def test_questions_render_only_when_present(self) -> None:
         verdict = validate(
@@ -277,8 +291,51 @@ class TestRender(unittest.TestCase):
                 {**VERDICT, "verdict": "needs_info", "questions_for_author": ["Repro?"]}
             )
         )
-        comment = render(verdict, FACTS, "https://run")
-        self.assertIn("Questions for the requester:\n- Repro?", comment)
+        self.assertIn(
+            "Questions for the requester:\n- Repro?", render(verdict, FACTS, "u")
+        )
+        self.assertNotIn("Questions", render(validate(json.dumps(VERDICT)), FACTS, "u"))
+
+
+class TestEditInPlace(unittest.TestCase):
+    BLOCK = f"{START}\nreview one\n{END}"
+    BLOCK2 = f"{START}\nreview two\n{END}"
+
+    def test_goes_after_the_existing_notes(self) -> None:
+        edited = with_review(ANNOTATED, self.BLOCK)
+        self.assertTrue(edited.startswith(ANNOTATED))
+        self.assertTrue(edited.endswith(self.BLOCK + "\n"))
+        self.assertEqual(edited.count("\n---\n"), 1)
+
+    def test_adds_a_separator_when_missing(self) -> None:
+        edited = with_review(BOT_REQUEST.split("\n---")[0], self.BLOCK)
+        self.assertIn("silent correctness).\n\n---\n\n" + START, edited)
+
+    def test_replaces_its_own_block_and_keeps_the_rest(self) -> None:
+        once = with_review(ANNOTATED, self.BLOCK)
+        twice = with_review(once, self.BLOCK2)
+        self.assertEqual(twice, with_review(ANNOTATED, self.BLOCK2))
+        self.assertNotIn("review one", twice)
+        self.assertEqual(with_review(once, self.BLOCK), once)
+
+    def test_keeps_notes_added_after_the_block(self) -> None:
+        once = with_review(ANNOTATED, self.BLOCK)
+        later = once + "\n@huydhn wrote: approved"
+        edited = with_review(later, self.BLOCK2)
+        self.assertIn("@huydhn wrote: approved", edited)
+        self.assertTrue(edited.endswith(self.BLOCK2 + "\n"))
+
+    def test_follows_the_comment_line_endings(self) -> None:
+        crlf = ANNOTATED.replace("\n", "\r\n")
+        edited = with_review(crlf, self.BLOCK)
+        self.assertNotIn("\n", edited.replace("\r\n", ""))
+
+    def test_the_gate_ignores_the_block(self) -> None:
+        edited = with_review(
+            ANNOTATED, f"{START}\nLink to release branch PR: #1\n{END}"
+        )
+        self.assertEqual(strip_review(edited), ANNOTATED)
+        self.assertEqual(parse_request(strip_review(edited))["release_prs"], [207186])
 
 
 if __name__ == "__main__":

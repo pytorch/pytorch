@@ -13,16 +13,19 @@ name: Cherry-pick request review
 #   review   the model reads the gate's files OFFLINE (no Bash, no network
 #            besides Bedrock, no GitHub token) and returns a verdict that must
 #            match the JSON schema below.
-#   publish  validates and neutralizes that verdict and posts it as a reply on
-#            the tracker issue, updating that reply when the request is edited.
-#            It posts only when the repository variable
-#            CHERRY_PICK_REVIEW_POST is "true" (or a manual run asks to);
-#            otherwise the reply goes to the job summary only.
+#   publish  validates and neutralizes that verdict and writes it into the
+#            request comment itself, after the request's `---` line and any
+#            notes below it, between cherry-pick-review start/end markers. A
+#            later run replaces only that block. It edits only when the
+#            repository variable CHERRY_PICK_REVIEW_POST is "true" (or a manual
+#            run asks to); otherwise the review goes to the job summary only.
 #
 # The bot recommends; it never touches the release PR and never approves or
-# merges anything. The release managers decide. Its replies do not retrigger
-# this workflow: comments made with GITHUB_TOKEN start no workflow runs, and
-# they do not contain the request template.
+# merges anything. The release managers decide. Its own edit does not retrigger
+# this workflow (edits made with GITHUB_TOKEN start no runs); an edit by a
+# person does, and the review is redone, so the block always reflects the
+# request as it stands.
+#
 # Phase 2 is selected by adding the `cherry-pick phase 2` label to the tracker.
 #
 # DO NOT make this a required check: text in a request or PR could steer the
@@ -42,7 +45,7 @@ on:
         required: true
         type: string
       post:
-        description: "Post the review on the tracker issue (otherwise job summary only)"
+        description: "Add the review to the request comment (otherwise job summary only)"
         type: boolean
         default: false
 
