@@ -1318,7 +1318,7 @@ void brgemm(
 #endif
   // fallback path
   TORCH_CHECK(!is_vnni,
-    "BFloat16 Brgemm VNNI format is only supported on X64 when oneDNN ukernel is enabled and `amx` is supported");
+    "BFloat16 Brgemm VNNI format is only supported on X64 when oneDNN ukernel is enabled and `avx512_bf16` is supported");
   auto beta = add_C ? 1 : 0;
   gemm(
     at::native::TransposeType::NoTranspose,
