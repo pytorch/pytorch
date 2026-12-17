@@ -78,6 +78,10 @@ OUTPUT_JSON_SRCS = [
     "src/output_json.cpp",
 ]
 
+OUTPUT_PERFETTO_SRCS = [
+    "src/output_perfetto.cpp",
+]
+
 ACTIVITY_PROFILER_CORE_SRCS = [
     "src/ActivityProfilerController.cpp",
     "src/ActivityProfilerProxy.cpp",
@@ -169,6 +173,9 @@ def get_libkineto_cupti_srcs(with_api = True):
 
 def get_libkineto_cupti_pm_sampling_srcs():
     return CUPTI_PM_SAMPLING_API_SRCS + CUPTI_PM_SAMPLING_PROFILER_SRCS
+
+def get_libkineto_perfetto_srcs():
+    return OUTPUT_PERFETTO_SRCS
 
 def get_libkineto_rocprofiler_srcs(with_api = True):
     return ROCM_ACTIVITY_PROFILER_SRCS + ROCM_API_SRCS + get_libkineto_cpu_only_srcs(with_api)
