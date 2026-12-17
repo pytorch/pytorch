@@ -538,10 +538,12 @@ def _record_launch_numels():
         yield launched
 
 
-def _dispatch_block(code: str) -> str:
+def _dispatch_block(code: str, device_type: str = "cuda") -> str:
     """The first int32/int64 dispatch in the wrapper code's call(), dedented: the
     allocation lines right before it (buffers, in-place reuses, zeroed workspaces),
-    its `if ... <= ...:` line and the lines of both branches."""
+    its `if ... <= ...:` line and the lines of both branches. Normalizes non-CUDA
+    device tokens in `empty_strided_<dev>` and `semaphores_<dev>_*` to `cuda` so
+    inline expectations stay device-agnostic."""
     lines = code[code.index("def call(") :].splitlines()
     start = next(
         i
@@ -567,7 +569,14 @@ def _dispatch_block(code: str) -> str:
     ):
         end += 1
     block = [line for line in lines[first:end] if not line.strip().startswith("#")]
-    return textwrap.dedent("\n".join(block)) + "\n"
+    text = textwrap.dedent("\n".join(block)) + "\n"
+    if device_type != "cuda":
+        text = re.sub(
+            rf"\b(empty_strided|semaphores)_{re.escape(device_type)}(?=[(_])",
+            r"\1_cuda",
+            text,
+        )
+    return text
 
 
 _INT32_TEST_LIMIT = 64 * 1024
@@ -1416,11 +1425,13 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertFalse(rebuilt)
         call = code[code.index("def call(") :]
         before_if = call[: call.index(" <= ")]
-        y_before_if = "buf0 = empty_strided_cuda((s77, 512)" in before_if
+        y_before_if = (
+            f"buf0 = empty_strided_{self.device_type}((s77, 512)" in before_if
+        )
         self.assertEqual(y_before_if, persistent_version == "int64", before_if)
         if persistent_version == "int32":
             self.assertExpectedInline(
-                _dispatch_block(code),
+                _dispatch_block(code, self.device_type),
                 """\
 buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
@@ -1436,7 +1447,7 @@ else:
             )
         else:
             self.assertExpectedInline(
-                _dispatch_block(code),
+                _dispatch_block(code, self.device_type),
                 """\
 buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
@@ -1506,7 +1517,7 @@ else:
 
         self.assertTrue(rebuilt)
         self.assertExpectedInline(
-            _dispatch_block(code),
+            _dispatch_block(code, self.device_type),
             """\
 buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
@@ -1590,7 +1601,7 @@ else:
                         self._assert_dual_launch(compiled, fn, args, rows * 512)
 
         self.assertFalse(rebuilt)
-        block = _dispatch_block(codes[True])
+        block = _dispatch_block(codes[True], self.device_type)
         int32_kernel = re.search(r"(triton_\w+)\.run\(", block).group(1)
         (flag_off_kernel,) = re.findall(r"(triton_\w+)\.run\(", codes[False])
         self.assertEqual(
@@ -1688,7 +1699,7 @@ else:
             )
         if cooperative_version == "int32":
             self.assertExpectedInline(
-                _dispatch_block(code),
+                _dispatch_block(code, self.device_type),
                 """\
 buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
@@ -1704,7 +1715,7 @@ else:
             )
         else:
             self.assertExpectedInline(
-                _dispatch_block(code),
+                _dispatch_block(code, self.device_type),
                 """\
 buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 if s27*s77 <= 65536:
