@@ -23,6 +23,7 @@
 #include <set>
 #include <thread>
 
+#include "include/Config.h"
 #include "src/CuptiActivityApi.h"
 #include "src/CuptiCallbackApi.h"
 
@@ -71,7 +72,7 @@ class CuptiTeardownTest : public ::testing::Test {
   // callback (a deadlock in a single-threaded app) times out.
   static bool startTraceWithTimeout() {
     auto started = std::async(std::launch::async, [] {
-      EXPECT_TRUE(api().acquire());
+      EXPECT_TRUE(api().acquire(Config().cuptiAcquireWait()));
       api().enableCuptiActivities(traceKinds());
     });
 
@@ -258,7 +259,7 @@ TEST_F(CuptiTeardownTest, ForkedChildWithPendingTeardownFinishesCpuTrace) {
     // Child branch
     const std::set<ActivityType> cpuOnly{ActivityType::CPU_OP};
 
-    if (!api().acquire()) {
+    if (!api().acquire(Config().cuptiAcquireWait())) {
       _exit(2);
     }
     api().enableCuptiActivities(cpuOnly);
@@ -298,7 +299,7 @@ TEST_F(CuptiTeardownTest, ForkedChildDuringGpuTraceFinishesCpuTrace) {
     // Child branch
     const std::set<ActivityType> cpuOnly{ActivityType::CPU_OP};
 
-    if (!api().acquire()) {
+    if (!api().acquire(Config().cuptiAcquireWait())) {
       _exit(2);
     }
     api().enableCuptiActivities(cpuOnly);

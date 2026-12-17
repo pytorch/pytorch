@@ -305,7 +305,6 @@ struct MockCuptiActivityBuffer {
 // flush for real.
 class CallbackCuptiActivityApi : public CuptiActivityApi {
  public:
-  using CuptiActivityApi::acquireWaitLimit_;
   using CuptiActivityApi::canRejectBuffer_;
   using State = CuptiActivityApi::LifecycleState;
 
@@ -468,7 +467,7 @@ TEST(CuptiActivityApiTest, ClearsCompletedBuffers) {
 TEST(CuptiActivityApiTest, AcquireCancelsPendingTeardown) {
   CallbackCuptiActivityApi cupti;
   cupti.armTeardownForTest();
-  EXPECT_TRUE(cupti.acquire());
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
 
   EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
   EXPECT_FALSE(cupti.tryBeginFinalize());
@@ -509,15 +508,15 @@ TEST(CuptiActivityApiTest, FinalizeIsClaimedOnce) {
 // A new trace that finds cuptiFinalize running in another thread's callback
 // waits for it, and wakes up when it is done.
 TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
-  CallbackCuptiActivityApi cupti;
   // Long enough that giving up cannot stand in for a wakeup.
-  cupti.acquireWaitLimit_ = std::chrono::seconds(60);
+  constexpr std::chrono::seconds kWaitLimit{60};
+  CallbackCuptiActivityApi cupti;
   cupti.armTeardownForTest();
 
   ASSERT_TRUE(cupti.tryBeginFinalize());
 
   auto acquirer =
-      std::async(std::launch::async, [&] { return cupti.acquire(); });
+      std::async(std::launch::async, [&] { return cupti.acquire(kWaitLimit); });
 
   ASSERT_TRUE(
       cupti.waitForStateWaitCountForTesting(1, std::chrono::seconds(10)));
@@ -543,12 +542,12 @@ TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
 // can still get CUPTI.
 TEST(CuptiActivityApiTest, AcquireGivesUpWhenFinalizeDoesNotFinish) {
   CallbackCuptiActivityApi cupti;
-  cupti.acquireWaitLimit_ = std::chrono::milliseconds(50);
   cupti.armTeardownForTest();
   ASSERT_TRUE(cupti.tryBeginFinalize());
 
-  auto acquirer =
-      std::async(std::launch::async, [&] { return cupti.acquire(); });
+  auto acquirer = std::async(std::launch::async, [&] {
+    return cupti.acquire(std::chrono::milliseconds(0));
+  });
   ASSERT_EQ(
       acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
       << "acquire() did not give up";
@@ -561,7 +560,7 @@ TEST(CuptiActivityApiTest, AcquireGivesUpWhenFinalizeDoesNotFinish) {
       cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
 
   cupti.finishFinalize();
-  EXPECT_TRUE(cupti.acquire());
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
   EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
 }
 

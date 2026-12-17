@@ -112,7 +112,7 @@ bool CuptiActivityProfiler::acquireGpuTracing() {
     }
   });
   // enableGpuTracing() handles a missing CUPTI.
-  return !cuptiAvailable_ || cupti_.acquire();
+  return !cuptiAvailable_ || cupti_.acquire(config().cuptiAcquireWait());
 }
 
 void CuptiActivityProfiler::releaseGpuTracing() {
