@@ -372,7 +372,7 @@ def _worker_loop(
                 init_exception = None
             else:
                 try:
-                    data = fetcher.fetch(index)  # type: ignore[possibly-undefined]
+                    data = fetcher.fetch(index, report_partial_batch=True)  # type: ignore[possibly-undefined]
                 except Exception as e:
                     if (
                         isinstance(e, StopIteration)
