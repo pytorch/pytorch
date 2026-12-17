@@ -1719,6 +1719,17 @@ class TestNNParametrization(NNTestCase):
                     assert_is_orthogonal(m.weight)
 
     @skipIfNoLapack
+    def test_orthogonal_householder_weight_decay(self):
+        m = nn.Linear(4, 8, bias=False, dtype=torch.double)
+        torch.nn.utils.parametrizations.orthogonal(m, orthogonal_map="householder")
+        opt = torch.optim.AdamW(m.parameters(), weight_decay=0.1)
+        m.weight.sum().backward()
+        opt.step()
+
+        weight = m.weight
+        self.assertEqual(weight.mT @ weight, torch.eye(4, dtype=weight.dtype))
+
+    @skipIfNoLapack
     @swap([True, False])
     def test_orthogonal_errors(self):
         m = nn.Linear(3, 4)
