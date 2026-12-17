@@ -253,6 +253,19 @@ def _aoti_cuda_target_arch() -> str:
     return _nvcc_arch_as_compile_option_or_raise()
 
 
+def _aoti_recompile_cc(device_cc: int) -> int | None:
+    """The compute capability that multi-arch AOTI builds recompile CUDA
+    kernels for, if it isn't device_cc (see CachingAutotuner.save_gpu_kernel)."""
+    if (
+        torch.version.hip is not None
+        or not config.aot_inductor.emit_multi_arch_kernel
+        or config.cuda.arch is None
+    ):
+        return None
+    target_cc = _cuda_arch_number(_aoti_cuda_target_arch())
+    return None if target_cc == device_cc else target_cc
+
+
 def _parse_gencode_options(flags: list[str]) -> OrderedSet[tuple[str, str]]:
     options: OrderedSet[tuple[str, str]] = OrderedSet()
     for flag in flags:
