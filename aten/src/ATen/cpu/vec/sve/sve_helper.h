@@ -6,6 +6,19 @@
 
 #if defined(CPU_CAPABILITY_SVE256)
 
+#if defined(TORCH_INDUCTOR_USE_PCH) && defined(__GNUC__) && \
+    !defined(__clang__) &&                                  \
+    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||              \
+     (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
+// GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
+// (GCC PR target/123457). The fix is included in GCC 14.4 and 15.3, and is
+// backported to only some 14.3 and 15.2 packages, so conservatively guard by
+// upstream minor version.
+#define SVE_GCC_PCH_ICE_WORKAROUND __attribute__((optimize("O0")))
+#else
+#define SVE_GCC_PCH_ICE_WORKAROUND
+#endif
+
 // Define the data type of VLS(vector-length specific).
 typedef svbool_t vls_pred_t
     __attribute__((arm_sve_vector_bits(VECTOR_WIDTH * 8)));
