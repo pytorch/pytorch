@@ -12,6 +12,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -21,6 +22,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
+    map_local_tensor_for_rank,
     MLPModule,
     NUM_DEVICES,
     with_comms,
@@ -810,6 +812,83 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             for param in params:
                 local = param.to_local() if isinstance(param, DTensor) else param
                 self.assertEqual(local, torch.full(param.shape, 0.75))
+
+    def _dp_tp_mesh(self):
+        return init_device_mesh(
+            self.device_type, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
+        )
+
+    @with_comms
+    @parametrize("dp_first", [True, False])
+    def test_grad_scaler_found_inf_dp_and_dp_tp_meshes(self, dp_first):
+        # FSDP2 + TP: a grad on the 1-D dp sub-mesh (e.g. a norm weight) and a grad
+        # on the 2-D (dp, tp) mesh come in one call. Only the last rank holds the
+        # inf, so found_inf has to cross tp too, whichever mesh comes first.
+        mesh_2d = self._dp_tp_mesh()
+        size = (self.world_size, 4)
+        weight_grad = torch.ones(size, device=self.device_type)
+        weight_grad[-1, -1] = float("inf")
+        norm = self._ones_param(size, mesh_2d["dp"], [Shard(0)])
+        weight = self._ones_param(size, mesh_2d, [Shard(0), Shard(1)], grad=weight_grad)
+        params = [norm, weight] if dp_first else [weight, norm]
+
+        self.assertEqual(self._grad_scaler_step(params), 1.0)
+        for param in params:
+            self.assertEqual(param.full_tensor(), torch.ones(size))
+
+    @with_comms
+    @parametrize("bridge_first", [True, False])
+    def test_grad_scaler_found_inf_replicated_bridge(self, bridge_first):
+        # a [Replicate(), Replicate()] grad on (dp, tp) and a Shard(0) grad on the
+        # dp sub-mesh with an inf that only the last rank sees. The 2-D grad has no
+        # non-Replicate dim, but found_inf still has to cross tp.
+        mesh_2d = self._dp_tp_mesh()
+        dp_mesh = mesh_2d["dp"]
+        size = (self.world_size, 4)
+        inf_rank = self.world_size - 1
+
+        def local_grad(tensor, rank):
+            tensor = tensor.clone()
+            if rank == inf_rank:
+                tensor[-1, 0] = float("inf")
+            return tensor
+
+        local = map_local_tensor_for_rank(
+            torch.ones(size[0] // dp_mesh.size(), 4, device=self.device_type),
+            self.rank,
+            local_grad,
+        )
+        norm = self._ones_param(size, dp_mesh, [Shard(0)])
+        norm.grad = DTensor.from_local(local, dp_mesh, [Shard(0)], run_check=False)
+        bridge = self._ones_param(4, mesh_2d, [Replicate(), Replicate()])
+        params = [bridge, norm] if bridge_first else [norm, bridge]
+
+        self.assertEqual(self._grad_scaler_step(params), 1.0)
+        self.assertEqual(bridge.to_local(), torch.ones(4))
+        self.assertEqual(norm.full_tensor(), torch.ones(size))
+
+    @with_comms
+    @parametrize("has_inf", [True, False])
+    def test_grad_scaler_all_replicate_grads_no_comms(self, has_inf):
+        # with only Replicate grads on one mesh, every rank already has the same
+        # found_inf, so the handler issues no collective
+        mesh_2d = self._dp_tp_mesh()
+        grad = torch.ones(4, device=self.device_type)
+        if has_inf:
+            grad[0] = float("inf")
+        params = [
+            self._ones_param(4, mesh_2d, [Replicate(), Replicate()]),
+            self._ones_param(4, mesh_2d, [Replicate(), Replicate()], grad=grad),
+        ]
+
+        with CommDebugMode() as comm_mode:
+            scale = self._grad_scaler_step(params)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(scale, 1.0 if has_inf else 2.0)
+        # without an inf, the unscaled grads are 0.5 and SGD with lr 0.5 subtracts 0.25
+        expected = 1.0 if has_inf else 0.75
+        for param in params:
+            self.assertEqual(param.to_local(), torch.full((4,), expected))
 
     @with_comms
     @parametrize("foreach", [True, False])
