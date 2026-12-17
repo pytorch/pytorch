@@ -661,7 +661,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // not depend on the symm_mem DevCommManager header. Fired from
   // initNcclResources() and the comm-teardown paths, respectively.
   void publishComm();
-  void retireComm();
+  bool retireComm();
+  bool retireComm(ncclComm_t comm);
 
   // Member variables (port of TorchCommNCCL).
   ncclComm_t nccl_comm_{};

@@ -316,6 +316,9 @@ class LazyBackend : public Backend {
     }
     return stats;
   }
+  bool supportsAbortHooks() const override {
+    return primary_->supportsAbortHooks();
+  }
   void registerAbortHook(int64_t hook_id, AbortHook hook) override {
     abort_hooks_.emplace(hook_id, hook);
     primary_->registerAbortHook(hook_id, hook);
