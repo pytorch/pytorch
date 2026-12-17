@@ -5660,33 +5660,28 @@ torch.cuda.synchronize()
         after_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
         self.assertNotIn(int(bnodes[0]), after_m)
         added_m = [nd for h, nd in after_m.items() if h not in before_m]
-        empty_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY
-        kern_nodes = [nd for nd in added_m if _get_node_type(nd) == kern_type]
-        empty_nodes = [nd for nd in added_m if _get_node_type(nd) == empty_type]
-        self.assertEqual(len(kern_nodes), 5)
+        self.assertEqual(len(added_m), 5)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_m))
         use_lo = torch.cuda.get_device_capability(d_slices[0].device)[0] >= 9
-        self.assertEqual(len(empty_nodes), 1 if use_lo else 0)
-        kern_ids = {int(kn) for kn in kern_nodes}
-        by_id = {int(kn): kn for kn in kern_nodes}
-        heads = [
-            kn for kn in kern_nodes if self._graph_node_neighbours(kn)[0] == deps_m
-        ]
+        kern_ids = {int(kn) for kn in added_m}
+        by_id = {int(kn): kn for kn in added_m}
+        heads = [kn for kn in added_m if self._graph_node_neighbours(kn)[0] == deps_m]
         self.assertEqual(len(heads), 1)
-        if use_lo:
-            join = empty_nodes[0]
-            join_in, join_out = self._graph_node_neighbours(join)
-            self.assertEqual(join_in, kern_ids)
-            self.assertEqual(join_out, outs_m)
-            # Walk LAUNCH_ORDER chain deps_m -> k_0 -> ... -> k_4 (all feeding join).
-            cur = heads[0]
-            visited = {int(cur)}
-            for _ in range(4):
-                _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
-                c_outs, c_edges, _ = _check_cuda_bindings(
-                    drv.cuGraphNodeGetDependentNodes(cur, m)
-                )
+        self.assertEqual(len(outs_m), 1)
+        cur = heads[0]
+        visited = {int(cur)}
+        for _ in range(4):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            if use_lo:
+                # Single dependent: every kernel connects directly to outs_m, and
+                # adjacent kernels link via (DEFAULT, PORT_LAUNCH_ORDER).
+                out_ids = {int(o) for o in c_outs}
+                self.assertTrue(outs_m.issubset(out_ids))
                 nxt_pairs = [
-                    (int(o), e) for o, e in zip(c_outs, c_edges) if int(o) != int(join)
+                    (int(o), e) for o, e in zip(c_outs, c_edges) if int(o) not in outs_m
                 ]
                 self.assertEqual(len(nxt_pairs), 1)
                 nxt_id, nxt_edge = nxt_pairs[0]
@@ -5694,27 +5689,18 @@ torch.cuda.synchronize()
                     int(nxt_edge.from_port),
                     torch.cuda.graphs._CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
                 )
-                self.assertIn(nxt_id, kern_ids - visited)
                 self.assertEqual(
-                    self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)}
+                    nxt_edge.type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT,
                 )
-                visited.add(nxt_id)
-                cur = by_id[nxt_id]
-            self.assertEqual(self._graph_node_neighbours(cur)[1], {int(join)})
-        else:
-            cur = heads[0]
-            visited = {int(cur)}
-            for _ in range(4):
-                _, cur_out = self._graph_node_neighbours(cur)
-                self.assertEqual(len(cur_out), 1)
-                nxt_id = next(iter(cur_out))
-                self.assertIn(nxt_id, kern_ids - visited)
-                self.assertEqual(
-                    self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)}
-                )
-                visited.add(nxt_id)
-                cur = by_id[nxt_id]
-            self.assertEqual(self._graph_node_neighbours(cur)[1], outs_m)
+            else:
+                self.assertEqual(len(c_outs), 1)
+                nxt_id = int(c_outs[0])
+            self.assertIn(nxt_id, kern_ids - visited)
+            self.assertEqual(self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)})
+            visited.add(nxt_id)
+            cur = by_id[nxt_id]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_m)
         for t in d_slices:
             t.zero_()
         mid.fill_(3)
@@ -5723,6 +5709,65 @@ torch.cuda.synchronize()
         torch.cuda.synchronize()
         self.assertEqual(out, torch.full_like(out, 6))
         for dt, st in zip(d_slices, s_slices):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 2b. Multi-consumer batch (2 independent dependents): on sm_90+, adjacent
+        # kernels use (PROGRAMMATIC, PORT_LAUNCH_ORDER) so only the final kernel
+        # connects to both dependents without an EMPTY join node.
+        out2 = torch.zeros_like(out)
+        g_mc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_mc, stream=s_a):
+            mid.mul_(2)
+            record_batch(s_a, e_dst[:3], e_src[:3], e_sz[:3], [make_attr(0)], [0])
+            s_b.wait_stream(s_a)
+            out.add_(mid)
+            with torch.cuda.stream(s_b):
+                out2.add_(mid)
+            s_a.wait_stream(s_b)
+        torch.cuda.current_stream().wait_stream(s_a)
+        raw_mc = g_mc.raw_cuda_graph()
+        before_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        bnode_mc = next(
+            nd for nd in before_mc.values() if _get_node_type(nd) == batch_type
+        )
+        deps_mc, outs_mc = self._graph_node_neighbours(bnode_mc)
+        self.assertEqual(len(outs_mc), 2)
+        hook(g_mc)
+        after_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        added_mc = [nd for h, nd in after_mc.items() if h not in before_mc]
+        self.assertEqual(len(added_mc), 3)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_mc))
+        by_id_mc = {int(kn): kn for kn in added_mc}
+        cur = next(
+            kn for kn in added_mc if self._graph_node_neighbours(kn)[0] == deps_mc
+        )
+        for _ in range(2):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            self.assertEqual(len(c_outs), 1)
+            if use_lo:
+                self.assertEqual(
+                    int(c_edges[0].from_port),
+                    torch.cuda.graphs._CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                )
+                self.assertEqual(
+                    c_edges[0].type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                )
+            cur = by_id_mc[int(c_outs[0])]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_mc)
+        for t in d_slices[:3]:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        out2.zero_()
+        g_mc.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        self.assertEqual(out2, torch.full_like(out2, 6))
+        for dt, st in zip(d_slices[:3], s_slices[:3]):
             self.assertEqual(dt[: st.numel()], st)
 
         # 3. PreferOverlapWithCompute batch stays untouched on CE, and
