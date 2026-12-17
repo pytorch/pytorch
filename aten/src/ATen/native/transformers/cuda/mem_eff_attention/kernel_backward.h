@@ -1614,7 +1614,7 @@ struct AttentionBackwardKernel {
             thread_id);
         cutlass::TensorRef<scalar_t, cutlass::layout::RowMajor> bias_tensor_ref(
             shared_storage.bias().data(),
-            cutlass::layout::RowMajor(MatmulQK::ThreadblockShape::kM));
+            cutlass::layout::RowMajor(MatmulQK::BiasLoader::kSmemStride));
         typename MatmulQK::BiasLoader::SmemTileIterator smem_tile_iter(
             bias_tensor_ref, thread_id);
         MatmulQK::BiasLoader::load(bias_iter, smem_tile_iter);
