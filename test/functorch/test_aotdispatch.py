@@ -97,9 +97,11 @@ from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_off
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
     onlyAccelerator,
     ops,
+    requires_capabilities,
     skipCUDAIf,
     skipOps,
     skipXPUIf,
@@ -14788,7 +14790,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
     @onlyAccelerator
-    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
     def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
@@ -15056,7 +15058,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 self.assertTrue([2, 2, 2] in logged_shapes)
                 self.assertTrue(torch.float64 in logged_dtypes)
 
-    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
+    @requires_capabilities(Capability.dtype.bf16)
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
     def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks
