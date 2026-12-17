@@ -3950,6 +3950,10 @@ Your tensor subclass must implement __coerce_same_metadata_as_tangent__."""
         if not isinstance(x, torch.Tensor):
             return x, [x]
 
+        # See Note [Tangents memory format]
+        if not is_traceable_wrapper_subclass(x):
+            x = x.resolve_conj().resolve_neg()
+
         if is_fake_tensor(x):
             if not meta.memory_format:
                 raise AssertionError(
