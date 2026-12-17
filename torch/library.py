@@ -466,7 +466,28 @@ class Library:
             >>>     return self * (1 / other)
             >>> my_lib.impl("div.Tensor", div_cpu, "CPU")
         """
+        self._impl_with_options(
+            op_name,
+            fn,
+            dispatch_key,
+            with_keyset=with_keyset,
+            allow_override=allow_override,
+        )
 
+    def _impl_with_options(
+        self,
+        op_name,
+        fn,
+        dispatch_key="",
+        /,
+        *,
+        with_keyset=False,
+        allow_override=True,
+        skip_if_no_grad=False,
+    ):
+        """impl, plus skip_if_no_grad for an Autograd kernel: see Note
+        [Skipping custom_op's Autograd kernel] in
+        torch/csrc/utils/python_dispatch.cpp."""
         if not callable(fn):
             raise TypeError(
                 f"Input function is required to be a callable but found type {type(fn)}"
@@ -513,6 +534,7 @@ class Library:
             dispatch_key if dispatch_key != "" else "CompositeImplicitAutograd",
             fn,
             with_keyset,
+            skip_if_no_grad,
         )
 
         _impls.add(key)
