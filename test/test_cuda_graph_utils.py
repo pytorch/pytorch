@@ -222,7 +222,7 @@ class TestMarkKernels(TestCase):
             )
             self.assertEqual(annotations[tools_id], [{"name": "reduction"}])
 
-    def test_rewritten_memset_nodes_keep_annotations(self):
+    def test_graph_rewrite_small_memsets_keeps_annotations(self):
         """``rewrite_small_memsets`` replaces small memset nodes with fill kernels; a
         ``mark_kernels`` annotation recorded on the memset follows the replacement node."""
         from cuda.bindings import driver, runtime as cuda_runtime
