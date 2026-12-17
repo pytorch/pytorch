@@ -47,7 +47,7 @@ runs:
         amd-smi list
         # Callers set MATRIX_RUNNER in the step env so the script can compare the visible
         # render devices with the count in the runner label; without it that check is skipped.
-        bash .github/scripts/rocm_gpu_partition.sh || true
+        bash "${{ github.action_path }}/../../scripts/rocm_gpu_partition.sh" || true
 
     - name: Runner health check rocminfo
       if: always()
