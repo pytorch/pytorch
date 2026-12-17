@@ -3234,6 +3234,44 @@ class TestSDPACPU(NNTestCase):
     """ Used to test CPU only functionality of scaled_dot_product_attention """
     hw_classification = HardwareClassification.CPU
 
+    @parametrize("scale", [None, -0.125, 4.0])
+    def test_sdpa_math_inference_scale(self, device, scale):
+        q = torch.randn(1, 2, 1, 48, device=device)
+        k = torch.randn(1, 2, 257, 48, device=device)
+        v = torch.randn(1, 2, 257, 32, device=device)
+        factor = 1 / math.sqrt(q.size(-1)) if scale is None else scale
+        scores = (q.double() @ k.double().transpose(-2, -1)) * factor
+        expected = scores.softmax(dim=-1) @ v.double()
+        with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
+            actual = F.scaled_dot_product_attention(q, k, v, scale=scale)
+        self.assertEqual(actual, expected.float(), atol=5e-5, rtol=3e-4)
+
+    def test_sdpa_math_tiny_scale(self, device):
+        # The scale rounds to zero in float32, but its square root does not.
+        q = torch.full((1, 1, 1, 16), 1e24, device=device)
+        k = torch.zeros(1, 1, 2, 16, device=device)
+        k[..., 0, 0] = 1e24
+        v = torch.tensor([1.0, 0.0], device=device).view(1, 1, 2, 1)
+        with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(q, k, v, scale=1e-48)
+        self.assertEqual(out, torch.ones_like(out).sigmoid())
+
+    def test_sdpa_math_query_grad_overflow(self, device):
+        # The two logits are zero. Scaling only Q would form x**2 in
+        # backward before applying the scale, overflowing float32.
+        x = 2.0**64
+        q = torch.zeros(1, 1, 1, 16, device=device, requires_grad=True)
+        k = torch.zeros(1, 1, 2, 16, device=device)
+        k[..., 0, 0] = x
+        k[..., 1, 0] = -x
+        v = k[..., :1].contiguous()
+        with sdpa_kernel(SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(q, k, v)
+        (dq,) = torch.autograd.grad(out.sum(), q)
+        expected = torch.zeros_like(q)
+        expected[..., 0] = x**2 / math.sqrt(q.size(-1))
+        self.assertEqual(dq, expected)
+
     @decorateIf(
         skipIfCppFakeTensor("no nested tensor support"),
         lambda p: p["type"] == "nested",
