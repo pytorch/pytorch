@@ -294,9 +294,11 @@ cudaError_t MaybeSetDevice(DeviceIndex device) {
 
 // Switch to to_device and return the previous device index, which is either
 // the deferred index if it was previously set, or the runtime's current device.
-// Always call cudaSetDevice(to_device) to initialize its primary context if
-// it was uninitialized, even if to_device is already current. ExchangeDevice
-// clears the deferred index in any scenario.
+// If there was no device deferred and to_device is already current, no switch
+// is needed, in this case no CUDA context if forced to be initialized. In all
+// other cases, ExchangeDevice calls cudaSetDevice(to_device), initializing its
+// primary context if it was uninitialized. ExchangeDevice clears the deferred
+// index in any scenario.
 DeviceIndex ExchangeDevice(DeviceIndex to_device) {
   auto cur_device = deferredDeviceIndex;
   deferredDeviceIndex = -1;
@@ -304,6 +306,9 @@ DeviceIndex ExchangeDevice(DeviceIndex to_device) {
     int tmp_device = -1;
     C10_CUDA_CHECK(cudaGetDevice(&tmp_device));
     cur_device = static_cast<DeviceIndex>(tmp_device);
+    if (to_device == cur_device) {
+      return cur_device;
+    }
   }
   C10_CUDA_CHECK(cudaSetDevice(to_device));
   return cur_device;
