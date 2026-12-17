@@ -1,6 +1,7 @@
 # Owner(s): ["module: multiprocessing"]
 import contextlib
 import copy
+import errno
 import gc
 import os
 import struct
@@ -22,6 +23,7 @@ from torch.testing._internal.common_device_type import (
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -29,7 +31,9 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     load_tests,
     parametrize,
+    pidfd_getfd_errno,
     run_tests,
+    skipIfRocmVersionLessThan,
     slowTest,
     subtest,
     TEST_WITH_ASAN,
@@ -53,8 +57,7 @@ TEST_CUDA_IPC = (
     and sys.platform != "darwin"
     and sys.platform != "win32"
     and not IS_JETSON
-    and not TEST_WITH_ROCM
-)  # https://github.com/pytorch/pytorch/issues/90940
+)
 
 TEST_MULTIGPU = TEST_CUDA_IPC and torch.cuda.device_count() > 1
 
@@ -644,9 +647,10 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
     def test_device_bad_call(self, device):
         # Initialize device
         t = torch.zeros(5, 5).to(device).cpu()
-        inq = mp.Queue()
-        outq = mp.Queue()
-        p = mp.Process(target=queue_get_exception, args=(device, inq, outq))
+        ctx = mp.get_context("fork")
+        inq = ctx.Queue()
+        outq = ctx.Queue()
+        p = ctx.Process(target=queue_get_exception, args=(device, inq, outq))
         p.start()
         inq.put(t)
         p.join()
@@ -658,16 +662,17 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
         stderr = TestCase.runWithPytorchAPIUsageStderr(
             f"""\
 import torch
-from torch.multiprocessing import Process
+from torch.multiprocessing import get_context
 def run(rank):
     torch.get_device_module("{device}").set_device(rank)
 if __name__ == "__main__":
     size = 2
     processes = []
+    ctx = get_context("fork")
     for rank in range(size):
         # it would work fine without the line below
         x = torch.rand(20, 2).to("{device}")
-        p = Process(target=run, args=(rank,))
+        p = ctx.Process(target=run, args=(rank,))
         p.start()
         processes.append(p)
     for p in processes:
@@ -1027,6 +1032,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])
     def test_rebuild_cuda_tensor(self, expandable, peer):
+        if expandable and TEST_WITH_ROCM and getRocmVersion() < (10, 2):
+            self.skipTest("expandable-segment IPC import fails before ROCm 10.2")
         if peer and (not TEST_MULTIGPU or not torch.cuda.can_device_access_peer(1, 0)):
             self.skipTest("requires peer access from cuda:1 to cuda:0")
         ctx = mp.get_context("spawn")
@@ -1057,6 +1064,17 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     mp.reductions.rebuild_cuda_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
+            if expandable and IS_LINUX and handle_type != 2:
+                # POSIX-fd handles are imported by duplicating the exporter's fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                # deny. Fabric handles never call it, and neither does the wrong-handle
+                # check above, so only the real import below is guarded. Probe by errno
+                # so only a denied syscall skips the test and a real import failure
+                # still fails. fd 0 exists in the child; EBADF would still mean the
+                # permission check passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
@@ -1086,6 +1104,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                 proc.join()
         self.assertEqual(proc.exitcode, 0)
 
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     def test_event(self):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
@@ -1198,6 +1218,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             subtest(torch.Event, name="generic_event"),
         ],
     )
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     def test_event_handle_exporter(self, event_cls):
         e0 = event_cls(enable_timing=False, interprocess=True)
 

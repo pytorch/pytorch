@@ -34,7 +34,6 @@ import torch.nn as nn
 from torch._C._autograd import DeviceType
 from torch._C._distributed_c10d import _SymmetricMemory
 from torch._logging._internal import trace_log
-from torch.distributed.distributed_c10d import _torchcomms_handles_backend
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import (
     FILE_SCHEMA,
@@ -59,80 +58,16 @@ from torch.testing._internal.distributed.multi_threaded_pg import (
 )
 
 
-def setup_torchcomms_pg(
-    backend: str,
-    rank: int,
-    world_size: int,
-    device: torch.device,
-    store_path: str,
-    group_name: str,
-) -> c10d.ProcessGroup:
-    """Build a bare ProcessGroup whose backend is a torchcomms _BackendWrapper.
-
-    Creates a torchcomms comm of the requested ``backend`` (e.g. ``nccl``,
-    ``ncclx``) and wraps it in ``_BackendWrapper``, then registers it as the
-    NCCL backend on a fresh ``ProcessGroup`` and publishes the group into
-    ``c10d._world`` so name-based lookups (e.g. ``symm_mem.rendezvous(...,
-    group=group_name)``) resolve to it.
-
-    Callers are responsible for choosing a ``group_name`` (and matching
-    ``store_path``) that is unique within the process — duplicates trip
-    ``_register_pg_in_world`` and the underlying FileStore.
-    """
-    import torchcomms
-
-    from torch.distributed.distributed_c10d import (
-        _BackendWrapper,
-        _register_pg_in_world,
-    )
-
-    file_store = c10d.FileStore(store_path, world_size)
-
-    os.environ["TORCHCOMM_RANK"] = str(rank)
-    os.environ["TORCHCOMM_SIZE"] = str(world_size)
-
-    tc_comm = torchcomms.new_comm(
-        backend,
-        device,
-        name=f"{group_name}_comm",
-        store=c10d.PrefixStore(f"{group_name}_tc/", file_store),
-        hints={"persistent_store": "true"},
-    )
-
-    pg = c10d.ProcessGroup(
-        c10d.PrefixStore(f"{group_name}_pg/", file_store),
-        tc_comm.get_rank(),
-        tc_comm.get_size(),
-    )
-    pg._register_backend(
-        tc_comm.get_device(),
-        c10d.ProcessGroup.BackendType.NCCL,
-        _BackendWrapper(tc_comm),
-    )
-    # _register_backend only updates the per-device map; backendType_ stays
-    # UNDEFINED. getDefaultBackend()-dependent setters (including
-    # use_pg_for_symm_mem_rendezvous) fail without this.
-    pg._set_default_backend(c10d.ProcessGroup.BackendType.NCCL)
-
-    pg._set_group_name(group_name)
-    _register_pg_in_world(
-        pg,
-        backend_name=backend,
-        store=file_store,
-        group_name=group_name,
-        backend_config=backend,
-        rank_mapping={r: r for r in range(world_size)},
-    )
-
-    return pg
-
-
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 ACCELERATOR_DIST_BACKENDS = ["nccl", "xccl", "hccl"]
 DDP_RANK_DEVICES = ["cuda", "xpu"]
 HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU
+# Rank and world size fields before anything assigns them.
+# This is distinct from MAIN_PROCESS_RANK (-1) which is an assigned value meaning
+# this process dispatches to workers instead of running the test body.
+UNSET = -2
 
 
 def _run_with_nested_graph_breaks(
@@ -170,6 +105,7 @@ TEST_SKIPS = {
     ),
     "importerror": TestSkip(88, "Test skipped due to missing import"),
     "no_accelerator": TestSkip(89, "accelerator is not available."),
+    "single_node": TestSkip(90, "Skipped because the world spans multiple nodes."),
 }
 
 
@@ -334,6 +270,16 @@ def requires_world_size(n: int):
         )(func)
 
     return decorator
+
+
+def requires_single_node(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        if self.world_size != self.local_world_size:
+            sys.exit(TEST_SKIPS["single_node"].exit_code)
+        return func(self, *args, **kwargs)
+
+    return wrapper
 
 
 def get_required_world_size(obj: Any, default: int) -> int:
@@ -578,11 +524,14 @@ def requires_multicast_support():
 def evaluate_platform_supports_symm_mem():
     if TEST_CUDA:
         if TEST_WITH_ROCM:
-            arch_list = ["gfx942", "gfx950", "gfx1250"]
-            for arch in arch_list:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
-            return False
+            # gfx1250-strict is its own offload target. The rocSHMEM build
+            # includes it only for ROCm >= 10.3. See ROCSHMEM_SUPPORTED_ARCH
+            # in caffe2/CMakeLists.txt.
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            archs = ("gfx942", "gfx950", "gfx1250")
+            if _rocm_version_tuple() >= (10, 3):
+                archs = archs + ("gfx1250-strict",)
+            return gcn_name.split(":", 1)[0] in archs
         else:
             return True
     elif TEST_XPU:
@@ -848,6 +797,27 @@ def cleanup_temp_dir() -> None:
         tmp_dir.cleanup()
 
 
+def _try_get_result(
+    process: torch.multiprocessing.Process,
+    completion_queue: torch.multiprocessing.Queue,
+) -> Any:
+    """Get the process's result without blocking. Returns None while the process
+    is still running, and an exception if it exited without putting a result."""
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        pass
+    if process.is_alive():
+        return None
+    # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
+    # This can happen if the process put its result and exited right before is_alive() was checked.
+    # So do a final non-blocking get before considering it a crash.
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        return RuntimeError(f"Exited with {process.exitcode}")
+
+
 def retrieve_result_from_completion_queue(
     process: torch.multiprocessing.Process,
     completion_queue: torch.multiprocessing.Queue,
@@ -856,22 +826,25 @@ def retrieve_result_from_completion_queue(
     """Get result from the completion_queue associated with process.
 
     When the process finished without putting a result or the timeout expired an exception instance will be returned"""
-    queue_timeout = 120 if timeout is None else max(10, min(120, timeout // 4))
-    start_time = time.time()
-    # Periodically check the process for liveness
+    poll_interval = 0.5
+    start_time = time.monotonic()
+    # Periodically check the process for liveness without blocking for tens of
+    # seconds on a queue owned by an already-dead worker.
     while True:
-        try:
-            return completion_queue.get(timeout=queue_timeout)
-        except queue.Empty:
-            # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
-            # This can happen if the timeout occurred just before the process put its result and terminated.
-            # So do a last check for emptiness before considering it as a failure.
-            if not process.is_alive() and completion_queue.empty():
-                return RuntimeError(f"Exited with {process.exitcode}")
+        rv = _try_get_result(process, completion_queue)
+        if rv is not None:
+            return rv
+        wait = poll_interval
         if timeout is not None:
-            elapsed = time.time() - start_time
-            if elapsed > timeout:
-                return RuntimeError(f"Process timed out after {elapsed}s")
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                return RuntimeError(f"Process timed out after {elapsed:.1f}s")
+            wait = min(poll_interval, remaining)
+        try:
+            return completion_queue.get(timeout=wait)
+        except queue.Empty:
+            continue
 
 
 # Most tests operate with this worldsize
@@ -917,6 +890,31 @@ class MultiProcessTestCase(TestCase):
     @property
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
+
+    # Overridden by a cross-node launcher.
+    # Otherwise the whole world is local and the local_rank is global rank.
+    _local_world_size: int = UNSET
+    _local_rank: int = UNSET
+
+    @property
+    def local_rank(self) -> int:
+        if self._local_rank == UNSET:
+            return self.rank
+        return self._local_rank
+
+    @local_rank.setter
+    def local_rank(self, value: int) -> None:
+        self._local_rank = value
+
+    @property
+    def local_world_size(self) -> int:
+        if self._local_world_size == UNSET:
+            return self.world_size
+        return self._local_world_size
+
+    @local_world_size.setter
+    def local_world_size(self, value: int) -> None:
+        self._local_world_size = value
 
     def join_or_run(self, fn):
         @wraps(fn)
@@ -1852,20 +1850,26 @@ class MultiProcContinuousTest(TestCase):
     # Class variables:
     MAIN_PROCESS_RANK = -1
     # number of test processes
-    world_size: int = -2  # unset state
+    world_size: int = UNSET  # unset state
     # rank of the current process
-    rank: int = -2  # unset state
+    rank: int = UNSET  # unset state
+    # Node-local rank and world size, set by _worker_loop alongside rank.
+    # Left unset if paths bypass _worker_loop.
+    local_world_size: int = UNSET  # unset state
+    local_rank: int = UNSET  # unset state
     # Rendezvous file
     rdvz_file: str | None = None
     # timeout configured per class
     timeout: timedelta = timedelta(seconds=120)
+    # How long the other ranks get to finish after a rank fails
+    failure_grace_seconds: float = 30.0
     # Poison pill for rest of tests if one of them fails
     poison_pill: bool = False
     # Flag for lazy process spawning (to support instantiate_device_type_tests)
     _processes_spawned: bool = False
 
     @classmethod
-    def backend_str(cls) -> str | None:
+    def backend_str(cls, device) -> str | None:
         """
         ProcessGroup backend str.
         To be customized by sub test classes, e.g. "nccl".
@@ -1874,8 +1878,8 @@ class MultiProcContinuousTest(TestCase):
         return None
 
     # Please override if you intend to test on specific device type
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         curr_device = torch.accelerator.current_accelerator()
         if curr_device is None:
             return "cpu"
@@ -1894,14 +1898,16 @@ class MultiProcContinuousTest(TestCase):
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        # rank should be local_rank for tests running on <= 8 gpus which is how all these tests are designed
-        # and we expect LOCAL_RANK set by torchrun. Setting it lets init_device_mesh set the device without
-        # issuing a warning
-        os.environ["LOCAL_RANK"] = str(rank)
+        # cls.local_rank set by _worker_loop before this runs.
+        # `init_device_mesh` reads LOCAL_RANK to select the device without warning.
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = c10d.FileStore(rdvz_file, world_size)
         # create nccl processgroup with opts
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
         c10d.init_process_group(
-            backend=cls.backend_str(),
+            backend=cls.backend_str(device),
             world_size=world_size,
             rank=rank,
             store=store,
@@ -1917,7 +1923,9 @@ class MultiProcContinuousTest(TestCase):
         # Get the test function from the test class
         self = cls(test_name)
         self.rank = cls.rank
+        self.local_rank = cls.local_rank
         self.world_size = cls.world_size
+        self.local_world_size = cls.local_world_size
         test_fn = getattr(self, test_name)
 
         # Ensure all the ranks use the same seed.
@@ -1939,11 +1947,16 @@ class MultiProcContinuousTest(TestCase):
             )
         # set class variables for the test class
         cls.rank = rank
+        cls.local_rank = rank
         cls.world_size = world_size
+        cls.local_world_size = world_size
 
         # Initialize the process group
         # Some tests override _init_pg and oversubscribe before per-test skips run.
-        backend = cls.backend_str()
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
+        backend = cls.backend_str(device)
         is_nccl = backend in ("nccl", "nccl2", "nccl-lazy")
         if is_nccl and world_size > torch.accelerator.device_count():
             os.environ["NCCL_MULTI_RANK_GPU_ENABLE"] = "1"
@@ -2074,7 +2087,7 @@ class MultiProcContinuousTest(TestCase):
             world_size = cls.world_size
 
         # If world_size is not set (== -2), use device count
-        if world_size == -2:
+        if world_size == UNSET:
             world_size = torch.get_device_module(device_type).device_count()
             if world_size == 0:
                 raise unittest.SkipTest(f"No {device_type} devices available")
@@ -2103,28 +2116,23 @@ class MultiProcContinuousTest(TestCase):
         if cls.__dict__.get("_processes_spawned", False):
             return
 
-        # Handle method, property, and string attribute for device_type
-        # (instantiate_device_type_tests sets device_type as a string attribute,
-        # making this compatible as a drop-in replacement for MultiProcessTestCase)
-        device_type_attr = cls.__dict__.get("device_type", cls.device_type)
-        if isinstance(device_type_attr, classmethod):
-            device_type = device_type_attr.__func__(cls)
-        elif isinstance(device_type_attr, property):
+        # device_type is a string attribute on instantiated classes and a
+        # property on legacy test bases (instantiate_device_type_tests sets
+        # it as a class attribute, making this a drop-in replacement for
+        # MultiProcessTestCase).
+        device_type = cls.device_type
+        if isinstance(device_type, property):
             # Note: fget expects an instance but we pass cls since no instance
-            # exists yet. This works because DTensorTestMixin.device_type only
-            # accesses class-level attributes (world_size, module constants).
-            device_type = device_type_attr.fget(cls)
-        elif callable(device_type_attr):
-            device_type = device_type_attr()
-        else:
-            device_type = device_type_attr
+            # exists yet. This works because device_type properties only
+            # access class-level attributes.
+            device_type = device_type.fget(cls)
 
         # Get world_size (handles both class variable and property)
         cls.world_size = cls._get_world_size(device_type)
 
         # Check if the specified backend is available before spawning processes.
         # is_backend_available covers OOT/third-party backends too.
-        backend = cls.backend_str() if callable(cls.backend_str) else cls.backend_str
+        backend = cls.backend_str(device_type)
         if backend is not None and not c10d.is_backend_available(backend):
             raise unittest.SkipTest(f"Backend '{backend}' is not available")
 
@@ -2190,14 +2198,53 @@ class MultiProcContinuousTest(TestCase):
         # I am the dispatcher
         self.rank = self.MAIN_PROCESS_RANK
 
-        # If this test class hits an exception in one test, skip the rest of tests
-        if self.__class__.poison_pill:
+        # If this test class hits an exception in one test, skip the rest of tests.
+        # Check the class's own dict: a subclass must not inherit the pill from a
+        # base test class that already ran, else one failure in the base class
+        # skips every test in the subclass (see _ensure_processes_spawned).
+        if self.__class__.__dict__.get("poison_pill", False):
             raise unittest.SkipTest(f"Previous test failed, skipping {self.id()}")
 
         # Enqueue "current test" to all workers
         for i, task_queue in enumerate(self.task_queues):
             logger.debug(f"Sending Rank {i}: {self.id()}")  # noqa: G004
             task_queue.put(self.id())
+
+    def _wait_for_workers(self) -> dict[int, Any]:
+        # Poll every rank instead of one at a time: a rank that fails leaves the
+        # others blocked in any collective they share with it (e.g. the barrier
+        # after each run_subtests subtest), so waiting on a blocked rank first
+        # hides the failure until the timeout. Ranks still running
+        # failure_grace_seconds after a rank fails are killed and reported as
+        # timed out. Results are in the order the ranks stopped.
+        timeout = get_timeout(self.id())
+        start = time.monotonic()
+        deadline = start + timeout
+        pending = dict(enumerate(zip(self.processes, self.completion_queues)))
+        results: dict[int, Any] = {}
+        failed_rank = None
+        while pending and time.monotonic() < deadline:
+            for rank, (p, q) in list(pending.items()):
+                rv = _try_get_result(p, q)
+                if rv is None:
+                    continue
+                del pending[rank]
+                results[rank] = rv
+                is_failure = not isinstance(rv, (str, unittest.SkipTest))
+                if is_failure and failed_rank is None:
+                    failed_rank = rank
+                    grace_deadline = time.monotonic() + self.failure_grace_seconds
+                    deadline = min(deadline, grace_deadline)
+            time.sleep(0.01)
+        for rank, (p, _) in pending.items():
+            elapsed = time.monotonic() - start
+            msg = f"Process timed out after {elapsed:.1f}s"
+            if failed_rank is not None:
+                p.kill()
+                p.join()
+                msg += f", killed while still running after rank {failed_rank} failed"
+            results[rank] = RuntimeError(msg)
+        return results
 
     def _worker_run_main_wait(self, fn):
         @wraps(fn)
@@ -2209,12 +2256,7 @@ class MultiProcContinuousTest(TestCase):
                 # any rank takes precedence over a skip on another.
                 failure = None
                 skip = None
-                for i, (p, completion_queue) in enumerate(
-                    zip(self.processes, self.completion_queues)
-                ):
-                    rv = retrieve_result_from_completion_queue(
-                        p, completion_queue, timeout=get_timeout(self.id())
-                    )
+                for i, rv in self._wait_for_workers().items():
                     if isinstance(rv, unittest.SkipTest):
                         skip = skip or rv
                         continue
@@ -2223,12 +2265,22 @@ class MultiProcContinuousTest(TestCase):
                             f"Expected rv == self.id(), got {rv} != {self.id()}"
                         )
                     if isinstance(rv, BaseException):
-                        if failure is None:
-                            logger.warning(
-                                f"Detected failure from Rank {i} in: {self.id()}, "  # noqa: G004
-                                f"skipping rest of tests in Test class: {self.__class__.__name__}"
+                        logger.warning(
+                            f"Detected failure from Rank {i} in: {self.id()}: {rv!r}"  # noqa: G004
+                        )
+                        self.__class__.poison_pill = True
+                        # Prefer a worker's actual Python exception over a generic
+                        # process crash/timeout from a peer that hung waiting on it.
+                        is_generic_crash = isinstance(rv, RuntimeError) and str(
+                            rv
+                        ).startswith(("Exited with ", "Process timed out after "))
+                        if failure is None or (
+                            isinstance(failure, RuntimeError)
+                            and str(failure).startswith(
+                                ("Exited with ", "Process timed out after ")
                             )
-                            self.__class__.poison_pill = True
+                            and not is_generic_crash
+                        ):
                             failure = rv
                         continue
 
@@ -2268,66 +2320,3 @@ class MultiProcContinuousTest(TestCase):
                 raise ValueError(
                     f"no such test method in {self.__class__}: {methodName}"
                 ) from e
-
-
-class C10dTorchCommsTestBase(MultiProcContinuousTest):
-    world_size: int = DEFAULT_WORLD_SIZE
-
-    @staticmethod
-    def backend(device) -> str:
-        if "cuda" in device:
-            return "nccl"
-        elif "hpu" in device:
-            return "hccl"
-        elif "xpu" in device:
-            return "xccl"
-        else:
-            return "gloo"
-
-    @classmethod
-    def backend_str(cls) -> str:
-        device_type = cls.device_type
-        if callable(device_type):
-            device_type = device_type()
-        return cls.backend(device_type)
-
-    def _skip_if_backend_unavailable(self, device: str) -> None:
-        backend_name = self.backend(device)
-        if TEST_WITH_ROCM and backend_name == "nccl":
-            backend_name = "rccl"
-        if not _torchcomms_handles_backend(backend_name):
-            self.skipTest(f"torchcomms {backend_name} backend is not available")
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        torch.distributed.config.use_torchcomms = True
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = str(find_free_port())
-        os.environ["TORCHCOMM_RANK"] = str(rank)
-        os.environ["TORCHCOMM_SIZE"] = str(world_size)
-        os.environ["TORCHCOMM_STORE_PATH"] = rdvz_file
-        super()._init_pg(rank, world_size, rdvz_file)
-        # Set up accelerator device if using nccl/xccl backend
-        backend = cls.backend_str()
-        if "nccl" in backend or "xccl" in backend:
-            accelerator = torch.accelerator.current_accelerator()
-            if accelerator:
-                device = torch.device(f"{accelerator.type}:{rank}")
-                torch.set_default_device(device)
-                torch.accelerator.set_device_index(device)
-            else:
-                raise RuntimeError(
-                    f"Expected to find an accelerator when initializing process group with {backend} backend, but got None"
-                )
-
-    def setUp(self) -> None:
-        device_type = self.__class__.device_type
-        logger.debug("Setting up test: %s on device type: %s", self.id(), device_type)
-        if callable(device_type):
-            device_type = device_type()
-        self._skip_if_backend_unavailable(str(device_type))
-        super().setUp()
-
-    def rank_to_device(self, device):
-        num_visible_devices = torch.get_device_module(device).device_count()
-        return {i: [i % num_visible_devices] for i in range(self.world_size)}

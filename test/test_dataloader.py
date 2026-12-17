@@ -25,9 +25,12 @@ from torch._utils import ExceptionWrapper
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    skipCUDAIf,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_CI,
     IS_JETSON,
     IS_LINUX,
@@ -37,11 +40,11 @@ from torch.testing._internal.common_utils import (
     load_tests,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfNoDill,
     skipIfRocm,
     skipIfXpu,
     slowTest,
-    TEST_CUDA,
     TEST_NUMPY,
     TEST_WITH_ASAN,
     TEST_WITH_TSAN,
@@ -120,11 +123,24 @@ TEST_PIN_MEMORY = torch.accelerator.is_available() and not (
 # Mixing different start method is a recipe for disaster (e.g., using a fork
 # `mp.Event` with a spawn `mp.Process` segfaults). So we set this globally
 # to avoid bugs.
-#
+
 # Get a multiprocessing context because some test / third party library will
 # set start_method when imported, and setting again triggers `RuntimeError`.
 mp = mp.get_context(method="spawn")
 
+# test_multiprocessing_contexts and test_nested_tensor_multiprocessing ask for
+# forkserver explicitly. On Python 3.14 that server imports __main__ before
+# os.fork(). Importing this module runs is_available() here and in
+# common_utils, which registers the accelerator at-fork handler, so every
+# worker forked from that server fails to initialize the accelerator.
+# Preload torch instead of __main__. Importing torch does not initialize the
+# accelerator (see test_lazy_init) and workers still share that import.
+# This is a test workaround. A user script that touches the accelerator at
+# import and then uses forkserver, explicitly or as the 3.14 default on
+# non-macOS POSIX, still fails. torch.utils.data and torch.multiprocessing
+# do not handle that case.
+if "forkserver" in torch.multiprocessing.get_all_start_methods():
+    torch.multiprocessing.set_forkserver_preload(["torch"])
 
 # 60s of timeout?
 # Yes, in environments where physical CPU resources are shared, e.g., CI, the
@@ -137,9 +153,12 @@ mp = mp.get_context(method="spawn")
 JOIN_TIMEOUT = 60.0  # seconds
 
 
-supported_multiprocessing_contexts = [None] + list(
-    torch.multiprocessing.get_all_start_methods()
-)
+# fork is unsafe on macOS: the objc runtime aborts forked children of multithreaded parents
+supported_multiprocessing_contexts = [None] + [
+    method
+    for method in torch.multiprocessing.get_all_start_methods()
+    if not (IS_MACOS and method in ("fork", "forkserver"))
+]
 
 
 # The following collate functions are defined globally here for pickle purposes.
@@ -359,13 +378,14 @@ class TestDatasetRandomSplit(TestCase):
         self.assertEqual(subset_of_subset1[0:-1:2], dataset[idx[0:-1:2]])
 
 
-class CUDACountingDataset(Dataset):
-    def __init__(self, n):
+class DeviceCountingDataset(Dataset):
+    def __init__(self, n, device):
         super().__init__()
         self.n = n
+        self.device = device
 
     def __getitem__(self, i):
-        return torch.as_tensor(i, device="cuda")
+        return torch.as_tensor(i, device=self.device)
 
     def __len__(self):
         return self.n
@@ -772,6 +792,69 @@ class SleepDataset(Dataset):
         return self.size
 
 
+class StuckDataset(Dataset):
+    # Item i hangs if i < len(stuck_events), after setting stuck_events[i].
+    def __init__(self, size, stuck_events):
+        self.size = size
+        self.stuck_events = stuck_events
+
+    def __getitem__(self, idx):
+        if idx < len(self.stuck_events):
+            self.stuck_events[idx].set()
+            # Like a hung read. Bounded so that a failing test cannot leak the worker.
+            time.sleep(2 * JOIN_TIMEOUT)
+        return idx
+
+    def __len__(self):
+        return self.size
+
+
+def _ignore_sigterm_worker_init_fn(worker_id):
+    # Replaces the SIGTERM handler that DataLoader installs in its workers.
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class _FakeWorker:
+    # Stands in for a worker process. Joining a live one uses up the whole
+    # timeout on the fake clock. If join_error is set, the next join() raises it.
+    def __init__(self, clock, ignores_sigterm=False, signal_error=None):
+        self.clock = clock
+        self.ignores_sigterm = ignores_sigterm
+        self.signal_error = signal_error
+        self.join_error = None
+        self.alive = True
+        self.calls = []
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.signal_error is not None:
+            raise self.signal_error
+        self.alive = self.ignores_sigterm
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+        if self.join_error is not None:
+            error, self.join_error = self.join_error, None
+            raise error
+        if self.alive:
+            self.clock.now += timeout
+
+
 class SeedDataset(Dataset):
     def __init__(self, size):
         self.size = size
@@ -868,6 +951,33 @@ def _test_timeout_pin_memory(persistent_workers):
         persistent_workers=persistent_workers,
     )
     _ = next(iter(dataloader))
+
+
+def _test_timeout_with_stuck_worker_ignoring_sigterm(persistent_workers):
+    # See https://github.com/pytorch/pytorch/issues/207712. Unless the
+    # DataLoader kills the stuck worker, multiprocessing joins it without a
+    # timeout when this process exits.
+    stuck_event = torch.multiprocessing.Event()
+    dataloader = DataLoader(
+        StuckDataset(10, [stuck_event]),
+        num_workers=2,
+        timeout=1,
+        worker_init_fn=_ignore_sigterm_worker_init_fn,
+        persistent_workers=persistent_workers,
+    )
+    it = iter(dataloader)
+    if not stuck_event.wait(JOIN_TIMEOUT):
+        raise AssertionError("Expected a worker to block in __getitem__")
+    try:
+        next(it)
+    except RuntimeError as e:
+        if "DataLoader timed out" not in str(e):
+            raise
+    else:
+        raise AssertionError("Expected the DataLoader to time out")
+    # Shortens the joins in `_shutdown_workers`; workers are unaffected.
+    with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+        del it, dataloader
 
 
 def _test_large_sampler_indices(persistent_workers):
@@ -1499,6 +1609,21 @@ except RuntimeError as e:
                 )
             finally:
                 p.terminate()
+
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
+    def test_timeout_with_stuck_worker_ignoring_sigterm(self):
+        p = ErrorTrackingProcess(
+            target=_test_timeout_with_stuck_worker_ignoring_sigterm,
+            args=(self.persistent_workers,),
+        )
+        p.start()
+        p.join(JOIN_TIMEOUT)
+        try:
+            self.assertFalse(p.is_alive())
+            self.assertIsNone(p.exception)
+            self.assertEqual(p.exitcode, 0)
+        finally:
+            p.terminate()
 
     def test_large_sampler_indices(self):
         # Test that the data loader cleanly exit when the process errors
@@ -2966,14 +3091,16 @@ except RuntimeError as e:
 class TestDataLoaderDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @parametrize(
         "context",
         [ctx for ctx in supported_multiprocessing_contexts if ctx is not None],
     )
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
     def test_nested_tensor_multiprocessing(self, device, context):
-        # The 'fork' multiprocessing context doesn't work for CUDA so skip it
-        if "cuda" in device and context == "fork":
+        # The 'fork' multiprocessing context doesn't work for accelerators so skip it
+        if device != "cpu" and context == "fork":
             self.skipTest(
                 f"{context} multiprocessing context not supported for {device}"
             )
@@ -3019,10 +3146,11 @@ class TestDataLoaderDevice(TestCase):
         "context",
         [ctx for ctx in supported_multiprocessing_contexts if ctx is not None],
     )
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
     def test_sparse_tensor_multiprocessing(self, device, context):
-        # The 'fork' multiprocessing context doesn't work for CUDA so skip it
-        if "cuda" in device and context == "fork":
+        # The 'fork' multiprocessing context doesn't work for accelerators so skip it
+        if device != "cpu" and context == "fork":
             self.skipTest(
                 f"{context} multiprocessing context not supported for {device}"
             )
@@ -3543,32 +3671,32 @@ if __name__ == '__main__':
     TEST_WITH_ASAN,
     "DataLoader tests hang in ASAN, see: https://github.com/pytorch/pytorch/issues/66223",
 )
-class TestDataLoaderCUDA(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestDataLoaderMultiProcessing(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
         self.data = torch.randn(100, 2, 3, 5)
         self.labels = torch.randperm(50).repeat(2)
         self.dataset = TensorDataset(self.data, self.labels)
-        self.persistent_workers = False
 
-    def _get_data_loader(self, dataset, **kwargs):
-        persistent_workers = kwargs.get("persistent_workers", self.persistent_workers)
-        if persistent_workers and kwargs.get("num_workers", 0) == 0:
-            persistent_workers = False
-        kwargs["persistent_workers"] = persistent_workers
-        return DataLoader(dataset, **kwargs)
-
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiple_dataloaders(self):
+    @parametrize("persistent_workers", [False, True])
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
+    def test_multiple_dataloaders(self, persistent_workers):
         for multiprocessing_context in supported_multiprocessing_contexts:
-            loader1_it = iter(self._get_data_loader(self.dataset, num_workers=1))
+            loader1_it = iter(
+                DataLoader(
+                    self.dataset,
+                    num_workers=1,
+                    persistent_workers=persistent_workers,
+                )
+            )
             loader2_it = iter(
-                self._get_data_loader(
+                DataLoader(
                     self.dataset,
                     num_workers=2,
                     multiprocessing_context=multiprocessing_context,
+                    persistent_workers=persistent_workers,
                 )
             )
             next(loader1_it)
@@ -3580,52 +3708,152 @@ class TestDataLoaderCUDA(TestCase):
             del loader1_it
             del loader2_it
 
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiprocessing_contexts(self):
-        reference = [
-            torch.arange(3),
-            torch.arange(3, 6),
-            torch.arange(6, 9),
-            torch.arange(9, 11),
-        ]
-        counting_ds_n = 11
-        dl_common_args = dict(num_workers=3, batch_size=3, pin_memory=False)
-        for ctx in supported_multiprocessing_contexts:
-            # windows and jetson devices don't support sharing cuda tensor; ROCm does not yet fully support IPC
-            if (
-                ctx in ["spawn", "forkserver"]
-                and TEST_CUDA
-                and not IS_WINDOWS
-                and not IS_JETSON
-            ):
-                ds_cls = CUDACountingDataset
+    @parametrize("ignore_sigterm", [False, True])
+    @parametrize(
+        "context", [c for c in supported_multiprocessing_contexts if c is not None]
+    )
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
+    def test_shutdown_stuck_worker(self, context, ignore_sigterm):
+        # A worker that survives terminate() must be killed, otherwise
+        # multiprocessing joins it without a timeout at interpreter exit.
+        stuck_event = mp.get_context(context).Event()
+        loader = DataLoader(
+            StuckDataset(4, [stuck_event]),
+            num_workers=1,
+            worker_init_fn=_ignore_sigterm_worker_init_fn if ignore_sigterm else None,
+            multiprocessing_context=context,
+        )
+        it = iter(loader)
+        (worker,) = it._workers
+        # Shorten the shutdown joins only when the worker ignores SIGTERM. A
+        # worker that obeys it can take over a second to exit on a busy machine,
+        # and would then be killed.
+        interval = 1.0 if ignore_sigterm else _utils.MP_STATUS_CHECK_INTERVAL
+        try:
+            self.assertTrue(stuck_event.wait(JOIN_TIMEOUT))
+            # Shut down explicitly; the test should not depend on when the
+            # iterator's last reference is released.
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            worker.join(JOIN_TIMEOUT)
+            self.assertFalse(worker.is_alive())
+            if ignore_sigterm:
+                self.assertEqual(worker.exitcode, -signal.SIGKILL)
             else:
-                ds_cls = CountingDataset
-            self.assertEqual(
-                reference,
-                list(
-                    self._get_data_loader(
-                        ds_cls(counting_ds_n),
-                        multiprocessing_context=ctx,
-                        **dl_common_args,
-                    )
-                ),
-            )
-            if ctx is not None:
-                # test ctx object
-                ctx = mp.get_context(ctx)
-                self.assertEqual(
-                    reference,
-                    list(
-                        self._get_data_loader(
-                            ds_cls(counting_ds_n),
-                            multiprocessing_context=ctx,
-                            **dl_common_args,
-                        )
-                    ),
-                )
+                # The worker's SIGTERM handler exits cleanly only if the parent
+                # sent the signal, and a forkserver worker's parent is the server.
+                self.assertIn(worker.exitcode, (0, -signal.SIGTERM))
+        finally:
+            # Stop SIGCHLD tracking first, so a fallback kill is not reported
+            # as a worker failure.
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            if worker.is_alive():
+                worker.kill()
+                worker.join(JOIN_TIMEOUT)
 
-    def _test_multiprocessing_iterdatapipe(self, with_dill):
+    def test_terminate_then_kill_shares_waits(self):
+        clock = _FakeClock()
+        stuck = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(3)]
+        healthy = _FakeWorker(clock)
+        exited = _FakeWorker(clock)
+        exited.alive = False
+        with mock.patch.object(dataloader, "time", clock):
+            dataloader._terminate_then_kill([*stuck, healthy, exited], 5.0)
+        # One shared wait after SIGTERM; killed workers exit at once and are
+        # still joined.
+        self.assertEqual(clock.now, 5.0)
+        for w in stuck:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(healthy.calls, ["terminate", "join"])
+        self.assertEqual(exited.calls, [])
+
+    def test_terminate_then_kill_continues_after_a_signal_error(self):
+        clock = _FakeClock()
+        stuck = _FakeWorker(clock, ignores_sigterm=True)
+        failing = _FakeWorker(clock, signal_error=PermissionError("injected"))
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(PermissionError, "injected"):
+                dataloader._terminate_then_kill([stuck, failing], 5.0)
+        # The error does not stop the other worker from being killed.
+        self.assertEqual(stuck.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(failing.calls, ["terminate", "kill", "join"])
+        self.assertFalse(stuck.is_alive() or failing.is_alive())
+
+    def test_terminate_then_kill_continues_after_a_join_error(self):
+        # E.g., the SIGCHLD handler raises in join() when a worker of another
+        # DataLoader fails while this one waits after SIGTERM.
+        clock = _FakeClock()
+        workers = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(2)]
+        workers[0].join_error = RuntimeError("injected")
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                dataloader._terminate_then_kill(workers, 5.0)
+        # The other join and the SIGKILL step still run, within the same waits.
+        for w in workers:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+            self.assertFalse(w.is_alive())
+        self.assertEqual(clock.now, 5.0)
+
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
+    def test_shutdown_stuck_workers_escalate_together(self):
+        # Stuck workers that ignore SIGTERM are terminated together and then
+        # killed together, so the escalation does not wait once per worker.
+        num_workers, interval = 6, 1.0
+        stuck_events = [mp.Event() for _ in range(num_workers)]
+        loader = DataLoader(
+            StuckDataset(2 * num_workers, stuck_events),
+            num_workers=num_workers,
+            worker_init_fn=_ignore_sigterm_worker_init_fn,
+        )
+        it = iter(loader)
+        workers = it._workers
+        try:
+            for event in stuck_events:
+                self.assertTrue(event.wait(JOIN_TIMEOUT))
+            start = time.monotonic()
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            elapsed = time.monotonic() - start
+            for w in workers:
+                w.join(JOIN_TIMEOUT)
+                self.assertEqual(w.exitcode, -signal.SIGKILL)
+            # The graceful joins still wait one interval per stuck worker, but
+            # the SIGTERM step waits one shared interval for all of them.
+            # Serial escalation took about 2 * num_workers * interval in total.
+            self.assertLess(elapsed, 1.5 * num_workers * interval)
+        finally:
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            for w in workers:
+                if w.is_alive():
+                    w.kill()
+                    w.join(JOIN_TIMEOUT)
+
+    @parametrize("early_exit", [False, True])
+    @parametrize("persistent_workers", [False, True])
+    def test_shutdown_graceful_workers(self, persistent_workers, early_exit):
+        loader = DataLoader(
+            self.dataset,
+            batch_size=2,
+            num_workers=2,
+            worker_init_fn=_ignore_sigterm_worker_init_fn,
+            persistent_workers=persistent_workers,
+        )
+        it = iter(loader)
+        workers = it._workers
+        try:
+            for i, _ in enumerate(it):
+                if early_exit and i == 2:
+                    break
+        finally:
+            it._shutdown_workers()
+            del it, loader
+        for w in workers:
+            w.join(JOIN_TIMEOUT)
+            self.assertEqual(w.exitcode, 0)
+
+    def _test_multiprocessing_iterdatapipe(self, with_dill, persistent_workers):
         # Testing to make sure that function from global scope (e.g. imported from library) can be serialized
         # and used with multiprocess DataLoader
 
@@ -3642,14 +3870,18 @@ class TestDataLoaderCUDA(TestCase):
         )
 
         dl_common_args = dict(
-            num_workers=2, batch_size=2, shuffle=True, pin_memory=False
+            num_workers=2,
+            batch_size=2,
+            shuffle=True,
+            pin_memory=False,
+            persistent_workers=persistent_workers,
         )
         for ctx in supported_multiprocessing_contexts:
             self.assertEqual(
                 reference,
                 [
                     t.type(torch.int64)
-                    for t in self._get_data_loader(
+                    for t in DataLoader(
                         datapipe, multiprocessing_context=ctx, **dl_common_args
                     )
                 ],
@@ -3661,31 +3893,83 @@ class TestDataLoaderCUDA(TestCase):
                     reference,
                     [
                         t.type(torch.int64)
-                        for t in self._get_data_loader(
+                        for t in DataLoader(
                             datapipe, multiprocessing_context=ctx, **dl_common_args
                         )
                     ],
                 )
 
+    @parametrize("persistent_workers", [False, True])
     @skipIfNoNumpy
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiprocessing_iterdatapipe(self):
-        self._test_multiprocessing_iterdatapipe(with_dill=False)
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
+    def test_multiprocessing_iterdatapipe(self, persistent_workers):
+        self._test_multiprocessing_iterdatapipe(
+            with_dill=False, persistent_workers=persistent_workers
+        )
 
+    @parametrize("persistent_workers", [False, True])
     @unittest.expectedFailure
     @skipIfNoNumpy
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
     @skipIfNoDill
-    def test_multiprocessing_iterdatapipe_with_dill(self):
-        self._test_multiprocessing_iterdatapipe(with_dill=True)
+    def test_multiprocessing_iterdatapipe_with_dill(self, persistent_workers):
+        self._test_multiprocessing_iterdatapipe(
+            with_dill=True, persistent_workers=persistent_workers
+        )
 
 
-class TestDataLoaderCUDAPersistentWorkers(TestDataLoaderCUDA):
-    hw_classification = HardwareClassification.CUDA
+@unittest.skipIf(
+    TEST_WITH_TSAN,
+    "Fails with TSAN with the following error: starting new threads after multi-threaded "
+    "fork is not supported. Dying (set die_after_fork=0 to override)",
+)
+@unittest.skipIf(
+    TEST_WITH_ASAN,
+    "DataLoader tests hang in ASAN, see: https://github.com/pytorch/pytorch/issues/66223",
+)
+class TestDataLoaderMultiProcessingDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self):
-        super().setUp()
-        self.persistent_workers = True
+    @parametrize("persistent_workers", [False, True])
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
+    def test_multiprocessing_contexts(self, device, persistent_workers):
+        reference = [
+            torch.arange(3),
+            torch.arange(3, 6),
+            torch.arange(6, 9),
+            torch.arange(9, 11),
+        ]
+        counting_ds_n = 11
+        dl_common_args = dict(
+            num_workers=3,
+            batch_size=3,
+            pin_memory=False,
+            persistent_workers=persistent_workers,
+        )
+        for ctx in supported_multiprocessing_contexts:
+            # windows and jetson devices don't support sharing accelerator tensors;
+            # ROCm does not yet fully support IPC
+            if (
+                ctx in ["spawn", "forkserver"]
+                and device != "cpu"
+                and not IS_WINDOWS
+                and not IS_JETSON
+            ):
+                ds = DeviceCountingDataset(counting_ds_n, device)
+            else:
+                ds = CountingDataset(counting_ds_n)
+            self.assertEqual(
+                reference,
+                list(DataLoader(ds, multiprocessing_context=ctx, **dl_common_args)),
+            )
+            if ctx is not None:
+                # test ctx object
+                ctx = mp.get_context(ctx)
+                self.assertEqual(
+                    reference,
+                    list(DataLoader(ds, multiprocessing_context=ctx, **dl_common_args)),
+                )
 
 
 class NamedTupleDataset(Dataset):
@@ -4028,6 +4312,10 @@ class TestOutOfOrderDataLoader(TestCase):
 
 
 instantiate_device_type_tests(TestDataLoaderDevice, globals(), allow_xpu=True)
+instantiate_parametrized_tests(TestDataLoaderMultiProcessing)
+instantiate_device_type_tests(
+    TestDataLoaderMultiProcessingDevice, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":

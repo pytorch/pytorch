@@ -7,9 +7,12 @@ import logging
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import threading
 import unittest
 import uuid
 import zipfile
@@ -44,6 +47,12 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.static_triton_launcher import (
+    _AMDHSA_STATIC_LDS,
+    _hsaco_static_lds,
+    _uses_static_amd_lds,
+    hip_kernel_uses_static_lds,
+)
 from torch._inductor.select_algorithm import TritonTemplate
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
@@ -66,13 +75,13 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import (
     CDNA2OrLater,
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_FP8_GROUPED_GEMM,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
     RDNA3OrLater,
     requires_triton_ptxas_compat,
-    SM80OrLater,
     SM90OrLater,
     tf32_on_and_off,
 )
@@ -106,12 +115,14 @@ from torch.testing._internal.common_utils import (
     runOnRocm,
     set_cwd,
     skipIfCachingAllocatorDisabled,
-    skipIfWindows,
+    skipIfCppFakeTensor,
+    skipIfRocmWindows,
     skipIfWindowsXPU,
     skipIfXpu,
     TEST_MPS,
     TEST_WITH_ROCM,
     TEST_XPU,
+    xfailIfROCm,
 )
 from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.testing._internal.custom_tensor import CustomTensorPlainOut
@@ -120,6 +131,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU,
     HAS_XPU_AND_TRITON,
     IS_BIG_GPU,
+    skipIfMsvcCl,
 )
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
 from torch.testing._internal.triton_utils import requires_gpu
@@ -269,6 +281,9 @@ def get_module_ext_type():
         return "so"
 
 
+INT64_LITERAL_SUFFIX = "LL" if IS_MACOS or IS_WINDOWS else "L"
+
+
 def get_triton_grid_info(kernel, total_elements, src_code):
     expected_grids = [
         triton.cdiv(
@@ -276,7 +291,7 @@ def get_triton_grid_info(kernel, total_elements, src_code):
         )
         for cfg in kernel.configs
     ]
-    grid_match = re.search(r"uint32_t grid_0 = (\d+)L;", src_code)
+    grid_match = re.search(rf"uint32_t grid_0 = (\d+){INT64_LITERAL_SUFFIX};", src_code)
     if grid_match:
         return int(grid_match.group(1)), expected_grids
     else:
@@ -456,6 +471,17 @@ def _compile_model_with_constants(device):
     with config.patch({"always_keep_tensor_constants": True}):
         package_path = AOTIRunnerUtil.compile(model, example_inputs)
     return model, example_inputs, package_path
+
+
+def run_profiled(fn):
+    """Runs fn under the profiler; returns its result and whether it launched
+    a CUDA graph."""
+    activities = [torch.profiler.ProfilerActivity.CUDA]
+    with torch.profiler.profile(activities=activities) as prof:
+        result = fn()
+    launch_names = ("cudaGraphLaunch", "hipGraphLaunch")
+    launched = any(n in e.name for e in prof.events() for n in launch_names)
+    return result, launched
 
 
 class AOTInductorTestsTemplate:
@@ -725,6 +751,34 @@ class AOTInductorTestsTemplate:
                 )
                 FileCheck().check(file_extension).run(code)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    @runOnRocm
+    def test_triton_mm_multi_arch(self):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        example_inputs = (
+            torch.randn(512, 512, device=self.device),
+            torch.randn(512, 512, device=self.device),
+        )
+        # ROCm's clang has more to accept in the IR of a matmul template than
+        # in a pointwise kernel's, such as the alias scopes of its LDS loads.
+        _, code = run_and_get_cpp_code(
+            self.check_model,
+            Model(),
+            example_inputs,
+            options={
+                "aot_inductor.emit_multi_arch_kernel": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+            },
+            atol=1e-3,
+            rtol=1e-3,
+        )
+        # A single-arch kernel is a .hsaco file too.
+        FileCheck().check("_multiarch.hsaco").run(code)
+
     def test_small_constant(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -836,8 +890,8 @@ class AOTInductorTestsTemplate:
         os.environ.pop("AOTI_COPY_USE_PINNED_ASYNC", None)
         model, example_inputs, package_path = _compile_model_with_constants(self.device)
 
-        # Each load extracts the package to a new directory and dlopens its own
-        # copy of the .so, with its own statics.
+        # Each load extracts the package to a new directory and dlopens a
+        # separate copy of the .so.
         optimized, load_log = _load_package_capturing_stderr(package_path)
         self.assertEqual(optimized(*example_inputs), model(*example_inputs))
         _, other_load_log = _load_package_capturing_stderr(package_path)
@@ -871,6 +925,10 @@ class AOTInductorTestsTemplate:
         not HAS_GPU or GPU_TYPE != "cuda",
         "Pinned async constant copy is CUDA/ROCm-only",
     )
+    @skipIfRocmWindows(
+        msg="the 10 s torch.cuda._sleep kernel never completes on the R9700 CI VMs, so "
+        "load_constants blocks in hipEventSynchronize forever"
+    )
     @patch.dict(os.environ, {"AOTI_COPY_USE_PINNED_ASYNC": "1"})
     def test_constants_pinned_async_update_waits_for_queued_run(self):
         if self.device != "cuda":
@@ -903,19 +961,37 @@ class AOTInductorTestsTemplate:
     @unittest.skipIf(
         not TEST_WITH_ROCM, "Pinned async constant copy is default-on only on ROCm"
     )
-    @patch.dict(
-        os.environ, {"AOTI_COPY_USE_PINNED_ASYNC": "0", "AOTI_LOG_LOADING": "1"}
+    @unittest.skipIf(
+        IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment"
     )
     def test_constants_pinned_async_copy_disabled_on_rocm(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires a ROCm GPU")
         model, example_inputs, package_path = _compile_model_with_constants(self.device)
 
-        optimized, loading_log = _load_package_capturing_stderr(package_path)
+        # AOTI_COPY_USE_PINNED_ASYNC is latched in a function-local static of an
+        # inline function. Without -fvisibility=hidden, GCC emits it as a
+        # STB_GNU_UNIQUE symbol that every model .so in the process shares, so
+        # whichever test loaded a GPU model first already decided it. Load in a
+        # fresh process where the env var is set before any model is loaded.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            inputs_path = os.path.join(tmpdir, "inputs.pt")
+            output_path = os.path.join(tmpdir, "output.pt")
+            torch.save(example_inputs, inputs_path)
+            script = f"""
+import torch
 
-        self.assertIn("load_constants: starting H2D copy", loading_log)
-        self.assertNotIn("PinnedStagingPool: allocated", loading_log)
-        self.assertEqual(optimized(*example_inputs), model(*example_inputs))
+optimized = torch._inductor.aoti_load_package({package_path!r})
+torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
+"""
+            env = dict(os.environ, AOTI_COPY_USE_PINNED_ASYNC="0", AOTI_LOG_LOADING="1")
+            result = subprocess.run(
+                [sys.executable, "-c", script], capture_output=True, text=True, env=env
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn("load_constants: starting H2D copy", result.stderr)
+            self.assertNotIn("PinnedStagingPool: allocated", result.stderr)
+            self.assertEqual(torch.load(output_path), model(*example_inputs))
 
     def test_output_path_1(self):
         class Model(torch.nn.Module):
@@ -1062,6 +1138,93 @@ class AOTInductorTestsTemplate:
             }
         ):
             self.check_model(Model(self.device), example_inputs)
+
+    def test_cpp_gemm_template_runtime_folded_weight(self):
+        # The CPP GEMM template packs a constant weight at compile time, which
+        # must not happen to a weight that runtime constant folding computes.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPP GEMM template is CPU only")
+        from torch._inductor import select_algorithm
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
+            timings = benchmark(choices) if benchmark is not None else {}
+            return {
+                choice: timing * 1e6
+                if isinstance(choice, select_algorithm.ExternKernelCaller)
+                else timing
+                for choice, timing in timings.items()
+            }
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CPP,ATEN",
+                    "aot_inductor.use_runtime_constant_folding": True,
+                }
+            ),
+            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
+        ):
+            self.check_model(Model(self.device), example_inputs)
+
+    def test_const_graph_autotune_opt_in(self):
+        # The constant-folding graph runs once at model load, so by default
+        # it must not inherit the slow global tuning passes (max-autotune,
+        # combo-kernel benchmarking), while the main graph keeps them and
+        # default autotuning stays on for both. Setting
+        # `aot_inductor.autotune_const_graph` opts back into tuning it.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        tuning_seen = {}
+        orig_codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def spy(graph, *args, **kwargs):
+            tuning_seen["const" if graph.is_const_graph else "main"] = (
+                config.max_autotune,
+                config.combo_kernels_autotune,
+            )
+            return orig_codegen(graph, *args, **kwargs)
+
+        autotune_patch = {
+            "max_autotune": True,
+            "coordinate_descent_tuning": True,
+            "aot_inductor.use_runtime_constant_folding": True,
+        }
+        with patch.object(GraphLowering, "codegen_with_cpp_wrapper", spy):
+            with config.patch(autotune_patch):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (False, 0))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
+            tuning_seen.clear()
+            with config.patch(
+                {**autotune_patch, "aot_inductor.autotune_const_graph": True}
+            ):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (True, 1))
+            self.assertEqual(tuning_seen["main"], (True, 1))
 
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
@@ -1799,6 +1962,45 @@ class AOTInductorTestsTemplate:
                 gc.collect()
                 self.assertEqual(count_weight_mappings(), 0)
 
+    @unittest.skipUnless(
+        sys.platform == "linux" and os.path.exists("/proc/self/maps"),
+        "requires /proc/self/maps",
+    )
+    def test_wrapper_so_unmapped_on_model_delete(self):
+        # Running the model touches the runtime's thread_locals on this thread.
+        # If any of them had a destructor, glibc would pin the wrapper .so and
+        # every reload of a model in a long-lived process would leak it.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPU coverage is sufficient")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        example_inputs = (torch.randn(4, device=self.device),)
+        ep = torch.export.export(Model(), example_inputs)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            package_path = os.path.join(tmp_dir, "model.pt2")
+            torch._inductor.aoti_compile_and_package(ep, package_path=package_path)
+            with zipfile.ZipFile(package_path) as package:
+                (wrapper_name,) = [
+                    pathlib.PurePosixPath(info.filename).name
+                    for info in package.infolist()
+                    if info.filename.endswith(".wrapper.so")
+                ]
+
+            def count_wrapper_mappings() -> int:
+                with open("/proc/self/maps") as maps:
+                    return sum(f"/{wrapper_name}" in line for line in maps)
+
+            runner = torch._inductor.aoti_load_package(package_path)
+            runner(*example_inputs)
+            self.assertGreater(count_wrapper_mappings(), 0)
+
+            del runner
+            gc.collect()
+            self.assertEqual(count_wrapper_mappings(), 0)
+
     def test_large_mmaped_weights_on_disk(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -1865,7 +2067,11 @@ class AOTInductorTestsTemplate:
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_conv_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype, groups in itertools.product(dtypes, [1, 2]):
             iC = 2
             oC = 3
@@ -1921,7 +2127,11 @@ class AOTInductorTestsTemplate:
         "Not yet runnable in fbcode when the model.so is newly generated while older PyTorch is used",
     )
     def test_linear_freezing(self):
-        dtypes = [torch.bfloat16, torch.float] if SM80OrLater else [torch.float]
+        dtypes = (
+            [torch.bfloat16, torch.float]
+            if PLATFORM_SUPPORTS_BF16 and not TEST_XPU
+            else [torch.float]
+        )
         for dtype in dtypes:
 
             class LinearModel(torch.nn.Module):
@@ -2293,7 +2503,7 @@ class AOTInductorTestsTemplate:
         example_inputs = (x, y)
         self.check_model(Model(), example_inputs, dynamic_shapes=dynamic_shapes)
 
-    @skipIfWindows(msg="TODO: (xuhancn) confirm, Crash: access violation")
+    @skipIfMsvcCl("TODO: (xuhancn) confirm, Crash: access violation")
     def test_large_dynamic_dim(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -2644,7 +2854,7 @@ class AOTInductorTestsTemplate:
             dynamic_shapes=dynamic_shapes,
         )
 
-    @skipIfWindows(msg="TODO: (xuhancn) confirm, Crash: access violation")
+    @skipIfMsvcCl("TODO: (xuhancn) confirm, Crash: access violation")
     def test_foreach_multiple_dynamic(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -2682,7 +2892,7 @@ class AOTInductorTestsTemplate:
 
     # scaled_dot_product_flash_attention
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     def test_sdpa(self):
@@ -2701,7 +2911,7 @@ class AOTInductorTestsTemplate:
         self.check_model(Model(), example_inputs)
 
     @unittest.skipIf(
-        not SM80OrLater and not HAS_XPU_AND_TRITON,
+        not PLATFORM_SUPPORTS_BF16 and not HAS_XPU_AND_TRITON,
         "bfloat16 only supported in sm80+ or XPU",
     )
     @unittest.skipIf(
@@ -3863,7 +4073,7 @@ class AOTInductorTestsTemplate:
             dynamic_shapes=dynamic_shapes,
         )
 
-    @skipIfWindows(msg="TODO: (xuhancn) confirm, Crash: access violation")
+    @skipIfMsvcCl("TODO: (xuhancn) confirm, Crash: access violation")
     @common_utils.parametrize("dynamic", [False, True])
     def test_cond_mismatched_branch_output(self, dynamic):
         inputs = (
@@ -4027,6 +4237,53 @@ class AOTInductorTestsTemplate:
             prepend_counters(inputs),
             dynamic_shapes=dynamic_shapes,
         )
+
+    @common_utils.parametrize("view_kind", ["repeat", "dtype", "slice"])
+    @common_utils.parametrize("iterations", [0, 1, 3])
+    def test_while_loop_captured_view_handle_lifetime(self, view_kind, iterations):
+        # A no-op or dtype view creates an owning handle expression before the
+        # loop. Condition/body binding must borrow it across all iterations.
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                if view_kind == "repeat":
+                    y = y.repeat_interleave(1, 0)
+                elif view_kind == "dtype":
+                    y = y.view(torch.int32)
+                else:
+                    y = y[1:]
+                return torch.while_loop(
+                    lambda i, x: i < iterations,
+                    lambda i, x: (i + 1, x + y),
+                    (torch.zeros((), dtype=torch.int64, device=x.device), x),
+                )
+
+        def inputs():
+            if view_kind == "dtype":
+                x = torch.randint(0, 10, (4,), device=self.device, dtype=torch.int32)
+                # Small integer bit patterns avoid overflow after viewing y back
+                # as int32, without doing floating-point arithmetic on its data.
+                y = torch.randint(0, 10, (4,), device=self.device, dtype=torch.int32)
+                y = y.view(torch.float32)
+            else:
+                x = torch.randn(4, device=self.device)
+                y = torch.randn(5 if view_kind == "slice" else 4, device=self.device)
+            return x, y
+
+        model = Model()
+        example_inputs = inputs()
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            package_path = torch._inductor.aoti_compile_and_package(
+                torch.export.export(model, example_inputs)
+            )
+        compiled = AOTIRunnerUtil.load_package(package_path)
+        for _ in range(3):
+            args = inputs()
+            self.assertEqual(compiled(*args), model(*args))
 
     def test_while_loop_nested(self):
         inputs = (
@@ -4346,8 +4603,8 @@ class AOTInductorTestsTemplate:
         example_inputs = (torch.randn(10, device=self.device),)
         self.check_model(Model(self.device), example_inputs)
 
-    @skipIfWindows(
-        msg="OpenMP crashed application on windows"
+    @skipIfMsvcCl(
+        "OpenMP crashed application on windows"
     )  # TODO: (xuhancn) need to root cause and fix.
     def test_buffer_mutation_3(self):
         class KVCache(torch.nn.Module):
@@ -4390,6 +4647,39 @@ class AOTInductorTestsTemplate:
         model = Model(self.device)
         self.check_model(model, example_inputs)
         self.code_check_count(model, example_inputs, "empty_strided", 2)
+
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_buffer_mutation_runtime_constant_folding(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.zeros(4, 8))
+                self.steps = torch.nn.Buffer(torch.zeros(8))
+                self.weight = torch.nn.Buffer(torch.ones(4, 8))
+
+            def forward(self, x, idx):
+                # Reads of both buffers before and after their in-place
+                # updates must see the run-time values.
+                before = self.steps * 2
+                self.steps.add_(1)
+                self.cache[idx] = x
+                # Computed only from a constant, but then written in place.
+                scratch = self.weight * 2
+                scratch[idx] = x
+                return self.cache * 2 + before + self.steps + scratch
+
+        device = self.device
+        list_example_inputs = [
+            (torch.randn(1, 8, device=device), torch.tensor([i], device=device))
+            for i in (2, 0, 2)
+        ]
+        self.check_model_with_multiple_inputs(
+            Model(),
+            list_example_inputs,
+            options={
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding
+            },
+        )
 
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_buffer_mutation_4(self):
@@ -5402,6 +5692,138 @@ class AOTInductorTestsTemplate:
         example_inputs = (torch.randn(10, 20, device=self.device),)
         self.check_model(Model(), example_inputs)
 
+    def test_triton_kernel_oversized_shared_mem(self):
+        # Some devices (sm_107) allow more shared memory per block than the
+        # opt-in limit, only in the oversized shared memory mode. Triton compiles
+        # against the larger limit, so the generated loadKernel must enable that
+        # mode for such kernels.
+        if self.device != GPU_TYPE or GPU_TYPE != "cuda" or torch.version.hip:
+            raise unittest.SkipTest("requires a CUDA GPU")
+        device_index = torch.device(self.device).index or 0
+        opt_in = torch.cuda.get_device_properties(
+            device_index
+        ).shared_memory_per_block_optin
+        oversized = triton.runtime.driver.active.utils.get_device_properties(
+            device_index
+        )["max_shared_mem"]
+        if oversized <= opt_in:
+            raise unittest.SkipTest("No oversized shared memory on this device")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.bfloat16))
+
+        # Four pipeline stages of 128x128 bf16 A and B tiles need about 256 KiB.
+        meta = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 128}
+        launch = {"num_warps": 8, "num_stages": 4}
+        M = N = K = 512
+        grid = (M // 128, N // 128)
+        a = torch.randn(M, K, device=self.device, dtype=torch.bfloat16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.bfloat16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.bfloat16)
+        shared = matmul_kernel[grid](a, b, c, M, N, K, **meta, **launch).metadata.shared
+        if not opt_in < shared <= oversized:
+            raise unittest.SkipTest(
+                f"Kernel uses {shared} B of shared memory, not between the "
+                f"opt-in ({opt_in} B) and oversized ({oversized} B) limits"
+            )
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.bfloat16)
+                matmul[grid](a, b, c, M, N, K)
+                return c
+
+        self.check_model(Model(), (a, b))
+
+    # The dual-wrapper run passes launch parameters through config macros.
+    @requires_autotune_at_compile_time
+    def test_triton_kernel_static_lds_shared_mem(self):
+        # A kernel whose LDS is static is loaded and launched with no dynamic
+        # LDS; otherwise with all of metadata.shared.
+        if self.device != GPU_TYPE or not torch.version.hip:
+            raise unittest.SkipTest("requires a ROCm GPU")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            K,
+            N,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.float16))
+
+        meta = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}
+        launch = {"num_warps": 4, "num_stages": 2}
+        M = N = K = 256
+        grid = (M // 64, N // 64)
+        a = torch.randn(M, K, device=self.device, dtype=torch.float16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.float16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.float16)
+        compiled = matmul_kernel[grid](a, b, c, K, N, **meta, **launch)
+        shared = compiled.metadata.shared
+        self.assertGreater(shared, 0)
+        static = hip_kernel_uses_static_lds(compiled.asm, shared)
+        listing = _AMDHSA_STATIC_LDS.search(compiled.asm["amdgcn"])
+        self.assertIsNotNone(listing)
+        static_lds = int(listing[1])
+        self.assertEqual(_hsaco_static_lds(compiled.asm["hsaco"]), static_lds)
+        self.assertEqual(static, _uses_static_amd_lds() and static_lds >= shared)
+        expected = 0 if static else shared
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.float16)
+                matmul[grid](a, b, c, K, N)
+                return c
+
+        _, code = run_and_get_cpp_code(self.check_model, Model(), (a, b))
+        FileCheck().check(f'"matmul_kernel", {expected}').check(
+            f", {launch['num_warps']}, {expected}, kernel_args_"
+        ).run(code)
+
     @decorateIf(
         unittest.skip("requires triton.tools.tensor_descriptor TMA support"),
         lambda params: params["tma_version"] == "new"
@@ -6201,6 +6623,30 @@ class AOTInductorTestsTemplate:
         ):
             self.check_model(Model(), example_inputs)
 
+    def test_conv_channels_last_input_layout(self):
+        # torch.export disables cuDNN while tracing. The conv output layout
+        # Inductor plans must still match the channels_last output cuDNN
+        # returns at runtime, or batch_norm reads it as NCHW (#208994).
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires cuDNN")
+
+        class Model(torch.nn.Module):
+            def forward(self, x, w, bn_w, bn_b):
+                h = torch.nn.functional.conv2d(
+                    x.contiguous(memory_format=torch.channels_last), w
+                )
+                return torch.nn.functional.batch_norm(
+                    h, None, None, bn_w, bn_b, training=True
+                )
+
+        example_inputs = (
+            torch.randn(2, 2, 2, 2, device=self.device),
+            torch.randn(2, 2, 1, 1, device=self.device),
+            torch.randn(2, device=self.device),
+            torch.randn(2, device=self.device),
+        )
+        self.check_model(Model(), example_inputs)
+
     def test_zero_size_weight(self):
         class Model(torch.nn.Module):
             def __init__(self, channel, r=8):
@@ -6342,6 +6788,60 @@ class AOTInductorTestsTemplate:
             "L__self___foo_bar_test_buf": 6,
         }
         self.assertEqual(expected_dtypes, runner.get_constant_names_to_dtypes())
+
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_constants_info_table(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.layers = nn.ModuleList(
+                    nn.Linear(8, 8, device=device) for _ in range(8)
+                )
+                self.w_pre = nn.Buffer(torch.randn(8, 8, device=device))
+                self.scale = nn.Buffer(torch.rand(8, device=device).half())
+                self.gate = nn.Buffer(torch.rand(8, device=device).bfloat16())
+                self.index = nn.Buffer(torch.randperm(8, device=device))
+                self.weight_t = nn.Buffer(torch.randn(16, 8, device=device).t())
+                self.shift = nn.Buffer(torch.randn(24, device=device)[16:])
+                self.bias = nn.Buffer(torch.tensor(0.5, device=device))
+
+            def forward(self, x):
+                x = x @ (torch.relu(self.w_pre.t()) + 1)
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
+                x = x[:, self.index] * self.scale * self.gate + self.shift
+                return x @ self.weight_t + self.bias
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(4, 8, device=self.device),)
+        package_path, code = run_and_get_cpp_code(
+            AOTIRunnerUtil.compile,
+            model,
+            example_inputs,
+            inductor_configs={
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding,
+            },
+        )
+        FileCheck().check("static constexpr ConstantEntry constants[] = {").run(code)
+        FileCheck().check_not("constants_info_[0].name").run(code)
+
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
+        state = model.state_dict()
+        fqns = set(compiled.get_constant_fqns())
+        folded = {fqn for fqn in fqns if fqn.startswith("_FOLDED_CONST_")}
+        self.assertEqual(fqns - folded, set(state))
+        self.assertEqual(bool(folded), runtime_constant_folding)
+
+        new_state = {
+            fqn: t.flip(0) if fqn == "index" else torch.randn_like(t)
+            for fqn, t in state.items()
+        }
+        compiled.load_constants(new_state, check_full_update=False, user_managed=True)
+        model.load_state_dict(new_state)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
 
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
@@ -7134,7 +7634,7 @@ class AOTInductorTestsTemplate:
         with self.assertRaisesRegex(Exception, "Expected .* but received"):
             optimized(*input2)
 
-    @skipIfWindows(msg="TODO: (xuhancn) confirm, Crash: access violation")
+    @skipIfMsvcCl("TODO: (xuhancn) confirm, Crash: access violation")
     def test_index_put_with_none_index(self):
         # index_put falls back in the deterministic mode
         with DeterministicGuard(True):
@@ -7176,7 +7676,7 @@ class AOTInductorTestsTemplate:
 
         if not TEST_MPS:
             dtypes.append(torch.float64)
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dtypes.append(torch.bfloat16)
 
         for dtype in dtypes:
@@ -7199,7 +7699,7 @@ class AOTInductorTestsTemplate:
         }
         if not TEST_MPS:
             dynamic_shapes["x_torch.float64"] = {0: dim0}
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             dynamic_shapes["x_torch.bfloat16"] = {1: dim1}
 
         m = Model()
@@ -7212,7 +7712,7 @@ class AOTInductorTestsTemplate:
 
         # Expected results for the following checks:
         # ("unmatched dtype", "unmatched dim value at", "dim value is too", "unmatched stride value at")
-        if SM80OrLater:
+        if PLATFORM_SUPPORTS_BF16 and not TEST_XPU:
             # 10 dynamic dims
             expected_results = (10, 21, 18, 21)
         elif TEST_MPS:
@@ -7487,17 +7987,22 @@ class AOTInductorTestsTemplate:
             package_path: str = AOTIRunnerUtil.compile(
                 model, (x,), dynamic_shapes=dynamic_shapes
             )
-        aot_inductor_module = torch._inductor.aoti_load_package(package_path)
+        aot_inductor_module = torch._inductor.aoti_load_package(
+            package_path, num_runners=1
+        )
         # dynamic dim works fine
         _ = aot_inductor_module(y0)
-        with self.assertRaisesRegex(Exception, ""):
+        with self.assertRaisesRegex(Exception, "unmatched dim value at 1"):
             aot_inductor_module(y1)
-        with self.assertRaisesRegex(Exception, ""):
+        with self.assertRaisesRegex(Exception, "unmatched stride value at 1"):
             aot_inductor_module(y2)
-        with self.assertRaisesRegex(Exception, ""):
+        with self.assertRaisesRegex(Exception, "dim value is too large at 0"):
             aot_inductor_module(y3)
-        with self.assertRaisesRegex(Exception, ""):
+        with self.assertRaisesRegex(Exception, "dim value is too large at 0"):
             aot_inductor_module(y4)
+        # The package runs one model instance, so each rejected call must have
+        # returned it to the pool for this call to run.
+        self.assertEqual(aot_inductor_module(y0), y0)
 
     @skip_if_device(
         lambda device: device != GPU_TYPE or device == "mps",
@@ -7599,6 +8104,7 @@ class AOTInductorTestsTemplate:
         example_inputs = (torch.randn(3, 3, device=self.device), [3, 4])
         self.check_model(Model(), example_inputs)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_nested_tensor_from_jagged(self):
         class Model(nn.Module):
             def __init__(self) -> None:
@@ -8697,6 +9203,7 @@ class AOTInductorTestsTemplate:
             self.check_model(Model(), example_inputs)
 
     @_requires_non_mps_gpu
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     def test_aoti_user_defined_triton_kernel_profiling(self):
         if self.device != GPU_TYPE or self.device == "mps":
             raise unittest.SkipTest("requires GPU")
@@ -8891,7 +9398,7 @@ class AOTInductorTestsTemplate:
         expected_scalar_args = [
             "triton_poi_fused_zeros_like_0_xnumel",
             "triton_poi_fused_ones_1_xnumel",
-            "std::max(static_cast<int64_t>(512L), static_cast<int64_t>(u0))",
+            f"std::max(static_cast<int64_t>(512{INT64_LITERAL_SUFFIX}), static_cast<int64_t>(u0))",
         ]
 
         with config.patch({"aot_inductor.debug_intermediate_value_printer": "2"}):
@@ -9567,8 +10074,8 @@ class AOTInductorTestsTemplate:
             # CI can OOM because this test uses too much memory
             raise unittest.SkipTest("OOM. Test is too large") from None
 
-    @skipIfWindows(
-        msg="OpenMP crashed application on windows"
+    @skipIfMsvcCl(
+        "OpenMP crashed application on windows"
     )  # TODO: (xuhancn) need to root cause and fix.
     def test_issue_140766(self):
         class Model(torch.nn.Module):
@@ -10147,6 +10654,63 @@ class AOTInductorTestsTemplate:
 
         runner.free_inactive_constant_buffer()
 
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    def test_free_inactive_buffer_with_runtime_constant_folding(self):
+        if self.device not in ("cpu", "cuda"):
+            raise unittest.SkipTest("requires CPU or CUDA")
+
+        # free_inactive_constant_buffer() frees the inactive buffer's blob and
+        # its folded constants. From the second cycle on, each update writes
+        # into a buffer that was freed.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(64, 128, device=device))
+                self.b = torch.nn.Parameter(torch.randn(64, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w.t()) + self.b
+
+        model = Model(self.device)
+        x = torch.randn(8, 128, device=self.device)
+        with config.patch(
+            {
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": True,
+            }
+        ):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        if self.device == "cpu":
+            runner = torch._C._aoti.AOTIModelContainerRunnerCpu(so_path, 1)
+        else:
+            runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+                so_path, 1, self.device
+            )
+        with torch.no_grad():
+            self.assertEqual(runner.run([x])[0], model(x), atol=1e-3, rtol=1e-3)
+
+        params = {fqn: p.detach() for fqn, p in model.named_parameters()}
+        names = runner.get_constant_names_to_original_fqns()
+        self.assertTrue(
+            [name for name in names if name.startswith("_FOLDED_CONST_")],
+            msg="Expected runtime-folded constants in generated model",
+        )
+        for k in range(1, 4):
+            new_weights = {
+                name: params[fqn] + k for name, fqn in names.items() if fqn in params
+            }
+            runner.update_constant_buffer(new_weights, True, False)
+            # In the last cycle, run() folds the swapped-in buffer.
+            if k < 3:
+                runner.run_const_fold(True)
+            runner.swap_constant_buffer()
+            expected = x @ torch.relu((params["w"] + k).t()) + (params["b"] + k)
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+            runner.free_inactive_constant_buffer()
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+
     def test_create_with_external_constants(self):
         # AOTInductorModelContainerCreateWithExternalConstants: a runner
         # built from caller-supplied weights must use those weights at
@@ -10239,6 +10803,54 @@ class AOTInductorTestsTemplate:
         del runner
         for name, tensor in external_weights.items():
             self.assertEqual(tensor._use_count(), external_weight_use_counts[name])
+
+    @skip_if_device(lambda device: device != "cuda", "requires CUDA")
+    def test_run_single_threaded_after_constant_fold(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(8, 16, device=device))
+                self.b = torch.nn.Parameter(torch.randn(8, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w.t()) + self.b
+
+        model = Model(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        with config.patch(
+            {
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": True,
+            }
+        ):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+            so_path, 1, self.device, "", True
+        )
+        params = dict(model.named_parameters())
+        new_weights = {
+            name: params[fqn].detach() + 1
+            for name, fqn in runner.get_constant_names_to_original_fqns().items()
+            if fqn in params
+        }
+        # What AOTInductorModelContainerCreateWithExternalConstants does, and
+        # it leaves the only model in flight.
+        runner.update_constant_buffer(new_weights, False, False, True)
+        runner.run_const_fold(False)
+        with torch.no_grad():
+            for param in params.values():
+                param.add_(1)
+        self.assertEqual(runner.run([x])[0], model(x))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            (out,) = runner.run([x])
+        x.copy_(torch.randn_like(x))
+        graph.replay()
+        self.assertEqual(out, model(x))
 
     def test_user_managed_buffer_tensor_handle_lifetime(self):
         class Model(torch.nn.Module):
@@ -10733,6 +11345,29 @@ class AOTInductorTestsTemplate:
                 dynamic_shapes=dynamic_shapes,
             )
 
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
+
     def test__int_mm(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -11130,6 +11765,81 @@ class AOTInductorTestsTemplate:
             self.check_model(Model(), (x,))
         self.assertGreater(observed_calls, 0)
 
+    @skip_if_device(
+        lambda device: device != GPU_TYPE or device == "mps", "requires GPU"
+    )
+    @requires_gpu
+    @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
+    def test_triton_data_dependent_gather_autotune(self):
+        # A user-defined Triton kernel that uses tensor data as indices, with
+        # TRITON_DEBUG=1 turning an out-of-range offset into a device assert. On
+        # the generated inputs of compile-time autotuning, the stacked counts (more
+        # than max_pointwise_cat_inputs) share backing storage and the second
+        # cumsum reuses the first scan kernel, so the offsets can go negative.
+        # Until compile-time autotuning stops launching the kernel on them, run
+        # only with autotuning on the example inputs.
+        if config.triton.autotune_at_compile_time is not False:
+            raise unittest.SkipTest(
+                "compile-time autotuning launches the kernel on generated offsets"
+            )
+
+        @triton.jit
+        def gather_by_offset_kernel(
+            in_ptr,
+            offsets_ptr,
+            out_ptr,
+            n_elems,
+            in_numel,
+            BLOCK: "tl.constexpr",
+        ):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elems
+            off = tl.load(offsets_ptr + idx, mask=mask, other=0)
+            tl.device_assert((~mask) | ((off >= 0) & (off < in_numel)))
+            val = tl.load(in_ptr + off, mask=mask, other=0.0)
+            tl.store(out_ptr + idx, val, mask=mask)
+
+        n_groups = 9
+
+        class Model(torch.nn.Module):
+            def forward(self, dummy, base, *parts):
+                extra = torch.cumsum(dummy, 0)
+                counts = torch.stack(
+                    [t.new_zeros((), dtype=torch.int64) + t.numel() for t in parts]
+                )
+                starts = torch.cumsum(counts, 0) - counts
+                offsets = (base + extra[:, None] + starts[:, None]).reshape(-1)
+                flat = torch.cat(parts)
+                out = torch.empty(
+                    (offsets.numel(),), dtype=flat.dtype, device=flat.device
+                )
+                gather_by_offset_kernel[(1,)](
+                    flat, offsets, out, offsets.numel(), flat.numel(), BLOCK=32
+                )
+                return out
+
+        dummy = torch.zeros(n_groups, dtype=torch.int64, device=self.device)
+        base_a = torch.zeros((n_groups, 2), dtype=torch.int64, device=self.device)
+        base_b = torch.zeros((n_groups, 3), dtype=torch.int64, device=self.device)
+        parts_a = tuple(
+            torch.randn(3 + (i % 3), device=self.device) for i in range(n_groups)
+        )
+        parts_b = tuple(
+            torch.randn(5 + (i % 4), device=self.device) for i in range(n_groups)
+        )
+        part_dims = tuple({0: Dim(f"len_{i}", min=2, max=64)} for i in range(n_groups))
+        dynamic_shapes = {
+            "dummy": None,
+            "base": {1: Dim("cols", min=2, max=16)},
+            "parts": part_dims,
+        }
+        with config.patch({"max_autotune": True, "force_disable_caches": True}):
+            self.check_model_with_multiple_inputs(
+                Model(),
+                [(dummy, base_a, *parts_a), (dummy, base_b, *parts_b)],
+                dynamic_shapes=dynamic_shapes,
+            )
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
     @requires_autotune_at_compile_time
@@ -11430,6 +12140,621 @@ class AOTInductorTestsTemplate:
         # compare against eager
         self.assertEqual(optimized(**model_kwargs), model(**model_kwargs))
 
+    @xfailIfROCm
+    def test_aot_cudagraphs_accepts_capturable_model(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class CpuConstant(torch.nn.Module):
+            def forward(self, x):
+                # Folded into a CUDA constant at compile time. Larger than
+                # the constants Inductor inlines as literals.
+                return x + torch.arange(16.0).view(4, 4).to(x.device)
+
+        @torch.compiler.nested_compile_region
+        def scale(x):
+            return x * 2
+
+        class NestedRegion(torch.nn.Module):
+            def forward(self, x):
+                return scale(x) + scale(x + 1)
+
+        class UnusedInput(torch.nn.Module):
+            def forward(self, x, y):
+                return x + 1
+
+        class Attention(torch.nn.Module):
+            def forward(self, q):
+                # Tagged random for its dropout, which is 0 here.
+                return torch.nn.functional.scaled_dot_product_attention(q, q, q)
+
+        class StreamsAttribute(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.streams = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+
+            def forward(self, x):
+                return self.streams[0](x)
+
+        class InBoundsAsStrided(torch.nn.Module):
+            def forward(self, x):
+                # Within the input's 16 elements, at an explicit offset.
+                return x.as_strided((2, 2), (4, 1), 1) * 2
+
+        x = torch.randn(4, 4, device=self.device)
+        q = torch.randn(1, 2, 16, 64, device=self.device)
+        mlp = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU())
+        for model, inputs in (
+            (mlp.to(self.device), (x,)),
+            (CpuConstant(), (x,)),
+            (NestedRegion(), (x,)),
+            (UnusedInput(), (x, torch.randn(3, device=self.device))),
+            (StreamsAttribute().to(self.device), (x,)),
+            (InBoundsAsStrided(), (x,)),
+            # Different attention backends.
+            (Attention(), (q,)),
+            *([(Attention(), (q.bfloat16(),))] if PLATFORM_SUPPORTS_BF16 else []),
+        ):
+            with self.subTest(type(model).__name__):
+                options = {"aot_inductor.cudagraphs": True}
+                self.check_model(model, inputs, options=dict(options))
+                so_path = AOTIRunnerUtil.legacy_compile(model, inputs, options=options)
+                runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+                    so_path, 1, self.device
+                )
+                launches = []
+                for _ in range(3):
+                    (out,), launched = run_profiled(
+                        lambda: runner.run_with_lazy_cuda_graphs(list(inputs))
+                    )
+                    self.assertEqual(out, model(*inputs))
+                    launches.append(launched)
+                # Warm-up, capture, replay.
+                self.assertEqual(launches, [False, True, True])
+
+    @runOnRocm
+    def test_aot_cudagraphs_rejects_rocm(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        with self.assertRaisesRegex(Exception, "ROCm isn't supported yet"):
+            AOTIRunnerUtil.compile(
+                torch.nn.Linear(4, 4).to(self.device),
+                (torch.randn(2, 4, device=self.device),),
+                inductor_configs={"aot_inductor.cudagraphs": True},
+            )
+
+    def test_aot_cudagraphs_rejects_non_cuda_model(self):
+        if self.device == "cuda":
+            raise unittest.SkipTest("requires a non-CUDA device")
+        with self.assertRaisesRegex(Exception, "doesn't run on CUDA"):
+            AOTIRunnerUtil.compile(
+                torch.nn.Linear(4, 4).to(self.device),
+                (torch.randn(2, 4, device=self.device),),
+                inductor_configs={"aot_inductor.cudagraphs": True},
+            )
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_rejects_uncapturable_models(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class CpuOp(torch.nn.Module):
+            def forward(self, x):
+                return (x.cpu() * 2).to(x.device)
+
+        class Item(torch.nn.Module):
+            def forward(self, x):
+                return x * x.sum().item()
+
+        class MutatesInput(torch.nn.Module):
+            def forward(self, x):
+                x.add_(1)
+                return x * 2
+
+        class Cond(torch.nn.Module):
+            def forward(self, x):
+                return torch.cond(x.sum() > 0, lambda x: x + 1, lambda x: x - 1, (x,))
+
+        class RecordsAndSyncsEvent(torch.nn.Module):
+            def forward(self, x):
+                s = torch.cuda.Stream()
+                with torch.cuda.stream(s):
+                    y = x + 1
+                event = s.record_event()
+                event.synchronize()
+                return y * 2
+
+        class SyncsStream(torch.nn.Module):
+            def forward(self, x):
+                s = torch.cuda.Stream()
+                with torch.cuda.stream(s):
+                    y = x + 1
+                s.synchronize()
+                return y * 2
+
+        class SyncsDevice(torch.nn.Module):
+            def forward(self, x):
+                y = x + 1
+                torch.cuda.synchronize()
+                return y * 2
+
+        class Random(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.rand_like(x)
+
+        class AttentionDropout(torch.nn.Module):
+            def forward(self, x):
+                q = x.view(1, 1, 4, 4)
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q, q, q, dropout_p=0.5
+                )
+
+        class SideStream(torch.nn.Module):
+            def forward(self, x):
+                s = torch.cuda.Stream()
+                with torch.cuda.stream(s):
+                    y = x + 1
+                return y * 2
+
+        class Effectful(torch.nn.Module):
+            def forward(self, x):
+                # Checks for errors with an effectful op.
+                return torch.linalg.inv(x)
+
+        class InputAsStrided(torch.nn.Module):
+            def forward(self, x):
+                # Past the end of a (4, 4) input.
+                return x.as_strided((4, 4), (4, 1), 1) * 2
+
+        class ReturnsCpuConstant(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                # Larger than the constants Inductor inlines as literals.
+                self.register_buffer("table", torch.arange(16.0))
+
+            def forward(self, x):
+                return x * 2, self.table
+
+        class WhileLoop(torch.nn.Module):
+            def forward(self, x):
+                return torch._higher_order_ops.while_loop(
+                    lambda i, x: i < 3,
+                    lambda i, x: (i + 1, x * 2),
+                    (x.new_zeros(()), x),
+                )[1]
+
+        for model, reason, configs in (
+            (CpuOp(), "cpu device", {}),
+            # AOT mode lowers without graph partitioning, which skips CPU ops.
+            (CpuOp(), "cpu device", {"triton.cudagraphs": True}),
+            (Item(), "incompatible op", {}),
+            (MutatesInput(), r"mutated inputs \(1 instances\)\. Found from", {}),
+            (Cond(), "control flow operator: torch.cond", {}),
+            (RecordsAndSyncsEvent(), "it uses stream op streams.record_event", {}),
+            (SyncsStream(), "it uses stream op streams.synchronize_stream", {}),
+            (SyncsDevice(), "it uses stream op streams.synchronize_device", {}),
+            (Random(), r"it uses random numbers \(prims.inductor_seeds", {}),
+            (AttentionDropout(), "it uses random numbers", {}),
+            (SideStream(), "it uses a side stream", {}),
+            (Effectful(), "_linalg_check_errors.* has side effects", {}),
+            (WhileLoop(), "control flow operator: torch.while_loop", {}),
+            (InputAsStrided(), "reads a graph input through as_strided", {}),
+            (ReturnsCpuConstant(), "output 1 is on cpu", {}),
+        ):
+            with (
+                self.subTest(type(model).__name__, **configs),
+                self.assertRaisesRegex(Exception, f"CUDA graph: .*{reason}"),
+            ):
+                AOTIRunnerUtil.compile(
+                    model,
+                    (torch.randn(4, 4, device=self.device),),
+                    inductor_configs={"aot_inductor.cudagraphs": True, **configs},
+                )
+
+        class MutatesOut(torch.nn.Module):
+            def forward(self, x, out):
+                torch.add(x, 1, out=out)
+                return out * 2
+
+        class UnusedInput(torch.nn.Module):
+            def forward(self, x, unused):
+                return x.relu()
+
+        x = torch.randn(4, 4, device=self.device)
+        # The write-back copy_, out's only user, has no stack trace.
+        with self.assertRaisesRegex(
+            Exception, r"mutated inputs \(1 instances\)\. Found from"
+        ):
+            AOTIRunnerUtil.compile(
+                MutatesOut(),
+                (x, torch.randn(4, 4, device=self.device)),
+                inductor_configs={"aot_inductor.cudagraphs": True},
+            )
+
+        class ReadsPastSlice(torch.nn.Module):
+            def forward(self, x):
+                # The slice's storage reaches further than its elements.
+                return x.as_strided((4, 8), (8, 1)) * 2
+
+        class ReadsSliceGaps(torch.nn.Module):
+            def forward(self, x):
+                # As many elements as the slice has, but through its gaps.
+                return x.as_strided((2, 8), (8, 1)) * 2
+
+        for model in (ReadsPastSlice(), ReadsSliceGaps()):
+            with (
+                self.subTest(type(model).__name__),
+                self.assertRaisesRegex(
+                    Exception, "CUDA graph: .*reads a graph input through as_strided"
+                ),
+            ):
+                AOTIRunnerUtil.compile(
+                    model,
+                    (torch.randn(4, 8, device=self.device)[:, :4],),
+                    inductor_configs={"aot_inductor.cudagraphs": True},
+                )
+        devices = ["cpu"]
+        if torch.cuda.device_count() >= 2:
+            devices.append(f"{GPU_TYPE}:1")
+        for device in devices:
+            msg = f"CUDA graph: input 1 is on {device}"
+            with (
+                self.subTest("UnusedInput", device=device),
+                self.assertRaisesRegex(Exception, msg),
+            ):
+                AOTIRunnerUtil.compile(
+                    UnusedInput(),
+                    (x, torch.randn(4, device=device)),
+                    inductor_configs={"aot_inductor.cudagraphs": True},
+                )
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_checks_subgraphs(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        def cpu_op(x):
+            return (x.cpu() * 2).to(x.device)
+
+        def item(x):
+            return x * x.sum().item()
+
+        for fn, reason in ((cpu_op, "cpu device"), (item, "incompatible op")):
+            with (
+                self.subTest(fn.__name__),
+                torch._dynamo.config.patch(
+                    enable_invoke_subgraph_regional_compile=True,
+                    inline_single_use_invoke_subgraph=False,
+                ),
+            ):
+                region = torch.compiler.nested_compile_region(fn)
+
+                class Model(torch.nn.Module):
+                    def forward(self, x):
+                        return region(x) + region(x * 2)
+
+                x = torch.randn(4, 4, device=self.device)
+                # The failing op must be inside a subgraph, not inlined.
+                graph = torch.export.export(Model(), (x,)).graph
+                op = torch.ops.higher_order.invoke_subgraph
+                self.assertTrue(graph.find_nodes(op="call_function", target=op))
+                with self.assertRaisesRegex(Exception, f"CUDA graph: .*{reason}"):
+                    AOTIRunnerUtil.compile(
+                        Model(),
+                        (x,),
+                        inductor_configs={"aot_inductor.cudagraphs": True},
+                    )
+
+    @xfailIfROCm
+    @requires_multigpu()
+    def test_aot_cudagraphs_rejects_multi_device_model(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x.to(f"{GPU_TYPE}:1") * 2).to(x.device)
+
+        with self.assertRaisesRegex(Exception, "CUDA graph: .*multiple devices"):
+            AOTIRunnerUtil.compile(
+                Model(),
+                (torch.randn(4, 4, device=self.device),),
+                inductor_configs={"aot_inductor.cudagraphs": True},
+            )
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_run_captures_and_replays(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
+        model = model.to(self.device)
+        batch = torch.export.Dim("batch", min=1, max=64)
+        so_path = AOTIRunnerUtil.legacy_compile(
+            model,
+            (torch.randn(4, 16, device=self.device),),
+            options={"aot_inductor.cudagraphs": True},
+            dynamic_shapes=({0: batch},),
+        )
+
+        def launches_graph(runner, batch_size):
+            x = torch.randn(batch_size, 16, device=self.device)
+            (out,), launched = run_profiled(
+                lambda: runner.run_with_lazy_cuda_graphs([x])
+            )
+            self.assertEqual(out, model(x))
+            return launched
+
+        def new_runner(env):
+            # The container reads the variable when it is created.
+            with patch.dict(os.environ, env):
+                return torch._C._aoti.AOTIModelContainerRunnerCuda(
+                    so_path, 1, self.device
+                )
+
+        runner = new_runner({"AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS": "1"})
+        # A new shape warms up, is captured on its next call, then replays.
+        self.assertEqual(
+            [launches_graph(runner, 4) for _ in range(3)], [False, True, True]
+        )
+        # With the limit reached, another shape runs eagerly.
+        self.assertEqual([launches_graph(runner, 8) for _ in range(2)], [False, False])
+        self.assertTrue(launches_graph(runner, 4))
+        runner = new_runner({"AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS": "3"})
+        for batch_size in (4, 8, 16):
+            launches = [launches_graph(runner, batch_size) for _ in range(3)]
+            self.assertEqual(launches, [False, True, True])
+        self.assertEqual([launches_graph(runner, 32) for _ in range(2)], [False, False])
+        runner = new_runner({"AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS": "0"})
+        self.assertEqual([launches_graph(runner, 4) for _ in range(3)], [False] * 3)
+        runner = new_runner({"AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS": "3x"})
+        with self.assertRaisesRegex(RuntimeError, "must be a non-negative integer"):
+            runner.run_with_lazy_cuda_graphs([torch.randn(4, 16, device=self.device)])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_run_rejects_constant_updates(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
+        model = model.to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        # mmap'd weights, so that the blob reload reaches the container's check
+        # instead of failing on the blob size first.
+        options = {
+            "aot_inductor.cudagraphs": True,
+            "aot_inductor.force_mmap_weights": True,
+        }
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,), options=options)
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        names = runner.get_constant_names_to_original_fqns()
+
+        def new_weights():
+            state = model.state_dict()
+            weights = {n: torch.randn_like(state[f]) for n, f in names.items()}
+            model.load_state_dict({names[n]: w for n, w in weights.items()})
+            return weights
+
+        # A warm-up call captures nothing, so the constants can still change.
+        runner.run_with_lazy_cuda_graphs([x])
+        runner.update_constant_buffer(new_weights(), False, False)
+        (out,) = runner.run_with_lazy_cuda_graphs([x])
+        self.assertEqual(out, model(x))
+        # Now a graph exists.
+        msg = "captured CUDA graphs"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.update_constant_buffer(new_weights(), False, False)
+        with tempfile.NamedTemporaryFile() as blob:
+            blob.write(bytes(1 << 20))
+            blob.flush()
+            with self.assertRaisesRegex(RuntimeError, msg):
+                runner.update_constant_buffer_from_blob(blob.name)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.run_const_fold(False)
+        # The inactive buffer can still be updated, but not swapped in.
+        weights = new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            runner.swap_constant_buffer()
+
+    def test_run_on_thread_without_cuda_context(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sin().cos() + 1
+
+        model = Model()
+        x = torch.randn(4, 16, device=self.device)
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 2, self.device)
+        # The constant fold at construction gives one instance a completion
+        # event without running it, and these runs use the other instance. That
+        # leaves the first one available with none of its kernels loaded, so
+        # the thread below makes no CUDA runtime call before them.
+        for _ in range(2):
+            runner.run([x])
+            torch.cuda.synchronize()
+
+        result = {}
+
+        def work():
+            try:
+                (result["out"],) = runner.run([x])
+                torch.cuda.synchronize()
+            except Exception as e:
+                result["error"] = e
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+        if "error" in result:
+            raise result["error"]
+        self.assertEqual(result["out"], model(x))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_run_on_several_instances(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
+        model = model.to(self.device)
+        so_path = AOTIRunnerUtil.legacy_compile(
+            model,
+            (torch.randn(4, 16, device=self.device),),
+            options={"aot_inductor.cudagraphs": True},
+        )
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 2, self.device)
+        # The binding holds the GIL, so calls take turns: this checks that each
+        # instance keeps its own graphs across threads, not overlapping calls,
+        # which CudaGraphManagerTest.RunsConcurrently covers.
+        errors = []
+        barrier = threading.Barrier(4)
+
+        def work():
+            try:
+                stream = torch.cuda.Stream()
+                with torch.cuda.stream(stream):
+                    # Creates the thread's library handles for the eager
+                    # reference below before any instance captures.
+                    model(torch.randn(4, 16, device=self.device))
+                    barrier.wait(timeout=60)
+                    for _ in range(20):
+                        x = torch.randn(4, 16, device=self.device)
+                        (out,) = runner.run_with_lazy_cuda_graphs([x])
+                        self.assertEqual(out, model(x))
+            except Exception as e:
+                errors.append(e)
+
+        def run_threads():
+            threads = [threading.Thread(target=work) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        _, launched = run_profiled(run_threads)
+        if errors:
+            raise errors[0]
+        self.assertTrue(launched)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_run_from_package(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU())
+        model = model.to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        package_path = torch._inductor.aoti_compile_and_package(
+            torch.export.export(model, (x,)),
+            inductor_configs={"aot_inductor.cudagraphs": True},
+        )
+        compiled = torch._inductor.aoti_load_package(package_path)
+        launches = []
+        for _ in range(3):
+            out, launched = run_profiled(lambda: compiled.run_with_lazy_cuda_graphs(x))
+            self.assertEqual(out, model(x))
+            launches.append(launched)
+        self.assertEqual(launches, [False, True, True])
+
+    @xfailIfROCm
+    @unittest.skipIf(
+        IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment"
+    )
+    def test_aot_cudagraphs_run_fails_with_cuda_malloc_async(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Linear(16, 32).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        package_path = torch._inductor.aoti_compile_and_package(
+            torch.export.export(model, (x,)),
+            inductor_configs={"aot_inductor.cudagraphs": True},
+        )
+        # The allocator backend is fixed when CUDA initializes.
+        code = f"""
+import torch
+compiled = torch._inductor.aoti_load_package({package_path!r})
+x = torch.randn(4, 16, device="cuda")
+# A warm-up call, then a capture.
+torch.testing.assert_close(compiled.run_with_lazy_cuda_graphs(x), compiled(x))
+print("warmed up", flush=True)
+compiled.run_with_lazy_cuda_graphs(x)
+"""
+        env = {**os.environ, "PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"}
+        proc = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("warmed up", proc.stdout)
+        self.assertIn("CUDA graph capture isn't supported", proc.stderr)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_run_rejects_unsupported_callers(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Linear(16, 32).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        options = {"aot_inductor.cudagraphs": True}
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,), options=options)
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+            so_path, 1, self.device, "", True
+        )
+        with self.assertRaisesRegex(RuntimeError, "run_single_threaded"):
+            runner.run_with_lazy_cuda_graphs([x])
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        runner.run_with_lazy_cuda_graphs([x])
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            with self.assertRaisesRegex(RuntimeError, "inside a CUDA graph capture"):
+                runner.run_with_lazy_cuda_graphs([x])
+        # The container still works.
+        self.assertEqual(runner.run_with_lazy_cuda_graphs([x])[0], model(x))
+
+    @unittest.skipIf(not IS_LINUX or shutil.which("nm") is None, "needs nm")
+    def test_aot_cudagraphs_flag_gates_shim_symbols(self):
+        if self.device != "cuda" or TEST_WITH_ROCM:
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Linear(16, 32).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        # Models compiled without the flag must still load on a libtorch that
+        # lacks the CUDA graph shim functions.
+        symbols = [
+            "aoti_torch_create_cuda_graph",
+            "aoti_torch_delete_cuda_graph",
+            "aoti_torch_create_cuda_mem_pool",
+            "aoti_torch_delete_cuda_mem_pool",
+            "aoti_torch_cuda_graph_capture_begin",
+            "aoti_torch_cuda_graph_capture_end",
+            "aoti_torch_cuda_graph_replay",
+            "aoti_torch__foreach_copy_",
+        ]
+        for flag in (False, True):
+            so_path = AOTIRunnerUtil.legacy_compile(
+                model, (x,), options={"aot_inductor.cudagraphs": flag}
+            )
+            undefined = subprocess.check_output(["nm", "-uD", so_path], text=True)
+            for symbol in symbols:
+                self.assertEqual(symbol in undefined, flag, symbol)
+
+    def test_aot_cudagraphs_run_requires_cuda_model(self):
+        if self.device != "cpu":
+            raise unittest.SkipTest("requires CPU")
+        model = torch.nn.Linear(4, 4)
+        x = torch.randn(2, 4)
+        package_path = torch._inductor.aoti_compile_and_package(
+            torch.export.export(model, (x,))
+        )
+        compiled = torch._inductor.aoti_load_package(package_path)
+        with self.assertRaisesRegex(RuntimeError, "requires a CUDA model"):
+            compiled.run_with_lazy_cuda_graphs(x)
+
+    def test_aot_cudagraphs_run_requires_flag(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = torch.nn.Linear(4, 4).to(self.device)
+        x = torch.randn(2, 4, device=self.device)
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        with self.assertRaisesRegex(RuntimeError, "aot_inductor.cudagraphs=True"):
+            runner.run_with_lazy_cuda_graphs([x])
+
     def test_custom_op_in_subgraph(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
             torch.library.define(
@@ -11671,6 +12996,7 @@ class AOTInductorTestsTemplate:
         self.assertTrue(allocated_memory[1] == allocated_memory[2])
 
     @unittest.skipIf(IS_MACOS, "might have no readelf on Mac")
+    @unittest.skipIf(IS_WINDOWS, "reads ELF NEEDED entries")
     def test_libtorch_free_so(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -11948,7 +13274,7 @@ class AOTInductorTestsTemplate:
             script = f"""
 import torch
 
-torch._inductor.aoti_load_package("{model_path}")
+torch._inductor.aoti_load_package({str(model_path)!r})
 """
             result = subprocess.run(
                 [sys.executable, "-c", script], capture_output=True, text=True
@@ -11993,7 +13319,7 @@ torch._inductor.aoti_load_package("{model_path}")
             script = f"""
 import torch
 
-torch._inductor.aoti_load_package("{model_path}")
+torch._inductor.aoti_load_package({str(model_path)!r})
 """
             result = subprocess.run(
                 [sys.executable, "-c", script], capture_output=True, text=True
@@ -12641,6 +13967,75 @@ class AOTInductorTestABICompatibleCpu(TestCase):
     allow_stack_allocation = False
     use_minimal_arrayref_interface = False
 
+    @unittest.skipUnless(IS_WINDOWS, "Windows OpenMP DLL lifetime")
+    def test_windows_openmp_runtime_unload(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1,)
+
+        size = 65536
+        inputs = (torch.randn(size),)
+        exported = torch.export.export(Model(), inputs)
+        model_path = torch._inductor.aot_compile(
+            exported.module(),
+            inputs,
+            options={"cpp.threads": 2, "cpp.min_chunk_size": 4096},
+        )
+        source = textwrap.dedent(
+            """
+            import ctypes, gc, os, shutil, sys, tempfile
+            import torch
+
+            model_path, size = sys.argv[1], int(sys.argv[2])
+            torch.set_num_threads(2)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            results = []
+            for index in range(8):
+                x = torch.full((size,), float(index))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "model.dll")
+                    shutil.copyfile(model_path, path)
+                    assert kernel32.GetModuleHandleW(path) is None
+                    runner = torch._C._aoti.AOTIModelContainerRunnerCpu(path, 1)
+                    assert kernel32.GetModuleHandleW(path) is not None
+                    output = runner.run([x])[0]
+                    del runner
+                    gc.collect()
+                    assert kernel32.GetModuleHandleW(path) is None
+                    os.remove(path)
+                    results.append((output, x + 1))
+            for output, expected in results:
+                assert torch.equal(output, expected)
+            """
+        )
+        env = {**os.environ, "OMP_NUM_THREADS": "2", "OMP_DYNAMIC": "FALSE"}
+        env.pop("OMP_WAIT_POLICY", None)
+        env.pop("KMP_BLOCKTIME", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Child return code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
+
 
 copy_tests(
     AOTInductorTestsTemplate,
@@ -13042,6 +14437,7 @@ class TestCppWrapperFallbackProfiling(TestCase):
                     FileCheck().check_not("RAIIAtenRecordFunctionHandle").run(code)
 
     @unittest.skipIf(not SM90OrLater, "CUTLASS mm templates require SM90+")
+    @unittest.skipIf(TEST_WITH_ROCM, "CUTLASS backend is not supported on HIP")
     @unittest.skipIf(not HAS_GPU, "requires GPU")
     @unittest.skipIf(
         sys.platform not in ["linux", "win32"],
@@ -13056,7 +14452,7 @@ class TestCppWrapperFallbackProfiling(TestCase):
         """
         # Dense mm only uses CUTLASS 3.x kernels, which need SM90+; on SM80 the
         # CUTLASS backend has no choices and autotuning raises NoValidChoicesError.
-        if not SM90OrLater:
+        if not SM90OrLater and not TEST_WITH_ROCM:
             raise unittest.SkipTest("CUTLASS mm templates require SM90+")
         from torch._inductor.codegen.cutlass.utils import try_import_cutlass
 

@@ -317,8 +317,9 @@ spin==0.17
 #Pinned versions: 0.17
 #test that import:
 
-redis>=4.0.0
+redis>=4.0.0,<8.2.0
 #Description: redis database
+#Pinned versions: <8.2.0 (8.2.0 raises BytesWarning on import under python -bb).
 #test that import: anything that tests OSS caching/mocking (inductor/test_codecache.py, inductor/test_max_autotune.py)
 
 ghstack==0.8.0
@@ -398,6 +399,7 @@ pwlf==2.2.1
 pip==26.2.2
 pyyaml==6.0.3
 pyzstd
+zstandard
 setuptools==78.1.1
 packaging==24.2
 six
@@ -420,7 +422,7 @@ cmake==3.31.6
 tlparse==0.4.0
 #Description: required for log parsing
 
-filelock==4.2.1
+filelock==4.3.0
 #Description: required for inductor testing
 
 fsspec==2026.9.0
@@ -439,7 +441,7 @@ cupti-python>13.0 ; platform_system == "Linux" and (platform_machine == "x86_64"
 #test that import: test_profiler.py
 
 nccl4py==0.5.0 ; platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64") and python_version < "3.15"
-#Description: NVIDIA's NCCL Python bindings, used by the nccl4py c10d backend and NCCLCollConfig (0.5+). Wheels exist only for Linux x86_64/aarch64 CPython up to 3.14. About 10 MB of wheels with cuda-core, so it goes in every Linux image (the CPU and ROCm distributed jobs installed it at test time before): the backend and NCCLCollConfig tests skip without CUDA or on ROCm, and test_config_dict is device-agnostic.
+#Description: NVIDIA's NCCL Python bindings, used by the nccl4py c10d backend and NCCLCollConfig (0.5+). Wheels exist only for Linux x86_64/aarch64 CPython up to 3.14. About 10 MB of wheels with cuda-core, so it goes in every Linux image (the CPU and ROCm distributed jobs installed it at test time before): the backend tests skip without CUDA or on ROCm (this package's communicator needs the CUDA driver), the NCCLCollConfig tests also run on ROCm (RCCL), and test_config_dict is device-agnostic.
 #Pinned versions: 0.5.0
 #test that import: distributed/test_c10d_nccl4py.py distributed/test_c10d_nccl2.py distributed/test_collective_config.py
 
@@ -448,7 +450,7 @@ setuptools-git-versioning==2.1.0
 # below, not by PyTorch itself; PyTorch uses scikit-build-core. Keep both
 # pinned independently.
 scikit-build==0.18.1
-scikit-build-core==1.1.1
+scikit-build-core==1.1.2
 pyre-extensions==0.0.32
 tabulate==0.9.0
 #Description: These package are needed to build FBGEMM and torchrec on PyTorch CI

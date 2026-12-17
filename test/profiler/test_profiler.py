@@ -20,6 +20,7 @@ import time
 import types
 import unittest
 import warnings
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -56,9 +57,7 @@ from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
-from torch.testing._internal.common_profiler import initialize_kineto_with_accelerator
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -70,6 +69,8 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    set_warn_always_context,
+    skipIfCppFakeTensor,
     skipIfRocm,
     skipIfTorchDynamo,
     TemporaryFileName,
@@ -95,16 +96,8 @@ def get_profiler_activities(device_type):
     return activities
 
 
-def setUpModule():
-    initialize_kineto_with_accelerator()
-
-
-# if tqdm is not shutdown properly, it will leave the monitor thread alive.
-# This causes an issue in the multithreading test because we check all events
-# in that test with their tids. The events that correspond to these lingering
-# threads all have TID of (uint64_t)(-1) which is invalid.
-# The work around is turning off monitoring thread when tqdm is loaded.
-# Since these are unit tests, it is safe to turn off monitor thread.
+# The Python tracer records every live thread, and an idle tqdm monitor thread
+# shows up with tid -1. Turn it off; that is safe in unit tests.
 try:
     import tqdm
 
@@ -209,7 +202,7 @@ class TestProfilerCUDA(TestCase):
                 """
 import os
 import torch
-from torch.profiler import ProfilerActivity, profile
+from torch.profiler import DeviceType, ProfilerActivity, profile
 
 def add_one(in_: torch.Tensor):
     return in_ + 1
@@ -228,8 +221,11 @@ if out[0] != 1:
 with profile(activities=[ProfilerActivity.CPU]):
     add_one_graphed(zeros)
 
-with profile(activities=[ProfilerActivity.CUDA]):
+with profile(activities=[ProfilerActivity.CUDA]) as prof:
     add_one_graphed(zeros)
+    torch.cuda.synchronize()
+if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
+    raise AssertionError("Expected device events from the graphed callable")
 """,
             ],
             text=True,
@@ -475,6 +471,17 @@ with profile(activities=[ProfilerActivity.CUDA]):
                 x = torch.randn(10, 10).to("cuda")
                 y = torch.mm(x, x)
         self.assertGreater(len(p.events()), 0)
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_toggle_cpu_without_cpu_is_noop(self):
+        # Turning CPU back on in a session without CPU collection used to crash.
+        with torch.autograd.profiler.profile(
+            use_cpu=False, use_device="cuda", use_kineto=True
+        ) as p:
+            p.toggle_collection_dynamic(False, [ProfilerActivity.CPU])
+            p.toggle_collection_dynamic(True, [ProfilerActivity.CPU])
+            torch.ones(1, device="cuda").add_(1)
+        self.assertFalse(any(e.name.startswith("aten::") for e in p.function_events))
 
     @unittest.skipIf(TEST_WITH_ROCM, "not supported on ROCm")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
@@ -754,6 +761,18 @@ class TestProfiler(TestCase):
                 self.assertFalse(t.is_alive())
 
         roots = prof.profiler.kineto_results.experimental_event_tree()
+
+        # Idle threads the test didn't start keep tid -1, so keep only roots from
+        # this file; the no_tid check below still covers the test's own threads.
+        def from_this_file(root):
+            return any(
+                isinstance(node.extra_fields, _ExtraFields_PyCall)
+                and os.path.basename(node.extra_fields.callsite.file_name)
+                == os.path.basename(__file__)
+                for node in _utils.traverse_dfs([root])
+            )
+
+        roots = [root for root in roots if from_this_file(root)]
         nodes = [
             node
             for node in _utils.traverse_dfs(roots)
@@ -1127,6 +1146,32 @@ class TestProfiler(TestCase):
                     )
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(
+        not (IS_LINUX or IS_WINDOWS),
+        "Process names are only supported on Linux and Windows",
+    )
+    def test_profiler_process_metadata(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(1)
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                trace = json.load(f)
+
+        pid = os.getpid()
+        metadata = {
+            event["name"]: event["args"]
+            for event in trace["traceEvents"]
+            if event.get("ph") == "M" and event.get("pid") == pid
+        }
+        self.assertEqual(
+            metadata.get("process_name"), {"name": os.path.basename(sys.executable)}
+        )
+        self.assertEqual(metadata.get("process_labels"), {"labels": "CPU"})
+        self.assertEqual(metadata.get("process_sort_index"), {"sort_index": pid})
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_profiler_trace_sanitizes_python_function_names(self):
         def template():
             return None
@@ -1307,6 +1352,29 @@ torch.ones(10) * 2
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    @unittest.skipIf(IS_WINDOWS, "uses libc exit() through ctypes")
+    @parametrize("stop", [False, True])
+    def test_global_profiler_left_running_at_exit(self, stop):
+        # A worker thread keeps dispatching ops while static destructors run.
+        # Without the std::atexit close, its callbacks reach destroyed Kineto
+        # and profiler state.
+        loc = os.path.dirname(os.path.abspath(__file__))
+        cmd = [sys.executable, f"{loc}/global_profiler_exit.py"]
+        if stop:
+            cmd.append("--stop")
+        # run_test.py retries failures with C++ stack traces on, and those make this
+        # script crash at exit even without a profiler.
+        env = {
+            **os.environ,
+            "TORCH_CPP_LOG_LEVEL": "WARNING",
+            "TORCH_SHOW_CPP_STACKTRACES": "0",
+        }
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "True", "worker finished before exit")
+        warning = "Process is exiting without stopping the profiler"
+        self.assertEqual(proc.stderr.count(warning), int(not stop), proc.stderr)
+
     def test_profiler_disable_fwd_bwd_link(self):
         try:
             torch._C._profiler._set_fwd_bwd_enabled_val(False)
@@ -1345,6 +1413,94 @@ torch.ones(10) * 2
         with profile():
             self.assertEqual(profiler_type(), ActiveProfilerType.KINETO)
 
+    def test_toggle_stack_collection(self):
+        toggle = torch._C._autograd._toggle_python_collection_dynamic
+        with self.assertRaisesRegex(RuntimeError, "active Kineto profiler"):
+            toggle(False)
+        with _profile_legacy():
+            with self.assertRaisesRegex(RuntimeError, "active Kineto profiler"):
+                toggle(False)
+
+        def before_stop():
+            torch.ones(8, 8).sin()
+
+        def after_stop():
+            torch.ones(8, 8).cos()
+
+        with (
+            profile(activities=[ProfilerActivity.CPU], with_stack=True) as p,
+            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+        ):
+            with self.assertWarnsRegex(UserWarning, "private, experimental"):
+                with self.assertRaisesRegex(RuntimeError, "not supported"):
+                    p._toggle_stack_collection(True)
+            before_stop()
+            rf = record_function("open_across_stop")
+            rf.__enter__()
+            p._toggle_stack_collection(False)
+            after_stop()
+            # Stopping again does nothing.
+            p._toggle_stack_collection(False)
+        rf.__exit__(None, None, None)
+
+        with TemporaryFileName(mode="w+") as fname:
+            p.export_chrome_trace(fname)
+            with open(fname) as f:
+                events = json.load(f)["traceEvents"]
+        python_events = [e for e in events if e.get("cat") == "python_function"]
+        self.assertTrue(any("before_stop" in e["name"] for e in python_events))
+        self.assertFalse(any("after_stop" in e["name"] for e in python_events))
+        # CPU ops are still recorded, and frames open at the stop end before them.
+        cos = next(e for e in events if e.get("name") == "aten::cos")
+        self.assertLessEqual(max(e["ts"] + e["dur"] for e in python_events), cos["ts"])
+        # An op still running at the end of the session keeps the session end.
+        (op,) = [e for e in p.events() if e.name == "open_across_stop"]
+        self.assertGreaterEqual(
+            op.time_range.end,
+            max(e.time_range.end for e in p.events() if e.name != op.name),
+        )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_stop_collection_ends_trace(self):
+        # Both _finalize() and a later stop() process the trace.
+        for finish in ("_finalize", "stop"):
+            ready = []
+            p = profile(
+                activities=[ProfilerActivity.CPU],
+                with_stack=True,
+                on_trace_ready=ready.append,
+            )
+            p.start()
+            with record_function("open_at_stop"):
+                torch.ones(1).add_(1)
+                p._stop_collection()
+            time.sleep(0.5)
+            torch.ones(1).mul_(2)
+            p.step()  # Steps leave the trace unprocessed.
+            self.assertEqual(ready, [], finish)
+            getattr(p, finish)()
+            p._finalize()  # Nothing left to process.
+            self.assertEqual(ready, [p], finish)
+            with TemporaryFileName(mode="w+") as fname:
+                p.export_chrome_trace(fname)
+                with open(fname) as f:
+                    events = json.load(f, parse_float=Decimal)["traceEvents"]
+            names = {e["name"] for e in events}
+            span = next(e for e in events if e["name"].startswith("PyTorch Profiler"))
+            add = next(e for e in events if e["name"] == "aten::add_")
+            open_at_stop = next(e for e in events if e["name"] == "open_at_stop")
+            window_end = next(e for e in events if e["name"] == "Record Window End")
+            # Decimal preserves nanosecond precision for large trace timestamps.
+            span_end = span["ts"] + span["dur"]
+            # The trace ends at the stop, not when it is processed after the sleep.
+            self.assertNotIn("aten::mul_", names, finish)
+            self.assertGreaterEqual(span_end, add["ts"] + add["dur"], finish)
+            self.assertLessEqual(span_end, window_end["ts"], finish)
+            # An op still running at the stop ends inside the window too.
+            open_end = open_at_stop["ts"] + open_at_stop["dur"]
+            self.assertLessEqual(open_end, window_end["ts"], finish)
+            self.assertLess(window_end["ts"] - span["ts"], 500_000, finish)
+
     def test_profiler_correlation_id(self):
         """
         We expect the correlation_id of CPU operator events to be unique across
@@ -1375,6 +1531,7 @@ torch.ones(10) * 2
                     id_uniqueness_set.add(corr_id)
                     self.assertTrue(corr_id < uint32_max)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_nested_tensor_with_shapes(self):
         a = torch.randn(4, 4)
         b = torch.randn(4, 4)
@@ -1388,6 +1545,17 @@ torch.ones(10) * 2
                 # of mm to addmm or other impl, or changing internal order of args
                 self.assertTrue(len(e.input_shapes) > 0)
                 self.assertTrue(len(e.input_shapes[0]) > 0)
+
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_flops_nested(self):
+        nested_tensor = torch.nested.nested_tensor(
+            [torch.randn((2, 5)), torch.randn((3, 5))], layout=torch.jagged
+        )
+        with _profile(
+            record_shapes=True, with_flops=True, use_kineto=kineto_available()
+        ) as prof:
+            nested_tensor = nested_tensor + nested_tensor
+        prof.key_averages(group_by_input_shape=True).table()
 
     def test_custom_autograd_function_input_shapes(self):
         class CustomRecordShapes(torch.autograd.Function):
@@ -1444,6 +1612,32 @@ torch.ones(10) * 2
                 self.assertEqual([1, 4], e.concrete_inputs[2])
 
         self.assertTrue(found, "Expected to find aten::as_strided but did not")
+
+    def test_concrete_inputs_scalar_lists(self):
+        x = torch.rand(2, 6, requires_grad=True)
+        with profile(record_shapes=True) as p:
+            torch.nn.functional.interpolate(x.view(1, 2, 6), scale_factor=[2.0])
+            x.sum(dim=[])
+            torch.nn.functional.layer_norm(x, [6]).sum().backward()
+
+        concrete = collections.defaultdict(list)
+        for e in p.events():
+            concrete[e.name].append(e.concrete_inputs)
+        self.assertIn([None, None, [2.0]], concrete["aten::upsample_nearest1d"])
+        self.assertIn([None, [], False, None], concrete["aten::sum"])
+        self.assertIn(
+            [None, None, [6], None, None, None, None, [True, False, False]],
+            concrete["aten::native_layer_norm_backward"],
+        )
+
+    def test_record_shapes_without_profile_memory(self):
+        x = torch.ones(4)
+        with profile(record_shapes=True) as p:
+            x.mul(2)
+        self.assertTrue(any(e.name == "aten::mul" for e in p.events()))
+
+        # Tensors that were op inputs during profiling can still be swapped.
+        torch.utils.swap_tensors(x, torch.zeros(4))
 
     def test_concrete_inputs_profiling_toggling(self):
         try:
@@ -2219,7 +2413,6 @@ torch.ones(10) * 2
             enable_cuda_sync_events=True,
             enable_environment_counters=True,
             enable_graph_dependencies=False,
-            enable_event_node_ids=False,
         )
         p = profile(
             activities=[
@@ -2236,7 +2429,6 @@ torch.ones(10) * 2
                         "enable_cuda_sync_events": False,
                         "enable_environment_counters": True,
                         "enable_graph_dependencies": True,
-                        "enable_event_node_ids": True,
                     }
                 )
             ),
@@ -2262,7 +2454,6 @@ torch.ones(10) * 2
         self.assertTrue(observer.call_args.kwargs["enable_cuda_sync"])
         self.assertTrue(observer.call_args.kwargs["enable_environment_counters"])
         self.assertFalse(observer.call_args.kwargs["enable_graph_dependencies"])
-        self.assertFalse(observer.call_args.kwargs["enable_event_node_ids"])
         self.assertEqual(observer.call_args.kwargs["pm_sampling_interval_ms"], 0.5)
         self.assertEqual(observer.call_args.kwargs["pm_lookback_window_ms"], 2000)
 
@@ -2276,10 +2467,21 @@ torch.ones(10) * 2
                 x = torch.randn(10, 10)
                 y = torch.mm(x, x)
 
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("name", ["XPU_RUNTIME", "XPU_DRIVER"])
+    def test_activity_filter_xpu_host_type_in_cpu_group_deprecated(self, name):
+        """A CPU dict still accepts the host-side XPU types, with a warning."""
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(UserWarning, "ProfilerActivity.CPU is deprecated"),
+        ):
+            with profile(activities=[{ProfilerActivity.CPU: [name]}]):
+                torch.randn(2)
+
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(IS_WINDOWS, "can't use os.fork() on Windows")
-    # The child deadlocks once the parent has initialized Kineto's XPU profiler,
-    # which setUpModule does on any XPU build.
+    # The child deadlocks once the parent has run an XPU profiling session,
+    # which earlier tests in this file do on XPU builds.
     @unittest.skipIf(
         TEST_XPU,
         "os.fork() deadlocks after Kineto XPU init! Refer https://github.com/intel/torch-xpu-ops/issues/5287",
@@ -2327,6 +2529,29 @@ torch.ones(10) * 2
             p.step()
             self.assertEqual(p.current_action, ProfilerAction.RECORD_AND_SAVE)
             p.stop()
+
+    def test_init_for_cuda_graphs_traces_cuda(self):
+        from torch.profiler._utils import _init_for_cuda_graphs
+
+        cupti = {ProfilerActivity.CPU, ProfilerActivity.CUDA}
+        with (
+            patch("torch.profiler.profile") as profile_mock,
+            patch("torch.profiler.supported_activities", return_value=cupti),
+            patch("torch.version.cuda", "12.8"),
+        ):
+            _init_for_cuda_graphs()
+        profile_mock.assert_called_once_with(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+        )
+
+        # ROCm has no CUPTI to initialize.
+        with (
+            patch("torch.profiler.profile") as profile_mock,
+            patch("torch.profiler.supported_activities", return_value=cupti),
+            patch("torch.version.cuda", None),
+        ):
+            _init_for_cuda_graphs()
+        profile_mock.assert_not_called()
 
 
 class SimpleNet(nn.Module):
@@ -2796,14 +3021,10 @@ class TestProfilerDevice(TestCase):
             nn.ReLU(),
         )
         inputs = torch.randn(40, 16, 18, 260)
-        nested_tensor = torch.nested.nested_tensor(
-            [torch.randn((2, 5)), torch.randn((3, 5))], layout=torch.jagged
-        )
         with _profile(
             record_shapes=True, with_flops=True, use_kineto=kineto_available()
         ) as prof:
             model(inputs)
-            nested_tensor = nested_tensor + nested_tensor
         profiler_output = prof.key_averages(group_by_input_shape=True).table(
             sort_by="cpu_time_total", row_limit=10
         )
@@ -3232,10 +3453,6 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
             y = torch.mm(x, x)
         self.assertEqual(len(p.events()), 0)
 
-    @skipXPUIf(
-        True,
-        "XPU kernel args lack stream/grid/block! Refer https://github.com/intel/torch-xpu-ops/issues/5284",
-    )
     @onlyAccelerator
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_kineto_kernel_metadata_in_trace(self, device):
@@ -3268,10 +3485,18 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
                     lambda msg: f"{msg}\nkernel '{name}' should provide grid and block together",
                 )
                 has_kernel_launch_metadata |= has_grid
-            self.assertTrue(
-                has_kernel_launch_metadata,
-                "Error: No kernel events in trace contained grid/block metadata",
-            )
+            if device_type == "xpu":
+                # PTI does not expose launch geometry yet: https://github.com/intel/torch-xpu-ops/issues/5284
+                # When this fails, PTI started reporting it and this branch should go.
+                self.assertFalse(
+                    has_kernel_launch_metadata,
+                    "XPU kernels now carry grid/block; drop this carve-out",
+                )
+            else:
+                self.assertTrue(
+                    has_kernel_launch_metadata,
+                    "Error: No kernel events in trace contained grid/block metadata",
+                )
 
     @onlyAccelerator
     @skipIfRocm(msg="ROCm does not emit OVERHEAD activity records")
@@ -4269,7 +4494,9 @@ class TestProfilerDeviceStopped(TestCase):
         self.assertGreater(event_counts[1], 0, "Cycle 2 trace should contain events")
 
 
-instantiate_device_type_tests(TestProfilerDeviceStopped, globals(), except_for=("cpu",))
+instantiate_device_type_tests(
+    TestProfilerDeviceStopped, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
@@ -4614,7 +4841,7 @@ class TestProfilerEventsParityDevice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestProfilerEventsParityDevice, globals(), except_for=("cpu",)
+    TestProfilerEventsParityDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
@@ -4961,6 +5188,130 @@ class TestProfilerTraceCompression(TestCase):
             # The partially written file is cleaned up.
             self.assertEqual(os.listdir(tmpdir), ["trace.json.gz"])
 
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            # Only the requested Perfetto trace should be written (no sibling .json).
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                data = f.read()
+            self.assertGreater(len(data), 0)
+            # Every Perfetto Trace begins with Trace.packet (field 1,
+            # length-delimited => wire tag 0x0a) followed by a varint length.
+            self.assertEqual(data[0], 0x0A)
+            # Consistent with export_chrome_trace(), a second save fails.
+            with self.assertRaisesRegex(RuntimeError, "already saved"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "second.pftrace"))
+
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
+    @parametrize("suffix", [".pftrace", ".pftrace.gz"])
+    def test_export_perfetto_trace_missing_dir(self, suffix):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_path = os.path.join(tmpdir, "missing_dir", "trace" + suffix)
+            error = RuntimeError if suffix == ".pftrace" else FileNotFoundError
+            with self.assertRaisesRegex(error, "missing_dir"):
+                prof.export_perfetto_trace(bad_path)
+            # A failed export must not consume the native trace.
+            path = os.path.join(tmpdir, "trace" + suffix)
+            prof.export_perfetto_trace(path)
+            self.assertEqual(os.listdir(tmpdir), ["trace" + suffix])
+            opener = gzip.open if suffix.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                self.assertGreater(len(f.read()), 0)
+
+    def test_export_perfetto_trace_cuspy_backend(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(8) + 1
+
+        prof._use_cuspy = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(ValueError, "Zstd compression"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.pftrace.zst"))
+            with self.assertRaisesRegex(ValueError, r"\.pftrace"):
+                prof.export_perfetto_trace(os.path.join(tmpdir, "trace.perfetto"))
+
+            # Observer unavailable: warns, clears window state, and writes nothing.
+            prof._cuspy_profiler_observer = None
+            prof._cuspy_window_id = 7
+            out_path = os.path.join(tmpdir, "trace.pftrace")
+            with (
+                patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
+                self.assertWarnsRegex(UserWarning, "skipping perfetto trace export"),
+            ):
+                prof.export_perfetto_trace(out_path)
+            self.assertIsNone(prof._cuspy_window_id)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+            # Mock available observer: exports Chrome JSON to a temp file and
+            # delegates Perfetto conversion to set_export + join.
+            calls = []
+
+            class _FakeCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    calls.append(("set_export", window_id, json_path, pftrace_path))
+
+                def join(self):
+                    calls.append(("join",))
+
+            prof._cuspy_profiler_observer = _FakeCuspyObserver()
+            prof._cuspy_window_id = 42
+            prof._cuspy_async_export = False
+            try:
+                prof.export_perfetto_trace(out_path)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][0], "set_export")
+                self.assertEqual(calls[0][1], 42)
+                self.assertTrue(os.path.exists(calls[0][2]))
+                self.assertEqual(calls[0][3], out_path)
+                self.assertEqual(calls[1], ("join",))
+                self.assertIsNone(prof._cuspy_profiler_observer)
+                self.assertIsNone(prof._cuspy_window_id)
+            finally:
+                if (
+                    calls
+                    and calls[0][0] == "set_export"
+                    and os.path.exists(calls[0][2])
+                ):
+                    os.remove(calls[0][2])
+
+            # If set_export raises, the temporary Chrome JSON file is cleaned up.
+            leaked_paths = []
+
+            class _FailingCuspyObserver:
+                available = True
+
+                def set_export(self, window_id, json_path, pftrace_path):
+                    leaked_paths.append(json_path)
+                    raise RuntimeError("set_export failed")
+
+            with profile(activities=[ProfilerActivity.CPU]) as prof2:
+                torch.ones(8) + 1
+            prof2._use_cuspy = True
+            prof2._cuspy_profiler_observer = _FailingCuspyObserver()
+            prof2._cuspy_window_id = 43
+            with self.assertRaisesRegex(RuntimeError, "set_export failed"):
+                prof2.export_perfetto_trace(out_path)
+            self.assertEqual(len(leaked_paths), 1)
+            self.assertFalse(os.path.exists(leaked_paths[0]))
+
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
 class TestPythonChromeTraceExport(TestCase):
@@ -5096,7 +5447,7 @@ class TestPythonChromeTraceExport(TestCase):
 
 
 instantiate_device_type_tests(
-    TestPythonChromeTraceExport, globals(), except_for=("cpu",)
+    TestPythonChromeTraceExport, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
