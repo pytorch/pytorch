@@ -594,7 +594,6 @@ static std::optional<std::pair<char, int64_t>> _blas_layout(const Tensor& t) {
   return std::nullopt;
 }
 
-#if !defined(__aarch64__)
 template <typename a_type>
 static void _mkldnn_gemm_i8i8i32_with_blas(
   const Tensor& self,
