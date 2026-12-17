@@ -306,6 +306,54 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager")(MyObj())
         self.assertEqual(result, 123)
 
+    def test_udov_getattr_fallback_after_descriptor_attribute_error(self):
+        class RaisingDescriptor:
+            def __get__(self, obj, objtype=None):
+                raise AttributeError("descriptor")
+
+        class MyObj:
+            desc = RaisingDescriptor()
+
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                return "fallback_" + name
+
+        class Outer:
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                raise AttributeError("outer " + name)
+
+        class Mod(torch.nn.Module):
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+        cases = {
+            "property": lambda: MyObj().prop,
+            "descriptor": lambda: MyObj().desc,
+            "getattr": lambda: MyObj().prop,
+            "hasattr": lambda: hasattr(MyObj(), "prop"),
+            "getattr_raises": lambda: Outer().prop,
+            "nn_module": lambda: Mod().prop,
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except AttributeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_udov_non_function_getattr_graph_breaks(self):
         """Non-function __getattr__ (callable instance) triggers a graph break."""
 

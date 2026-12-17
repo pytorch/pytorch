@@ -2245,6 +2245,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 opt = torch.compile(fn, backend="eager", fullgraph=True)
                 self.assertEqual(opt(torch.zeros(1)), fn(None))
 
+    def test_constant_folded_class_call_raises_observed_exception(self):
+        class Color(enum.Enum):
+            RED = 1
+
+        cases = {
+            "enum": lambda: Color(3),
+            "finfo": lambda: torch.finfo(torch.int32),
+            "iinfo": lambda: torch.iinfo(torch.float32),
+            "device": lambda: torch.device("not_a_device"),
+            "size": lambda: torch.Size([1.5]),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except Exception as e:
+                    return type(e), str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_int_base_indexable(self):
         # int(x, base) resolves base via __index__ (PyNumber_AsSsize_t), so a
         # non-constant __index__-able base must be accepted. Previously this
