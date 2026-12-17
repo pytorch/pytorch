@@ -226,6 +226,12 @@ if [[ -d "${HF_CACHE}" ]]; then
   export HF_HOME="${HF_CACHE}"
 fi
 
+if [[ "$TEST_CONFIG" == 'inductor' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+  # Same cap as the aarch64 CUDA (GB300) default jobs below: the nested test container
+  # sees 140 CPUs on a 16-core pod, so uncapped Inductor compile pools oversubscribe it.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+fi
+
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
@@ -289,6 +295,8 @@ elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   export PYTHON_TEST_EXTRA_OPTION="--xpu"
   # disable timeout due to shard not balance for xpu
   export NO_TEST_TIMEOUT=True
+  # The XPU test container has no S3 write credentials for gha-artifacts
+  export PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING=1
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
   export PYTORCH_TESTING_DEVICE_ONLY_FOR="tpu"
 fi
@@ -671,8 +679,8 @@ test_python_smoke_b200() {
   install_cutlass_operators
   (
     setup_cuda_smoke_compat
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or rewrite_small_memsets" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "memset" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or test_graph_rewrite" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "test_graph_rewrite" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   )
   time python test/run_test.py \
     --include \
@@ -793,8 +801,7 @@ test_distributed_rdma() {
 test_python_smoke_xpu() {
   # Smoke tests for XPU client
   time python test/run_test.py --include test_transformers test_xpu $PYTHON_TEST_EXTRA_OPTION
-  # Temporary disable sycl-tla backend test for XPU since it's not stable yet. We will re-enable it once the stability is improved.
-  # time test_xpu_sycl_tla_backend
+  time test_xpu_sycl_tla_backend
   assert_git_not_dirty
 }
 
@@ -914,11 +921,12 @@ test_xpu_sycl_tla_backend() {
   # shellcheck disable=SC1091
   source  /opt/intel/oneapi/mkl/latest/env/vars.sh
   sycl_tla_dir=$(realpath "./third_party/sycl-tla")
-  # sycl-tla pin is the v0.8 tag commit
+  # sycl-tla pin is the v0.9.1 tag commit
   rm -rf "${sycl_tla_dir}" && git init -q "${sycl_tla_dir}"
   git -C "${sycl_tla_dir}" fetch -q --depth 1 https://github.com/intel/sycl-tla.git "$(get_pinned_commit sycl-tla)"
   git -C "${sycl_tla_dir}" checkout -q FETCH_HEAD
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 test_lazy_tensor_meta_reference_disabled() {
@@ -2935,9 +2943,7 @@ elif [[ "${TEST_CONFIG}" == *operator_microbenchmark* ]]; then
     # Derive the nightly wheel channel from BUILD_ENVIRONMENT so baseline matches the PR
     # build's CUDA/ROCm toolchain. Override by setting BASELINE_INDEX_URL in the workflow.
     if [[ -z "${BASELINE_INDEX_URL:-}" ]]; then
-      if [[ "${BUILD_ENVIRONMENT}" == *cuda12.8* ]]; then
-        BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu128"
-      elif [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
+      if [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
         BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132"
       elif [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
         # Keep in sync with the ROCm version in the benchmarks docker image
@@ -3126,7 +3132,8 @@ elif [[ "${TEST_CONFIG}" = docs_test ]]; then
   test_docs_test
 elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
-elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
+# smoke_gb300 is the GB300 name for the same Blackwell smoke suite as smoke_b200.
+elif [[ "${TEST_CONFIG}" == smoke_b200 || "${TEST_CONFIG}" == smoke_gb300 ]]; then
   test_python_smoke_b200
 elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
   test_distributed_rdma

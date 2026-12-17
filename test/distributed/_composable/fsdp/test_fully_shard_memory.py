@@ -769,11 +769,17 @@ class TestFullyShardMemory(FSDPTestContinuous):
             model(inp).sum().backward()
         model.reset_iter_state()
         ((ptr, nbytes),) = storages
-        # Same-size blocks may also be free, so allocate until one reuses the
-        # buffer
+        # Blocks that earlier tests in this worker left free may come first in
+        # best-fit order, and the buffer may have merged with a free neighbor,
+        # so allocate until one overlaps the buffer. Once the free cached
+        # memory is used up, the buffer was not released to the current stream.
+        free_bytes = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
         overwrites = []
-        while not any(t.data_ptr() == ptr for t in overwrites):
-            self.assertLess(len(overwrites), 16)
+        while not any(
+            t.data_ptr() < ptr + nbytes and ptr < t.data_ptr() + t.nbytes
+            for t in overwrites
+        ):
+            self.assertLess(len(overwrites) * nbytes, free_bytes)
             overwrites.append(torch.full((nbytes // 4,), 777.0, device=device_type))
         torch.cuda.synchronize()
         for tensor in overwrites:
