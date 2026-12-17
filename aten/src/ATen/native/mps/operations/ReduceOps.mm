@@ -190,6 +190,7 @@ struct ReductionPlan {
   // [row_stride, element_stride, 0, 0]; see reduction_flat_strided.
   std::array<uint32_t, 4> flat_sizes{};
   std::array<uint32_t, 4> flat_strides{};
+  int64_t peel_dim = -1;
 };
 
 // Full reduction over a non-contiguous input without copying it first. Usable
@@ -265,7 +266,8 @@ static ReductionPlan select_outer_reduction(const ReductionLayout& layout, bool 
   // Short reduced dim: a 32-row threadgroup would idle most rows, so use
   // the small-dim layout (one thread walks the whole reduced dim) when
   // there are enough columns to fill the GPU with 32-wide threadgroups.
-  const bool small_dim = !is_arg && dim_size <= OUTER_SMALL_DIM_MAX_SIZE && natural_tgs >= SPLIT_MIN_TGS;
+  const bool small_dim = dim_size <= (is_arg ? ARG_SMALL_DIM_MAX_SIZE : OUTER_SMALL_DIM_MAX_SIZE) &&
+      natural_tgs >= (is_arg ? ARG_SMALL_DIM_MIN_TGS : SPLIT_MIN_TGS);
   // inner_size narrower than a threadgroup row: the narrow layout is the
   // only one that keeps a full threadgroup busy. Tensors below
   // CHUNK_MIN_NUMEL are enqueue-bound and stay on the single-dispatch
@@ -374,11 +376,15 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
     int num_reduced = 0;
     int64_t first_reduced = input.dim();
     int64_t reduced_dim = -1;
+    int64_t largest_reduced = -1;
     for (const auto d : c10::irange(input.dim())) {
       if (input.size(d) != output.size(d)) {
         num_reduced++;
         first_reduced = std::min(first_reduced, d);
         reduced_dim = d;
+        if (largest_reduced < 0 || input.size(d) > input.size(largest_reduced)) {
+          largest_reduced = d;
+        }
       }
     }
     const bool reduced_dims_adjacent = num_reduced == (reduced_dim - first_reduced + 1);
@@ -393,6 +399,12 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
     } else if (input.is_contiguous() && reduced_dims_adjacent) {
       return select_reduction_plan(
           input.flatten(first_reduced, reduced_dim), output.flatten(first_reduced, reduced_dim), is_arg);
+    } else if (input.is_contiguous()) {
+      // reaching this branch means that we are reducing on 2 or more dims and those dims are not adjacent
+      // and of course input is contiguous
+      const bool reduces_last_dim = reduced_dim == input.dim() - 1;
+      const bool peel_last_dim = reduces_last_dim && input.size(reduced_dim) >= PEEL_LAST_DIM_MIN_SIZE;
+      plan.peel_dim = peel_last_dim ? reduced_dim : largest_reduced;
     }
   }
   // Generic single-pass fallback.
@@ -659,6 +671,18 @@ static void reduction_dispatch_mps(Tensor input,
   }
 
   const auto plan = select_reduction_plan(input, output, op.is_arg);
+  if (plan.peel_dim >= 0) {
+    DimVector sizes(input.sizes());
+    sizes[plan.peel_dim] = 1;
+    const auto bytes = c10::multiply_integers(sizes) * static_cast<int64_t>(partial_type.size);
+    const auto partial =
+        at::empty({bytes}, output.options().dtype(kByte)).as_strided(sizes, c10::contiguous_strides(sizes));
+    const ReductionOp first_op{/*is_arg=*/false, op.prefix, op.input_type, partial_type};
+    const ReductionOp combine_op{/*is_arg=*/false, combine_prefix, partial_type, op.output_type, op.param, op.mean};
+    reduction_dispatch_mps(input, partial, first_op, partial_type, combine_prefix, profile_name);
+    reduction_dispatch_mps(partial, output, combine_op, partial_type, combine_prefix, profile_name);
+    return;
+  }
   // Metal thread positions are 32-bit, so a grid with more threads in some dim is sliced into chunks of outputs
   auto grid_threads = [&](const ReductionPlan& p) {
     const auto grid = reduction_launch_size(p, op.is_arg, output.numel()).first;

@@ -28,13 +28,15 @@ from torch._decomp.decompositions import (
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
-from torch._inductor.utils import pad_listlike
+from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     make_contiguous_strides_for,
+    NumberType,
     suggest_memory_format,
     type_to_dtype,
 )
@@ -412,6 +414,11 @@ def _embedding_dense_backward(
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
         return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
         grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
@@ -638,6 +645,9 @@ def addmm(
     # to the tuned_addmm lowering.
     if out_dtype is not None:
         return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
+        return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
@@ -814,13 +824,19 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
     # Require both x and y to be complex tensors.
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
+        return NotImplemented
+
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
         return NotImplemented
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:
@@ -1219,19 +1235,17 @@ def grid_sampler_2d(
 def _foreach_lerp_scalar(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: torch.types.Number,
+    weight: NumberType,
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> float | complex:
-        if isinstance(weight, complex) and not dtype.is_complex:
-            if weight.imag != 0:
-                return torch.tensor(weight, dtype=dtype).item()
-            return torch.tensor(weight.real, dtype=dtype).item()
-        return torch.tensor(weight, dtype=dtype).item()
+    def cast_weight(dtype: torch.dtype) -> NumberType:
+        if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
+            return round_scalar_to_dtype(weight.real, dtype)
+        return round_scalar_to_dtype(weight, dtype)
 
     def use_high_formula(dtype: torch.dtype) -> bool:
         casted_weight = cast_weight(dtype)
@@ -1306,14 +1320,15 @@ def _foreach_lerp_scalarlist(
     )
 
 
+# TODO: widen the `decompositions` parameters of the aot_autograd APIs, AOTConfig,
+# and compile_fx, which are still typed dict[OpOverload, Callable[..., Any]] | None
+# and so reject these tables (dict is invariant in its key).
 @functools.cache
-def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
+def fast_random_decomps() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
 
 
-# TODO(aakhundov): replace this (and the above) Any by more
-# specific type and fix all the cascading mypy errors
-def select_decomp_table() -> dict[Any, Callable[..., Any]]:
+def select_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
         return decompositions

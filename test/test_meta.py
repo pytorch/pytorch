@@ -685,7 +685,6 @@ meta_function_expected_failures = {
     torch.bincount : {i32, i64, u8, i16, i8},
     torch.functional.unique : {f64, i32, i64, u8, i16, f16, bf16, b8, i8, f32, u16, u32, u64},
     torch.functional.unique_consecutive : {f64, i32, i64, u8, i16, f16, bf16, b8, i8, f32, u16, u32, u64},
-    torch.histogram : {f64, f32},
     torch.nn.functional.ctc_loss : {f64, f32},
     torch.nn.functional.gaussian_nll_loss : {f16, f64, bf16, f32},
     torch.linalg.lstsq : {f64, f32, c128, c64},
@@ -854,8 +853,6 @@ meta_dispatch_expected_failures = {
     aten._unique2.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.bincount.default : {i64, i8, i32, i16, u8},
     aten.equal.default : {c64, f16, i8, f64, c128, i64, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
-    aten.histogram.bin_ct : {f32, f64},
-    aten.histogram.bins_tensor : {f32, f64},
     aten.unique_consecutive.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.unique_dim.default : {i8, f64, i64, f16, bf16, f32, i32, b8, i16, u8, u16, u32, u64},
     aten.upsample_nearest3d.vec : {bf16, f32, f64, u8},
@@ -1225,6 +1222,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_add'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1327,6 +1325,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1375,6 +1374,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1430,6 +1430,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1463,6 +1464,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1520,6 +1522,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1596,6 +1599,26 @@ class TestMeta(_TestMetaBase):
             self.assertEqual(res.device.type, 'meta')
             self.assertEqual(ref.shape, res.shape)
 
+    def test_ctc_loss_backward(self, device):
+        to_meta = MetaConverter()
+        T, N, C, S = 10, 2, 5, 3
+        log_probs = torch.randn(N, T, C, device=device).log_softmax(-1).transpose(0, 1)
+        targets = torch.randint(1, C, (N, S), device=device)
+        tensor_lengths = (torch.full((N,), T, device=device), torch.full((N,), S, device=device))
+        list_lengths = ([T] * N, [S] * N)
+        for overload, lengths in (
+            (aten._ctc_loss_backward.default, list_lengths),
+            (aten._ctc_loss_backward.Tensor, tensor_lengths),
+        ):
+            nll, log_alpha = aten._ctc_loss(log_probs, targets, *lengths)
+            args = (torch.ones_like(nll), log_probs, targets, *lengths, nll, log_alpha)
+            meta_args = tuple(to_meta(a) if isinstance(a, torch.Tensor) else a for a in args)
+            ref = overload(*args, 0)
+            res = overload(*meta_args, 0)
+            self.assertEqual(res.device.type, 'meta')
+            self.assertEqual(ref.shape, res.shape)
+            self.assertEqual(ref.stride(), res.stride())
+
 
 @unMarkDynamoStrictTest
 class TestMetaCudaRef(_TestMetaBase):
@@ -1610,7 +1633,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('view_as_complex'),
         skip('sparse.sampled_addmm'),
         xfail('nn.functional.binary_cross_entropy'),
-        xfail('narrow_copy'),
+        xfail('narrow_copy', device_type='cuda'),
         xfail('view_copy'),
         xfail('view'),
         xfail('view_as'),
@@ -1620,6 +1643,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('kron'),
         xfail('nn.functional.channel_shuffle'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1643,6 +1667,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -2528,6 +2553,63 @@ class TestMetaKernelRegistrations(TestCase):
                 inp, dim=-1, keepdim=False, min=out_min, max=out_max
             )
 
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("in_dtype", [torch.float32, torch.complex64, torch.complex128])
+    @parametrize(
+        "out_dtype",
+        [
+            torch.bool,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.complex128,
+        ],
+    )
+    def test_abs_out_dtype_matches_eager(self, in_dtype, out_dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/197112.
+        inp = torch.ones(3, dtype=in_dtype, device="cpu")
+        out = torch.empty(0, dtype=out_dtype, device="cpu")
+        meta_inp, meta_out = inp.to("meta"), out.to("meta")
+
+        if in_dtype == out_dtype or (
+            in_dtype.is_complex and out_dtype.is_floating_point
+        ):
+            expected = torch.abs(inp, out=out)
+            result = torch.abs(meta_inp, out=meta_out)
+            self.assertIs(result, meta_out)
+            self.assertEqual(result.dtype, expected.dtype)
+            self.assertEqual(result.shape, expected.shape)
+        else:
+            error = (
+                "result type .* can't be cast to the desired output type"
+                if in_dtype.is_complex and not out_dtype.is_complex
+                else "Found dtype .* but expected"
+            )
+            with self.assertRaisesRegex(RuntimeError, error) as eager_error:
+                torch.abs(inp, out=out)
+            message = str(eager_error.exception).splitlines()[0]
+            with self.assertRaisesRegex(RuntimeError, rf"^{re.escape(message)}(?:\n|$)"):
+                torch.abs(meta_inp, out=meta_out)
+            self.assertEqual(out.shape, (0,))
+            self.assertEqual(meta_out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_out_shell_dtype(self):
+        inp = torch.empty(3, dtype=torch.complex64, device="meta")
+        out = torch.empty(0, dtype=torch.bits8, device="meta")
+        with self.assertRaisesRegex(RuntimeError, r"but got torch\.bits8 instead"):
+            torch.abs(inp, out=out)
+        self.assertEqual(out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_inplace_complex_raises(self):
+        inp = torch.ones(3, dtype=torch.complex64, device="meta")
+        with self.assertRaisesRegex(RuntimeError, "In-place abs is not supported"):
+            inp.abs_()
+
     def test_grid_sampler_2d_cpu_fallback_meta(self):
         # The meta kernels' whole contract is output metadata, so compare
         # shape/stride/dtype against eager for the forward and both backward
@@ -3040,6 +3122,51 @@ class TestMetaKernelRegistrations(TestCase):
         expected_bias_shape = torch.Size([4 * hidden_size])
         self.assertEqual(diff_b1.shape, expected_bias_shape)
         self.assertEqual(diff_b2.shape, expected_bias_shape)
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_bucketize_scalar_out(self):
+        # aten.bucketize.Scalar_out used to fail under FakeTensorMode: the
+        # meta kernel did not accept the ``out`` kwarg (see #206167).
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            boundaries = torch.tensor([0.0, 1.0])
+            out = torch.empty((), dtype=torch.int64)
+            result = torch.ops.aten.bucketize.Scalar_out(0.5, boundaries, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.shape, torch.Size([]))
+            self.assertEqual(result.dtype, torch.int64)
+
+            # out_int32=True produces an int32 result, so an int32 out is the
+            # only dtype eager accepts for it.
+            out32 = torch.empty((), dtype=torch.int32)
+            result32 = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=out32, out_int32=True
+            )
+            self.assertIs(result32, out32)
+            self.assertEqual(result32.dtype, torch.int32)
+
+            # Eager validates the out dtype exactly, so the meta kernel must
+            # reject a mismatched buffer instead of casting into it.
+            for dtype, out_int32 in ((torch.int32, False), (torch.int64, True)):
+                bad_out = torch.empty((), dtype=dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError, "Expected out tensor to have dtype"
+                ):
+                    torch.ops.aten.bucketize.Scalar_out(
+                        0.5, boundaries, out=bad_out, out_int32=out_int32
+                    )
+
+            # Reusing a zero-element buffer: out_wrapper resizes it to the
+            # result shape before validating the dtype (see _maybe_resize_out
+            # in torch/_prims_common/wrappers.py), copies into it, and returns
+            # that same buffer.
+            reused = torch.empty(0, dtype=torch.int64)
+            result_reused = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=reused
+            )
+            self.assertIs(result_reused, reused)
+            self.assertEqual(result_reused.shape, torch.Size([]))
 
 
 instantiate_device_type_tests(TestMeta, globals(), allow_xpu=True)
