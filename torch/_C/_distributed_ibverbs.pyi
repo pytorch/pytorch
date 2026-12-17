@@ -150,6 +150,7 @@ class ProtectionDomain:
         self,
         send_cq: CompletionQueue,
         recv_cq: CompletionQueue,
+        *,
         max_send_wr: int = 256,
         max_recv_wr: int = 256,
         max_send_sge: int = 1,
@@ -196,12 +197,13 @@ class QueuePair:
     def state(self) -> int: ...
     def local_info(self, port: int, gid_index: int, psn: int = 0) -> QPInfo: ...
     def to_init(
-        self, port: int = 1, access: int = ..., pkey_index: int = 0
+        self, port: int = 1, *, access: int = ..., pkey_index: int = 0
     ) -> None: ...
     def to_rtr(
         self,
         remote: QPInfo,
         sgid_index: int,
+        *,
         mtu: int | None = None,
         hop_limit: int = 255,
         traffic_class: int = 0,
@@ -212,6 +214,7 @@ class QueuePair:
     def to_rts(
         self,
         psn: int = 0,
+        *,
         timeout: int = 14,
         retry_cnt: int = 7,
         rnr_retry: int = 7,
