@@ -5039,6 +5039,8 @@ print("tunableop_keys_ok")
         y_fp8 = to_fp8_saturated(y / y_scales, e4m3_type)
 
         cu_count = torch.cuda.get_device_properties().multi_processor_count
+        # Stay within [1, cu_count - 1] on any device
+        carveout_size = max(1, cu_count // 4)
 
         # Warm up so hipBLASLt's one-time init kernel does not appear in the profile trace below.
         scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
@@ -5051,10 +5053,13 @@ print("tunableop_keys_ok")
                 torch._C._set_sm_carveout_experimental(0)
                 self.assertEqual(torch._C._get_sm_carveout_experimental(), 0)
                 scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
-                torch._C._set_sm_carveout_experimental(66)
-                self.assertEqual(torch._C._get_sm_carveout_experimental(), 66)
-                scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
-                torch._C._set_sm_carveout_experimental(None)
+                try:
+                    torch._C._set_sm_carveout_experimental(carveout_size)
+                    self.assertEqual(torch._C._get_sm_carveout_experimental(), carveout_size)
+                    scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
+                finally:
+                    # Reset even if a call above fails, so the carveout does not leak into later tests.
+                    torch._C._set_sm_carveout_experimental(None)
                 self.assertIsNone(torch._C._get_sm_carveout_experimental())
                 scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
 
@@ -5088,21 +5093,21 @@ print("tunableop_keys_ok")
                 for evt in gemms:
                     self.assertIn("grid", evt.get("args", {}))
                 grids = [math.prod(evt["args"]["grid"]) for evt in gemms]
-                no_carveout, carveout_0, carveout_66, no_carveout_again = grids
+                no_carveout, carveout_0, carveout_set, no_carveout_again = grids
                 self.assertEqual(no_carveout, no_carveout_again, info)
                 # The target does not guarantee that fewer workgroups will be launched.
                 # On gfx950, this test size should launch fewer workgroups when carveout is set.
                 if torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
-                    if carveout_66 >= no_carveout:
+                    if carveout_set >= no_carveout:
                         warnings.warn(
-                            f"gfx950 carveout grid was not smaller: carveout_66={carveout_66} "
+                            f"gfx950 carveout grid was not smaller: carveout_set={carveout_set} "
                             f"no_carveout={no_carveout}. {info}",
                             UserWarning,
                             stacklevel=1,
                         )
             else:
                 with open(f.name) as file:
-                    no_carveout, carveout_0, carveout_66, no_carveout_again = [
+                    no_carveout, carveout_0, carveout_set, no_carveout_again = [
                         math.prod(evt.get("args", {}).get("grid", []))
                         for evt in json.load(file)["traceEvents"]
                         if evt.get("cat", "") == "kernel"
@@ -5112,12 +5117,12 @@ print("tunableop_keys_ok")
                 if SM100OrLater:
                     # expected failure
                     # CUTLASS only supports SM carveout via green contexts on SM100
-                    self.assertEqual(no_carveout, carveout_66)
-                    self.assertEqual(carveout_66, carveout_0)
+                    self.assertEqual(no_carveout, carveout_set)
+                    self.assertEqual(carveout_set, carveout_0)
                 else:
                     # correct behavior
-                    self.assertNotEqual(no_carveout, carveout_66)
-                    self.assertNotEqual(carveout_66, carveout_0)
+                    self.assertNotEqual(no_carveout, carveout_set)
+                    self.assertNotEqual(carveout_set, carveout_0)
 
     @skipCUDAIfNotRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
@@ -5131,7 +5136,7 @@ print("tunableop_keys_ok")
         if _get_torch_rocm_version() < (10, 0):
             self.skipTest("SM carveout is passed as SM_COUNT_TARGET only on ROCm 10.0 or later")
         cu_count = torch.cuda.get_device_properties(device).multi_processor_count
-        carveout = 66
+        carveout = max(1, cu_count // 4)
         script = r"""
 import torch
 
