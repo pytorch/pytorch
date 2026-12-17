@@ -2189,6 +2189,14 @@ else:
         def fn(x):
             return (x.sin() + 1).sum(-1)
 
+        # The int32 version's compile points this process at the CUDA toolkit's
+        # libdevice, in os.environ and in Triton's knobs; restore both afterwards.
+        self.enterContext(unittest.mock.patch.dict(os.environ))
+        if torch.device(device).type == "cuda":
+            from triton import knobs
+
+            self.enterContext(unittest.mock.patch.dict(vars(knobs.nvidia)))
+
         options = {
             "dual_index_dtype_kernels": True,
             "use_static_triton_launcher": False,
@@ -2215,7 +2223,7 @@ else:
         from torch._inductor.utils import XPU_KERNEL_FORMAT
 
         static_launch = config.use_static_triton_launcher and not (
-            device == "xpu" and XPU_KERNEL_FORMAT == "spv"
+            torch.device(device).type == "xpu" and XPU_KERNEL_FORMAT == "spv"
         )
         if static_launch:
             # Without those options, the same int64 version is statically launched.
@@ -2361,7 +2369,8 @@ else:
             ):
                 self.assertEqual(compiled(x), fn(x))
                 with self.assertRaisesRegex(
-                    PrecompileError, "Triton kernel compilation"
+                    PrecompileError,
+                    "int64 version of a dual_index_dtype_kernels kernel",
                 ):
                     compiled(torch.randn(256, 512, device=device))
             set_ptxas.assert_not_called()
