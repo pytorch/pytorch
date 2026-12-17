@@ -6860,6 +6860,10 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         unittest.skip('XPU int4 dequant (used for M > 1) requires N % 16 == 0'),
         lambda p: p['n'] % 16 == 8 and torch.device(p['device']).type == 'xpu',
     )
+    @decorateIf(
+        skipIfTorchDynamo("dynamo's eager_noexcept backend rewraps the expected RuntimeError"),
+        lambda p: p['n'] % 16 == 8,
+    )
     @parametrize("m", [32, 64])
     @parametrize("k", [32, 64])
     @parametrize("n", [40, 48, 64])
