@@ -7,6 +7,7 @@ import torch
 import torch._dynamo
 import torch._dynamo.testing
 import torch.fx.experimental._config as _fx_experimental_config
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.test_case import run_tests, TestCase
 from torch._dynamo.testing import EagerAndRecordGraphs
 from torch.fx.experimental.dynamic_spec import (
@@ -30,6 +31,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
+from torch.testing._internal.inductor_utils import HAS_CPU
 
 
 def _reset_uid_counter():
@@ -1407,11 +1409,19 @@ class TestInputOutsideSpec(TestCase):
 
     @parametrize("cpp_guards", (False, True))
     def test_tensor_range(self, cpp_guards):
+        if cpp_guards and not HAS_CPU:
+            self.skipTest("C++ shape guards need a C++ compiler")
         spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), STATIC])}
         good, bad = (torch.randn(4, 3),), (torch.randn(10, 3),)
         reason = r"2 <= x\.size\(\)\[0\] <= 8"
+
+        def fn(x):
+            return x + 1
+
         with torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards):
-            self._check(lambda x: x + 1, spec, good, bad, reason)
+            self._check(fn, spec, good, bad, reason)
+        guards = str(_debug_get_cache_entry_list(fn.__code__)[0].guard_manager)
+        self.assertEqual("SYMBOLIC_SHAPE_GUARD" in guards, cpp_guards)
 
     def test_int_range(self):
         spec = {"n": IntVar("n", min=2, max=8)}
