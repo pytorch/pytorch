@@ -85,12 +85,47 @@ class GemvPolicy {
   uint32_t cores_; // scales the occupancy targets with device size
 };
 
+// One gemm entry in mps_tuning.json per GPU family and dtype.
+struct MppGemmTuning {
+  int tile_simdgroups; // target simdgroups per tile before splitting K
+  int long_tile_simdgroups; // target for dense products above long_k
+  int long_k; // also the target maximum K per split on an Ultra
+  int long_step; // K per step of a long split
+  int long_step_min_units; // minimum tensor units of K for the long step
+  int cache_bytes_per_core; // operand bytes per core taken as cached
+  int full_grid_per_core; // tiles per core of a grid that fills the GPU
+  int latency_simdgroups_per_core; // simdgroups per core that hide memory
+                                   // latency
+  int barrier_max_m; // tallest C that uses barriers when B is row-major
+
+  int thin_a_copy_rows; // tallest A worth copying for aligned loads
+  int thin_rows_per_core; // long side per core needed to use whole tiles
+  int thin_long_side; // threshold for a second set of simdgroups along K
+  int thin_cap_min_per_core; // cap K groups in this range of simdgroups per
+                             // core
+  int thin_cap_max_per_core;
+  int ultra_min_tiles; // tiles along one side needed to grow the tile
+  int ultra_max_splits; // maximum threadgroups per tile on an Ultra
+
+  // FP32 only.
+  int ultra_min_k; // minimum K per split when filling idle Ultra cores
+  int serial_tiles_per_core; // smaller grids need parallelism across K
+  int serial_max_k_trans_a; // column-major A loses locality sooner
+  int serial_k; // K per pass when accumulating into C
+  int serial_k_trans_b; // shorter passes when each row of B spans K
+};
+
+const MppGemmTuning& gemm_tuning(c10::ScalarType dtype);
+
 struct MppGemmShape {
   int64_t M, N, K, batch;
   bool trans_a, trans_b, a_aligned, b_aligned; // rows are 16-byte aligned
   bool partials; // addbmm's summed batches or an fp32 C of narrower operands
   bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
   c10::ScalarType dtype;
+
+  // K per launch when accumulating directly into C, or K for a single launch.
+  int64_t serial_k(const MppGemmTuning& tuning) const;
 };
 
 struct MppGemmPlan {
@@ -101,6 +136,8 @@ struct MppGemmPlan {
   int64_t threads, tgmem_bytes; // per threadgroup
 };
 
-MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape);
+MppGemmPlan mpp_gemm_plan(
+    const MppGemmShape& shape,
+    const MppGemmTuning& tuning);
 
 } // namespace at::native::mps

@@ -24,12 +24,32 @@
       }
     },
     "gemm": {
-      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8},
-      "float16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
-      "bfloat16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                   "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
+      "float32": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8, "ultra_min_k": 512,
+        "serial_tiles_per_core": 16, "serial_max_k_trans_a": 4096,
+        "serial_k": 1024, "serial_k_trans_b": 256
+      },
+      "float16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      },
+      "bfloat16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      }
     }
   },
   "apple8": {
@@ -57,12 +77,32 @@
       }
     },
     "gemm": {
-      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "ultra_max_splits": 8},
-      "float16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
-      "bfloat16": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 1048576,
-                   "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
+      "float32": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 6, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8, "ultra_min_k": 512,
+        "serial_tiles_per_core": 16, "serial_max_k_trans_a": 4096,
+        "serial_k": 4096, "serial_k_trans_b": 2048
+      },
+      "float16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      },
+      "bfloat16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 16, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      }
     }
   },
   "apple9": {
@@ -90,12 +130,32 @@
       }
     },
     "gemm": {
-      "float32": {"tile_simdgroups": 4, "long_step": 32, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 8},
-      "float16": {"tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1},
-      "bfloat16": {"tile_simdgroups": 1, "long_step": 64, "cache_bytes_per_core": 1048576,
-                   "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "ultra_max_splits": 1}
+      "float32": {
+        "tile_simdgroups": 4, "long_tile_simdgroups": 4, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8, "ultra_min_k": 512,
+        "serial_tiles_per_core": 16, "serial_max_k_trans_a": 4096,
+        "serial_k": 4096, "serial_k_trans_b": 2048
+      },
+      "float16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 2, "long_k": 8192,
+        "long_step": 64, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      },
+      "bfloat16": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 2, "long_k": 8192,
+        "long_step": 64, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 48, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      }
     }
   },
   "apple10": {
@@ -123,12 +183,32 @@
       }
     },
     "gemm": {
-      "float32": {"tile_simdgroups": 1, "long_step": 32, "cache_bytes_per_core": 4194304,
-                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 32, "ultra_max_splits": 8},
-      "float16": {"tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
-                  "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8},
-      "bfloat16": {"tile_simdgroups": 4, "long_step": 64, "cache_bytes_per_core": 1048576,
-                   "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "ultra_max_splits": 8}
+      "float32": {
+        "tile_simdgroups": 1, "long_tile_simdgroups": 1, "long_k": 8192,
+        "long_step": 32, "long_step_min_units": 4, "cache_bytes_per_core": 4194304,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 32, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8, "ultra_min_k": 512,
+        "serial_tiles_per_core": 16, "serial_max_k_trans_a": 4096,
+        "serial_k": 4096, "serial_k_trans_b": 2048
+      },
+      "float16": {
+        "tile_simdgroups": 4, "long_tile_simdgroups": 4, "long_k": 8192,
+        "long_step": 64, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      },
+      "bfloat16": {
+        "tile_simdgroups": 4, "long_tile_simdgroups": 4, "long_k": 8192,
+        "long_step": 64, "long_step_min_units": 4, "cache_bytes_per_core": 1048576,
+        "full_grid_per_core": 4, "latency_simdgroups_per_core": 8, "barrier_max_m": 128,
+        "thin_a_copy_rows": 32, "thin_rows_per_core": 128, "thin_long_side": 16384,
+        "thin_cap_min_per_core": 2, "thin_cap_max_per_core": 64,
+        "ultra_min_tiles": 64, "ultra_max_splits": 8
+      }
     }
   }
 }
