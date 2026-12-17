@@ -2492,13 +2492,7 @@ class CachingAutotuner(KernelInterface):
             from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 
             cuda_arch = cuda_compile_utils._aoti_cuda_target_arch()
-            if inductor_config.cuda.arch is not None:
-                target_cc = cuda_compile_utils._cuda_arch_number(cuda_arch)
-                device_cc = cuda_compile_utils._cuda_arch_number(
-                    str(self.device_props.cc)
-                )
-                if target_cc == device_cc:
-                    target_cc = None
+            target_cc = cuda_compile_utils._aoti_recompile_cc(self.device_props.cc)
 
         if target_cc is not None:
             # Autotuning must run kernels compiled for the actual GPU, but AOTI
@@ -5338,12 +5332,15 @@ def is_deterministic_mode(inductor_meta: Mapping[str, Any]) -> bool:
 def _add_extra_autotune_configs(
     configs: list[Config], size_hints: dict[str, int], inductor_meta: InductorMeta
 ) -> list[Config]:
-    """Append the configs from InductorChoices.extra_kernel_configs, except in
-    deterministic mode. Block sizes are clamped to the size hints; configs that
-    can't launch are dropped."""
+    """Append the configs from InductorChoices.extra_kernel_configs, or use them
+    instead if one that can launch has "replace" set, except in deterministic
+    mode. Block sizes are clamped to the size hints; configs that can't launch
+    are dropped, and if none is left the generated configs are kept. As for
+    generated configs, waves_per_eu is only passed to Triton on ROCm."""
     if is_deterministic_mode(inductor_meta):
         return configs
     extra = []
+    replace = False
     for kwargs in inductor_meta.get("extra_autotune_configs", ()):
         blocks = {}
         for name, size in kwargs.items():
@@ -5361,8 +5358,14 @@ def _add_extra_autotune_configs(
         ):
             continue
         triton_kwargs = {f"{p.upper()}BLOCK": n for p, n in blocks.items()}
+        if torch.version.hip and "waves_per_eu" in kwargs:
+            triton_kwargs["waves_per_eu"] = kwargs["waves_per_eu"]
         num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
         extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
+        if kwargs.get("replace"):
+            replace = True
+    if replace:
+        return unique_configs(extra)
     return unique_configs(configs + extra) if extra else configs
 
 
