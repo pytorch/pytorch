@@ -298,6 +298,10 @@ class PythonReferenceAnalysis(ReferenceAnalysis):
         return math.ceil(x)
 
     @staticmethod
+    def trunc_to_int(x, dtype):
+        return math.trunc(x)
+
+    @staticmethod
     def floor(x):
         return float(math.floor(x))
 
