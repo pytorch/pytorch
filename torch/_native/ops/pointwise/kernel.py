@@ -20,6 +20,7 @@ from torch._prims_common import (
 
 from ...cutedsl import hw_caps as _hw, launch as _L, math as _math
 from ...cutedsl.config import (
+    COPY_CONVERSION_LAUNCH,
     POINTWISE_ARCH_MAJORS,
     POINTWISE_HOST_CACHE_LIMIT,
     POINTWISE_PADDED_TMA_MIN,
@@ -82,6 +83,13 @@ def _choose_config(
     rowgap: bool = False,
 ) -> "_PointwiseConfig":
     """Select an operator/dtype preset using device-scaled size thresholds."""
+    if (
+        op == "copy"
+        and not rowgap
+        and storage_bits == 32
+        and dtype in COPY_CONVERSION_LAUNCH
+    ):
+        return _PointwiseConfig(*COPY_CONVERSION_LAUNCH[dtype])
     fill = 1.0
     if hw is not None:
         fill = hw.sm_count * hw.max_threads_per_sm / _B200_DEVICE_LANES

@@ -7,7 +7,11 @@ import cutlass.cute as cute
 
 from ...cutedsl import launch
 from ...cutedsl.aot import export_args
-from ...cutedsl.config import pointwise_preset_name, POINTWISE_TMA_SHAPES
+from ...cutedsl.config import (
+    COPY_CONVERSION_LAUNCH,
+    pointwise_preset_name,
+    POINTWISE_TMA_SHAPES,
+)
 from ...cutedsl.dtypes import cpu_scalar_value, torch2cute
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from . import ops
@@ -261,6 +265,11 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
         )
         tensors = [_fake_vec(storage, vector) for _ in range(4)]
         tag = f"v{spec['vec_bits']}_e{spec['work_per_thread']}"
+        if "bf16_input" in spec:
+            index = spec["bf16_input"]
+            tensors[index] = _fake_vec(cutlass.BFloat16, vector)
+            tensors[2] = tensors[0]
+            tag += f"_bf{index}"
         if spec["layout"] == "scalar":
             tag += f"_{'cpu' if spec['host'] else 'cuda'}_scalar{spec['scalar']}"
             if not spec["host"]:
@@ -324,25 +333,33 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 class _DenseCopy:
-    def __init__(self, word: int, work_per_thread: int, vectorized: bool) -> None:
-        storage = _CUTE_WORD[word]
-        self.vector: int = 16 // word if vectorized else 1
+    def __init__(
+        self,
+        src: NumericType,
+        dst: NumericType,
+        block: int,
+        work_per_thread: int,
+        vectorized: bool,
+    ) -> None:
+        self.bitwise: bool = src is dst
+        self.vector: int = 128 // max(src.width, dst.width) if vectorized else 1
         self.op, self.tail = [
             _ElementwiseVec(
-                ops.get_fn("_copy_bits"),
+                ops.get_fn("_copy_bits" if self.bitwise else "_identity"),
                 1,
                 1,
-                1,
-                storage,
-                [storage],
-                (storage,),
-                result_types=(storage,),
+                int(self.bitwise),
+                src if self.bitwise else cutlass.Float32,
+                [dst],
+                (src,),
+                result_types=(dst,),
+                block=block,
                 vector=vector,
                 vectors_per_thread=work_per_thread if vector == self.vector else 1,
             )
             for vector in (self.vector, 1)
         ]
-        self.storage: NumericType = storage
+        self.storage: NumericType = src
 
     @cute.jit
     def __call__(
@@ -354,12 +371,13 @@ class _DenseCopy:
         stream: cuda.CUstream,
     ) -> None:
         vectors = count // self.vector
+        consts = (self.storage(mask),) if cutlass.const_expr(self.bitwise) else ()
         if vectors:
             layout = cute.make_layout((vectors, self.vector), stride=(self.vector, 1))
             self.op(
                 [cute.make_tensor(src.iterator, layout)],
                 [cute.make_tensor(dst.iterator, layout)],
-                (self.storage(mask),),
+                consts,
                 stream,
             )
         if cutlass.const_expr(self.vector > 1):
@@ -370,7 +388,7 @@ class _DenseCopy:
                 self.tail(
                     [cute.make_tensor(src.iterator + offset, layout)],
                     [cute.make_tensor(dst.iterator + offset, layout)],
-                    (self.storage(mask),),
+                    consts,
                     stream,
                 )
 
@@ -415,15 +433,27 @@ def _build_copy(spec: dict[str, Any]) -> dict[str, Any]:
     if spec["layout"] not in COPY_LAYOUTS:
         raise ValueError(f"unknown transpose AOT layout: {spec['layout']}")
     width = spec["word"]
-    if spec["layout"] == "dense":
-        storage = _CUTE_WORD[width]
+    if spec["layout"] in ("dense", "convert"):
+        if spec["layout"] == "convert":
+            import torch
+
+            src, dst = (
+                torch2cute[getattr(torch, spec[k])] for k in ("src_dtype", "dst_dtype")
+            )
+            block, work = COPY_CONVERSION_LAUNCH[spec["src_dtype"]]
+            full = True
+            prefix = f"copy_{spec['src_dtype']}_to_{spec['dst_dtype']}"
+        else:
+            src = dst = _CUTE_WORD[width]
+            block, work, full = 256, spec["work_per_thread"], spec["full"]
+            prefix = f"copy_dense_w{width}_e{work}_v{int(full)}"
         return export_args(
-            _DenseCopy(width, spec["work_per_thread"], spec["full"]),
+            _DenseCopy(src, dst, block, work, full),
             *[
-                launch.fake_compact(storage, (1,), align=16 if spec["full"] else width)
-                for _ in range(2)
+                launch.fake_compact(dtype, (1,), align=16 if full else width)
+                for dtype in (src, dst)
             ],
-            prefix=f"copy_dense_w{width}_e{spec['work_per_thread']}_v{int(spec['full'])}",
+            prefix=prefix,
             read_only=("src",),
         )
     if spec["layout"] == "generic":
