@@ -798,6 +798,10 @@ class TestOrderedColDevice(TestCase):
         out = [torch.int64]
         got = ct.reduce_ordered_col(trait, "decline_int", x, out, 1, allow_split=True)
         self.assertIsNone(got)
+        # The same values as floats are served, so only the dtype declines.
+        x = x.float()
+        got = ct.reduce_ordered_col(trait, "decline_int", x, out, 1, allow_split=True)
+        self.assertIsNotNone(got)
 
     @parametrize("pattern", ["negative_zero", "signed_zeros", "ties"])
     @parametrize("rows", [2048, 32768, 33000])
