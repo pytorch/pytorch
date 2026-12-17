@@ -281,6 +281,9 @@ def _query_ptr_attr(raw_ptr_fn: Any, attr: Any, ptr: int, ctype: Any) -> int | N
 
 
 _KernelSpec = tuple[int, int, int, int, list[ctypes._SimpleCData]]
+# CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER is a #define in cuda.h (not an enum in
+# cuda-bindings <= 13.4); activates when all blocks of the upstream kernel have
+# begun execution.
 _CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER = 2
 
 
@@ -307,7 +310,8 @@ def _replace_node_with_kernels(
     When ``keep_old`` is False, ``node`` is destroyed after the new nodes are wired.
     When ``keep_old`` is True (e.g. a mixed ``MEMCPY_BATCH`` node shrunk in place),
     ``node`` is kept in parallel with the chain and annotations are copied rather
-    than moved.
+    than moved. Returns the added kernel nodes, followed by the ``EMPTY`` join
+    node when one is created.
     """
     from torch.cuda._graph_annotations import transfer_node_annotations
 
@@ -325,8 +329,11 @@ def _replace_node_with_kernels(
         else None
     )
 
-    use_launch_order = len(kernel_specs) > 1 and all(
-        torch.cuda.get_device_capability(dev)[0] >= 9 for dev, *_ in kernel_specs
+    devices = {dev for dev, *_ in kernel_specs}
+    use_launch_order = (
+        len(kernel_specs) > 1
+        and len(devices) == 1
+        and torch.cuda.get_device_capability(next(iter(devices)))[0] >= 9
     )
     lo_edge: Any = None
     if use_launch_order:
@@ -678,8 +685,8 @@ def _prepare_d2d_copy_kernel(
     seg_cache: dict[tuple[int, int], bool],
 ) -> _KernelSpec | None:
     """Validate that ``(dst, src, nbytes)`` is an eligible non-overlapping
-    intra-device local GPU copy and return ``(func, grid_x, block_x, arg_bufs)``
-    or ``None`` if ineligible."""
+    intra-device local GPU copy and return
+    ``(device, func, grid_x, block_x, arg_bufs)`` or ``None`` if ineligible."""
     if nbytes == 0 or src == 0 or dst == 0:
         return None
     # Leave overlapping ranges (including src == dst) on the original node.
@@ -1027,10 +1034,13 @@ def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
     D2D copies with a single copy kernel avoids the 2-node expansion while leaving
     host transfers, peer-to-peer transfers (including cross-host MNNVL peer GPU-0
     imports), multicast mappings, ``PreferOverlapWithCompute`` copies (``flags != 0``),
-    overlapping ranges, and 2-D/3-D copies on the original memcpy nodes. When a
-    ``MEMCPY_BATCH`` node mixes eligible local ``flags == 0`` entries with ineligible
-    ones, the eligible entries are split out as a kernel chain in parallel with the
-    batch node, which is shrunk in place to retain the rest.
+    overlapping ranges, and 2-D/3-D copies on the original memcpy nodes. A multi-entry
+    ``MEMCPY_BATCH`` node is replaced by a per-entry chain of copy kernels (linked with
+    ``CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER`` and an ``EMPTY`` join node before
+    dependents on ``sm_90+``). When a ``MEMCPY_BATCH`` node mixes eligible local
+    ``flags == 0`` entries with ineligible ones, the eligible entries are split out as
+    a kernel chain in parallel with the batch node, which is shrunk in place to retain
+    the rest.
 
     Nothing registers this hook by default. Register it on the graphs that should be
     rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of
@@ -1522,11 +1532,10 @@ class CUDAGraph(_CUDAGraph):
             return
         if self._annotation_key_by == "source":
             # Annotations stay keyed to the capture graph: the consumer reads CUPTI's
-            # sourceGraphNodeId, which reports the node each exec node came from. Host and
-            # memcpy nodes are the exception -- CUPTI reports no source id for those, so
-            # they still need an exec-keyed copy (see alias_sourceless_to_exec_graph). The
-            # capture id, and any exec id an alias landed under, go to the destroy hooks,
-            # which is what purges these entries when the graph dies.
+            # sourceGraphNodeId, which reports the node each exec node came from.
+            # Nodes that can emit activities without a source ID also get an exec key
+            # (see alias_sourceless_to_exec_graph). The destroy hooks receive the capture
+            # ID and any alias exec IDs so they can purge the entries when the graph dies.
             from torch.cuda._graph_annotations import alias_sourceless_to_exec_graph
 
             aliased_exec_id = alias_sourceless_to_exec_graph(self)

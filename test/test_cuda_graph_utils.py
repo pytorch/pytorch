@@ -353,7 +353,7 @@ class TestMarkKernels(TestCase):
         dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
         ann_cfg = {"key_by": "source"} if source_node_ids_available() else None
 
-        # Full batch rewrite (1 MEMCPY_BATCH -> 3 parallel kernel nodes).
+        # Full batch rewrite (1 MEMCPY_BATCH -> 3 chained kernel nodes).
         g_full = torch.cuda.CUDAGraph(keep_graph=True)
         g_full.register_capture_end_hook(hook)
         with (

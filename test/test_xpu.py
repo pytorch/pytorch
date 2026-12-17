@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     OpDTypes,
     ops,
 )
+from torch.testing._internal.common_dtype import float8_types
 from torch.testing._internal.common_methods_invocations import ops_and_refs
 from torch.testing._internal.common_optimizers import (
     _get_optim_inputs_including_global_cliquey_kwargs,
@@ -172,6 +173,7 @@ class TestXpu(TestCase):
         self.assertTrue(device_capability["last_level_cache_size"] > 0)
         self.assertTrue(device_capability["memory_clock_rate"] > 0)
         self.assertTrue(device_capability["memory_bus_width"] > 0)
+        self.assertTrue(device_capability["xe_core_count"] > 0)
         self.assertEqual(
             device_properties.driver_version, device_capability["driver_version"]
         )
@@ -849,20 +851,6 @@ print(torch.xpu.is_initialized())
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
-        if int(torch.version.xpu) < 20260200:
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e0.record()
-
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e1.ipc_handle()
-            return
-
         if IS_WINDOWS:
             with self.assertRaisesRegex(
                 RuntimeError, "XPU IPC events are not supported on Windows"
@@ -875,6 +863,20 @@ print(torch.xpu.is_initialized())
             ):
                 e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
                 e3.ipc_handle()
+            return
+
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e0.record()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e1.ipc_handle()
             return
 
         # IPC and timing cannot both be enabled; error fires at record() time.
@@ -1837,7 +1839,7 @@ if __name__ == "__main__":
                 self.assertTrue(b"libsycl.so" in result)
 
     def test_xpu_header_installed(self):
-        include_dir = os.path.join(os.path.dirname(torch.__file__), "include")
+        include_dir = torch._utils_internal.get_file_path("torch", "include")
         aten_dir = os.path.join(include_dir, "ATen")
         aten_ops_dir = os.path.join(aten_dir, "ops")
         self.assertTrue(os.path.exists(os.path.join(aten_dir, "XPUFunctions.h")))
@@ -2622,6 +2624,80 @@ if __name__ == "__main__":
         g.replay()
         torch.xpu.synchronize()
         self.assertEqual(output, torch.full_like(output, 2))
+
+    @serialTest()
+    def test_graph_allocator_free_after_auxiliary_capture_invalidation(self):
+        torch.xpu.empty_cache()
+        g = torch.xpu.XPUGraph()
+        pool = torch.xpu.graph_pool_handle()
+        capture_stream = torch.xpu.Stream()
+        auxiliary_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(capture_stream):
+            g.capture_begin(pool=pool)
+            root = torch.ones((), device="xpu")
+            auxiliary_stream.wait_stream(capture_stream)
+            with torch.xpu.stream(auxiliary_stream):
+                temporary = root + 1
+                self.assertEqual(live_blocks(pool), 2)
+                with self.assertRaises(RuntimeError):
+                    temporary.item()
+                # Freeing after a failed sync during capture must not throw.
+                del temporary
+                self.assertEqual(live_blocks(pool), 1)
+            with self.assertRaises(RuntimeError):
+                capture_stream.synchronize()
+            # A failed sync doesn't invalidate an XPU capture (intel/torch-xpu-ops#6337);
+            # rejoin the fork, or native recording fails capture_end() on unjoined forks.
+            capture_stream.wait_stream(auxiliary_stream)
+            g.capture_end()
+        del root
+        self.assertEqual(live_blocks(pool), 0)
+        g.reset()
+
+        # Metadata from a capture with a failed sync must not poison the next capture.
+        recovery = torch.xpu.XPUGraph()
+        with torch.xpu.graph(recovery, stream=capture_stream):
+            recovered = torch.ones(1, device="xpu") + 1
+        recovery.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(recovered, torch.full_like(recovered, 2))
+
+    @serialTest()
+    @parametrize("allocation_capture_ended", [False, True])
+    def test_graph_allocator_free_in_unrelated_capture(self, allocation_capture_ended):
+        torch.xpu.empty_cache()
+        allocation_graph = torch.xpu.XPUGraph()
+        free_graph = torch.xpu.XPUGraph()
+        allocation_stream = torch.xpu.Stream()
+        free_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(allocation_stream):
+            allocation_graph.capture_begin()
+            temporary = torch.ones(64, device="xpu")
+            allocation_output = temporary + 1
+            if allocation_capture_ended:
+                allocation_graph.capture_end()
+
+        with torch.xpu.stream(free_stream):
+            free_graph.capture_begin()
+            # Free in a different root, either while the allocation's capture
+            # is still active or after its tracking metadata has been removed.
+            del temporary
+            free_output = torch.full((64,), 3, device="xpu")
+            free_graph.capture_end()
+
+        if not allocation_capture_ended:
+            with torch.xpu.stream(allocation_stream):
+                allocation_graph.capture_end()
+
+        allocation_graph.replay()
+        free_graph.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(allocation_output, torch.full_like(allocation_output, 2))
+        self.assertEqual(free_output, torch.full_like(free_output, 3))
 
     def test_graph_memory_stats_and_use_result_after_destroy_graph(self):
         kSmallSize = 1048576
@@ -4133,6 +4209,36 @@ class TestXpuOps(TestCase):
                 rtol=0,
                 msg=lambda msg: f"{msg}\nw_grad shape={shape}, dtype={dtype}",
             )
+
+    # See https://github.com/pytorch/pytorch/issues/208703
+    @dtypes(*float8_types())
+    def test_float8_to_float32(self, device, dtype):
+        x = torch.zeros(8, dtype=dtype, device=device)
+        self.assertEqual(x.to(torch.float32), torch.zeros(8, device=device))
+
+        x_cpu = torch.randn(64).to(dtype)
+        y = x_cpu.to(device).to(torch.float32)
+        self.assertEqual(y.cpu(), x_cpu.to(torch.float32))
+
+    # See https://github.com/pytorch/pytorch/issues/191871
+    def test_topk(self, device):
+        x = torch.randn(4096, device=device, dtype=torch.float32)
+        values, indices = torch.topk(x, 50)
+        ref_values, _ = torch.topk(x.cpu(), 50)
+        self.assertEqual(values.cpu(), ref_values)
+        self.assertEqual(x[indices], values)
+
+    # See https://github.com/pytorch/pytorch/issues/201672
+    @parametrize("mode", ["sync", "sum"])
+    def test_index_put_then_next_op(self, device, mode):
+        x = torch.zeros(2, 2, device=device)
+        index = torch.tensor([0], device=device)
+        x[index, index] = 1
+        if mode == "sync":
+            torch.xpu.synchronize()
+        else:
+            x.sum()
+        self.assertEqual(x[0, 0].item(), 1.0)
 
 
 instantiate_device_type_tests(TestXpuOps, globals(), only_for="xpu", allow_xpu=True)
