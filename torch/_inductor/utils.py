@@ -3128,10 +3128,16 @@ def _tma_descriptor_max_offset_fits_in_int32(
     # Unlike _descriptor_shape_fits_in_int32, catches overflow in the
     # descriptor's max addressable offset even when every per-dim size
     # fits.
+    from .ir import fixed_layout_snapshot, FlexibleLayout
+
     int32_max = torch.iinfo(torch.int32).max
+    # padding is applied when a flexible layout is frozen, so check padded strides
+    if isinstance(mat.maybe_get_layout(), FlexibleLayout):
+        strides = fixed_layout_snapshot(mat).stride
+    else:
+        strides = mat.get_stride_hint()
     max_offset = sum(
-        (size - 1) * stride
-        for size, stride in zip(mat.get_size(), mat.get_stride_hint())
+        (size - 1) * stride for size, stride in zip(mat.get_size(), strides)
     )
     if isinstance(max_offset, (int, sympy.Integer)):
         return max_offset <= int32_max

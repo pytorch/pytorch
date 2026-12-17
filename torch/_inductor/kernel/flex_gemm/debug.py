@@ -82,7 +82,7 @@ def _append_items(lines: list[str], label: str, items: Iterable[str]) -> None:
 
 def _format_ir_tensor(name: str, node: "ir.IRNode") -> str:
     """Format the tensor contract visible to Inductor lowering."""
-    stride = node.maybe_get_stride()
+    stride = node.maybe_get_stride_hint()
     return (
         f"{name}: shape={tuple(node.get_size())}, "
         f"stride={'unrealized' if stride is None else tuple(stride)}, "
