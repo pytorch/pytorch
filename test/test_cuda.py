@@ -5738,10 +5738,52 @@ torch.cuda.synchronize()
         after_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
         self.assertNotIn(int(bnodes[0]), after_m)
         added_m = [nd for h, nd in after_m.items() if h not in before_m]
-        self.assertEqual(len(added_m), 5)
-        for kn in added_m:
-            self.assertEqual(_get_node_type(kn), kern_type)
-            self.assertEqual(self._graph_node_neighbours(kn), (deps_m, outs_m))
+        empty_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY
+        kern_nodes = [nd for nd in added_m if _get_node_type(nd) == kern_type]
+        empty_nodes = [nd for nd in added_m if _get_node_type(nd) == empty_type]
+        self.assertEqual(len(kern_nodes), 5)
+        use_lo = torch.cuda.get_device_capability(0)[0] >= 9
+        self.assertEqual(len(empty_nodes), 1 if use_lo else 0)
+        kern_ids = {int(kn) for kn in kern_nodes}
+        by_id = {int(kn): kn for kn in kern_nodes}
+        heads = [
+            kn for kn in kern_nodes if self._graph_node_neighbours(kn)[0] == deps_m
+        ]
+        self.assertEqual(len(heads), 1)
+        if use_lo:
+            join = empty_nodes[0]
+            join_in, join_out = self._graph_node_neighbours(join)
+            self.assertEqual(join_in, kern_ids)
+            self.assertEqual(join_out, outs_m)
+            # Walk LAUNCH_ORDER chain deps_m -> k_0 -> ... -> k_4 (all feeding join).
+            cur = heads[0]
+            visited = {int(cur)}
+            for _ in range(4):
+                _, cur_out = self._graph_node_neighbours(cur)
+                nxt_ids = cur_out - {int(join)}
+                self.assertEqual(len(nxt_ids), 1)
+                nxt_id = next(iter(nxt_ids))
+                self.assertIn(nxt_id, kern_ids - visited)
+                self.assertEqual(
+                    self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)}
+                )
+                visited.add(nxt_id)
+                cur = by_id[nxt_id]
+            self.assertEqual(self._graph_node_neighbours(cur)[1], {int(join)})
+        else:
+            cur = heads[0]
+            visited = {int(cur)}
+            for _ in range(4):
+                _, cur_out = self._graph_node_neighbours(cur)
+                self.assertEqual(len(cur_out), 1)
+                nxt_id = next(iter(cur_out))
+                self.assertIn(nxt_id, kern_ids - visited)
+                self.assertEqual(
+                    self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)}
+                )
+                visited.add(nxt_id)
+                cur = by_id[nxt_id]
+            self.assertEqual(self._graph_node_neighbours(cur)[1], outs_m)
         for t in d_slices:
             t.zero_()
         mid.fill_(3)
