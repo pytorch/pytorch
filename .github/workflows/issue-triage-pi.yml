@@ -316,7 +316,7 @@ jobs:
     if: needs.prepare.outputs.mode == 'apply' && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 6
-    environment: ${{ github.ref == 'refs/heads/main' && 'issue-triage-read' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}
     permissions:
       contents: read
       issues: write
@@ -330,25 +330,26 @@ jobs:
         with:
           pattern: issue-triage-pi-*
           path: runs
-      - name: Mint issue-read token
-        id: read-token
+      - name: Mint issue-write token
+        id: write-token
         if: github.ref == 'refs/heads/main'
         timeout-minutes: 1
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
-          app-id: ${{ secrets.TRIAGE_APP_ID }}
-          private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
-          permission-issues: read
+          app-id: ${{ secrets.TRIAGE_APPLY_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APPLY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
 
       - name: Fall back to GITHUB_TOKEN
-        if: github.ref == 'refs/heads/main' && steps.read-token.outcome != 'success'
-        run: echo "::warning::Could not mint the triage App read token; this job uses GITHUB_TOKEN."
+        if: github.ref == 'refs/heads/main' && steps.write-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage apply App token; this job uses GITHUB_TOKEN."
 
       - name: Apply plan
         env:
-          GH_TOKEN: ${{ github.token }}
-          TRIAGE_READ_GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          GH_TOKEN: ${{ steps.write-token.outputs.token || github.token }}
           REPO: ${{ github.repository }}
         run: |
           for run in runs/issue-triage-pi-*; do
