@@ -40,6 +40,11 @@ class TORCH_CUDA_CPP_API AOTIModelContainerRunnerCuda
       std::vector<AtenTensorHandle>& input_handles,
       void* stream_handle) override;
 
+  void capture_cuda_graphs_on_instance_impl(
+      size_t instance,
+      std::vector<AtenTensorHandle>& input_handles,
+      void* stream_handle) override;
+
   std::vector<at::Tensor> run_with_cuda_stream(
       const std::vector<at::Tensor>& inputs,
       const at::cuda::CUDAStream& cuda_stream);
