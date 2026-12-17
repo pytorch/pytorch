@@ -134,6 +134,7 @@ label_parents:
   "module: cublas": "module: cuda"
   "module: cudnn": "module: cuda"
   "module: jiterator": "module: cuda"
+  "module: rubin": "module: cuda"
   "module: hipify": "module: rocm"
   "module: nn.utils.parametrize": "module: nn"
   "module: sdpa": "module: nn"
