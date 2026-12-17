@@ -736,23 +736,19 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         trace_rules = torch._dynamo.trace_rules
-        _is_builtin_inline_when_called = trace_rules._is_builtin_inline_when_called
-        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
-        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
-
         filename = self.get_filename()
-        if _is_builtin_inline_when_called(filename, tuple(BUILTIN_INLINE_WHEN_CALLED)):
-            return False
-        if is_ngb_suppressed_module(filename):
-            return False
-        module = self.fn.__module__
-        qualname = self.fn.__qualname__
-        if (
-            type(module) is str
-            and type(qualname) is str
-            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
         ):
             return False
+        if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -3060,28 +3056,19 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            fn = cast(Callable[..., Any], self.value)
-            return VariableTracker.build(
-                tx, fn(*(a.as_python_constant() for a in args))
-            )
-
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            fold_fn = cast(Callable[..., Any], self.value)
-            result = fold_fn(
-                *(a.as_python_constant() for a in args),
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
+
+            return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
