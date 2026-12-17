@@ -21,21 +21,21 @@ registration.
 
 Required exports (module or declaration object):
 
-  ATEN_OP: str                name of a structured op: a base name
-                              ("topk") when the base resolves to exactly
-                              one structured group, or overload-qualified
-                              ("gt.Tensor", "all.dim") when overloads
-                              have separate structured groups. With
-                              STRUCTURED=False, the exact name of an
-                              unstructured functional overload returning
-                              fresh tensors. decl_id()
-                              (dots -> underscores) names the stub, the
-                              generated kernel, and the covers op.
+  ATEN_OP: str               Unique structured base or qualified overload name; an
+                              unstructured hook names an exact fresh-output or inplace op.
   DISPATCH_KEY: str           e.g. "CUDA"
   KERNEL_MODULE: str          sibling module exporting build(spec); the
                               export tool package-imports it with the
                               built torch available (two-stage build),
                               so it may share code with the JIT wrapper
+  ARCHS: tuple[str, ...]      candidate compile targets the op supports (sm
+                              strings). For each device architecture supported
+                              by the containing build, export chooses the widest
+                              compatible candidate; an ``f`` family target wins
+                              an equal-coverage tie. An ``a`` target is exact-only.
+                              Codegen derives runtime device gates from the
+                              targets actually shipped, so declarations never
+                              hand-write architecture checks.
   kernel_precompile_grid() -> list[dict]
                               the artifact grid; list-valued fields
                               cross-multiply; one precompiled kernel per
@@ -58,28 +58,23 @@ Required exports (module or declaration object):
                               (the schema's return type). No fallback:
                               the chain's return false IS the fallback.
 
-Emitted C++ (any of the cpp_* exports) sees ATen/core/Tensor.h, not
-ATen/ATen.h -- Tensor methods all work, but calling an at:: FACTORY
-(at::empty, at::zeros, at::cat, ...) or an operator like `t + t` needs
-its per-op header added to FILE_TMPL in gen_aot_lib.py. The failure is a
-loud "'empty' is not a member of 'at'" at build time, not a silent one.
+For all hooks, returning false leaves data, metadata and operator-visible state
+(including RNG) unchanged. Finish decline checks before mutating or enqueueing.
+
+decl_id() names the stub, kernel, artifact directory and coverage op.
+
+Emitted C++ uses ATen/core/Tensor.h. Add per-op headers through cpp_includes()
+when calling factories or operators such as at::empty or `t + t`.
 
 Optional exports:
 
-  STRUCTURED: bool           True by default. False opts a functional
-                              unstructured operator into a hook before
-                              its backend implementation. The declaration
-                              must validate inputs, allocate outputs, and
-                              assign aot_result only when it handles the
-                              call. The device guard and device checks
-                              have already run; meta() has not.
-  ARCHS: tuple[str, ...]      architectures the op's kernels are valid
-                              on (sm strings). Defaults to all sm90+.
-                              Export skips arches outside it; codegen
-                              emits a runtime device gate from
-                              ARCHS intersect shipped-arches, so
-                              declarations never hand-write arch
-                              checks.
+  STRUCTURED: bool           True by default; False runs before the backend, with a
+                              device guard but no meta(). Validate all inputs/devices;
+                              on handled calls, fill fresh aot_result or mutate self.
+                              Inplace hooks receive and return self as aot_result.
+  EXACT: bool                Match one exact functional name even when a bare
+                              name also has structured overloads, e.g. round.
+  cpp_includes() -> str      Additional per-declaration C++ includes.
   cpp_dispatch_prelude() -> str | None
                               shared front half of the dispatch chain:
                               cheap universal rejects and setup (locals,
@@ -101,15 +96,18 @@ Optional exports:
                               .covers_<op>; the runtime coverage layer
                               prefers it over the Python path when the
                               library is loaded. Must decide the SAME
-                              covered set as covered_axes + grid
-                              matching; like covered_axes it may be
-                              narrower than the stub's dispatch chain
-                              but never wider than intended coverage.
+                              declaration-level set as covered_axes +
+                              grid matching; codegen conjoins the
+                              shipped-target and ABI gates. Like
+                              covered_axes it may be narrower than the
+                              stub's dispatch chain but never wider than
+                              intended coverage.
 
 Every generated op also registers torch.ops._native_aot.archs_<op>(), returning
-the embedded compute capabilities (e.g. [90, 100]). This is independent of
-cpp_covers: the Python fallback must verify that this op was embedded for the
-input device before subtracting any calls from the JIT route.
+the device compute capabilities covered by its embedded targets (e.g. sm_100f
+reports [100, 103, 107]). This is independent of cpp_covers: the Python fallback
+must verify that this op was embedded for the input device before subtracting any
+calls from the JIT route.
 
 Emission cardinality: cpp_helpers once per file, cpp_dispatch_prelude
 once per op, cpp_dispatch/cpp_launch once per precompile point. The

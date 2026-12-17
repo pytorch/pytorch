@@ -20,7 +20,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
-from typing_extensions import TypeVarTuple, Unpack
+from typing_extensions import TypeVarTuple
 
 import torch
 import torch.utils._pytree as pytree
@@ -473,7 +473,7 @@ class CodeGen:
         else:
             return f"return {repr_fn(output_args)}"
 
-    def process_inputs(self, *args: Unpack[_InputArgs]) -> tuple[Unpack[_InputArgs]]:
+    def process_inputs(self, *args: *_InputArgs) -> tuple[*_InputArgs]:
         """
         Transforms the inputs so that the graph can take them as arguments, as
         non-default codegen may result in the inputs to the function being
@@ -1072,10 +1072,10 @@ class CodeGen:
         if record_func:
             body.append("_rf.__exit__(None, None, None)\n")
 
-        if len(body) == 0:
+        if all(_counter_regexp.match(line) for line in body):
             # If the Graph has no non-placeholder nodes, no lines for the body
-            # have been emitted. To continue to have valid Python code, emit a
-            # single pass statement
+            # have been emitted (placeholders only leave a counter comment). To
+            # continue to have valid Python code, emit a single pass statement
             body.append("pass\n")
 
         if len(wrapped_fns) > 0:

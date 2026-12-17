@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import yaml
 from apply_actions import apply_action_plan, ApplyOutcome, GitHubClient, main
 from schemas import ActionPlan
 from tests.plan_fixtures import (
@@ -275,10 +273,6 @@ class ApplyMainTest(unittest.TestCase):
                 "Labeled pytorch/ciforge#123 as missing an actionable issue",
             ),
             (ApplyOutcome("kept_open"), "did not qualify for an apply action"),
-            (
-                ApplyOutcome("routed_untriaged", 2),
-                "Applied partial Auto PR Triage",
-            ),
         )
         for outcome, message in cases:
             with self.subTest(status=outcome.status):
@@ -380,7 +374,7 @@ class ApplyMainTest(unittest.TestCase):
             workflow,
         )
         self.assertIn("mode: ${{ steps.mode.outputs.mode }}", workflow)
-        self.assertIn("should-run: ${{ steps.history.outputs.should-run }}", workflow)
+        self.assertNotIn("should-run", workflow)
         for argument in (
             "--repository",
             "--run-attempt",
@@ -425,24 +419,34 @@ class ApplyMainTest(unittest.TestCase):
         self.assertNotIn("should-apply", action)
         self.assertNotIn("expected-head-sha", workflow)
         self.assertNotIn("expected-head-sha", action)
-        self.assertIn("types: [labeled, ready_for_review]", workflow)
+        self.assertIn(
+            "types: [opened, reopened, ready_for_review, synchronize, labeled]",
+            workflow,
+        )
         self.assertIn(
             "  analyze:\n    if: >-\n      github.repository_owner == 'pytorch' &&",
             workflow,
         )
         self.assertIn("github.event.pull_request.state == 'open'", workflow)
-        # Intake checks the base ref, which also accepts ghstack base branches.
+        # Intake checks the base ref, which also accepts ghstack base branches and
+        # GitHub-native stacks on main.
         self.assertNotIn("github.event.pull_request.base.ref", workflow)
         self.assertNotIn("expected-base-ref", action)
         self.assertIn("!github.event.pull_request.draft", workflow)
-        self.assertIn("github.event.action == 'ready_for_review'", workflow)
+        # Every lifecycle entry event runs; intake makes handled PRs a no-op.
         self.assertIn(
-            "contains(github.event.pull_request.labels.*.name, 'open source')",
+            "      (github.event.action != 'labeled' ||\n"
+            "       github.event.label.name == 'bot-retriage' ||\n"
+            "       github.event.label.name == 'open source')\n",
             workflow,
         )
-        self.assertIn("READY_FOR_REVIEW_EVENT", workflow)
-        self.assertIn("pageInfo { hasPreviousPage }", workflow)
-        self.assertIn('"$READY_EVENT_COUNT" == "1"', workflow)
+        self.assertIn(
+            "(github.event.action != 'labeled' || "
+            "github.event.label.name == 'bot-retriage' || "
+            "github.event.label.name == 'open source') && 'entry' || github.run_id",
+            workflow,
+        )
+        self.assertNotIn("READY_FOR_REVIEW_EVENT", workflow)
         for removed in (
             "action-basis",
             "analysis-complete",
@@ -469,7 +473,6 @@ class ApplyMainTest(unittest.TestCase):
         self.assertIn("  record-error:\n", workflow)
         self.assertIn("needs: [analyze, apply]", workflow)
         self.assertNotIn("  admit:\n", workflow)
-        self.assertIn("needs.analyze.outputs.should-run == 'true'", workflow)
         self.assertIn("needs.analyze.result == 'failure'", workflow)
         self.assertIn("needs.apply.result == 'failure'", workflow)
         self.assertIn("needs.apply.result == 'skipped'", workflow)
@@ -481,90 +484,42 @@ class ApplyMainTest(unittest.TestCase):
         )
         for artifact in ARTIFACTS:
             self.assertEqual(workflow.count(f"/{artifact}"), 2, artifact)
-        self.assertEqual(action.count("continue-on-error: true"), 3)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
         self.assertIn("always() &&", action)
 
-    def test_workflow_admits_label_events_and_first_ready_event(self) -> None:
+    def test_workflow_runs_on_every_push_one_run_per_pr_at_a_time(self) -> None:
         workflow = (
             REPOSITORY_ROOT / ".github/workflows/auto-pr-triage.yml"
         ).read_text()
-        lines = workflow.splitlines()
-        step_index = lines.index(
-            "      - name: Admit the label event or the first ready event after it"
-        )
-        run_index = lines.index("        run: |", step_index)
-        script_lines = []
-        for line in lines[run_index + 1 :]:
-            if line.startswith("          "):
-                script_lines.append(line[10:])
-            elif not line:
-                script_lines.append("")
-            else:
-                break
-        script = "\n".join(script_lines)
-        label = {"__typename": "LabeledEvent", "label": {"name": "open source"}}
-        ready = {"__typename": "ReadyForReviewEvent"}
-        cases = (
-            ("labeled", [label], False, "true"),
-            ("labeled", [label, label], False, "true"),
-            ("labeled", [label], True, "true"),
-            ("ready_for_review", [ready, label, ready], False, "true"),
-            ("ready_for_review", [label, ready, ready], False, "false"),
-            ("ready_for_review", [ready], False, "false"),
-            ("ready_for_review", [label, ready], True, "false"),
-        )
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            gh = root / "gh"
-            history_path = root / "history.json"
-            output_path = root / "github-output"
-            gh.write_text('#!/bin/sh\nexec /bin/cat "$FAKE_HISTORY"\n')
-            gh.chmod(0o755)
-            for action, nodes, truncated, expected in cases:
-                with self.subTest(action=action, nodes=nodes, truncated=truncated):
-                    history_path.write_text(
-                        json.dumps(
-                            {
-                                "data": {
-                                    "repository": {
-                                        "pullRequest": {
-                                            "timelineItems": {
-                                                "nodes": nodes,
-                                                "pageInfo": {
-                                                    "hasPreviousPage": truncated
-                                                },
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        )
-                    )
-                    output_path.write_text("")
-                    environment = {
-                        **os.environ,
-                        "EVENT_ACTION": action,
-                        "FAKE_HISTORY": str(history_path),
-                        "GH_TOKEN": "token",
-                        "GITHUB_OUTPUT": str(output_path),
-                        "PATH": f"{root}:{os.environ['PATH']}",
-                        "PR_NUMBER": "123",
-                        "REPOSITORY": "pytorch/ciforge",
-                    }
-                    result = subprocess.run(
-                        ["bash", "-eu", "-o", "pipefail", "-c", script],
-                        capture_output=True,
-                        text=True,
-                        env=environment,
-                        check=False,
-                    )
+        self.assertIn("synchronize", workflow)
+        # Entry events on one PR share a group and queue instead of cancelling.
+        self.assertIn(
+            "  group: auto-pr-triage-${{ github.event.pull_request.number }}-",
+            workflow,
+        )
+        self.assertIn("  cancel-in-progress: false\n", workflow)
+        self.assertIn("      !github.event.pull_request.draft &&\n", workflow)
 
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(
-                        output_path.read_text().splitlines(),
-                        [f"should-run={expected}"],
-                    )
+    def test_write_app_key_stays_out_of_the_model_job(self) -> None:
+        jobs = yaml.safe_load(
+            (REPOSITORY_ROOT / ".github/workflows/auto-pr-triage.yml").read_text()
+        )["jobs"]
+        environment = "${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}"
+        fallback = "${{ steps.app-token.outputs.token || github.token }}"
+        leaked = "TRIAGE_APPLY_" in yaml.safe_dump(jobs["analyze"])
+        self.assertFalse(leaked, "analyze references the write App")
+        self.assertEqual(jobs["analyze"]["environment"], "bedrock")
+        for name in ("apply", "record-error"):
+            self.assertEqual(jobs[name]["environment"], environment)
+            steps = jobs[name]["steps"]
+            (mint,) = [s for s in steps if "github-app-token" in s.get("uses", "")]
+            scopes = {k for k in mint["with"] if k.startswith("permission-")}
+            self.assertEqual(scopes, {"permission-pull-requests"})
+            self.assertEqual(mint["with"]["permission-pull-requests"], "write")
+            self.assertIs(mint["continue-on-error"], True)
+            tokens = [s["env"]["GH_TOKEN"] for s in steps if "env" in s]
+            self.assertEqual(tokens, [fallback])
 
 
 if __name__ == "__main__":

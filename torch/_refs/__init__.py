@@ -2303,7 +2303,53 @@ def _canonicalize_to_arguments(a: Tensor, to_kwargs: dict):
                 to_kwargs.pop(kw)
 
 
+def _rounding_narrows(src: torch.dtype, dst: torch.dtype) -> bool:
+    """Whether dst cannot represent all values of src, both floating-point (as
+    check_rounded_conversion in aten/src/ATen/native/RoundedConversion.cpp)."""
+    floating = src.is_floating_point and dst.is_floating_point
+    # finfo also accepts complex dtypes, and rejects the packed float4_e2m1fn_x2.
+    if not floating or torch.float4_e2m1fn_x2 in (src, dst):
+        return False
+
+    def has_infinity(t):
+        # Of the float8 dtypes, only float8_e5m2 has infinities.
+        return t.itemsize > 1 or t == torch.float8_e5m2
+
+    s, d = torch.finfo(src), torch.finfo(dst)
+    return (
+        d.eps > s.eps  # fewer digits
+        or d.max < s.max
+        # The smallest positive value, also without subnormals (as eps is 1).
+        or d.smallest_normal * d.eps > s.smallest_normal * s.eps
+        or s.min < 0 <= d.min
+        or (has_infinity(src) and not has_infinity(dst))
+    )
+
+
+def _check_to_dtype_rounded(a: TensorLikeType, dtype: torch.dtype, rounding: str):
+    """The checks of aten._to_dtype_rounded, in the same order as its kernel
+    (check_to_dtype_rounded in aten/src/ATen/native/RoundedConversion.cpp)."""
+    torch._check(
+        a.layout == torch.strided and not a.is_nested,
+        lambda: "rounding is only supported for strided, non-nested tensors, but got "
+        + ("a nested tensor" if a.is_nested else str(a.layout)),
+    )
+    torch._check(
+        _rounding_narrows(a.dtype, dtype),
+        lambda: "rounding is only supported when converting a floating-point "
+        "tensor to a dtype that cannot represent every value of the tensor's "
+        f"dtype, but got a conversion from {a.dtype} to {dtype}",
+    )
+    modes = ("to_nearest_even", "toward_zero", "toward_positive", "toward_negative")
+    torch._check_value(
+        rounding in modes,
+        lambda: "the rounding mode must be one of 'to_nearest_even', 'toward_zero', "
+        f"'toward_positive' or 'toward_negative', but got '{rounding}'",
+    )
+
+
 def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
+    rounding = kwargs.pop("round", None)
     # handled dispatch via positional arguments
     if len(args) != 0:
         kwargs = _to_dispatch(*args, **kwargs)
@@ -2312,6 +2358,43 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
     # https://github.com/pytorch/pytorch/issues/84925
     if "pin_memory" in kwargs:
         raise AssertionError("pin_memory is not supported in refs")
+
+    if rounding is not None:
+        dtype = kwargs.pop("dtype", None) or a.dtype
+        memory_format = kwargs.pop("memory_format", None)
+        kwargs.pop("copy", None)
+
+        def convert(t):
+            return torch._to_dtype_rounded(
+                t, dtype, rounding, memory_format=memory_format
+            )
+
+        def has_kernel(device):
+            key = torch._C._dispatch_key_for_device(device.type)
+            return torch._C._dispatch_has_kernel_for_dispatch_key(
+                "aten::_to_dtype_rounded.out", key
+            )
+
+        # Like Tensor.to: fail before any transfer, and convert on a device
+        # with a kernel, preferring an accelerator and, between two, the source.
+        _check_to_dtype_rounded(a, dtype, rounding)
+        device = kwargs.get("device")
+        if device is None:
+            return to(convert(a), **kwargs)
+        device = torch.device(device)
+        # For a target of the same type, dispatch decides where to convert.
+        if device.type == a.device.type or (
+            has_kernel(a.device) and (a.device.type != "cpu" or not has_kernel(device))
+        ):
+            return to(convert(a), **kwargs)
+        torch._check_not_implemented(
+            has_kernel(device),
+            lambda: "Tensor.to(..., round=...) converts on a device with a kernel "
+            f"for it (e.g. CPU or CUDA), but got a conversion from {a.device} to "
+            f"{device}",
+        )
+        return convert(to(a, **kwargs))
+
     _canonicalize_to_arguments(a, kwargs)
 
     if _to_will_alias(a, **kwargs):
@@ -2575,6 +2658,10 @@ def amin(
             f"{a.dtype} for input's dtype and {out.dtype} for out's dtype.",
         )
 
+    if dim is not None:
+        for d in (dim,) if isinstance(dim, Dim) else dim:
+            utils.zero_numel_check_dims(a, utils.canonicalize_dim(a.ndim, d), "amin()")
+
     # reduces over all dimensions if dim=() is passed
     if dim == () or dim == []:
         dim = None
@@ -2605,6 +2692,10 @@ def amax(
             lambda: f"Expected the dtype for input and out to match, but got "
             f"{a.dtype} for input's dtype and {out.dtype} for out's dtype.",
         )
+
+    if dim is not None:
+        for d in (dim,) if isinstance(dim, Dim) else dim:
+            utils.zero_numel_check_dims(a, utils.canonicalize_dim(a.ndim, d), "amax()")
 
     # reduces over all dimensions if dim=() is passed
     if dim == () or dim == []:
@@ -3475,9 +3566,11 @@ def native_group_norm(
         lambda: f"Expected at least 2 dimensions for input tensor but received {input.ndim}",
     )
 
+    # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
     supports_memory_format = input.device.type in (
         "cpu",
         "cuda",
+        "xpu",
         "meta",
         torch._C._get_privateuse1_backend_name(),
     )
@@ -3959,7 +4052,7 @@ def istft(
         )
         if not onesided_:
             input = input.narrow(dim=-1, start=0, length=n_fft // 2 + 1)
-        input = torch.fft.irfft(input, dim=-1, norm=norm)
+        input = torch.fft.irfft(input, n=n_fft, dim=-1, norm=norm)
 
     if input.size(2) != n_fft:
         raise AssertionError(
@@ -5553,30 +5646,71 @@ def arange(
     utils.check_pin_memory(pin_memory)
     device = torch.device(utils.device_or_default(device))
 
-    if isinstance(start, complex):
-        raise AssertionError("arange does not support complex start")
-    if isinstance(end, complex):
-        raise AssertionError("arange does not support complex end")
-    if isinstance(step, complex):
-        raise AssertionError("arange does not support complex step")
+    has_complex = (
+        isinstance(start, complex)
+        or isinstance(end, complex)
+        or isinstance(step, complex)
+        or (dtype is not None and dtype.is_complex)
+    )
 
     # Case: torch.arange(5)
     if end is None:
         end = start
         start = 0
     torch._check(step != 0, lambda: "step must be nonzero")
-    if step > 0:
-        torch._check(
-            end >= start,
-            lambda: "upper bound and lower bound inconsistent with step sign",
-        )
-    elif step < 0:
-        torch._check(
-            end <= start,
-            lambda: "upper bound and lower bound inconsistent with step sign",
-        )
+
+    if has_complex:
+        start = complex(start)
+        end = complex(end)
+        step = complex(step)
+
+        if step.real == 0:
+            torch._check(
+                end.real == start.real,
+                lambda: "step real part is zero but real range is nonzero",
+            )
+        elif step.real > 0:
+            torch._check(
+                end.real >= start.real,
+                lambda: "upper bound and lower bound inconsistent with step sign in real part",
+            )
+        elif step.real < 0:
+            torch._check(
+                end.real <= start.real,
+                lambda: "upper bound and lower bound inconsistent with step sign in real part",
+            )
+
+        if step.imag == 0:
+            torch._check(
+                end.imag == start.imag,
+                lambda: "step imaginary part is zero but imaginary range is nonzero",
+            )
+        elif step.imag > 0:
+            torch._check(
+                end.imag >= start.imag,
+                lambda: "upper bound and lower bound inconsistent with step sign in imaginary part",
+            )
+        elif step.imag < 0:
+            torch._check(
+                end.imag <= start.imag,
+                lambda: "upper bound and lower bound inconsistent with step sign in imaginary part",
+            )
+
+    else:
+        if step > 0:  # type: ignore[operator not supported]
+            torch._check(
+                end >= start,  # type: ignore[operator not supported]
+                lambda: "upper bound and lower bound inconsistent with step sign",
+            )
+        elif step < 0:  # type: ignore[operator not supported]
+            torch._check(
+                end <= start,  # type: ignore[operator not supported]
+                lambda: "upper bound and lower bound inconsistent with step sign",
+            )
 
     def is_finite(x):
+        if isinstance(x, complex):
+            return is_finite(x.real) and is_finite(x.imag)
         return not isinstance(x, FloatWithoutSymFloat) or math.isfinite(x)
 
     torch._check(
@@ -5589,7 +5723,9 @@ def arange(
     )
 
     args = (start, end, step)
-    integer_args = builtins.all(isinstance(arg, IntLike) for arg in args)
+    integer_args = (
+        builtins.all(isinstance(arg, IntLike) for arg in args) and not has_complex
+    )
 
     if dtype is None:
         dtype = torch.int64 if integer_args else torch.get_default_dtype()
@@ -5605,8 +5741,27 @@ def arange(
         # Uses floordiv to avoid ceil in inductor.
         sgn = bool(xstep > 0) - bool(xstep < 0)  # type: ignore[possibly-undefined]
         length = (xend - xstart + xstep - sgn) // xstep  # type: ignore[possibly-undefined]
+    elif has_complex:
+        real_length = (
+            math.ceil((end.real - start.real) / step.real)
+            if step.real != 0 and math.isfinite(step.real)
+            else 0
+        )
+        imag_length = (
+            math.ceil((end.imag - start.imag) / step.imag)
+            if step.imag != 0 and math.isfinite(step.imag)
+            else 0
+        )
+        if step.real != 0 and step.imag != 0:
+            torch._check(
+                real_length == imag_length,
+                lambda: f"inconsistent number of elements required given the step "
+                f"between real {real_length} and imag {imag_length}. They must be the same.",
+            )
+
+        length = max(real_length, imag_length)
     else:
-        length = math.ceil((end - start) / step)
+        length = math.ceil((end - start) / step)  # type: ignore[operator not supported]
 
     if is_integer and integer_args:
         return prims.iota(
@@ -6675,13 +6830,11 @@ def exponential(self, rate=1, generator=None):
 
     uniform_val = torch.rand_like(self)
 
-    # copying numerics of transformation::exponential see comment:
-    # curand_uniform has (0,1] bounds. log(1) is 0 and exponential excludes 0.
-    # we need log to be not 0, and not underflow when converted to half
-    # fast __logf approximation can underflow, so set log to -epsilon/2 for 1 or close to 1 args
+    # -log1p(-u) takes small results from u near 0, where rand_like is dense; -log(u) would take them from u near 1
+    # and lose the small tail (see standard_exponential in aten/src/ATen/native/cuda/DistributionTemplates.h).
+    # rand_like can return 0, and the exponential distribution excludes 0.
     epsilon = torch.finfo(uniform_val.dtype).eps / 2
-    condition = uniform_val >= 1.0 - epsilon
-    log_uniform = torch.where(condition, -epsilon, torch.log(uniform_val))
+    log_uniform = torch.where(uniform_val == 0, -epsilon, torch.log1p(-uniform_val))
 
     return -1 / rate * log_uniform
 
@@ -6695,7 +6848,6 @@ def exponential(self, rate=1, generator=None):
 def geometric(self, p, generator=None):
     if generator is not None:
         raise AssertionError("generator is not supported in refs")
-    # TODO: fix inductor rand_like for integer, bool dtypes
     torch._check(
         not utils.is_complex_dtype(self.dtype)
         and not utils.is_boolean_dtype(self.dtype),
@@ -6705,7 +6857,9 @@ def geometric(self, p, generator=None):
         0 < p and p < 1,
         lambda: f"geometric_ expects p to be in (0, 1), but got p={p}",
     )
-    return torch.floor(torch.log1p(-torch.rand_like(self)) / math.log1p(-p)) + 1
+    rand_dtype = self.dtype if utils.is_float_dtype(self.dtype) else torch.float32
+    u = torch.rand_like(self, dtype=rand_dtype)
+    return torch.floor(torch.log1p(-u) / math.log1p(-p)) + 1
 
 
 @register_decomposition(aten.log_normal)

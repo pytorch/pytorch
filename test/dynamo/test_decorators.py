@@ -2,16 +2,20 @@
 import base64
 import binascii
 import functools
+import linecache
+import operator
 import os
 import re
 import sys
+import traceback
+import typing
 import unittest
 import unittest.mock as mock
 from unittest.mock import patch
 
 import torch
 import torch._dynamo.testing
-from torch._dynamo import external_utils
+from torch._dynamo import external_utils, polyfills, trace_rules
 from torch._dynamo.backends.debugging import invoke_subgraph_inner_compiler
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.trace_rules import is_callable_allowed
@@ -43,6 +47,28 @@ class CodelessCallPartial(functools.partial):
 
 class DecoratorTests(PytreeRegisteringTestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def _override_trace_rule(self, fn, *, disallow=False):
+        fn_id = id(fn)
+        registries = (
+            trace_rules._allowed_callable_ids,
+            trace_rules._disallowed_callable_ids,
+            trace_rules._nonstrict_trace_callable_ids,
+        )
+        prior_state = tuple(fn_id in registry for registry in registries)
+
+        def restore():
+            for registry, was_present in zip(registries, prior_state):
+                registry.remove(fn_id)
+                if was_present:
+                    registry.add(fn_id)
+            torch._dynamo.reset()
+
+        self.addCleanup(restore)
+        torch.compiler.allow_in_graph(fn)
+        if disallow:
+            torch._dynamo.disallow_in_graph(fn)
+        torch._dynamo.reset()
 
     def test_disallow_in_graph(self):
         cnts = torch._dynamo.testing.CompileCounter()
@@ -150,6 +176,133 @@ class DecoratorTests(PytreeRegisteringTestCase):
         with torch.compiler.set_stance("eager_on_recompile"):
             self.assertEqual(inner(x), x + 1)
             self.assertEqual(inner(x), x + 1)
+
+    def test_disable_wrapper_frames_are_eval_frame_frames(self):
+        # Stack-trace filters drop eval_frame.py's frames, so they must drop the
+        # generated wrapper's frames too.
+        @torch._dynamo.disable
+        def f():
+            raise ValueError
+
+        # Not assertRaises, which drops the traceback.
+        try:
+            f()
+        except ValueError as e:
+            wrapper_frame = traceback.extract_tb(e.__traceback__)[-2]
+        else:
+            self.fail("f() didn't raise")
+        eval_frame = torch._dynamo.eval_frame
+        self.assertEqual(wrapper_frame.filename, eval_frame.__file__)
+        # The template's last call of fn, the one outside export.
+        lines = eval_frame._DISABLE_WRAPPER_TEMPLATE.splitlines()
+        call = max(i for i, line in enumerate(lines) if "return _dynamo_fn(" in line)
+        self.assertEqual(
+            wrapper_frame.lineno, eval_frame._DISABLE_WRAPPER_TEMPLATE_LINE + call
+        )
+        # Read from eval_frame.py itself, so it's there at that line. Unstripped:
+        # the template has two such lines, indented differently.
+        source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
+        self.assertEqual(source.rstrip("\n"), lines[call])
+
+    @parametrize("stance", typing.get_args(torch._dynamo.eval_frame.StanceStr))
+    def test_disable_installs_stance_callback(self, stance):
+        # A disabled function runs with no callback (None), except under
+        # eager_on_recompile, which runs cached compiled code (False).
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        with torch.compiler.set_stance(stance):
+            expected = False if stance == "eager_on_recompile" else None
+            self.assertIs(callback_inside(), expected)
+        self.assertIsNone(callback_inside())
+
+    def test_set_stance_rejects_invalid_stance(self):
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        stance: typing.Any = "forced_eager"
+        with torch.compiler.set_stance("eager_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "invalid torch.compile stance"):
+                torch.compiler.set_stance(stance)
+            # The previous stance, and its callback, stay in place.
+            eval_frame = torch._dynamo.eval_frame
+            self.assertEqual(eval_frame._stance.stance, "eager_on_recompile")
+            self.assertIs(callback_inside(), False)
+
+    def test_compiled_graph_honors_eager_on_recompile_stance(self):
+        # Compiled graphs use a C disable wrapper; it must run the graph under
+        # the same callback as the Python disable() would for the stance.
+        callbacks = []
+
+        def backend(gm, example_inputs):
+            def compiled_fn(*args):
+                callbacks.append(torch._C._dynamo.eval_frame.get_eval_frame_callback())
+                return gm(*args)
+
+            return compiled_fn
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        x = torch.randn(4)
+        fn(x)
+        with torch.compiler.set_stance("eager_on_recompile"):
+            fn(x)
+        fn(x)
+
+        self.assertEqual(callbacks, [None, False, None])
+
+    def test_compiled_graph_module_runs_hooks(self):
+        # A backend may return an nn.Module; disable() must still call it via
+        # Module.__call__ so its hooks run.
+        hook_calls = []
+
+        def backend(gm, example_inputs):
+            gm.register_forward_hook(lambda *args: hook_calls.append(1))
+            return gm
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
+
+    def test_compiled_graph_wrapped_module_runs_hooks(self):
+        # Same as above, but the backend returns a non-Module wrapper around a
+        # Module whose forward does not go through __call__.
+        hook_calls = []
+
+        class Inner(torch.nn.Module):
+            def __init__(self, gm):
+                super().__init__()
+                self.gm = gm
+
+            def forward(self, *args):
+                return self.gm.forward(*args)
+
+        def backend(gm, example_inputs):
+            inner = Inner(gm)
+            inner.register_forward_hook(lambda *args: hook_calls.append(1))
+            return torch._dynamo.disable(inner, recursive=False)
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
@@ -286,6 +439,77 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # check for no graph break
         self.assertEqual(cnts.frame_count, 1)
         self.assertEqual(cnts.op_count, 5)
+
+    def test_internal_comparisons_ignore_allow_in_graph(self):
+        class SortKey:
+            def __init__(self, value):
+                self.value = value
+
+            def __lt__(self, other):
+                return self.value % 3 < other.value % 3
+
+        def fn(x, y, z):
+            values = [3, 4, 5]
+            values.sort(key=SortKey)
+            return max([x, y, z], key=lambda t: t.ndim).sum() + values[0]
+
+        self._override_trace_rule(operator.lt)
+        x, y, z = torch.randn(2), torch.randn(2, 2), torch.randn(2, 2, 2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, y, z), fn(x, y, z))
+
+    def test_internal_pytree_helper_ignores_allow_in_graph(self):
+        from torch.utils import _pytree
+
+        def fn(x):
+            return x + (1 if _pytree.tree_is_leaf(x) else 2)
+
+        self._override_trace_rule(_pytree._get_node_type)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    @torch._dynamo.config.patch(specialize_int=False, assume_static_by_default=False)
+    def test_computed_lazy_operator_ignores_disallow_in_graph(self):
+        def fn(x, a, b):
+            return x * (a + b)
+
+        self._override_trace_rule(operator.add, disallow=True)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, 2, 3), fn(x, 2, 3))
+
+    def test_internal_iterator_helper_ignores_allow_in_graph(self):
+        class Sequence:
+            def __init__(self, values):
+                self.values = values
+
+            def __len__(self):
+                return len(self.values)
+
+            def __getitem__(self, index):
+                return self.values[index]
+
+        def fn(x):
+            return x + sum(reversed(Sequence([1, 2, 3])))
+
+        self._override_trace_rule(polyfills.builtins.reversed_sequence_iterator)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_context_wrapper_ignores_allow_in_graph(self):
+        def target(y):
+            return y.sin()
+
+        def fn(x):
+            return torch.no_grad()(target)(x)
+
+        self._override_trace_rule(polyfills._fn_with_ctx)
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
 
     def test_allow_in_graph_no_id_reuse(self):
         cnts = torch._dynamo.testing.CompileCounter()
@@ -1274,6 +1498,41 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertEqual(cnts.frame_count, 1)
             self.assertEqual(y, torch.ones(3) + 3)
 
+    @parametrize("attr", ["__torch_dynamo_polyfill__", "__wrapped__"])
+    @parametrize("registered", [False, True])
+    def test_substitute_in_graph_callable_attribute(self, attr, registered):
+        def original(x):
+            return x + 1
+
+        def polyfill(x):
+            return x + 2
+
+        if registered:
+
+            def replacement(x):
+                return x + 3
+
+            self.addCleanup(
+                torch._dynamo.decorators._unregister_substitute_in_graph, polyfill
+            )
+            polyfill = torch.compiler.substitute_in_graph(polyfill)(replacement)
+
+        wrapped = torch.compiler.substitute_in_graph(original)(polyfill)
+        self.addCleanup(
+            torch._dynamo.decorators._unregister_substitute_in_graph, original
+        )
+
+        def fn(x):
+            return getattr(wrapped, attr)(x)
+
+        x = torch.randn(3)
+        self.assertEqual(wrapped(x), x + 1)
+        self.assertEqual(fn(x), x + 2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x), x + (3 if registered else 2))
+        self.assertEqual(counter.frame_count, 1)
+
     def test_substitute_in_graph(self):
         counters.clear()
 
@@ -2081,6 +2340,57 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         with torch.compiler.set_stance("fail_on_recompile"):
             f(torch.randn(3, 3))
 
+    def test_set_stance_fail_on_recompile_with_nonrecursive_disable(self):
+        scale = [1]
+
+        def inner(x):
+            return x * scale[0]
+
+        @torch._dynamo.disable(recursive=False)
+        def skipped(x):
+            return inner(x.cos())
+
+        @torch.compile(backend="eager")
+        def f(x):
+            return skipped(x.sin())
+
+        x = torch.randn(3)
+        f(x)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(f(x), x.sin().cos())
+            scale[0] = 2
+            with self.assertRaisesRegex(RuntimeError, "function name: 'inner'"):
+                f(x)
+
+    def test_refuse_recompile_with_nonrecursive_disable(self):
+        # An installed precompile artifact binds this callback into its context.
+        from torch._dynamo.eval_frame import (
+            _RecompileRefusedError,
+            _RefuseRecompileCallback,
+        )
+
+        scale = [1]
+
+        def inner(x):
+            return x * scale[0]
+
+        @torch._dynamo.disable(recursive=False)
+        def skipped(x):
+            return inner(x.cos())
+
+        def f(x):
+            return skipped(x.sin())
+
+        x = torch.randn(3)
+        context = torch._dynamo.optimize(backend="eager")
+        context(f)(x)
+        context.callback = _RefuseRecompileCallback(context.callback)
+        refusing = context(f)
+        self.assertEqual(refusing(x), x.sin().cos())
+        scale[0] = 2
+        with self.assertRaisesRegex(_RecompileRefusedError, "function name: 'inner'"):
+            refusing(x)
+
     def test_set_stance_forbid_in_graph(self):
         @torch.compiler.set_stance("force_eager")
         def a(x):
@@ -2300,6 +2610,26 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         res = g6(inp)
         self.assertEqual(res, inp + 1)
+
+    def test_dont_skip_tracing_respects_disallow_in_graph(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch._dynamo.dont_skip_tracing
+        def inner(x):
+            return torch.sub(x, 1)
+
+        @torch.compile(backend=cnts)
+        def fn(x):
+            return inner(x) + 1
+
+        torch._dynamo.disallow_in_graph(torch.sub)
+        try:
+            fn(torch.randn(3))
+        finally:
+            torch._dynamo.allow_in_graph(torch.sub)
+
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(cnts.op_count, 1)
 
     def test_patch_dynamo_config_errors(self):
         @torch.compile(backend="eager")

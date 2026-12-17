@@ -11,7 +11,7 @@
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, c10d)
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 /** Reduction operations; support depends on the process group's backend. */
 enum class ReduceOp : int32_t {
@@ -194,6 +194,6 @@ class ProcessGroup {
   std::shared_ptr<TorchProcessGroupOpaque> group_;
 };
 
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 HIDDEN_NAMESPACE_END(torch, stable, c10d)

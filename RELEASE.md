@@ -51,6 +51,7 @@ Following is the Release Compatibility Matrix for PyTorch releases:
 
 | PyTorch version | Python | C++ | Stable CUDA | Experimental CUDA | Stable ROCm |
 | --- | --- | --- | --- | --- | --- |
+| 2.16 | >=3.11, <=(3.15, 3.15t experimental) | C++20 | CUDA 13.2 (CUDNN 9.28.1.4) (NCCL 2.32.3) | CUDA 13.4 (CUDNN 9.28.1.4) (NCCL 2.32.3), CUDA 13.5 (CUDNN 9.28.1.4) (NCCL 2.32.3) | ROCm 10.1 |
 | 2.15 | >=3.11, <=(3.15, 3.15t experimental) | C++20 | CUDA 13.2 (CUDNN 9.26.0.51) (NCCL 2.30.7) | CUDA 13.4 (CUDNN 9.26.0.51) (NCCL 2.30.7) | ROCm 7.14 |
 | 2.14 | >=3.10, <=(3.15, 3.15t experimental) | C++20 | CUDA 12.6 (CUDNN 9.10.2.21) (NCCL 2.29.3), CUDA 13.0 (CUDNN 9.24.0.43) (NCCL 2.30.7), CUDA 13.2 (CUDNN 9.24.0.43) (NCCL 2.30.7) | -- | ROCm 7.14 |
 | 2.13 | >=3.10, <=(3.15, 3.15t experimental) | C++20 | CUDA 12.6 (CUDNN 9.10.2.21) (NCCL 2.29.3), CUDA 13.0 (CUDNN 9.20.0.48) (NCCL 2.29.7) | CUDA 13.2 (CUDNN 9.20.0.48) (NCCL 2.29.7) | ROCm 7.2 |
@@ -72,19 +73,21 @@ Following is the Release Compatibility Matrix for PyTorch releases:
 
 ### PyTorch CUDA Support Matrix
 
-For Release 2.14 PyTorch Supports following CUDA Architectures:
+For Release 2.16 PyTorch Supports following CUDA Architectures:
 
 | CUDA | architectures supported for Linux x86 and Windows builds | notes |
 | --- | --- | --- |
-| 12.6.3 | Maxwell(5.0), Pascal(6.0), Volta(7.0), Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0) | |
-| 13.0.3 | Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0), Blackwell(10.0, 12.0+PTX) | +PTX available on linux builds only |
-| 13.2.1 | Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0), Blackwell(10.0, 12.0+PTX) | +PTX available on linux builds only |
+| 13.2.2 | Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0), Blackwell(10.0, 12.0) | Release wheels ship SASS only; Linux nightlies also add +PTX for 12.0 |
+| 13.4.3 | Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0), Blackwell(10.0, 12.0) | Release wheels ship SASS only; Linux nightlies also add +PTX for 12.0 |
+| 13.5.0 | Turing(7.5), Ampere(8.0, 8.6), Hopper(9.0), Blackwell(10.0, 12.0) | Release wheels ship SASS only; Linux nightlies also add +PTX for 12.0 |
 
 | CUDA | architectures supported for Linux aarch64 builds |
 | --- | --- |
-| 12.6.3 | Ampere(8.0), Hopper(9.0) |
-| 13.0.3 | Ampere(8.0), Hopper(9.0), Blackwell(10.0, 11.0, 12.0+PTX) |
-| 13.2.1 | Ampere(8.0), Hopper(9.0), Blackwell(10.0, 11.0, 12.0+PTX) |
+| 13.2.2 | Ampere(8.0), Hopper(9.0), Blackwell(10.0, 11.0, 12.0) |
+| 13.4.3 | Ampere(8.0), Hopper(9.0), Blackwell(10.0, 11.0, 12.0) |
+| 13.5.0 | Ampere(8.0), Hopper(9.0), Blackwell(10.0, 11.0, 12.0) |
+
+Release wheels ship SASS only; Linux aarch64 nightlies also add +PTX for 12.0.
 
 ## Release Cadence
 
@@ -107,13 +110,13 @@ Following is the release cadence. All future dates below are tentative. For late
 | 2.13 | 8 Jun 2026 | 8 Jul 2026 | Not planned | Not planned |
 | 2.14 | 10 Aug 2026 | 2 Sept 2026 | Sept 2026 | Not planned |
 | 2.15 | 5 Oct 2026 | 28 Oct 2026 | (Nov 2026) | Not planned |
-| 2.16 | 30 Nov 2026 | 22 Dec 2026 | (Jan 2027) | Not planned |
+| 2.16 | 30 Nov 2026 | 17 Dec 2026 | (Jan 2027) | Not planned |
 | 2.17 | 1 Feb 2027 | 24 Feb 2027 | (Mar 2027) | Not planned |
 | 2.18 | 29 Mar 2027 | 21 Apr 2027 | (May 2027) | Not planned |
 | 2.19 | 25 May 2027 | 16 Jun 2027 | (Jul 2027) | Not planned |
 | 2.20 | 19 Jul 2027 | 11 Aug 2027 | (Sep 2027) | Not planned |
 | 2.21 | 13 Sep 2027 | 6 Oct 2027 | (Nov 2027) | Not planned |
-| 2.22 | 15 Nov 2027 | 8 Dec 2027 | (Jan 2027) | Not planned |
+| 2.22 | 15 Nov 2027 | 8 Dec 2027 | (Jan 2028) | Not planned |
 
 ## General Overview
 

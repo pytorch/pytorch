@@ -18,6 +18,7 @@ from ..utils import (
     triton_version_uses_attrs_dict,
 )
 from ..virtualized import V
+from . import ptx_cvt
 from .common import (
     ArgName,
     ConstexprArg,
@@ -66,11 +67,8 @@ def should_unwrap_unspec_arg(name: str) -> bool:
     if getattr(wrapper_code, "preserve_zero_dim_tensor_args", False):
         return False
 
-    device_type = V.graph.get_current_device_or_throw().type
-    if device_type == "mtia":
-        return False
-    # Unwrap on all other accelerators.
-    if device_type != "cpu":
+    # Unwrap on all devices except CPU
+    if V.graph.get_current_device_or_throw().type != "cpu":
         return True
     # Only unwrap on CPU if the input is not used as an output.
     return name not in V.graph.mutated_buffers
@@ -111,11 +109,12 @@ def triton_meta_device_props(device: torch.device) -> DeviceProperties:
     NB: torch.device("cuda").index is None, not 0, and that None is what reaches
     DeviceProperties. The None is load-bearing, not cosmetic: in triton_heuristics.py
     it is the sentinel _resolve_load_device keys on to pick the running rank's current
-    device, and what sets kernel.device_agnostic -- which in turn forces the per-device
-    static launcher instead of the fast launcher, whose single baked function pointer
-    would be for the wrong GPU. Baking index=0 on every rank would make the source
-    byte-identical yet still launch on rank 0's device, so a byte-identity check alone
-    does not catch it.
+    device, and what sets kernel.device_agnostic -- which keeps one loaded function
+    per device. On CUDA the fast launcher binds the current device's function and
+    falls back to the per-device static launcher under any other context; ROCm and
+    XPU always take the per-device static launcher. Baking index=0 on every rank
+    would make the source byte-identical yet still launch on rank 0's device, so a
+    byte-identity check alone does not catch it.
 
     Every site that builds triton_meta must go through here. Applying the rule in
     TritonKernel alone left Triton templates (select_algorithm.py) and combo kernels
@@ -134,6 +133,7 @@ def signature_of(
     *,
     size_dtype: str | None,
     use_fp64_for_python_float: bool = True,
+    specialize_value: bool = True,
 ) -> str:
     """Return the Triton signature type for an Inductor kernel argument."""
     if isinstance(arg, TensorArg):
@@ -160,7 +160,9 @@ def signature_of(
                 # From triton/runtime/jit.py
                 # `None` is nullptr.  Implicitly convert to *i8.
                 return "*i8"
-        elif _arg_equals_1(arg) and triton_version_uses_attrs_dict():
+        elif (
+            specialize_value and _arg_equals_1(arg) and triton_version_uses_attrs_dict()
+        ):
             # In new versions of Triton, if we have an equal-to-1 arg that's marked as a constant,
             # it should be marked as "constexpr" in the signature.
             return "constexpr"
@@ -259,6 +261,7 @@ def signature_to_meta(
     indices: list[int] | None = None,
     is_template: bool = False,
     use_fp64_for_python_float: bool = True,
+    equal_to_1_exclusions: tuple[int, ...] = (),
 ) -> dict[str, str]:
     if indices is None:
         indices = list(range(len(signature)))
@@ -290,6 +293,7 @@ def signature_to_meta(
             arg,
             size_dtype=_decide_tl_dtype(arg),
             use_fp64_for_python_float=use_fp64_for_python_float,
+            specialize_value=i not in equal_to_1_exclusions,
         )
         for i, arg in zip(indices, signature)
     }
@@ -350,11 +354,14 @@ def equal_1_arg_indices(
     args: list[KernelArgType],
     *,
     indices: list[int] | None = None,
+    exclusions: tuple[int, ...] = (),
 ) -> tuple[int, ...]:
     if indices is None:
         indices = list(range(len(args)))
 
-    equal_to_1 = tuple(i for i, arg in zip(indices, args) if _arg_equals_1(arg))
+    equal_to_1 = tuple(
+        i for i, arg in zip(indices, args) if i not in exclusions and _arg_equals_1(arg)
+    )
 
     return equal_to_1
 
@@ -362,23 +369,27 @@ def equal_1_arg_indices(
 def _is_tensor_within_2gb(arg: TensorArg) -> bool:
     """Check if a tensor argument's storage is provably within 2GB.
 
-    Mirrors HIPBackend.is_within_2gb() but uses compile-time symbolic analysis
-    instead of runtime tensor inspection. This enables canonicalize_pointers to
+    Mirrors HIPBackend.is_within_2gb() using constant storage sizes or
+    compile-time symbolic layouts. This enables canonicalize_pointers to
     decompose pointer arithmetic into (splat(base), offset) form for buffer ops.
     """
     MAX_BYTES = 2**31 - 1
     try:
-        # Graph inputs aren't tracked by the scheduler; get their layout
-        # from the graph_inputs dict to avoid KeyError in get_buffer_layout.
-        if arg.buffer in V.graph.graph_inputs:
-            inp = V.graph.graph_inputs[arg.buffer]
-            if hasattr(inp, "get_layout"):
-                layout = inp.get_layout()
-            else:
-                return False
+        if arg.buffer in V.graph.constants:
+            # A small view can share a backing allocation larger than 2GB.
+            storage_bytes = V.graph.constants[arg.buffer].untyped_storage().nbytes()
         else:
-            layout = _get_buffer_layout(arg.buffer)
-        storage_bytes = layout.storage_size() * arg.dtype.itemsize
+            # Graph inputs aren't tracked by the scheduler; get their layout
+            # from the graph_inputs dict to avoid KeyError in get_buffer_layout.
+            if arg.buffer in V.graph.graph_inputs:
+                inp = V.graph.graph_inputs[arg.buffer]
+                if hasattr(inp, "get_layout"):
+                    layout = inp.get_layout()
+                else:
+                    return False
+            else:
+                layout = _get_buffer_layout(arg.buffer)
+            storage_bytes = layout.storage_size() * arg.dtype.itemsize
         return V.graph.sizevars.statically_known_true(storage_bytes <= MAX_BYTES)
     except Exception:
         return False
@@ -390,6 +401,8 @@ def config_of(
     indices: list[int] | None = None,
     pointer_range_override: tuple[int, ...] | None = None,
     skip_cpp_wrapper_input_tensor_alignment: bool = False,
+    divisible_by_16_exclusions: tuple[int, ...] = (),
+    equal_to_1_exclusions: tuple[int, ...] = (),
 ) -> Any:
     if indices is None:
         indices = list(range(len(args)))
@@ -445,7 +458,8 @@ def config_of(
         divisible_by_16 = tuple(
             i
             for i, arg in zip(indices, args)
-            if is_aligned(
+            if i not in divisible_by_16_exclusions
+            and is_aligned(
                 arg,
                 alignment=16,
                 include_tensor=include_tensor_alignment(arg),
@@ -454,7 +468,11 @@ def config_of(
     else:
         divisible_by_16 = ()
 
-    equal_to_1 = equal_1_arg_indices(args, indices=indices)
+    equal_to_1 = equal_1_arg_indices(
+        args,
+        indices=indices,
+        exclusions=equal_to_1_exclusions,
+    )
 
     # On AMD/HIP, tag tensor args whose storage fits in 2GB so Triton
     # can use 32-bit pointer offsets and emit buffer load/store ops.
@@ -471,3 +489,29 @@ def config_of(
 
     # pyrefly: ignore [bad-argument-count, bad-argument-type]
     return AttrsDescriptorWrapper(divisible_by_16, equal_to_1, pointer_range_32)
+
+
+def rounding_plan(
+    src_dtype: torch.dtype, dtype: torch.dtype, rounding: str, device: torch.device, /
+) -> tuple[ptx_cvt.Step, ...] | None:
+    """ptx_cvt.plan for Triton code on device (from float32 for float16 and
+    bfloat16 sources), for the compute capabilities that its kernels are
+    compiled for: the device's and, for multi-arch AOTI builds, the one they
+    are recompiled for. None (so that Inductor falls back to the eager kernel)
+    when ptx_cvt.plan returns None, on devices other than CUDA (ROCm included),
+    or with Triton older than 3.8 (see ptx_cvt.triton_version_is_sufficient)."""
+    if device.type != "cuda" or torch.version.hip is not None:
+        return None
+    if not ptx_cvt.triton_version_is_sufficient():
+        return None
+    from .cuda.compile_utils import _aoti_recompile_cc
+
+    if src_dtype in (torch.float16, torch.bfloat16):
+        # From float32, even where PTX has instructions from float16 or
+        # bfloat16, to keep the extra precision of fused producers (see
+        # OpsHandler.to_dtype_rounded).
+        src_dtype = torch.float32
+    ccs = (DeviceProperties.create(device).cc,)
+    if (target_cc := _aoti_recompile_cc(ccs[0])) is not None:
+        ccs += (target_cc,)
+    return ptx_cvt.plan(src_dtype, dtype, rounding, ccs)

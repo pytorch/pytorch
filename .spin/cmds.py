@@ -5,18 +5,14 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+
+# tomllib is built in on Python 3.11+, and spin depends on tomli for older versions.
+import tomllib
 from pathlib import Path
 from tempfile import gettempdir, mktemp
 
 import click
 import spin
-
-
-# tomllib is built in on Python 3.11+, and spin depends on tomli for older versions.
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 
 CWD = Path(__file__).absolute().parent.parent
@@ -155,6 +151,7 @@ VERY_FAST_LINTERS = {
     "CMAKE_INSTALL_PREFIX_ROOT",
     "CMAKE_MINIMUM_REQUIRED",
     "CMAKE_PLATLIB_DESTINATION",
+    "CODEOWNERS_GENERATED",
     "CODEOWNERS_TAXONOMY",
     "CONTEXT_DECORATOR",
     "COPYRIGHT",
@@ -166,6 +163,7 @@ VERY_FAST_LINTERS = {
     "IMPORT_LINTER",
     "INCLUDE",
     "ISINSTANCE_FAKE_TENSOR",
+    "LAMBDA_GUARD",
     "LINTRUNNER_VERSION",
     "MERGE_CONFLICTLESS_CSV",
     "META_NO_CREATE_UNBACKED",
@@ -187,6 +185,7 @@ VERY_FAST_LINTERS = {
     "TYPEIGNORE",
     "TYPENOSKIP",
     "UNSPECIFIED_BACKEND",
+    "WORKFLOWDUP",
     "WORKFLOWSYNC",
 }
 
@@ -199,6 +198,7 @@ FAST_LINTERS = {
     "GHA",
     "NATIVEFUNCTIONS",
     "PYREFLY",
+    "RAW_VT_CONSTRUCTION",
     "RUFF",
     "SET_LINTER",
     "SHELLCHECK",
@@ -224,6 +224,7 @@ SLOW_LINTERS = {
     "TEST_DEVICE_BIAS",
     "TEST_HAS_MAIN",
     "SCOPED_LIBRARY",
+    "TEST_LINTER",
 }
 
 
@@ -243,7 +244,7 @@ LINTRUNNER_CACHE_INFO = (
 LINTRUNNER_BASE_CMD = [
     "uvx",
     "--python",
-    "3.10",
+    "3.11",
     "lintrunner@0.12.7",
 ]
 
@@ -262,13 +263,13 @@ def _check_linter_python_versions():
         except ValueError:
             python_index = -1
         if python_index == -1 or command[python_index + 1 : python_index + 2] != [
-            "3.10"
+            "3.11"
         ]:
             invalid_linters.append(linter["code"])
 
     if invalid_linters:
         raise click.ClickException(
-            "Linters using `uv run --script` must specify `--python 3.10`: "
+            "Linters using `uv run --script` must specify `--python 3.11`: "
             + ", ".join(invalid_linters)
         )
 
@@ -589,7 +590,8 @@ def develop():
     Runs an editable pip install using uv when available, falling back to
     regular pip.  Build configuration comes from the environment, e.g.
     `BUILD_CONFIG spin develop`.  The build stages are documented at the top of
-    CMakeLists.txt and the supported env vars in cmake/EnvVarForwarding.cmake.
+    CMakeLists.txt and the supported env vars in the "Build environment variable
+    reference" section of CONTRIBUTING.md.
     """
     spin.util.run(_pip_install_cmd(editable=True))
     _native_aot_stage2()
@@ -607,7 +609,8 @@ def install():
     Runs a regular pip install using uv when available, falling back to
     regular pip.  Build configuration comes from the environment, e.g.
     `BUILD_CONFIG spin install`.  The build stages are documented at the top of
-    CMakeLists.txt and the supported env vars in cmake/EnvVarForwarding.cmake.
+    CMakeLists.txt and the supported env vars in the "Build environment variable
+    reference" section of CONTRIBUTING.md.
     """
     spin.util.run(_pip_install_cmd(editable=False))
     _native_aot_stage2()

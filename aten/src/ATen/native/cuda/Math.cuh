@@ -268,7 +268,7 @@ const auto digamma_string = jiterator_stringify(
 
     T y = 0;
     if (x < T{1.0e17}) {
-      const T A[] = {
+      static constexpr T A[] = {
         8.33333333333333333333E-2,
         -2.10927960927960927961E-2,
         7.57575757575757575758E-3,
@@ -536,7 +536,7 @@ const auto i0_string = jiterator_stringify(
       *
       * lim(x->inf){ exp(-x) sqrt(x) I0(x) } = 1/sqrt(2pi).
       */
-      const T B[] = {
+      static constexpr T B[] = {
           -7.23318048787475395456E-18, -4.83050448594418207126E-18,
           4.46562142029675999901E-17,  3.46122286769746109310E-17,
           -2.82762398051658348494E-16, -3.42548561967721913462E-16,
@@ -1378,7 +1378,7 @@ const auto airy_ai_string = jiterator_stringify(
                 afn = afn * (z * z) + AFN[index];
             }
 
-            T afd = 0.0;
+            T afd = 1.0;
 
             for (uint8_t index = 0; index <= 8; index++) {
                 afd = afd * (z * z) + AFD[index];
@@ -1390,7 +1390,7 @@ const auto airy_ai_string = jiterator_stringify(
                 agn = agn * (z * z) + AGN[index];
             }
 
-            T agd = 0.0;
+            T agd = 1.0;
 
             for (uint8_t index = 0; index <= 10 - 1; index++) {
                 agd = agd * (z * z) + AGD[index];
@@ -1535,7 +1535,7 @@ const auto bessel_j0_string = jiterator_stringify(
                 rp = rp * (x * x) + RP[index];
             }
 
-            T rq = 0.0;
+            T rq = 1.0;
 
             for (uint8_t index = 0; index <= 7; index++) {
                 rq = rq * (x * x) + RQ[index];
@@ -1562,7 +1562,7 @@ const auto bessel_j0_string = jiterator_stringify(
             qp = qp * (T(25.0) / (x * x)) + QP[index];
         }
 
-        T qq = 0.0;
+        T qq = 1.0;
 
         for (uint8_t index = 0; index <= 6; index++) {
             qq = qq * (T(25.0) / (x * x)) + QQ[index];
@@ -1652,7 +1652,7 @@ const auto bessel_y0_string = bessel_j0_string + jiterator_stringify(
                 yp = yp * (x * x) + YP[index];
             }
 
-            T yq = 0.0;
+            T yq = 1.0;
 
             for (uint8_t index = 0; index <= 6; index++) {
                 yq = yq * (x * x) + YQ[index];
@@ -1679,7 +1679,7 @@ const auto bessel_y0_string = bessel_j0_string + jiterator_stringify(
             qp = qp * (T(25.0) / (x * x)) + QP[index];
         }
 
-        T qq = 0.0;
+        T qq = 1.0;
 
         for (uint8_t index = 0; index <= 6; index++) {
             qq = qq * (T(25.0) / (x * x)) + QQ[index];
@@ -1762,7 +1762,7 @@ const auto bessel_j1_string = jiterator_stringify(
                 rp = rp * (x * x) + RP[index];
             }
 
-            T rq = 0.0;
+            T rq = 1.0;
 
             for (uint8_t index = 0; index <= 7; index++) {
                 rq = rq * (x * x) + RQ[index];
@@ -1789,7 +1789,7 @@ const auto bessel_j1_string = jiterator_stringify(
             qp = qp * (T(5.0) / x * (T(5.0) / x)) + QP[index];
         }
 
-        T qq = 0.0;
+        T qq = 1.0;
 
         for (uint8_t index = 0; index <= 6; index++) {
             qq = qq * (T(5.0) / x * (T(5.0) / x)) + QQ[index];
@@ -1878,7 +1878,7 @@ const auto bessel_y1_string = bessel_j1_string + jiterator_stringify(
                 yp = yp * (x * x) + YP[index];
             }
 
-            T yq = 0.0;
+            T yq = 1.0;
 
             for (uint8_t index = 0; index <= 7; index++) {
                 yq = yq * (x * x) + YQ[index];
@@ -1905,7 +1905,7 @@ const auto bessel_y1_string = bessel_j1_string + jiterator_stringify(
             qp = qp * (T(5.0) / x * (T(5.0) / x)) + QP[index];
         }
 
-        T qq = 0.0;
+        T qq = 1.0;
 
         for (uint8_t index = 0; index <= 6; index++) {
             qq = qq * (T(5.0) / x * (T(5.0) / x)) + QQ[index];
@@ -3074,7 +3074,7 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
   using accscalar_t = at::acc_type<scalar_t, /*is_cuda=*/true>;
   static constexpr double PI_f64 = 3.14159265358979323846;
   constexpr accscalar_t PSI_10 = 2.25175258906672110764;
-  constexpr accscalar_t A[] = {
+  static constexpr accscalar_t A[] = {
       8.33333333333333333333E-2,
       -2.10927960927960927961E-2,
       7.57575757575757575758E-3,

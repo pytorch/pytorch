@@ -7,10 +7,17 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
 )
-from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 
 class TestTensorPreparation(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @dtypes(torch.float32, torch.complex64)
     @parametrize(
         "layout",
@@ -42,6 +49,8 @@ class TestTensorPreparation(TestCase):
     @dtypes(torch.float32)
     def test_read_only_preserves_cow(self, device: str, dtype: torch.dtype) -> None:
         x = torch.randn(4, 8, device=device, dtype=dtype)._lazy_clone()
+        if not torch._C._is_cow_tensor(x):
+            self.skipTest("allocator does not support COW sharing")
         pointer = const_data_ptr(x)
         self.assertEqual(ConstTensorWrapper(x).data_ptr(), pointer)
         y = reshape_contiguous(x, (2, 16), alignment=16)
@@ -50,9 +59,7 @@ class TestTensorPreparation(TestCase):
         self.assertTrue(torch._C._is_cow_tensor(y))
 
 
-instantiate_device_type_tests(
-    TestTensorPreparation, globals(), only_for=("cpu", "cuda")
-)
+instantiate_device_type_tests(TestTensorPreparation, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

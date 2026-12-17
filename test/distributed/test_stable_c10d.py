@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     install_cpp_extension,
     instantiate_parametrized_tests,
     parametrize,
@@ -30,17 +31,17 @@ def setUpModule():
     if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
         raise unittest.SkipTest("requires CPython limited API")
     try:
-        from libtorch_agn_2_16 import _c10d  # noqa: F401
+        from libtorch_agn_2_17 import _c10d  # noqa: F401
     except ImportError:
         install_cpp_extension(
             Path(__file__).resolve().parents[1]
             / "cpp_extensions"
-            / "libtorch_agn_2_16_extension"
+            / "libtorch_agn_2_17_extension"
         )
 
 
 def run_rank(rank, rendezvous):
-    from libtorch_agn_2_16 import _c10d as api
+    from libtorch_agn_2_17 import _c10d as api
 
     dist.init_process_group(
         "gloo",
@@ -113,10 +114,12 @@ def run_rank(rank, rendezvous):
 @instantiate_parametrized_tests
 @unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "requires Gloo")
 class TestStableC10d(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("last_owner", ["group", "work"])
     @parametrize("gil_held", [False, True])
     def test_python_group_lifetime(self, last_owner, gil_held):
-        from libtorch_agn_2_16 import _c10d as api
+        from libtorch_agn_2_17 import _c10d as api
 
         class PythonWork(dist.Work):
             def __init__(self, group):
@@ -173,7 +176,7 @@ class TestStableC10d(TestCase):
 
 
 def run_final_owner_delete(device, last_owner):
-    from libtorch_agn_2_16 import _c10d as api
+    from libtorch_agn_2_17 import _c10d as api
 
     torch.cuda.set_device(device)
     store = dist.HashStore()
@@ -226,6 +229,8 @@ def run_final_owner_delete(device, last_owner):
 
 @unittest.skipUnless(dist.is_available() and dist.is_nccl_available(), "requires NCCL")
 class TestStableC10dNCCL(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @parametrize("last_owner", ["group", "work"])
     def test_final_owner_with_gil(self, device, last_owner):
         process = mp.get_context("spawn").Process(
@@ -246,7 +251,7 @@ class TestStableC10dNCCL(TestCase):
         ["ProcessGroupNCCL", "ProcessGroupNCCL2", "ProcessGroupNCCLLazy"],
     )
     def test_collective_cuda_graph(self, device, backend_name):
-        from libtorch_agn_2_16 import _c10d as api
+        from libtorch_agn_2_17 import _c10d as api
 
         store = dist.HashStore()
         backend = getattr(dist, backend_name)(store, 0, 1)

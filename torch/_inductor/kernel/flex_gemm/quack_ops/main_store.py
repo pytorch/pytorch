@@ -4,6 +4,9 @@
 import cutlass
 import cutlass.cute as cute
 
+from torch._inductor.kernel.flex_gemm.quack_ops.grouped_reduce import (
+    grouped_reduce_supports_config,
+)
 from torch._vendor.quack.epilogue.ops import setup_epi_tensor, TileStore
 
 
@@ -63,11 +66,6 @@ def _contract_tv_16dp(layout_tv, tile_m, group):
     )
 
 
-def _grouped_main_epi_tile_2(gemm, epi_tile):
-    """Contract a grouped-main output tile by two adjacent N lanes."""
-    return _contract_epi_tile_n(epi_tile, 2)
-
-
 def _grouped_main_epi_tile_4(gemm, epi_tile):
     """Contract a grouped-main output tile by four adjacent N lanes."""
     return _contract_epi_tile_n(epi_tile, 4)
@@ -84,17 +82,24 @@ class GroupedMainStore(TileStore):
 
     supports_swap_ab = False
 
-    def __init__(self, name, group):
+    def __init__(self, name, group, min_fragment_n=None):
         if group not in (2, 4):
             raise ValueError("GroupedMainStore supports group 2 or 4")
-        epi_tile_fn = (
-            _grouped_main_epi_tile_2 if group == 2 else _grouped_main_epi_tile_4
+        if min_fragment_n is not None and (
+            min_fragment_n <= 0 or min_fragment_n % group
+        ):
+            raise ValueError("min_fragment_n must be a positive multiple of group")
+        # Group 2 reuses TileStore's gated halved-tile and SM90 STSM permute.
+        super().__init__(
+            name,
+            epi_tile_fn=None if group == 2 else _grouped_main_epi_tile_4,
+            gated=group == 2,
         )
-        super().__init__(name, epi_tile_fn=epi_tile_fn)
         self.group = group
+        self.min_fragment_n = min_fragment_n
 
     def config_key(self):
-        return (self.group, *super().config_key())
+        return (self.group, self.min_fragment_n, *super().config_key())
 
     def output_n(self, n):
         """Return the contracted logical output N extent."""
@@ -106,6 +111,26 @@ class GroupedMainStore(TileStore):
 
     def supports_config(self, config):
         """Return whether a config has validated grouped-main store ownership."""
+        if config.swap_ab:
+            return False
+        if config.device_capacity == 9:
+            # WGMMA fragments keep adjacent N columns in one thread, so a pair
+            # contracts in registers; TileStore(gated=True) owns the SM90 STSM
+            # register permute and its tile_n % 32 contract.
+            sm90_split_n = not config.pingpong and (
+                config.tile_m == 320 or (config.tile_m == 192 and config.tile_n > 128)
+            )
+            return (
+                self.group == 2
+                and self.min_fragment_n is None
+                and config.tile_n % 32 == 0
+                and not sm90_split_n
+            )
+        # Feed-main fragment reductions need this even without a partial-output sink.
+        if self.min_fragment_n is not None and not grouped_reduce_supports_config(
+            config, 1, self.min_fragment_n
+        ):
+            return False
         supported_arch = (
             config.device_capacity in (10, 11)
             if self.group == 2
@@ -123,7 +148,6 @@ class GroupedMainStore(TileStore):
         min_tile_n = 32 if self.group == 2 else 64
         return (
             supported_arch
-            and not config.swap_ab
             and supported_m_cluster
             and config.cluster_n in ((1, 2, 4) if config.tile_m == 64 else (1,))
             and config.tile_n >= min_tile_n
@@ -132,18 +156,26 @@ class GroupedMainStore(TileStore):
 
     def supports_problem(self, config, m, n):
         """Apply problem-size legality not expressible from config fields alone."""
-        return n % self.group == 0 and config.tile_n <= n
+        return (
+            n % self.group == 0
+            and config.tile_n <= n
+            and (self.min_fragment_n is None or n % self.min_fragment_n == 0)
+        )
 
     def config_support_error(self, configs):
         if self.group == 4:
             return "group-4 grouped main outputs require an SM100 config"
-        return "group-2 grouped main outputs require an SM100 or SM110 config"
+        if self.min_fragment_n is not None:
+            return "paired fragment reductions require an SM100 or SM110 config"
+        return "group-2 grouped main outputs require an SM90, SM100, or SM110 config"
 
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
         layout = cutlass.utils.LayoutEnum.from_tensor(tensor)
         if not layout.is_n_major_c():
             raise ValueError("grouped main output must be N-major")
+        if gemm.arch == 90 and tensor.element_type.width != 16:
+            raise ValueError("grouped main outputs on SM90 must be 16-bit")
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = _contract_epi_tile_n(gemm.epi_tile, self.group)
@@ -161,7 +193,7 @@ class GroupedMainStore(TileStore):
     def _make_tiled_copy_r2s(self, gemm, params, tiled_copy_r2s, tiled_copy_t2r):
         tiler_m, tiler_n = tiled_copy_r2s.tiler_mn
         tile_m = cute.size(tiler_m)
-        if gemm.cta_tile_shape_mnk[0] != 64 or gemm.use_2cta_instrs:
+        if gemm.arch == 90 or gemm.cta_tile_shape_mnk[0] != 64 or gemm.use_2cta_instrs:
             return super()._make_tiled_copy_r2s(
                 gemm, params, tiled_copy_r2s, tiled_copy_t2r
             )
@@ -178,6 +210,15 @@ class GroupedMainStore(TileStore):
         )
         tiler = (tiler_m, cute.make_layout(cute.size(tiler_n) // self.group))
         return cute.make_tiled_copy(atom, layout_tv, tiler)
+
+    def min_epi_tile_n(self, arg_tensor):
+        """Keep stores vectorizable and fragment reductions complete."""
+        store_width = 0
+        if arg_tensor is not None:
+            width = arg_tensor.element_type.width
+            store_width = self.group * ((128 + width - 1) // width)
+        required_n = max(store_width, self.min_fragment_n or 0)
+        return required_n or None
 
     def store_tile_shape_mn(self, gemm):
         return (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // self.group)
