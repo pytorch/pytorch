@@ -94,7 +94,6 @@ from .runtime_utils import (
     validate_triton_config,
 )
 from .static_triton_launcher import (
-    hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     statically_launched_kernel_by_device,
     StaticallyLaunchedCudaKernel,
@@ -2621,10 +2620,16 @@ class CachingAutotuner(KernelInterface):
             )
             asm = binary.asm.get(asm_type, None)
 
-        # params["shared_mem"] is passed to loadKernel/launchKernel as dynamic
-        # shared memory, so a static-LDS kernel would ask for its LDS twice.
-        # Same rule as StaticallyLaunchedCudaKernel.
-        if hip_kernel_uses_static_lds(binary.asm, params["shared_mem"]):
+        # AMD LDS is allocated statically since Triton 3.10:
+        # https://github.com/triton-lang/triton/pull/12715
+        # params["shared_mem"] is passed to loadKernel/launchKernel as
+        # dynamic shared memory, so a static-LDS kernel would ask for its
+        # LDS twice. Match StaticallyLaunchedTritonKernel.
+        if (
+            self.device_props.type == "hip"
+            and "hsaco" in binary.asm
+            and get_triton_version() >= (3, 10)
+        ):
             params["shared_mem"] = 0
 
         CudaKernelParamCache.set(key, params, kernel_binary, bin_type, asm, asm_type)
