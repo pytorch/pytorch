@@ -44,6 +44,7 @@ def load_package(
     num_runners: int = 1,
     device_index: int = -1,
     use_stream_affinity: bool = False,
+    static_inputs: bool = False,
 ) -> AOTICompiledModel:
     """Load an AOTI model from a PT2 package or an extracted package directory."""
     is_directory = isinstance(path, (str, os.PathLike)) and os.path.isdir(path)
@@ -55,6 +56,7 @@ def load_package(
                 num_runners=num_runners,
                 device_index=device_index,
                 use_stream_affinity=use_stream_affinity,
+                static_inputs=static_inputs,
             )
             if model_name not in pt2_contents.aoti_runners:
                 raise RuntimeError(f"Model {model_name} not found in package")
@@ -80,6 +82,7 @@ def load_package(
                 num_runners,
                 device_index,
                 use_stream_affinity,
+                static_inputs,
             )
             return AOTICompiledModel(loader)
 
@@ -91,5 +94,6 @@ def load_package(
         num_runners,
         device_index,
         use_stream_affinity,
+        static_inputs,
     )
     return AOTICompiledModel(loader)

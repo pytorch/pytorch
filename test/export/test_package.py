@@ -128,6 +128,7 @@ class TestAOTIPackageStreamAffinity(TestCase):
             num_runners=4,
             device_index=2,
             use_stream_affinity=True,
+            static_inputs=False,
         )
 
     def test_load_aoti_forwards_stream_affinity_to_cpp_loader(self):
@@ -153,7 +154,9 @@ class TestAOTIPackageStreamAffinity(TestCase):
             )
 
         self.assertIs(compiled_model.loader, loader)
-        loader_type.assert_called_once_with("model.pt2", "model", False, 4, 2, True)
+        loader_type.assert_called_once_with(
+            "model.pt2", "model", False, 4, 2, True, False
+        )
 
 
 class TestAOTIPackageDeviceValidation(TestCase):
