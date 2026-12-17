@@ -5,14 +5,16 @@ and polls completion queue entries (CQEs).
 
 :func:`export_queue` gives the queues of a queue pair to such code and returns
 an :class:`ExportedQueue` with their host addresses (libmlx5 allocates them in
-host memory). From then on the host cannot post to the queue pair or poll its
-completion queues, no other queue pair can use those completion queues, and
-the queue pair cannot close until the exported queue closes. A queue pair can
-be exported once. It cannot be exported after the host posted work requests
-that complete on its completion queues, or while another queue pair uses one
-of them. The state changes of the queue pair (``to_init``, ``to_rtr``,
-``to_rts``) do not touch the queues, so they can come before or after
-:func:`export_queue`.
+host memory). From then on the host permanently cannot post to the queue pair
+or poll its completion queues and no other queue pair can use those completion
+queues (even after the export closes). The queue pair cannot close until the
+:class:`ExportedQueue` is closed or garbage-collected; keep the returned handle
+alive until every external user (e.g. GPU kernel) has finished referencing its
+exported addresses. A queue pair can be exported once. It cannot be exported
+after the host posted work requests that complete on its completion queues, or
+while another queue pair uses one of them. The state changes of the queue pair
+(``to_init``, ``to_rtr``, ``to_rts``) do not touch the queues, so they can come
+before or after :func:`export_queue`.
 
 The fields of :class:`ExportedQueue`:
 
@@ -24,7 +26,9 @@ The fields of :class:`ExportedQueue`:
   of the context can share, so register that page once. A ``bf_size`` of 0
   means a plain doorbell. Otherwise the register is a BlueFlame buffer of
   ``bf_size`` bytes, and libmlx5 alternates between two such buffers. An
-  8-byte doorbell write works for both.
+  8-byte doorbell write works for both; if host queue pairs on the same context
+  may share this register, set ``MLX5_SHUT_UP_BF=1`` so host 64-byte BlueFlame
+  writes do not collide with external 8-byte doorbell writes.
 - ``send_cq``, ``recv_cq``: the CQ rings (``buf``) of ``cqe_cnt`` entries of
   ``cqe_size`` bytes. They are the same CQ if the queue pair has one CQ.
 
@@ -60,9 +64,6 @@ _PAGE = mmap.PAGESIZE
 _CQE_INVALID = 0xF
 # MLX5_INVALID_LKEY: ends the scatter list of a receive WQE.
 _INVALID_LKEY = 0x100
-_REGISTER_PORTABLE = 0x1
-_REGISTER_DEVICEMAP = 0x2
-_REGISTER_IOMEMORY = 0x4
 _INTERNAL = object()
 
 if _ibverbs._HAS_BINDINGS:
@@ -228,8 +229,12 @@ class GpuQueues:
                     except BaseException as exc:
                         first_err = exc
         self._mapped = list(reversed(remaining))
-        if first_err is not None:
-            raise first_err
+        if self._mapped:
+            # Keep exports and primary context alive while pages remain
+            # registered so qp.close() cannot free them and close() can retry.
+            if first_err is not None:
+                raise first_err
+            raise RuntimeError("map_queues: failed to unregister mapped pages")
         while self._exports:
             self._exports.pop().close()
         self.queues = []
@@ -239,8 +244,15 @@ class GpuQueues:
             cu_dev = self._cu_dev
             self._cu_dev = None
             self._cu_ctx = None
-            _check_cuda_bindings(driver.cuDevicePrimaryCtxRelease(cu_dev))
+            rel_res = driver.cuDevicePrimaryCtxRelease(cu_dev)
+            if first_err is None:
+                try:
+                    _check_cuda_bindings(rel_res)
+                except BaseException as exc:
+                    first_err = exc
         self._closed = True
+        if first_err is not None:
+            raise first_err
 
     def __del__(self) -> None:
         if not getattr(self, "_closed", True) and sys.meta_path is not None:
@@ -281,15 +293,19 @@ def _reset_cq(driver: Any, cq: GpuCq, stream: Any) -> None:
     _check_cuda_bindings(driver.cuMemsetD32Async(cq.dbrec, 0, 1, stream))
 
 
-def _post_receives(driver: Any, q: GpuQueue, stream: Any) -> None:
+def _post_receives(driver: Any, q: GpuQueue, stream: Any, staging: list[bytes]) -> None:
     from torch.cuda._utils import _check_cuda_bindings
 
     wqe = bytes(4) + _INVALID_LKEY.to_bytes(4, "big")
     receives = wqe.ljust(q.rq_stride, b"\0") * q.rq_wqe_cnt
+    # Keep host buffers alive until cuStreamSynchronize completes (on ATS/HMM
+    # systems cuMemcpyHtoDAsync may read pageable host memory asynchronously).
+    staging.append(receives)
     _check_cuda_bindings(
         driver.cuMemcpyHtoDAsync(q.rq_buf, receives, len(receives), stream)
     )
     count = (q.rq_wqe_cnt & 0xFFFF).to_bytes(4, "big")
+    staging.append(count)
     _check_cuda_bindings(driver.cuMemcpyHtoDAsync(q.rq_dbrec, count, 4, stream))
 
 
@@ -362,13 +378,18 @@ def map_queues(
             for cq in (q.send_cq, q.recv_cq):
                 ranges += [(cq.buf, cq.cqe_cnt * cq.cqe_size), (cq.dbrec, 4)]
         doorbells = sorted({q.bf_reg & ~(_PAGE - 1) for q in gpu._exports})
-        host = _REGISTER_PORTABLE | _REGISTER_DEVICEMAP
+        host = driver.CU_MEMHOSTREGISTER_PORTABLE | driver.CU_MEMHOSTREGISTER_DEVICEMAP
         _check_cuda_bindings(driver.cuCtxPushCurrent(cu_ctx))
         try:
             for base, end in _pages(ranges):
                 gpu._register(driver, base, end, host)
             for base in doorbells:
-                gpu._register(driver, base, base + _PAGE, host | _REGISTER_IOMEMORY)
+                gpu._register(
+                    driver,
+                    base,
+                    base + _PAGE,
+                    host | driver.CU_MEMHOSTREGISTER_IOMEMORY,
+                )
             # Use a private non-blocking driver stream so synchronization waits
             # exclusively for our CQ/RQ initialization ops.
             stream = _check_cuda_bindings(
@@ -376,6 +397,7 @@ def map_queues(
                     driver.CUstream_flags.CU_STREAM_NON_BLOCKING.value
                 )
             )
+            staging: list[bytes] = []
             try:
                 reset_cqs: set[tuple[int, int]] = set()
                 for q in gpu._exports:
@@ -410,12 +432,17 @@ def map_queues(
                             _reset_cq(driver, cq, stream)
                             reset_cqs.add(key)
                     if q.rq_wqe_cnt:
-                        _post_receives(driver, queue, stream)
+                        _post_receives(driver, queue, stream, staging)
                     gpu.queues.append(queue)
                 _check_cuda_bindings(driver.cuStreamSynchronize(stream))
             except BaseException:
+                # Synchronize before destroying the stream and freeing staging
+                # buffers or unregistering mapped pages in gpu.close().
+                driver.cuStreamSynchronize(stream)
                 driver.cuStreamDestroy(stream)
                 raise
+            finally:
+                staging.clear()
             _check_cuda_bindings(driver.cuStreamDestroy(stream))
         except BaseException:
             driver.cuCtxPopCurrent()
