@@ -2642,7 +2642,8 @@ def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
 
 
 @unittest.skipIf(
-    GPU_TYPE == "cuda" and (torch.version.hip is not None or not SM80OrLater),
+    GPU_TYPE != "xpu"
+    and (GPU_TYPE != "cuda" or torch.version.hip is not None or not SM80OrLater),
     "reduction run loads require NVIDIA Ampere or newer",
 )
 @inductor_config.patch(
