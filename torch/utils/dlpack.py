@@ -230,27 +230,19 @@ def from_dlpack(
                     "without copying. Set copy=None or copy=True."
                 )
 
-        # ext_device is either CUDA or ROCm, we need to pass the current
-        # stream. Not via torch.accelerator, which returns a registered
-        # PrivateUse1 backend even on CUDA builds.
-        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM) and torch.cuda.is_available():
-            stream = torch.cuda.current_stream(f'cuda:{ext_device[1]}')
-            # cuda_stream is the pointer to the stream and it is a public
-            # attribute, but it is not documented
-            # The array API specify that the default legacy stream must be passed
-            # with a value of 1 for CUDA
-            # https://data-apis.org/array-api/latest/API_specification/array_object.html?dlpack-self-stream-none#dlpack-self-stream-none
-            is_cuda = ext_device[0] == DLDeviceType.kDLCUDA
-            # Since pytorch is not using PTDS by default, lets directly pass
-            # the legacy stream
-            stream_ptr = 1 if is_cuda and stream.cuda_stream == 0 else stream.cuda_stream
+        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM, DLDeviceType.kDLOneAPI):
+            acc = torch.accelerator.current_accelerator(True)
+            if acc is None or torch._C._torchDeviceToDLDevice(acc)[0] != ext_device[0]:
+                raise RuntimeError(
+                    f"Current accelerator {acc} does not match the external device: {ext_device}"
+                )
+            stream_ptr = torch.accelerator.current_stream(ext_device[1]).native_handle
+
+            if ext_device[0] == DLDeviceType.kDLCUDA:
+                # The array API specify that the default legacy stream must be passed with a value of 1 for CUDA,
+                # see https://data-apis.org/array-api/latest/API_specification/generated/array_api.array.__dlpack__.html#api-specification-generated-array-api-array-dlpack--page-root
+                stream_ptr = 1 if stream_ptr == 0 else stream_ptr
             kwargs["stream"] = stream_ptr
-        elif ext_device[0] == DLDeviceType.kDLOneAPI:
-            # On XPU the stream is the address of the current sycl::queue,
-            # which Tensor.__dlpack__ accepts.
-            acc = torch.accelerator.current_accelerator()
-            if acc is not None and acc.type == "xpu":
-                kwargs["stream"] = torch.accelerator.current_stream(ext_device[1]).native_handle
 
         # Try different parameter combinations until one works
         dlpack = None
