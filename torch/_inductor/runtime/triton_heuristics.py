@@ -94,6 +94,7 @@ from .runtime_utils import (
     validate_triton_config,
 )
 from .static_triton_launcher import (
+    hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     statically_launched_kernel_by_device,
     StaticallyLaunchedCudaKernel,
@@ -2492,13 +2493,7 @@ class CachingAutotuner(KernelInterface):
             from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 
             cuda_arch = cuda_compile_utils._aoti_cuda_target_arch()
-            if inductor_config.cuda.arch is not None:
-                target_cc = cuda_compile_utils._cuda_arch_number(cuda_arch)
-                device_cc = cuda_compile_utils._cuda_arch_number(
-                    str(self.device_props.cc)
-                )
-                if target_cc == device_cc:
-                    target_cc = None
+            target_cc = cuda_compile_utils._aoti_recompile_cc(self.device_props.cc)
 
         if target_cc is not None:
             # Autotuning must run kernels compiled for the actual GPU, but AOTI
@@ -2626,16 +2621,10 @@ class CachingAutotuner(KernelInterface):
             )
             asm = binary.asm.get(asm_type, None)
 
-        # AMD LDS is allocated statically since Triton 3.10:
-        # https://github.com/triton-lang/triton/pull/12715
-        # params["shared_mem"] is passed to loadKernel/launchKernel as
-        # dynamic shared memory, so a static-LDS kernel would ask for its
-        # LDS twice. Match StaticallyLaunchedTritonKernel.
-        if (
-            self.device_props.type == "hip"
-            and "hsaco" in binary.asm
-            and get_triton_version() >= (3, 10)
-        ):
+        # params["shared_mem"] is passed to loadKernel/launchKernel as dynamic
+        # shared memory, so a static-LDS kernel would ask for its LDS twice.
+        # Same rule as StaticallyLaunchedCudaKernel.
+        if hip_kernel_uses_static_lds(binary.asm, params["shared_mem"]):
             params["shared_mem"] = 0
 
         CudaKernelParamCache.set(key, params, kernel_binary, bin_type, asm, asm_type)
