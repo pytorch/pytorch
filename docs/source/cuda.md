@@ -149,10 +149,13 @@ API -- the graph fires them; with none registered they are no-ops. Each has a pe
 counterpart on {class}`torch.cuda.CUDAGraph`. Live in `torch.cuda.graphs`.
 
 {func}`torch.cuda.graphs.rewrite_small_memsets` returns a ready-made capture-end hook. It
-replaces small memset nodes, including native `zero_()` on small dense tensors, with
-fill-kernel nodes, which can replay faster inside a graph of kernels. It is opt-in: register
-it on the graphs, or globally in the application, that were measured to benefit.
-Eligible CuTeDSL `zero_()` overrides record kernel nodes instead, which the hook leaves unchanged.
+replaces small memset nodes, including those recorded by native `zero_()`, with
+fill-kernel nodes.
+{func}`torch.cuda.graphs.rewrite_d2d_memcpys` replaces intra-device 1-D device-to-device
+memcpy nodes with single-kernel copy nodes, avoiding CUDA's 2-exec-node lowering while
+keeping host, peer-to-peer, and multicast copies on copy engines. Both are opt-in: register
+them on the graphs, or globally in the application, that were measured to benefit.
+CuTeDSL `zero_()` and `copy_()` already record kernel nodes when their overrides run.
 
 ```{eval-rst}
 .. currentmodule:: torch.cuda.graphs
@@ -167,6 +170,7 @@ Eligible CuTeDSL `zero_()` overrides record kernel nodes instead, which the hook
     register_graph_replay_end_hook
     register_graph_destroy_hook
     rewrite_small_memsets
+    rewrite_d2d_memcpys
 
 .. currentmodule:: torch.cuda
 ```
