@@ -2370,6 +2370,12 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
             )
 
         def has_kernel(device):
+            if (
+                device.type == "xpu"
+                and a.device.type == "cpu"
+                and a.dtype == torch.float64
+            ):
+                return False
             key = torch._C._dispatch_key_for_device(device.type)
             return torch._C._dispatch_has_kernel_for_dispatch_key(
                 "aten::_to_dtype_rounded.out", key

@@ -2187,6 +2187,21 @@ test_xpu_bin(){
   done
 }
 
+test_xpu_rounded_conversion() {
+  local xpu_ops_dir="third_party/torch-xpu-ops"
+  local xpu_ref
+  read -r xpu_ref < third_party/xpu.txt
+  if [[ ! -e "$xpu_ops_dir/.git" ]]; then
+    git init --quiet "$xpu_ops_dir"
+  fi
+  git -C "$xpu_ops_dir" fetch --quiet --depth=1 https://github.com/intel/torch-xpu-ops.git "$xpu_ref"
+  git -C "$xpu_ops_dir" checkout --quiet --detach FETCH_HEAD
+  echo "Testing torch-xpu-ops rounded conversions at $(git -C "$xpu_ops_dir" rev-parse HEAD)"
+  mkdir -p test/test-reports
+  PYTORCH_TESTING_DEVICE_ONLY_FOR=xpu pytest "$xpu_ops_dir/test/regressions/test_rounded_conversion.py" \
+    -q --junitxml=test/test-reports/xpu-rounded-conversion.xml
+}
+
 test_aot_compilation() {
   echo "Testing Ahead of Time compilation"
   ln -sf "$TORCH_LIB_DIR"/libc10* "$TORCH_BIN_DIR"
@@ -2863,6 +2878,10 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda13.5* && "$TEST_CONFIG" == 'default' ]]; then
   setup_cuda_compat_13_5
   export LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH"
 fi
+if [[ "$BUILD_ENVIRONMENT" == *xpu* && "$TEST_CONFIG" == default && "${SHARD_NUMBER:-1}" == 1 ]]; then
+  test_xpu_rounded_conversion
+fi
+
 if [[ "$TEST_CONFIG" == "default" && "${CPP_FAKETENSOR:-0}" == 1 ]]; then
   install_torchvision
   INCLUDE_CLAUSE="--compiler-tests" test_python_shard "${SHARD_NUMBER}"
