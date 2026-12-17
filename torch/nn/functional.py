@@ -1084,6 +1084,9 @@ def max_unpool2d(
 ) -> Tensor:
     r"""Compute a partial inverse of :class:`MaxPool2d`.
 
+    :attr:`indices` must be an int64 tensor with the same shape as :attr:`input`.
+    Use the indices returned by :func:`max_pool2d` with ``return_indices=True``.
+
     See :class:`~torch.nn.MaxUnpool2d` for details.
     """
     if has_torch_function_unary(input):
@@ -1116,6 +1119,9 @@ def max_unpool3d(
     output_size: Optional[BroadcastingList3[int]] = None,  # noqa: UP045
 ) -> Tensor:
     r"""Compute a partial inverse of :class:`MaxPool3d`.
+
+    :attr:`indices` must be an int64 tensor with the same shape as :attr:`input`.
+    Use the indices returned by :func:`max_pool3d` with ``return_indices=True``.
 
     See :class:`~torch.nn.MaxUnpool3d` for details.
     """
