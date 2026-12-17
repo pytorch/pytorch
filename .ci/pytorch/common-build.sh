@@ -2,6 +2,14 @@
 # Required environment variables:
 #   $BUILD_ENVIRONMENT (should be set by your Docker image)
 
+# Temporary CI override to test the to_dtype_rounded PR before it lands upstream.
+if [[ "$BUILD_ENVIRONMENT" == *xpu* || "${USE_XPU:-0}" == 1 ]]; then
+    xpu_git_config_index="${GIT_CONFIG_COUNT:-0}"
+    export "GIT_CONFIG_KEY_${xpu_git_config_index}=url.https://github.com/lw/torch-xpu-ops.git.insteadOf"
+    export "GIT_CONFIG_VALUE_${xpu_git_config_index}=https://github.com/intel/torch-xpu-ops.git"
+    export GIT_CONFIG_COUNT=$((xpu_git_config_index + 1))
+fi
+
 if [[ "$BUILD_ENVIRONMENT" != *win-* ]]; then
     # Save the absolute path in case later we chdir (as occurs in the gpu perf test)
     script_dir="$( cd "$(dirname "${BASH_SOURCE[0]}")" || exit ; pwd -P )"

@@ -5258,8 +5258,9 @@ Here are the ways to call ``to``:
     ``"toward_zero"``, ``"toward_positive"`` or ``"toward_negative"``. The exact
     value is rounded once, also from ``float64``. It needs a strided, non-nested
     floating-point tensor and a dtype that cannot represent every value of the
-    tensor's dtype, runs on the CPU or a CUDA device (tensors on other devices
-    only while moving to or from one), and is only available in Python.
+    tensor's dtype, runs on CPU, CUDA and XPU devices, and is only available
+    in Python. Tensors on other devices are supported only while moving to or
+    from one of these devices.
 
     Values whose magnitude is rounded down saturate at the largest finite
     value; other overflows give infinity or, for dtypes without infinity, what a
