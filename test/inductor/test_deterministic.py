@@ -568,8 +568,12 @@ class DeterministicTest(TestCase):
             return get_split_k(B, H, Mk, device)
 
         outs, used_decode = {}, []
+        # Per-batch static split-KV combine kernels can contract different
+        # multiply-adds into FMAs (the template keeps FMA either way); #209852 turns
+        # that off under batch_invariant by default.
+        fp_fusion_off = {"triton.enable_fp_fusion": False}
         with (
-            inductor_config.patch(batch_invariant=True),
+            inductor_config.patch(batch_invariant=True, **fp_fusion_off),
             unittest.mock.patch.object(flex_decoding, "get_split_k", spy),
         ):
             for b in (8, 5):
