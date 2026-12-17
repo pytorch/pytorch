@@ -455,7 +455,10 @@ def make_test(
         stack = ExitStack()
         try:
             # https://github.com/pytorch/pytorch/issues/118715 for capturable Adagrad support
-            # SGD with momentum recompiles on its second step, once its momentum buffers exist
+            # https://github.com/pytorch/pytorch/issues/118018: no SGD config runs
+            # the cudagraphs check. With momentum, SGD recompiles on its second
+            # step, once its momentum buffers exist, so it records a second graph;
+            # the configs without momentum have not been checked with cudagraphs yet.
             run_cudagraphs = device == "cuda" and optim_cls not in (Adagrad, SGD)
             if run_cudagraphs:
                 stack.enter_context(config.patch({"triton.cudagraphs": True}))
