@@ -293,9 +293,10 @@ def aoti_load_package(
             multi-stream benchmarking; this may reduce host-side pipelining.
         static_inputs (bool): Whether the model runs as CUDA graphs on static
             inputs, through ``capture_cuda_graphs_on_instance`` and
-            ``run_with_cuda_graphs_on_instance``; see those methods of the
-            returned model for the contract. Requires a CUDA model compiled
-            with ``aot_inductor.cudagraphs=True``.
+            ``run_with_cuda_graphs_on_instance_borrowed_outputs``, whose outputs
+            are the graph's own and are overwritten by the next call; see those
+            methods of the returned model for the contract. Requires a CUDA
+            model compiled with ``aot_inductor.cudagraphs=True``.
     """
     from torch._inductor.package import load_package
 

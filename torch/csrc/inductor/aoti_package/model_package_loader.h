@@ -40,12 +40,12 @@ class TORCH_API AOTIModelPackageLoader {
 
   // Static-inputs CUDA graphs; see
   // AOTIModelContainerRunner::capture_cuda_graphs_on_instance() and
-  // run_with_cuda_graphs_on_instance().
+  // run_with_cuda_graphs_on_instance_borrowed_outputs().
   void capture_cuda_graphs_on_instance(
       size_t instance,
       const std::vector<at::Tensor>& inputs,
       void* stream_handle = nullptr);
-  std::vector<at::Tensor> run_with_cuda_graphs_on_instance(
+  std::vector<at::Tensor> run_with_cuda_graphs_on_instance_borrowed_outputs(
       size_t instance,
       const std::vector<at::Tensor>& inputs,
       void* stream_handle = nullptr);

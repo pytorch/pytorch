@@ -365,8 +365,8 @@ class AOTInductorModelContainer {
         instance);
   }
 
-  // See AOTInductorModelContainerRunWithCudaGraphsOnInstance.
-  void run_with_cuda_graphs_on_instance(
+  // See AOTInductorModelContainerRunWithCudaGraphsOnInstanceBorrowedOutputs.
+  void run_with_cuda_graphs_on_instance_borrowed_outputs(
       size_t instance,
       AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
                                        // handles are stolen; the array itself

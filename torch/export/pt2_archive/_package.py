@@ -759,29 +759,37 @@ class AOTICompiledModel:
         For a model loaded with ``static_inputs=True``: runs model instance
         ``instance`` eagerly once on these inputs, then captures a CUDA graph
         on the input tensors themselves, for
-        ``run_with_cuda_graphs_on_instance``. The inputs are static: they must
-        stay allocated, and later calls of this graph must pass the same
-        tensors, refilled in place. Graphs are only captured here: capture one
-        per input layout (dtypes, sizes and strides) you serve, at load,
-        largest first, and run other layouts by calling the model.
-        ``AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS`` doesn't apply.
+        ``run_with_cuda_graphs_on_instance_borrowed_outputs``. The inputs are
+        static: they must stay allocated, and later calls of this graph must
+        pass the same tensors, refilled in place. Graphs are only captured
+        here: capture one per input layout (dtypes, sizes and strides) you
+        serve, at load, largest first, and run other layouts by calling the
+        model. ``AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS`` doesn't apply.
         """
         capture = self.loader.capture_cuda_graphs_on_instance
         self._run(lambda inputs: capture(instance, inputs), args, kwargs, False)
 
-    def run_with_cuda_graphs_on_instance(self, instance: int, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def run_with_cuda_graphs_on_instance_borrowed_outputs(
+        self, instance: int, *args: Any, **kwargs: Any
+    ) -> Any:
         """
         For a model loaded with ``static_inputs=True``: replays the CUDA graph
         that ``capture_cuda_graphs_on_instance`` captured on model instance
         ``instance`` for these inputs, reading and writing them in place, with
         no copies. Raises, naming the input, unless every input's address,
         dtype, sizes and strides match the capture of one of the instance's
-        graphs; it never runs eagerly or replays on stale inputs. The outputs
-        belong to the graph and stay valid only until the instance's next
-        call, which may overwrite them; work still reading them must be
-        ordered before that call. Each instance takes one caller at a time.
+        graphs; it never runs eagerly or replays on stale inputs. Each
+        instance takes one caller at a time.
+
+        The outputs are borrowed, not copied: they are tensors on the graph's
+        own output memory and don't own it. Clone an output to keep it.
+
+        - The instance's next call, with any input sizes, overwrites them.
+        - Work still reading them, e.g. on another stream, must be ordered
+          before that call.
+        - They are invalid once the model is unloaded.
         """
-        run = self.loader.run_with_cuda_graphs_on_instance
+        run = self.loader.run_with_cuda_graphs_on_instance_borrowed_outputs
         return self._run(lambda inputs: run(instance, inputs), args, kwargs)
 
     def _run(self, run_fn, args, kwargs, outputs=True):  # type: ignore[no-untyped-def]
@@ -1171,9 +1179,10 @@ def load_pt2(
 
         static_inputs (bool): Whether the model runs as CUDA graphs on static
             inputs, through ``capture_cuda_graphs_on_instance`` and
-            ``run_with_cuda_graphs_on_instance``; see those methods of the
-            returned model for the contract. Requires a CUDA model compiled
-            with ``aot_inductor.cudagraphs=True``.
+            ``run_with_cuda_graphs_on_instance_borrowed_outputs``, whose outputs
+            are the graph's own and are overwritten by the next call; see those
+            methods of the returned model for the contract. Requires a CUDA
+            model compiled with ``aot_inductor.cudagraphs=True``.
 
     Returns:
         A ``PT2ArchiveContents`` object which contains all the objects in the PT2.

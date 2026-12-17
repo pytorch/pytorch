@@ -1027,11 +1027,11 @@ void AOTIModelPackageLoader::capture_cuda_graphs_on_instance(
 }
 
 std::vector<at::Tensor> AOTIModelPackageLoader::
-    run_with_cuda_graphs_on_instance(
+    run_with_cuda_graphs_on_instance_borrowed_outputs(
         size_t instance,
         const std::vector<at::Tensor>& inputs,
         void* stream_handle) {
-  return runner_->run_with_cuda_graphs_on_instance(
+  return runner_->run_with_cuda_graphs_on_instance_borrowed_outputs(
       instance, inputs, stream_handle);
 }
 

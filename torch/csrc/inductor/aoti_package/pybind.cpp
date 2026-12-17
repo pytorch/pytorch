@@ -93,8 +93,9 @@ void initAOTIPackageBindings(PyObject* module) {
           py::arg("inputs"),
           py::arg("stream_handle") = nullptr)
       .def(
-          "run_with_cuda_graphs_on_instance",
-          &AOTIModelPackageLoaderPybind::run_with_cuda_graphs_on_instance,
+          "run_with_cuda_graphs_on_instance_borrowed_outputs",
+          &AOTIModelPackageLoaderPybind::
+              run_with_cuda_graphs_on_instance_borrowed_outputs,
           py::arg("instance"),
           py::arg("inputs"),
           py::arg("stream_handle") = nullptr)

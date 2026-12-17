@@ -39,7 +39,7 @@ AOTIRuntimeError AOTInductorModelContainerCaptureCudaGraphsOnInstance(
   return AOTI_RUNTIME_SUCCESS;
 })
 
-AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstance(
+AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstanceBorrowedOutputs(
     AOTInductorModelContainerHandle container_handle,
     size_t instance,
     AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles
@@ -58,7 +58,7 @@ AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstance(
   auto stream =
       reinterpret_cast<torch::aot_inductor::DeviceStreamType>(stream_handle);
   AOTINoGradGuard guard;
-  container->run_with_cuda_graphs_on_instance(
+  container->run_with_cuda_graphs_on_instance_borrowed_outputs(
       instance, input_handles, output_handles, stream, proxy_executor_handle);
   return AOTI_RUNTIME_SUCCESS;
 })

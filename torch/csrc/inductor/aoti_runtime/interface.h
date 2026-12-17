@@ -206,21 +206,26 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerRunWithLazyCudaGraphs(
 //   e.g. buffers they pad batches into, kept per model instance. The caller
 //   captures each input layout's graph on an instance, on its own input
 //   tensors, with AOTInductorModelContainerCaptureCudaGraphsOnInstance, then
-//   replays it with AOTInductorModelContainerRunWithCudaGraphsOnInstance,
-//   which reads and writes those tensors in place and returns the graph's own
+//   replays it with
+//   AOTInductorModelContainerRunWithCudaGraphsOnInstanceBorrowedOutputs,
+//   which reads and writes those tensors in place and returns borrowed
 //   outputs, with no copies. Graphs are only captured explicitly: capture
 //   every layout you serve at load, and run other layouts eagerly with
-//   AOTInductorModelContainerRun. The contract, checked on every call:
+//   AOTInductorModelContainerRun. The contract:
 //   - For each captured graph, every input's address, dtype, sizes and
 //     strides must match capture. A call whose inputs match no graph of the
 //     instance, or whose inputs moved, fails with an error naming the input;
 //     it never runs eagerly or replays on stale inputs. The inputs must stay
 //     allocated while the instance's graphs exist.
-//   - Outputs belong to the graph and stay valid only until the instance's
-//     next call: an instance's graphs share their outputs' memory, so a call
-//     of any layout may overwrite them. Capture the largest layout first, so
-//     the others reuse its memory. Work still reading the outputs must be
-//     ordered before the next call, e.g. by running on the same stream.
+//   - Outputs are borrowed: each returned tensor points at the graph's own
+//     output memory and doesn't own it. Clone an output to keep it.
+//     - The instance's next call, of any layout, overwrites them: an
+//       instance's graphs share their outputs' memory. Capture the largest
+//       layout first, so the others reuse its memory.
+//     - Work still reading them must be ordered before that call, e.g. by
+//       running on the same stream.
+//     - They dangle once the instance's graphs are destroyed, e.g. when the
+//       container is deleted.
 //   - Each instance takes one caller at a time; others wait for it.
 //   AOTInductorModelContainerRunWithLazyCudaGraphs fails in this mode.
 // Requirements otherwise as for AOTInductorModelContainerRunWithLazyCudaGraphs.
@@ -248,8 +253,12 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerCaptureCudaGraphsOnInstance(
     AOTIProxyExecutorHandle proxy_executor_handle);
 
 // Static-inputs mode: replays model instance `instance`'s CUDA graph for these
-// inputs; see AOTI_CUDA_GRAPH_IO_STATIC_INPUTS.
-AOTI_API AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstance(
+// inputs, in place, and writes borrowed outputs into `output_handles`: new
+// handles to the graph's own output memory, which the instance's next call
+// overwrites and which dangle once the container is deleted. See
+// AOTI_CUDA_GRAPH_IO_STATIC_INPUTS.
+AOTI_API AOTIRuntimeError
+AOTInductorModelContainerRunWithCudaGraphsOnInstanceBorrowedOutputs(
     AOTInductorModelContainerHandle container_handle,
     size_t instance,
     AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles

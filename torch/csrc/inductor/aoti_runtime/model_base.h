@@ -1832,7 +1832,7 @@ class AOTInductorModelBase {
   }
 
   // Static-inputs mode: replays the CUDA graph captured on the inputs; see
-  // AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  // AOTInductorModelContainerRunWithCudaGraphsOnInstanceBorrowedOutputs.
   void run_with_static_input_cuda_graphs(
       AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
                                        // handles are stolen; the array itself
