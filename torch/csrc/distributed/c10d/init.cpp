@@ -1,6 +1,5 @@
 #include <torch/csrc/python_headers.h>
 
-#include <c10/util/Logging.h>
 #include <c10/util/intrusive_ptr.h>
 #include <torch/csrc/distributed/c10d/FakeStore.hpp>
 #include <torch/csrc/distributed/c10d/FileStore.hpp>
@@ -76,7 +75,6 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/object_ptr.h>
 #include <torch/csrc/utils/pybind.h>
-#include <torch/csrc/utils/pythoncapi_compat.h>
 
 #include <torch/custom_class.h>
 
@@ -274,23 +272,6 @@ using intrusive_ptr_no_gil_destructor_class_ =
 template <typename T, typename Trampoline>
 using intrusive_ptr_no_gil_destructor_trampoline_class_ =
     py::class_<T, IntrusivePtrNoGilDestructor<T>, Trampoline>;
-
-void releaseNcclEpProcessGroup(
-    const c10::intrusive_ptr<::c10d::ProcessGroup>& group,
-    bool abort) {
-  // The optional extension owns EP resources that borrow this communicator.
-  PyObject* ep = nullptr;
-  const int found =
-      PyDict_GetItemStringRef(PyImport_GetModuleDict(), "torch._nccl_ep", &ep);
-  THPObjectPtr extension(ep);
-  if (found < 0) {
-    throw py::error_already_set();
-  }
-  if (found &&
-      py::hasattr(py::handle(extension.get()), "_release_process_group")) {
-    py::handle(extension.get()).attr("_release_process_group")(group, abort);
-  }
-}
 
 // pybind11 init factory that releases the GIL during construction and routes
 // Python subclasses through the Trampoline so overridden methods dispatch back
@@ -2743,37 +2724,13 @@ Arguments:
               py::call_guard<py::gil_scoped_release>())
           .def(
               "abort",
-              [](const c10::intrusive_ptr<::c10d::ProcessGroup>& group) {
-                releaseNcclEpProcessGroup(group, true);
-                py::gil_scoped_release no_gil;
-                group->abort();
-              },
+              &::c10d::ProcessGroup::abort,
+              py::call_guard<py::gil_scoped_release>(),
               "abort all operations and connections if supported by the backend")
           .def(
               "shutdown",
-              [](const c10::intrusive_ptr<::c10d::ProcessGroup>& group) {
-                try {
-                  releaseNcclEpProcessGroup(group, false);
-                } catch (...) {
-                  // A failed EP drain may leave peers unable to finalize.
-                  // Abandon EP resources before aborting the communicator.
-                  try {
-                    releaseNcclEpProcessGroup(group, true);
-                  } catch (...) {
-                    LOG(WARNING) << "Failed to abandon NCCL EP resources";
-                  }
-                  try {
-                    py::gil_scoped_release no_gil;
-                    group->abort();
-                  } catch (...) {
-                    LOG(WARNING)
-                        << "Failed to abort process group after NCCL EP cleanup failed";
-                  }
-                  throw;
-                }
-                py::gil_scoped_release no_gil;
-                group->shutdown();
-              },
+              &::c10d::ProcessGroup::shutdown,
+              py::call_guard<py::gil_scoped_release>(),
               "shutdown the process group")
           .def("_id", &::c10d::ProcessGroup::getID)
           .def(

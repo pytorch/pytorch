@@ -11,6 +11,8 @@
 #include <nccl_ep.h>
 
 #include <atomic>
+#include <functional>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -23,6 +25,15 @@ static_assert(
     static_cast<int>(NcclEpHtFlow::Auto) == NCCL_EP_HT_FLOW_AUTO &&
     static_cast<int>(NcclEpHtFlow::PushPull) == NCCL_EP_HT_FLOW_PUSH_PULL &&
     static_cast<int>(NcclEpHtFlow::PullPush) == NCCL_EP_HT_FLOW_PULL_PUSH);
+
+static std::atomic<int64_t> next_abort_hook_id{0x4e434550 /* 'NCEP' */};
+static std::atomic<bool> has_pre_destroy_hook{false};
+static std::mutex pre_destroy_hook_mutex;
+static std::function<void()> pre_destroy_hook;
+
+struct NcclEpCommBorrowForTestingState {
+    c10d::symmetric_memory::NCCLDevCommManager::CommBorrowGuard guard;
+};
 
 struct NcclEpHandleState {
     ncclEpHandle_t native_handle = nullptr;
@@ -44,6 +55,8 @@ struct NcclEpCommState {
     std::mutex mutex;
     const c10::DeviceIndex device;
     const c10::weak_intrusive_ptr<::c10d::ProcessGroup> owner;
+    std::string group_name;
+    ncclComm_t native_comm = nullptr;
     std::shared_ptr<std::atomic<ProcessGroupStatus>> pg_status;
     ncclEpGroup_t native_group = nullptr;
     bool closing = false;
@@ -59,6 +72,7 @@ struct NcclEpProcessGroupState {
     std::mutex mutex;
     std::shared_ptr<std::atomic<ProcessGroupStatus>> status =
         std::make_shared<std::atomic<ProcessGroupStatus>>(ProcessGroupStatus::Open);
+    std::optional<int64_t> abort_hook_id;
     std::vector<std::shared_ptr<NcclEpCommState>> groups;
 };
 
@@ -71,14 +85,45 @@ static auto& pg_states() {
     return *states;
 }
 
+static auto& retired_pg_states() {
+    // Keep abandoned PG states (whose ProcessGroup already died) pinned until
+    // process exit without leaving their raw ProcessGroup* key in pg_states(),
+    // preventing ABA collisions when a new ProcessGroup reuses the address.
+    static auto* retired =
+        new std::vector<std::shared_ptr<NcclEpProcessGroupState>>;
+    return *retired;
+}
+
+static void prune_expired_pg_states_locked(
+    std::unordered_map<
+        const ::c10d::ProcessGroup*,
+        std::shared_ptr<NcclEpProcessGroupState>>& states) {
+    auto& retired = retired_pg_states();
+    std::erase_if(states, [&retired](auto& entry) {
+        if (!entry.second->owner.expired()) {
+            return false;
+        }
+        if (!entry.second->groups.empty()) {
+            retired.push_back(std::move(entry.second));
+        }
+        return true;
+    });
+}
+
 class NcclEpOperation {
  public:
     explicit NcclEpOperation(const c10::intrusive_ptr<NcclEpGroup>& group)
         : lock_(group->comm_state->mutex), guard_(group->comm_state->device) {
+        auto& state = *group->comm_state;
         TORCH_CHECK_VALUE(
-            group->comm_state->native_group && !group->comm_state->closing &&
-                group->comm_state->pg_status->load() == ProcessGroupStatus::Open,
+            state.native_group && !state.closing &&
+                state.pg_status->load(std::memory_order_acquire) == ProcessGroupStatus::Open,
             "NCCL EP group is closed");
+        auto borrow = c10d::symmetric_memory::NCCLDevCommManager::get(
+                          c10::Device(at::kCUDA, state.device))
+                          .try_borrow_comm(state.group_name, state.native_comm);
+        TORCH_CHECK_VALUE(borrow.has_value(), "NCCL EP group is closed");
+        comm_borrow_ = std::move(*borrow);
     }
 
     void check_device(const at::Tensor& tensor) const {
@@ -91,6 +136,7 @@ class NcclEpOperation {
  private:
     std::unique_lock<std::mutex> lock_;
     c10::cuda::CUDAGuard guard_;
+    c10d::symmetric_memory::NCCLDevCommManager::CommBorrowGuard comm_borrow_;
 };
 
 // Wraps an at::Tensor as ncclEpTensor_t. Holding the at::Tensor by value bumps
@@ -181,15 +227,10 @@ static ncclEpLayout_t to_nccl_layout(NcclEpLayout layout) {
         false, "nccl_ep: layout must be set; got ", static_cast<int64_t>(layout));
 }
 
-static ncclComm_t get_nccl_comm(
-    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg) {
-    auto device = c10::Device(at::kCUDA, at::cuda::current_device());
-    return c10d::symmetric_memory::NCCLDevCommManager::get(device).get_comm(
-        pg->getGroupName());
-}
-
 static void destroy_handle(NcclEpHandleState& handle) {
-    NCCL_EP_CHECK(ncclEpHandleDestroy(std::exchange(handle.native_handle, nullptr)));
+    if (auto native_handle = std::exchange(handle.native_handle, nullptr)) {
+        NCCL_EP_CHECK(ncclEpHandleDestroy(native_handle));
+    }
     handle.topk_idx.reset();
     handle.recv_total_counter.reset();
     handle.recv_expert_counter.reset();
@@ -219,7 +260,7 @@ static void close_group(NcclEpCommState& state, bool drain_peers = false) {
     c10::intrusive_ptr<::c10d::ProcessGroup> pg;
     std::unique_lock<std::mutex> lock(state.mutex);
     if (!state.native_group || state.closing ||
-        state.pg_status->load() == ProcessGroupStatus::Aborted) {
+        state.pg_status->load(std::memory_order_acquire) == ProcessGroupStatus::Aborted) {
         return;
     }
     c10::cuda::CUDAGuard guard(state.device);
@@ -239,9 +280,30 @@ static void close_group(NcclEpCommState& state, bool drain_peers = false) {
         }
         lock.lock();
         state.closing = false;
-        if (state.pg_status->load() == ProcessGroupStatus::Aborted) {
+        if (!state.native_group ||
+            state.pg_status->load(std::memory_order_acquire) == ProcessGroupStatus::Aborted) {
             return;
         }
+    }
+    if (C10_UNLIKELY(has_pre_destroy_hook.load(std::memory_order_acquire))) {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> hook_lock(pre_destroy_hook_mutex);
+            hook = pre_destroy_hook;
+        }
+        if (hook) {
+            hook();
+        }
+    }
+    auto comm_borrow = c10d::symmetric_memory::NCCLDevCommManager::get(
+                           c10::Device(at::kCUDA, state.device))
+                           .try_borrow_comm(state.group_name, state.native_comm);
+    if (!comm_borrow) {
+        // The underlying communicator was already retired/aborted. Skip native
+        // destroy calls to avoid use-after-free while keeping handle tensors
+        // alive until process exit.
+        state.native_group = nullptr;
+        return;
     }
     auto native_group = std::exchange(state.native_group, nullptr);
     const auto handles = std::exchange(state.handles, {});
@@ -271,9 +333,7 @@ static std::shared_ptr<NcclEpProcessGroupState> get_pg_state(
     const c10::intrusive_ptr<::c10d::ProcessGroup>& pg) {
     std::lock_guard<std::mutex> lock(pg_states_mutex);
     auto& states = pg_states();
-    std::erase_if(states, [](const auto& entry) {
-        return entry.second->owner.expired() && entry.second->groups.empty();
-    });
+    prune_expired_pg_states_locked(states);
     auto it = states.find(pg.get());
     if (it != states.end()) {
         return it->second;
@@ -303,7 +363,11 @@ static void close_reclaimable_groups(
     auto output = at::empty({static_cast<int64_t>(groups.size()) * pg->getSize()}, input.options());
     ::c10d::AllgatherOptions opts;
     opts.asyncOp = false;
-    if (auto work = pg->all_gather_single(output, input, opts)) {
+    // Keep internal EP votes out of ProcessGroup collective hooks.
+    auto work = pg->hasBackendForDeviceType(at::kCUDA)
+        ? pg->getBackend(at::kCUDA)->all_gather_single(output, input, opts)
+        : pg->all_gather_single(output, input, opts);
+    if (work) {
         work->wait();
     }
     auto votes = output.cpu();
@@ -351,8 +415,16 @@ void nccl_ep_release_process_group(
     std::shared_ptr<NcclEpProcessGroupState> state;
     {
         std::lock_guard<std::mutex> lock(pg_states_mutex);
-        auto it = pg_states().find(pg.get());
-        if (it == pg_states().end()) {
+        auto& states = pg_states();
+        auto it = states.find(pg.get());
+        if (it == states.end()) {
+            return;
+        }
+        if (it->second->owner.expired()) {
+            if (!it->second->groups.empty()) {
+                retired_pg_states().push_back(std::move(it->second));
+            }
+            states.erase(it);
             return;
         }
         state = it->second;
@@ -360,13 +432,13 @@ void nccl_ep_release_process_group(
     if (abort) {
         // No safe local native destroy API exists after a failed peer. Leave
         // the resources for process exit and never wait for a cleanup lock.
-        state->status->store(ProcessGroupStatus::Aborted);
+        state->status->store(ProcessGroupStatus::Aborted, std::memory_order_release);
         return;
     }
     auto open = ProcessGroupStatus::Open;
     state->status->compare_exchange_strong(open, ProcessGroupStatus::Closing);
     std::lock_guard<std::mutex> lock(state->mutex);
-    if (state->status->load() != ProcessGroupStatus::Closing) {
+    if (state->status->load(std::memory_order_acquire) != ProcessGroupStatus::Closing) {
         return;
     }
     std::optional<c10::DeviceIndex> drained_device;
@@ -386,6 +458,13 @@ void nccl_ep_release_process_group(
     }
     auto closing = ProcessGroupStatus::Closing;
     if (state->status->compare_exchange_strong(closing, ProcessGroupStatus::Closed)) {
+        if (state->abort_hook_id.has_value() && pg->hasBackendForDeviceType(at::kCUDA)) {
+            auto cuda_backend = pg->getBackend(at::kCUDA);
+            if (cuda_backend && cuda_backend->supportsAbortHooks()) {
+                cuda_backend->unregisterAbortHook(*state->abort_hook_id);
+            }
+            state->abort_hook_id.reset();
+        }
         state->groups.clear();
     }
 }
@@ -397,17 +476,45 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     int64_t max_recv_tokens_per_rank,
     int64_t max_token_bytes, NcclEpHtFlow ht_flow) {
     const int64_t world_size = pg->getSize();
+    constexpr int64_t kMaxUint = std::numeric_limits<unsigned int>::max();
     TORCH_CHECK_VALUE(
-        world_size > 0 && num_experts > 0 && num_experts % world_size == 0,
+        world_size > 0 && num_experts > 0 && num_experts <= kMaxUint &&
+            num_experts % world_size == 0,
         "nccl_ep: num_experts (",
         num_experts,
-        ") must be positive and divisible by world size (",
+        ") must be in (0, ",
+        kMaxUint,
+        "] and divisible by world size (",
         world_size,
         ")");
+    TORCH_CHECK_VALUE(
+        max_dispatch_tokens_per_rank > 0 &&
+            max_dispatch_tokens_per_rank <= kMaxUint,
+        "nccl_ep: max_dispatch_tokens_per_rank (",
+        max_dispatch_tokens_per_rank,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
+    TORCH_CHECK_VALUE(
+        max_recv_tokens_per_rank > 0 && max_recv_tokens_per_rank <= kMaxUint,
+        "nccl_ep: max_recv_tokens_per_rank (",
+        max_recv_tokens_per_rank,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
+    TORCH_CHECK_VALUE(
+        max_token_bytes > 0 && max_token_bytes <= kMaxUint,
+        "nccl_ep: max_token_bytes (",
+        max_token_bytes,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
     const auto device_index = at::cuda::current_device();
     auto pg_state = get_pg_state(pg);
     std::lock_guard<std::mutex> lock(pg_state->mutex);
-    TORCH_CHECK_VALUE(pg_state->status->load() == ProcessGroupStatus::Open, "NCCL EP process group is closed");
+    TORCH_CHECK_VALUE(
+        pg_state->status->load(std::memory_order_acquire) == ProcessGroupStatus::Open,
+        "NCCL EP process group is closed");
     if (pg_state->groups.empty() && pg->hasBackendForDeviceType(at::kCUDA)) {
         const auto backend = pg->getBackend(at::kCUDA)->getBackendName();
         if (backend == "nccl" || backend == "nccl2" || backend == "nccl-lazy") {
@@ -417,13 +524,43 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
         }
     }
     close_reclaimable_groups(pg, device_index, pg_state->groups);
-    ncclComm_t comm = get_nccl_comm(pg);
+    TORCH_CHECK_VALUE(
+        pg_state->status->load(std::memory_order_acquire) == ProcessGroupStatus::Open,
+        "NCCL EP process group is closed");
+    const auto group_name = pg->getGroupName();
+    auto comm_borrow = c10d::symmetric_memory::NCCLDevCommManager::get(
+                           c10::Device(at::kCUDA, device_index))
+                           .try_borrow_comm(group_name);
+    TORCH_CHECK(
+        comm_borrow.has_value(),
+        "NCCL host communicator for group ",
+        group_name,
+        " not found. Have you rendezvoused any tensor with this group?");
+    ncclComm_t comm = comm_borrow->comm();
     const auto num_local_experts = num_experts / world_size;
     const auto experts_per_lsa_team = ncclTeamLsa(comm).nRanks * num_local_experts;
     TORCH_CHECK_VALUE(
         experts_per_lsa_team % 4 == 0,
         "NCCL EP requires a multiple of four experts per local NCCL team, got ",
         experts_per_lsa_team);
+
+    if (!pg_state->abort_hook_id.has_value() && pg->hasBackendForDeviceType(at::kCUDA)) {
+        auto cuda_backend = pg->getBackend(at::kCUDA);
+        if (cuda_backend && cuda_backend->supportsAbortHooks()) {
+            const int64_t hook_id =
+                next_abort_hook_id.fetch_add(1, std::memory_order_relaxed);
+            std::weak_ptr<std::atomic<ProcessGroupStatus>> weak_status = pg_state->status;
+            cuda_backend->registerAbortHook(hook_id, [weak_status]() {
+                if (auto status = weak_status.lock()) {
+                    status->store(ProcessGroupStatus::Aborted, std::memory_order_release);
+                }
+            });
+            pg_state->abort_hook_id = hook_id;
+        }
+    }
+    TORCH_CHECK_VALUE(
+        pg_state->status->load(std::memory_order_acquire) == ProcessGroupStatus::Open,
+        "NCCL EP process group is closed");
 
     pg_state->groups.reserve(pg_state->groups.size() + 1);
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
@@ -439,14 +576,16 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     config.num_channels = NCCL_EP_AUTO;
     config.ht_flow = static_cast<ncclEpHtFlow_t>(ht_flow);
     auto result = c10::make_intrusive<NcclEpGroup>(device_index, pg);
-    result->group_name = pg->getGroupName();
+    result->group_name = group_name;
     result->num_local_experts = num_local_experts;
     result->max_dispatch_tokens_per_rank = max_dispatch_tokens_per_rank;
     result->max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     result->max_token_bytes = max_token_bytes;
+    result->comm_state->group_name = group_name;
+    result->comm_state->native_comm = comm;
     result->comm_state->pg_status = pg_state->status;
-    pg_state->groups.push_back(result->comm_state);
     NCCL_EP_CHECK(ncclEpCreateGroup(&result->comm_state->native_group, comm, &config));
+    pg_state->groups.push_back(result->comm_state);
     return result;
 }
 
@@ -476,13 +615,17 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     operation.check_device(topk_idx);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto& state = *group->comm_state;
-    std::erase_if(state.handles, [](const auto& handle) {
-        if (!handle->retired.load()) {
+    std::vector<std::shared_ptr<NcclEpHandleState>> retired_handles;
+    std::erase_if(state.handles, [&retired_handles](const auto& entry) {
+        if (!entry->retired.load()) {
             return false;
         }
-        destroy_handle(*handle);
+        retired_handles.push_back(entry);
         return true;
     });
+    for (const auto& retired : retired_handles) {
+        destroy_handle(*retired);
+    }
     state.handles.reserve(state.handles.size() + 1);
 
     auto recv_total_counter = at::empty(
@@ -539,7 +682,6 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     resources->topk_idx = std::move(topk.t);
     resources->recv_total_counter = std::move(recv_total_counter);
     resources->recv_expert_counter = std::move(expert_counter);
-    state.handles.push_back(resources);
     NCCL_EP_CHECK(ncclEpCreateHandle(
         &resources->native_handle, state.native_group,
         to_nccl_layout(layout),
@@ -547,6 +689,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         &layout_info,
         &handle_config,
         stream));
+    state.handles.push_back(resources);
     return handle;
 }
 
@@ -834,11 +977,41 @@ void nccl_ep_combine_backward(
         handle, grad_tokens, out_tokens, grad_topk_weights, out_topk_weights, true);
 }
 
+void nccl_ep_set_pre_destroy_hook_for_testing(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(pre_destroy_hook_mutex);
+    pre_destroy_hook = std::move(hook);
+    has_pre_destroy_hook.store(
+        static_cast<bool>(pre_destroy_hook), std::memory_order_release);
+}
+
+NcclEpCommBorrowForTesting::~NcclEpCommBorrowForTesting() = default;
+
+void NcclEpCommBorrowForTesting::release() {
+    if (state) {
+        state->guard.release();
+    }
+}
+
+std::shared_ptr<NcclEpCommBorrowForTesting> nccl_ep_borrow_comm_for_testing(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg) {
+    auto device = c10::Device(at::kCUDA, at::cuda::current_device());
+    auto guard = c10d::symmetric_memory::NCCLDevCommManager::get(device)
+                     .try_borrow_comm(pg->getGroupName());
+    if (!guard.has_value()) {
+        return nullptr;
+    }
+    auto state = std::make_shared<NcclEpCommBorrowForTestingState>();
+    state->guard = std::move(*guard);
+    return std::make_shared<NcclEpCommBorrowForTesting>(std::move(state));
+}
+
 } // namespace c10d::nccl_ep
 
 #else // USE_NCCL_EP
 
 namespace c10d::nccl_ep {
+
+struct NcclEpCommBorrowForTestingState {};
 
 NcclEpGroup::NcclEpGroup(
     c10::DeviceIndex, const c10::intrusive_ptr<::c10d::ProcessGroup>&) {}
@@ -913,6 +1086,21 @@ void nccl_ep_combine_backward(
     const at::Tensor&,
     at::Tensor&,
     at::Tensor&) {
+    not_supported();
+}
+
+NcclEpCommBorrowForTesting::~NcclEpCommBorrowForTesting() = default;
+
+void NcclEpCommBorrowForTesting::release() {
+    not_supported();
+}
+
+void nccl_ep_set_pre_destroy_hook_for_testing(std::function<void()>) {
+    not_supported();
+}
+
+std::shared_ptr<NcclEpCommBorrowForTesting> nccl_ep_borrow_comm_for_testing(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>&) {
     not_supported();
 }
 
