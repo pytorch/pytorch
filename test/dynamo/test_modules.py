@@ -2554,7 +2554,7 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("len(layer.forward.args) == 1", failures[0])
         self.assertIn(
-            "(HINT: This module's forward was replaced with a functools.partial, and Dynamo guards how many positional arguments the partial binds because that count decides how the module's arguments reach the wrapped function. Binding a different number of positional arguments recompiles.)",
+            "(HINT: This module's forward was replaced with a functools.partial that binds 1 positional argument at layer.forward.args, and Dynamo guards how many positional arguments the partial binds because that count decides how the module's arguments reach the wrapped function. Binding a different number of positional arguments recompiles.)",
             failures[0],
         )
 

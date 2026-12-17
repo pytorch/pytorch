@@ -230,10 +230,13 @@ def guard_to_detect_forward_partial_monkeypatching(
         install_guard(func_source.make_guard(GuardBuilder.CLOSURE_MATCH))
 
     args_source = AttrSource(partial_source, "args")
+    num_args = len(partial_obj.args)
     install_guard(
         args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
         recompile_hint=(
-            "This module's forward was replaced with a functools.partial, and "
+            "This module's forward was replaced with a functools.partial that "
+            f"binds {num_args} positional argument{'' if num_args == 1 else 's'} "
+            f"at {args_source.name}, and "
             "Dynamo guards how many positional arguments the partial binds "
             "because that count decides how the module's arguments reach the "
             "wrapped function. Binding a different number of positional "
