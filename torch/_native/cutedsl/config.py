@@ -55,8 +55,7 @@ def pointwise_aot_arch_check() -> str:
     )
     return f"""if (!({allowed})) {{
   if (!({testing})) return false;
-  static const bool enabled = c10::utils::check_env("TORCH_NATIVE_POINTWISE_TESTING").value_or(false);
-  if (!enabled) return false;
+  if (!c10::utils::check_env("TORCH_NATIVE_POINTWISE_TESTING").value_or(false)) return false;
 }}
 """
 
