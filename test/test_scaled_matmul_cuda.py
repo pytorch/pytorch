@@ -5082,29 +5082,38 @@ print("tunableop_keys_ok")
                     kernels = [evt for evt in trace if evt.get("cat") == "kernel" and evt.get("args", {}).get("External id") == ext_id]
                     self.assertTrue(kernels, f"no kernel recorded for _scaled_mm External id {ext_id}")
                     gemms.append(max(kernels, key=lambda evt: float(evt.get("dur", 0.0))))
-                # The ROCm carveout sets SM_COUNT_TARGET which may change the number
-                # of workgroups launched. The assertions check that the kernels are
-                # launched on the same stream and the initial grid matches the grid
-                # after clearing the carveout.
                 durations = [float(evt.get("dur", 0.0)) for evt in gemms]
                 info = f"cu_count={cu_count} durations(us) no_carveout={durations[0]} carveout_0={durations[1]} carveout={durations[2]} no_carveout_again={durations[3]}"
                 tids = [int(evt.get("tid", 0)) for evt in gemms]
-                self.assertEqual(len(set(tids)), 1, info)
-                for evt in gemms:
-                    self.assertIn("grid", evt.get("args", {}))
-                grids = [math.prod(evt["args"]["grid"]) for evt in gemms]
-                no_carveout, carveout_0, carveout_set, no_carveout_again = grids
-                self.assertEqual(no_carveout, no_carveout_again, info)
-                # The target does not guarantee that fewer workgroups will be launched.
-                # On gfx950, this test size should launch fewer workgroups when carveout is set.
-                if torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
-                    if carveout_set >= no_carveout:
-                        warnings.warn(
-                            f"gfx950 carveout grid was not smaller: carveout_set={carveout_set} "
-                            f"no_carveout={no_carveout}. {info}",
-                            UserWarning,
-                            stacklevel=1,
-                        )
+                if _get_torch_rocm_version() >= (10, 0):
+                    # On ROCm 10.0+, the carveout sets SM_COUNT_TARGET which may change the
+                    # number of workgroups launched. Check that all kernels run on the same
+                    # stream and the initial grid matches the grid after clearing the carveout.
+                    self.assertEqual(len(set(tids)), 1, info)
+                    for evt in gemms:
+                        self.assertIn("grid", evt.get("args", {}))
+                    grids = [math.prod(evt["args"]["grid"]) for evt in gemms]
+                    no_carveout, carveout_0, carveout_set, no_carveout_again = grids
+                    self.assertEqual(no_carveout, no_carveout_again, info)
+                    # The target does not guarantee that fewer workgroups will be launched.
+                    # On gfx950, this test size should launch fewer workgroups when carveout is set.
+                    if torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
+                        if carveout_set >= no_carveout:
+                            warnings.warn(
+                                f"gfx950 carveout grid was not smaller: carveout_set={carveout_set} "
+                                f"no_carveout={no_carveout}. {info}",
+                                UserWarning,
+                                stacklevel=1,
+                            )
+                else:
+                    # On ROCm < 10.0, the carveout uses a CU-masked stream. Check that the
+                    # carved call ran on a different stream and the others returned to the
+                    # original one.
+                    no_carveout, carveout_0, carveout, no_carveout_again = tids
+                    self.assertTrue(no_carveout == no_carveout_again, info)
+                    self.assertTrue(no_carveout == carveout_0, info)
+                    self.assertTrue(no_carveout != carveout, info)
+                    self.assertTrue(carveout_0 != carveout, info)
             else:
                 with open(f.name) as file:
                     no_carveout, carveout_0, carveout_set, no_carveout_again = [
