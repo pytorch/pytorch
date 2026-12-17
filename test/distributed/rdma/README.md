@@ -24,6 +24,7 @@ PyTorch API.
 | `../test_rdma_hier_all_reduce.py` | The tests on one host. |
 | `hier_all_reduce_multinode.py` | The check on more than one host. |
 | `bench_hier_all_reduce.py` | The benchmark. |
+| `reduce_scatter_multi.md` | A reduce-scatter of a list of tensors as one collective, on the same two parts. |
 
 ## Use
 
