@@ -3932,6 +3932,9 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(line)
 
     def generate_scatter_fallback(self, node: ir.ScatterFallback):
+        node.codegen_comment(
+            self, self.scatter_fallback_kernel_name(node.get_kernel_name())
+        )
         self.writeline(ScatterFallbackLine(self, node))
 
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
@@ -3998,6 +4001,7 @@ class PythonWrapperCodegen(CodeGen):
             else:
                 indices.append(None)
 
+        node.codegen_comment(self)
         self.writeline(IndexPutFallbackLine(self, node, indices))
 
     def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):

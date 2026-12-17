@@ -1200,6 +1200,56 @@ class TestProvenanceTracingStackTraces(TestCase):
         (clone,) = [e for e in prof.events() if e.name == "aten::clone"]
         self.assertLessEqual(records[-1].time_range.end, clone.time_range.start)
 
+    @config.patch(
+        {
+            "trace.provenance_tracking_level": 1,
+            "trace.provenance_profiler_markers": True,
+            "profiler_mark_wrapper_call": True,
+            "force_disable_caches": True,
+        }
+    )
+    def test_provenance_profiler_markers_aoti_scatter_and_index_put_fallbacks(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, index, mask, values):
+                # amax and a boolean index force ScatterFallback and IndexPutFallback.
+                y = x.sin().scatter_reduce(0, index, x, reduce="amax")
+                return torch.ops.aten.index_put(y, [mask], values).cos()
+
+        model = Model()
+        inputs = (
+            torch.randn(4, 8),
+            torch.randint(0, 4, (4, 8)),
+            torch.tensor([True, False, True, False]),
+            torch.randn(8),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner, kernel_info, _ = self._aoti_compile_and_load(
+                model, inputs, temp_dir
+            )
+            self.assertEqual(runner(*inputs), model(*inputs))
+            with torch.profiler.profile(activities=[ProfilerActivity.CPU]) as prof:
+                runner(*inputs)
+        records = self._call_site_records(prof)
+        keys = [e.name.removeprefix("inductor_provenance:") for e in records]
+        self.assertEqual(set(keys), set(kernel_info))
+        # Each fallback gets its own call site between the two fused kernels.
+        kernels = [k.rpartition(":")[0] for k in keys]
+        self.assertEqual(
+            kernels[1:3],
+            ["aoti_torch_cpu_scatter_reduce_two_out", "aoti_torch_index_put_out"],
+        )
+        self.assertTrue(kernels[0].startswith("cpp_"), kernels)
+        self.assertTrue(kernels[3].startswith("cpp_"), kernels)
+        # The dispatched index_put_ nests in its own record, not the scatter's.
+        index_put = next(e for e in prof.events() if e.name == "aten::index_put_")
+        (enclosing,) = [
+            r
+            for r in records
+            if r.time_range.start <= index_put.time_range.start
+            and index_put.time_range.end <= r.time_range.end
+        ]
+        self.assertEqual(enclosing.name, f"inductor_provenance:{keys[2]}")
+
     @torch._inductor.config.patch("trace.provenance_tracking_level", 0)
     def test_no_kernel_information_without_provenance_tracking(self):
         """Test that kernel_information.json is not generated without provenance tracking."""
