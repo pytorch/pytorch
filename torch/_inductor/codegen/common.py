@@ -2482,6 +2482,15 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
 
         else:
             var.bounds = var.bounds.tighten(bounds)
+            if index_dtype_derived and not var.index_dtype_derived:
+                # This code was first generated for a value that does not follow the
+                # index dtype, so its earlier uses were not checked against
+                # _INDEX_DTYPE_AGNOSTIC_OPS.
+                V.kernel.mark_body_not_reusable_for_int64(
+                    "a value that follows the index dtype has the same code as one "
+                    "that does not"
+                )
+                var.index_dtype_derived = True
             var.use_count += 1
 
         return var
