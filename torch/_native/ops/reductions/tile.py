@@ -514,12 +514,12 @@ def _equal_count_push(tree, val, load: int, combine_equal_fn) -> None:
 
 
 def _equal_count_reduce(vals, combine_equal_fn):
-    # Needs a power-of-two count of one-value states; others raise.
+    n = len(vals)
+    if n == 0 or n & (n - 1):
+        raise ValueError(f"need a power-of-two count of states, got {n}")
     tree: list = []
     for i, val in enumerate(vals):
         _equal_count_push(tree, val, i, combine_equal_fn)
-    if len(tree) != 1:
-        raise ValueError(f"need a power-of-two count of states, got {len(vals)}")
     return tree[0]
 
 
