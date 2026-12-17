@@ -518,7 +518,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         lo = torch.full_like(x, -1.0)
         hi = torch.full_like(x, 1.0)
 
-        g = torch.randn_like(x)
+        # Deterministic: ranks must agree on g, a random g differs per rank.
+        g = torch.linspace(-1.5, 2.0, x.numel(), device=self.device_type).reshape_as(x)
         op = torch.ops.aten._clamp_tensor_backward
         ref = x.clone().requires_grad_()
         torch.clamp(ref, lo, hi).sum().backward()

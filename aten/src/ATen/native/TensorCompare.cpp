@@ -77,6 +77,14 @@
 #include <utility>
 #endif
 
+namespace {
+// The dtypes the CPU and CUDA kernels dispatch on.
+bool clamp_tensor_backward_dtype_ok(c10::ScalarType t) {
+  return t == c10::kFloat || t == c10::kDouble || t == c10::kHalf ||
+      t == c10::kBFloat16;
+}
+} // namespace
+
 namespace at::meta {
 
 static inline void check_for_unsupported_isin_dtype(const ScalarType type) {
@@ -184,8 +192,9 @@ TORCH_META_FUNC(_clamp_tensor_backward)
             .cast_common_dtype_to_outputs(true)
             .enforce_safe_casting_to_output(true));
   TORCH_CHECK(
-      isFloatingType(common_dtype()),
-      "_clamp_tensor_backward: expected a floating point common dtype, but got ",
+      clamp_tensor_backward_dtype_ok(common_dtype()),
+      "_clamp_tensor_backward: expected a floating point common dtype ",
+      "(float, double, half or bfloat16), but got ",
       common_dtype());
 }
 
@@ -1014,8 +1023,9 @@ Tensor& _clamp_tensor_backward_out_default(
     Tensor& grad_input) {
   const auto dtype = at::native::result_type({grad_output, self, min, max});
   TORCH_CHECK(
-      isFloatingType(dtype),
-      "_clamp_tensor_backward: expected a floating point common dtype, but got ",
+      clamp_tensor_backward_dtype_ok(dtype),
+      "_clamp_tensor_backward: expected a floating point common dtype ",
+      "(float, double, half or bfloat16), but got ",
       dtype);
   TORCH_CHECK(
       canCast(dtype, grad_input.scalar_type()),
@@ -1046,17 +1056,26 @@ Tensor& _clamp_tensor_backward_out_default(
   return grad_input.masked_fill_(inactive, 0);
 }
 
+// Functional kernel for XLA, Lazy and Sparse: no mutating ops, see Note
+// [CompositeExplicitAutogradNonFunctional Key]
 Tensor _clamp_tensor_backward_default(
     const Tensor& grad_output,
     const Tensor& self,
     const Tensor& min,
     const Tensor& max) {
-  auto grad_input = at::empty(
-      {0},
-      grad_output.options().dtype(
-          at::native::result_type({grad_output, self, min, max})));
-  return _clamp_tensor_backward_out_default(
-      grad_output, self, min, max, grad_input);
+  const auto dtype = at::native::result_type({grad_output, self, min, max});
+  TORCH_CHECK(
+      clamp_tensor_backward_dtype_ok(dtype),
+      "_clamp_tensor_backward: expected a floating point common dtype ",
+      "(float, double, half or bfloat16), but got ",
+      dtype);
+  const auto g = grad_output.to(dtype);
+  const auto s = self.to(dtype);
+  const auto lo = min.to(dtype);
+  const auto hi = max.to(dtype);
+  const auto tie = ((s == lo).logical_or(s == hi)).logical_and(lo < hi);
+  const auto inactive = (s < lo).logical_or(s > hi);
+  return at::where(tie, g / 2, g).masked_fill(inactive, 0);
 }
 
 TORCH_IMPL_FUNC(clamp_max_out)

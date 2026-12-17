@@ -234,8 +234,8 @@ def _clamp_tensor_backward(
         type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     )
     torch._check(
-        dtype.is_floating_point,
-        lambda: f"_clamp_tensor_backward: expected a floating point common dtype, but got {dtype}",
+        dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16),
+        lambda: f"_clamp_tensor_backward: expected a floating point common dtype (float, double, half or bfloat16), but got {dtype}",
     )
     grad_output, self, min, max = (t.to(dtype) for t in (grad_output, self, min, max))
     tie = ((self == min) | (self == max)) & (min < max)

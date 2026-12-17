@@ -2919,6 +2919,12 @@ class TestBinaryUfuncsDevice(TestCase):
             out = torch.empty(0, device=device, dtype=expected.dtype)
             op.grad_input(*args, grad_input=out)
             self.assertEqual(out, expected, atol=0, rtol=0)
+        # out wider than the common dtype: computed in dtype, cast into out
+        if dtype != torch.float64:
+            out = torch.empty(0, device=device, dtype=torch.float64)
+            op.grad_input(g, x, lo, hi, grad_input=out)
+            expected = decomp(g, x, lo, hi).double()
+            self.assertEqual(out, expected, atol=0, rtol=0)
 
     def test_clamp_tensor_backward_errors(self, device):
         from torch._decomp import decomposition_table
@@ -2929,9 +2935,16 @@ class TestBinaryUfuncsDevice(TestCase):
             for fn in (op, decomposition_table[op.default]):
                 with self.assertRaisesRegex(RuntimeError, "floating point"):
                     fn(*args)
+            # Float8 is floating but has no kernel: rejected the same way
+            f8 = [torch.zeros(3, device=dev).to(torch.float8_e4m3fn) for _ in range(4)]
+            for fn in (op, decomposition_table[op.default]):
+                with self.assertRaisesRegex(RuntimeError, "floating point"):
+                    fn(*f8)
         if torch.device(device).type != "cpu":
             args = [torch.randn(3, device=device) for _ in range(4)]
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(
+                RuntimeError, r"same device|expected grad_input on"
+            ):
                 op.grad_input(*args, grad_input=torch.empty(3))
 
     @dtypes(torch.float, torch.double)
