@@ -1072,7 +1072,7 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
                 struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
                 with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
-                    mp.reductions.rebuild_cuda_tensor(
+                    mp.reductions._rebuild_device_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
             if expandable and IS_LINUX and handle_type != 2:
@@ -1089,7 +1089,7 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
-                    mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
+                    mp.reductions._rebuild_device_tensor(**dict(s, storage_device=dev))
                     for s in specs[start : start + 3]
                 )
                 self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
@@ -1159,16 +1159,21 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event, p2c, c2p),
         )
         p.start()
+        try:
+            c2p.get()  # wait for until child process is ready
+            torch.cuda._sleep(50000000)  # spin for about 50 ms
+            event.record()
+            p2c.put(0)  # notify child event is recorded
 
-        c2p.get()  # wait for until child process is ready
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
-        event.record()
-        p2c.put(0)  # notify child event is recorded
-
-        self.assertFalse(event.query())
-        c2p.get()  # wait for synchronization in child
-        self.assertTrue(event.query())
-        p.join()
+            self.assertFalse(event.query())
+            c2p.get()  # wait for synchronization in child
+            self.assertTrue(event.query())
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     @unittest.skipIf(not TEST_MULTIGPU, "found only 1 GPU")
     def test_event_handle_multi_gpu(self):
@@ -1242,14 +1247,20 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event_cls, e0.ipc_handle(), p2c, c2p),
         )
         p.start()
-        # wait for event in child process is recorded
-        c2p.get()
+        try:
+            # wait for event in child process is recorded
+            c2p.get()
 
-        self.assertFalse(e0.query())
-        e0.synchronize()
-        self.assertTrue(e0.query())
-        p2c.put(0)
-        p.join()
+            self.assertFalse(e0.query())
+            e0.synchronize()
+            self.assertTrue(e0.query())
+        finally:
+            p2c.put(0)
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     # Check sharing a cudaMalloc allocation with different types of storage.
     # (Issue #11422)
