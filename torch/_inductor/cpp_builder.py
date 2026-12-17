@@ -1339,6 +1339,7 @@ class CppOptions(BuildOptionsBase):
             use_relative_path=use_relative_path,
             precompiling=precompiling,
             preprocessing=preprocessing,
+            aot_mode=aot_mode,
         )
         self._compiler = compiler if compiler else get_cpp_compiler()
 
@@ -2001,8 +2002,6 @@ class CppTorchOptions(CppOptions):
             preprocessing=preprocessing,
             aot_mode=aot_mode,
         )
-
-        self._aot_mode = aot_mode
 
         (
             torch_definitions,

@@ -2461,25 +2461,6 @@ def serialTest(condition=True):
         return fn
     return decorator
 
-def _record_backend_errors(backend):
-    """Wraps a Dynamo backend to collect its errors, which suppress_errors would hide.
-
-    Exceptions Dynamo uses for control flow (e.g. restarting analysis) are not errors.
-    """
-    errors = []
-
-    def recording_backend(gm, example_inputs):
-        try:
-            return backend(gm, example_inputs)
-        except (torch._dynamo.exc.RestartAnalysis, torch._dynamo.exc.SkipFrame, torch._dynamo.exc.ShortenTraceback):
-            raise
-        except Exception as e:
-            errors.append(e)
-            raise
-
-    return recording_backend, errors
-
-
 def unMarkDynamoStrictTest(cls=None):
     def decorator(cls):
         cls.dynamo_strict = False
@@ -4581,22 +4562,33 @@ class TestCase(expecttest.TestCase):
                 if TEST_WITH_TORCHINDUCTOR:
                     backend = "inductor"
                     if compiles_op:
-                        backend, backend_errors = _record_backend_errors(torch._dynamo.lookup_backend(backend))
+                        # Fail the test on Inductor errors, which suppress_errors would hide.
+                        # Exceptions Dynamo uses for control flow are not errors.
+                        inductor = torch._dynamo.lookup_backend("inductor")
+                        backend_errors = []
+
+                        def backend(gm, example_inputs):
+                            try:
+                                return inductor(gm, example_inputs)
+                            except (torch._dynamo.exc.RestartAnalysis, torch._dynamo.exc.SkipFrame, torch._dynamo.exc.ShortenTraceback):
+                                raise
+                            except Exception as e:
+                                backend_errors.append(e)
+                                raise
+
+                        test_method = getattr(self, self._testMethodName)
+
+                        @wraps(test_method)
+                        def raise_backend_errors(*args, **kwargs):
+                            test_method(*args, **kwargs)
+                            if backend_errors:
+                                raise backend_errors[0]
+                        setattr(self, self._testMethodName, raise_backend_errors)
                     super_run = self.compile_fn(super_run, backend, nopython)
                 else:
                     # Assume eager-generated GraphModules will not error out.
                     # If we do, this is probably a Dynamo bug!
                     super_run = self.compile_fn(super_run, "eager_noexcept", nopython)
-
-                if TEST_WITH_TORCHINDUCTOR and compiles_op:
-                    test_method = getattr(self, self._testMethodName)
-
-                    @wraps(test_method)
-                    def raise_backend_errors(*args, **kwargs):
-                        test_method(*args, **kwargs)
-                        if backend_errors:
-                            raise backend_errors[0]
-                    setattr(self, self._testMethodName, raise_backend_errors)
 
                 key = self._dynamo_test_key()
 
