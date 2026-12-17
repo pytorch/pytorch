@@ -221,7 +221,9 @@ static void _syncCurrentWithCarveoutStream(hipStream_t stream, bool presync) {
     AT_CUDA_CHECK(hipStreamWaitEvent(current_stream, event, 0));
   }
 }
+#endif  // end of ROCM_VERSION < 100000 block
 
+#ifdef USE_ROCM
 // Note [hipBLASLt heuristic cache key]
 // hipblasLtMatmul() does not check that an algo fits the problem, so the key
 // must hold every input that reaches hipblasLtMatmulAlgoGetHeuristic(). Any
