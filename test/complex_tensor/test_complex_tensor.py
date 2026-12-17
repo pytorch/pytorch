@@ -39,6 +39,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfTorchDynamo,
     unMarkDynamoStrictTest,
 )
 
@@ -107,6 +108,12 @@ SKIPS = {
     Descriptor(
         op=aten.index_fill, variant=Variant.OpInterleaved
     ): "prims.copy_strided not implemented",
+    Descriptor(op=aten.allclose, variant=Variant.Compiled): "Data-dependent output",
+    Descriptor(op=aten.item, variant=Variant.Compiled): "Graph break",
+    Descriptor(op=aten.resize_, variant=Variant.Compiled): "Graph break",
+    Descriptor(
+        op=aten.randn, variant=Variant.Compiled
+    ): "Graph break in the OpInfo's `freeze_rng_state`",
 }
 
 EXTRA_KWARGS = {
@@ -170,6 +177,24 @@ class TestComplexTensor(TestCase):
     )
     def test_decompositions(self, device, dtype, op: OpInfo):
         self.check_consistency(device, dtype, op, Variant.Op)
+
+    @ops(
+        implemented_op_db,
+        dtypes=OpDTypes.supported,
+        allowed_dtypes=list(COMPLEX_DTYPES),
+    )
+    @skipIfTorchDynamo("uses torch.compile")
+    def test_compiled(self, device, dtype, op: OpInfo):
+        self.check_consistency_compiled(device, dtype, op, Variant.Op)
+
+    @ops(
+        decomposed_op_db,
+        dtypes=OpDTypes.supported,
+        allowed_dtypes=list(COMPLEX_DTYPES),
+    )
+    @skipIfTorchDynamo("uses torch.compile")
+    def test_decompositions_compiled(self, device, dtype, op: OpInfo):
+        self.check_consistency_compiled(device, dtype, op, Variant.Op)
 
     @ops(force_test_op_db, allowed_dtypes=list(COMPLEX_DTYPES))
     def test_maybe_error(self, device, dtype, op: OpInfo):
@@ -861,6 +886,17 @@ class TestComplexBwdGradients(TestCase):
         self, device: str, dtype: torch.dtype, op: OpInfo
     ) -> None:
         self.check_grad(device, dtype, op, Variant.OpInterleaved)
+
+    @ops(
+        implemented_op_db,
+        dtypes=OpDTypes.supported_backward,
+        allowed_dtypes=[torch.complex128],
+    )
+    @skipIfTorchDynamo("uses torch.compile")
+    def test_fn_grad_compiled(
+        self, device: str, dtype: torch.dtype, op: OpInfo
+    ) -> None:
+        self.check_grad_compiled(device, dtype, op)
 
 
 instantiate_parametrized_tests(TestComplexTensorGeneric)
