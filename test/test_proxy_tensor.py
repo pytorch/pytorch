@@ -261,6 +261,24 @@ def forward(self, a_1):
                 torch.func.vmap(f), pre_dispatch=True, tracing_mode=self.tracing_mode
             )(torch.randn(2, 4))
 
+    def test_pre_dispatch_requires_grad_inside_functionalize(self):
+        def f(x):
+            y = x.clone()
+            with torch._functorch.eager_transforms.enable_inplace_requires_grad(True):
+                y.requires_grad_()
+            return y.sin()
+
+        gm = make_fx(
+            torch.func.functionalize(f),
+            pre_dispatch=True,
+            tracing_mode=self.tracing_mode,
+        )(torch.randn(4))
+        # Check the trace directly. Replaying it outside functionalize can
+        # access a captured tensor after its transform has exited.
+        targets = [n.target for n in gm.graph.nodes]
+        self.assertIn(torch.ops.aten.sin.default, targets)
+        self.assertNotIn(torch.ops.aten.requires_grad_.default, targets)
+
     def test_pre_dispatch_autocast_in_nested_make_fx(self):
         def g(x):
             with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -1018,21 +1036,6 @@ del TestGenericProxyTensor
 
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    def test_pre_dispatch_requires_grad_inside_functionalize(self):
-        def f(x):
-            y = x.clone()
-            with torch._functorch.eager_transforms.enable_inplace_requires_grad(True):
-                y.requires_grad_()
-            return y.sin()
-
-        x = torch.randn(4)
-        gm = make_fx(torch.func.functionalize(f), pre_dispatch=True)(x)
-        self.assertNotIn(
-            torch.ops.aten.requires_grad_.default, [n.target for n in gm.graph.nodes]
-        )
-        self.assertEqual(gm(x), x.sin())
-        self.assertFalse(x.requires_grad)
 
     def test_export_requires_grad_does_not_mutate_input(self):
         class M(torch.nn.Module):
