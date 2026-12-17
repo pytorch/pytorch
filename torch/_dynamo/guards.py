@@ -917,8 +917,8 @@ class GuardBuilder(GuardBuilderBase):
         # shape env guards get run after tensor match guards (since the
         # tensor match guards make sure we actually have tensors)
         self.shape_env_code: list[GuardCodeList] = []
-        # All shape guards, if any input is unbacked. Otherwise empty.
-        self.unbacked_shape_guards: list[str] = []
+        # All shape guards. They are checked together, as one guard.
+        self.shape_guards: list[str] = []
 
         # Collect the guard managers and debug info to insert no tensor aliasing
         # guards.
@@ -3252,8 +3252,7 @@ class GuardBuilder(GuardBuilderBase):
                     ("python", "verbose_python")
                 )
 
-            if output_graph.shape_env.unbacked_inputs:
-                self.unbacked_shape_guards = verbose_code_parts.exprs
+            self.shape_guards = verbose_code_parts.exprs
 
             # When exporting, we may work with the shape constraints some more in
             # postprocessing, so don't freeze yet
@@ -5172,7 +5171,9 @@ class CheckFunctionManager:
                 # Tracing does not look at the size of an unbacked input, so this is
                 # the first time that the constraints on it are checked.
                 failed = self.guard_manager.check_verbose(output_graph.local_scope)
-                if set(failed.verbose_code_parts) & set(builder.unbacked_shape_guards):
+                failed_parts = set(failed.verbose_code_parts)
+                has_unbacked = output_graph.shape_env.unbacked_inputs
+                if has_unbacked and failed_parts & set(builder.shape_guards):
                     raise ConstraintViolationError(
                         f"Input violates a constraint on its dynamic shapes: {reasons}"
                     )
