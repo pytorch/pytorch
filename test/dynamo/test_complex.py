@@ -407,9 +407,7 @@ class ComplexTests(ComplexDynamoTestCase):
 
     @parametrize("backend", ["aot_eager", "inductor"])
     @parametrize("tangent", ["plain", "conj", "neg"])
-    @parametrize(
-        "case", ["ifft", "fft", "conj", "conj_transposed", "neg_view", "real"]
-    )
+    @parametrize("case", ["ifft", "fft", "conj", "conj_transposed", "neg_view", "real"])
     def test_tangent_conj_neg_bits(self, backend, tangent, case):
         # The tangent's conj/neg bits need not match those of the output.
         fn = {
