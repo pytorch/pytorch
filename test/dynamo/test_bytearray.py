@@ -41,6 +41,19 @@ class BrokenIterable:
         raise ValueError("iter failed")
 
 
+class IterableIndexable(Indexable):
+    def __iter__(self):
+        return iter([7])
+
+
+class TypeErrorIndexable:
+    def __index__(self):
+        raise TypeError("no index")
+
+    def __iter__(self):
+        return iter([5])
+
+
 class ByteArrayTest(torch._dynamo.test_case.TestCase):
     """bytearray-specific tests, ported from CPython ByteArrayTest."""
 
@@ -99,6 +112,18 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(b, self.type2test())
         b = self.type2test(10)
         self.assertEqual(b, self.type2test([0] * 10))
+
+    @make_dynamo_test
+    def test_from_index_object(self):
+        # An __index__ argument is a size even when it is also iterable, unless
+        # __index__ raises TypeError; items are converted with __index__ too.
+        self.assertEqual(self.type2test(Indexable(3)), self.type2test(3))
+        self.assertEqual(self.type2test(IterableIndexable(2)), self.type2test(2))
+        self.assertEqual(self.type2test(TypeErrorIndexable()), self.type2test([5]))
+        self.assertEqual(self.type2test([Indexable(1), 2]), self.type2test([1, 2]))
+        self.assertRaises(ValueError, self.type2test, Indexable(-1))
+        self.assertRaises(ValueError, self.type2test, [Indexable(256)])
+        self.assertRaises(OverflowError, self.type2test, Indexable(2**70))
 
     # -- Error paths for constructor --
 
@@ -2259,6 +2284,50 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             return x0, x1, x2
 
         self.assertEqual(fn(bytearray(b"abc")), (99, 98, 97))
+
+
+class WithBytes:
+    def __bytes__(self):
+        return b"hi"
+
+
+class IndexableWithBytes(Indexable):
+    def __bytes__(self):
+        return b"z"
+
+
+class BytesReturnsStr:
+    def __bytes__(self):
+        return "hi"  # noqa: PLE0308
+
+
+class BytesIsNone:
+    __bytes__ = None
+
+
+@torch._dynamo.config.patch(enable_trace_unittest=True)
+class BytesConstructorTest(torch._dynamo.test_case.TestCase):
+    """bytes() shares the size-or-iterable logic of bytearray() and adds __bytes__."""
+
+    @make_dynamo_test
+    def test_from_index_object(self):
+        self.assertEqual(bytes(Indexable(3)), bytes(3))
+        self.assertEqual(bytes(IterableIndexable(2)), bytes(2))
+        self.assertEqual(bytes(TypeErrorIndexable()), bytes([5]))
+        self.assertEqual(bytes([Indexable(1), 2]), bytes([1, 2]))
+        self.assertEqual(bytes((Indexable(1), 2)), bytes([1, 2]))
+        self.assertRaises(ValueError, bytes, Indexable(-1))
+        self.assertRaises(ValueError, bytes, [Indexable(256)])
+        self.assertRaises(OverflowError, bytes, Indexable(2**70))
+
+    @make_dynamo_test
+    def test_dunder_bytes(self):
+        self.assertEqual(bytes(WithBytes()), b"hi")
+        self.assertEqual(bytes(IndexableWithBytes(3)), b"z")
+        with self.assertRaisesRegex(TypeError, "__bytes__ returned non-bytes"):
+            bytes(BytesReturnsStr())
+        with self.assertRaisesRegex(TypeError, "'NoneType' object is not callable"):
+            bytes(BytesIsNone())
 
 
 instantiate_parametrized_tests(ByteArrayTest)
