@@ -7,11 +7,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config
 from torch._inductor.shape_propagation import get_broadcasted_shape
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import (
-    fresh_cache,
-    run_and_get_code,
-    run_fw_bw_and_get_code,
-)
+from torch._inductor.utils import fresh_cache, run_and_get_code, run_fw_bw_and_get_code
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
