@@ -7767,6 +7767,26 @@ def meta_quantize_tensor(
     scaling_type_use_square_block_size: bool = False,
     precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
+    if device_hint(input) == "xpu":
+        from torch._native.ops.quantize_tensor.blockscaled_triton.blockscaled_triton_impl import (
+            infer_blockscaled_outputs,
+        )
+        from torch._native.ops.quantize_tensor.triton_impl import (
+            _validate_blockscaled_xpu,
+        )
+
+        axes, block_shape = _validate_blockscaled_xpu(
+            input,
+            dim,
+            scaling_type,
+            qdata_dtype,
+            scaling_algorithm,
+            swizzle_type,
+            scaling_type_use_square_block_size,
+            precalculated_scale=precalculated_scale,
+        )
+        return infer_blockscaled_outputs(input, axes, qdata_dtype, block_shape)
+
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         infer_blockscaled_tma_outputs,
     )
@@ -7775,7 +7795,7 @@ def meta_quantize_tensor(
     if input.device.type not in ("cuda", "meta") or (
         input.device.type == "cuda" and torch.version.hip is not None
     ):
-        raise RuntimeError("quantize_tensor requires an NVIDIA CUDA tensor")
+        raise RuntimeError("quantize_tensor requires an NVIDIA CUDA or XPU tensor")
     torch._check_value(
         input.dtype in (torch.float16, torch.bfloat16, torch.float32),
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
@@ -7810,6 +7830,33 @@ def meta_quantize_tensor_dual(
     precalculated_scale: list[torch.Tensor] | None = None,
     precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
+    if device_hint(input) == "xpu":
+        from torch._native.ops.quantize_tensor.blockscaled_triton.blockscaled_triton_impl import (
+            infer_blockscaled_outputs,
+        )
+        from torch._native.ops.quantize_tensor.triton_impl import (
+            _validate_blockscaled_xpu,
+        )
+
+        axes, block_shape = _validate_blockscaled_xpu(
+            input,
+            dim,
+            scaling_type,
+            qdata_dtype,
+            scaling_algorithm,
+            swizzle_type,
+            scaling_type_use_square_block_size,
+            dual=True,
+            precalculated_scale=precalculated_scale,
+            precalculated_scale_reverse=precalculated_scale_reverse,
+        )
+        return [
+            *infer_blockscaled_outputs(input, axes, qdata_dtype, block_shape),
+            *infer_blockscaled_outputs(
+                input, (axes[1], axes[0]), qdata_dtype, block_shape
+            ),
+        ]
+
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         infer_blockscaled_tma_outputs,
     )
@@ -7817,7 +7864,7 @@ def meta_quantize_tensor_dual(
     if input.device.type not in ("cuda", "meta") or (
         input.device.type == "cuda" and torch.version.hip is not None
     ):
-        raise RuntimeError("quantize_tensor_dual requires an NVIDIA CUDA tensor")
+        raise RuntimeError("quantize_tensor_dual requires an NVIDIA CUDA or XPU tensor")
     torch._check_value(
         input.dtype in (torch.float16, torch.bfloat16, torch.float32),
         lambda: "quantize_tensor_dual supports only fp16, bf16, and fp32 input",
