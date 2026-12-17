@@ -1470,9 +1470,13 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         )
         input_before = input.clone()
         reference = (
-            beta * input.float()
-            + alpha * ((mat1.float() * scale_a) @ (mat2.float() * scale_b))
-        ).to(output_dtype)
+            beta * input.float().cpu()
+            + alpha
+            * (
+                (mat1.float().cpu() * scale_a.float().cpu())
+                @ (mat2.float().cpu() * scale_b.float().cpu())
+            )
+        ).to(device=device, dtype=output_dtype)
 
         args = tensorwise_scaled_mm_args(mat1, mat2, scale_a, scale_b)
         kwargs = {"beta": beta, "alpha": alpha}
@@ -1498,10 +1502,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         args_b = tensorwise_scaled_mm_args(mat1_b, mat2_b, scale_a_b, scale_b_b)
         grad = scaled_mm(*args_a, output_dtype=torch.bfloat16)
         reference = (
-            grad.float()
-            + (mat1_b.float() * scale_a_b) @ (mat2_b.float() * scale_b_b)
-        )
-        self.assert_scaled_addmm_inplace(grad, reference.to(grad.dtype), args_b)
+            grad.float().cpu()
+            + (mat1_b.float().cpu() * scale_a_b.float().cpu())
+            @ (mat2_b.float().cpu() * scale_b_b.float().cpu())
+        ).to(device=device, dtype=grad.dtype)
+        self.assert_scaled_addmm_inplace(grad, reference, args_b)
 
     @onlyAccelerator
     @skipMPS
