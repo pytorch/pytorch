@@ -1244,17 +1244,11 @@ if(NOT MSVC)
   # aarch64 (31 GPRs vs x86-64's 16, so dedicating x29 rarely spills).
   # Debug and RelWithDebInfo builds also keep them on other architectures, and
   # in leaf functions, so external profilers can walk the stack.
-  include(CheckCompilerFlag)
   macro(_append_frame_pointer_flag _flag _suffix)
     append_c_flag_if_supported("${_flag}" CMAKE_C_FLAGS${_suffix})
     append_cxx_flag_if_supported("${_flag}" CMAKE_CXX_FLAGS${_suffix})
     if(USE_CUDA)
-      # Check through nvcc: the CUDA host compiler can differ from the C++ one.
-      string(MAKE_C_IDENTIFIER "HAS_CUDA_HOST${_flag}" _has_flag)
-      check_compiler_flag(CUDA "-Xcompiler=${_flag}" ${_has_flag})
-      if(${_has_flag})
-        string(APPEND CMAKE_CUDA_FLAGS${_suffix} " -Xcompiler=${_flag}")
-      endif()
+      append_cuda_flag_if_supported("-Xcompiler=${_flag}" CMAKE_CUDA_FLAGS${_suffix})
     endif()
   endmacro()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
