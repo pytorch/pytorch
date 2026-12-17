@@ -1893,7 +1893,8 @@ void GraphTask::init_to_execute(
     bool accumulate_grad,
     uint64_t min_topo_nr) {
   // Populates exec_info so nodes that should be executed have
-  // `exec_info[node].needed_ = true` Only nodes that have a path to any edge in
+  // `exec_info[node].should_execute() == true` (with `needed_ = true` for nodes
+  // whose grad_fn must run). Only nodes that have a path to any edge in
   // `outputs` should be executed. The code below populates exec_info using
   // recursion, but the actual code does this iteratively. Refer to the
   // numbering to see how the actual code corresponds. A difference to note is
@@ -1922,7 +1923,7 @@ void GraphTask::init_to_execute(
   // required to compute the second output.
   int output_idx = 0;
   for (auto& output_edge : outputs) {
-    // (0) `is_needed` above corresponds to `exec_info_[fn].needed_`
+    // (0) `is_needed` above corresponds to `exec_info_[fn].should_execute()`
     Node* output = output_edge.function.get();
     auto& info = exec_info_[output];
     if (accumulate_grad) {
@@ -1932,6 +1933,11 @@ void GraphTask::init_to_execute(
       info.needed_ = dynamic_cast<AccumulateGrad*>(output) != nullptr;
       info.needed_for_hooks_ = !info.needed_;
     } else {
+      // Otherwise it is `.grad()` and we set `exec_info_[fn].captures_`
+      // instead. In terms of populating the rest of `exec_info_` (just like
+      // `needed_for_hooks_` above), you can think of this as setting
+      // `is_needed` to true because `should_execute()` returns true for all
+      // three.
       if (!info.captures_) {
         info.captures_ = std::make_unique<std::vector<ExecInfo::Capture>>();
       }

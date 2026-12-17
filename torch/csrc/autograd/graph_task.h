@@ -116,6 +116,9 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
     }
 
     bool needed_ = false;
+    // Marks a non-leaf input in backward(inputs=...) that is visited only to
+    // run tensor and retains_grad hooks. Stays true even if the DFS later sets
+    // needed_ = true because another requested gradient traverses this node.
     bool needed_for_hooks_ = false;
     std::unique_ptr<std::vector<Capture>> captures_;
   };

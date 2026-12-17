@@ -1068,6 +1068,11 @@ multiple outputs, a dummy custom autograd Function is first applied to the input
 before forward and the outputs of the module before the output of forward is returned to ensure
 that those Tensors share a single grad_fn, which we can then attach our hooks to.
 
+Because these module backward hooks run as Node hooks on
+`BackwardHookFunctionBackward`, passing a module output in ``inputs`` to
+{func}`torch.autograd.backward` or {func}`torch.autograd.grad` skips that Node
+and its module hooks unless another input traverses the module.
+
 ### Behavior of Tensor hooks when Tensor is modified in-place
 
 Usually hooks registered to a Tensor receive the gradient of the outputs with respect to that

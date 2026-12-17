@@ -1403,6 +1403,14 @@ class Module:
         r"""Register a backward pre-hook on the module.
 
         The hook will be called every time the gradients for the module are computed.
+
+        .. note ::
+            Module backward hooks run as ``Node`` hooks on
+            ``BackwardHookFunctionBackward``, so passing a module output in
+            ``inputs`` to :func:`torch.autograd.backward` or
+            :func:`torch.autograd.grad` skips that ``Node`` and its module hooks
+            unless another input traverses the module.
+
         The hook should have the following signature::
 
             hook(module, grad_output) -> tuple[Tensor, ...], Tensor or None
@@ -1483,6 +1491,13 @@ class Module:
             2. If none of the module inputs require gradients, the hook will fire when the gradients are computed
                with respect to module outputs.
             3. If none of the module outputs require gradients, then the hooks will not fire.
+
+        .. note ::
+            Module backward hooks run as ``Node`` hooks on
+            ``BackwardHookFunctionBackward``, so passing a module output in
+            ``inputs`` to :func:`torch.autograd.backward` or
+            :func:`torch.autograd.grad` skips that ``Node`` and its module hooks
+            unless another input traverses the module.
 
         The hook should have the following signature::
 
