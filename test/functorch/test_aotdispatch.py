@@ -95,7 +95,7 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, S
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, tf32_off
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_off
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -1579,8 +1579,7 @@ def forward(self, primals_1):
         inp = torch.randn(4)
         self.assertEqual(f(inp), f_compiled(inp))
 
-    def test_sparse_csr_creation_requires_grad_errors(self):
-        # AOTAutograd without dynamo gives bogus 0-sized grad, see #196450
+    def test_sparse_csr_creation_requires_grad(self):
         def f(v):
             crow = torch.tensor([0, 2, 4])
             col = torch.tensor([0, 1, 0, 1])
@@ -1588,11 +1587,9 @@ def forward(self, primals_1):
             return a.to_dense().sum()
 
         f_compiled = aot_function(f, nop)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"invalid gradient at index 0 - got \[0\] but expected shape compatible with \[4\]",
-        ):
-            f_compiled(torch.randn(4, requires_grad=True))
+        inp = torch.randn(4, requires_grad=True)
+        f_compiled(inp).backward()
+        self.assertEqual(inp.grad, torch.ones(4))
 
     # https://github.com/pytorch/pytorch/issues/93363
     def test_mutates_input_noncontiguous(self):
@@ -3108,6 +3105,56 @@ def forward(self, primals_1):
     return (view, transpose, transpose_1, mul)""",
         )
 
+    def test_output_input_view_created_under_no_grad(self):
+        def f(x):
+            with torch.no_grad():
+                view = x[1:]
+            return view, x[1:], x * 2
+
+        x = torch.arange(1.0, 5.0, requires_grad=True)
+        view, grad_view, y = torch.compile(f, backend="aot_eager", fullgraph=True)(x)
+        self.assertTrue(view.requires_grad)
+        self.assertTrue(view.is_leaf)
+        self.assertIsNone(view.grad_fn)
+        self.assertIs(view._base, x)
+
+        (view.sum() + grad_view.sum() + y.sum()).backward()
+        self.assertEqual(x.grad, torch.tensor([2.0, 3.0, 3.0, 3.0]))
+
+    @parametrize("return_base", [False, True])
+    def test_intermediate_views_created_under_no_grad(self, return_base):
+        def f(x):
+            y = x * 2
+            with torch.no_grad():
+                first = y[1:]
+                second = y[:-1]
+            return first, second, y if return_base else y[:1]
+
+        def run(fn):
+            x = torch.arange(1.0, 5.0, requires_grad=True)
+            first, second, grad_out = fn(x)
+            self.assertIsNone(first.grad_fn)
+            self.assertIsNone(second.grad_fn)
+            self.assertTrue(first.requires_grad)
+            self.assertTrue(second.requires_grad)
+            self.assertIs(first._base, second._base)
+            self.assertIs(first._base, grad_out if return_base else grad_out._base)
+            (first.sum() + second.sum() + grad_out.sum()).backward()
+            return first, second, grad_out, x.grad
+
+        expected = run(f)
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        self.assertEqual(run(compiled), expected)
+
+    def test_input_view_replay_after_no_grad_first_call(self):
+        compiled = aot_function(lambda x: x.t(), nop)
+        x = torch.randn(2, 3, requires_grad=True)
+        with torch.no_grad():
+            compiled(x)
+        with torch.enable_grad():
+            compiled(x).sum().backward()
+        self.assertEqual(x.grad, torch.ones_like(x))
+
     def test_output_all_alias_types(self):
         # There are 3 types of aliasing that require us to return metadata in the compiled fw:
         # (1) outputs that are views of inputs
@@ -3756,6 +3803,314 @@ def forward(self, add, tangents_1):
             torch.autograd.grad(loss, inp_x, create_graph=True)
         # Not checking equality of ref and x as Exception is expected
 
+    # With the tokens unlifted, the forward graph has no token placeholder.
+    @functorch_config.patch(unlift_effect_tokens=False)
+    def test_backward_mutation_saved_input_effect_tokens(self):
+        # The forward saves the caller's buf, found by its index in the runtime
+        # args, which leave out the effect token of torch.linalg.inv.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(m, x, buf):
+            return Fn.apply(x, buf) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            return torch.eye(2) * 2, x, torch.zeros(4)
+
+        fw_graphs = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_graphs.append(gm)
+            return make_boxed_func(gm)
+
+        compiled_fn = aot_function(fn, fw_compiler=fw_compiler, bw_compiler=nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).sum().backward()
+        compiled_fn(*args).sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+        with_effects = fw_graphs[0].graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.with_effects
+        )
+        self.assertTrue(with_effects)
+
+    @parametrize("buf_last", [False, True])
+    def test_backward_mutation_saved_input_after_subclass_input(self, buf_last):
+        # The forward graph's inputs are the unwrapped TwoTensor, while the
+        # caller's buf is found among the forward's args, where it is still
+        # wrapped.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(*args):
+            tt, buf, c = (args[0], args[2], args[1]) if buf_last else args
+            return Fn.apply(tt, buf).sum() + c.sum()
+
+        def make_inputs():
+            tt = TwoTensor(torch.ones(4), torch.ones(4)).requires_grad_()
+            buf, c = torch.zeros(4), torch.full((4,), 5.0)
+            return (tt, c, buf) if buf_last else (tt, buf, c)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        fn(*ref_args).backward()
+        compiled_fn(*args).backward()
+        self.assertEqual(ref_args[1:], args[1:])
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+    def test_backward_mutation_saved_input_recorded(self):
+        # Without cudagraphs the forward saves the same tensor either way, so
+        # check the metadata that makes it save the caller's buf.
+        from torch._dynamo.backends.common import aot_autograd
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2 + buf.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None
+
+        def fn(x, buf):
+            return Fn.apply(x, buf)
+
+        recorded = []
+
+        def fw_compiler(gm, example_inputs):
+            metadata = torch._guards.TracingContext.get().fw_metadata
+            recorded.append(dict(metadata.saved_tensor_inputs_mutated_in_bw))
+            return gm
+
+        backend = aot_autograd(fw_compiler=fw_compiler, bw_compiler=lambda gm, _: gm)
+        x = torch.ones(4, requires_grad=True)
+        torch.compile(fn, backend=backend)(x, torch.zeros(4)).sum().backward()
+        # buf is the only saved tensor, and the second arg.
+        self.assertEqual(recorded, [{0: 1}])
+
+    @functorch_config.patch(debug_assert=True)
+    @parametrize("keep_input_mutations", [False, True])
+    @parametrize("update_uses_grad", [False, True])
+    @parametrize("base_requires_grad", [False, True])
+    def test_backward_mutation_aliased_inputs(
+        self, keep_input_mutations, update_uses_grad, base_requires_grad
+    ):
+        # buf is mutated only in the backward and y aliases it, so they are
+        # merged into a synthetic base. The mutation must stay in the backward.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(grad if update_uses_grad else 1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=base_requires_grad) * 1
+            return x, buf, buf.view(-1)
+
+        compiled_fn = aot_function(
+            fn, nop, keep_inference_input_mutations=keep_input_mutations
+        )
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 1)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+        args = make_inputs()
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "aot_autograd does not support input mutations with requires_grad in backward for create_graph=True",
+        ):
+            torch.autograd.grad(compiled_fn(*args).sum(), args[0], create_graph=True)
+
+    @functorch_config.patch(debug_assert=True)
+    @parametrize(
+        "aliasing",
+        ["leaf_and_view", "detach", "dtype_view", "duplicate", "duplicate_mutated"],
+    )
+    def test_backward_mutation_aliased_inputs_no_synthetic_base(self, aliasing):
+        # These aliased inputs can't be merged into a synthetic base, so when
+        # one is mutated only in the backward they stay separate inputs. That is
+        # correct here because no alias is read after the mutation.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(y if aliasing == "duplicate_mutated" else buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (mutated,) = ctx.saved_tensors
+                mutated.add_(1)
+                return grad * 2, None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=aliasing == "leaf_and_view")
+            if aliasing == "leaf_and_view":
+                y = buf.view(-1)
+            elif aliasing == "detach":
+                y = buf.detach()
+            elif aliasing == "dtype_view":
+                y = buf.view(torch.int32)
+            else:
+                y = buf
+            return x, buf, y
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        # A retrace would trace the same graph, so it is skipped.
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 0)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual([a.grad for a in ref_args[:2]], [a.grad for a in args[:2]])
+
+    @functorch_config.patch(debug_assert=True)
+    def test_backward_mutation_aliased_inputs_requires_grad_view(self):
+        # y requires grad but its base b doesn't, so y regenerated from a
+        # synthetic base would lose its grad; b and y stay separate inputs.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, b, y):
+                ctx.save_for_backward(b)
+                return y * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                (b,) = ctx.saved_tensors
+                b.add_(1)
+                return None, grad * 2
+
+        def fn(b, y):
+            return Fn.apply(b, y)
+
+        def make_inputs():
+            b = torch.zeros(4)
+            return b, b.view(-1).requires_grad_()
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+
+    def test_backward_mutation_aliased_inputs_with_forward_synthetic_base(self):
+        # a and a_view get a synthetic base for the forward mutation, which
+        # reorders the inputs that the joint trace reports buf's index in.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, a, a_view, buf, y):
+            a.add_(1)
+            return Fn.apply(x, buf, y) + a_view
+
+        def make_inputs():
+            a, buf = torch.zeros(4), torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, a, a.view(-1), buf, buf.view(-1)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+    def test_backward_mutation_aliased_inputs_effect_tokens(self):
+        # The synthetic base built for buf and y on the retrace has to keep the
+        # effect token of torch.linalg.inv (aten::_linalg_check_errors).
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y, m):
+            return Fn.apply(x, buf, y) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            buf = torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, buf, buf.view(-1), torch.eye(2) * 2
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
     # Partially addresses https://github.com/pytorch/pytorch/issues/106457
     def test_input_mutation_false_aliasing(self):
         def f(a, b):
@@ -4049,6 +4404,30 @@ def forward(self, primals_1):
     return (as_strided_scatter, add_1)""",
         )
 
+    def test_input_mutation_aliases_other_input_effect_tokens(self):
+        # torch.linalg.inv runs the effectful aten::_linalg_check_errors, so the
+        # synthetic-base metadata has to keep the effect token.
+        def f(a, b, m):
+            a.add_(1)
+            return a + b + torch.linalg.inv(m).sum()
+
+        def inp_callable(req_grad):
+            base = torch.ones(4, 2, requires_grad=req_grad)
+            x = base.add(1)
+            return [base], [x[0], x[0], torch.eye(2) * 2]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        fw_graph = self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+        # The graph threads an effect token and writes a and b back through
+        # their synthetic base.
+        targets = {n.target for n in fw_graph.graph.nodes}
+        self.assertIn(torch.ops.higher_order.with_effects, targets)
+        self.assertIn(torch.ops.aten.as_strided_scatter.default, targets)
+
     def test_input_mutation_aliases_other_input2(self):
         def f(a, b):
             a.add_(1)
@@ -4080,6 +4459,76 @@ def forward(self, primals_1):
     as_strided_5 = torch.ops.aten.as_strided.default(as_strided_scatter, [2, 2], [2, 1], 0)
     add_1 = torch.ops.aten.add.Tensor(as_strided_2, as_strided_5);  as_strided_2 = as_strided_5 = None
     return (as_strided_scatter, add_1)""",
+        )
+
+    def test_input_mutation_aliases_other_input_no_grad(self):
+        def f(a, b):
+            with torch.no_grad():
+                a.mul_(3)
+            return b.square()
+
+        def inp_callable(req_grad):
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=req_grad)
+            base = x * 2
+            a = base[:5]
+            b = base[2:7]
+            return [x], [a, b]
+
+        self.verify_aot_autograd(
+            f,
+            partial(inp_callable, req_grad=False),
+            test_mutation=True,
+        )
+        self.verify_aot_autograd(
+            f,
+            partial(inp_callable, req_grad=True),
+            test_mutation=True,
+        )
+
+    # See https://github.com/pytorch/pytorch/issues/204433
+    def test_input_mutation_multiple_aliases_mutated(self):
+        def f(a, b):
+            a.mul_(2)
+            b.mul_(3)
+            return a + b
+
+        def inp_callable(req_grad):
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=req_grad)
+            base = x * 2
+            return [x], [base[:5], base[2:7]]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+
+    # See https://github.com/pytorch/pytorch/issues/204433
+    @skipIfDynamoInput("Dynamo fails to handle storage mutation next to synthetic base")
+    def test_input_mutation_set_storage_next_to_synthetic_base(self):
+        def f(a, b, c, d):
+            with torch.no_grad():
+                a.set_(b)
+                b.mul_(2)
+                c.mul_(2)
+            return d.square() + a.sum()
+
+        def inp_callable():
+            a = torch.arange(4, dtype=torch.float32)
+            b = torch.arange(4, dtype=torch.float32) + 1
+            x = torch.arange(1, 9, dtype=torch.float32, requires_grad=True)
+            base = x * 2
+            return [a, b, x], [a, b, base[:5], base[2:7]]
+
+        def run(fn):
+            inputs, graph_inputs = inp_callable()
+            out = fn(*graph_inputs)
+            out.sum().backward()
+            return out, inputs, inputs[-1].grad
+
+        self.verify_aot_autograd(
+            f, inp_callable, test_mutation=True, keep_inp_mutations=True
         )
 
     def test_input_mutation_aliases_and_output_alias(self):
@@ -8990,6 +9439,419 @@ def forward(self, primals_1, tangents_1):
         # so the producer op does not appear in the backward graph.
         self.assertNotIn("topk", bw_graph["gm"].code)
 
+    # Recompute defers a read to backward time. A read of a tensor that is mutated
+    # in between is a snapshot, so deferring it past the mutation changes its value.
+    # Each case below is a different way such a read can reach the mutated input.
+
+    NUM_BINS = 16
+    # Counts start at zero and each update adds 1, so a touched bin crosses this in
+    # one step: the forward sees False where a recompute would see True.
+    THRESHOLD = 0.5
+
+    def _min_cut_run(self, case, budget, compiled, keep=True):
+        """Run `case()` eagerly or under min-cut; return (grads, backward code).
+
+        `case()` builds fresh state and returns (fn, args, leaves).
+        """
+        import torch._functorch.config as functorch_config
+
+        torch.manual_seed(0)
+        fn, args, leaves = case()
+        bw_graph = {}
+
+        if not compiled:
+            fn(*args).backward()
+            return [leaf.grad for leaf in leaves], ""
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=lambda g, _: g,
+                bw_compiler=lambda g, _: bw_graph.setdefault("gm", g),
+                partition_fn=min_cut_rematerialization_partition,
+                keep_inference_input_mutations=keep,
+            )
+
+        with functorch_config.patch(activation_memory_budget=budget):
+            torch._dynamo.reset()
+            torch.compile(fn, backend=backend, fullgraph=True)(*args).backward()
+        bw_gm = bw_graph["gm"]
+        # A pinned read is computed in the forward, so the backward only loads it.
+        pinned_in_bw = [
+            n.name
+            for n in bw_gm.graph.nodes
+            if n.op == "call_function" and n.meta.get("reads_fw_mutated_input")
+        ]
+        self.assertEqual(pinned_in_bw, [])
+        return [leaf.grad for leaf in leaves], bw_gm.print_readable(print_output=False)
+
+    def _assert_matches_eager(self, case, budget, keep=True):
+        expected, _ = self._min_cut_run(case, budget, compiled=False)
+        actual, code = self._min_cut_run(case, budget, compiled=True, keep=keep)
+        for a, b in zip(expected, actual):
+            self.assertEqual(a, b)
+        return code
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_min_cut_no_recompute_through_mutated_input(self):
+        # Two gathers off one buffer, updated at the second one's bin ids. The second
+        # head reads the first's output, so the first gather is also an ancestor of
+        # the update.
+        outer, n = self, self.NUM_BINS
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a, self.b = torch.nn.Linear(8, 1), torch.nn.Linear(8, 1)
+                self.register_buffer("counts", torch.zeros(n, dtype=torch.float64))
+                self.register_buffer("boundaries", torch.linspace(0.0, 1.0, n - 1))
+
+            def forward(self, x, label):
+                loss, out = 0.0, torch.zeros_like(label)
+                for head in (self.a, self.b):
+                    pred = torch.sigmoid(head(x + out[:, None])).reshape(-1)
+                    bin_ids = torch.bucketize(pred, self.boundaries)
+                    cond = self.counts[bin_ids] > outer.THRESHOLD
+                    out = torch.where(cond, pred * 0.5, pred)
+                    loss = loss + (out - label).pow(2).mean()
+                self.counts.index_add_(0, bin_ids, self.counts.new_ones(len(bin_ids)))
+                return loss
+
+        def case():
+            x = torch.randn(32, 8, requires_grad=True)
+            return M(), (x, torch.rand(32)), [x]
+
+        code = self._assert_matches_eager(case, budget=0.05)
+        self.assertNotIn("aten.index.Tensor", code)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("read", ["direct", "view", "chunk"])
+    def test_min_cut_no_recompute_read_of_mutated_buffer_default_budget(self, read):
+        # The default torch.compile path: at budget 1.0, min-cut would recompute
+        # buf * 2 in the backward, after add_. view and chunk reach buf through an
+        # alias, which the min-cut ban must also cover.
+        alias = {
+            "direct": lambda b: b,
+            "view": lambda b: b.view(16),
+            "chunk": lambda b: b.chunk(2)[1],
+        }[read]
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("buf", torch.randn(4, 4))
+
+            def forward(self, x):
+                y = (x * (alias(self.buf) * 2)).sum()
+                self.buf.add_(1.0)
+                return y
+
+        def case():
+            m = M()
+            x = torch.randn(alias(m.buf).shape, requires_grad=True)
+            return m, (x,), [x]
+
+        self._assert_matches_eager(case, budget=1.0)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("read", ["view", "chunk", "updated"])
+    def test_min_cut_no_recompute_read_of_mutated_input(self, read):
+        # view: saving it pins an alias of counts, not a snapshot. chunk: its
+        # getitems carry no schema, so aliasing is decided by storage. updated: the
+        # forward reads the value after an update. Budget 0 only: above it, min-cut
+        # saves the small bool cond anyway (the default-budget test covers aliases).
+        cond_fn = {
+            "view": lambda c: c.view(-1) > self.THRESHOLD,
+            "chunk": lambda c: c.chunk(2)[0] > self.THRESHOLD,
+            "updated": lambda c: c.add_(1) > self.THRESHOLD + 1,
+        }[read]
+
+        def f(x, counts):
+            cond = cond_fn(counts)
+            counts.add_(1)
+            return torch.where(cond, x * 0.5, x).sum()
+
+        def case():
+            x = torch.ones(1, requires_grad=True)
+            return f, (x, torch.zeros(self.NUM_BINS, dtype=torch.float64)), [x]
+
+        self._assert_matches_eager(case, budget=0.0)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("budget", [0.0, 1.0])
+    def test_min_cut_no_recompute_read_of_set_input(self, budget):
+        # set_ on an input must run under no_grad and stays in the graph (keep=False
+        # rejects it), so only the in-graph write-back reveals the mutation.
+        import torch._functorch.config as functorch_config
+
+        def f(x, buf):
+            y = (x * (buf * 2)).sum()
+            with torch.no_grad():
+                buf.set_(buf + 1)
+            return y
+
+        from torch._functorch import partitioners
+
+        saved = []
+        choose = partitioners.choose_saved_values_set
+
+        def spy(*args, **kwargs):
+            saved.extend(out := choose(*args, **kwargs))
+            return out
+
+        x = torch.ones(4, requires_grad=True)
+        compiled = aot_function(
+            f,
+            nop,
+            partition_fn=min_cut_rematerialization_partition,
+            keep_inference_input_mutations=True,
+        )
+        with (
+            functorch_config.patch(activation_memory_budget=budget),
+            unittest.mock.patch.object(partitioners, "choose_saved_values_set", spy),
+        ):
+            compiled(x, torch.arange(4.0)).backward()
+        self.assertEqual(x.grad, torch.arange(4.0) * 2)
+        if budget == 0.0:
+            # The budget-0 path saves pinned nodes directly, so the write-back itself
+            # must not be pinned. Min-cut never saves it, having no path to the sink.
+            targets = [n.target for n in saved]
+            self.assertNotIn(torch.ops.aten.set_.source_Tensor, targets)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("budget", [0.0, 1.0])
+    def test_min_cut_no_recompute_read_only_saved_for_backward(self, budget):
+        # buf * 2 is outside the DCE'd forward graph, since only the backward uses it.
+        class Scale(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf * 2)
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (scale,) = ctx.saved_tensors
+                return grad * scale, None
+
+        def f(x, buf):
+            y = Scale.apply(x, buf).sum()
+            buf.add_(1)
+            return y
+
+        def case():
+            x = torch.ones(4, requires_grad=True)
+            return f, (x, torch.arange(4.0)), [x]
+
+        self._assert_matches_eager(case, budget=budget)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_min_cut_no_recompute_read_of_metadata_mutated_input(self):
+        # The runtime epilogue applies t_() to the saved input before the backward;
+        # a metadata-only mutation is never kept in the graph, whatever
+        # keep_inference_input_mutations says. Dynamo does not trace metadata
+        # mutations of inputs, hence aot_function.
+        def f(a, b):
+            y = (a.cos() * b).sin().sum()
+            a.t_()
+            return y
+
+        a, b = torch.randn(2, 3), torch.randn(2, 3, requires_grad=True)
+        f(a.clone(), b).backward()
+        expected, b.grad = b.grad, None
+        compiled = aot_function(
+            f,
+            nop,
+            partition_fn=min_cut_rematerialization_partition,
+        )
+        compiled(a, b).backward()
+        self.assertEqual(b.grad, expected)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("budget", [0.0, 0.05, 1.0])
+    def test_min_cut_no_recompute_tuple_output_read_by_backward(self, budget):
+        # A tuple-producing op cannot be saved, only its getitems. The backward reads
+        # them directly, and min-cut never bans a getitem, so pinning them alone lets
+        # it recompute the producer after the mutation. max is recomputable and its
+        # outputs are larger than counts, so min-cut would rather recompute it than
+        # save them. neg_ swaps the larger element, so a recompute changes both the
+        # values (the gradient of a) and the indices (the gradient of b).
+        def f(a, b, counts):
+            s = counts.expand(64, 2).max(dim=1)
+            counts.neg_()
+            return (a * s.values).sum() + (b * s.indices.double()).sum()
+
+        def case():
+            a, b = (
+                torch.ones(64, dtype=torch.float64, requires_grad=True)
+                for _ in range(2)
+            )
+            counts = torch.tensor([1.0, 2.0], dtype=torch.float64)
+            return f, (a, b, counts), [a, b]
+
+        self._assert_matches_eager(case, budget=budget)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("budget", [0.0, 1.0])
+    def test_min_cut_no_recompute_nested_tuple_output(self, budget):
+        # A (Tensor, Tensor[]) output nests getitems two deep, and checkpoint tags
+        # each level PREFER_RECOMPUTE, so every level must be pinned. Eager
+        # checkpointing recomputes after the mutation, so compare with the function
+        # without checkpointing: d/da of sum(a * 2c) + sum(a * 3c * 4c).
+        from torch.utils.checkpoint import checkpoint
+
+        with torch.library._scoped_library("_test_nested", "FRAGMENT") as lib:
+            lib.define("read(Tensor t) -> (Tensor, Tensor[])")
+            for key in ("CompositeExplicitAutograd", "Meta"):
+                lib.impl("read", lambda t: (t * 2, [t * 3, t * 4]), key)
+            read = torch.ops._test_nested.read.default
+
+            def f(a, counts):
+                def fn(a):
+                    s, (l0, l1) = read(counts)
+                    return (a * s).sum() + (a * l0 * l1).sum()
+
+                y = checkpoint(fn, a, use_reentrant=False)
+                counts.add_(1)
+                return y
+
+            c = torch.arange(self.NUM_BINS, dtype=torch.float64)
+
+            def case():
+                a = torch.ones(self.NUM_BINS, dtype=torch.float64, requires_grad=True)
+                return f, (a, c.clone()), [a]
+
+            (grad,), _ = self._min_cut_run(case, budget, compiled=True)
+            self.assertEqual(grad, 2 * c + 12 * c * c)
+
+    def test_tensor_results_follow_only_getitems(self):
+        # Stream syncs are wrapped in control_deps nodes that can take a tuple
+        # producer as a dependency. Such a node uses the producer but is not one of
+        # its results.
+        import torch.fx as fx
+        from torch._functorch.partitioners import _leaf_results, _tensor_results
+
+        def pair(*args):
+            return args[0], args[0]
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        producer = graph.call_function(pair, (x,))
+        result = graph.call_function(operator.getitem, (producer, 0))
+        dep = graph.call_function(pair, (x, producer))
+        graph.call_function(operator.getitem, (dep, 0))
+        self.assertEqual(_tensor_results(producer), [producer, result])
+        self.assertEqual(_leaf_results(producer), [result])
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_min_cut_no_recompute_batch_norm_saved_stats(self):
+        # Training BN reads the running stats, so it is saved, not recomputed, even
+        # though its main outputs depend only on batch stats; conservative but
+        # consistent. Inductor decomposes BN before partitioning and is unaffected.
+        def case():
+            m = torch.nn.Sequential(
+                torch.nn.Conv2d(3, 4, 3, padding=1),
+                torch.nn.BatchNorm2d(4),
+                torch.nn.ReLU(),
+            )
+            x = torch.randn(2, 3, 8, 8, requires_grad=True)
+            return (lambda x: m(x).sum()), (x,), [x]
+
+        code = self._assert_matches_eager(case, budget=0.0)
+        self.assertNotIn("_native_batch_norm_legit_functional", code)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("subclass", [False, True])
+    @parametrize("mutate", [False, True])
+    @parametrize("keep", [False, True])
+    def test_min_cut_recompute_of_input_read(self, keep, mutate, subclass):
+        # Reads of an input are recomputed as before unless the forward mutates it,
+        # whether the mutation is kept in the graph or applied by the epilogue.
+        def f(x, counts, ids):
+            y = torch.where(counts[ids] > self.THRESHOLD, x * 0.5, x).sum()
+            if mutate:
+                counts.add_(1)
+            return y
+
+        def case():
+            x = torch.ones(self.NUM_BINS)
+            counts = torch.zeros(self.NUM_BINS, dtype=torch.float64)
+            if subclass:
+                x, counts = TwoTensor(x, x.clone()), TwoTensor(counts, counts.clone())
+            return f, (x.requires_grad_(), counts, torch.arange(self.NUM_BINS)), [x]
+
+        code = self._assert_matches_eager(case, budget=0.0, keep=keep)
+        self.assertEqual("aten.index.Tensor" in code, not mutate)
+
+    def _default_partition_checkpointed_buffer_read(
+        self, keep, read=lambda buf: buf.view(-1) * 2, **checkpoint_kwargs
+    ):
+        from torch.utils.checkpoint import checkpoint
+
+        def f(x, buf):
+            fn = lambda x: (x * read(buf)).sum()  # noqa: E731
+            y = checkpoint(fn, x, use_reentrant=False, **checkpoint_kwargs)
+            with torch.no_grad():
+                buf.add_(1)
+            return y
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=nop,
+                partition_fn=default_partition,
+                keep_inference_input_mutations=keep,
+            )
+
+        x = torch.ones(4, requires_grad=True)
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend=backend, fullgraph=True)
+        compiled(x, torch.arange(4.0)).backward()
+        return x.grad
+
+    @parametrize("keep", [False, True])
+    def test_default_partition_no_recompute_read_of_mutated_input(self, keep):
+        # Matches the un-checkpointed function: the read sees buf before add_(1).
+        grad = self._default_partition_checkpointed_buffer_read(keep)
+        self.assertEqual(grad, torch.arange(4.0) * 2)
+
+    def _must_recompute_context_fn(self):
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        torch._logging._internal.warning_once.cache_clear()
+        return partial(
+            create_selective_checkpoint_contexts,
+            lambda ctx, op, *args, **kwargs: CheckpointPolicy.MUST_RECOMPUTE,
+        )
+
+    def test_must_recompute_read_of_mutated_input_is_honored(self):
+        context_fn = self._must_recompute_context_fn()
+        with self.assertLogs("torch._functorch.partitioners", "WARNING") as logs:
+            grad = self._default_partition_checkpointed_buffer_read(
+                True, context_fn=context_fn
+            )
+        self.assertIn("Honoring MUST_RECOMPUTE", logs.output[0])
+        # The read is recomputed after add_(1), as in eager checkpointing.
+        self.assertEqual(grad, (torch.arange(4.0) + 1) * 2)
+
+    @torch._functorch.config.patch(unsafe_allow_recompute_of_mutated_input_reads=True)
+    def test_unsafe_allow_recompute_of_mutated_input_reads(self):
+        # The read is recomputed after add_(1), as in eager checkpointing.
+        grad = self._default_partition_checkpointed_buffer_read(True)
+        self.assertEqual(grad, (torch.arange(4.0) + 1) * 2)
+
+    def test_must_recompute_of_metadata_read_does_not_warn(self):
+        context_fn = self._must_recompute_context_fn()
+        with self.assertNoLogs("torch._functorch.partitioners", "WARNING"):
+            grad = self._default_partition_checkpointed_buffer_read(
+                True, read=torch.ones_like, context_fn=context_fn
+            )
+        self.assertEqual(grad, torch.ones(4))
+
     def test_disable_functionalization_ignores_effect_token_metadata(self):
         def fn(args):
             (x,) = args
@@ -13620,6 +14482,78 @@ Expected a .* tangent but got a plain Tensor.""",
         y.backward(grad)
         self.assertEqual(ref_x.grad, x.grad)
 
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_backward_with_overlapping_unfold_output(self):
+        # Each window shares 2 of its 3 rows with the next one (_debug_has_internal_overlap == 2).
+        def fn(x):
+            return x.sin().unfold(0, 3, 1)
+
+        ref_x = torch.randn(4, 8, requires_grad=True)
+        x = ref_x.detach().clone().requires_grad_(True)
+
+        ref_y = fn(ref_x)
+        y = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+
+        self.assertEqual(ref_y, y)
+        self.assertEqual(ref_y.stride(), y.stride())
+        self.assertEqual(torch._debug_has_internal_overlap(y), 2)
+
+        ref_grad = torch.randn(ref_y.shape)
+        grad = ref_grad.detach().clone()
+        ref_y.backward(ref_grad)
+        y.backward(grad)
+
+        self.assertEqual(ref_x.grad, x.grad)
+
+    @parametrize("transpose", [False, True])
+    @parametrize("kv_source", ["input", "intermediate"])
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_dense_grad_of_output_with_gaps_is_not_copied(self, transpose, kv_source):
+        # v holds 5 of every 8 elements of kv, so it has gaps. Its gradient comes
+        # dense in v's dim order (randn_like keeps that order, as empty_like does).
+        def fn(kv):
+            if kv_source == "intermediate":
+                kv = kv.sin()
+            k, v = kv.split([3, 5], dim=-1)
+            return k * 2, v
+
+        backward_args = []
+
+        def backward_compiler(graph, example_inputs):
+            def run(*args):
+                backward_args.extend(args)
+                return graph(*args)
+
+            return run
+
+        compiled = aot_function(
+            fn, fw_compiler=nop, bw_compiler=make_boxed_compiler(backward_compiler)
+        )
+        kv_leaf = torch.randn(6, 4, 8, requires_grad=True)
+        kv = kv_leaf.transpose(0, 1) if transpose else kv_leaf
+
+        k, v = compiled(kv)
+        grad_k, grad_v = torch.randn_like(k), torch.randn_like(v)
+
+        self.assertFalse(torch._prims_common.is_non_overlapping_and_dense_or_false(v))
+        self.assertTrue(
+            torch._prims_common.is_non_overlapping_and_dense_or_false(grad_v)
+        )
+
+        torch.autograd.backward([k, v], [grad_k, grad_v])
+
+        # The compiled backward received grad_v's own memory.
+        received = [
+            arg.data_ptr() for arg in backward_args if isinstance(arg, torch.Tensor)
+        ]
+        self.assertIn(grad_v.data_ptr(), received)
+
+        ref_kv = kv_leaf.detach().clone().requires_grad_(True)
+        ref_k, ref_v = fn(ref_kv.transpose(0, 1) if transpose else ref_kv)
+        torch.autograd.backward([ref_k, ref_v], [grad_k, grad_v])
+
+        self.assertEqual(kv_leaf.grad, ref_kv.grad)
+
     @parametrize("freed_hook", ["pack", "unpack"])
     def test_saved_tensors_hooks_freed_invalidates_cache_entry(self, freed_hook):
         from torch._dynamo.eval_frame import _debug_get_cache_entry_list
@@ -13803,6 +14737,25 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
 
             self.assertEqual(ref_x.grad, x.grad)
 
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_overlapping_output_unfold_tangent(self, device):
+        # https://github.com/pytorch/pytorch/issues/207881
+        # An unfold output has overlapping strides, so the incoming
+        # gradient cannot be coerced into the output's strides.
+        def fn(x):
+            return (2 * x).unfold(0, 2, 1)
+
+        x = torch.zeros(3, device=device, requires_grad=True)
+        weights = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+
+        ref_grad = torch.autograd.grad(fn(x), x, weights)[0]
+
+        x2 = torch.zeros(3, device=device, requires_grad=True)
+        comp_fn = torch.compile(fn, backend="aot_eager")
+        grad = torch.autograd.grad(comp_fn(x2), x2, weights)[0]
+
+        self.assertEqual(ref_grad, grad)
+
     @onlyAccelerator
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
     def test_flex_attn_noncontiguous_tangents(self, device):
@@ -13910,7 +14863,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
     def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
@@ -14059,7 +15012,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 # )
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     def test_saved_tensors_hooks_params(self, device):
         with torch.library._scoped_library("_test_aotdispatch_lib", "FRAGMENT") as lib:
             logged_shapes = []
@@ -14181,7 +15134,7 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
                 self.assertTrue(torch.float64 in logged_dtypes)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "bfloat16, float8")
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
     def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks
@@ -14411,7 +15364,7 @@ symbolic_aot_autograd_failures = {
     ),  # '0 is not tracked with proxy for <torch.fx.experimental.proxy_te..
     xfail(
         "nn.functional.ctc_loss", ""
-    ),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/deco...
+    ),  # aten._ctc_loss.default - DynamicOutputShapeException (list lengths)
     xfail(
         "nn.functional.fractional_max_pool3d", ""
     ),  # rand() received an invalid combination of arguments - g...
@@ -14937,6 +15890,9 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    # Not a bypass: effect tokens fail under the cache, even without aliased
+    # inputs.
+    "test_input_mutation_aliases_other_input_effect_tokens",
 )
 
 
