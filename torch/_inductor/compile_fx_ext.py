@@ -220,9 +220,10 @@ class _WireProtocolInput:
     # applied in the child instead of reading the worker's own backend
     # config state
     backend_configs: dict[str, dict[str, object]]
-    # The parent's torch._functorch.config, which codegen also reads: e.g.
-    # bundled_autograd_cache, which says the compile is saved into an artifact
-    # (Kernel.compile_on_first_launch).
+    # The parent's torch._functorch.config, which codegen also reads, for example
+    # bundled_autograd_cache, which says the compile is saved into an artifact; see
+    # Kernel.compile_on_first_launch. Without the settings that hold callables, which
+    # cannot be sent to the child and which it does not use.
     functorch_config: dict[str, object]
     virtualized: _VirtualizedSerializer
     deterministic_guard_for_testing: (  # type: ignore[name-defined]  # mypy bug
@@ -600,7 +601,7 @@ class _SerializedFxCompile(FxCompile):
                     for m in custom_backend_codegen_configs.values()
                     if m is not None
                 },
-                torch._functorch.config.save_config_portable(),
+                torch._functorch.config.get_serializable_config_copy(),
                 _VirtualizedSerializer.serialize(),
                 deterministic_guard_for_testing,
                 (
