@@ -2557,7 +2557,7 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("___check_type_id(layer.forward", failures[0])
         self.assertIn(
-            "(HINT: This module's forward was replaced with a functools.partial. Dynamo guards the type of that replacement, so replacing it with a different callable (including the module's original forward) or with a functools.partial subclass recompiles.)",
+            "(HINT: This module's forward was replaced with a functools.partial at layer.forward. Dynamo guards the type of that replacement, so replacing it with a different callable (including the module's original forward) or with a functools.partial subclass recompiles.)",
             failures[0],
         )
 
