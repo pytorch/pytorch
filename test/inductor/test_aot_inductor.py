@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import uuid
@@ -46,6 +47,12 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.static_triton_launcher import (
+    _AMDHSA_STATIC_LDS,
+    _hsaco_static_lds,
+    _uses_static_amd_lds,
+    hip_kernel_uses_static_lds,
+)
 from torch._inductor.select_algorithm import TritonTemplate
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
@@ -744,6 +751,34 @@ class AOTInductorTestsTemplate:
                 )
                 FileCheck().check(file_extension).run(code)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    @runOnRocm
+    def test_triton_mm_multi_arch(self):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        example_inputs = (
+            torch.randn(512, 512, device=self.device),
+            torch.randn(512, 512, device=self.device),
+        )
+        # ROCm's clang has more to accept in the IR of a matmul template than
+        # in a pointwise kernel's, such as the alias scopes of its LDS loads.
+        _, code = run_and_get_cpp_code(
+            self.check_model,
+            Model(),
+            example_inputs,
+            options={
+                "aot_inductor.emit_multi_arch_kernel": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+            },
+            atol=1e-3,
+            rtol=1e-3,
+        )
+        # A single-arch kernel is a .hsaco file too.
+        FileCheck().check("_multiarch.hsaco").run(code)
+
     def test_small_constant(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -1103,6 +1138,93 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             }
         ):
             self.check_model(Model(self.device), example_inputs)
+
+    def test_cpp_gemm_template_runtime_folded_weight(self):
+        # The CPP GEMM template packs a constant weight at compile time, which
+        # must not happen to a weight that runtime constant folding computes.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPP GEMM template is CPU only")
+        from torch._inductor import select_algorithm
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
+            timings = benchmark(choices) if benchmark is not None else {}
+            return {
+                choice: timing * 1e6
+                if isinstance(choice, select_algorithm.ExternKernelCaller)
+                else timing
+                for choice, timing in timings.items()
+            }
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CPP,ATEN",
+                    "aot_inductor.use_runtime_constant_folding": True,
+                }
+            ),
+            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
+        ):
+            self.check_model(Model(self.device), example_inputs)
+
+    def test_const_graph_autotune_opt_in(self):
+        # The constant-folding graph runs once at model load, so by default
+        # it must not inherit the slow global tuning passes (max-autotune,
+        # combo-kernel benchmarking), while the main graph keeps them and
+        # default autotuning stays on for both. Setting
+        # `aot_inductor.autotune_const_graph` opts back into tuning it.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        tuning_seen = {}
+        orig_codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def spy(graph, *args, **kwargs):
+            tuning_seen["const" if graph.is_const_graph else "main"] = (
+                config.max_autotune,
+                config.combo_kernels_autotune,
+            )
+            return orig_codegen(graph, *args, **kwargs)
+
+        autotune_patch = {
+            "max_autotune": True,
+            "coordinate_descent_tuning": True,
+            "aot_inductor.use_runtime_constant_folding": True,
+        }
+        with patch.object(GraphLowering, "codegen_with_cpp_wrapper", spy):
+            with config.patch(autotune_patch):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (False, 0))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
+            tuning_seen.clear()
+            with config.patch(
+                {**autotune_patch, "aot_inductor.autotune_const_graph": True}
+            ):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (True, 1))
+            self.assertEqual(tuning_seen["main"], (True, 1))
 
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
@@ -4526,6 +4648,39 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         self.check_model(model, example_inputs)
         self.code_check_count(model, example_inputs, "empty_strided", 2)
 
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_buffer_mutation_runtime_constant_folding(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.zeros(4, 8))
+                self.steps = torch.nn.Buffer(torch.zeros(8))
+                self.weight = torch.nn.Buffer(torch.ones(4, 8))
+
+            def forward(self, x, idx):
+                # Reads of both buffers before and after their in-place
+                # updates must see the run-time values.
+                before = self.steps * 2
+                self.steps.add_(1)
+                self.cache[idx] = x
+                # Computed only from a constant, but then written in place.
+                scratch = self.weight * 2
+                scratch[idx] = x
+                return self.cache * 2 + before + self.steps + scratch
+
+        device = self.device
+        list_example_inputs = [
+            (torch.randn(1, 8, device=device), torch.tensor([i], device=device))
+            for i in (2, 0, 2)
+        ]
+        self.check_model_with_multiple_inputs(
+            Model(),
+            list_example_inputs,
+            options={
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding
+            },
+        )
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_buffer_mutation_4(self):
         if self.device != GPU_TYPE:
@@ -5605,6 +5760,70 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         self.check_model(Model(), (a, b))
 
+    # The dual-wrapper run passes launch parameters through config macros.
+    @requires_autotune_at_compile_time
+    def test_triton_kernel_static_lds_shared_mem(self):
+        # A kernel whose LDS is static is loaded and launched with no dynamic
+        # LDS; otherwise with all of metadata.shared.
+        if self.device != GPU_TYPE or not torch.version.hip:
+            raise unittest.SkipTest("requires a ROCm GPU")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            K,
+            N,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.float16))
+
+        meta = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}
+        launch = {"num_warps": 4, "num_stages": 2}
+        M = N = K = 256
+        grid = (M // 64, N // 64)
+        a = torch.randn(M, K, device=self.device, dtype=torch.float16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.float16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.float16)
+        compiled = matmul_kernel[grid](a, b, c, K, N, **meta, **launch)
+        shared = compiled.metadata.shared
+        self.assertGreater(shared, 0)
+        static = hip_kernel_uses_static_lds(compiled.asm, shared)
+        listing = _AMDHSA_STATIC_LDS.search(compiled.asm["amdgcn"])
+        self.assertIsNotNone(listing)
+        static_lds = int(listing[1])
+        self.assertEqual(_hsaco_static_lds(compiled.asm["hsaco"]), static_lds)
+        self.assertEqual(static, _uses_static_amd_lds() and static_lds >= shared)
+        expected = 0 if static else shared
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.float16)
+                matmul[grid](a, b, c, K, N)
+                return c
+
+        _, code = run_and_get_cpp_code(self.check_model, Model(), (a, b))
+        FileCheck().check(f'"matmul_kernel", {expected}').check(
+            f", {launch['num_warps']}, {expected}, kernel_args_"
+        ).run(code)
+
     @decorateIf(
         unittest.skip("requires triton.tools.tensor_descriptor TMA support"),
         lambda params: params["tma_version"] == "new"
@@ -6569,6 +6788,60 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             "L__self___foo_bar_test_buf": 6,
         }
         self.assertEqual(expected_dtypes, runner.get_constant_names_to_dtypes())
+
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_constants_info_table(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.layers = nn.ModuleList(
+                    nn.Linear(8, 8, device=device) for _ in range(8)
+                )
+                self.w_pre = nn.Buffer(torch.randn(8, 8, device=device))
+                self.scale = nn.Buffer(torch.rand(8, device=device).half())
+                self.gate = nn.Buffer(torch.rand(8, device=device).bfloat16())
+                self.index = nn.Buffer(torch.randperm(8, device=device))
+                self.weight_t = nn.Buffer(torch.randn(16, 8, device=device).t())
+                self.shift = nn.Buffer(torch.randn(24, device=device)[16:])
+                self.bias = nn.Buffer(torch.tensor(0.5, device=device))
+
+            def forward(self, x):
+                x = x @ (torch.relu(self.w_pre.t()) + 1)
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
+                x = x[:, self.index] * self.scale * self.gate + self.shift
+                return x @ self.weight_t + self.bias
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(4, 8, device=self.device),)
+        package_path, code = run_and_get_cpp_code(
+            AOTIRunnerUtil.compile,
+            model,
+            example_inputs,
+            inductor_configs={
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding,
+            },
+        )
+        FileCheck().check("static constexpr ConstantEntry constants[] = {").run(code)
+        FileCheck().check_not("constants_info_[0].name").run(code)
+
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
+        state = model.state_dict()
+        fqns = set(compiled.get_constant_fqns())
+        folded = {fqn for fqn in fqns if fqn.startswith("_FOLDED_CONST_")}
+        self.assertEqual(fqns - folded, set(state))
+        self.assertEqual(bool(folded), runtime_constant_folding)
+
+        new_state = {
+            fqn: t.flip(0) if fqn == "index" else torch.randn_like(t)
+            for fqn, t in state.items()
+        }
+        compiled.load_constants(new_state, check_full_update=False, user_managed=True)
+        model.load_state_dict(new_state)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
 
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
@@ -11072,6 +11345,29 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 dynamic_shapes=dynamic_shapes,
             )
 
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
+
     def test__int_mm(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -13670,6 +13966,75 @@ class AOTInductorTestABICompatibleCpu(TestCase):
     code_check_count = code_check_count
     allow_stack_allocation = False
     use_minimal_arrayref_interface = False
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows OpenMP DLL lifetime")
+    def test_windows_openmp_runtime_unload(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1,)
+
+        size = 65536
+        inputs = (torch.randn(size),)
+        exported = torch.export.export(Model(), inputs)
+        model_path = torch._inductor.aot_compile(
+            exported.module(),
+            inputs,
+            options={"cpp.threads": 2, "cpp.min_chunk_size": 4096},
+        )
+        source = textwrap.dedent(
+            """
+            import ctypes, gc, os, shutil, sys, tempfile
+            import torch
+
+            model_path, size = sys.argv[1], int(sys.argv[2])
+            torch.set_num_threads(2)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            results = []
+            for index in range(8):
+                x = torch.full((size,), float(index))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "model.dll")
+                    shutil.copyfile(model_path, path)
+                    assert kernel32.GetModuleHandleW(path) is None
+                    runner = torch._C._aoti.AOTIModelContainerRunnerCpu(path, 1)
+                    assert kernel32.GetModuleHandleW(path) is not None
+                    output = runner.run([x])[0]
+                    del runner
+                    gc.collect()
+                    assert kernel32.GetModuleHandleW(path) is None
+                    os.remove(path)
+                    results.append((output, x + 1))
+            for output, expected in results:
+                assert torch.equal(output, expected)
+            """
+        )
+        env = {**os.environ, "OMP_NUM_THREADS": "2", "OMP_DYNAMIC": "FALSE"}
+        env.pop("OMP_WAIT_POLICY", None)
+        env.pop("KMP_BLOCKTIME", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Child return code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
 
 
 copy_tests(

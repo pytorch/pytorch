@@ -1929,6 +1929,122 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             self.assertFalse(self.get_manager().running_forwards_with_pending_backwards)
 
+        @torch._functorch.config.patch(
+            {
+                "enable_autograd_cache": True,
+                "autograd_cache_allow_custom_autograd_functions": True,
+            }
+        )
+        @torch._inductor.config.patch(
+            {"fx_graph_cache": True, "fx_graph_remote_cache": False}
+        )
+        @parametrize("aliased", (False, True))
+        @parametrize("graph_partition", (False, True))
+        def test_input_mutated_in_backward(self, device, graph_partition, aliased):
+            # The backward writes to buf, which the forward reads (when aliased,
+            # through the synthetic base of buf and y). The compiled forward
+            # returns a static copy of that input, so the write has to go to the
+            # caller's buf instead, also on an AOTAutogradCache hit.
+            class Fn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x, buf, y):
+                    ctx.save_for_backward(buf)
+                    return x * 2 + buf.sum() + y.sum()
+
+                @staticmethod
+                def backward(ctx, grad):
+                    (buf,) = ctx.saved_tensors
+                    buf.add_(1)
+                    return grad * 2, None, None
+
+            def f(x, buf, y):
+                return Fn.apply(x, buf, y)
+
+            def other_input(buf):
+                return buf.view(-1) if aliased else torch.ones(4, device=device)
+
+            counters.clear()
+            AOTAutogradCache.clear()
+            FxGraphCache.clear()
+            with config.patch(graph_partition=graph_partition):
+                opt_f = torch.compile(f, mode="reduce-overhead")
+                buf, opt_buf = (torch.zeros(4, device=device) for _ in range(2))
+                for _ in range(2):
+                    torch._dynamo.reset()
+                    for _ in range(3):
+                        x, opt_x = (
+                            torch.ones(4, device=device, requires_grad=True)
+                            for _ in range(2)
+                        )
+                        out = f(x, buf, other_input(buf))
+                        opt_out = opt_f(opt_x, opt_buf, other_input(opt_buf))
+                        out.sum().backward()
+                        opt_out.sum().backward()
+                        self.assertEqual(out, opt_out)
+                        self.assertEqual(buf, opt_buf)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            # The forward ran under cudagraphs.
+            self.assertFalse(self.get_manager().new_graph_id().id == 0)
+
+        @torch._functorch.config.patch(
+            {
+                "enable_autograd_cache": True,
+                "autograd_cache_allow_custom_autograd_functions": True,
+            }
+        )
+        @torch._inductor.config.patch(
+            {
+                "fx_graph_cache": True,
+                "fx_graph_remote_cache": False,
+                "triton.cudagraph_support_input_mutation": False,
+            }
+        )
+        @parametrize("graph_partition", (False, True))
+        def test_forward_with_backward_input_mutation_skip(
+            self, device, graph_partition
+        ):
+            # Reproduces the fbcode default (cudagraph_support_input_mutation=False):
+            # only the backward mutates buf, so it skips cudagraphs via
+            # disabled_cudagraphs_reason. It must still mark backward execution so
+            # the cudagraphed forward can advance generations and record a graph.
+            class Fn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x, buf):
+                    ctx.save_for_backward(buf)
+                    return x * 2 + buf.sum()
+
+                @staticmethod
+                def backward(ctx, grad):
+                    (buf,) = ctx.saved_tensors
+                    buf.add_(1)
+                    return grad * 2, None
+
+            def f(x, buf):
+                return Fn.apply(x, buf)
+
+            counters.clear()
+            AOTAutogradCache.clear()
+            FxGraphCache.clear()
+            with config.patch(graph_partition=graph_partition):
+                opt_f = torch.compile(f, mode="reduce-overhead")
+                buf = torch.zeros(4, device=device)
+                for hits in (0, 1):
+                    torch._dynamo.reset()
+                    for _ in range(3):
+                        x = torch.ones(4, device=device, requires_grad=True)
+                        out = opt_f(x, buf)
+                        out.sum().backward()
+                    self.assertEqual(
+                        counters["aot_autograd"]["autograd_cache_hit"], hits
+                    )
+                    self.assertEqual(
+                        counters["aot_autograd"]["autograd_cache_bypass"], 0
+                    )
+                    manager = self.get_manager()
+                    self.assertIsNotNone(manager)
+                    self.assertFalse(manager.running_forwards_with_pending_backwards)
+                    self.assertEqual(manager.new_graph_id().id, 1)
+
         @torch._functorch.config.patch("enable_autograd_cache", True)
         @torch._inductor.config.patch("fx_graph_cache", True)
         @torch._inductor.config.patch("fx_graph_remote_cache", False)
