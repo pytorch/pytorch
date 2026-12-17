@@ -2292,9 +2292,9 @@ class CSEVariable:
         self.dtype = dtype
         self.shape = shape
         # Only set while Kernel.write_index_dtype_as_placeholder is on. True when this
-        # value is an index_expr result, or the int32 result of an op in
-        # _INDEX_DTYPE_AGNOSTIC_OPS on such a value: its dtype records int32, but the
-        # same code computes an int64 value in the int64 version.
+        # value's dtype follows the kernel's index dtype: int32 in the int32 version and
+        # int64 in the int64 version, though dtype records int32. These are index_expr
+        # results and the int32 results of the ops in _INDEX_DTYPE_AGNOSTIC_OPS on them.
         self.index_dtype_derived = False
 
     def __str__(self) -> str:
