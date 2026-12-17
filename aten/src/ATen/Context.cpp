@@ -699,8 +699,9 @@ std::vector<std::string> parseArchList(std::string_view archs) {
 }
 
 // CK ships gfx1250 kernels as B0 code. gfx1250 A0 silicon also reports
-// gfx1250 unless started with HSA_DISABLE_GFX12_STRICT=0, so refuse CK there.
-bool refuseCKOnGfx1250A0(DeviceIndex index) {
+// gfx1250 unless started with HSA_DISABLE_GFX12_STRICT=0, so refuse CK when
+// A0 silicon is exposed as the B0 target. gfx1250-strict (A0) and B0 keep CK.
+bool refuseCKOnGfx1250A0AsB0(DeviceIndex index) {
   if (!detail::getCUDAHooks().isGfx1250A0AsB0Device(index)) {
     return false;
   }
@@ -727,7 +728,7 @@ bool Context::ckSDPASupported() {
     return false;
   }
   for (auto index : c10::irange(detail::getCUDAHooks().deviceCount())) {
-    if (refuseCKOnGfx1250A0(index)) {
+    if (refuseCKOnGfx1250A0AsB0(index)) {
       return false;
     }
     if (!detail::getCUDAHooks().isGPUArch(supported_archs, index)) {
@@ -755,7 +756,7 @@ bool Context::ckGemmSupported() {
       return false;
     }
     for (auto index : c10::irange(detail::getCUDAHooks().deviceCount())) {
-      if (refuseCKOnGfx1250A0(index)) {
+      if (refuseCKOnGfx1250A0AsB0(index)) {
         return false;
       }
       if (!detail::getCUDAHooks().isGPUArch(supported_archs, index)) {
