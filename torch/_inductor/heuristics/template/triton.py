@@ -5455,6 +5455,13 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
 ):
     """Baddbmm specific mixin for the XPU non-persistent bmm template"""
 
+    # TODO(intel/intel-xpu-backend-for-triton#9293): the rank-3 unit-dim
+    # promotion only folds into a block store when the reshape feeds the store
+    # directly, so baddbmm's fp32 addmm_epilogue in between drops it to 16
+    # predicated stores; pointer stores keep store_block2d there because the
+    # tile is aligned, hence 5-22% slower on small non-persistent shapes.
+    descriptor_store = False
+
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
 class XPUMMPlusMMTemplateConfigHeuristic(
