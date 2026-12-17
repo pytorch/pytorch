@@ -837,6 +837,38 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @parametrize("aot_cache", [False, True])
+    def test_cache_guard_different_dynamic_ranges(self, aot_cache):
+        def f(x):
+            return x * 10
+
+        with fresh_cache(), functorch_config.patch(enable_autograd_cache=aot_cache):
+            # Both ranges are strict, so strict_constraint_symbols is identical.
+            # Widening the range must miss even at the same example size.
+            for size, upper, hit in ((5, 10, 0), (5, 20, 0), (7, 20, 1)):
+                torch._dynamo.reset()
+                counters.clear()
+                x = torch.rand(size, 10)
+                torch._dynamo.mark_dynamic(x, 0, min=3, max=upper)
+                compiled = torch.compile(f, fullgraph=True)
+                self.assertEqual(compiled(x), f(x))
+
+                fx = counters["inductor"]
+                self.assertEqual(fx["fxgraph_cache_bypass"], 0)
+                self.assertEqual(fx["fxgraph_cache_miss"], 1 - hit)
+                self.assertEqual(fx["fxgraph_cache_hit"], hit)
+                if aot_cache:
+                    aot = counters["aot_autograd"]
+                    self.assertEqual(aot["autograd_cache_bypass"], 0)
+                    self.assertEqual(aot["autograd_cache_miss"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_saved"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_hit"], hit)
+
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    endpoint = torch.rand(upper, 10)
+                    self.assertEqual(compiled(endpoint), f(endpoint))
+
     def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
         shape_env = mock.Mock()
         evaluate_guards = mock.Mock()

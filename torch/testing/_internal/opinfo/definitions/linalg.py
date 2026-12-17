@@ -276,12 +276,11 @@ def sample_inputs_lu_solve(op_info, device, dtype, requires_grad=False, **kwargs
     grads = (False,) if not requires_grad else (True, False)
     # when requires_grad == True, at least one input has to have requires_grad enabled
     grad_flags = [g for g in product(grads, repeat=2) if not requires_grad or any(g)]
-    adjoint_left = list(product((True, False), repeat=2))
+    adjoint_left = itertools.cycle(product((True, False), repeat=2))
 
     # Neither the grad flags nor adjoint/left depend much on the shape, so rotate them over
     # the shapes instead of crossing them, except that every grad combination is tried on
     # the largest non-empty shapes (n=3, rhs=4).
-    num_samples = 0
     for i, (n, batch, rhs) in enumerate(product(ns, batches, nrhs)):
         A = make_a(*(batch + (n, n)))
         if torch.device(device).type == "mps":
@@ -294,12 +293,10 @@ def sample_inputs_lu_solve(op_info, device, dtype, requires_grad=False, **kwargs
 
         B = make_b(batch + (n, rhs))
 
-        for j in (
-            range(len(grad_flags)) if (n, rhs) == (3, 4) else (i % len(grad_flags),)
-        ):
-            LU_grad, B_grad = grad_flags[j]
+        flags = grad_flags if (n, rhs) == (3, 4) else [grad_flags[i % len(grad_flags)]]
+        for LU_grad, B_grad in flags:
             if is_linalg_lu_solve:
-                adjoint, left = adjoint_left[num_samples % len(adjoint_left)]
+                adjoint, left = next(adjoint_left)
                 yield SampleInput(
                     clone(LU, LU_grad),
                     args=(pivots, clone(B if left else B.mT, B_grad)),
@@ -307,7 +304,6 @@ def sample_inputs_lu_solve(op_info, device, dtype, requires_grad=False, **kwargs
                 )
             else:
                 yield SampleInput(clone(B, B_grad), args=(clone(LU, LU_grad), pivots))
-            num_samples += 1
 
 
 def sample_inputs_linalg_multi_dot(op_info, device, dtype, requires_grad, **kwargs):
@@ -522,25 +518,17 @@ def sample_inputs_matrix_rank(op_info, device, dtype, requires_grad=False, **kwa
             raise AssertionError(f"Expected kwarg_type == 'tensor', got {kwarg_type!r}")
         return torch.ones(inp.shape[:-2], device=device)
 
-    tols = [
-        (atol_type, rtol_type)
-        for tol_type in ["float", "tensor"]
-        for atol_type, rtol_type in product(["none", tol_type], repeat=2)
-        if (atol_type, rtol_type) != ("none", "none")
-    ]
-    tols = list(dict.fromkeys(tols))
     # The tolerance types do not depend on the input, so give each input one float and
     # one tensor combination instead of crossing them.
-    # tols holds one float and one tensor combination per group of len(tols) // 2.
-    group = len(tols) // 2
-    for offset in (0, group):
+    for tol_type in ["float", "tensor"]:
+        # Skip ("none", "none"), the default behavior tested below
+        tols = list(product(["none", tol_type], repeat=2))[1:]
         samples = sample_inputs_linalg_invertible(op_info, device, dtype, requires_grad)
-        for i, sample in enumerate(samples):
+        for sample, (atol_type, rtol_type) in zip(samples, itertools.cycle(tols)):
             if sample.kwargs != {}:
                 raise AssertionError(
                     f"Expected sample.kwargs == {{}}, got {sample.kwargs}"
                 )
-            atol_type, rtol_type = tols[offset + i % group]
             sample.kwargs = {
                 "atol": make_tol_arg(atol_type, sample.input),
                 "rtol": make_tol_arg(rtol_type, sample.input),
@@ -1208,21 +1196,16 @@ def sample_inputs_linalg_solve_triangular(
     # product order so that empty and non-empty ones interleave within the first samples,
     # and the non-empty shapes run with the remaining flags after the others.
     cases = []
-    extra_cases = []
-    num_nonempty = 0
+    extra = []
+    nonempty = 0
     for shape in product(bs, ns, ks):
         if 0 in shape:
             cases.append((shape, flags[len(cases) % len(flags)]))
         else:
-            cases += [
-                (shape, flags[(num_nonempty + 4 * j) % len(flags)]) for j in range(2)
-            ]
-            extra_cases += [
-                (shape, flags[(num_nonempty + 4 * j + 2) % len(flags)])
-                for j in range(2)
-            ]
-            num_nonempty += 1
-    cases += extra_cases
+            cases += [(shape, flags[(nonempty + j) % len(flags)]) for j in (0, 4)]
+            extra += [(shape, flags[(nonempty + j) % len(flags)]) for j in (2, 6)]
+            nonempty += 1
+    cases += extra
     grad_flags = ((True, True), (True, False), (False, True))
 
     for i, ((b, n, k), (left, upper, uni)) in enumerate(cases):

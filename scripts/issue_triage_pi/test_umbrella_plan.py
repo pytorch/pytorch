@@ -55,9 +55,7 @@ class GitHub:
         self.target_error = False
         self.after_labels = None
 
-    def __call__(
-        self, args: list[str], *, read: bool = False, retry: bool = True
-    ) -> str:
+    def __call__(self, args: list[str], *, retry: bool = True) -> str:
         source = f"repos/{REPO}/issues/{SOURCE}"
         comments = source + "/comments?per_page=100"
         if args[0] != "-X":
@@ -85,7 +83,7 @@ class GitHub:
             self.comments.append(
                 {
                     "body": args[-1].removeprefix("body="),
-                    "user": {"login": apply_plan.TRIAGE_BOT},
+                    "user": {"login": "github-actions[bot]"},
                 }
             )
         elif args[1:3] == ["POST", source + "/labels"]:
@@ -442,7 +440,7 @@ class UmbrellaPlanTest(unittest.TestCase):
         link = self.evaluate(plan(), source=source).comment
         api = GitHub(
             labels=["oncall: pt2"],
-            comments=[{"body": link, "user": {"login": apply_plan.TRIAGE_BOT}}],
+            comments=[{"body": link, "user": {"login": "github-actions[bot]"}}],
         )
         proposal = plan(labels=["oncall: pt2"])
         self.assertTrue(self.apply(api, proposal).close)
@@ -453,16 +451,16 @@ class UmbrellaPlanTest(unittest.TestCase):
 
     def test_link_retries_use_all_pages_and_only_matching_bot_markers(self):
         for author, number, added in (
-            (apply_plan.TRIAGE_BOT, 198017, 0),
+            ("github-actions[bot]", 198017, 0),
             ("reporter", 198017, 1),
-            (apply_plan.TRIAGE_BOT, 197554, 1),
+            ("github-actions[bot]", 197554, 1),
         ):
             with self.subTest(author=author, number=number):
                 marker = f"<!-- issue-triage-pi:umbrella:{REPO}#{number} -->"
                 api = GitHub(
                     198017,
                     comments=[
-                        {"body": "earlier", "user": {"login": apply_plan.TRIAGE_BOT}},
+                        {"body": "earlier", "user": {"login": "github-actions[bot]"}},
                         {"body": marker, "user": {"login": author}},
                     ],
                 )

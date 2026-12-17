@@ -7749,15 +7749,8 @@ def sample_inputs_linear_cross_entropy(op_info, device, dtype, requires_grad, *,
         # ignore_index is not supported for probabilities target
         if not (probabilities_target and "ignore_index" in kwargs)
     ]
-    first = [(i, *combo, shapes[i % len(shapes)]) for i, combo in enumerate(combos)]
-    rest = [
-        (i, *combo, shape)
-        for i, combo in enumerate(combos)
-        for shape in shapes
-        if shape != shapes[i % len(shapes)]
-    ]
-    for _, kwargs, probabilities_target, (input_shape, weight_shape) in first:
-        yield make_sample(kwargs, probabilities_target, input_shape, weight_shape)
+    for i, combo in enumerate(combos):
+        yield make_sample(*combo, *shapes[i % len(shapes)])
 
     # In the flavour this call emits: the chunked variants get their options,
     # the reference variant gets none, and `none` keeps its own reduction.
@@ -7772,8 +7765,10 @@ def sample_inputs_linear_cross_entropy(op_info, device, dtype, requires_grad, *,
     yield from _large_logit_linear_cross_entropy_samples(
         device, dtype, requires_grad, **LCEO_kwargs
     )
-    for _, kwargs, probabilities_target, (input_shape, weight_shape) in rest:
-        yield make_sample(kwargs, probabilities_target, input_shape, weight_shape)
+    for i, combo in enumerate(combos):
+        for shape in shapes:
+            if shape != shapes[i % len(shapes)]:
+                yield make_sample(*combo, *shape)
 
 
 def sample_inputs_linear_cross_entropy_chunked(op_info, device, dtype, requires_grad, **kw):
