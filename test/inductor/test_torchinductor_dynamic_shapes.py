@@ -2149,7 +2149,10 @@ else:
                 reads.clear()
                 compiled = torch.compile(fn, dynamic=True)
                 x = torch.rand(60000, device=device)
-                self.assertEqual(compiled(x), fn(x), atol=1e-2, rtol=1e-3)
+                actual, (code, *_) = run_and_get_code(compiled, x)
+                self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-3)
+                # The split scan, whose configs lose XBLOCK.
+                self.assertIn("exclusive_scan_decoupled_lookback", code)
                 self.assertTrue(reads)
                 self.assertTrue(all(reads))
                 launched.clear()
