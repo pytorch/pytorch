@@ -16,7 +16,11 @@ import torch
 from torch._higher_order_ops.flex_attention import _resolve_out_dtype
 from torch._inductor.virtualized import V
 from torch._logging import warning_once
-from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+from torch.fx.experimental.symbolic_shapes import (
+    has_free_unbacked_symbols,
+    statically_known_true,
+    sym_eq,
+)
 from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
 from torch.utils._sympy.functions import CeilDiv, Max
 
@@ -1520,11 +1524,19 @@ def flex_attention_backward(
         fw_subgraph_buffer, mask_graph_buffer, joint_outputs
     )
 
-    if V.graph.sizevars.evaluate_expr(sympy.Eq(Bq, Bkv)):
+    # A statically batch-1 key/value against an unbacked query batch always sums
+    # over the query batch (mathematically the identity at batch 1), as the fake
+    # backward does.
+    kv_broadcast = has_free_unbacked_symbols(
+        Bq
+    ) and V.graph.sizevars.statically_known_equals(Bkv, 1)
+    if not kv_broadcast and V.graph.sizevars.evaluate_expr(sympy.Eq(Bq, Bkv)):
         grad_key = broadcasted_grad_key
         grad_value = broadcasted_grad_value
     else:
-        if not V.graph.sizevars.evaluate_expr(sympy.Gt(Bq, 1) & sympy.Eq(Bkv, 1)):
+        if not kv_broadcast and not V.graph.sizevars.evaluate_expr(
+            sympy.Gt(Bq, 1) & sympy.Eq(Bkv, 1)
+        ):
             raise AssertionError(
                 f"Bq and Bkv must broadcastable. "
                 f"Got Bq={V.graph.sizevars.evaluate_expr(Bq)} "
