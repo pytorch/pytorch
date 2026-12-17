@@ -96,6 +96,7 @@ from torch.testing._internal.common_quantization import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     DeterministicGuard,
+    get_cycles_per_ms,
     HardwareClassification,
     IS_CI,
     IS_FBCODE,
@@ -905,7 +906,7 @@ class AOTInductorTestsTemplate:
 
         # Hold the default stream so that the run below is still queued when
         # the in-place update starts copying; the copies must wait for it.
-        torch.cuda._sleep(1_000_000_000)
+        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
         out = optimized(*example_inputs)
         optimized.load_constants(
             new_weights, check_full_update=True, allow_h2d_copy=True

@@ -4239,7 +4239,7 @@ class SymmMemCleanupTest(TestCase):
 import torch
 import torch.distributed as dist
 from torch._C._distributed_c10d import _SymmetricMemory
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_utils import get_cycles_per_ms, TestCase
 
 test = TestCase()
 device = torch.device({device!r})
@@ -4280,7 +4280,7 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
             torch.cuda.synchronize(device)
             stream = torch.cuda.Stream(device=device)
             with torch.cuda.stream(stream):
-                torch.cuda._sleep(500_000_000)
+                torch.cuda._sleep(int(500 * get_cycles_per_ms()))
                 torch.add(tensor, 1, out=output)
             other_device = (device.index + 1) % torch.cuda.device_count()
             torch.cuda.set_device(other_device)
