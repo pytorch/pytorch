@@ -230,19 +230,25 @@ def from_dlpack(
                     "without copying. Set copy=None or copy=True."
                 )
 
-        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM, DLDeviceType.kDLOneAPI):
-            acc = torch.accelerator.current_accelerator(True)
-            if acc is None or torch._C._torchDeviceToDLDevice(acc)[0] != ext_device[0]:
-                raise RuntimeError(
-                    f"Current accelerator {acc} does not match the external device: {ext_device}"
-                )
-            stream_ptr = torch.accelerator.current_stream(ext_device[1]).native_handle
+        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM):
+            # Not via torch.accelerator, which returns a registered PrivateUse1
+            # backend even on CUDA builds.
+            if not torch.cuda.is_available():
+                raise RuntimeError(f"CUDA is not available for the external device: {ext_device}")
+            stream_ptr = torch.cuda.current_stream(f'cuda:{ext_device[1]}').cuda_stream
 
             if ext_device[0] == DLDeviceType.kDLCUDA:
                 # The array API specify that the default legacy stream must be passed with a value of 1 for CUDA,
                 # see https://data-apis.org/array-api/latest/API_specification/generated/array_api.array.__dlpack__.html#api-specification-generated-array-api-array-dlpack--page-root
                 stream_ptr = 1 if stream_ptr == 0 else stream_ptr
             kwargs["stream"] = stream_ptr
+        elif ext_device[0] == DLDeviceType.kDLOneAPI:
+            acc = torch.accelerator.current_accelerator(True)
+            if acc is None or acc.type != "xpu":
+                raise RuntimeError(
+                    f"Current accelerator {acc} does not match the external device: {ext_device}"
+                )
+            kwargs["stream"] = torch.accelerator.current_stream(ext_device[1]).native_handle
 
         # Try different parameter combinations until one works
         dlpack = None

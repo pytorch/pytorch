@@ -72,30 +72,35 @@ class TestTorchDlPack(TestCase):
 
     @parametrize(
         "dl_device_type",
-        [
-            DLDeviceType.kDLCUDA,
-            DLDeviceType.kDLROCM,
-            DLDeviceType.kDLOneAPI,
-            DLDeviceType.kDLExtDev,
-        ],
+        [DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM, DLDeviceType.kDLOneAPI],
         name_fn=lambda t: t.name,
     )
-    def test_from_dlpack_no_stream_for_foreign_device(self, dl_device_type):
-        cuda_types = (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM)
-        if dl_device_type in cuda_types and torch.cuda.is_available():
+    def test_from_dlpack_raises_for_unavailable_device(self, dl_device_type):
+        if dl_device_type == DLDeviceType.kDLOneAPI:
+            acc = torch.accelerator.current_accelerator(True)
+            if acc is not None and acc.type == "xpu":
+                self.skipTest("OneAPI producers get the current XPU stream")
+        elif torch.cuda.is_available():
             self.skipTest("CUDA and ROCm producers get the current CUDA stream")
-        acc = torch.accelerator.current_accelerator()
-        on_xpu = acc is not None and acc.type == "xpu"
-        if dl_device_type == DLDeviceType.kDLOneAPI and on_xpu:
-            self.skipTest("OneAPI producers get the current XPU stream")
 
+        class DLPackTensor:
+            def __dlpack_device__(self):
+                return (dl_device_type, 0)
+
+            def __dlpack__(self, **kwargs):
+                raise AssertionError("the producer must not be called")
+
+        with self.assertRaisesRegex(RuntimeError, "external device"):
+            from_dlpack(DLPackTensor())
+
+    def test_from_dlpack_no_stream_for_other_devices(self):
         class DLPackTensor:
             def __init__(self, tensor):
                 self.tensor = tensor
                 self.kwargs = None
 
             def __dlpack_device__(self):
-                return (dl_device_type, 0)
+                return (DLDeviceType.kDLExtDev, 0)
 
             def __dlpack__(self, **kwargs):
                 self.kwargs = kwargs
