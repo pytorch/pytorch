@@ -120,16 +120,18 @@ VerbsLib loadVerbs() {
     for (const auto& name : missing) {
       names += (names.empty() ? "" : ", ") + name;
     }
-    lib.error = "libibverbs.so.1 does not have these " +
-        std::string(kVerbsBase) + " symbols: " + names;
     dlclose(h);
-    return lib;
+    VerbsLib out;
+    out.error = "libibverbs.so.1 does not have these " +
+        std::string(kVerbsBase) + " symbols: " + names;
+    return out;
   }
   if (!loadSymbol(h, "ibv_reg_mr_iova2", kVerbsRegMrIova2, lib.reg_mr_iova2)) {
-    lib.error = "libibverbs.so.1 does not have ibv_reg_mr_iova2@" +
-        std::string(kVerbsRegMrIova2) + " (rdma-core 28 or later is required)";
     dlclose(h);
-    return lib;
+    VerbsLib out;
+    out.error = "libibverbs.so.1 does not have ibv_reg_mr_iova2@" +
+        std::string(kVerbsRegMrIova2) + " (rdma-core 28 or later is required)";
+    return out;
   }
   loadSymbol(h, "ibv_reg_dmabuf_mr", kVerbsDmabuf, lib.reg_dmabuf_mr);
   return lib;
