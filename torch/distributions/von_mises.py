@@ -12,59 +12,6 @@ from torch.distributions.utils import broadcast_all, lazy_property
 __all__ = ["VonMises"]
 
 
-def _eval_poly(y, coef):
-    coef = list(coef)
-    result = coef.pop()
-    while coef:
-        result = coef.pop() + y * result
-    return result
-
-
-_I0_COEF_SMALL = [
-    1.0,
-    3.5156229,
-    3.0899424,
-    1.2067492,
-    0.2659732,
-    0.360768e-1,
-    0.45813e-2,
-]
-_I0_COEF_LARGE = [
-    0.39894228,
-    0.1328592e-1,
-    0.225319e-2,
-    -0.157565e-2,
-    0.916281e-2,
-    -0.2057706e-1,
-    0.2635537e-1,
-    -0.1647633e-1,
-    0.392377e-2,
-]
-_I1_COEF_SMALL = [
-    0.5,
-    0.87890594,
-    0.51498869,
-    0.15084934,
-    0.2658733e-1,
-    0.301532e-2,
-    0.32411e-3,
-]
-_I1_COEF_LARGE = [
-    0.39894228,
-    -0.3988024e-1,
-    -0.362018e-2,
-    0.163801e-2,
-    -0.1031555e-1,
-    0.2282967e-1,
-    -0.2895312e-1,
-    0.1787654e-1,
-    -0.420059e-2,
-]
-
-_COEF_SMALL = [_I0_COEF_SMALL, _I1_COEF_SMALL]
-_COEF_LARGE = [_I0_COEF_LARGE, _I1_COEF_LARGE]
-
-
 def _log_modified_bessel_fn(x, order=0):
     """
     Returns ``log(I_order(x))`` for ``x > 0``,
@@ -73,20 +20,49 @@ def _log_modified_bessel_fn(x, order=0):
     if order != 0 and order != 1:
         raise AssertionError(f"order must be 0 or 1, got {order}")
 
-    # compute small solution
-    y = x / 3.75
-    y = y * y
-    small = _eval_poly(y, _COEF_SMALL[order])
-    if order == 1:
-        small = x.abs() * small
-    small = small.log()
+    # i0e(x) = exp(-|x|) * I0(x) and i1e(x) = exp(-|x|) * I1(x) are accurate to
+    # machine precision and do not overflow, unlike a polynomial approximation of
+    # I0 and I1 (which is only accurate to about 1e-7).
+    if order == 0:
+        return torch.special.i0e(x).log() + x.abs()
+    return torch.special.i1e(x).log() + x.abs()
 
-    # compute large solution
-    y = 3.75 / x
-    large = x - 0.5 * x.log() + _eval_poly(y, _COEF_LARGE[order]).log()
 
-    result = torch.where(x < 3.75, small, large)
-    return result
+# Coefficients of the asymptotic expansion of 1 - I1(x) / I0(x) in powers of 1 / x,
+# starting at 1 / x.
+_ONE_MINUS_BESSEL_RATIO_COEF = [
+    1 / 2,
+    1 / 8,
+    1 / 8,
+    25 / 128,
+    13 / 32,
+    1073 / 1024,
+    103 / 32,
+    375733 / 32768,
+]
+
+
+def _one_minus_bessel_ratio(x):
+    """
+    Returns ``1 - I1(x) / I0(x)`` for ``x > 0``.
+
+    For large ``x`` the ratio is close to 1 and the subtraction cancels, so an
+    asymptotic expansion in ``1 / x`` is used there instead.
+    """
+    dtype = x.dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        # Half precision has too few bits for the ratio to survive the subtraction.
+        x = x.float()
+    direct = 1 - torch.special.i1e(x) / torch.special.i0e(x)
+    # 1 - I1(x) / I0(x) ~ 1/(2x) + 1/(8x^2) + 1/(8x^3) + 25/(128x^4) + ...
+    # With these eight terms the relative error is below 1e-14 for x >= 100 and
+    # below 5e-9 for x >= 20, while the direct form loses about 2 * x ulps.
+    t = x.reciprocal()
+    series = torch.zeros_like(t)
+    for coef in reversed(_ONE_MINUS_BESSEL_RATIO_COEF):
+        series = (series + coef) * t
+    switch = 100.0 if x.dtype == torch.float64 else 20.0
+    return torch.where(x < switch, direct, series).to(dtype)
 
 
 @torch.jit.script_if_tracing
@@ -212,10 +188,4 @@ class VonMises(Distribution):
         """
         The provided variance is the circular one.
         """
-        return (
-            1
-            - (
-                _log_modified_bessel_fn(self.concentration, order=1)
-                - _log_modified_bessel_fn(self.concentration, order=0)
-            ).exp()
-        )
+        return _one_minus_bessel_ratio(self.concentration)
