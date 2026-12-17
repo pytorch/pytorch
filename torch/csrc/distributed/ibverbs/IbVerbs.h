@@ -330,7 +330,7 @@ class TORCH_API QueuePair : public c10::intrusive_ptr_target {
       c10::intrusive_ptr<CompletionQueue> recvCq,
       abi::ibv_qp* qp);
   abi::ibv_qp* checked();
-  void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
+  void modifyLocked(abi::ibv_qp_attr& attr, int mask, const char* step);
   void postSend(abi::ibv_send_wr& wr);
 
   const c10::intrusive_ptr<ProtectionDomain> pd_;
