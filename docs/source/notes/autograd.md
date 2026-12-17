@@ -369,6 +369,8 @@ There are two main reasons that limit the applicability of in-place operations:
    and in-place functions will raise an error if the storage of
    modified inputs is referenced by any other {class}`Tensor`.
 
+(inplace-correctness-checks)=
+
 ### In-place correctness checks
 
 Every tensor keeps a version counter, that is incremented every time it is
@@ -502,13 +504,24 @@ torch.stack(outputs).sum().backward()
 print([x.grad.item() for x in inputs])  # [4.0, 6.0]
 ```
 
-Gradient mode is thread-local and enabled by default in new threads.
-Avoid modifying shared tensors in place. Even with a lock, changing a tensor
-saved for backward can cause the backward pass to fail.
+Grad mode is thread-local and enabled by default in new threads. Context
+managers such as {func}`torch.no_grad`, ``torch.inference_mode()`` and
+{class}`torch.autocast` only apply to the thread that enters them, so wrapping
+``pool.map`` in one of them in the submitting thread has no effect inside the
+workers (see {ref}`locally-disable-grad-doc`). Thread pools also reuse worker
+threads, so a task that calls {func}`torch.set_grad_enabled` in function form
+leaves grad mode disabled for later tasks on that worker.
 
-Use threads for this example. PyTorch refuses to serialize non-leaf tensors
-that require gradients, so a process pool cannot return these outputs to the
-parent process.
+Avoid modifying, in place, a shared tensor that another thread's graph saved
+for backward. The version counter check raises an error when backward reads
+the saved tensor, and a write racing with a running backward after it was
+unpacked can silently produce wrong gradients. See
+{ref}`inplace-correctness-checks`.
+
+A process pool cannot be used for this: {mod}`torch.multiprocessing` refuses
+to pickle non-leaf tensors that require gradients, because autograd history
+cannot cross process boundaries. Call ``.detach()`` to send only the data.
+See {ref}`multiprocessing-best-practices`.
 
 ### Concurrency on CPU
 
