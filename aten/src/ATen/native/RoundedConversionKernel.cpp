@@ -47,6 +47,6 @@ void to_dtype_rounded_kernel(
 
 } // namespace
 
-REGISTER_DISPATCH(to_dtype_rounded_stub, &to_dtype_rounded_kernel)
+REGISTER_ALL_CPU_DISPATCH(to_dtype_rounded_stub, &to_dtype_rounded_kernel)
 
 } // namespace at::native
