@@ -8,7 +8,6 @@ from typing_extensions import ParamSpec, TypeVar
 
 import torch
 from torch import Tensor
-from torch.accelerator.graphs import _GraphRNGState
 
 
 if TYPE_CHECKING:
@@ -27,6 +26,26 @@ __all__ = [
 
 _R = TypeVar("_R")
 _P = ParamSpec("_P")
+
+
+class _GraphRNGState:
+    def __init__(self) -> None:
+        self.buffers: list[torch.Tensor] = []
+        self.replay_streams: set[torch.Stream] = set()
+
+    def record_replay(self) -> None:
+        if self.buffers:
+            self.replay_streams.add(torch.xpu.current_stream(self.buffers[0].device))
+
+    def release(self) -> None:
+        for stream in self.replay_streams:
+            try:
+                stream.synchronize()
+            except Exception:
+                pass
+        self.replay_streams.clear()
+        self.buffers.clear()
+
 
 if not hasattr(torch._C, "_XpuStreamBase"):
     # Define dummy base classes
