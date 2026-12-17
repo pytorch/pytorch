@@ -45,9 +45,16 @@ if(ret AND NOT ret EQUAL 0)
   message( FATAL_ERROR "CK Tile FMHA FAILED to generate a list of FWD kernels via Python.")
 endif()
 
+# Receipt 4 emits no split-KV kernels (its dtype test compares against the single
+# string "fp16, bf16"), so use receipt 200, which yields the group-mode kernels the
+# varlen path needs. The filter is <combine>@<split>: paged, no-bias,
+# no-logits-cap, no-sink split kernels (masked and unmasked) plus the combine
+# kernels they pair with.
+set(CK_FMHA_SPLITKV_FILTER "*_nsquant*@*_nlogits_nbias_*mask_lse_nsquant_pagedkv_nsink*")
+
 execute_process(
   COMMAND ${CK_FMHA_GENERATE} ${CK_FMHA_TARGETS} --optdim=32,64,128,256
-  --api fwd_splitkv --receipt 4 --filter "*psdv*_lse*_nsquant*" --list_blobs ${CMAKE_CURRENT_LIST_DIR}/fwd_splitkv_blob_list.txt
+  --api fwd_splitkv --receipt 200 --filter "${CK_FMHA_SPLITKV_FILTER}" --list_blobs ${CMAKE_CURRENT_LIST_DIR}/fwd_splitkv_blob_list.txt
   RESULT_VARIABLE ret
 )
 
@@ -84,7 +91,7 @@ if(ret AND NOT ret EQUAL 0)
   message( FATAL_ERROR "CK Tile FMHA FAILED to generate FWD kernels.")
 endif()
 
-execute_process(COMMAND ${CK_FMHA_GENERATE} ${CK_FMHA_TARGETS} --api fwd_splitkv --optdim=32,64,128,256 --receipt 4 --filter "*psdv*_lse*_nsquant*" --output_dir ${CMAKE_CURRENT_LIST_DIR}
+execute_process(COMMAND ${CK_FMHA_GENERATE} ${CK_FMHA_TARGETS} --api fwd_splitkv --optdim=32,64,128,256 --receipt 200 --filter "${CK_FMHA_SPLITKV_FILTER}" --output_dir ${CMAKE_CURRENT_LIST_DIR}
   RESULT_VARIABLE ret
 )
 

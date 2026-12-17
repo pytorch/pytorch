@@ -1883,7 +1883,11 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
-    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @unittest.skipIf(
+        TEST_WITH_ROCM and not PLATFORM_SUPPORTS_CK_SDPA,
+        "Requires CK SDPA on ROCm",
+    )
+    @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     @parametrize("window_size", [(-1, -1), (-1, 0)])
     @parametrize("paged", [False, True])
@@ -1897,6 +1901,8 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
         has no query token stay unpacked. Either way varlen_attn_out must fill the
         caller's ``out``, and the output and LSE, like those of the same call with the
         KV heads repeated to MHA (never packed), must match an fp64 golden."""
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
         torch.manual_seed(42)
         num_heads, num_kv_heads, head_dim, page_size = 8, 2, 64, 256
         # 5 sequences against 4 query heads per KV head, so that the packed LSE layouts
@@ -1952,15 +1958,28 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
         golden_out, golden_lse, threshold = decode_golden(
             q, kv.k_contiguous, kv.v_contiguous, q_lens, kv_lens, dtype
         )
-        for out, lse in ((out_gqa, lse_gqa), (out_mha, lse_mha)):
+        mha_threshold = threshold
+        if TEST_WITH_ROCM:
+            # CK casts P to the input dtype but normalizes by the fp32 row sum, so the
+            # unpaged reference is off by about one output ulp for single-key rows.
+            ulp = torch.finfo(dtype).eps
+            mha_threshold = max(threshold, 2 * ulp * golden_out.abs().max().item())
+        for out, lse, limit in (
+            (out_gqa, lse_gqa, threshold),
+            (out_mha, lse_mha, mha_threshold),
+        ):
             self.assertFalse(out.isnan().any())
-            self.assertLessEqual((out - golden_out).abs().max().item(), threshold)
+            self.assertLessEqual((out - golden_out).abs().max().item(), limit)
             self.assertEqual(lse.double(), golden_lse, atol=1e-4, rtol=1e-5)
 
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
-    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @unittest.skipIf(
+        TEST_WITH_ROCM and not PLATFORM_SUPPORTS_CK_SDPA,
+        "Requires CK SDPA on ROCm",
+    )
+    @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     @parametrize("num_kv_heads", [8, 2])
     @parametrize("paged", [False, True])
@@ -1974,6 +1993,8 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
         the split-KV kernel; a mixed batch runs unpacked on the standard kernel (split-KV
         with paged KV), so the KV tiles must match at every head dim. Head dim 128 is
         where the standard kernel's KV tile depends on causality (sm86/sm89)."""
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
         torch.manual_seed(42)
         num_heads = 8
         decode_kv_lens = [300, 1, 520]
@@ -2017,11 +2038,17 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
-    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @unittest.skipIf(
+        TEST_WITH_ROCM and not PLATFORM_SUPPORTS_CK_SDPA,
+        "Requires CK SDPA on ROCm",
+    )
+    @setSdpaBackendsToDefaultFinally
     def test_fa2_paged_split_kv_writes_only_out(self, device):
         """Split-KV's combine kernel writes max_seqlen_q rows per sequence whatever
         cu_seqlens_q says. A paged call whose one sequence is shorter than max_seqlen_q
         must therefore not split, or it writes past ``out``."""
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
         torch.manual_seed(42)
         num_heads, head_dim, page_size, num_pages = 4, 64, 256, 4
         q_len, max_q, kv_len = 1, 4, num_pages * page_size
@@ -2062,7 +2089,9 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
         with _use_backend("fa2"), torch.no_grad():
             varlen_attn_out(out, *args, num_splits=2, **paged_kwargs)
             expected = varlen_attn(*args, num_splits=1, **paged_kwargs)
-        self.assertEqual(out, expected)
+        # On CK, splitting changes the reduction order, so outputs differ by a few ulps.
+        tol = {"atol": 1e-3, "rtol": 1.6e-2} if TEST_WITH_ROCM else {}
+        self.assertEqual(out, expected, **tol)
         self.assertEqual(
             buffer[q_len:], torch.full_like(buffer[q_len:], sentinel), atol=0, rtol=0
         )
@@ -2070,13 +2099,23 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
-    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @unittest.skipIf(
+        TEST_WITH_ROCM and not PLATFORM_SUPPORTS_CK_SDPA,
+        "Requires CK SDPA on ROCm",
+    )
+    @decorateIf(
+        unittest.skip("CK supports num_splits > 1 only with paged KV"),
+        lambda p: TEST_WITH_ROCM and not p["paged"],
+    )
+    @setSdpaBackendsToDefaultFinally
     @parametrize("paged", [False, True])
     def test_fa2_causal_gqa_decode_honors_num_splits(self, device, paged):
         """Causal decode-only GQA takes the packed path, the only path on which FA2
         splits KV for several sequences. So num_splits=2 must change the reduction
         order (different bits from one split) and both must match an fp64 golden; an
         unpacked call would run one split whatever num_splits says."""
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
         torch.manual_seed(42)
         num_heads, num_kv_heads, head_dim = 8, 2, 64
         # Every sequence has KV in both splits (2 x 512 tokens at head dim 64).

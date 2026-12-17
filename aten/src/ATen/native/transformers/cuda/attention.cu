@@ -504,8 +504,8 @@ _flash_attention_forward_impl(
 
 #ifdef USE_ROCM
   TORCH_CHECK(
-      !num_splits.has_value(),
-      "num_splits is not supported on ROCm");
+      !num_splits.has_value() || cumulative_sequence_length_q.has_value(),
+      "num_splits is only supported on ROCm for the varlen path");
 #endif  // USE_ROCM
   const int window_left = window_size_left.value_or(-1);
   const int window_right = window_size_right.value_or(-1);
@@ -549,11 +549,8 @@ _flash_attention_forward_impl(
             window_right,
             softcap,
             return_debug_mask,
-            std::nullopt /*gen_*/
-#ifndef USE_ROCM
-            , num_splits.value_or(0)
-#endif
-            );
+            std::nullopt /*gen_*/,
+            num_splits.value_or(0));
   } else {
     std::tie(
         output,
