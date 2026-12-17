@@ -189,11 +189,19 @@ one spare for another thread, such as an autograd worker, so side streams that f
 capture can use the function too.
 
 hipBLASLt handles are created for each thread and stream on first use, and creating one on a
-capturing stream raises an error. Graph capture creates the capture stream's hipBLASLt handle and one
-spare whenever the device supports hipBLASLt, in both workspace modes, so in a capture that forks two
-new side streams running hipBLASLt operations such as ``torch._scaled_mm``, the second raises. Run a
-hipBLASLt operation on each such stream before capture begins. TunableOp's tuning benchmarks must also
-run outside capture. ATen's own rocBLAS handles for eager operations are likewise created for each
+capturing stream raises an error. By default, graph capture prepares the capture stream's hipBLASLt
+handle and one spare whenever the device supports hipBLASLt, in both workspace modes. If two new
+side streams first use hipBLASLt during capture, the second can run out of handles.
+
+Pass the side streams to :class:`torch.cuda.graph` with
+``hipblaslt_streams=[left, right]`` or run a hipBLASLt operation on each stream before capture.
+The argument prepares a handle for the capturing thread on each distinct stream, including the
+capture stream. It also tops up the device's shared pool to one spare per stream for an autograd
+worker. Other threads can consume these spares. All listed streams must be non-default streams
+on the capture device. The caller still needs to fork and join the streams during capture.
+
+TunableOp's tuning benchmarks must also run outside capture.
+ATen's own rocBLAS handles for eager operations are likewise created for each
 thread and stream on first use, which allocates device memory and frees some, synchronizing the
 device. A capture in global mode, the default ``capture_error_mode``, forbids creating either kind of
 handle from every thread, because both allocate device memory. So before one begins, on each thread

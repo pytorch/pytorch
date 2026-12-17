@@ -8,7 +8,7 @@ import typing
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, overload, Self, TYPE_CHECKING, TypeAlias, TypeGuard, Union
 from typing_extensions import ParamSpec, TypeVar
 
@@ -1522,6 +1522,12 @@ class graph:
                 Custom CUDA kernels added outside PyTorch (e.g., via cuLaunchKernel or DLPack) are not
                 tracked by this mechanism.
 
+        hipblaslt_streams (sequence of torch.cuda.Stream, optional): On ROCm, prepare
+            hipBLASLt handles for these non-default side streams on the capture device.
+            The capture stream is included automatically. Duplicate streams count once.
+            The shared pool also gets one spare per distinct stream for a backward
+            worker. The caller must still fork and join the streams during capture.
+
     .. note::
         For effective memory sharing, if you pass a ``pool`` used by a previous capture and the previous capture
         used an explicit ``stream`` argument, you should pass the same ``stream`` argument to this capture.
@@ -1544,6 +1550,8 @@ class graph:
         enable_annotations: bool = False,
         annotation_config: dict[str, typing.Any] | None = None,
         check_input_liveness: bool = False,
+        *,
+        hipblaslt_streams: Sequence[torch.cuda.Stream] = (),
     ):
         self._annotation_config = _parse_annotation_config(annotation_config)
         # Lazy-init of default_capture_stream helps avoid circular-import errors.
@@ -1566,6 +1574,9 @@ class graph:
         self.capture_error_mode = capture_error_mode
         self._enable_annotations = enable_annotations
         self.check_input_liveness = check_input_liveness
+        self.hipblaslt_streams = tuple(hipblaslt_streams)
+        if self.hipblaslt_streams and torch.version.hip is None:
+            raise ValueError("hipblaslt_streams is only supported on ROCm")
 
     def __enter__(self) -> None:
         # Free as much memory as we can for the graph
@@ -1582,6 +1593,10 @@ class graph:
         torch.cuda.empty_cache()
         # pyrefly: ignore [missing-attribute]
         torch._C._host_emptyCache()
+
+        if self.hipblaslt_streams:
+            with torch.cuda.stream(self.capture_stream):
+                torch._C._cuda_prepareCublasLtHandlesForCapture(self.hipblaslt_streams)
 
         # Pick the annotation backend before capture_begin, so that failing to obtain CUPTI
         # raises without a capture already underway.

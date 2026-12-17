@@ -16607,6 +16607,64 @@ class TestCompileKernel(TestCase):
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 class TestCudaDeviceParametrized(TestCase):
     @onlyCUDA
+    @unittest.skipUnless(TEST_WITH_ROCM and TEST_CUDA_GRAPH, "requires HIP graphs")
+    @blas_library_context("cublaslt")
+    def test_graph_hipblaslt_side_streams(self, device):
+        skip_unless_blas_library_selectable("cublaslt")
+        main, left, right = [torch.cuda.Stream(device=device) for _ in range(3)]
+        layers = [nn.Linear(8, 8, device=device) for _ in range(3)]
+        inputs = [torch.randn(4, 8, device=device, requires_grad=True) for _ in layers]
+        params = inputs + [p for layer in layers for p in layer.parameters()]
+
+        def step(streams):
+            for p in params:
+                p.grad = None
+            for side in streams[1:]:
+                if side != streams[0]:
+                    side.wait_stream(streams[0])
+            outputs = []
+            for stream, layer, x in zip(streams, layers, inputs):
+                with torch.cuda.stream(stream):
+                    outputs.append(layer(x))
+            for side in streams[1:]:
+                if side != streams[0]:
+                    streams[0].wait_stream(side)
+            out = torch.stack(outputs)
+            out.square().sum().backward()
+            return [out] + [p.grad for p in params]
+
+        # Warm up the operators without warming any of the capture streams.
+        warmup = torch.cuda.Stream(device=device)
+        warmup.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(warmup):
+            expected = [t.detach().clone() for t in step([warmup] * 3)]
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, stream=main, hipblaslt_streams=[left, right, left]
+        ):
+            actual = step([main, left, right])
+        graph.replay()
+        self.assertEqual(actual, expected)
+
+    @onlyCUDA
+    @unittest.skipUnless(TEST_WITH_ROCM and TEST_CUDA_GRAPH, "requires HIP graphs")
+    def test_graph_hipblaslt_invalid_streams(self, device):
+        main = torch.cuda.Stream(device=device)
+        previous = torch.cuda.current_stream(device)
+        cases = [(torch.cuda.default_stream(device), "non-default")]
+        if TEST_MULTIGPU:
+            other = (main.device.index + 1) % torch.cuda.device_count()
+            cases.append((torch.cuda.Stream(device=other), "capture device"))
+        for side, error in cases:
+            with self.assertRaisesRegex(RuntimeError, error):
+                with torch.cuda.graph(
+                    torch.cuda.CUDAGraph(), stream=main, hipblaslt_streams=[side]
+                ):
+                    self.fail("invalid stream accepted")
+            self.assertEqual(torch.cuda.current_stream(device), previous)
+
+    @onlyCUDA
     @skipIfRocm
     @skipCUDAIf(
         not TEST_BF16 or (torch.backends.cudnn.version() or 0) < 91300,

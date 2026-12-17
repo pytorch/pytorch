@@ -6,6 +6,9 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/pybind.h>
 
+#ifdef USE_ROCM
+#include <ATen/cuda/CUDAContextLight.h>
+#endif
 #include <ATen/cuda/CUDAGraph.h>
 
 // Cargo culted partially from csrc/distributed/c10d/init.cpp
@@ -24,7 +27,14 @@ void THCPGraph_init(PyObject* module) {
   auto torch_C_m = py::handle(module).cast<py::module>();
 
   torch_C_m.def("_graph_pool_handle", &::at::cuda::graph_pool_handle);
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+  torch_C_m.def(
+      "_cuda_prepareCublasLtHandlesForCapture",
+      [](const std::vector<c10::Stream>& streams) {
+        at::cuda::prepareCublasLtHandlesForCapture(streams);
+      },
+      py::call_guard<py::gil_scoped_release>());
+#else
   torch_C_m.attr("_cuda_graph_fill_block_size") =
       ::at::cuda::kGraphFillBlockSize;
 #endif
