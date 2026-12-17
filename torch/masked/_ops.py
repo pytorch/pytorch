@@ -1200,6 +1200,9 @@ def cumsum(
 ) -> Tensor:
     if dtype is None:
         dtype = input.dtype
+        if not (dtype.is_floating_point or dtype.is_complex):
+            # Match torch.sum: integer/bool inputs accumulate in int64.
+            dtype = torch.int64
     dim_ = _canonical_dim(dim, input.ndim)[0]
     mask_input = _combine_input_and_mask(sum, input, mask)
     if mask_input.layout == torch.strided:
@@ -1220,6 +1223,9 @@ def cumprod(
 ) -> Tensor:
     if dtype is None:
         dtype = input.dtype
+        if not (dtype.is_floating_point or dtype.is_complex):
+            # Match torch.prod: integer/bool inputs accumulate in int64.
+            dtype = torch.int64
     dim_ = _canonical_dim(dim, input.ndim)[0]
     mask_input = _combine_input_and_mask(prod, input, mask)
     if mask_input.layout == torch.strided:

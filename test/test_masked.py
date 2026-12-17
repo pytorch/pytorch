@@ -447,6 +447,30 @@ class TestMaskedGeneric(TestCase):
         self.assertEqual(dense, expected)
 
 
+class TestMaskedCumulativeIntPromotion(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_cumsum_cumprod_int_promotion(self):
+        x = torch.tensor([2**30, 2**30, 2**30], dtype=torch.int32)
+        for name in ("cumsum", "cumprod"):
+            expected = getattr(torch, name)(x, 0)
+            actual = getattr(torch.masked, name)(x, 0)
+            self.assertEqual(actual.dtype, expected.dtype)
+            self.assertEqual(actual, expected)
+
+    def test_cumsum_bool(self):
+        x = torch.tensor([True, False, True])
+        out = torch.masked.cumsum(x, 0)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out, torch.cumsum(x, 0))
+
+    def test_explicit_dtype_respected(self):
+        x = torch.tensor([1, 2, 3], dtype=torch.int32)
+        self.assertEqual(
+            torch.masked.cumsum(x, 0, dtype=torch.int32).dtype, torch.int32
+        )
+
+
 instantiate_device_type_tests(TestMasked, globals(), except_for='meta', allow_xpu=True)
 instantiate_parametrized_tests(TestMaskedGeneric)
 
