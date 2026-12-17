@@ -135,7 +135,9 @@ from .output_graph import (
 from .polyfills import impl_MATCH_CLASS, impl_MATCH_KEYS
 from .replay_record import ExecutionRecorder
 from .resume_execution import (
+    can_elide_forwarding_resumes,
     ContinueExecutionCache,
+    forwards_resumed_result,
     IS_TRACING_RESUME_PROLOGUE_VARNAME,
     ReenterWith,
 )
@@ -188,6 +190,7 @@ from .variables.constant import ConstantVariable
 from .variables.ctx_manager import (
     ContextWrappingVariable,
     GenericContextWrappingVariable,
+    NullContextVariable,
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
@@ -3642,6 +3645,42 @@ class InstructionTranslatorBase(
             wrapper, source=GlobalSource(wrapper_name)
         )
 
+    def _forwards_resumed_result(
+        self, resume: Instruction, meta: StackLocalsMetadata
+    ) -> bool:
+        if (
+            not self.current_instruction_push
+            or (
+                not self.block_stack
+                and resume.opname not in ("STORE_FAST", "NOP")
+                and not is_jump_absolute(resume)
+            )
+            or self.output.package is not None
+            or meta.num_stack != len(self.block_stack)
+            or meta.stack_ctx_args
+            or meta.locals_ctx_args
+            or not can_elide_forwarding_resumes()
+        ):
+            return False
+        targets: set[Instruction] = set()
+        for block in self.block_stack:
+            ctx = block.with_context
+            if (
+                type(ctx) is not NullContextVariable
+                or ctx.enter_result is not None
+                or block.target is None
+            ):
+                return False
+            targets.add(block.target)
+        return len(targets) == len(self.block_stack) and forwards_resumed_result(
+            self.f_code,
+            self.instructions,
+            self.indexof,
+            self.current_instruction,
+            resume,
+            targets,
+        )
+
     def create_call_resume_at(
         self,
         inst: Instruction,
@@ -3677,7 +3716,7 @@ class InstructionTranslatorBase(
         # We could also do something similar for RETURN_CONST, but a lot more code is necessary
         # since we would need to track RETURN_CONST values and inject the constant in the right places.
 
-        # Filter out tx'es that are resuming on RETURN_*.
+        # A forwarding frame contributes no instructions to the resume chain.
         txes: list[InstructionTranslatorBase] = []
         idxes: list[int] = []
         resume_insts: list[Instruction] = []
@@ -3688,7 +3727,12 @@ class InstructionTranslatorBase(
                 resume_inst = inst
             else:
                 resume_inst = cur_tx.next_instruction
-            if resume_inst.opname != "RETURN_VALUE":
+            if resume_inst.opname != "RETURN_VALUE" and not (
+                cur_tx is not self
+                and cur_tx._forwards_resumed_result(
+                    resume_inst, all_stack_locals_metadata[idx]
+                )
+            ):
                 txes.append(cur_tx)
                 idxes.append(idx)
                 resume_insts.append(resume_inst)

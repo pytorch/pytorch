@@ -133,7 +133,11 @@ from .pgo import (
     put_code_state,
 )
 from .replay_record import ExecutionRecord
-from .resume_execution import TORCH_DYNAMO_RESUME_IN_PREFIX
+from .resume_execution import (
+    can_elide_forwarding_resumes,
+    TORCH_DYNAMO_RESUME_IN_PREFIX,
+)
+from .source import LocalSource
 from .symbolic_convert import (
     DistributedState,
     ExceptionStack,
@@ -1583,6 +1587,71 @@ def _compile(
                     distributed_state=distributed_state,
                     package=package,
                 )
+        except Unsupported as error:
+            if (
+                not is_resumption_frame
+                or not config.nested_graph_breaks
+                or one_graph
+                or export
+                or package is not None
+                or config.caching_precompile
+                or distributed_state is not None
+            ):
+                raise
+            failed_trace = getattr(error, "_torch_dynamo_tracer_output", None)
+            if (
+                failed_trace is None
+                or failed_trace.error_on_graph_break
+                or (output := failed_trace.output_graph_for_cleanup) is None
+            ):
+                raise
+            failure = output._validated_input_failure(error, code)
+            if failure is None or type(failure.source) is not LocalSource:
+                raise
+
+            # An input-specific failure must not disable later invocations
+            # when a guarded eager fallback cannot be installed.
+            error.apply_to_code = False
+            if not can_elide_forwarding_resumes():
+                raise
+
+            # Keep the assumptions made before the failure as well as the
+            # input guards. A different branch may never realize this input.
+            output.guards.update(set(failure.guards))
+            restore_modes = (
+                torch_function_mode_stack_state_mgr.temp_restore_stack()
+                if torch_function_mode_stack_state_mgr.stack
+                else contextlib.nullcontext()
+            )
+            try:
+                with (
+                    dynamo_timed("build_guards", log_pt2_compile_event=True),
+                    restore_modes,
+                ):
+                    check_fn = CheckFunctionManager(
+                        code, output, cache_entries, hooks.guard_fail_fn
+                    )
+                    # Patched config values are context-local Python state.
+                    check_fn.guard_manager.root.add_lambda_guard(  # noqa: LAMBDA_GUARD
+                        lambda _: can_elide_forwarding_resumes(),
+                        ["can_elide_forwarding_resumes()"],
+                        None,
+                    )
+            except Exception:
+                log.debug("Eager resume guards could not be installed", exc_info=True)
+                raise error from None
+            failed_trace._cleanup_output_graph()
+            return (
+                wrap_guarded_code(
+                    GuardedCode(
+                        code,
+                        check_fn.guard_manager,
+                        compile_id,
+                        "Eager resume with an unsupported input",
+                    )
+                ),
+                failed_trace,
+            )
         except exc.SkipFrame as e:
             if package is not None:
                 # Dynamo runs this frame eagerly from now on, so a load does too.
