@@ -6,7 +6,6 @@ Utility functions for DebugMode: tensor formatting, hashing, stack traces, and h
 import inspect
 import os
 import traceback
-import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -16,7 +15,7 @@ from torch.fx.graph import _parse_stack_trace
 from torch.utils._dtype_abbrs import dtype_abbrs
 from torch.utils._pytree import tree_map
 from torch.utils._traceback import CapturedTraceback
-from torch.utils.weak import WeakIdRef
+from torch.utils.weak import WeakIdKeyDictionary
 
 
 if TYPE_CHECKING:
@@ -72,21 +71,15 @@ def _stringify_dtensor_spec(spec) -> str:
 
 class TensorIdTracker:
     def __init__(self) -> None:
-        self.tensor_memo: dict[WeakIdRef, int] = {}
+        self.tensor_memo = WeakIdKeyDictionary()
         self.next_tensor_id = 0
 
     def _id(self, tensor) -> int:
         with torch._C._DisablePythonDispatcher():
-            o = WeakIdRef(tensor)
-
-            def del_memo() -> None:
-                self.tensor_memo.pop(o, None)
-
-            if o not in self.tensor_memo:
-                weakref.finalize(tensor, del_memo)
-                self.tensor_memo[o] = self.next_tensor_id
+            if tensor not in self.tensor_memo:
+                self.tensor_memo[tensor] = self.next_tensor_id
                 self.next_tensor_id += 1
-            return self.tensor_memo[o]
+            return self.tensor_memo[tensor]
 
 
 def _tensor_debug_string(tensor, attributes, tensor_memo=None) -> str:

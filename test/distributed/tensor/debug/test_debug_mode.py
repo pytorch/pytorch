@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import contextlib
+import gc
 import json
 import math
 import os
@@ -1407,13 +1408,23 @@ class TestDebugModeUtils(TestCase):
         out = torch.utils._debug_mode.hash_tensor_fn(t, use_scalar=True)
         self.assertTrue(isinstance(out, int))
 
-    def test_record_ids_registers_one_finalizer_per_tensor(self):
+    def test_record_ids_does_not_keep_finalizers_or_trackers_alive(self):
         x = torch.randn(4)
-        with DebugMode(record_ids=True):
-            before = len(weakref.finalize._registry)
-            for _ in range(10):
-                x.add_(1)
-            self.assertEqual(len(weakref.finalize._registry) - before, 1)
+        memo_refs = []
+        for _ in range(3):
+            with DebugMode(record_ids=True) as debug_mode:
+                for _ in range(10):
+                    x.add_(1)
+            memo_refs.append(weakref.ref(debug_mode._tensor_memo))
+            del debug_mode
+        gc.collect()
+        self.assertFalse(
+            any(
+                info.weakref() is x
+                for info in tuple(weakref.finalize._registry.values())
+            )
+        )
+        self.assertTrue(all(ref() is None for ref in memo_refs))
 
 
 class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
