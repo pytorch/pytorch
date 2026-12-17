@@ -2548,13 +2548,16 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         see, so compiling it up front would only add compile time.
 
         Not when the output is meant to need no compilation when it runs:
-        - A compile saved into an artifact, which torch._functorch.config.
+        - A compile saved into a precompile artifact, which torch._functorch.config.
           bundled_autograd_cache marks: precompile capture, torch.compile's AOT
           compile, standalone_compile with aot. The artifact ships the kernels its
           compile compiled, and a kernel compiled on its first launch, even during
-          the capture, is not one of them. That config is part of the FX graph cache
-          key, FxGraphHashDetails.precompile_enabled, so a cached compile whose int64
-          version was left for its first launch is not reused for an artifact.
+          the capture, is not one of them. Such a compile does not use the FX graph
+          cache, and its AOTAutograd cache key includes that config, so a cached
+          compile whose int64 version was left for its first launch is not reused
+          for an artifact. torch._dynamo.config.caching_precompile also bundles
+          compiles, but only as a cache: compiling is still allowed where it is
+          loaded, so the int64 version can compile there on its first launch.
           Precompile capture leaves triton.autotune_at_compile_time off when
           incremental autotuning tunes kernels at replay, so the next check does not
           cover it.
