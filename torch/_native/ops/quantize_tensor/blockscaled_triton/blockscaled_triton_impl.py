@@ -61,3 +61,35 @@ def _blockscaled_impl(
                 matrix.resolve_neg(), qdata, scales, block_shape, square=True
             )
     return [qdata.permute(inverse), scales.permute(inverse)]
+
+
+def _blockscaled_impl_dual(
+    input: torch.Tensor,
+    axes: tuple[int, int],
+    qdata_dtype: torch.dtype,
+    block_shape: tuple[int, int],
+) -> list[torch.Tensor]:
+    matrix, qdata, scales, inverse = _prepare_blockscaled(
+        input, axes, qdata_dtype, block_shape
+    )
+    _, qdata_rev, scales_rev, inverse_rev = _prepare_blockscaled(
+        input, (axes[1], axes[0]), qdata_dtype, block_shape
+    )
+    if matrix.numel():
+        from .blockscaled_triton_kernel import quantize_blockscaled_tiled
+
+        quantize_blockscaled_tiled(
+            matrix.resolve_neg(),
+            qdata,
+            scales,
+            (block_shape[1], block_shape[1]),
+            qdata_reverse=qdata_rev,
+            scales_reverse=scales_rev,
+            square=block_shape[0] != 1,
+        )
+    return [
+        qdata.permute(inverse),
+        scales.permute(inverse),
+        qdata_rev.permute(inverse_rev),
+        scales_rev.permute(inverse_rev),
+    ]

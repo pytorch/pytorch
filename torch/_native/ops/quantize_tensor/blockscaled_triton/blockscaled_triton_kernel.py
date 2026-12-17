@@ -118,6 +118,8 @@ def _quantize_blockscaled_tiled_kernel(
     Input,
     QData,
     Scales,
+    QDataReverse,
+    ScalesReverse,
     row_tiles,
     col_tiles,
     row_stride,
@@ -127,6 +129,7 @@ def _quantize_blockscaled_tiled_kernel(
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
     PACK_FP4: tl.constexpr,
+    DUAL: tl.constexpr,
     SQUARE: tl.constexpr,
 ):
     tl.static_assert(not (SQUARE and PACK_FP4), "MXFP4 does not support square scaling")
@@ -149,6 +152,7 @@ def _quantize_blockscaled_tiled_kernel(
     rows = row_tiles * BLOCK_ROWS
     cols = col_tiles * BLOCK_COLS
     out_row = batch * rows + row
+    out_col = batch * cols + col
 
     row_max = tl.max(magnitude, axis=1)
     if SQUARE:
@@ -160,6 +164,21 @@ def _quantize_blockscaled_tiled_kernel(
     byte_col = tile_col * (BLOCK_COLS // PACK) + tl.arange(0, BLOCK_COLS // PACK)
     tl.store(QData + out_row[:, None] * (cols // PACK) + byte_col[None, :], qbytes)
     tl.store(Scales + out_row * col_tiles + tile_col, scale)
+
+    if DUAL:
+        if SQUARE:
+            qbytes_reverse = tl.trans(qbytes)
+        else:
+            scale, reciprocal = _e8m0_scale(tl.max(magnitude, axis=0), PACK_FP4)
+            qbytes_reverse = _quantize_qbytes(
+                tl.trans(values), reciprocal[:, None], PACK_FP4
+            )
+        byte_row = tile_row * (BLOCK_ROWS // PACK) + tl.arange(0, BLOCK_ROWS // PACK)
+        tl.store(
+            QDataReverse + out_col[:, None] * (rows // PACK) + byte_row[None, :],
+            qbytes_reverse,
+        )
+        tl.store(ScalesReverse + out_col * row_tiles + tile_row, scale)
 
 
 def _input_ptr(input: torch.Tensor) -> ConstTensorWrapper:
@@ -200,6 +219,8 @@ def quantize_blockscaled_tiled(
     tile_shape: tuple[int, int],
     *,
     square: bool,
+    qdata_reverse: torch.Tensor | None = None,
+    scales_reverse: torch.Tensor | None = None,
 ) -> None:
     from math import prod
 
@@ -214,6 +235,8 @@ def quantize_blockscaled_tiled(
             _input_ptr(input),
             qdata.view(torch.uint8),
             scales.view(torch.uint8),
+            qdata_reverse.view(torch.uint8) if qdata_reverse is not None else None,
+            scales_reverse.view(torch.uint8) if scales_reverse is not None else None,
             row_blocks,
             col_blocks,
             input.stride(-2),
@@ -223,6 +246,7 @@ def quantize_blockscaled_tiled(
             block_rows,
             block_cols,
             qdata.dtype == torch.float4_e2m1fn_x2,
+            qdata_reverse is not None,
             square,
             enable_fp_fusion=False,
         )
