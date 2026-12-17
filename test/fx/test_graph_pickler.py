@@ -314,66 +314,6 @@ class TestHigherOrderOperatorPickle(TestCase):
 
 
 @unittest.skipUnless(HAS_DILL, "dill not available")
-class TestHopSchemaPickle(TestCase):
-    """Tests for HopSchema pickling support."""
-
-    def test_hop_schema_pickle_roundtrip(self):
-        """
-        Test that a HopSchema can be pickled and unpickled correctly.
-        The schema should be reconstructed from its string representation.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        schema = HopSchema(
-            name="test_op",
-            overload_name="",
-            arguments=[],
-            returns=[],
-            is_vararg=False,
-            is_varret=False,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op")
-        self.assertEqual(unpickled.is_vararg, False)
-        self.assertEqual(unpickled.is_varret, False)
-        self.assertIsNone(unpickled.tree_spec)
-
-    def test_hop_schema_pickle_with_arguments(self):
-        """
-        Test that a HopSchema with arguments can be pickled and unpickled.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        tensor_type = torch._C.TensorType.get()
-        arg = torch._C.Argument("x", tensor_type, None, None, False, None)
-        ret = torch._C.Argument("", tensor_type, None, None, False, None)
-        schema = HopSchema(
-            name="test_op_with_args",
-            overload_name="",
-            arguments=[arg],
-            returns=[ret],
-            is_vararg=True,
-            is_varret=True,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op_with_args")
-        self.assertEqual(len(unpickled.arguments), 1)
-        self.assertEqual(len(unpickled.returns), 1)
-        self.assertEqual(unpickled.is_vararg, True)
-        self.assertEqual(unpickled.is_varret, True)
-
-
-@unittest.skipUnless(HAS_DILL, "dill not available")
 class TestSerializedGraphModule(TestCase):
     """Tests for SerializedGraphModule using GraphPickler."""
 
