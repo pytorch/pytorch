@@ -2,6 +2,7 @@
 
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
+#include <c10/util/Deprecated.h>
 #include <c10/util/llvmMathExtras.h>
 #include <c10/xpu/XPUStream.h>
 
@@ -149,8 +150,14 @@ C10_XPU_API void attachAllocatorTraceTracker(
 
 C10_XPU_API SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0});
 
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr) instead.")
 C10_XPU_API CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr);
 
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19;  please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(handle) instead.")
 C10_XPU_API std::shared_ptr<void> getIpcDevPtr(std::string handle);
 
 C10_XPU_API void createOrIncrefPool(
