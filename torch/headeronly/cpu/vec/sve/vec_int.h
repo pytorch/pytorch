@@ -17,7 +17,6 @@ inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_SVE256)
 
-
 #define VEC_INT_SVE_TEMPLATE(vl, bit)                                         \
   template <>                                                                 \
   struct is_vec_specialized_for<int##bit##_t> : std::bool_constant<true> {};  \
