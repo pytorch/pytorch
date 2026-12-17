@@ -492,19 +492,18 @@ installed, `torch.sum`, `torch.mean`, `torch.amax` and `torch.amin`, and `torch.
 `dim`, are overridden by default for float16, bfloat16 and float32 inputs. `sum`, `mean`
 and `prod` results can differ bitwise from ATen's, since the kernels accumulate in FP32 in
 a different reduction order, so code that switches between the overrides and ATen should
-not expect bitwise-equal results. When a row's width or stride is not a multiple of 16 bytes,
-rows start at different alignments and can fold their unaligned edges separately, so
-identical rows can also differ from each other in the last bits. `amax` and `amin` results
-are equal in value, though the sign of zero and NaN payloads
-can differ. The overrides replace the ATen CUDA kernels, so
-internal callers such as autograd's `sum_to` are served too, CUDA graph captures and
-profiler traces show the CuTeDSL kernels in place of ATen's, and a CuTeDSL compile or
-launch failure on a served call raises rather than falling back to ATen. By default the
-Python `out=` overloads
-(`sum.IntList_out`, `mean.out`, `mean.dtype_out`, `amax.out`, `amin.out` and
-`prod.int_out`), full `prod()` and declined inputs (such as 0-d, empty or not 16-byte
-aligned ones) stay on ATen, so `torch.sum(x, 1)` and `torch.sum(x, 1, out=o)` can differ
-bitwise; `aten::sum.out` routes through `sum.dim_IntList` and is served. Setting
+not expect bitwise-equal results. When the row stride is not a multiple of 16 bytes, rows
+start at different alignments and can fold their unaligned edges separately, so identical
+rows can also differ from each other in the last bits. `amax` and `amin` results are equal
+in value, though the sign of zero and NaN payloads can differ. The overrides replace the
+ATen CUDA kernels, so internal callers such as autograd's `sum_to` are served too, CUDA
+graph captures and profiler traces show the CuTeDSL kernels in place of ATen's, and a
+CuTeDSL compile or launch failure on a served call raises rather than falling back to
+ATen. By default the Python `out=` overloads (`sum.IntList_out`, `mean.out`,
+`mean.dtype_out`, `amax.out`, `amin.out` and `prod.int_out`), full `prod()` and declined
+inputs (such as 0-d or empty ones, or ones whose data pointer is not 16-byte aligned) stay
+on ATen, so `torch.sum(x, 1)` and `torch.sum(x, 1, out=o)` can differ bitwise;
+`aten::sum.out` routes through `sum.dim_IntList` and is served. Setting
 `PYTORCH_NATIVE_INNER_TREE` to `1` puts served calls in inner-tree order, warning once
 per reason and running unordered where a layout cannot take it; `strict` raises there
 instead, `""` or `0` leaves the order off, and any other value makes served calls raise

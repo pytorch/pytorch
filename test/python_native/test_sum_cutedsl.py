@@ -393,10 +393,13 @@ class TestSumCuteDSLOverride(TestCase):
         self.assertEqual(out.view(torch.int32), expected.view(torch.int32))
         self.assertEqual(storage[::2], torch.full_like(storage[::2], -1.0))
 
-    def test_out_condition_materializes_and_allocates_nothing(self):
+    def test_out_condition_neither_materializes_nor_allocates(self):
         """Check out= in the condition without materializing a copy-on-write input or
         allocating the span a strided out's strides cover (here 32 MiB for 512 bytes of
         outputs). Copy-on-write and subclass outs decline, at either keepdim."""
+        probe = torch._lazy_clone(torch.empty(1, device="cuda"))
+        if not torch._C._is_cow_tensor(probe):
+            self.skipTest("allocator does not support COW sharing")
         x = torch.randn(128, 512, device="cuda")
         out = torch.empty(128, 65536, device="cuda")[:, 0]
         torch.cuda.synchronize()
@@ -409,8 +412,6 @@ class TestSumCuteDSLOverride(TestCase):
             param = torch.nn.Parameter(torch.empty(shape, device="cuda"), False)
             self.assertFalse(cutedsl_impl._out_cond(x, [1], keepdim, out=param))
         x = torch._lazy_clone(x)
-        if not torch._C._is_cow_tensor(x):
-            self.skipTest("allocator does not support COW sharing")
         self.assertTrue(cutedsl_impl._out_cond(x, [1], out=out))
         for keepdim, shape in shapes.items():
             cow = torch._lazy_clone(torch.empty(shape, device="cuda"))
