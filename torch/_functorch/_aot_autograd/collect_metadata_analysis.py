@@ -83,6 +83,10 @@ static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_input
 # We assume tangents memory format to be similar to corresponding output's memory_format.
 # The idea is that we are technically making a guess about the strides of our tangents,
 # while we trace out the joint.
+# When guess_tangent_strides_as_outputs is True, dense static outputs keep their strides,
+# while other non-dense static outputs not caught by the expand check (e.g. split gaps or
+# unfold overlap) guess dense strides in the output's dim order (`MemoryFormatMeta.from_tensor`):
+# their own strides would copy every dense gradient, and with overlap lose values during coercion.
 # If runtime specified tangents will not have the same memory format as predicted traced tangents,
 # we coerce them at runtime to traced tangents memory format.
 
@@ -107,6 +111,12 @@ def coerce_tangent_and_suggest_memory_format(
         # pyrefly: ignore [bad-argument-type]
         out = out.contiguous(memory_format=memory_format.memory_format)
         updated = was is not out
+    # pyrefly: ignore [missing-attribute]
+    elif memory_format.stride != out.stride():
+        # from_tensor guessed strides the output does not have: trace the tangent with them.
+        # pyrefly: ignore [missing-attribute, bad-argument-type]
+        out = out.new_empty_strided(memory_format.size, memory_format.stride)
+        updated = True
 
     # For subclass we keep memory format of outer strides at the beginning of the list
     out_memory_format = [memory_format] if is_subclass else memory_format
@@ -741,6 +751,9 @@ from a multi-output view call"
                     view_meta_sequence = ViewMetaSequence(o)
 
             requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
+            requires_grad_for_backward = requires_grad and (
+                o._base is None or grad_fn is not None
+            )
             out_info = OutputAliasInfo(
                 output_type=output_type,
                 raw_type=type(o),
@@ -750,8 +763,19 @@ from a multi-output view call"
                 # A view created under no_grad() inherits requires_grad from
                 # its base but has no grad_fn and does not participate in
                 # differentiation.
-                requires_grad_for_backward=requires_grad
-                and (o._base is None or grad_fn is not None),
+                requires_grad_for_backward=requires_grad_for_backward,
+                replay_under_no_grad=(
+                    output_type
+                    in (
+                        OutputType.alias_of_input,
+                        OutputType.alias_of_intermediate,
+                        OutputType.alias_of_intermediate_save_as_output,
+                        OutputType.alias_of_intermediate_base_is_user_output,
+                    )
+                    and prior_grad_enabled
+                    and requires_grad
+                    and not requires_grad_for_backward
+                ),
                 view_meta_sequence=view_meta_sequence,
             )
             output_info.append(out_info)
