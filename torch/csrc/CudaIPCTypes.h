@@ -3,7 +3,6 @@
 #include <ATen/DeviceIPC.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/util/Logging.h>
 #include <cuda_runtime_api.h>
 #include <torch/csrc/Export.h>
 
