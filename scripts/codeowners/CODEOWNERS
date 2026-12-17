@@ -368,7 +368,6 @@
 /test/test_autograd_fallback.py @soulitzer
 #
 # [core_csrc_misc]
-# /torch/csrc/CudaIPCTypes.cpp
 # /torch/csrc/CudaIPCTypes.h
 # /torch/csrc/DataLoader.cpp
 # /torch/csrc/DataLoader.h

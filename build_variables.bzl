@@ -753,7 +753,6 @@ def libtorch_sources(gencode_pattern = ":generate-code[{}]"):
     )
 
 libtorch_cuda_core_sources = [
-    "torch/csrc/CudaIPCTypes.cpp",
     "torch/csrc/cuda/comm.cpp",
     "torch/csrc/cuda/memory_snapshot.cpp",
     "torch/csrc/cuda/CUDAPluggableAllocator.cpp",
