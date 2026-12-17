@@ -1535,6 +1535,8 @@ aten_native_source_non_codegen_list = [
     "aten/src/ATen/native/Repeat.cpp",
     "aten/src/ATen/native/ReplicationPadding.cpp",
     "aten/src/ATen/native/Resize.cpp",
+    "aten/src/ATen/native/RoundedConversion.cpp",
+    "aten/src/ATen/native/RoundedConversionKernel.cpp",
     "aten/src/ATen/native/RowwisePrune.cpp",
     "aten/src/ATen/native/SegmentReduce.cpp",
     "aten/src/ATen/native/Scalar.cpp",
