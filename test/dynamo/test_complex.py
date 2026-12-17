@@ -405,6 +405,35 @@ class ComplexTests(ComplexDynamoTestCase):
         self.assertTrue(bwd_complex_ops)
         self.assertLessEqual(set(bwd_complex_ops), allowed)
 
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @parametrize("tangent", ["plain", "conj", "neg"])
+    @parametrize(
+        "case", ["ifft", "fft", "conj", "conj_transposed", "neg_view", "real"]
+    )
+    def test_tangent_conj_neg_bits(self, backend, tangent, case):
+        # The tangent's conj/neg bits need not match those of the output.
+        fn = {
+            "ifft": torch.fft.ifft,
+            "fft": torch.fft.fft,
+            "conj": lambda x: (x * (1 + 2j)).conj(),
+            "conj_transposed": lambda x: (x.mT * (1 + 2j)).conj(),
+            "neg_view": lambda x: torch._neg_view(x * (1 + 2j)),
+            "real": torch.sin,
+        }[case]
+        x = torch.randn(4, 6, requires_grad=True)
+        ref = fn(x)
+        grad = torch.randn(ref.shape, dtype=ref.dtype)
+        if tangent == "conj":
+            grad = grad.conj()
+        elif tangent == "neg":
+            grad = torch._neg_view(grad)
+
+        out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+        self.assertEqual(out, ref)
+        self.assertEqual(
+            torch.autograd.grad(out, x, grad), torch.autograd.grad(ref, x, grad)
+        )
+
     def test_aliasing_semantics(self):
         def mutate():
             a = torch.ones(2, 2, dtype=torch.complex64)
