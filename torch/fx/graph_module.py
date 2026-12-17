@@ -168,6 +168,9 @@ def _method_from_src(
 
 
 def _format_import_statement(name: str, obj: object, importer: Importer) -> str:
+    if isinstance(obj, str):
+        # Forward-reference string annotations are globals in generated code.
+        return f"{name} = {obj!r}"
     if name in _custom_builtins:
         return _custom_builtins[name].import_str
     if _is_from_torch(name):
@@ -179,11 +182,7 @@ def _format_import_statement(name: str, obj: object, importer: Importer) -> str:
 def _format_import_block(globals: dict[str, Any], importer: Importer) -> str:
     import_strs: set[str] = set()
     for name, obj in globals.items():
-        if isinstance(obj, str):
-            # Forward-reference string annotations are globals in generated code.
-            import_strs.add(f"{name} = {obj!r}")
-        else:
-            import_strs.add(_format_import_statement(name, obj, importer))
+        import_strs.add(_format_import_statement(name, obj, importer))
     # Sort the imports so we have a stable import block that allows us to
     # hash the graph module and get a consistent key for use in a cache.
     return "\n".join(sorted(import_strs))
