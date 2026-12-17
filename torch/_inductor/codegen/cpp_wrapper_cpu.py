@@ -1336,13 +1336,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
         inputs_info_[0].name = "input0";
         inputs_info_[0].dtype = "torch.float16";
         ...
-        constants_info_[0].name = "L__self___weight";
-        constants_info_[0].dtype = at::kFloat;
-        constants_info_[0].offset = 0;
-        constants_info_[0].data_size = 8192;
-        constants_info_[0].shape = {64, 32};
-        constants_info_[0].stride = {32, 1};
-        ...
+        static constexpr int64_t constants_dims[] = {64, 32, 32, 1};
+        struct ConstantEntry { ... };
+        static constexpr ConstantEntry constants[] = {
+            {"L__self___weight", &cached_torch_dtype_float32, ..., "weight"},
+        };
+        for (size_t idx = 0; idx < 1; ++idx) {
+            ... // fill constants_info_[idx] from constants[idx]
+        }
         outputs_info_[0].name = "output0";
         outputs_info_[0].dtype = "torch.float16";
         }
@@ -1381,16 +1382,21 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 for name in V.graph.constants
                 if name not in V.graph.folded_constants
             )
+            # One constexpr table row per constant, copied into constants_info_ by a
+            # single loop: per-constant statements make the constructor O(constants)
+            # code, which C++ compilers optimize superlinearly. Rows point at the
+            # cached dtype/device/layout values, which are only set at load time.
+            dims: list[str] = []
+            num_dims = 0
+            entries: list[str] = []
+            opaque_metadata: list[str] = []
             for idx, name in enumerate(V.graph.constants.keys()):
                 tensor = V.graph.get_original_value_of_constant(name)
                 if not isinstance(tensor, torch.Tensor):
                     raise AssertionError(
                         f"expected constant {name} to be a Tensor, got {type(tensor)}"
                     )
-                self.prefix.writeline(f"""constants_info_[{idx}].name = "{name}";""")
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].dtype = {self.codegen_dtype(tensor.dtype)};"
-                )
+                dtype = self.codegen_dtype(tensor.dtype)
                 # Mixed-device constants are only supported when the secondary device is CPU
                 if tensor.device.type != self.device and tensor.device.type != "cpu":
                     raise AssertionError(
@@ -1400,12 +1406,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     )
                 # device_index is not needed because it can be set at runtime
                 device_type, _ = self.codegen_device(tensor.device).split(", ")
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].device_type = {device_type};"
-                )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].offset = {tensor.storage_offset()};"
-                )
 
                 # If constants to serialize contain cpu tensors, we always align data_size it to 64.
                 # When loading the constants, the valid data will depends on the size
@@ -1415,14 +1415,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     if tensor.is_mkldnn
                     else tensor.untyped_storage().nbytes()
                 )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].data_size = {data_size if all_cuda else _align(data_size)};"
-                )
+                if not all_cuda:
+                    data_size = _align(data_size)
 
                 from_folded = "true" if name in V.graph.folded_constants else "false"
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].from_folded = {from_folded};"
-                )
 
                 if name in V.graph.folded_constants:
                     constant_type_str = "FoldedConstant"
@@ -1440,20 +1436,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     constant_type_str = "Buffer"
                 else:
                     constant_type_str = "Unknown"
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].type = static_cast<int32_t>(torch::aot_inductor::ConstantType::{constant_type_str});"
-                )
 
-                size_str = ", ".join([str(s) for s in tensor.size()])
-                self.prefix.writeline(f"constants_info_[{idx}].shape = {{{size_str}}};")
-
-                stride_str = ", ".join([str(s) for s in tensor.stride()])
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].stride = {{{stride_str}}};"
-                )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].layout = static_cast<int32_t>({self.codegen_layout(tensor.layout)});"
-                )
+                sizes_and_strides = [*tensor.size(), *tensor.stride()]
+                if sizes_and_strides:
+                    dims.append(", ".join(str(s) for s in sizes_and_strides) + ",")
+                layout = self.codegen_layout(tensor.layout)
 
                 if tensor.is_mkldnn:
                     opaque_metadata_tensor = torch.ops.mkldnn._get_mkldnn_serialized_md(
@@ -1464,7 +1451,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
                     opaque_metadata_list = opaque_metadata_tensor.tolist()
                     opaque_metadata_str = self.codegen_shape_tuple(opaque_metadata_list)
-                    self.prefix.writeline(
+                    opaque_metadata.append(
                         f"constants_info_[{idx}].opaque_metadata = {opaque_metadata_str};"
                     )
                 if name in V.graph.dynamo_flat_name_to_original_fqn:
@@ -1475,9 +1462,63 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     original_fqn = V.graph.allocated_constant_name[name]
                 else:
                     raise AssertionError("original_fqn must be set for constant")
-                self.prefix.writeline(
-                    f"""constants_info_[{idx}].original_fqn = "{original_fqn}";"""
+                entries.append(
+                    f'{{"{name}", &{dtype}, &{device_type}, {tensor.storage_offset()}, '
+                    f"{data_size}, {from_folded}, "
+                    f"torch::aot_inductor::ConstantType::{constant_type_str}, "
+                    f'{tensor.dim()}, {num_dims}, &{layout}, "{original_fqn}"}},'
                 )
+                num_dims += len(sizes_and_strides)
+            if entries:
+                self.prefix.writeline("static constexpr int64_t constants_dims[] = {")
+                with self.prefix.indent():
+                    # C++ has no zero-length arrays, and all constants may be 0-d.
+                    self.prefix.writelines(dims or ["0"])
+                self.prefix.splice(
+                    """
+                    };
+                    struct ConstantEntry {
+                        const char* name;
+                        const int32_t* dtype;
+                        const int32_t* device_type;
+                        int64_t offset;
+                        size_t data_size;
+                        bool from_folded;
+                        torch::aot_inductor::ConstantType type;
+                        int64_t ndim;
+                        size_t dims_offset;
+                        const int32_t* layout;
+                        const char* original_fqn;
+                    };
+                    static constexpr ConstantEntry constants[] = {
+                    """,
+                    strip=True,
+                )
+                with self.prefix.indent():
+                    self.prefix.writelines(entries)
+                self.prefix.splice(
+                    f"""
+                    }};
+                    for (size_t idx = 0; idx < {len(entries)}; ++idx) {{
+                        const auto& entry = constants[idx];
+                        auto& info = constants_info_[idx];
+                        const int64_t* sizes = constants_dims + entry.dims_offset;
+                        info.name = entry.name;
+                        info.dtype = *entry.dtype;
+                        info.device_type = *entry.device_type;
+                        info.offset = entry.offset;
+                        info.data_size = entry.data_size;
+                        info.from_folded = entry.from_folded;
+                        info.type = static_cast<int32_t>(entry.type);
+                        info.shape.assign(sizes, sizes + entry.ndim);
+                        info.stride.assign(sizes + entry.ndim, sizes + 2 * entry.ndim);
+                        info.layout = *entry.layout;
+                        info.original_fqn = entry.original_fqn;
+                    }}
+                    """,
+                    strip=True,
+                )
+                self.prefix.writelines(opaque_metadata)
             self.prefix.writeline("update_constants_map(std::move(constants_map));")
             self.prefix.writeline("update_constants_array(std::move(constants_array));")
 
@@ -2684,7 +2725,15 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self,
+        name,
+        device,
+        dtype,
+        shape,
+        stride,
+        allocation_shape=None,
+        is_pinned=False,
+        borrow=False,
     ):
         """Emit C++ to allocate a tensor handle via aoti_torch_empty_strided.
 
@@ -3355,10 +3404,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
                         a.node.expr if isinstance(a, torch.SymInt) else a for a in arg
                     ]
                     new_int_args.extend([cexpr(expr) for expr in expressions])
-                # List[Scalar]
-                elif isinstance(arg_type.getElementType(), torch.NumberType):
-                    # Only treat int Scalar as dynamic
-                    is_int_type = [isinstance(a, int) for a in arg]
+                # List[Scalar] or List[Optional[Scalar]]
+                elif arg_type.getElementType() in (
+                    torch.NumberType.get(),
+                    torch.OptionalType(torch.NumberType.get()),
+                ):
+                    # Only treat int Scalar as dynamic. `bool` is an int
+                    # subclass but is serialized as_bools and prefilled statically.
+                    is_int_type = [type(a) is int for a in arg]
                     if any(is_int_type):
                         if not all(is_int_type):
                             raise AssertionError(
@@ -4173,6 +4226,11 @@ if (!custom_op_wrapper) {
                         raise AssertionError(type(raw_arg))
                     list_var = next_tmp("tmp_list")
                     elem_type = arg_type.getElementType()
+                    # SymInts are concrete at runtime. Box a SymInt[] as an int
+                    # list, as eager dispatch does: kernels registered with an
+                    # int[] signature only unbox lists tagged as ints.
+                    if isinstance(elem_type, torch.SymIntType):
+                        elem_type = torch.IntType.get()
                     dispatch_lines.writeline(
                         f"c10::impl::GenericList {list_var}({type_expr(elem_type)});"
                     )

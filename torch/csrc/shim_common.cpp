@@ -1,3 +1,4 @@
+#include <ATen/core/operator_name.h>
 #include <ATen/cpu/Utils.h>
 #include <ATen/native/CPUBlas.h>
 #include <c10/core/Device.h>
@@ -503,11 +504,12 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
 // Currently this only adapts the argument stack.
 // C++ default argument resolution will happen at compile time in the
 // torch/csrc/stable/ops.h header, so extensions always pass complete argument
-// lists for the version they build against's schema. As such, this is only
-// needed if a new argument is added to the schema
+// lists for the version they build against's schema. As such, you would need
+// these adapters for when a new argument is added to the schema, the schema
+// is reordered, or an argument changes type.
 //
-// This is not declared in the stable shim.h,
-// so we **do not make any guarantees that the signature of this will not
+// This is not declared in the stable shim.h.
+// Thus, we **do not make any guarantees that the signature of this will not
 // change**. If there is a need to define similar infrastructure for the returns
 // of an aten function we can update this.
 
@@ -522,7 +524,7 @@ using SchemaAdapterFn = std::function<torch::jit::Stack(
 class SchemaAdapterRegistry {
  private:
   std::unordered_map<
-      std::string,
+      c10::OperatorName,
       std::vector<std::pair<uint64_t, SchemaAdapterFn>>>
       adapters_;
 
@@ -533,7 +535,7 @@ class SchemaAdapterRegistry {
   }
 
   void register_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t
           applies_to_versions_below, // versions below this need the adapter
       SchemaAdapterFn adapter) {
@@ -547,7 +549,7 @@ class SchemaAdapterRegistry {
   }
 
   std::optional<SchemaAdapterFn> get_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t extension_version) {
     auto it = adapters_.find(op_name);
     if (it == adapters_.end())
@@ -565,29 +567,37 @@ class SchemaAdapterRegistry {
 
 // Internal API for registering adapters that define how to convert the
 // StableIValue  **argument** stack to an IValue stack when changes are
-// made to the schema of a function. adapter_fn will be used if
-// extension_build_version < applies_to_versions_below.
+// made to the schema of a function. Pass the namespace-qualified op_name
+// without an overload suffix (e.g. "aten::sort") and the overload_name
+// separately (e.g. "stable", or "" for the default).
+// For that exact overload, lookup selects the adapter with the lowest
+// applies_to_versions_below greater than extension_build_version.
 [[maybe_unused]] AOTITorchError register_schema_adapter(
     const char* op_name,
+    const char* overload_name,
     uint64_t applies_to_versions_below,
     SchemaAdapterFn adapter_fn) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto& registry = SchemaAdapterRegistry::instance();
     registry.register_adapter(
-        std::string(op_name), applies_to_versions_below, std::move(adapter_fn));
+        {op_name, overload_name},
+        applies_to_versions_below,
+        std::move(adapter_fn));
   });
 }
 
 } // namespace
 
-// Function to register test schema adapters for _test_schema_upgrader
+// Register schema adapters at library load time.
 // This demonstrates the adapter registration pattern (internal use only)
 static AOTITorchError _register_adapters() {
   // ** Schema adapters should be registered here**
-  // Refer to https://github.com/pytorch/pytorch/pull/165284/ for an example.
+  // See https://github.com/pytorch/pytorch/pull/206847 for a worked example of
+  // build-based schema adaptation. Pass the overload separately as shown below.
   //
   // if (auto err = register_schema_adapter(
   //         "aten::your_op",
+  //         "", // default overload
   //         VERSION_FOO, // applies to versions < VERSION_FOO
   //         adapt_v1_to_vfoo)) {
   //   return err;
@@ -595,10 +605,10 @@ static AOTITorchError _register_adapters() {
   return AOTI_TORCH_SUCCESS;
 }
 
-// Static initialization to automatically register test adapters
+// Static initialization to automatically register schema adapters
 static struct AdapterInitializer {
   AdapterInitializer() {
-    // Register the test adapters when the library loads
+    // Register the adapters when the library loads
     _register_adapters();
   }
 } adapter_initializer;
@@ -622,7 +632,7 @@ static void call_dispatcher(
   // Check if we need an adapter for this operation
   auto adapter = use_schema_adapters
       ? SchemaAdapterRegistry::instance().get_adapter(
-            opName, extension_build_version)
+            op.operator_name(), extension_build_version)
       : std::nullopt;
   if (adapter) {
     // Use adapter to create IValue stack

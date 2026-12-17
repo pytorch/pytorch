@@ -87,6 +87,31 @@ inline static torch::CppFunction dispatch_str(const char* key, Func&& raw_f) {
   }
 }
 
+// Whether autograd needs to see a call with these arguments: grad mode is on
+// and a Tensor among them (or in a list among them) requires grad.
+static bool any_requires_grad(c10::ArrayRef<c10::IValue> arguments) {
+  if (!at::GradMode::is_enabled()) {
+    return false;
+  }
+  for (const auto& ivalue : arguments) {
+    if (ivalue.isTensor()) {
+      if (ivalue.toTensor().requires_grad()) {
+        return true;
+      }
+    } else if (
+        ivalue.isList() && !ivalue.isIntList() && !ivalue.isDoubleList() &&
+        !ivalue.isBoolList() && !ivalue.isComplexDoubleList() &&
+        !ivalue.isSymIntList()) {
+      for (const auto& elem : ivalue.toListRef()) {
+        if (elem.isTensor() && elem.toTensor().requires_grad()) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 class PythonKernelHolder : public c10::OperatorKernel {
   c10::SafePyObject func_;
   c10::DispatchKey dispatch_key_;
@@ -94,17 +119,35 @@ class PythonKernelHolder : public c10::OperatorKernel {
   bool with_keyset_;
   // If "with_op", then we expect the op as first arg (or second if keyset)
   bool with_op_;
+  // Note [Skipping custom_op's Autograd kernel]
+  // An Autograd kernel registered with skip_if_no_grad declares that when
+  // grad mode is off or no input requires grad, all it does is redispatch
+  // below Autograd: keyset & after_autograd_keyset, under
+  // AutoDispatchBelowAutograd. Both entry points then do that themselves,
+  // without calling into Python: operator() below and the PyObject fast path
+  // (except when the one-hop skip_torch_function flag is set on the fast path,
+  // which must still invoke the Python kernel so the flag is consumed before
+  // any Python runs).
+  // So in that case the kernel must have no other effect, and their checks
+  // (any_requires_grad, pyobject_dispatch_any_requires_grad) must be at least
+  // as strict as its own. The one such kernel is torch.library.custom_op's
+  // autograd_impl, in torch/_library/autograd.py. For now,
+  // torch.library.register_autograd registers the same kernel for other ops
+  // without the flag.
+  bool skip_if_no_grad_;
 
  public:
   PythonKernelHolder(
       py::object func,
       c10::DispatchKey dispatch_key,
       bool with_keyset = false,
-      bool with_op = false)
+      bool with_op = false,
+      bool skip_if_no_grad = false)
       : func_(func.release().ptr(), getPyInterpreter()),
         dispatch_key_(dispatch_key),
         with_keyset_(with_keyset),
-        with_op_(with_op) {}
+        with_op_(with_op),
+        skip_if_no_grad_(skip_if_no_grad) {}
 
   PyObject* func(c10::impl::PyInterpreter* interpreter) const {
     return func_.ptr(interpreter);
@@ -118,10 +161,22 @@ class PythonKernelHolder : public c10::OperatorKernel {
     return with_op_;
   }
 
+  bool skip_if_no_grad() const {
+    return skip_if_no_grad_;
+  }
+
   void operator()(
       const c10::OperatorHandle& op,
       c10::DispatchKeySet keyset,
       torch::jit::Stack* stack) {
+    if (skip_if_no_grad_ &&
+        !any_requires_grad(
+            torch::jit::last(*stack, op.schema().arguments().size()))) {
+      at::AutoDispatchBelowAutograd guard;
+      op.redispatchBoxed(keyset & c10::after_autograd_keyset, stack);
+      return;
+    }
+
     // Figure out if we can handle it hermetically, or if we have
     // to double dispatch
 
@@ -219,6 +274,8 @@ static py::object ophandle_call_boxed(
   END_HANDLE_TH_ERRORS_PYBIND
 }
 
+struct PyObjectDispatchSchema;
+
 // Function that performs PyObject dispatch
 struct PyObjectDispatchFunc {
   PyObject_HEAD
@@ -227,6 +284,7 @@ struct PyObjectDispatchFunc {
   // PyObject_New does not run C++ constructors, so keep non-trivial C++
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
+  PyObjectDispatchSchema* schema_info;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
 };
@@ -238,6 +296,7 @@ struct PyObjectRedispatchFunc {
   // PyObject_New does not run C++ constructors, so keep non-trivial C++
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
+  PyObjectDispatchSchema* schema_info;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
 };
@@ -285,7 +344,8 @@ static c10::DispatchKeySet pyobject_dispatch_compute_keyset(
 //
 // This happens in torch::jit::toIValue in
 // torch/csrc/jit/python/pybind_utils.cpp. Since we're trying to avoid
-// conversion to IValue, we have to manually implement normalization here.
+// conversion to IValue for Python kernels, we have to manually implement
+// normalization here.
 //
 // TODO(#187974): normalization is incomplete and will just return false which
 // leads to falling back to the C++ Dispatcher. We'll build out this path
@@ -303,6 +363,10 @@ static bool pyobject_dispatch_try_normalize_args(
     return false;
   }
   for (const auto i : c10::irange(static_cast<size_t>(nargs))) {
+    // Passed positionally, which the C++ Dispatcher rejects.
+    if (schema_args[i].kwarg_only()) {
+      return false;
+    }
     const auto& type = schema_args[i].real_type();
     if (type->kind() == c10::TypeKind::TensorType) {
       if (!THPVariable_Check(args[i])) {
@@ -436,6 +500,263 @@ static PyObject* pyobject_dispatch_call_python_with_keyset(
       kwnames);
 }
 
+// The Python types PyObject dispatch can check a value against cheaply.
+struct PyObjectDispatchType {
+  enum class Kind : uint8_t {
+    Tensor,
+    TensorList,
+    Int,
+    Float,
+    Bool,
+    Str,
+    Other,
+  };
+  Kind kind = Kind::Other;
+  bool optional = false;
+};
+
+static PyObjectDispatchType pyobject_dispatch_type(c10::TypePtr type) {
+  using Kind = PyObjectDispatchType::Kind;
+  PyObjectDispatchType result;
+  if (const auto* opt = type->castRaw<c10::OptionalType>()) {
+    result.optional = true;
+    type = opt->getElementType();
+  }
+  switch (type->kind()) {
+    case c10::TypeKind::TensorType:
+      result.kind = Kind::Tensor;
+      break;
+    case c10::TypeKind::IntType:
+    case c10::TypeKind::SymIntType:
+      result.kind = Kind::Int;
+      break;
+    case c10::TypeKind::FloatType:
+    case c10::TypeKind::SymFloatType:
+      result.kind = Kind::Float;
+      break;
+    case c10::TypeKind::BoolType:
+    case c10::TypeKind::SymBoolType:
+      result.kind = Kind::Bool;
+      break;
+    case c10::TypeKind::StringType:
+      result.kind = Kind::Str;
+      break;
+    case c10::TypeKind::ListType:
+      if (type->castRaw<c10::ListType>()->getElementType()->kind() ==
+          c10::TypeKind::TensorType) {
+        result.kind = Kind::TensorList;
+      }
+      break;
+    default:
+      break;
+  }
+  return result;
+}
+
+// Per-operator schema information for PyObject dispatch.
+struct PyObjectDispatchSchema {
+  std::vector<PyObjectDispatchType> returns;
+  // The common case of a single, non-optional Tensor return.
+  bool returns_one_tensor = false;
+  // What the op's Python entry point sets ToIValueAllowNumbersAsTensors to.
+  bool allow_numbers_as_tensors = false;
+};
+
+static std::unique_ptr<PyObjectDispatchSchema> make_pyobject_dispatch_schema(
+    const c10::FunctionSchema& schema) {
+  auto info = std::make_unique<PyObjectDispatchSchema>();
+  for (const auto& ret : schema.returns()) {
+    info->returns.push_back(pyobject_dispatch_type(ret.real_type()));
+  }
+  info->returns_one_tensor = info->returns.size() == 1 &&
+      info->returns[0].kind == PyObjectDispatchType::Kind::Tensor &&
+      !info->returns[0].optional;
+  info->allow_numbers_as_tensors = torch::jit::opAllowsNumbersAsTensors(
+      c10::Symbol::fromQualString(schema.name()));
+  return info;
+}
+
+static bool pyobject_dispatch_is_int64(PyObject* obj) {
+  if (!PyLong_CheckExact(obj)) {
+    return false;
+  }
+  int overflow = 0;
+  PyLong_AsLongLongAndOverflow(obj, &overflow);
+  return overflow == 0;
+}
+
+// Whether a kernel's return value is already what the C++ Dispatcher's round
+// trip through IValues would give the caller. For a Tensor[], pass a copy,
+// which is what the round trip returns.
+static bool pyobject_dispatch_result_ok(
+    const PyObjectDispatchType& type,
+    PyObject* obj) {
+  using Kind = PyObjectDispatchType::Kind;
+  if (obj == Py_None) {
+    return type.optional;
+  }
+  switch (type.kind) {
+    case Kind::Tensor:
+      return THPVariable_Check(obj);
+    case Kind::Int:
+      return pyobject_dispatch_is_int64(obj);
+    case Kind::Float:
+      return PyFloat_CheckExact(obj);
+    case Kind::Bool:
+      return PyBool_Check(obj);
+    case Kind::Str:
+      if (!PyUnicode_CheckExact(obj)) {
+        return false;
+      }
+      // The round trip encodes it as UTF-8, which fails e.g. for a lone
+      // surrogate.
+      if (PyUnicode_AsUTF8AndSize(obj, nullptr) == nullptr) {
+        PyErr_Clear();
+        return false;
+      }
+      return true;
+    case Kind::TensorList:
+      if (!PyList_CheckExact(obj)) {
+        return false;
+      }
+      for (Py_ssize_t i = 0; i < PyList_GET_SIZE(obj); ++i) {
+        if (!THPVariable_Check(PyList_GET_ITEM(obj, i))) {
+          return false;
+        }
+      }
+      return true;
+    case Kind::Other:
+      return false;
+  }
+  return false;
+}
+
+// Raises a pybind11 builtin exception (e.g. the TypeError for a return value
+// that doesn't cast) as its own Python type, as the C++ Dispatcher's pybind11
+// entry points do, not as HANDLE_TH_ERRORS's RuntimeError. Rethrown as the
+// pending Python error, so that HANDLE_TH_ERRORS still handles C++ warnings.
+[[noreturn]] static void pyobject_dispatch_raise(
+    const py::builtin_exception& e) {
+  e.set_error();
+  throw py::error_already_set();
+}
+
+// The C++ Dispatcher converts a Python kernel's return value to IValues
+// (pushPyOutToStack) and back (createPyObjectForStack). Return `result` (a
+// new reference) if it already is what that would produce; otherwise do
+// exactly that round trip, including its errors. Differences: a CPU
+// wrapped-number Tensor is returned as is, where the round trip gives a Python
+// number, and an immutable value of the right type is the kernel's own object.
+static PyObject* pyobject_dispatch_normalize_result(
+    const c10::OperatorHandle& op,
+    const PyObjectDispatchSchema& info,
+    PyObject* result) {
+  // Owned first: THPVariable_Check can throw.
+  auto owned = py::reinterpret_steal<py::object>(result);
+  if (info.returns_one_tensor && THPVariable_Check(result)) [[likely]] {
+    return owned.release().ptr();
+  }
+  const auto& returns = info.returns;
+  if (returns.empty()) {
+    if (result == Py_None) {
+      return owned.release().ptr();
+    }
+  } else if (returns.size() == 1) {
+    const auto& type = returns[0];
+    if (type.kind == PyObjectDispatchType::Kind::TensorList &&
+        PyList_CheckExact(result)) {
+      // Checking an item can run Python, which could change the kernel's list.
+      auto copy = py::reinterpret_steal<py::object>(
+          PyList_GetSlice(result, 0, PyList_GET_SIZE(result)));
+      if (!copy) {
+        throw py::error_already_set();
+      }
+      if (pyobject_dispatch_result_ok(type, copy.ptr())) {
+        return copy.release().ptr();
+      }
+    } else if (pyobject_dispatch_result_ok(type, result)) {
+      return owned.release().ptr();
+    }
+  } else if (
+      PyTuple_CheckExact(result) &&
+      static_cast<size_t>(PyTuple_GET_SIZE(result)) == returns.size()) {
+    bool ok = true;
+    for (size_t i = 0; i < returns.size() && ok; ++i) {
+      ok =
+          returns[i].kind != PyObjectDispatchType::Kind::TensorList &&
+          pyobject_dispatch_result_ok(
+              returns[i], PyTuple_GET_ITEM(result, static_cast<Py_ssize_t>(i)));
+    }
+    if (ok) {
+      return owned.release().ptr();
+    }
+  }
+  torch::jit::Stack stack;
+  try {
+    pushPyOutToStack(op, &stack, std::move(owned), "PythonKernelHolder");
+  } catch (const py::builtin_exception& e) {
+    pyobject_dispatch_raise(e);
+  }
+  return torch::jit::createPyObjectForStack(std::move(stack)).release().ptr();
+}
+
+// Whether autograd needs to see a call with these arguments; like
+// any_requires_grad, but for the PyObject arguments of a fast-path call.
+static bool pyobject_dispatch_any_requires_grad(
+    PyObject* const* args,
+    Py_ssize_t n) {
+  if (!at::GradMode::is_enabled()) {
+    return false;
+  }
+  for (const auto i : c10::irange(n)) {
+    PyObject* obj = args[i];
+    if (THPVariable_Check(obj)) {
+      if (THPVariable_Unpack(obj).requires_grad()) {
+        return true;
+      }
+    } else if (PyList_Check(obj) || PyTuple_Check(obj)) {
+      // By index, holding each item: checking an item can run Python, which
+      // can change a list.
+      for (Py_ssize_t j = 0; j < PySequence_Fast_GET_SIZE(obj); ++j) {
+        auto item = py::reinterpret_borrow<py::object>(
+            PySequence_Fast_GET_ITEM(obj, j));
+        if (THPVariable_Check(item.ptr()) &&
+            THPVariable_Unpack(item.ptr()).requires_grad()) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// The kernel for the dispatch key set is a C++ kernel, which needs IValues
+// anyway: convert the arguments here and call the Dispatcher, instead of going
+// back through the Python entry point. `args` are all of the operator's
+// arguments, in schema order, with no kwargs.
+static PyObject* pyobject_dispatch_call_cpp(
+    const c10::OperatorHandle& op,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  const auto& schema = op.schema();
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+      static_cast<size_t>(nargs) == schema.arguments().size());
+  torch::jit::Stack stack;
+  stack.reserve(nargs);
+  for (const auto i : c10::irange(nargs)) {
+    stack.push_back(torch::jit::argumentToIValue(schema, i, args[i]));
+  }
+  try {
+    pybind11::gil_scoped_release no_gil;
+    op.callBoxed(&stack);
+  } catch (const py::builtin_exception& e) {
+    // A torch::jit::JITException still becomes a RuntimeError here, where
+    // redispatch_boxed raised torch.jit.Error.
+    pyobject_dispatch_raise(e);
+  }
+  return torch::jit::createPyObjectForStack(std::move(stack)).release().ptr();
+}
+
 template <typename Func>
 static PyObject* pyobject_dispatch_with_keyset(
     Func* self,
@@ -444,7 +765,10 @@ static PyObject* pyobject_dispatch_with_keyset(
     PyObject* const* args,
     Py_ssize_t nargs,
     PyObject* kwnames,
-    Py_ssize_t op_args_start) {
+    Py_ssize_t op_args_start,
+    // Whether `args` are all of the operator's arguments, in schema order, with
+    // no kwargs: a top-level call, which pyobject_dispatch_call_cpp can take.
+    bool all_args) {
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   // TODO(#187974): Figure out why we need a special case to send the Python
   // key back to the C++ Dispatcher.
@@ -462,6 +786,9 @@ static PyObject* pyobject_dispatch_with_keyset(
   // If there's no Python kernel, call back to the C++ Dispatcher
   const auto* holder =
       kernel_function.template boxedKernelFunctor<PythonKernelHolder>();
+  if (holder == nullptr && all_args && !skip_torch_function) {
+    return pyobject_dispatch_call_cpp(*self->handle, args, nargs);
+  }
   if (holder == nullptr || holder->with_op()) [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn,
@@ -471,6 +798,24 @@ static PyObject* pyobject_dispatch_with_keyset(
         nkwargs,
         kwnames,
         op_args_start);
+  }
+  // When skip_torch_function is set, fall through to the Python kernel call
+  // below so consume_should_skip_torch_function() runs before any Python
+  // executes (recursing into a C++ kernel / redispatch_boxed wouldn't).
+  if (holder->skip_if_no_grad() && !skip_torch_function &&
+      !pyobject_dispatch_any_requires_grad(
+          args + op_args_start, nargs - op_args_start + nkwargs)) {
+    // See Note [Skipping custom_op's Autograd kernel].
+    at::AutoDispatchBelowAutograd guard;
+    return pyobject_dispatch_with_keyset(
+        self,
+        key_set & c10::after_autograd_keyset,
+        skip_torch_function,
+        args,
+        nargs,
+        kwnames,
+        op_args_start,
+        all_args);
   }
   // Otherwise, just directly invoke the Python kernel.
   auto* kernel = holder->func(self->interpreter);
@@ -489,7 +834,8 @@ static PyObject* pyobject_dispatch_with_keyset(
   if (result == nullptr) {
     return nullptr;
   }
-  return result;
+  return pyobject_dispatch_normalize_result(
+      *self->handle, *self->schema_info, result);
 }
 
 static PyObject* pyobject_dispatch_vectorcall(
@@ -499,6 +845,10 @@ static PyObject* pyobject_dispatch_vectorcall(
     PyObject* kwnames) {
   HANDLE_TH_ERRORS
   auto* self = reinterpret_cast<PyObjectDispatchFunc*>(callable);
+  // For the whole call, as the C++ Dispatcher's Python entry point does; a
+  // redispatch keeps it, as redispatch_boxed does.
+  torch::jit::ToIValueAllowNumbersAsTensors numbers_as_tensors(
+      self->schema_info->allow_numbers_as_tensors);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
   bool skip_torch_function = torch::peek_should_skip_torch_function();
@@ -538,7 +888,14 @@ static PyObject* pyobject_dispatch_vectorcall(
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, op_args, nargs, kwnames, 0);
+      self,
+      key_set,
+      skip_torch_function,
+      op_args,
+      nargs,
+      kwnames,
+      0,
+      /*all_args=*/true);
   END_HANDLE_TH_ERRORS
 }
 
@@ -579,7 +936,14 @@ static PyObject* pyobject_redispatch_vectorcall(
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, args, nargs, kwnames, 1);
+      self,
+      key_set,
+      skip_torch_function,
+      args,
+      nargs,
+      kwnames,
+      1,
+      /*all_args=*/false);
   END_HANDLE_TH_ERRORS
 }
 
@@ -587,12 +951,14 @@ static void pyobject_dispatch_dealloc(PyObjectDispatchFunc* self) {
   Py_XDECREF(self->cpp_dispatch_fn);
   Py_XDECREF(self->cpp_redispatch_fn);
   delete self->handle;
+  delete self->schema_info;
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
 static void pyobject_redispatch_dealloc(PyObjectRedispatchFunc* self) {
   Py_XDECREF(self->cpp_redispatch_fn);
   delete self->handle;
+  delete self->schema_info;
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -610,6 +976,7 @@ static PyObject* make_pyobject_dispatch_func(
     PyObject* cpp_redispatch_fn,
     vectorcallfunc vectorcall) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
+  auto schema_info = make_pyobject_dispatch_schema(handle.schema());
   auto* result = PyObject_New(PyObjectDispatchFunc, &PyObjectDispatchFuncType);
   TORCH_CHECK_PYTHON(result != nullptr);
   Py_INCREF(cpp_dispatch_fn);
@@ -617,6 +984,7 @@ static PyObject* make_pyobject_dispatch_func(
   result->cpp_dispatch_fn = cpp_dispatch_fn;
   result->cpp_redispatch_fn = cpp_redispatch_fn;
   result->handle = owned_handle.release();
+  result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
   return reinterpret_cast<PyObject*>(result);
@@ -627,12 +995,14 @@ static PyObject* make_pyobject_redispatch_func(
     PyObject* cpp_redispatch_fn,
     vectorcallfunc vectorcall) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
+  auto schema_info = make_pyobject_dispatch_schema(handle.schema());
   auto* result =
       PyObject_New(PyObjectRedispatchFunc, &PyObjectRedispatchFuncType);
   TORCH_CHECK_PYTHON(result != nullptr);
   Py_INCREF(cpp_redispatch_fn);
   result->cpp_redispatch_fn = cpp_redispatch_fn;
   result->handle = owned_handle.release();
+  result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
   return reinterpret_cast<PyObject*>(result);
@@ -689,6 +1059,35 @@ class SetExcludeDispatchKeyGuard {
 static std::vector<c10::impl::LocalDispatchKeySet>& dynamoDispatchKeySetStack() {
   static thread_local std::vector<c10::impl::LocalDispatchKeySet> stack;
   return stack;
+}
+
+// Save the current local dispatch key set onto a C++ thread-local stack, to be
+// restored by _dynamo_restore_local_dispatch_key_set. torch.compile's per-call
+// wrapper uses these to preserve dispatch state across the compiled call, so
+// they are raw C functions rather than pybind11 bindings, whose dispatch costs
+// more than the work.
+static PyObject* dynamo_save_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  dynamoDispatchKeySetStack().push_back(
+      c10::impl::tls_local_dispatch_key_set());
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* dynamo_restore_local_dispatch_key_set(
+    PyObject* /*self*/,
+    PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+  auto& stack = dynamoDispatchKeySetStack();
+  TORCH_CHECK(
+      !stack.empty(),
+      "_dynamo_restore_local_dispatch_key_set called with an empty stack");
+  c10::impl::_force_tls_local_dispatch_key_set(stack.back());
+  stack.pop_back();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
 }
 
 void initDispatchBindings(PyObject* module) {
@@ -869,11 +1268,27 @@ void initDispatchBindings(PyObject* module) {
              // TODO: empty string no longer works
              c10::DispatchKey dispatch,
              py::object func,
-             bool with_keyset) {
+             bool with_keyset,
+             bool skip_if_no_grad) {
             HANDLE_TH_ERRORS
+            // isIncludedInAlias is true for any alias key.
+            TORCH_CHECK_VALUE(
+                !skip_if_no_grad || dispatch == c10::DispatchKey::Autograd ||
+                    (!c10::isAliasDispatchKey(dispatch) &&
+                     c10::isIncludedInAlias(
+                         dispatch, c10::DispatchKey::Autograd)),
+                "skip_if_no_grad for '",
+                name,
+                "' needs an Autograd dispatch key, got ",
+                dispatch);
             auto& lib = self.cast<torch::Library&>();
             if (func.is(py::module::import("torch.library")
                             .attr("fallthrough_kernel"))) {
+              TORCH_CHECK_VALUE(
+                  !skip_if_no_grad,
+                  "skip_if_no_grad is not supported with fallthrough_kernel for '",
+                  name,
+                  "'");
               lib.impl(
                   name,
                   torch::dispatch(dispatch, CppFunction::makeFallthrough()),
@@ -885,7 +1300,11 @@ void initDispatchBindings(PyObject* module) {
                       dispatch,
                       CppFunction::makeFromBoxedFunctor(
                           std::make_unique<PythonKernelHolder>(
-                              func, dispatch, with_keyset))),
+                              func,
+                              dispatch,
+                              with_keyset,
+                              /*with_op=*/false,
+                              skip_if_no_grad))),
                   register_or_verify());
               python_registrations_.withLock([&](auto& regs) {
                 regs[lib._resolve(name)].insert_or_assign(
@@ -900,7 +1319,8 @@ void initDispatchBindings(PyObject* module) {
           py::arg("name"),
           py::arg("dispatch"),
           py::arg("func"),
-          py::arg("with_keyset") = false)
+          py::arg("with_keyset") = false,
+          py::arg("skip_if_no_grad") = false)
       .def(
           "define",
           [](const py::object& self,
@@ -1119,11 +1539,8 @@ void initDispatchBindings(PyObject* module) {
               const py::kwargs& kwargs) {
             const auto& op = self.opHandle();
             const auto symbol = c10::Symbol::fromQualString(op.schema().name());
-            const bool allow_numbers = symbol.is_prims() ||
-                symbol.is_nvprims() ||
-                (symbol.is_aten() &&
-                 torch::should_allow_numbers_as_tensors(
-                     symbol.toUnqualString()));
+            const bool allow_numbers =
+                torch::jit::opAllowsNumbersAsTensors(symbol);
             return call_safe_kernel(self, keyset, args, kwargs, allow_numbers);
           })
       .def(
@@ -1365,22 +1782,21 @@ void initDispatchBindings(PyObject* module) {
     auto* impl = tensor.unsafeGetTensorImpl();
     return impl->key_set();
   });
-  // Save the current local dispatch key set onto a C++ thread-local stack, to
-  // be restored by _dynamo_restore_local_dispatch_key_set. Used by
-  // torch.compile's per-call wrapper to preserve dispatch state across the
-  // compiled call without constructing pybind11 DispatchKeySet instances.
-  m.def("_dynamo_save_local_dispatch_key_set", []() {
-    dynamoDispatchKeySetStack().push_back(
-        c10::impl::tls_local_dispatch_key_set());
+  static auto dynamo_dispatch_key_set_methods = std::to_array<PyMethodDef>({
+      {"_dynamo_save_local_dispatch_key_set",
+       dynamo_save_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {"_dynamo_restore_local_dispatch_key_set",
+       dynamo_restore_local_dispatch_key_set,
+       METH_NOARGS,
+       nullptr},
+      {nullptr, nullptr, 0, nullptr},
   });
-  m.def("_dynamo_restore_local_dispatch_key_set", []() {
-    auto& stack = dynamoDispatchKeySetStack();
-    TORCH_CHECK(
-        !stack.empty(),
-        "_dynamo_restore_local_dispatch_key_set called with an empty stack");
-    c10::impl::_force_tls_local_dispatch_key_set(stack.back());
-    stack.pop_back();
-  });
+  TORCH_CHECK(
+      PyModule_AddFunctions(module, dynamo_dispatch_key_set_methods.data()) ==
+          0,
+      "failed to add dispatch key set functions to torch._C");
   m.def("_dispatch_tls_local_include_set", []() {
     return c10::impl::tls_local_dispatch_key_set().included_;
   });
