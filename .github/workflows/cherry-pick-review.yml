@@ -55,11 +55,15 @@ jobs:
   gate:
     # Every issue comment in the repository triggers this workflow; this
     # condition skips all but requests on a release tracker without a runner.
+    # Anyone can comment on a public issue, so only requests from members,
+    # collaborators and contributors (pytorchbot is a member) start a run;
+    # the gate checks the same list again. Manual runs need write access.
     if: >-
       github.repository == 'pytorch/pytorch' &&
       (github.event_name == 'workflow_dispatch' ||
        (!github.event.issue.pull_request &&
         contains(github.event.issue.labels.*.name, 'release tracker') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.comment.author_association) &&
         contains(github.event.comment.body, 'Link to release branch PR')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -89,6 +93,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ github.event.issue.number || inputs.tracker_issue }}
           COMMENT_ID: ${{ github.event.comment.id || inputs.comment_id }}
+          # The body before an edit (untrusted text, read only as data), so an
+          # edit that changed nothing is not reviewed again.
+          EVENT_ACTION: ${{ github.event.action }}
+          PREVIOUS_BODY: ${{ github.event.changes.body.from }}
         run: |
           set -euo pipefail
           [[ "$ISSUE" =~ ^[0-9]+$ && "$COMMENT_ID" =~ ^[0-9]+$ ]] || { echo "::error::bad issue or comment id"; exit 1; }
@@ -163,6 +171,9 @@ jobs:
         id: claude
         timeout-minutes: 20
         env:
+          # As in hardened-pr-review-run.yml: the subprocess secret scrub needs
+          # bubblewrap, which cannot be installed with sudo disabled, and with
+          # no Bash tool there is no subprocess to scrub.
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
           NODE_VERSION: "24"
         uses: anthropics/claude-code-action/base-action@9ca9355b36297178e28d37c799d1c9c8a28e6507 # Claude Code 2.1.280

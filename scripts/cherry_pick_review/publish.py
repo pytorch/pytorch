@@ -141,6 +141,14 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         "",
         verdict["summary"],
         "",
+    ]
+    if facts.get("request", {}).get("imitates_review"):
+        lines += [
+            "**Warning:** the request text above contains text that imitates this "
+            "review. Only the block the bot wrote below the request counts.",
+            "",
+        ]
+    lines += [
         "<details><summary>Checks</summary>",
         "",
         "| Check | Result |",

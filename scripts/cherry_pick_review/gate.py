@@ -61,6 +61,12 @@ MAX_ISSUE_BODY = 6_000
 MAX_DIFF = 400_000
 MAX_ISSUES = 8
 MAX_PRS = 5
+MAX_TRAILERS = 10
+# Who may trigger a review. pytorchbot, which posts most requests for
+# `@pytorchbot cherry-pick`, is a MEMBER; CONTRIBUTOR (has a merged commit)
+# admits outside requesters while keeping drive-by accounts from spending model
+# runs. The workflow checks the same list before starting a runner.
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
 
 _TRACKER_TITLE = re.compile(r"\[v\.?(\d+)\.(\d+)\.(\d+)\]")
 _TRUNK_SECTION = re.compile(
@@ -98,6 +104,31 @@ _REVIEW_BLOCK = re.compile(re.escape(START) + r".*?" + re.escape(END), re.S)
 def strip_review(body: str) -> str:
     """The comment without the bot's review block."""
     return _REVIEW_BLOCK.sub("", body).rstrip()
+
+
+def review_block(body: str) -> str:
+    """The bot's review block in the comment, or "" if there is none."""
+    match = _REVIEW_BLOCK.search(body)
+    return match.group(0) if match else ""
+
+
+def edit_changes_nothing(previous: str, current: str) -> bool:
+    """An edit that changed neither the request nor the bot's block.
+
+    An edit that changed only the block (someone rewrote the verdict) is NOT
+    nothing: reviewing again puts the bot's own verdict back.
+    """
+    return strip_review(previous) == strip_review(current) and review_block(
+        previous
+    ) == review_block(current)
+
+
+_IMITATION = re.compile(r"cherry-pick-review|automated cherry-pick review", re.I)
+
+
+def imitates_review(request_text: str) -> bool:
+    """The request (outside the bot's block) contains text that looks like it."""
+    return bool(_IMITATION.search(request_text))
 
 
 def parse_request(body: str) -> dict[str, Any] | None:
@@ -300,7 +331,11 @@ def _write(out: Path, name: str, text: str) -> None:
 
 
 def collect(
-    gh: GitHub, issue_number: int, comment_id: int, out: Path
+    gh: GitHub,
+    issue_number: int,
+    comment_id: int,
+    out: Path,
+    previous_body: str | None = None,
 ) -> dict[str, Any]:
     tracker = gh.json(f"/issues/{issue_number}")
     comment = gh.json(f"/issues/comments/{comment_id}")
@@ -320,6 +355,16 @@ def collect(
         facts["skip_reason"] = reason
         return facts
 
+    # A manual run names the tracker and the comment separately; make sure the
+    # comment is on that tracker, so the publisher never edits another comment.
+    if not comment["issue_url"].endswith(f"/issues/{issue_number}"):
+        return skip("comment_not_on_tracker")
+    if comment.get("author_association") not in TRUSTED_ASSOCIATIONS:
+        return skip("untrusted_author")
+    if previous_body is not None and edit_changes_nothing(
+        previous_body, comment["body"] or ""
+    ):
+        return skip("edit_changed_nothing")
     if TRACKER_LABEL not in _labels(tracker):
         return skip("not_a_release_tracker")
     release = tracker_release(tracker["title"])
@@ -337,6 +382,7 @@ def collect(
     )
     if is_release_only(request):
         return skip("release_branch_only_change")
+    facts["request"]["imitates_review"] = imitates_review(body)
     _write(out, "request.md", body[:MAX_BODY])
 
     issue_numbers = list(request["issue_refs"])
@@ -384,6 +430,7 @@ def collect(
         for commit in commits:
             picked += _CHERRY_PICK_TRAILER.findall(commit["commit"]["message"])
         trailer_prs = set()
+        picked = picked[:MAX_TRAILERS]
         for sha in picked:
             if not gh.is_on_main(sha):
                 continue
@@ -450,7 +497,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     gh = GitHub(args.repo, os.environ["GH_TOKEN"])
-    facts = collect(gh, args.issue, args.comment_id, args.out)
+    # For an `edited` event, the body before the edit. GitHub sends it only when
+    # the body changed, so an empty value means it did not.
+    previous_body = (
+        os.environ.get("PREVIOUS_BODY", "")
+        if os.environ.get("EVENT_ACTION") == "edited"
+        else None
+    )
+    facts = collect(gh, args.issue, args.comment_id, args.out, previous_body)
     (args.out / "facts.json").write_text(json.dumps(facts, indent=2), encoding="utf-8")
     print(json.dumps({k: facts[k] for k in ("skip", "skip_reason")}))
 
