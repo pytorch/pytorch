@@ -669,8 +669,9 @@ class SubgraphTemplate(KernelTemplate):
                         fake_tensor = input_gen_fns[i](inp)
                 else:
                     # the inferred output layout below persists as the choice's
-                    # layout, so it must be derived from final input strides
-                    ir.freeze_storage_layout(inp)
+                    # layout, so it must be derived from final input strides;
+                    # freeze in the current order, as SubgraphChoiceCaller does
+                    inp.data.freeze_layout()  # type: ignore[attr-defined]
                     raw_shape = inp.get_size()
                     concrete_shape = V.graph.sizevars.optimization_hints(raw_shape)
                     raw_stride = inp.get_stride()
