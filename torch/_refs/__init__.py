@@ -2370,6 +2370,17 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
             )
 
         def has_kernel(device):
+            mps_dtypes = (
+                torch.float32,
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e8m0fnu,
+            )
+            if device.type == "mps" and (
+                a.dtype not in mps_dtypes or dtype not in mps_dtypes
+            ):
+                return False
             key = torch._C._dispatch_key_for_device(device.type)
             return torch._C._dispatch_has_kernel_for_dispatch_key(
                 "aten::_to_dtype_rounded.out", key
@@ -2390,7 +2401,7 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
         torch._check_not_implemented(
             has_kernel(device),
             lambda: "Tensor.to(..., round=...) converts on a device with a kernel "
-            f"for it (e.g. CPU or CUDA), but got a conversion from {a.device} to "
+            f"for it (e.g. CPU, CUDA or MPS), but got a conversion from {a.device} to "
             f"{device}",
         )
         return convert(to(a, **kwargs))
