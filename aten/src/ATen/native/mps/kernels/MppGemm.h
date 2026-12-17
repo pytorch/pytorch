@@ -55,19 +55,25 @@ C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
 #ifndef __METAL__
 C10_METAL_CONSTEXPR int64_t kMppGemmMaxOffset =
     INT32_MAX - kMppGemmMaxOvershoot;
-// addbmm sums the products of all batches into one [M x N] output. we can do
-// that in two ways:
+// addbmm sums all products into one [M x N] output. If both inputs repeat,
+// scale a single product by the batch count. Otherwise choose between:
 // 1) partials: every batch writes its [M x N] product to its own fp32 plane,
 //    then the reduce kernel reads the planes back and sums them. each element
 //    of a plane is touched kMppGemmPartialPasses = 2 times (1 write, 1 read),
 //    so this costs 2 * M * N per batch
 // 2) fold: put the batches next to each other along K, so it becomes a single
-//    matmul with no partials. this needs A repacked, costing M * K per batch
-// we fold when M * K < 2 * M * N, i.e. K < kMppGemmPartialPasses * N
+//    matmul with no partials. Budget M * K for A and K * N if B is not
+//    contiguous. With one broadcast operand, accumulate batches in registers
+//    so the shared matrix never needs to be repeated in memory.
+// For contiguous B, this reduces to K < kMppGemmPartialPasses * N.
 // e.g. A is [8 x 64 x K], B is [8 x K x 256], output is [64 x 256]
 // K = 100: 100 < 2 * 256, we fold into A [64 x 800] @ B [800 x 256]
 // K = 1024: 1024 > 2 * 256, we use partials shaped [8 x 64 x 256]
 C10_METAL_CONSTEXPR int32_t kMppGemmPartialPasses = 2;
+// Keep broadcast partials in the MPS allocator's small pool (kMaxSmallAlloc).
+// Larger outputs accumulate all batches directly in the registers of each tile.
+C10_METAL_CONSTEXPR int64_t kMppGemmBroadcastPartialFloats =
+    (1024 * 1024) / sizeof(float);
 #endif
 
 // Fixed tile geometry and launch limits. Dispatch thresholds live in
@@ -95,6 +101,7 @@ struct MppGemmParams {
   int32_t M, N, K;
   int32_t lda, ldb, ldc;
   int32_t a_plane_rows, b_plane_rows; // storage rows per batch plane of A, B
+  int32_t batch_count, batch_step; // input batches and parallel output planes
   int64_t c_plane, bias_plane; // elements per batch plane of C and the bias
   int32_t bias_rs, bias_cs; // bias strides (row, column)
   float alpha, beta;
@@ -110,7 +117,7 @@ struct MppGemmParams {
 };
 
 static_assert(
-    sizeof(MppGemmParams) == 104,
+    sizeof(MppGemmParams) == 112,
     "MppGemmParams layout must match Metal");
 
 // Function constants specializing the kernels; the host passes them in this
@@ -128,6 +135,7 @@ enum class MppGemmConstant : uint32_t {
   // device memory, skipping the T cooperative tensor and its store. used on
   // Apple10 for half/bfloat without partials.
   store_runs,
+  combine_batches, // each plane accumulates multiple products for addbmm
   count
 };
 
@@ -154,6 +162,8 @@ constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
 constant bool fc_store_runs
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::store_runs))]];
+constant bool fc_combine_batches [[function_constant(
+    static_cast<uint32_t>(MppGemmConstant::combine_batches))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
 constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
 
@@ -652,7 +662,7 @@ kernel void mpp_gemm_stepped(
   const Tile tile = p.grid_2d ? Tile{int(tgid.y), int(tgid.x), tgid.z}
                               : raster_tile(tgid.x, p);
   const int group = sgid / blocks, pos = sgid % blocks;
-  const Blk blk = Blk::make(
+  Blk blk = Blk::make(
       A,
       B,
       p,
@@ -682,10 +692,8 @@ kernel void mpp_gemm_stepped(
       !is_same_v<T, float>,
       matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<tail, execution_simdgroup> op_tail;
-  const auto whole_a = blk.a.whole();
-  const auto whole_b = blk.b.whole();
-  using SliceA = decltype(blk.template a_block<KC>(whole_a, 0));
-  using SliceB = decltype(blk.template b_block<KC>(whole_b, 0));
+  using SliceA = decltype(blk.template a_block<KC>(blk.a.whole(), 0));
+  using SliceB = decltype(blk.template b_block<KC>(blk.b.whole(), 0));
   auto make_acc = [&] {
     return op
         .template get_destination_cooperative_tensor<SliceA, SliceB, float>();
@@ -708,26 +716,40 @@ kernel void mpp_gemm_stepped(
       lane,
       leads && p.k_iters > kPaceLead};
   pacer.publish(0);
-  auto static_step = [&](int kk) {
-    accumulate_step<KC, T>(op, acc, reg_a, reg_b, blk, whole_a, whole_b, kk);
-  };
-  auto edge_step = [&](int kk) {
-    accumulate_edge_step<KC, T>(op, op_tail, acc, blk, whole_a, whole_b, kk);
-  };
-  auto steps = [&](int it_begin, int it_end, auto step) {
-    for (int it = it_begin; it < it_end; ++it) {
-      pacer.wait(it);
-      const int kk = (it * groups + group) * KC;
-      if (fc_k_aligned || (blk.active && kk < blk.K)) {
-        step(kk);
-      }
-      pacer.publish(it + 1);
-    }
-  };
   const int static_iters =
       blk.template static_steps<KC>(group, groups, p.k_iters);
-  steps(0, static_iters, static_step);
-  steps(static_iters, p.k_iters, edge_step);
+  // Each addbmm plane sums batches spaced batch_step apart. A broadcast
+  // operand has zero plane stride. Keep the pacer's progress monotonic.
+  const int products = fc_combine_batches
+      ? 1 + (p.batch_count - 1 - blk.batch) / p.batch_step
+      : 1;
+  for (int i = 0; i < products; ++i) {
+    if (i) {
+      blk.a.base += int64_t(p.batch_step) * p.a_plane_rows * p.lda;
+      blk.b.base += int64_t(p.batch_step) * p.b_plane_rows * p.ldb;
+    }
+    const auto whole_a = blk.a.whole();
+    const auto whole_b = blk.b.whole();
+    auto static_step = [&](int kk) {
+      accumulate_step<KC, T>(op, acc, reg_a, reg_b, blk, whole_a, whole_b, kk);
+    };
+    auto edge_step = [&](int kk) {
+      accumulate_edge_step<KC, T>(op, op_tail, acc, blk, whole_a, whole_b, kk);
+    };
+    auto steps = [&](int it_begin, int it_end, auto step) {
+      for (int it = it_begin; it < it_end; ++it) {
+        const int progress = i * p.k_iters + it;
+        pacer.wait(progress);
+        const int kk = (it * groups + group) * KC;
+        if (fc_k_aligned || (blk.active && kk < blk.K)) {
+          step(kk);
+        }
+        pacer.publish(progress + 1);
+      }
+    };
+    steps(0, static_iters, static_step);
+    steps(static_iters, p.k_iters, edge_step);
+  }
 
   if (groups > 1) {
     reduce_groups<TM, TN>(

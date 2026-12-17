@@ -452,7 +452,7 @@ GemmTile select_ultra_gemm(const MppGemmShape& shape, const MppGemmTuning& tunin
   }
 
   // Bound the work per threadgroup. On a small grid, split further if each half still has enough K.
-  while (!shape.partials && tile.splits < tuning.ultra_max_splits) {
+  while (!shape.partials && !shape.combine_batches && tile.splits < tuning.ultra_max_splits) {
     const bool long_split = ceil_div(shape.K, tile.splits) > tuning.long_k;
     const bool split_for_occupancy =
         shape.dtype == at::kFloat && tile.threadgroups() < cores &&
@@ -595,7 +595,8 @@ MppGemmPlan gemm_launch_plan(const GemmTile& tile, int64_t kc, int64_t k_chunk, 
                         pace_every,
                         aligned,
                         k_aligned,
-                        store_runs},
+                        store_runs,
+                        shape.combine_batches},
           .params = {.tiles_m = i32(tiles_m),
                      .tiles_n = i32(tiles_n),
                      .sub_m = i32(std::min<int64_t>(kMppGemmUberTile, tiles_m)),

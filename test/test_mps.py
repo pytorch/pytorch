@@ -11588,6 +11588,88 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    def _run_mpp_gemm(self, script):
+        if not torch.backends.mps.is_mpp_available():
+            self.skipTest("Requires MPP GEMM")
+        # The dispatcher caches the environment variable on first use.
+        env = {**os.environ, "PYTORCH_MPS_PREFER_METAL": "1"}
+        return subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
+
+    @serialTest()
+    @largeTensorTest("1GB")
+    def test_mpp_bmm_dispatch_grid_overflow(self, device):
+        # Two simdgroups per 1x1 product make 2**32 threads along x, which Metal wraps to zero.
+        script = f"""
+import torch
+x = torch.ones((2**26, 1, 1), device={device!r}, dtype=torch.float16)
+out = torch.zeros_like(x)
+torch.bmm(x, x, out=out)
+print((out != 1).sum().item())
+"""
+        self.assertEqual(int(self._run_mpp_gemm(script)), 0)
+
+    def test_mpp_gemm_broadcast_batch(self, device):
+        # An unaligned A can be packed once. Folding the batch into K would also copy every plane of B.
+        script = f"""
+import torch
+batch, k = 4, 64
+a = torch.ones(k + 1, device={device!r}, dtype=torch.half)[1:].expand(batch, 1, k)
+b = torch.ones(k, k, device={device!r}, dtype=torch.half).expand(batch, -1, -1)
+weights = b.contiguous()
+# All batches contribute to the same output tile. Apply the bias only once.
+rows = torch.ones(batch, 16384, k, device={device!r}, dtype=torch.half)
+bias = torch.ones_like(a[0])
+with torch.autograd.profiler.profile(record_shapes=True) as prof:
+    x = torch.bmm(a, weights)
+    y = torch.addbmm(bias, rows, b, alpha=0.5, beta=3)
+    z = torch.addbmm(bias[:, :1], a, b[:, :, :1], alpha=0.5, beta=3)
+torch.testing.assert_close(x, torch.full_like(x, k))
+torch.testing.assert_close(y, torch.full_like(y, batch * k * 0.5 + 3))
+torch.testing.assert_close(z, torch.full_like(z, batch * k * 0.5 + 3))
+clones = [e.input_shapes[0] for e in prof.function_events if e.name == "aten::clone"]
+print([shape for shape in clones if batch in shape])
+"""
+        self.assertEqual(self._run_mpp_gemm(script), "[]")
+
+    @parametrize("batch,size", [(2, 2048), (5, 255)])
+    def test_mpp_addbmm_broadcast_workspace(self, device, batch, size):
+        # Exercise a direct store for a large output and an uneven batch split for a small one.
+        script = f"""
+import torch
+from torch.accelerator import memory
+batch, size = {batch}, {size}
+values = torch.arange(1, batch + 1, device={device!r}, dtype=torch.half)
+a = values.view(batch, 1, 1).expand(batch, size, 1).contiguous()
+bias = values.new_ones((size,))
+b = bias.expand(batch, 1, size)
+out = values.new_empty((size, size))
+memory.reset_peak_memory_stats()
+before = memory.memory_allocated()
+torch.addbmm(bias, a, b, out=out, alpha=0.5, beta=3)
+print(memory.max_memory_allocated() - before)
+torch.testing.assert_close(out, torch.full_like(out, batch * (batch + 1) / 4 + 3))
+"""
+        # MPSGraph stores one input-precision product per batch.
+        self.assertLessEqual(int(self._run_mpp_gemm(script)), batch * size * size * torch.half.itemsize)
+
+    def test_mpp_baddbmm_shared_matrix(self, device):
+        script = f"""
+import torch
+batch, m, k, n = 3, 2, 7, 5
+values = torch.arange(1, batch + 1, device={device!r}, dtype=torch.float32).view(batch, 1, 1)
+a = values.expand(batch, m, k).contiguous()
+b = torch.ones(k, n, device={device!r}).expand(batch, -1, -1)
+shared = a[:1].expand_as(a)
+row = torch.arange(n, device={device!r}, dtype=torch.float32)
+# Shared products can only reuse the final result if the bias is also shared.
+torch.testing.assert_close(torch.baddbmm(values, shared, b), (values + k).expand(batch, m, n))
+torch.testing.assert_close(torch.baddbmm(row, shared, b), (row + k).expand(batch, m, n))
+# A per-batch bias repeated across rows cannot be flattened as a view.
+torch.testing.assert_close(torch.baddbmm(row, a, b), (values * k + row).expand(batch, m, n))
+torch.testing.assert_close(torch.baddbmm(values, a, b), (values * (k + 1)).expand(batch, m, n))
+"""
+        self._run_mpp_gemm(script)
+
     def test__int_mm(self):
         torch.manual_seed(0)
 
