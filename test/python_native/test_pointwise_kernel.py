@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Annotated, Any, TYPE_CHECKING
 
 import torch
@@ -14,6 +15,7 @@ from torch.testing._internal.common_device_type import (
     onlyCUDA,
 )
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
@@ -303,19 +305,59 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_transpose_decline_preserves_cow_output(self, device: str) -> None:
-        from torch._native.ops.pointwise.overrides import _copy_cond
+    def test_copy_cow_preserves_base(self, device: str) -> None:
+        from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
 
-        # Complex dtype prevents conversion fallback for this permutation.
         src = torch.arange(120, device=device).to(torch.complex64)
         src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
         base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
         out = base._lazy_clone()
         self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertFalse(_copy_cond(out, src))
+        self.assertEqual(
+            _copy_cond(out, src),
+            torch.cuda.get_device_capability(device)
+            in _CFG.POINTWISE_OVERRIDE_CAPABILITIES,
+        )
         self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertEqual(out, base)
+        _copy_impl(out, src)
+        self.assertEqual(out, src)
+        self.assertEqual(base, torch.full_like(base, 7))
 
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @parametrize(
+        "case",
+        ("empty_complex", "zero_complex", "zero_self", "zero_shape", "zero_overlap"),
+    )
+    @dtypes(torch.float32, torch.bool)
+    def test_copy_special_inputs(
+        self, device: str, dtype: torch.dtype, case: str
+    ) -> None:
+        from torch._native.ops.pointwise import overrides
+
+        with torch.backends.python_native.cutedsl.disabled():
+            size = 0 if case == "empty_complex" else 4
+            out = torch.full(
+                (3 if case == "zero_shape" else size,), 7, device=device, dtype=dtype
+            )
+            if case == "zero_overlap":
+                out = torch.full((1,), 7, device=device, dtype=dtype).expand(4)
+            dtype = torch.complex64 if "complex" in case else out.dtype
+            src = (
+                torch.empty(0, dtype=dtype, device=device)
+                if not size
+                else torch._efficientzerotensor((4,), dtype=dtype, device=device)
+            )
+            if case == "zero_self":
+                out = src
+        if case == "zero_self":
+            with self.assertRaisesRegex(RuntimeError, "ZeroTensors are immutable"):
+                out.copy_(src)
+        else:
+            self.assertNotWarn(lambda: overrides._copy_impl(out, src))
+            self.assertEqual(out, torch.zeros_like(out), atol=0, rtol=0)
+
+    @onlyCUDA
     @skipIfNoCuteDSL
     def test_arange_decline_preserves_cow_output(self, device: str) -> None:
         from torch._native.ops.pointwise.overrides import _arange_out_cond
@@ -448,6 +490,17 @@ class TestPointwiseKernel(TestCase):
         + [
             (dtype, torch.bfloat16, (2**24 + 2**16 + 1,))
             for dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64)
+        ]
+        + [
+            (torch.complex64, dtype, (1 + 2j, -3 + 4j, 0j))
+            for dtype in (torch.float32, torch.float64, torch.bool)
+        ]
+        + [
+            subtest(
+                (torch.uint8, torch.uint8, None),
+                name="int32_limit",
+                decorators=[largeTensorTest("6GB")],
+            )
         ],
     )
     def test_conversion_matches_aten_rounding(
@@ -456,22 +509,42 @@ class TestPointwiseKernel(TestCase):
         api: str,
         source_dtype: torch.dtype,
         target_dtype: torch.dtype,
-        values: tuple[float | int, ...],
+        values: tuple[float | int | complex, ...] | None,
     ) -> None:
         from torch._native.ops.pointwise import overrides
 
         with torch.backends.python_native.cutedsl.disabled():
-            source = torch.tensor(values, device=device, dtype=source_dtype).repeat(32)
+            indices: slice | torch.Tensor = slice(None)
+            if values is None:
+                source = torch.ones(2**31 - 1, device=device, dtype=source_dtype)
+                indices = torch.tensor(
+                    [0, source.numel() // 2, source.numel() - 1], device=device
+                )
+                source[indices] = torch.tensor(
+                    [2, 3, 5], device=device, dtype=source_dtype
+                )
+            else:
+                source = torch.tensor(values, device=device, dtype=source_dtype).repeat(
+                    32
+                )
             expected = source.to(target_dtype)
-        actual = (
-            overrides._to_copy_impl(source, dtype=target_dtype)
-            if api == "_to_copy"
-            else overrides._copy_impl(
-                torch.empty_like(source, dtype=target_dtype), source
-            )
+        warning = (
+            self.assertWarnsOnceRegex(UserWarning, "Casting complex values to real")
+            if source_dtype.is_complex and target_dtype is not torch.bool
+            else nullcontext()
         )
+        with warning, DeterministicGuard(True):
+            actual = (
+                overrides._to_copy_impl(source, dtype=target_dtype)
+                if api == "_to_copy"
+                else overrides._copy_impl(
+                    torch.empty_like(source, dtype=target_dtype), source
+                )
+            )
         with torch.backends.python_native.cutedsl.disabled():
-            self.assertEqual(actual.view(torch.int16), expected.view(torch.int16))
+            self.assertEqual(
+                actual[indices].view(torch.uint8), expected[indices].view(torch.uint8)
+            )
 
     @onlyCUDA
     @skipIfNoCuteDSL

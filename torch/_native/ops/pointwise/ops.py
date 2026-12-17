@@ -1,6 +1,8 @@
 # Typed scalar functors; narrow floating arithmetic uses FP32 intermediates.
 
 
+from functools import cache
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import (
@@ -622,6 +624,98 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
 @cute.jit
 def _copy_float32(x: StorageScalar) -> ComputeScalar:
     return _math.round_float32(x, round_to_odd=const_expr(x.__class__ is Float64))
+
+
+@cute.jit
+def _copy_negative(x: StorageScalar, negate: Int32) -> StorageScalar:
+    return -x if negate else x
+
+
+@cute.jit
+def _copy_bits(x: StorageScalar, mask: StorageScalar) -> StorageScalar:
+    return x ^ mask
+
+
+class _CopyValue:
+    __name__ = "copy_value"
+    output: type[cutlass.Numeric]
+    intermediate: type[cutlass.Numeric]
+    boolean: bool
+
+    def __init__(
+        self,
+        output: type[cutlass.Numeric],
+        intermediate: type[cutlass.Numeric],
+        boolean: bool,
+    ) -> None:
+        self.output = output
+        self.intermediate = intermediate
+        self.boolean = boolean
+
+    @cute.jit
+    def __call__(
+        self, x: StorageScalar, input_flags: Int32, negative_out: Int32, zero: Int32
+    ) -> StorageScalar:
+        return self.convert(x, input_flags, negative_out, zero)
+
+    @cute.jit
+    def convert(
+        self, x: StorageScalar, input_flags: Int32, negative_out: Int32, zero: Int32
+    ) -> StorageScalar:
+        if zero:
+            x = x.__class__(0)
+        if const_expr(self.boolean):
+            x = x.__class__(1) if x != 0 else x.__class__(0)
+        flip = (input_flags & 1 != 0) != (negative_out != 0)
+        # Conjugation uses the source type; plain negation uses the output type.
+        if input_flags & 2 and flip:
+            x = x.__class__(-x)
+        if const_expr(self.output is cutlass.Boolean):
+            value = x != 0
+        else:
+            value = _math.storage_cast(
+                _math.storage_cast(x, self.intermediate), self.output
+            )
+            if input_flags & 2 == 0 and flip:
+                value = self.output(-value)
+        return value
+
+
+class _CopyComponent(_CopyValue):
+    __name__ = "copy_component"
+
+    @cute.jit
+    def __call__(
+        self,
+        index: Int64,
+        x: StorageScalar,
+        input_flags: Int32,
+        negative_out: Int32,
+        zero: Int32,
+        conjugate: Int32,
+        imaginary_zero: Int32,
+    ) -> StorageScalar:
+        return self.convert(
+            x,
+            input_flags,
+            Int32((negative_out != 0) != ((conjugate != 0) and (index % 2 != 0))),
+            Int32((zero != 0) or ((imaginary_zero != 0) and (index % 2 != 0))),
+        )
+
+
+@cache
+def copy_function(
+    output: type[cutlass.Numeric],
+    intermediate: type[cutlass.Numeric],
+    boolean: bool,
+    component: bool = False,
+) -> _CopyValue:
+    return (_CopyComponent if component else _CopyValue)(output, intermediate, boolean)
+
+
+@cute.jit
+def _complex_to_bool(x: StorageScalar, y: StorageScalar) -> Boolean:
+    return x != 0 or y != 0
 
 
 @cute.jit
