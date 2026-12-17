@@ -15,24 +15,25 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
+    onlyAccelerator,
     preserves_device_selection,
+    requires_capabilities,
     skipCPUIf,
-    skipCUDAIf,
+    skipIf,
 )
 from torch.testing._internal.common_utils import (
-    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     skipIfXpu,
 )
-from torch.testing._internal.inductor_utils import HAS_TRITON, requires_triton
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
+from torch.utils._triton import has_triton
 
 
 class TestUnbackedSymints(InductorTestCase):
@@ -43,10 +44,7 @@ class TestUnbackedSymints(InductorTestCase):
         preserves_device_selection(InductorTestCase.setUpClass.__func__)
     )
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_expand(self, device):
         def fn(x, y):
@@ -67,10 +65,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_var_mean_empty_reduction(self, device):
         # The mean of zero elements is nan, whichever Welford codegen path runs.
@@ -89,10 +84,7 @@ class TestUnbackedSymints(InductorTestCase):
             mask[:numel] = True
             torch.testing.assert_close(compiled(mask, y), fn(mask, y), equal_nan=True)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_expand_ok_with_runtime_assert(self, device):
         def fn(x):
@@ -103,10 +95,7 @@ class TestUnbackedSymints(InductorTestCase):
         x = make_tensor(32, 4, device=device, dtype=torch.float32, exclude_zero=True)
         torch.compile(fn, fullgraph=True)(x)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_broadcast_tensors(self, device):
         def fn(x):
@@ -135,10 +124,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(x)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_autotuning(self, device):
         def fn(x, y):
@@ -162,10 +148,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_split_with_sizes(self, device):
         def fn(x, y):
@@ -181,10 +164,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_view_of_slice(self, device):
         # Tests View.create(slice, size_with_unbacked_symint)
@@ -202,16 +182,10 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("Triton kernel requires GPU"),
-        lambda params: params["device"] == "cpu",
-    )
-    @requires_triton()
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_kernel_grid(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest("Triton kernel requires GPU")
-
         from torch.testing._internal.triton_utils import add_kernel
 
         def fn(x):
@@ -228,10 +202,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_nonzero_in_inference_mode(self, device):
         def fn(x):
@@ -245,10 +216,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @inductor_config.patch({"max_autotune": True})
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_equivalent_backed_unbacked(self, device):
@@ -282,10 +250,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "precision not good enough on CPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_vertical_pointwise_reduction_fusion(self, device):
         # reset in case we run both cpu and cuda tests
@@ -314,10 +279,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     @parametrize(
         "torch_fn", [torch.mm, torch.bmm, torch.addmm], name_fn=lambda fn: fn.__name__
@@ -355,10 +317,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_unbacked_range_tree_divisor(self, device):
         def fn(x, num):
@@ -375,10 +334,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_masked_scatter(self, device):
         def fn(value, mask):
@@ -394,10 +350,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_repeat(self, device):
         def fn(x, a, b):
@@ -415,10 +368,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch(
         {"capture_scalar_outputs": True, "capture_dynamic_output_shape_ops": True}
     )
@@ -435,10 +385,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     @parametrize("dynamic", [False, True, None])
     def test_unbacked_slice_on_subclass(self, device, dynamic):
@@ -527,10 +474,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual.t, expected.t)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch(capture_dynamic_output_shape_ops=True)
     def test_issue_143498(self, device):
         class Model(torch.nn.Module):
@@ -586,10 +530,7 @@ class TestUnbackedSymints(InductorTestCase):
         model = Model()
         self.assertEqual(torch.compile(model)(*example_inputs), model(*example_inputs))
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_einsum(self, device):
         def fn(q, k, vector, scalar):
@@ -616,10 +557,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_softmax(self, device):
         def fn(x):
@@ -635,22 +573,11 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("scaled_dot_product_flash_attention has no CPU backend"),
-        lambda params: params["device"] == "cpu",
-    )
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.attention.flash_attention)
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdpfa(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest(
-                "scaled_dot_product_flash_attention has no CPU backend"
-            )
-
         def fn(x):
             B, H, d_h = 2, 4, 8
             nz = torch.nonzero(x)
@@ -668,20 +595,11 @@ class TestUnbackedSymints(InductorTestCase):
         x = torch.tensor([1.0, 0.0, 1.0, 0.0], device=device)
         torch.compile(fn, fullgraph=True)(x)
 
-    @decorateIf(
-        unittest.skip("scaled_dot_product_attention has no CPU backend"),
-        lambda params: params["device"] == "cpu",
-    )
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.attention.flash_attention)
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdfpa_unbacked_strides(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest("scaled_dot_product_attention has no CPU backend")
-
         def fn(x, y):
             B, H, d_h = 2, 4, 16
             nz = torch.nonzero(x)
@@ -704,10 +622,7 @@ class TestUnbackedSymints(InductorTestCase):
         y = torch.tensor([1.0, 0.0], device=device)
         torch.compile(fn, fullgraph=True)(x, y)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_unbacked_linear_layer_norm_input(self, device):
         class MyModel(torch.nn.Module):
@@ -738,10 +653,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = model(*inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_to_int_with_unbacked_size(self, device):
         def fn(x):
@@ -758,21 +670,12 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("Combo kernels must be for GPU."),
-        lambda params: params["device"] == "cpu",
-    )
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch({"combo_kernels": True, "benchmark_combo_kernel": True})
     def test_combo_kernel_size_hint_failure(self, device):
         # A size hint failure is "TypeError: Cannot convert symbols to int"
-        if device == "cpu":
-            raise unittest.SkipTest("Combo kernels must be for GPU.")
-
         def fn(x):
             nz = torch.nonzero(x)
             u0 = nz.size(0)
@@ -792,10 +695,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch({"benchmark_kernel": True})
     def test_triton_kernel_with_unbacked_symint_fallback(self, device):
@@ -820,10 +720,7 @@ class TestUnbackedSymints(InductorTestCase):
     @skipIfXpu(
         msg="Invalid SPIR-V module,https://github.com/intel/torch-xpu-ops/issues/2329"
     )
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @inductor_config.patch({"max_autotune": True})
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_autotune_with_unbacked_stride(self, device):
@@ -845,10 +742,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_fmod_with_out_arg(self, device):
         def fn(x):
@@ -861,10 +755,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_type_mismatch(self, device):
         """
@@ -894,10 +785,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_trunc_large_float_scalar_tensor(self, device):
         import math
@@ -914,10 +802,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_trunc_float_scalar_tensor_preserves_positive_zero(self, device):
         import math
@@ -935,10 +820,7 @@ class TestUnbackedSymints(InductorTestCase):
         self.assertEqual(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_symbolic_int_exponent(self, device):
         """
@@ -975,10 +857,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_symbolic_negative_int_exponent(self, device):
         def fn(x, exponent_src):
@@ -993,10 +872,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_unbacked_bindings_with_later_constraint(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/166460
@@ -1028,10 +904,7 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipIfXpu(msg="standalone_compile coverage is CUDA-only")
     @skipCPUIf(True, "requires gpu and triton")
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_standalone_compile_reuses_fallback_unbacked_binding(self, device):
         from torch._inductor import standalone_compile
         from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
@@ -1226,10 +1099,7 @@ class TestUnbackedSymints(InductorTestCase):
         result = compiled_fn(t)
         self.assertEqual(result, 8)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch(
         {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
@@ -1314,10 +1184,7 @@ class TestUnbackedSymints(InductorTestCase):
         x = torch.randn(6, 5, device=device)
         self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @parametrize("concat_targets", [False, True])
     @parametrize("reduction", ["none", "sum", "mean"])
     def test_ctc_loss_tensor_lengths(self, device, concat_targets, reduction):
@@ -1365,10 +1232,7 @@ class TestUnbackedSymints(InductorTestCase):
 
             self.assertEqual(lp.grad, lp_ref.grad)
 
-    @decorateIf(
-        unittest.skip("requires triton"),
-        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
-    )
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @parametrize("reduction", ["sum", "mean"])
     def test_ctc_loss_cpu_lengths(self, device, reduction):
