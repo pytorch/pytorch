@@ -3,7 +3,9 @@ name: Cherry-pick request review
 
 # Advisory review of cherry-pick requests posted on a release tracker issue
 # (labelled `release tracker`, e.g. pytorch/pytorch#207155) against the
-# tracker's cherry-pick criteria. Release-branch-only requests are skipped.
+# tracker's cherry-pick criteria. Release-branch-only requests are skipped, and
+# so are reverts of trunk PRs reverted on main when the gate verifies the release
+# PR is exactly that revert.
 #
 #   gate     runs scripts/cherry_pick_review/gate.py from the default branch:
 #            parses the request, reads the PRs and issues it names through the
@@ -13,7 +15,10 @@ name: Cherry-pick request review
 #   review   the model reads the gate's files OFFLINE (no Bash, no network
 #            besides Bedrock, no GitHub token) and returns a verdict that must
 #            match the JSON schema below.
-#   publish  validates and neutralizes that verdict and writes it into the
+#   publish  validates and neutralizes that verdict, applies the deterministic
+#            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
+#            which can lower `likely_approve` to `needs_info` but never raise a
+#            verdict, and writes it into the
 #            request comment itself, after the request's `---` line and any
 #            notes below it, between cherry-pick-review start/end markers. A
 #            later run replaces only that block. It edits only when the
@@ -126,6 +131,9 @@ jobs:
     outputs:
       # Untrusted model output; publish validates it before using any of it.
       verdict: ${{ steps.claude.outputs.structured_output }}
+      # Which diffs the model opened, from its transcript (names from a fixed
+      # list only). publish requires the release diff to have been read.
+      files_read: ${{ steps.transcript.outputs.files_read }}
     steps:
       - name: Checkout the default branch (prompt)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -189,10 +197,19 @@ jobs:
             --strict-mcp-config
             --max-turns 30
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
+      - name: Record which inputs the model read
+        id: transcript
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          set -euo pipefail
+          echo "files_read=$(python3 trusted/scripts/cherry_pick_review/transcript.py "$EXECUTION_FILE")" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: [gate, review]
-    if: always() && needs.gate.outputs.skip == 'false' && needs.review.result != 'cancelled'
+    # Fail closed: a job with `issues: write` starts only after a review that
+    # succeeded. A failed review publishes nothing and leaves the comment as is.
+    if: needs.gate.outputs.skip == 'false' && needs.review.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -217,15 +234,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERDICT: ${{ needs.review.outputs.verdict }}
+          FILES_READ: ${{ needs.review.outputs.files_read }}
           POST: ${{ (github.event_name == 'workflow_dispatch' && inputs.post) || (github.event_name == 'issue_comment' && vars.CHERRY_PICK_REVIEW_POST == 'true') }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           mkdir -p out
           printf '%s' "$VERDICT" > out/verdict.json
+          printf '%s' "$FILES_READ" > out/files_read.json
           ARGS=()
           [ "$POST" = "true" ] && ARGS+=(--post)
           python3 -m scripts.cherry_pick_review.publish \
             --facts cp-review/facts.json \
             --structured-output out/verdict.json \
+            --files-read out/files_read.json \
             --run-url "$RUN_URL" "${ARGS[@]}"
