@@ -211,6 +211,20 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
+  // beginAllocateToPool with no_grow: an allocation that finds no free block
+  // in the pool falls back to the enclosing scope's pool, or to the default
+  // pool. A separate method, not a new argument of the one above, so that
+  // existing allocator subclasses keep compiling.
+  virtual void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/,
+      std::function<bool(cudaStream_t)> /*filter*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support beginAllocateToPool with no_grow. "
+        "If you need it, please file an issue describing your use case.");
+  }
   virtual void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) = 0;
@@ -271,32 +285,43 @@ class CUDAAllocator : public DeviceAllocator {
         "If you need it, please file an issue describing your use case.");
   }
 
-  // returns true if the allocated blocks are equal to expected live allocations
+  // returns true if the allocated blocks are equal to expected live
+  // allocations; with include_in_flight, blocks freed while another stream
+  // still uses them count as allocated
   virtual bool checkPoolLiveAllocations(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
-      const std::unordered_set<void*>& /*expected_live_allocations*/) {
+      const std::unordered_set<void*>& /*expected_live_allocations*/,
+      bool /*include_in_flight*/) {
     TORCH_CHECK(
         false,
         name(),
         " does not yet support checkPoolLiveAllocations. "
         "If you need it, please file an issue describing your use case.");
   }
-  // Deprecated in 2.17, removal target 2.19; override getShareIpcHandle.
+  C10_DEPRECATED_MESSAGE(
+      "Deprecated in 2.17, removal target 2.19; please override "
+      "getShareIpcHandle instead. "
+      "See https://github.com/pytorch/pytorch/issues/210008")
   virtual ShareableHandle shareIpcHandle(void* /*ptr*/) {
     TORCH_CHECK_NOT_IMPLEMENTED(
-        false, name(), " does not support getShareIpcHandle.");
+        false, name(), " does not yet support shareIpcHandle.");
   }
+  // Forwards to subclasses that override only the deprecated shareIpcHandle;
+  // throws if a subclass overrides neither.
   ShareableHandle getShareIpcHandle(void* ptr) override {
-    // Only reached when a subclass overrides the deprecated shareIpcHandle.
-    auto handle = shareIpcHandle(ptr);
-    TORCH_WARN_ONCE(
-        "CUDAAllocator::shareIpcHandle is deprecated since 2.17 and will be "
-        "removed in 2.19. ",
-        name(),
-        " should override getShareIpcHandle instead. See "
-        "https://github.com/pytorch/pytorch/issues/210008");
-    return handle;
+    // [[deprecated]] does not fire on overrides, so warn subclass authors here.
+    [[maybe_unused]] static const bool warned = [&] {
+      TORCH_WARN_DEPRECATION(
+          name(),
+          " relies on CUDAAllocator::shareIpcHandle, which is deprecated in "
+          "2.17 (removal target 2.19); please override getShareIpcHandle "
+          "instead. See https://github.com/pytorch/pytorch/issues/210008")
+      return true;
+    }();
+    C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
+    return shareIpcHandle(ptr);
+    C10_DIAGNOSTIC_POP()
   }
   virtual bool isHistoryEnabled() {
     TORCH_CHECK(
@@ -560,8 +585,13 @@ inline void restoreExpandableSegment(
 inline void beginAllocateToPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    std::function<bool(cudaStream_t)> filter) {
-  get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+    std::function<bool(cudaStream_t)> filter,
+    bool no_grow = false) {
+  if (no_grow) {
+    get()->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
+  } else {
+    get()->beginAllocateToPool(device, mempool_id, std::move(filter));
+  }
 }
 
 inline void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
@@ -620,9 +650,10 @@ inline std::shared_ptr<GatheredContext> getContextForPointer(const void* ptr) {
 inline bool checkPoolLiveAllocations(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    const std::unordered_set<void*>& expected_live_allocations) {
+    const std::unordered_set<void*>& expected_live_allocations,
+    bool include_in_flight = false) {
   return get()->checkPoolLiveAllocations(
-      device, mempool_id, expected_live_allocations);
+      device, mempool_id, expected_live_allocations, include_in_flight);
 }
 
 inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
