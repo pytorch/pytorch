@@ -180,6 +180,37 @@ def _list_events_as_json_in_start_order(trace: ChromeTrace) -> list[str]:
     ]
 
 
+def _flatten_json_object_to_text_by_key(
+    members: dict[str, JsonValue], prefix: str = ""
+) -> dict[str, str]:
+    """Returns the JSON text of every value of an object by its key. The
+    members of an object under a key are listed on their own, as "key.member",
+    so that two events can be compared arg by arg."""
+    flat = {}
+
+    for key, value in members.items():
+        if isinstance(value, dict):
+            flat.update(_flatten_json_object_to_text_by_key(value, f"{prefix}{key}."))
+        else:
+            flat[prefix + key] = _to_json_with_sorted_keys(value)
+
+    return flat
+
+
+def _describe_how_events_differ(old_event: str, new_event: str) -> str:
+    """Says in which keys two events, given as JSON text, differ: one line per
+    key with both values. A key that only one event has is absent in the
+    other."""
+    old = _flatten_json_object_to_text_by_key(json.loads(old_event))
+    new = _flatten_json_object_to_text_by_key(json.loads(new_event))
+
+    return "\n".join(
+        f"{key}: {old.get(key, 'absent')} in the old one, {new.get(key, 'absent')} in the new one"
+        for key in sorted(old.keys() | new.keys())
+        if old.get(key) != new.get(key)
+    )
+
+
 def assert_chrome_traces_equal(
     old: ChromeTrace,
     new: ChromeTrace,
@@ -218,4 +249,5 @@ def assert_chrome_traces_equal(
             f"{len(differing)} events differ; the old trace has {len(old.events)} "
             f"events, the new one {len(new.events)}. The first:\n"
             f"old: {old_event}\nnew: {new_event}\n"
+            + _describe_how_events_differ(old_event or "{}", new_event or "{}")
         )
