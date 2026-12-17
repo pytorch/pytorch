@@ -184,9 +184,9 @@ def sample_inputs_householder_product(op_info, device, dtype, requires_grad, **k
     )
     yield SampleInput(make_arg((S, S)), make_arg((0,), low=None, high=None))
     # m = n = S, k = S - 2
-    yield SampleInput(make_arg((S, S)), make_arg((S - 2,), low=None, high=None))
-    # m = S, n = S -1, k = S - 2
-    yield SampleInput(make_arg((S, S - 1)), make_arg((S - 2,), low=None, high=None))
+    yield SampleInput(make_arg((S, S)), make_arg((S - 2,)))
+    # m = S, n = S - 1, k = S - 2
+    yield SampleInput(make_arg((S, S - 1)), make_arg((S - 2,)))
     if kwargs.get("small_inputs_only", False):
         return
     yield SampleInput(make_arg((33, 3)), make_arg((2,)))
