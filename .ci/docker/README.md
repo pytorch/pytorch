@@ -106,8 +106,8 @@ If your new Docker image needs a library installed from a specific pinned commit
 
    Add the configuration in `.ci/docker/build.sh`. For example:
    ```bash
-   pytorch-linux-jammy-cuda12.8-cudnn9-py3.12-gcc11-new1)
-     CUDA_VERSION=12.8.1
+   pytorch-linux-jammy-cuda13.2-cudnn9-py3.12-gcc11-new1)
+     CUDA_VERSION=13.2.2
      ANACONDA_PYTHON_VERSION=3.12
      GCC_VERSION=11
      VISION=yes

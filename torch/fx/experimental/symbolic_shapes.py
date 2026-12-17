@@ -5357,18 +5357,18 @@ class ShapeEnv:
         dynamic_sizes = symbolic_context.dynamic_sizes  # type: ignore[attr-defined]
         dynamic_strides = symbolic_context.dynamic_strides  # type: ignore[attr-defined]
 
-        # TODO: make this configurable from outside symbolic_context; we made a symbolic_context
-        # decision here where if all sizes are static, we are going to
-        # specialize all of the inner strides/offset too. We don't have to
-        # do this, and arguably we should ALWAYS allow for dynamic offset,
-        # this is cheap.
-        # TODO: This should be DYNAMIC, using DUCK for BC
+        # If all sizes are static, the offset is specialized too. Otherwise a
+        # zero offset stays static so Inductor can prove the input aligned (see
+        # Note: [Input Alignment handling in Inductor]), and any other offset
+        # gets its own [0, inf] symbol: offset 1 has no special meaning and
+        # offsets are unrelated to sizes, so specializing on 1 or duck sizing
+        # would only add recompiles.
+        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
         dynamic_offset = (
             DimDynamic.STATIC
-            if all(r == DimDynamic.STATIC for r in dynamic_sizes)
-            else DimDynamic.DUCK
+            if ex_storage_offset == 0 or are_sizes_static
+            else DimDynamic.DYNAMIC
         )
-        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
 
         if len(dynamic_sizes) != dim:
             raise AssertionError(f"{len(dynamic_sizes)} != {dim}")
@@ -5428,14 +5428,15 @@ class ShapeEnv:
                     source=TensorPropertySource(source, TensorProperty.STRIDE, i),
                 )
             )
+        offset_expr = self.create_unspecified_symbol(
+            ex_storage_offset,
+            TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
+            dynamic_dim=dynamic_offset,
+            symbolic_context=symbolic_context,
+        )
+        self._constrain_range(offset_expr, 0, int_oo)
         sym_storage_offset = self.create_symintnode(
-            self.create_symbol(
-                ex_storage_offset,
-                TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
-                dynamic_dim=dynamic_offset,
-                constraint_dim=None,
-                symbolic_context=symbolic_context,
-            ),
+            offset_expr,
             hint=ex_storage_offset,
             source=TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
         )
