@@ -720,6 +720,27 @@ AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
+// Named c10d collectives borrow all handles and null-terminated strings.
+// The caller keeps the group registered and waits on each tensor before use.
+// These in-place operations do not allocate output handles.
+AOTI_TORCH_EXPORT AOTITorchError torch_c10d_all_reduce_(
+    AtenTensorHandle input,
+    const char* reduce_op,
+    const char* group_name);
+
+AOTI_TORCH_EXPORT AOTITorchError torch_c10d_all_reduce_coalesced_(
+    const AtenTensorHandle* inputs,
+    int64_t num_inputs,
+    const char* reduce_op,
+    const char* group_name);
+
+// Waits on pending work associated with the borrowed tensor's storage.
+AOTI_TORCH_EXPORT AOTITorchError torch_c10d_wait_tensor(AtenTensorHandle input);
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

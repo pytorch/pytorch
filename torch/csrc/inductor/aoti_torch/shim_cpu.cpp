@@ -4,6 +4,7 @@
 #endif
 #include <torch/csrc/inductor/aoti_torch/c/shim_cpu.h>
 #include <torch/csrc/inductor/aoti_torch/utils.h>
+#include <torch/csrc/stable/c/shim.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/CPUFunctions.h>
@@ -567,3 +568,44 @@ AOTITorchError aoti_torch_cpu__c10d_functional_wait_tensor(
   });
 }
 #endif
+
+AOTITorchError torch_c10d_all_reduce_(
+    AtenTensorHandle input,
+    const char* reduce_op,
+    const char* group_name) {
+#ifdef USE_DISTRIBUTED
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    c10d::all_reduce_(
+        *tensor_handle_to_tensor_pointer(input), reduce_op, group_name);
+  });
+#else
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { TORCH_CHECK(false, "PyTorch was built without distributed support"); });
+#endif
+}
+
+AOTITorchError torch_c10d_all_reduce_coalesced_(
+    const AtenTensorHandle* inputs,
+    int64_t num_inputs,
+    const char* reduce_op,
+    const char* group_name) {
+#ifdef USE_DISTRIBUTED
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    c10d::all_reduce_coalesced_(
+        pointer_to_list<at::Tensor>(inputs, num_inputs), reduce_op, group_name);
+  });
+#else
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { TORCH_CHECK(false, "PyTorch was built without distributed support"); });
+#endif
+}
+
+AOTITorchError torch_c10d_wait_tensor(AtenTensorHandle input) {
+#ifdef USE_DISTRIBUTED
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { c10d::wait_tensor(*tensor_handle_to_tensor_pointer(input)); });
+#else
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { TORCH_CHECK(false, "PyTorch was built without distributed support"); });
+#endif
+}

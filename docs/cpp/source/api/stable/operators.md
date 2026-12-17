@@ -173,6 +173,22 @@ auto tensor = torch::stable::empty(
 ```{doxygenfunction} torch::stable::index_fill_(const torch::stable::Tensor &self, int64_t dim, const torch::stable::Tensor &index, double value)
 ```
 
+## Distributed collectives
+
+These functions require PyTorch 2.17 or later with distributed support.
+Pass the name of an existing process group (`group.group_name` in Python)
+and a reduction such as `"max"`. Keep the group alive until all operations
+complete. Wait on each tensor before reading or reusing its storage.
+
+```{doxygenfunction} torch::stable::c10d::all_reduce_
+```
+
+```{doxygenfunction} torch::stable::c10d::all_reduce_coalesced_
+```
+
+```{doxygenfunction} torch::stable::c10d::wait_tensor
+```
+
 ## Mathematical Operations
 
 ```{doxygenfunction} torch::stable::matmul

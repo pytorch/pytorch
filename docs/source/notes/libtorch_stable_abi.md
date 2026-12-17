@@ -33,6 +33,7 @@ It consists of
 - torch/csrc/stable/ops.h: Provides a stable interface for calling ATen ops from `native_functions.yaml`.
 - torch/csrc/stable/cpublas.h: Provides stable C++ wrappers for CPU BLAS BRGEMM, GEMM dispatch, and packing capability checks.
 - torch/csrc/stable/accelerator.h: Provides a stable interface for device-generic objects and APIs
+- torch/csrc/stable/c10d.h provides in-place all-reduce and tensor waits on registered process groups (2.17+ with distributed support).
 (e.g. `getCurrentStream`, `DeviceGuard`).
 - torch/csrc/stable/inference_mode.h: Provides `torch::stable::InferenceMode` for managing inference mode on the current thread.
 - torch/csrc/stable/cpu.h: Provides `torch::stable::cpu::get_cpu_capability<T>(key)` for typed CPU capability lookups that return `std::nullopt` on a miss. Use `.value_or(fallback)` to supply a fallback.

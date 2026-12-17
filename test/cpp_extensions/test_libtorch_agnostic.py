@@ -75,6 +75,7 @@ class TestLibtorchAgnostic(TestCase):
     - libtorch_agn_2_14: Extension built with TORCH_TARGET_VERSION=2.14.0
     - libtorch_agn_2_15: Extension built with TORCH_TARGET_VERSION=2.15.0
     - libtorch_agn_2_16: Extension built with TORCH_TARGET_VERSION=2.16.0
+    - libtorch_agn_2_17: Extension built with TORCH_TARGET_VERSION=2.17.0
 
     Tests should be decorated with @skipIfTorchVersionLessThan to indicate the
     version that they target.
@@ -171,9 +172,51 @@ class TestLibtorchAgnostic(TestCase):
         else:
             print(f"Skipping 2.16 extension (running on PyTorch {torch.__version__})")
 
+        if not _torchVersionLessThan(2, 17):
+            try:
+                import libtorch_agn_2_17  # noqa: F401
+            except ImportError:
+                install_cpp_extension(
+                    extension_root=base_dir / "libtorch_agn_2_17_extension"
+                )
+
     def assertStableError(self, error_type, *, regex_before, regex_after):
         regex = regex_before if _torchVersionLessThan(2, 13) else regex_after
         return self.assertRaisesRegex(error_type, regex)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 17)
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    @skipIfTorchDynamo("Checks eager c10d work registration across threads")
+    def test_c10d_all_reduce(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        import torch.distributed as dist
+        from torch.testing._internal.common_distributed import (
+            spawn_threads_and_init_comms,
+        )
+
+        ops = libtorch_agnostic.ops
+        values = []
+
+        @spawn_threads_and_init_comms(world_size=2)
+        def check(self):
+            rank = dist.get_rank()
+            name = dist.group.WORLD.group_name
+            x = torch.tensor([rank + 1.0], device=device)
+            result = ops.my_all_reduce_(x, "max", name)
+            self.assertTrue(ops.my_wait_tensor(result).is_set_to(x))
+            maximum = x.item()
+
+            y = torch.tensor([3.0 - rank], device=device)
+            results = ops.my_all_reduce_coalesced_([x, y], "sum", name)
+            for result, original in zip(results, (x, y), strict=True):
+                self.assertTrue(ops.my_wait_tensor(result).is_set_to(original))
+            self.assertFalse(torch._C._distributed_c10d._get_work_registry_size())
+            values.append((maximum, x.item(), y.item()))
+
+        check(self)
+        self.assertEqual(values, [(2.0, 4.0, 5.0)] * 2)
 
     @onlyCPU
     @skipIfTorchVersionLessThan(2, 16)
