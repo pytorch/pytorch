@@ -163,6 +163,7 @@
   - "module: cublas"
   - "module: cudnn"
   - "module: jiterator"
+  - "module: rubin"
   then:
   - "module: cuda"
 - any:
