@@ -233,7 +233,7 @@ def _clamp_tensor_backward(
         max,
         type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     )
-    torch._check(
+    torch._check_not_implemented(
         dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16),
         lambda: f"_clamp_tensor_backward: expected a floating point common dtype (float, double, half or bfloat16), but got {dtype}",
     )

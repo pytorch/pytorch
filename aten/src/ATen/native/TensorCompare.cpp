@@ -79,9 +79,13 @@
 
 namespace {
 // The dtypes the CPU and CUDA kernels dispatch on.
-bool clamp_tensor_backward_dtype_ok(c10::ScalarType t) {
-  return t == c10::kFloat || t == c10::kDouble || t == c10::kHalf ||
-      t == c10::kBFloat16;
+void check_clamp_tensor_backward_dtype(c10::ScalarType t) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      t == c10::kFloat || t == c10::kDouble || t == c10::kHalf ||
+          t == c10::kBFloat16,
+      "_clamp_tensor_backward: expected a floating point common dtype ",
+      "(float, double, half or bfloat16), but got ",
+      t);
 }
 } // namespace
 
@@ -176,6 +180,10 @@ TORCH_META_FUNC2(clamp, Tensor)
 // clamp_jvp compare in it too, so all gradients see the forward's ties. The
 // rule is written in the CPU and CUDA kernels, the fallback below and the
 // decomposition in torch/_decomp/decompositions.py; keep them in sync.
+// Under vmap, the clamp.Tensor batch rule promotes physical tensors, so a
+// batched 0-dim bound can promote a dimensioned half self where eager does
+// not. The forward and the self gradient then compare in the wider dtype, while
+// the min/max gradients and the JVP follow the rule above.
 TORCH_META_FUNC(_clamp_tensor_backward)
 (const Tensor& grad_output,
  const Tensor& self,
@@ -191,11 +199,7 @@ TORCH_META_FUNC(_clamp_tensor_backward)
             .promote_inputs_to_common_dtype(true)
             .cast_common_dtype_to_outputs(true)
             .enforce_safe_casting_to_output(true));
-  TORCH_CHECK(
-      clamp_tensor_backward_dtype_ok(common_dtype()),
-      "_clamp_tensor_backward: expected a floating point common dtype ",
-      "(float, double, half or bfloat16), but got ",
-      common_dtype());
+  check_clamp_tensor_backward_dtype(common_dtype());
 }
 
 TORCH_META_FUNC(clamp_max)(const Tensor& self, const Scalar& max) {
@@ -1022,11 +1026,7 @@ Tensor& _clamp_tensor_backward_out_default(
     const Tensor& max,
     Tensor& grad_input) {
   const auto dtype = at::native::result_type({grad_output, self, min, max});
-  TORCH_CHECK(
-      clamp_tensor_backward_dtype_ok(dtype),
-      "_clamp_tensor_backward: expected a floating point common dtype ",
-      "(float, double, half or bfloat16), but got ",
-      dtype);
+  check_clamp_tensor_backward_dtype(dtype);
   TORCH_CHECK(
       canCast(dtype, grad_input.scalar_type()),
       "_clamp_tensor_backward: result type ",
@@ -1039,19 +1039,20 @@ Tensor& _clamp_tensor_backward_out_default(
       grad_output.device(),
       ", but got ",
       grad_input.device());
+  if (grad_input.scalar_type() != dtype) {
+    // where_out needs the exact result dtype: compute, then cast into
+    // grad_input
+    const auto tmp =
+        _clamp_tensor_backward_default(grad_output, self, min, max);
+    at::native::resize_output(grad_input, tmp.sizes());
+    return grad_input.copy_(tmp);
+  }
   const auto g = grad_output.to(dtype);
   const auto s = self.to(dtype);
   const auto lo = min.to(dtype);
   const auto hi = max.to(dtype);
   const auto tie = ((s == lo).logical_or(s == hi)).logical_and(lo < hi);
   const auto inactive = (s < lo).logical_or(s > hi);
-  if (grad_input.scalar_type() != dtype) {
-    // where_out needs the exact result dtype: compute, then cast into
-    // grad_input
-    auto tmp = at::where(tie, g / 2, g).masked_fill_(inactive, 0);
-    at::native::resize_output(grad_input, tmp.sizes());
-    return grad_input.copy_(tmp);
-  }
   at::where_out(grad_input, tie, g / 2, g);
   return grad_input.masked_fill_(inactive, 0);
 }
@@ -1064,11 +1065,7 @@ Tensor _clamp_tensor_backward_default(
     const Tensor& min,
     const Tensor& max) {
   const auto dtype = at::native::result_type({grad_output, self, min, max});
-  TORCH_CHECK(
-      clamp_tensor_backward_dtype_ok(dtype),
-      "_clamp_tensor_backward: expected a floating point common dtype ",
-      "(float, double, half or bfloat16), but got ",
-      dtype);
+  check_clamp_tensor_backward_dtype(dtype);
   const auto g = grad_output.to(dtype);
   const auto s = self.to(dtype);
   const auto lo = min.to(dtype);

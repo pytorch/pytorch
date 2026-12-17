@@ -2883,7 +2883,7 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertEqual(grads(f32(lo), f32(hi), inplace=True), expected_grads)
             self.assertEqual(tangent(f32(lo), f32(hi)), expected_tangent)
 
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
     def test_clamp_tensor_backward_matches_decomposition(self, device, dtype):
         from torch._decomp import decomposition_table
 
@@ -2925,6 +2925,14 @@ class TestBinaryUfuncsDevice(TestCase):
             op.grad_input(g, x, lo, hi, grad_input=out)
             expected = decomp(g, x, lo, hi).double()
             self.assertEqual(out, expected, atol=0, rtol=0)
+            # lo rounds to 0.5 in dtype but not in float64: a tie, so g / 2
+            x_tie = torch.full((6,), 0.5, device=device, dtype=dtype)
+            lo_tie = torch.tensor(
+                0.5 + torch.finfo(dtype).eps / 8, device=device, dtype=torch.float64
+            )
+            hi_tie = torch.ones(6, device=device, dtype=dtype)
+            op.grad_input(g[0], x_tie, lo_tie, hi_tie, grad_input=out)
+            self.assertEqual(out, (g[0] / 2).double(), atol=0, rtol=0)
 
     def test_clamp_tensor_backward_errors(self, device):
         from torch._decomp import decomposition_table
