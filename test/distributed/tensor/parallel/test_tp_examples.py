@@ -587,10 +587,15 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             "kl_div",
             "scaled_nll_loss",
             "in_place_grad_hook",
+            "in_place_local_grad_hook",
             "nll_loss_and_entropy",
         ],
     )
     def test_loss_parallel_log_softmax_consumers(self, consumer, dtype):
+        def local_grad_hook(grad):
+            # In backward, to_local() returns the local tensor itself.
+            (grad.to_local() if isinstance(grad, DTensor) else grad).mul_(2)
+
         def loss_fn(x, target, probs):
             if consumer == "nll_loss_without_log_softmax":
                 return F.nll_loss(x, target)
@@ -607,6 +612,9 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 return F.nll_loss(2 * log_probs, target)
             if consumer == "in_place_grad_hook":
                 log_probs.register_hook(lambda grad: grad.mul_(2))
+                return F.nll_loss(log_probs, target)
+            if consumer == "in_place_local_grad_hook":
+                log_probs.register_hook(local_grad_hook)
                 return F.nll_loss(log_probs, target)
             entropy = -(log_probs.exp() * log_probs).sum(1).mean()
             return F.nll_loss(log_probs, target) - 0.1 * entropy
@@ -638,6 +646,42 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         atol, rtol = (2e-3, 1.6e-2) if dtype == torch.bfloat16 else (None, None)
         self.assertEqual(dist_loss.full_tensor(), loss, atol=atol, rtol=rtol)
         self.assertEqual(dist_x.grad.full_tensor(), x.grad, atol=atol, rtol=rtol)
+
+    @with_comms
+    def test_loss_parallel_log_softmax_forward_outside(self):
+        # The backward of a log_softmax computed outside loss_parallel() falls back
+        # to DTensor's default sharding rule.
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(8, 16, device=self.device_type, requires_grad=True)
+        probs = torch.rand(8, 16, device=self.device_type).softmax(1)
+        loss = -(F.log_softmax(x, 1) * probs).sum()
+        loss.backward()
+
+        dist_x = distribute_tensor(x, device_mesh, [Shard(1)])
+        dist_probs = distribute_tensor(probs, device_mesh, [Shard(1)])
+        dist_loss = -(F.log_softmax(dist_x, 1) * dist_probs).sum()
+        with loss_parallel():
+            dist_loss.backward()
+        self.assertEqual(dist_x.grad.full_tensor(), x.grad)
+
+    @with_comms
+    def test_loss_parallel_bf16_confident_predictions(self):
+        # The cross_entropy gradient for the target class is p - 1, which is lost
+        # to cancellation if computed in bf16 when p is close to 1. rtol covers the
+        # error of p from the bf16 log-probs, which is up to about 3%.
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(8, 16, device=self.device_type)
+        target = torch.randint(16, (8,), device=self.device_type)
+        x[torch.arange(8, device=self.device_type), target] += 10
+        x = x.bfloat16()
+        ref_x = x.double().requires_grad_()
+        F.cross_entropy(ref_x, target).backward()
+
+        dist_x = distribute_tensor(x, device_mesh, [Shard(1)]).requires_grad_()
+        with loss_parallel():
+            F.cross_entropy(dist_x, target).backward()
+        dist_grad = dist_x.grad.full_tensor().double()
+        self.assertEqual(dist_grad, ref_x.grad, atol=1e-6, rtol=4e-2)
 
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -771,6 +815,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             dist_loss = -(F.log_softmax(dist_x, 1) * dist_probs).sum()
             with comm_mode:
                 dist_loss.backward()
+        self.assertEqual(comm_mode.get_total_counts(), 1)
         self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
         self.assertEqual(dist_x.grad.full_tensor(), x.grad)
         x.grad = None
@@ -786,6 +831,7 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             )
             with comm_mode:
                 dist_loss.sum().backward()
+        self.assertEqual(comm_mode.get_total_counts(), 1)
         self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
         self.assertEqual(dist_x.grad.full_tensor(), x.grad)
 
@@ -795,9 +841,11 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         dist_x = distribute_tensor(x, mesh_2d, placements)
         dist_grad = distribute_tensor(grad, mesh_2d, [Replicate(), Replicate()])
         with loss_parallel():
-            (dist_x_grad,) = torch.autograd.grad(
-                F.log_softmax(dist_x, 1), dist_x, dist_grad
-            )
+            dist_log_probs = F.log_softmax(dist_x, 1)
+            with comm_mode:
+                (dist_x_grad,) = torch.autograd.grad(dist_log_probs, dist_x, dist_grad)
+        self.assertEqual(comm_mode.get_total_counts(), 1)
+        self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
         self.assertEqual(dist_x_grad.placements, tuple(placements))
         self.assertEqual(dist_x_grad.full_tensor(), x_grad)
 

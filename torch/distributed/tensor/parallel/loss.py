@@ -32,8 +32,10 @@ __all__ = ["loss_parallel"]
 def loss_parallel():
     """
     A context manager that enables loss parallelism, where efficient parallelized loss computation
-    can be performed when the input is sharded on the class dimension. Currently only the cross-entropy
-    loss is supported.
+    can be performed when the input is sharded on the class dimension. It parallelizes
+    :func:`~torch.nn.functional.log_softmax` and :func:`~torch.nn.functional.nll_loss`, which make up
+    the cross-entropy loss. The output of ``log_softmax`` can also be used by other DTensor ops, e.g.
+    in :func:`~torch.nn.functional.kl_div`.
 
     Within this context manager, one can use :func:`~torch.nn.functional.cross_entropy` or
     :class:`~torch.nn.CrossEntropyLoss` as usual, with the following assumptions on the input parameters.
@@ -50,8 +52,10 @@ def loss_parallel():
             Input logits. Assumed to be sharded on the class dimension on exactly
             one mesh dim.
         target (Union[:class:`torch.Tensor`, :class:`DTensor`]):
-            Must be ground truth class indices (class probabilities currently not
-            supported). Its placements are derived from ``input``'s placements by
+            Ground truth class indices, or class probabilities as a :class:`DTensor`
+            with the same placements as ``input`` (then ``weight``, if given, must be
+            a :class:`DTensor` too). The placements of class indices are derived from
+            ``input``'s placements by
             (1) replacing the TP dim's ``Shard(class_dim)`` with ``Replicate`` and
             (2) shifting any other ``Shard(d)`` with ``d > class_dim`` down by one
             (since the class tensor dim is removed from the output)::
@@ -94,6 +98,12 @@ def loss_parallel():
         local count, so aggregating across non-TP dims does not yield the correct
         global mean; use ``reduction="sum"`` or ``"none"`` instead and divide by the
         global count yourself if needed.
+
+    .. note::
+        In backward, ``log_softmax`` all-reduces its gradient summed over the class
+        dimension, which has one value per position outside that dimension. The
+        cross-entropy loss with class indices skips this all-reduce when ``input`` has
+        1, 2 or 4 dimensions, because the sum is then known on every rank.
 
     Example:
         A sharded DTensor is manually created here to showcase the usage.
@@ -255,14 +265,28 @@ def _log_softmax_handler(
     )
 
 
+# Note [nll_loss gradient sums]
+# log_softmax backward needs sum(grad_output, dim), which takes an all_reduce when
+# dim is sharded. In cross_entropy, grad_output is the gradient returned by
+# _nll_loss_backward_handler, which already knows its sum over the class dim:
+# -grad_output of nll_loss, masked and weighted, in the gradient's dtype and with
+# the class dim kept as size 1. That handler records the sum keyed by the gradient
+# it returns, and _log_softmax_backward_handler pops the record and reuses the sum
+# if dim is the class dim and the gradient was not modified in place since. An
+# in-place op on the DTensor bumps only its _version, and one on its local tensor
+# (e.g. through to_local() in a hook) bumps only the local tensor's _version, so
+# both are compared. Records go away with their gradient or when loss_parallel() exits.
 class _GradSum(NamedTuple):
     value: Tensor
     dim: int
-    version: int
+    local_tensor: Tensor
+    versions: tuple[int, int]
 
 
-# Maps each gradient returned by _nll_loss_backward_handler to its sum over the
-# class dim and its _version when the sum was computed.
+def _versions(grad: DTensor) -> tuple[int, int]:
+    return grad._version, grad._local_tensor._version
+
+
 _nll_loss_grad_sums: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
 
 
@@ -307,18 +331,25 @@ def _log_softmax_backward_handler(
 
     spec = output._spec
     dim = normalize_dim(dim, output.dim())
+    if not any(p.is_shard(dim) for p in spec.placements):
+        # output was not computed by _log_softmax_handler, e.g. the forward ran
+        # outside loss_parallel(), so DTensor's default sharding rule applies.
+        return NotImplemented
     mesh_dim = _find_all_reduce_mesh_dim(spec.placements, dim)
     output_tensor_meta = _propagate_tensor_meta(op_call, args, kwargs)
 
     if grad_output.placements != spec.placements:
         grad_output = grad_output.redistribute(spec.mesh, spec.placements)
 
-    # In cross_entropy, grad_output is the gradient returned by
-    # _nll_loss_backward_handler, whose sum over the class dim is already known.
-    # Reuse it only if grad_output was not modified in place and dim is that class dim.
+    # See Note [nll_loss gradient sums]
     grad_sum = None
     known = _nll_loss_grad_sums.pop(grad_output, None)
-    if known is not None and (known.dim, known.version) == (dim, grad_output._version):
+    if (
+        known is not None
+        and known.dim == dim
+        and known.local_tensor is grad_output._local_tensor
+        and known.versions == _versions(grad_output)
+    ):
         grad_sum = known.value
 
     res = _log_softmax_backward_data(
@@ -660,7 +691,9 @@ def _nll_loss_backward_handler(
         # pyrefly: ignore [unexpected-keyword]
         requires_grad=result.requires_grad,
     )
-    _nll_loss_grad_sums[grad_x] = _GradSum(grad_sum, channel_dim, grad_x._version)
+    # See Note [nll_loss gradient sums]
+    record = _GradSum(grad_sum, channel_dim, grad_x._local_tensor, _versions(grad_x))
+    _nll_loss_grad_sums[grad_x] = record
     return grad_x
 
 
@@ -681,3 +714,4 @@ def _enable_custom_loss_ops():
 def _disable_custom_loss_ops():
     for custom_op in customized_loss_ops:
         DTensor._op_dispatcher._custom_op_handlers.pop(custom_op)
+    _nll_loss_grad_sums.clear()
