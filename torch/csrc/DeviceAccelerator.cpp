@@ -1,3 +1,4 @@
+#include <ATen/DeviceIPC.h>
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/DeviceAccelerator.h>
 #include <torch/csrc/Exceptions.h>
@@ -177,6 +178,12 @@ void initModule(PyObject* module) {
     torch::utils::maybe_initialize_device(device_type);
     py::gil_scoped_release no_gil;
     return at::accelerator::getMemoryInfo(device_index);
+  });
+
+  m.def("_accelerator_ipcCollect", []() {
+    const auto device_type = at::accelerator::getAccelerator(true).value();
+    torch::utils::maybe_initialize_device(device_type);
+    at::detail::IPCCollect();
   });
 
   m.def("_accelerator_getAllocatorSettings", []() {
