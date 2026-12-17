@@ -223,6 +223,7 @@ class CuspyObserver:
         # _ann_lock (push on the caller's thread; a drain may read/reset from another).
         self._ann_lock = threading.Lock()
         self._ext_names: dict[int, str] = {}
+        self._active_ext_ids: set[int] = set()
         # Failed initialization disables this observer without interrupting the application.
         try:
             from torch.profiler._cuspy.core import Cuspy
@@ -358,13 +359,18 @@ class CuspyObserver:
         if ext_id is not None:
             with self._ann_lock:
                 self._ext_names[ext_id] = name
+                self._active_ext_ids.add(ext_id)
         return ext_id
 
     def pop_annotation(self) -> int | None:
         """Pop the most recent external-correlation id (balances push_annotation)."""
         if not self.available or self._cuspy is None:
             return None
-        return self._cuspy.pop_external_correlation_id()
+        ext_id = self._cuspy.pop_external_correlation_id()
+        if ext_id is not None:
+            with self._ann_lock:
+                self._active_ext_ids.discard(ext_id)
+        return ext_id
 
     @contextlib.contextmanager
     def annotate(self, name: str) -> Iterator[int | None]:
@@ -377,11 +383,15 @@ class CuspyObserver:
 
     def annotation_names(self, *, reset: bool = False) -> dict[int, str]:
         """Snapshot of the ``external_id -> name`` map pushed so far; pass
-        ``reset=True`` to also clear it (e.g. when closing a window)."""
+        ``reset=True`` to clear closed entries while keeping active enclosing ids."""
         with self._ann_lock:
             snapshot = dict(self._ext_names)
             if reset:
-                self._ext_names = {}
+                self._ext_names = {
+                    k: v
+                    for k, v in self._ext_names.items()
+                    if k in self._active_ext_ids
+                }
         return snapshot
 
     def now_ns(self) -> int:

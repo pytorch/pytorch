@@ -4,12 +4,15 @@
 An observer that publishes per *window* (a span ended by a boundary -- a training step or
 profiling window) stamps each boundary in CUPTI's native record clock and finalizes the
 window only once its records are *naturally* delivered -- no device sync on the measured
-timeline (CUPTI delivers buffers in fill order, so a delivered record starting at/after a
-boundary means every earlier one is in hand). This mixin owns the boundary queue, poll
-thread, cover-detection, and teardown; the subclass supplies ``_collect_delivered(sync)``,
-``_window_watermark_ns()`` (max delivered record start, native clock), and
-``_finalize_window(window_id, boundary_ns)``. Boundaries use ``now_record_ns()`` from
-:class:`CuspyObserver`, the same timebase as record START/END.
+timeline. By default a boundary is covered once ``_window_watermark_ns()`` reaches it
+(CUPTI delivers buffers in fill order, so a delivered record starting at/after a boundary
+means every earlier one is in hand); subclasses that attribute records by launch
+correlation rather than raw start time can override ``_is_boundary_covered(window_id,
+boundary_ns)``. This mixin owns the boundary queue, poll thread,
+cover-detection, and teardown; the subclass supplies ``_collect_delivered(sync)``,
+``_window_watermark_ns()`` (or ``_is_boundary_covered()``), and
+``_finalize_window(window_id, boundary_ns)``. Boundaries
+use ``now_record_ns()`` from :class:`CuspyObserver`, the same timebase as record START/END.
 """
 
 from __future__ import annotations
@@ -47,7 +50,8 @@ class _PollThread(threading.Thread):
 class WindowFinalizerMixin:
     """Boundary queue + background poller + cover-and-finalize loop. See the module
     docstring. Subclasses call :meth:`_init_observation_window` in ``__init__`` and implement
-    ``_collect_delivered`` / ``_window_watermark_ns`` / ``_finalize_window``."""
+    ``_collect_delivered`` / ``_finalize_window`` and either ``_window_watermark_ns`` or
+    ``_is_boundary_covered``."""
 
     def _init_observation_window(
         self,
@@ -85,20 +89,33 @@ class WindowFinalizerMixin:
                 self._poll_thread.start()
         return window_id
 
+    def _is_boundary_covered(self, window_id: int, boundary_ns: int) -> bool:
+        """Whether delivered records cover ``(window_id, boundary_ns)``. Default:
+        ``boundary_ns <= self._window_watermark_ns()``. Called without ``self._win_lock``
+        held."""
+        del window_id
+        return boundary_ns <= self._window_watermark_ns()
+
     def _poll_once(self, drain_all: bool = False, *, sync: bool = False) -> None:
         """One poll cycle: collect delivered records, then finalize every queued boundary
         they now cover. ``drain_all`` (teardown) finalizes every remaining boundary
-        regardless of watermark. ``sync`` sync-flushes CUPTI in the collect (only safe on
+        regardless of cover state. ``sync`` sync-flushes CUPTI in the collect (only safe on
         the Cuspy flusher thread); leave False to rely on naturally-delivered records."""
         self._collect_delivered(sync=sync)
-        watermark = self._window_watermark_ns()
-        ready: list[tuple[int, int]] = []
-        with self._win_lock:
-            while self._boundaries and (
-                drain_all or self._boundaries[0][1] <= watermark
-            ):
-                ready.append(self._boundaries.popleft())
-        for window_id, boundary in ready:
+        while True:
+            with self._win_lock:
+                if not self._boundaries:
+                    break
+                window_id, boundary = self._boundaries[0]
+            if not drain_all and not self._is_boundary_covered(window_id, boundary):
+                break
+            with self._win_lock:
+                if not self._boundaries or self._boundaries[0] != (
+                    window_id,
+                    boundary,
+                ):
+                    continue
+                self._boundaries.popleft()
             self._finalize_window(window_id, boundary)
 
     def _stop_observation_window(self, *, sync: bool = True) -> None:
@@ -114,7 +131,8 @@ class WindowFinalizerMixin:
         self._poll_once(drain_all=True, sync=sync)
 
     def _boundary_clock_ns(self) -> int:
-        """Clock a boundary is stamped in -- must match :meth:`_window_watermark_ns`.
+        """Clock a boundary is stamped in -- must match the timestamps checked by
+        :meth:`_window_watermark_ns` / :meth:`_is_boundary_covered`.
         Default: CUPTI's native record clock (matches raw START/END). Override to a
         converted clock if the subclass stores records converted (convert the boundary the
         same way; convert_time is monotonic, so the comparison stays order-equivalent)."""

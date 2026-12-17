@@ -18,6 +18,8 @@ import textwrap
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -4688,6 +4690,113 @@ cuspy_core.enable_hes_early()
         )
         self.assertIn("OK", p.stdout)
 
+    def _assert_schedule_delayed_warmup_and_active_tail(
+        self, *, async_export: bool, with_post_window_gpu: bool = True
+    ) -> None:
+        if async_export and not with_post_window_gpu:
+            # Deliver CUPTI records naturally without calling cudaDeviceSynchronize()
+            # after close_window(), so join(force=False) exercises the idle-GPU grace
+            # path rather than the post-boundary device-sync shortcut.
+            from torch.profiler._cuspy import core as cuspy_core
+
+            cuspy_core.configure(
+                background_flush_period_s=0.02,
+                background_drain_period_s=0.02,
+            )
+        cfg = _ExperimentalConfig(
+            custom_profiler_config=json.dumps(
+                {"backend": "cuspy", "cuspy_async_export": async_export}
+            ),
+        )
+        x = torch.ones(4096, device="cuda")
+        # Pre-warm ops before profiling so lazy kernel module loading does not
+        # eat into the sleep windows inside the isolated subprocess.
+        torch.atan(x)
+        torch.sin(x)
+        torch.cos(x)
+        torch.tanh(x)
+        torch.cuda.synchronize()
+        with TemporaryFileName(mode="w+", suffix=".json.gz") as trace_path:
+            with profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                schedule=torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
+                experimental_config=cfg,
+            ) as prof:
+                # Warmup step (ProfilerStep#0): GPU sleep pushes atan past open_window().
+                torch.cuda._sleep(50_000_000)
+                torch.atan(x)
+                prof.step()
+                # Active step (ProfilerStep#1): synchronize so warmup's atan executes
+                # strictly inside [open_window, close_window) on the GPU, then queue two
+                # tail kernels behind a sleep so both execute after close_window().
+                torch.cuda.synchronize()
+                torch.cuda._sleep(50_000_000)
+                torch.sin(x)
+                torch.cos(x)
+                prof.step()
+            if with_post_window_gpu:
+                # Launch a post-window kernel before exporting so both sync and async
+                # modes exercise post-window exclusion (and async covers immediately).
+                torch.tanh(x)
+            if with_post_window_gpu or not async_export:
+                torch.cuda.synchronize()
+            prof.export_chrome_trace(trace_path)
+            if async_export:
+                obs = prof.take_pending_cuspy_export()
+                self.assertIsNotNone(obs)
+                if with_post_window_gpu:
+                    # Deliver buffered records to the observer, then let the background
+                    # poller cover and finalize the window naturally (no force fallback).
+                    obs._cuspy.flush(sync=True)
+                t0 = time.monotonic()
+                obs.join(force=False, timeout_s=5.0)
+                self.assertLess(time.monotonic() - t0, 4.0)
+            with gzip.open(trace_path, "rt") as f:
+                events = json.load(f)["traceEvents"]
+
+        gpu_steps = {
+            e["name"]
+            for e in events
+            if e.get("cat") == "gpu_user_annotation"
+            and str(e.get("name", "")).startswith("ProfilerStep#")
+        }
+        kernels = [e for e in events if e.get("cat") == "kernel"]
+        kernel_names = [str(e.get("name", "")).lower() for e in kernels]
+        self.assertEqual(gpu_steps, {"ProfilerStep#1"})
+        sin_kernels = [e for e in kernels if "sin" in str(e.get("name", "")).lower()]
+        self.assertTrue(sin_kernels, kernel_names)
+        self.assertTrue(any("cos" in n for n in kernel_names), kernel_names)
+        self.assertFalse(any("atan" in n for n in kernel_names), kernel_names)
+        self.assertFalse(any("tanh" in n for n in kernel_names), kernel_names)
+        # Confirm the active tail actually ran on GPU after ProfilerStep#1 ended on CPU.
+        cpu_step1 = [
+            e
+            for e in events
+            if e.get("cat") == "user_annotation" and e.get("name") == "ProfilerStep#1"
+        ]
+        self.assertTrue(cpu_step1)
+        cpu_step1_end = max(e["ts"] + e.get("dur", 0) for e in cpu_step1)
+        self.assertGreater(sin_kernels[0]["ts"], cpu_step1_end)
+
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
+    @_isolated
+    def test_schedule_delayed_warmup_and_active_tail_no_step_leak(self) -> None:
+        self._assert_schedule_delayed_warmup_and_active_tail(async_export=False)
+
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
+    @_isolated
+    def test_schedule_delayed_warmup_and_active_tail_no_step_leak_async_export(
+        self,
+    ) -> None:
+        self._assert_schedule_delayed_warmup_and_active_tail(async_export=True)
+
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
+    @_isolated
+    def test_schedule_async_export_no_post_window_gpu_work(self) -> None:
+        self._assert_schedule_delayed_warmup_and_active_tail(
+            async_export=True, with_post_window_gpu=False
+        )
+
 
 @instantiate_parametrized_tests
 class TestCuspyPftrace(TestCase):
@@ -5851,6 +5960,742 @@ class TestCuspyClockCUDA(TestCase):
         for i in (0, 2):
             self.assertLessEqual(abs(int(got[i]) - int(col[i])), 100_000)
         self.assertFalse(np.array_equal(clock.convert_approx_array(col), got))
+
+
+@unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+class TestCuspyWindowCorrelation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _make_observer(self, *, cuspy: Any = None) -> Any:
+        from torch.profiler._cuspy.observers.profiler import ProfilerObserver
+
+        with patch(
+            "torch.profiler._cuspy.core.Cuspy",
+            side_effect=RuntimeError("mocked"),
+        ):
+            obs = ProfilerObserver(defer_export=False)
+        obs._init_observation_window(auto_start_poller=False)
+        obs._obs = object()
+        if cuspy is not None:
+            obs._cuspy = cuspy
+        return obs
+
+    @staticmethod
+    def _open_window(obs: Any, ts: int) -> None:
+        with (
+            patch.object(obs, "_boundary_clock_ns", return_value=ts),
+            patch.object(obs, "_record_calling_thread", return_value=None),
+            patch("torch.distributed.is_available", return_value=False),
+        ):
+            obs.open_window()
+
+    def _close_window(self, obs: Any, ts: int) -> int:
+        with (
+            patch.object(obs, "_boundary_clock_ns", return_value=ts),
+            patch.object(obs, "_record_calling_thread", return_value=None),
+            patch("torch.distributed.is_available", return_value=False),
+        ):
+            wid = obs.close_window()
+        self.assertIsNotNone(wid)
+        return wid
+
+    def test_finalize_window_filters_gpu_by_launch_correlation_and_drops_warmup_names(
+        self,
+    ) -> None:
+        import numpy as np
+
+        obs = self._make_observer()
+        obs._ext_names = {10: "ProfilerStep#2", 15: "outer_region"}
+        obs._active_ext_ids = {15}
+
+        self._open_window(obs, 1000)
+        self.assertEqual(obs._ext_names, {15: "outer_region"})
+        obs._ext_names[20] = "ProfilerStep#3"
+
+        # Warmup launch (cpu=900, corr=100) lags on GPU (1050 >= 1000); future launch
+        # (cpu=2400, corr=150) has clock-skewed GPU ts=980; active launch (cpu=1500,
+        # corr=200) finishes late on GPU (end=2200 >= 2000). Host-timed cuda_sync and
+        # overhead must not stretch gpu_end_bound (2200) or overlap across windows.
+        obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([900, 1500, 2400], dtype=np.int64),
+                    "end_ns": np.array([910, 1510, 2410], dtype=np.int64),
+                    "correlation_id": np.array([100, 200, 150], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1050, 980, 2100], dtype=np.int64),
+                    "end_ns": np.array([1090, 995, 2200], dtype=np.int64),
+                    "correlation_id": np.array([100, 150, 200], dtype=np.int64),
+                },
+            ),
+            (
+                "cuda_sync",
+                {
+                    "start_ns": np.array([1505, 2405], dtype=np.int64),
+                    "end_ns": np.array([2900, 2950], dtype=np.int64),
+                    "correlation_id": np.array([200, 150], dtype=np.int64),
+                },
+            ),
+            (
+                "overhead",
+                {
+                    "start_ns": np.array([1600, 2100], dtype=np.int64),
+                    "end_ns": np.array([1610, 2110], dtype=np.int64),
+                    "correlation_id": np.array([0, 0], dtype=np.int64),
+                },
+            ),
+            (
+                "pm_sampling",
+                {"start_ns": np.array([950, 2050, 2150, 2500], dtype=np.int64)},
+            ),
+        ]
+
+        wid = self._close_window(obs, 2000)
+        obs._finalize_window(wid, 2000)
+
+        built = obs._windows[wid]["built"]
+        self.assertEqual(
+            built["user_annotations"], {15: "outer_region", 20: "ProfilerStep#3"}
+        )
+        self.assertEqual(built["columns"]["kernel"]["correlation_id"].tolist(), [200])
+        self.assertEqual(
+            built["columns"]["cuda_sync"]["correlation_id"].tolist(), [200]
+        )
+        self.assertEqual(built["columns"]["overhead"]["start_ns"].tolist(), [1600])
+        # PM sampling stops at kernel end (2200), not cuda_sync end (2900).
+        self.assertEqual(
+            built["columns"]["pm_sampling"]["start_ns"].tolist(), [2050, 2150]
+        )
+        kept = dict(obs._timed_frames)
+        self.assertEqual(kept["cuda_runtime"]["correlation_id"].tolist(), [150])
+        self.assertEqual(kept["kernel"]["correlation_id"].tolist(), [150])
+        self.assertEqual(kept["cuda_sync"]["correlation_id"].tolist(), [150])
+        self.assertEqual(kept["overhead"]["start_ns"].tolist(), [2100])
+        self.assertEqual(kept["pm_sampling"]["start_ns"].tolist(), [2050, 2150, 2500])
+
+    def test_async_cover_waits_for_post_window_gpu_and_handles_cpu_only_window(
+        self,
+    ) -> None:
+        import numpy as np
+
+        # 1) Window launching two tail kernels K1 (corr=200) and K2 (corr=201) must not
+        # finalize when K1 or a lagging warmup kernel arrives past boundary_ns=2000; it
+        # finalizes once post-window GPU work (corr=300) arrives.
+        obs = self._make_observer()
+        self._open_window(obs, 1000)
+        wid = self._close_window(obs, 2000)
+        obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([900, 1500, 1600], dtype=np.int64),
+                    "end_ns": np.array([910, 1510, 1610], dtype=np.int64),
+                    "correlation_id": np.array([100, 200, 201], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([2010, 2050], dtype=np.int64),
+                    "end_ns": np.array([2020, 2060], dtype=np.int64),
+                    "correlation_id": np.array([100, 200], dtype=np.int64),
+                },
+            ),
+        ]
+        obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(obs._windows[wid]["built"])
+
+        # K2 and post-window K3 arrive -> now boundary is covered and both K1/K2 land.
+        obs._timed_frames.extend(
+            [
+                (
+                    "cuda_runtime",
+                    {
+                        "start_ns": np.array([2200], dtype=np.int64),
+                        "end_ns": np.array([2210], dtype=np.int64),
+                        "correlation_id": np.array([300], dtype=np.int64),
+                    },
+                ),
+                (
+                    "kernel",
+                    {
+                        "start_ns": np.array([2100, 2300], dtype=np.int64),
+                        "end_ns": np.array([2150, 2350], dtype=np.int64),
+                        "correlation_id": np.array([201, 300], dtype=np.int64),
+                    },
+                ),
+            ]
+        )
+        obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(obs._windows[wid]["built"])
+        self.assertEqual(
+            obs._windows[wid]["built"]["columns"]["kernel"]["correlation_id"].tolist(),
+            [200, 201],
+        )
+
+        # 2) CPU-only window (no API launches in [1000, 2000)) finalizes immediately
+        # once a post-boundary API record arrives, without stalling on an idle GPU.
+        cpu_obs = self._make_observer()
+        self._open_window(cpu_obs, 1000)
+        cpu_wid = self._close_window(cpu_obs, 2000)
+        cpu_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([2100], dtype=np.int64),
+                    "end_ns": np.array([2110], dtype=np.int64),
+                    "correlation_id": np.array([400], dtype=np.int64),
+                },
+            )
+        ]
+        cpu_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(cpu_obs._windows[cpu_wid]["built"])
+
+        # 3) Window that launched GPU work followed by NO post-window GPU work (only
+        # post-boundary sync/PM activity) waits during the grace period, does not start
+        # the grace timer on a lagging warmup kernel alone, and finalizes naturally once
+        # GPU work goes quiet for _post_boundary_grace_s.
+        idle_obs = self._make_observer()
+        idle_obs._post_boundary_grace_s = 1.0
+        self._open_window(idle_obs, 1000)
+        idle_wid = self._close_window(idle_obs, 2000)
+        idle_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([900, 1500], dtype=np.int64),
+                    "end_ns": np.array([910, 1510], dtype=np.int64),
+                    "correlation_id": np.array([100, 200], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([2010, 1550], dtype=np.int64),
+                    "end_ns": np.array([2020, 1560], dtype=np.int64),
+                    "correlation_id": np.array([100, 200], dtype=np.int64),
+                },
+            ),
+        ]
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=10.0
+        ):
+            idle_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(idle_obs._windows[idle_wid]["built"])
+        # Warmup kernel alone (corr=100, start=2010) must not arm the grace timer.
+        self.assertIsNone(idle_obs._windows[idle_wid]["cover"].post_boundary_since)
+
+        # Post-boundary non-GPU record arrives -> arms grace timer, waits before grace,
+        # then finalizes once grace elapses with no new GPU work.
+        idle_obs._timed_frames.append(
+            ("pm_sampling", {"start_ns": np.array([2100], dtype=np.int64)})
+        )
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=10.0
+        ):
+            idle_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(idle_obs._windows[idle_wid]["built"])
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=11.1
+        ):
+            idle_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(idle_obs._windows[idle_wid]["built"])
+        self.assertEqual(
+            idle_obs._windows[idle_wid]["built"]["columns"]["kernel"][
+                "correlation_id"
+            ].tolist(),
+            [200],
+        )
+
+        # 4) Out-of-order incremental delivery: post-window GPU kernel arrives on an
+        # earlier poll tick than its RUNTIME record -> still covers immediately once the
+        # RUNTIME record arrives on the next tick.
+        ooo_obs = self._make_observer()
+        self._open_window(ooo_obs, 1000)
+        ooo_wid = self._close_window(ooo_obs, 2000)
+        ooo_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([1500], dtype=np.int64),
+                    "end_ns": np.array([1510], dtype=np.int64),
+                    "correlation_id": np.array([200], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1550, 2300], dtype=np.int64),
+                    "end_ns": np.array([1560, 2350], dtype=np.int64),
+                    "correlation_id": np.array([200, 300], dtype=np.int64),
+                },
+            ),
+        ]
+        ooo_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(ooo_obs._windows[ooo_wid]["built"])
+        ooo_obs._timed_frames.append(
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([2200], dtype=np.int64),
+                    "end_ns": np.array([2210], dtype=np.int64),
+                    "correlation_id": np.array([300], dtype=np.int64),
+                },
+            )
+        )
+        ooo_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(ooo_obs._windows[ooo_wid]["built"])
+        self.assertEqual(
+            ooo_obs._windows[ooo_wid]["built"]["columns"]["kernel"][
+                "correlation_id"
+            ].tolist(),
+            [200],
+        )
+
+        # 5) Pending post-window launch suppresses quiescence so long (> grace) GPU
+        # tails are not truncated while a launch is pending; a post-window non-launch
+        # API (e.g. cudaLaunchHostFunc / non-launch CBID) does not suppress grace;
+        # post-boundary cudaDeviceSynchronize covers immediately.
+        from torch.profiler._cuspy.observers.profiler import (
+            _DEVICE_SYNC_CBIDS,
+            _GPU_LAUNCH_CBIDS,
+        )
+
+        rt_launch_cbids = _GPU_LAUNCH_CBIDS["cuda_runtime"]
+        self.assertTrue(rt_launch_cbids)
+        launch_cbid = next(iter(rt_launch_cbids))
+        long_obs = self._make_observer()
+        long_obs._post_boundary_grace_s = 0.25
+        self._open_window(long_obs, 1000)
+        long_wid = self._close_window(long_obs, 2000)
+        long_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([1500, 1600, 2005], dtype=np.int64),
+                    "end_ns": np.array([1510, 1610, 2015], dtype=np.int64),
+                    "correlation_id": np.array([200, 201, 300], dtype=np.int64),
+                    "cbid": np.array(
+                        [launch_cbid, launch_cbid, launch_cbid], dtype=np.int64
+                    ),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([2050], dtype=np.int64),
+                    "end_ns": np.array([2060], dtype=np.int64),
+                    "correlation_id": np.array([200], dtype=np.int64),
+                },
+            ),
+        ]
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=10.0
+        ):
+            long_obs._poll_once(drain_all=False, sync=False)
+        # Even 10s later, K2 (corr=201) is not truncated because post-window launch 300
+        # is still pending.
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=20.0
+        ):
+            long_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(long_obs._windows[long_wid]["built"])
+        long_obs._timed_frames.append(
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([2400, 2500], dtype=np.int64),
+                    "end_ns": np.array([2450, 2550], dtype=np.int64),
+                    "correlation_id": np.array([201, 300], dtype=np.int64),
+                },
+            )
+        )
+        long_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(long_obs._windows[long_wid]["built"])
+        self.assertEqual(
+            long_obs._windows[long_wid]["built"]["columns"]["kernel"][
+                "correlation_id"
+            ].tolist(),
+            [200, 201],
+        )
+        self.assertNotIn("cover", long_obs._windows[long_wid])
+
+        # Non-launch post-window API (e.g. cudaLaunchHostFunc / non-launch CBID) must
+        # NOT suppress the grace timer.
+        non_launch_obs = self._make_observer()
+        non_launch_obs._post_boundary_grace_s = 0.25
+        self._open_window(non_launch_obs, 1000)
+        non_launch_wid = self._close_window(non_launch_obs, 2000)
+        non_launch_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([1500, 2005], dtype=np.int64),
+                    "end_ns": np.array([1510, 2015], dtype=np.int64),
+                    "correlation_id": np.array([200, 300], dtype=np.int64),
+                    "cbid": np.array([launch_cbid, 0], dtype=np.int64),
+                },
+            ),
+        ]
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=10.0
+        ):
+            non_launch_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNone(non_launch_obs._windows[non_launch_wid]["built"])
+        with patch(
+            "torch.profiler._cuspy.observers.profiler.time.monotonic", return_value=10.3
+        ):
+            non_launch_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(non_launch_obs._windows[non_launch_wid]["built"])
+
+        rt_sync_cbids = _DEVICE_SYNC_CBIDS["cuda_runtime"]
+        self.assertTrue(rt_sync_cbids)
+        sync_cbid = next(iter(rt_sync_cbids))
+        sync_obs = self._make_observer()
+        sync_obs._post_boundary_grace_s = 100.0
+        self._open_window(sync_obs, 1000)
+        sync_wid = self._close_window(sync_obs, 2000)
+        sync_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "cbid": np.array([0, sync_cbid], dtype=np.int64),
+                    "start_ns": np.array([1500, 2010], dtype=np.int64),
+                    "end_ns": np.array([1510, 2020], dtype=np.int64),
+                    "correlation_id": np.array([200, 201], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1550], dtype=np.int64),
+                    "end_ns": np.array([1560], dtype=np.int64),
+                    "correlation_id": np.array([200], dtype=np.int64),
+                },
+            ),
+        ]
+        sync_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(sync_obs._windows[sync_wid]["built"])
+
+        # 6) Straddling RUNTIME/DRIVER records sharing a correlation_id across start_ns
+        # or boundary_ns stay in the earlier window and do not falsely trigger cover
+        # regardless of whether cuda_runtime or nested cuda_driver is delivered first.
+        rt_frame = (
+            "cuda_runtime",
+            {
+                "start_ns": np.array([995, 1995], dtype=np.int64),
+                "end_ns": np.array([1005, 2005], dtype=np.int64),
+                "correlation_id": np.array([100, 200], dtype=np.int64),
+            },
+        )
+        dr_frame = (
+            "cuda_driver",
+            {
+                "start_ns": np.array([1001, 2001], dtype=np.int64),
+                "end_ns": np.array([1004, 2004], dtype=np.int64),
+                "correlation_id": np.array([100, 200], dtype=np.int64),
+            },
+        )
+        kern_frame = (
+            "kernel",
+            {
+                "start_ns": np.array([1020, 2020], dtype=np.int64),
+                "end_ns": np.array([1030, 2030], dtype=np.int64),
+                "correlation_id": np.array([100, 200], dtype=np.int64),
+            },
+        )
+        for api_order in ([rt_frame, dr_frame], [dr_frame, rt_frame]):
+            straddle_obs = self._make_observer()
+            self._open_window(straddle_obs, 1000)
+            s_wid = self._close_window(straddle_obs, 2000)
+            # Before any kernel arrives, nested driver-first delivery must not arm grace.
+            straddle_obs._timed_frames = list(api_order)
+            with patch(
+                "torch.profiler._cuspy.observers.profiler.time.monotonic",
+                return_value=10.0,
+            ):
+                straddle_obs._poll_once(drain_all=False, sync=False)
+            cover = straddle_obs._windows[s_wid]["cover"]
+            self.assertFalse(cover.future_corrs)
+            self.assertFalse(cover.has_post_zero_corr_api)
+            self.assertIsNone(cover.post_boundary_since)
+            straddle_obs._timed_frames.append(kern_frame)
+            straddle_obs._poll_once(drain_all=False, sync=False)
+            self.assertIsNone(straddle_obs._windows[s_wid]["built"])
+            straddle_obs._finalize_window(s_wid, 2000)
+            self.assertEqual(
+                straddle_obs._windows[s_wid]["built"]["columns"]["kernel"][
+                    "correlation_id"
+                ].tolist(),
+                [200],
+            )
+
+        # 7) Multi-window queued in _boundaries: wid0 finalizes and resets _timed_frames
+        # (_frames_reset_gen), then wid1 covers cleanly on the remaining post-window work.
+        mw_obs = self._make_observer()
+        self._open_window(mw_obs, 1000)
+        mw_wid0 = self._close_window(mw_obs, 2000)
+        self._open_window(mw_obs, 2000)
+        mw_wid1 = self._close_window(mw_obs, 3000)
+        mw_obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([1500, 2500, 3500], dtype=np.int64),
+                    "end_ns": np.array([1510, 2510, 3510], dtype=np.int64),
+                    "correlation_id": np.array([200, 300, 400], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1550, 2550, 3550], dtype=np.int64),
+                    "end_ns": np.array([1560, 2560, 3560], dtype=np.int64),
+                    "correlation_id": np.array([200, 300, 400], dtype=np.int64),
+                },
+            ),
+        ]
+        mw_obs._poll_once(drain_all=False, sync=False)
+        self.assertIsNotNone(mw_obs._windows[mw_wid0]["built"])
+        self.assertIsNotNone(mw_obs._windows[mw_wid1]["built"])
+        self.assertEqual(
+            mw_obs._windows[mw_wid0]["built"]["columns"]["kernel"][
+                "correlation_id"
+            ].tolist(),
+            [200],
+        )
+        self.assertEqual(
+            mw_obs._windows[mw_wid1]["built"]["columns"]["kernel"][
+                "correlation_id"
+            ].tolist(),
+            [300],
+        )
+
+    def test_empty_window_drops_lagging_warmup_and_zero_ts_graph_events(self) -> None:
+        import numpy as np
+
+        obs = self._make_observer()
+        self._open_window(obs, 1000)
+        # No API frames in _timed_frames: lagging warmup GPU kernel and graph_event_node
+        # must be dropped, not matched by timestamp.
+        obs._timed_frames = [
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1050, 2600], dtype=np.int64),
+                    "end_ns": np.array([1090, 2700], dtype=np.int64),
+                    "correlation_id": np.array([100, 300], dtype=np.int64),
+                },
+            ),
+        ]
+        obs._ext_frames = [
+            (
+                "cuda_event",
+                {
+                    "start_ns": np.array([1055, 2605], dtype=np.int64),
+                    "end_ns": np.array([1055, 2605], dtype=np.int64),
+                    "device_id": np.array([0, 0], dtype=np.int64),
+                    "context_id": np.array([1, 1], dtype=np.int64),
+                    "stream_id": np.array([7, 7], dtype=np.int64),
+                    "correlation_id": np.array([100, 300], dtype=np.int64),
+                    "graph_node_id": np.array([11, 22], dtype=np.int64),
+                    "source_graph_node_id": np.array([11, 22], dtype=np.int64),
+                    "annotation": np.array(["", ""], dtype=object),
+                },
+            )
+        ]
+        wid = self._close_window(obs, 2000)
+        obs._finalize_window(wid, 2000)
+        built = obs._windows[wid]["built"]
+        self.assertNotIn("kernel", built["columns"])
+        self.assertNotIn("graph_event_node", built["columns"])
+        kept = dict(obs._timed_frames)
+        self.assertEqual(kept["kernel"]["correlation_id"].tolist(), [300])
+
+        # Also verify that an in-window graphed CUDA_EVENT with DEVICE_TIMESTAMP == 0
+        # does not emit a bogus graph_event_node span at timestamp 0.
+        obs2 = self._make_observer()
+        self._open_window(obs2, 1000)
+        obs2._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([1500], dtype=np.int64),
+                    "end_ns": np.array([1510], dtype=np.int64),
+                    "correlation_id": np.array([200], dtype=np.int64),
+                },
+            ),
+        ]
+        obs2._ext_frames = [
+            (
+                "cuda_event",
+                {
+                    "start_ns": np.array([0, 1550], dtype=np.int64),
+                    "end_ns": np.array([0, 1550], dtype=np.int64),
+                    "device_id": np.array([0, 0], dtype=np.int64),
+                    "context_id": np.array([1, 1], dtype=np.int64),
+                    "stream_id": np.array([7, 7], dtype=np.int64),
+                    "correlation_id": np.array([200, 200], dtype=np.int64),
+                    "graph_node_id": np.array([11, 22], dtype=np.int64),
+                    "source_graph_node_id": np.array([11, 22], dtype=np.int64),
+                    "annotation": np.array(["", ""], dtype=object),
+                },
+            )
+        ]
+        wid2 = self._close_window(obs2, 2000)
+        obs2._finalize_window(wid2, 2000)
+        gn = obs2._windows[wid2]["built"]["columns"]["graph_event_node"]
+        self.assertEqual(gn["graph_node_id"].tolist(), [22])
+        self.assertEqual(gn["start_ns"].tolist(), [1550])
+
+    def test_finalize_window_splits_ext_frames_and_prunes_orphaned_metadata(
+        self,
+    ) -> None:
+        import numpy as np
+
+        obs = self._make_observer()
+        self._open_window(obs, 1000)
+        obs._ext_names = {10: "inner_done", 15: "outer_region"}
+        obs._active_ext_ids = {15}
+        obs._ext_metadata = {
+            9: "orphan_warmup",
+            15: "active_outer_comm",
+            20: "win0_comm",
+            30: "win1_comm",
+            35: "inflight_future_comm",
+        }
+        obs._timed_frames = [
+            (
+                "cuda_runtime",
+                {
+                    "start_ns": np.array([900, 1500, 2400], dtype=np.int64),
+                    "end_ns": np.array([910, 1510, 2410], dtype=np.int64),
+                    "correlation_id": np.array([100, 200, 300], dtype=np.int64),
+                },
+            ),
+            (
+                "kernel",
+                {
+                    "start_ns": np.array([1520], dtype=np.int64),
+                    "end_ns": np.array([2200], dtype=np.int64),
+                    "correlation_id": np.array([200], dtype=np.int64),
+                    "graph_node_id": np.array([0], dtype=np.int64),
+                },
+            ),
+        ]
+        # corr=99 is an orphaned warmup row (<= max_old_corr=200) and must be pruned;
+        # corr=305 is an in-flight future row (> max_old_corr=200) arriving ahead of its
+        # RUNTIME record and must stay buffered along with its metadata; active enclosing
+        # ext id 15 must retain its metadata across windows.
+        obs._ext_frames = [
+            (
+                "external_correlation",
+                {
+                    "correlation_id": np.array(
+                        [99, 100, 200, 200, 300, 305], dtype=np.int64
+                    ),
+                    "external_id": np.array([9, 10, 15, 20, 30, 35], dtype=np.int64),
+                },
+            ),
+            (
+                "cuda_event",
+                {
+                    "start_ns": np.array([800, 1900, 2300, 0], dtype=np.int64),
+                    "end_ns": np.array([800, 1900, 2300, 0], dtype=np.int64),
+                    "correlation_id": np.array([99, 0, 0, 305], dtype=np.int64),
+                },
+            ),
+        ]
+        wid0 = self._close_window(obs, 2000)
+        self.assertEqual(obs._ext_names, {15: "outer_region"})
+        obs._finalize_window(wid0, 2000)
+
+        built = obs._windows[wid0]["built"]
+        self.assertEqual(
+            built["columns"]["external_correlation"]["external_id"].tolist(), [15, 20]
+        )
+        self.assertEqual(built["columns"]["kernel"]["metadata"].tolist(), ["win0_comm"])
+        self.assertEqual(built["columns"]["cuda_event"]["start_ns"].tolist(), [1900])
+        kept_ext = dict(obs._ext_frames)
+        self.assertEqual(
+            kept_ext["external_correlation"]["external_id"].tolist(), [30, 35]
+        )
+        self.assertEqual(kept_ext["cuda_event"]["correlation_id"].tolist(), [0, 305])
+        self.assertEqual(obs._dropped_uncorrelated_rows, 2)
+        self.assertEqual(
+            obs._ext_metadata,
+            {
+                15: "active_outer_comm",
+                30: "win1_comm",
+                35: "inflight_future_comm",
+            },
+        )
+
+    def test_annotation_lifecycle_and_post_close_drain_resolution(self) -> None:
+        import numpy as np
+
+        stack: list[int] = []
+        next_id = [0]
+        recorded_meta: list[dict[str, Any]] = []
+
+        def push_id() -> int:
+            next_id[0] += 1
+            stack.append(next_id[0])
+            return next_id[0]
+
+        def pop_id() -> int:
+            return stack.pop()
+
+        cuspy_stub = SimpleNamespace(
+            push_external_correlation_id=push_id,
+            pop_external_correlation_id=pop_id,
+            add_collective_metadata=lambda **kw: recorded_meta.append(kw),
+        )
+        obs = self._make_observer(cuspy=cuspy_stub)
+
+        # Enclosing annotation (id=1) stays open across open_window/close_window;
+        # warmup annotation (id=2) closes before open_window and is dropped;
+        # collective metadata push/pop tracks _active_ext_ids cleanly.
+        with patch.object(obs, "_record_calling_thread", return_value=None):
+            outer_id = obs.push_annotation("outer_region")
+            warmup_id = obs.push_annotation("warmup_step")
+            self.assertEqual(obs.pop_annotation(), warmup_id)
+            obs._push_collective_kernel_metadata({"Seq": 1})
+            self.assertIn(3, obs._active_ext_ids)
+            self.assertEqual(obs.pop_annotation(), 3)
+            self.assertNotIn(3, obs._active_ext_ids)
+
+            self._open_window(obs, 1000)
+            self.assertEqual(obs.annotation_names(), {outer_id: "outer_region"})
+            active_id = obs.push_annotation("ProfilerStep#1")
+            self.assertEqual(obs.pop_annotation(), active_id)
+
+            wid0 = self._close_window(obs, 2000)
+            self.assertEqual(obs.annotation_names(), {outer_id: "outer_region"})
+            self.assertEqual(obs.pop_annotation(), outer_id)
+            self.assertEqual(
+                obs.annotation_names(reset=True), {outer_id: "outer_region"}
+            )
+            self.assertEqual(obs.annotation_names(), {})
+
+        # Post-close drain still resolves closed-window annotation names (id=4).
+        obs._cuspy.external_id_chain = (
+            lambda eid: (active_id, 99) if eid == 99 else (eid,)
+        )
+        ext_frame = {
+            "correlation_id": np.array([200], dtype=np.int64),
+            "external_id": np.array([99], dtype=np.int64),
+            "user_external_id": np.array([99], dtype=np.int64),
+        }
+        obs._resolve_user_external_ids(ext_frame)
+        self.assertEqual(ext_frame["user_external_id"].tolist(), [active_id])
+        self.assertEqual(recorded_meta, [{"Seq": 1}])
+        self.assertEqual(obs._windows[wid0]["annotations"][active_id], "ProfilerStep#1")
 
 
 if __name__ == "__main__":
