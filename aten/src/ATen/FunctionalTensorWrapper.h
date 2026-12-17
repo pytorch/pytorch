@@ -238,6 +238,14 @@ struct TORCH_API FunctionalTensorWrapper : public c10::TensorImpl {
 
   ~FunctionalTensorWrapper() override = default;
 
+  // Called when the strong refcount hits zero while weak refs remain (e.g. the
+  // profiler with record_shapes=True). Drop value_ so the wrapped tensor and
+  // its storage are freed then, not when the last weak ref goes away.
+  void release_resources() override {
+    TensorImpl::release_resources();
+    value_ = Tensor();
+  }
+
   // FunctionalTensorWrapper overrides all custom size/stride function,
   // so that if the inner tensor has a custom implementation
   // we make sure to call that implementation.

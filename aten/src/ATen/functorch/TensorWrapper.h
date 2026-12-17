@@ -65,6 +65,10 @@ struct TORCH_API TensorWrapper : public c10::TensorImpl {
       c10::VariableVersion&& version_counter,
       bool allow_tensor_metadata_change) const override;
   void shallow_copy_from(const c10::intrusive_ptr<TensorImpl>& impl) override;
+  void release_resources() override {
+    TensorImpl::release_resources();
+    value_ = Tensor();
+  }
 
  private:
   const char* tensorimpl_type_name() const override;
