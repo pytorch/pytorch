@@ -59,6 +59,7 @@ from torch._inductor.utils import (
     get_device_tflops,
     get_gpu_dram_gbps,
     get_gpu_type,
+    get_max_num_sms,
     is_gpu,
     load_template,
     python_subprocess_env,
@@ -3562,12 +3563,41 @@ class TestDeviceClassification(TestCase):
         with mock.patch.object(inductor_utils, "GPU_TYPES", ["fakegpu"]):
             self.assertEqual(get_gpu_type(), "fakegpu")
 
-    def test_get_gpu_type_none_available_falls_back_to_cuda(self):
-        # No available GPU type: falls back to "cuda" before ever consulting
-        # the current accelerator.
+    def test_get_gpu_type_none_available_falls_back_to_accelerator(self):
         self._register("fakegpu", _GpuUnavailable)
-        with mock.patch.object(inductor_utils, "GPU_TYPES", ["fakegpu"]):
+        acc = types.SimpleNamespace(type="npu")
+        with (
+            mock.patch.object(inductor_utils, "GPU_TYPES", ["fakegpu"]),
+            mock.patch("torch.accelerator.current_accelerator", return_value=acc),
+        ):
+            self.assertEqual(get_gpu_type(), "npu")
+
+    def test_get_gpu_type_none_available_and_no_accelerator_falls_back_to_cuda(self):
+        self._register("fakegpu", _GpuUnavailable)
+        with (
+            mock.patch.object(inductor_utils, "GPU_TYPES", ["fakegpu"]),
+            mock.patch("torch.accelerator.current_accelerator", return_value=None),
+        ):
             self.assertEqual(get_gpu_type(), "cuda")
+
+    def test_get_max_num_sms_uses_device_properties(self):
+        get_max_num_sms.cache_clear()
+        self.addCleanup(get_max_num_sms.cache_clear)
+        props = types.SimpleNamespace(multi_processor_count=64)
+        with (
+            mock.patch.object(torch.xpu, "is_available", return_value=False),
+            mock.patch("torch._inductor.utils.get_gpu_type", return_value="mtia"),
+            mock.patch.object(
+                inductor_utils.DeviceProperties, "create", return_value=props
+            ) as create,
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                side_effect=AssertionError("CUDA path must not be used"),
+            ),
+        ):
+            self.assertEqual(get_max_num_sms(), 64)
+        create.assert_called_once_with(torch.device("mtia", 0))
 
     def test_get_gpu_type_multiple_disambiguates_without_assert(self):
         # Old code asserted len(avail) <= 1; this test would crash there.
@@ -3585,7 +3615,10 @@ class TestDeviceClassification(TestCase):
         # A partially-implemented interface must be skipped, not crash the
         # availability scan.
         self._register("fakeraw", _GpuOnlyClassified)
-        with mock.patch.object(inductor_utils, "GPU_TYPES", ["fakeraw"]):
+        with (
+            mock.patch.object(inductor_utils, "GPU_TYPES", ["fakeraw"]),
+            mock.patch("torch.accelerator.current_accelerator", return_value=None),
+        ):
             self.assertEqual(get_gpu_type(), "cuda")
 
     def test_get_gpu_type_stable_fallback_when_accelerator_disagrees(self):

@@ -155,6 +155,13 @@ def get_gpu_type() -> str:
     avail_gpus = [gpu for gpu in GPU_TYPES if _device_is_available(gpu)]
 
     if not avail_gpus:
+        # Out-of-tree accelerators (for example PrivateUse1 backends such as
+        # Ascend NPU) are not necessarily registered as GPU-class devices.
+        # Prefer the accelerator that actually exists so callers like
+        # is_big_gpu() and get_max_num_sms() do not fall through to CUDA.
+        acc = torch.accelerator.current_accelerator()
+        if acc is not None:
+            return acc.type
         return "cuda"
     if len(avail_gpus) == 1:
         return avail_gpus[0]
@@ -2322,7 +2329,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
         return torch.xpu.get_device_properties().xe_core_count
-    return torch.cuda.get_device_properties("cuda").multi_processor_count
+    return DeviceProperties.create(torch.device(get_gpu_type(), 0)).multi_processor_count
 
 
 @functools.lru_cache
