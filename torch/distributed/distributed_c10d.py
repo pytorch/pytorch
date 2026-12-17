@@ -3008,6 +3008,8 @@ def _release_nvshmem_team_pool_after_abort(group_name: str) -> None:
 
 
 def _release_nccl_ep_process_group(pg: ProcessGroup, abort: bool = False) -> None:
+    if not isinstance(pg, ProcessGroup):
+        return
     # torch._nccl_ep is an optional extension; read sys.modules directly so
     # teardown never imports it eagerly.
     ep = sys.modules.get("torch._nccl_ep")
@@ -3016,7 +3018,7 @@ def _release_nccl_ep_process_group(pg: ProcessGroup, abort: bool = False) -> Non
         release(pg, abort)
 
 
-def _abort_nccl_ep_and_process_group(pg: ProcessGroup) -> None:
+def _abort_nccl_ep_for_process_group(pg: ProcessGroup) -> None:
     try:
         _release_nccl_ep_process_group(pg, abort=True)
     except Exception:
@@ -3025,11 +3027,15 @@ def _abort_nccl_ep_and_process_group(pg: ProcessGroup) -> None:
             _world.pg_names.get(pg, pg.group_name),
             exc_info=True,
         )
+
+
+def _abort_nccl_ep_and_process_group(pg: ProcessGroup) -> None:
+    _abort_nccl_ep_for_process_group(pg)
     try:
         pg.abort()
     except Exception:
         logger.warning(
-            "Failed to abort process group %s after NCCL EP cleanup failed",
+            "Failed to abort process group %s",
             _world.pg_names.get(pg, pg.group_name),
             exc_info=True,
         )
@@ -3046,6 +3052,11 @@ def destroy_process_group(
                                         group.WORLD is given, all process
                                         groups including the default one will
                                         be destroyed.
+
+    If any ``TokenSwitchNCCL`` groups are active on the destroyed process
+    group(s), their collective NCCL EP teardown runs before backend shutdown.
+    If EP release fails, affected groups are aborted and the first EP release
+    error is re-raised after teardown completes.
     """
     global _world
 
@@ -3204,8 +3215,7 @@ def _abort_process_group(
             for pg_to_abort in sorted(
                 _world.pg_names, key=lambda x: _world.pg_names[x], reverse=True
             ):
-                _release_nccl_ep_process_group(pg_to_abort, abort=True)
-                pg_to_abort.abort()
+                _abort_nccl_ep_and_process_group(pg_to_abort)
 
         # Only after the aborts: the NVSHMEM release synchronizes the device,
         # which would wait on hung NCCL kernels before the abort.
@@ -3234,7 +3244,7 @@ def _abort_process_group(
         # process group is in good state, we aren't dealing with failures.
         _world.group_count = 0
     else:
-        _release_nccl_ep_process_group(pg, abort=True)
+        _abort_nccl_ep_for_process_group(pg)
         pg.abort()
         # As for WORLD above, only after the abort.
         _release_nvshmem_team_pool_after_abort(_world.pg_names[pg])

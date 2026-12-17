@@ -94,6 +94,30 @@ static auto& retired_pg_states() {
     return *retired;
 }
 
+static std::mutex abandoned_handles_mutex;
+
+static auto& abandoned_handles() {
+    // Keep un-destroyed handle tensors pinned until process exit when the
+    // native comm was retired before handles could be destroyed, even if the
+    // PG itself was not marked Aborted (e.g. reconfigure or direct shutdown).
+    static auto* abandoned =
+        new std::vector<std::shared_ptr<NcclEpHandleState>>;
+    return *abandoned;
+}
+
+static void pin_abandoned_handles(
+    std::vector<std::shared_ptr<NcclEpHandleState>> handles) {
+    if (handles.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(abandoned_handles_mutex);
+    auto& pinned = abandoned_handles();
+    pinned.reserve(pinned.size() + handles.size());
+    for (auto& handle : handles) {
+        pinned.push_back(std::move(handle));
+    }
+}
+
 static void prune_expired_pg_states_locked(
     std::unordered_map<
         const ::c10d::ProcessGroup*,
@@ -300,16 +324,17 @@ static void close_group(NcclEpCommState& state, bool drain_peers = false) {
                            .try_borrow_comm(state.group_name, state.native_comm);
     if (!comm_borrow) {
         // The underlying communicator was already retired/aborted. Skip native
-        // destroy calls to avoid use-after-free while keeping handle tensors
-        // alive until process exit.
+        // destroy calls to avoid use-after-free while pinning handle tensors
+        // until process exit.
         state.native_group = nullptr;
+        pin_abandoned_handles(std::exchange(state.handles, {}));
         return;
     }
-    auto native_group = std::exchange(state.native_group, nullptr);
-    const auto handles = std::exchange(state.handles, {});
-    for (const auto& handle : handles) {
-        destroy_handle(*handle);
+    while (!state.handles.empty()) {
+        destroy_handle(*state.handles.back());
+        state.handles.pop_back();
     }
+    auto native_group = std::exchange(state.native_group, nullptr);
     NCCL_EP_CHECK(ncclEpGroupDestroy(native_group));
 }
 
@@ -615,16 +640,14 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     operation.check_device(topk_idx);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto& state = *group->comm_state;
-    std::vector<std::shared_ptr<NcclEpHandleState>> retired_handles;
-    std::erase_if(state.handles, [&retired_handles](const auto& entry) {
-        if (!entry->retired.load()) {
-            return false;
+    for (size_t i = 0; i < state.handles.size();) {
+        if (!state.handles[i]->retired.load()) {
+            ++i;
+            continue;
         }
-        retired_handles.push_back(entry);
-        return true;
-    });
-    for (const auto& retired : retired_handles) {
-        destroy_handle(*retired);
+        destroy_handle(*state.handles[i]);
+        state.handles[i] = std::move(state.handles.back());
+        state.handles.pop_back();
     }
     state.handles.reserve(state.handles.size() + 1);
 
@@ -742,11 +765,15 @@ void nccl_ep_update_handle(
 
 int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle) {
-    NcclEpOperation operation(handle->group);
-    TORCH_CHECK(
-        handle->state->recv_total_counter.defined(),
-        "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
-    return handle->state->recv_total_counter.item<int32_t>();
+    at::Tensor recv_total_counter;
+    {
+        NcclEpOperation operation(handle->group);
+        TORCH_CHECK(
+            handle->state->recv_total_counter.defined(),
+            "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
+        recv_total_counter = handle->state->recv_total_counter;
+    }
+    return recv_total_counter.item<int32_t>();
 }
 
 // libnccl_ep checks these shapes only with assert(), which Release builds
