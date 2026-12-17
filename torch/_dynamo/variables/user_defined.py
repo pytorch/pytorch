@@ -12,7 +12,6 @@ The key classes are:
   - UserDefinedTupleVariable: For tuple subclasses
   - UserDefinedExceptionObjectVariable: For exception subclasses
   - FrozenDataClassVariable: Special handling of frozen dataclasses
-  - MutableMappingVariable: For collections.abc.MutableMapping subclasses
 
 Dynamo specializes to VariableTracker subclasses like FrozenDataClassVariable if available; if no
 subclass qualifies, it falls back to UserDefinedObjectVariable.
@@ -33,6 +32,7 @@ import random
 import sys
 import threading
 import types
+import typing
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
@@ -66,6 +66,7 @@ from ..guards import (
     install_guard,
     install_not_in_instance_dict_guard,
     is_portable_function_guard,
+    strip_local_scope,
 )
 from ..source import (
     AttrSource,
@@ -138,7 +139,7 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
-from .dicts import ConstDictVariable, OrderedDictVariable, pydict_check
+from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
 from .hashable import HashableTracker
 from .lists import DequeVariable, ListVariable, TupleVariable
@@ -147,8 +148,10 @@ from .object_protocol import (
     generic_is_true,
     guard_mro_absent,
     is_nb_not_implemented,
+    mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
+    pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -910,6 +913,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
             result = entry.getter(self, tx)
             if result is not None:
                 return result
+        if source is None and isinstance(meta_attr, property):
+            metacls_vt = VariableTracker.build(tx, type(self.value))
+            result = _resolve_descriptor_get(
+                tx, meta_attr, self, metacls_vt, None, name
+            )
+            if result is not None:
+                return result
         # __name__, __qualname__, __doc__, __module__,
         # __abstractmethods__, etc. — all C-level getset descriptors on type.
         try:
@@ -1464,12 +1474,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
             name == "mro"
             and len(args) == 0
             and not kwargs
-            and type(self.value) is type
+            and self.lookup_metaclass_attr("mro") is type.__dict__["mro"]
             and self.lookup_cls_mro_attr("mro") is NO_SUCH_SUBOBJ
+            and type.mro(self.value) == list(self.value.__mro__)
         ):
-            # type.mro() returns a new list. With metaclass type, CPython
-            # recomputes __mro__ with the same C3 whenever a base changes, so
-            # the two always match. A custom metaclass can leave __mro__ stale.
+            # type.mro() returns a new list. While the metaclass does not
+            # override mro, CPython recomputes __mro__ with the same C3 whenever
+            # a base changes. __mro__ is stale only if a metaclass mro override
+            # was removed after it ran; the __mro__ guards catch that later.
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
             if self.source is not None:
@@ -1477,6 +1489,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 guard_mro_absent(
                     tx, self.value, self.source, "mro", len(self.value.__mro__)
                 )
+                metaclass = type(self.value)
+                if metaclass is not type:
+                    guard_mro_absent(
+                        tx,
+                        metaclass,
+                        TypeSource(self.source),
+                        "mro",
+                        metaclass.__mro__.index(type),
+                    )
             mro_source = self.source and TypeMROSource(self.source)
             mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
             items = mro.unpack_var_sequence(tx)
@@ -1619,13 +1640,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .builder import (
             SourcelessBuilder,
             SourcelessUserDefinedObjectBuilder,
-            VariableBuilder,
             wrap_fx_proxy,
         )
         from .ctx_manager import (
             AutocastModeVariable,
             CurrentDeviceContextVariable,
-            GenericContextWrappingVariable,
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
@@ -1633,6 +1652,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             _install_privateuse1_autocast_guards,
             _is_privateuse1_autocast,
         )
+        from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
         constant_args = check_constant_args(args, kwargs)
 
@@ -1659,6 +1679,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return var
 
         if self.value is torch.device:
+            # The torch.device constructor consults torch function modes.
+            if can_dispatch_torch_function(tx, args, kwargs):
+                return dispatch_torch_function(tx, self, args, kwargs)
             device_arg = None
             if len(args) == 1 and not kwargs:
                 device_arg = args[0]
@@ -1676,7 +1699,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # Constant-folded constructors can consume mapping insertion order.
             for arg in [*args, *kwargs.values()]:
                 if isinstance(arg, variables.ConstDictVariable):
-                    arg.install_dict_order_guard(tx)
+                    name = strip_local_scope(arg.source.name) if arg.source else "dict"
+                    arg.install_dict_order_guard(
+                        tx,
+                        recompile_hint=(
+                            f"`Dynamo specialized on the result of the "
+                            f"`{self.value.__qualname__}(...)` call evaluated with `{name}`. "
+                            f"`{name}` must keep the same keys in the same order for that "
+                            "specialization to apply."
+                        ),
+                    )
             # constant fold
             return VariableTracker.build(
                 tx,
@@ -1809,23 +1841,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 index=index,
                 mutation_type=ValueMutationNew(),
             )
-        elif (
-            # https://github.com/python/cpython/blob/33efd7178e269cbd04233856261fd0aabbf35447/Lib/contextlib.py#L475-L477
-            self.value is types.MethodType
-            and len(args) == 2
-            and isinstance(args[0], variables.UserFunctionVariable)
-            and isinstance(args[1], GenericContextWrappingVariable)
-            and args[0].get_name() in ("__enter__", "__exit__")
-        ):
-            cm_obj = args[1].cm_obj
-            fn = getattr(cm_obj, args[0].get_name()).__func__
-            return variables.UserMethodVariable(
-                VariableBuilder.create_internal_user_function(
-                    fn, source=self.source and AttrSource(self.source, "__func__")
-                ),
-                args[1],
-                source=self.source,
-            )
+        elif self.value is types.MethodType and len(args) == 2 and not kwargs:
+            if args[1].is_constant_none():
+                raise_observed_exception(
+                    TypeError, tx, args=["instance must not be None"]
+                )
+            return variables.MethodTypeVariable(*args)
         elif self.value is weakref.ref:
             if len(args) > 1:
                 callback = args[1]
@@ -1846,10 +1867,47 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
             rest_args = args[1:]
+            if isinstance(fn, variables.functions.FunctoolsPartialVariable):
+                inner_func, inner_args, inner_keywords = fn.native_fields or (
+                    fn.func,
+                    fn.args,
+                    fn.keywords,
+                )
+                if fn.dict_state_source is not None:
+                    # Guard the flatten decision both ways: the dict state is
+                    # None while the instance dict is unset, a dict once set.
+                    tx.output.current_tracer.traced_sources.add(fn.dict_state_source)
+                    install_guard(
+                        fn.dict_state_source.make_guard(GuardBuilder.TYPE_MATCH)
+                    )
+                # CPython fills an inner partial's functools.Placeholder slots
+                # (3.14+) with the outer args. Dynamo does not model that, so
+                # such partials are left wrapped.
+                placeholder = getattr(functools, "Placeholder", None)
+                if (
+                    fn.flattenable
+                    and not tx.output.side_effects.is_attribute_mutation(fn)
+                    and not (
+                        placeholder is not None
+                        and any(
+                            isinstance(v := arg.realize(), UserDefinedObjectVariable)
+                            and v.value is placeholder
+                            for arg in inner_args
+                        )
+                    )
+                ):
+                    # Like CPython's partial_new, merge a nested partial into
+                    # the new one instead of wrapping it.
+                    rest_args = inner_args + rest_args
+                    kwargs = {**inner_keywords, **kwargs}
+                    fn = inner_func
             # guards for the produced FunctoolsPartialVariable are installed in FunctoolsPartialVariable ctor from the
             # args and keywords
+            # A partial created while tracing has no instance dict unless
+            # setattr is traced on it, which the is_attribute_mutation check
+            # above sees, so it is not flattened.
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
-                fn, args=rest_args, keywords=kwargs
+                fn, args=rest_args, keywords=kwargs, flattenable=True
             )
         elif self.value is warnings.catch_warnings and not args:
             return variables.CatchWarningsCtxManagerVariable.create(tx, kwargs)
@@ -2228,12 +2286,25 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is types.MappingProxyType and len(args) == 1:
-            # types.MappingProxyType is a read-only proxy of the dict. If the
-            # original dict changes, the changes are reflected in proxy as well.
-            dict_arg = args[0]
-            if isinstance(dict_arg, ConstDictVariable):
-                return variables.MappingProxyVariable(dict_arg)
+        elif self.value is typing.TypeVar and constant_args:
+            try:
+                type_var = self.value(
+                    *[x.as_python_constant() for x in args],
+                    **{k: v.as_python_constant() for k, v in kwargs.items()},
+                )
+            except Exception as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
+            # CPython's typevar_new sets __module__ from the calling function;
+            # at trace time that would be Dynamo's frame, not the user's.
+            module: Any = tx.f_globals.get("__name__")
+            type_var.__module__ = module
+            return VariableTracker.build(tx, type_var)
+        elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
+            # mappingproxy_new: a read-only view of any mapping, so changes to
+            # the mapping show through the proxy.
+            # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_new)
+            mappingproxy_check_mapping(tx, args[0])
+            return variables.MappingProxyVariable(args[0])
         else:
             return self._call_generic_class(tx, args, kwargs)
 
@@ -2428,6 +2499,40 @@ def can_guard_class_function_code(tx: "InstructionTranslatorBase", fn: object) -
     compile. Under a package such a function stays unguarded, as it was before
     this guard existed."""
     return tx.output.package is None or is_portable_function_guard("CLOSURE_MATCH", fn)
+
+
+def build_mro_method(
+    tx: "InstructionTranslatorBase",
+    fn: types.FunctionType,
+    fn_source: Source,
+    im_self: VariableTracker,
+    method_source: Source | None,
+) -> VariableTracker:
+    """Bind fn, a function found on the class MRO of an object constructed
+    during tracing.
+
+    Such an object has no source of its own, so its methods are sourced through
+    its class: fn_source is the function's entry in the defining class's
+    __dict__, which lets bind_args track the function's closure cells. Guard the
+    function's code as resolve_type_attr does, so that rebinding it on the class
+    recompiles instead of replaying the traced body. A torch.compile wrapper is
+    traced through its _torchdynamo_inline target, whose closure is not the
+    wrapper's, so it gets a wrapper VT (as in resolve_type_attr) instead.
+    """
+    from .builder import VariableBuilder
+
+    if inspect.getattr_static(fn, "_torchdynamo_inline", False):
+        wrapper_vt = VariableBuilder.create_internal_wrapper_user_function(
+            fn, "_torchdynamo_inline", source=fn_source
+        )
+        return variables.WrapperUserMethodVariable.create(
+            wrapper_vt, im_self, source=method_source
+        )
+    if can_guard_class_function_code(tx, fn):
+        fn_vt = variables.UserFunctionVariable.create_with_source(fn, fn_source)
+    else:
+        fn_vt = VariableBuilder.create_internal_user_function(fn, source=fn_source)
+    return variables.UserMethodVariable(fn_vt, im_self, source=method_source)
 
 
 class UserDefinedObjectVariable(UserDefinedVariable):
@@ -3529,8 +3634,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         from .. import trace_rules
-        from . import UserMethodVariable
-        from .builder import VariableBuilder
 
         method = self._maybe_get_baseclass_method(name)
         if method is not None:
@@ -3560,9 +3663,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     hints=[*graph_break_hints.FUNDAMENTAL],
                 )
 
-            overloaded = (
-                self._base_methods is not None and method not in self._base_methods
-            )
+            if self._base_methods is not None:
+                overloaded = method not in self._base_methods
+            else:
+                base = getattr(object, name, None)
+                overloaded = base is not None and method is not base
             tp_method = self.lookup_tp_method(name)
             if tp_method is not None and not overloaded:
                 result = tp_method(self, tx, name, args, kwargs)
@@ -3593,14 +3698,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     method = unpatched_nn_module_init
                 # Preserve the MRO-selected function and source. GenerationTracker
                 # intentionally makes them differ for torch.nn.Module.__init__.
-                return UserMethodVariable(
-                    VariableBuilder.create_internal_user_function(
-                        method,
-                        source=source_fn or (source and AttrSource(source, "__func__")),
-                    ),
-                    self,
-                    source=source,
-                ).call_function(tx, args, kwargs)  # type: ignore[arg-type]
+                return self.bind_class_function(
+                    tx,
+                    name,
+                    method,
+                    method_source=source,
+                    fn_source=source_fn or (source and AttrSource(source, "__func__")),
+                ).call_function(tx, args, kwargs)
 
             if method is list.__len__ and self.source and not (args or kwargs):
                 install_guard(self.source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
@@ -3868,6 +3972,44 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         result = mro_lookup(type(self.value), name)
         self._subobj_from_class[name] = result
         return result
+
+    def bind_class_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        fn: types.FunctionType,
+        *,
+        method_source: Source | None,
+        fn_source: Source | None,
+    ) -> VariableTracker:
+        """Bind fn, the function that `name` resolves to on type(self.value), to self.
+
+        An object constructed during tracing has no source of its own, so when
+        fn is the entry for `name` on its class MRO, the method is sourced
+        through the class (see build_mro_method). The lookup reads the class
+        dicts without running user code. It skips a function found only on the
+        metaclass (e.g. EnumType's __getattr__ on Python < 3.12), which no MRO
+        source can name, and a caller's substitute for the class entry (e.g.
+        call_method's unpatched_nn_module_init), whose code and closure the
+        class entry's source would not describe. Every other case keeps building
+        fn off the builder with fn_source, so the accessor guard is not
+        installed eagerly.
+        """
+        from .builder import VariableBuilder
+
+        if (
+            self.source is None
+            and self.cls_source is not None
+            and self.lookup_class_mro_attr(name) is fn
+        ):
+            return build_mro_method(
+                tx, fn, self.get_source_by_walking_mro(tx, name), self, method_source
+            )
+        return variables.UserMethodVariable(
+            VariableBuilder.create_internal_user_function(fn, source=fn_source),
+            self,
+            source=method_source,
+        )
 
     def has_key_in_generic_dict(
         self, tx: "InstructionTranslatorBase", key: str
@@ -4158,7 +4300,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # Source points to the descriptor in the class __dict__ via MRO
             # walk, not via AttrSource(cls, name) which would trigger the
             # descriptor protocol and skip past the property wrapper.
-            if self.source:
+            if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
             prop_vt = variables.PropertyVariable.create(type_attr, source)
             return prop_vt.tp_descr_get_impl(
@@ -4245,7 +4387,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ):
             type_attr = unpatched_nn_module_init
 
-        can_use_mro_source = self.cls_source is not None and self.source is not None
+        can_use_mro_source = self.cls_source is not None
 
         # LOAD_ATTR + CALL (3.11+) never hits call_method unless getattr
         # returns CallMethodVariable. object_generic_getattr already does this;
@@ -4302,18 +4444,29 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
             return md_vt.tp_descr_get_impl(tx, self, class_vt)
         elif is_lru_cache_wrapped_function(type_attr):
+            fn_source = source
+            # An object constructed during tracing has no attribute source; give
+            # the wrapped function its MRO source (see build_mro_method).
+            if can_use_mro_source and self.source is None:
+                fn_source = self.get_source_by_walking_mro(tx, name)
             fn_vt = VariableBuilder.create_internal_wrapper_user_function(
-                type_attr, "__wrapped__", source=source
+                type_attr, "__wrapped__", source=fn_source
             )
             return variables.WrapperUserMethodVariable.create(
                 fn_vt, self, source=source
             )
         elif isinstance(type_attr, types.FunctionType):
             if inspect.getattr_static(type_attr, "_torchdynamo_inline", False):
+                # Only the wrapper function gets the MRO source (the unbound
+                # Cls.__dict__[name]). The bound method keeps the attribute
+                # source, which is None for an object constructed during
+                # tracing, so reconstructing the method can never rebuild the
+                # unbound function in its place.
+                fn_source = source
                 if can_use_mro_source:
-                    source = self.get_source_by_walking_mro(tx, name)
+                    fn_source = self.get_source_by_walking_mro(tx, name)
                 fn_vt = VariableBuilder.create_internal_wrapper_user_function(
-                    type_attr, "_torchdynamo_inline", source=source
+                    type_attr, "_torchdynamo_inline", source=fn_source
                 )
                 return variables.WrapperUserMethodVariable.create(
                     fn_vt, self, source=source
@@ -4378,8 +4531,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # without __get__, etc.).
         if can_use_mro_source:
             source = self.get_source_by_walking_mro(tx, name)
-        elif not source and self.cls_source is not None:
-            source = AttrSource(self.cls_source, name)
         return VariableTracker.build(tx, type_attr, source)
 
     def invoke_descriptor_get(
@@ -4404,12 +4555,28 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
 
         owner_var = VariableTracker.build(tx, type(self.value))
+        # descriptor_get_source is type(descriptor).__get__, which is already
+        # the function; it has no __func__ to unwrap.
+        get_fn = descriptor.__get__.__func__  # type: ignore[union-attr]
+        if descriptor_source is not None and self.source is None:
+            # An object constructed during tracing (see build_mro_method). Name
+            # __get__ through type(descriptor).__dict__: its code guard then sits
+            # on a tag-safe TypeDict source, not on a GetAttr accessor off
+            # TypeSource.
+            get_fn_source = mro_attr_source(
+                tx, type(descriptor), TypeSource(descriptor_source), "__get__"
+            )
+            if get_fn_source is not None:
+                return build_mro_method(
+                    tx,
+                    get_fn,
+                    get_fn_source,
+                    descriptor_var,
+                    AttrSource(descriptor_source, "__get__"),
+                ).call_function(tx, [self, owner_var], {})
         return variables.UserMethodVariable(
             VariableBuilder.create_internal_user_function(
-                # descriptor_get_source is type(descriptor).__get__, which is
-                # already the function; it has no __func__ to unwrap.
-                descriptor.__get__.__func__,  # type: ignore[union-attr]
-                source=descriptor_get_source,
+                get_fn, source=descriptor_get_source
             ),
             descriptor_var,
             source=descriptor_get_source,
@@ -4448,8 +4615,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def call_getattr_fallback(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        from .builder import VariableBuilder
-
         getattr_fn = self._check_for_getattr()
         if isinstance(getattr_fn, types.FunctionType):
             if not self._object_has_getattribute:
@@ -4478,15 +4643,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 new_source = None
                 if self.source:
                     new_source = AttrSource(self.source, "__getattr__")
-                out = variables.UserMethodVariable(
-                    # See the note in tp_getattro_impl above: off the builder so
-                    # the accessor guard is not installed eagerly.
-                    VariableBuilder.create_internal_user_function(
-                        getattr_fn,
-                        source=new_source and AttrSource(new_source, "__func__"),
-                    ),
-                    self,
-                    source=new_source,
+                # For an object with a source, bind_class_function builds the
+                # function off the builder (see the note in tp_getattro_impl
+                # above), so the accessor guard is not installed eagerly.
+                out = self.bind_class_function(
+                    tx,
+                    "__getattr__",
+                    getattr_fn,
+                    method_source=new_source,
+                    fn_source=new_source and AttrSource(new_source, "__func__"),
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
 
             if self.source and getattr_fn is torch.nn.Module.__getattr__:
@@ -4732,7 +4897,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         and optree implementations.
         """
         # Determine which tree_map implementation is being used
-        tree_map_module = getattr(getattr(tree_map_fn, "fn", None), "__module__", "")
+        tree_map_module = tree_map_fn.fn.__module__
         is_optree = tree_map_module.startswith("optree")
 
         if is_optree:
@@ -5144,6 +5309,74 @@ class KeyedJaggedTensorVariable(UserDefinedObjectVariable):
             with TracingContext.patch(force_unspec_int_unbacked_size_like=True):
                 return super().tp_getattro_impl(tx, name)
         return super().tp_getattro_impl(tx, name)
+
+
+class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
+    """Model subscription on UPB's read-only descriptor name maps."""
+
+    @staticmethod
+    def is_matching_object(obj: object) -> bool:
+        upb = sys.modules.get("google._upb._message")
+        return upb is not None and type(obj) is getattr(upb, "_ByNameMap", None)
+
+    def mp_subscript_impl(
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
+    ) -> VariableTracker:
+        mapping_type = type(self.value)
+        slot = self.lookup_class_mro_attr("__getitem__")
+        if (
+            self.source is None
+            or is_constant_source(self.source)
+            or self.source.is_ephemeral()
+            or not isinstance(slot, types.WrapperDescriptorType)
+            or slot.__objclass__ is not mapping_type
+            or slot.__name__ != "__getitem__"
+            or not key.is_python_constant()
+        ):
+            return super().mp_subscript_impl(tx, key)
+
+        name = key.as_python_constant()
+        # The native slot can call Python's hash protocol for other key types.
+        if type(name) is not str:
+            return super().mp_subscript_impl(tx, key)
+
+        side_effects = tx.output.side_effects
+        if mapping_type in side_effects and side_effects.has_pending_mutation_of_attr(
+            side_effects[mapping_type], "__getitem__"
+        ):
+            unimplemented(
+                gb_type="Native mapping subscription after slot mutation",
+                context=f"type={mapping_type.__qualname__}",
+                explanation="The native mapping's __getitem__ changed earlier in the trace.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        try:
+            entry = slot(self.value, name)
+        except KeyError as exc:
+            map_name = strip_local_scope(self.source.name)
+            install_guard(
+                self.source.make_guard(
+                    functools.partial(
+                        GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=name
+                    )
+                ),
+                recompile_hint=(
+                    f"`{map_name}[{name!r}]` raised KeyError during tracing. "
+                    "Adding the key triggers recompilation."
+                ),
+            )
+            raise_observed_exception(KeyError, tx, args=exc.args)
+        install_guard(
+            self.source.make_guard(
+                functools.partial(
+                    GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=None
+                )
+            )
+        )
+        # Even when the result is discarded, a missing key changes control flow.
+        return VariableTracker.build(
+            tx, entry, GetItemSource(self.source, name), realize=True
+        )
 
 
 _CONSTANT_BASE_TYPES = (int, float, str, complex)
@@ -6064,36 +6297,6 @@ class StructSequenceVariable(UserDefinedTupleVariable):
             tx,
             f"{self.tuple_cls.__module__}.{self.tuple_cls.__qualname__}({items})",
         )
-
-
-class MutableMappingVariable(UserDefinedObjectVariable):
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(value, **kwargs)
-
-    def _get(self, tx: "InstructionTranslatorBase") -> "VariableTracker | None":
-        # `.get` backed by the stdlib Mapping/dict implementation resolves to a
-        # traceable polyfill; anything else declines to the generic getattro.
-        if type(self.value).get in (  # type: ignore[attr-defined]
-            collections.abc.Mapping.get,
-            dict.get,
-        ):
-            from .builder import SourcelessBuilder
-
-            fn_vt = SourcelessBuilder.create_internal_user_function(
-                polyfills.mapping_get
-            )
-            return variables.UserMethodVariable(
-                fn_vt,
-                self,
-            )
-        return None
-
-    tp_getset = {"get": GetSet(_get, readonly_setter)}
-
-    def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self._maybe_get_baseclass_method("__len__") in dict_methods:
-            return VariableTracker.build(tx, len(self.value))  # type: ignore[bad-argument-type]
-        return super().mp_length_impl(tx)
 
 
 class SimpleNamespaceVariable(UserDefinedObjectVariable):
