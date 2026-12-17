@@ -422,7 +422,7 @@ cmake==3.31.6
 tlparse==0.4.0
 #Description: required for log parsing
 
-filelock==4.2.1
+filelock==4.3.0
 #Description: required for inductor testing
 
 fsspec==2026.9.0
@@ -441,7 +441,7 @@ cupti-python>13.0 ; platform_system == "Linux" and (platform_machine == "x86_64"
 #test that import: test_profiler.py
 
 nccl4py==0.5.0 ; platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64") and python_version < "3.15"
-#Description: NVIDIA's NCCL Python bindings, used by the nccl4py c10d backend and NCCLCollConfig (0.5+). Wheels exist only for Linux x86_64/aarch64 CPython up to 3.14. About 10 MB of wheels with cuda-core, so it goes in every Linux image (the CPU and ROCm distributed jobs installed it at test time before): the backend and NCCLCollConfig tests skip without CUDA or on ROCm, and test_config_dict is device-agnostic.
+#Description: NVIDIA's NCCL Python bindings, used by the nccl4py c10d backend and NCCLCollConfig (0.5+). Wheels exist only for Linux x86_64/aarch64 CPython up to 3.14. About 10 MB of wheels with cuda-core, so it goes in every Linux image (the CPU and ROCm distributed jobs installed it at test time before): the backend tests skip without CUDA or on ROCm (this package's communicator needs the CUDA driver), the NCCLCollConfig tests also run on ROCm (RCCL), and test_config_dict is device-agnostic.
 #Pinned versions: 0.5.0
 #test that import: distributed/test_c10d_nccl4py.py distributed/test_c10d_nccl2.py distributed/test_collective_config.py
 

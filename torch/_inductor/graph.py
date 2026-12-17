@@ -663,6 +663,10 @@ class GraphLowering(torch.fx.Interpreter):
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
         self.buffer_layout_constraints: dict[str, ir.FixedLayout] = {}
+        # Extern autotune winners awaiting the TunableOp ladder. Per graph, not
+        # global: a subgraph's _update_scheduler would otherwise drain its
+        # parent's winners before the parent's finalize() had decided layouts.
+        self.pending_tunableop_ladder: list[Any] = []
 
         self.low_precision_codegen_ops: OrderedSet[str] = OrderedSet()
         # more aggressive prologue fusion
@@ -1834,9 +1838,20 @@ class GraphLowering(torch.fx.Interpreter):
                     # pyrefly: ignore [missing-attribute]
                     for s in fx_node.meta["val"].stride()
                 ]
-                result_correct_strides.append(
-                    ir.try_match_insignificant_strides(r, meta_strides)
-                )
+                r = ir.try_match_insignificant_strides(r, meta_strides)
+                # ArrayRefTensor outputs are read as numel() contiguous elements,
+                # so copy non-contiguous views such as x[:, :1] of an [N, 2]
+                # buffer. Non-dense constants are rejected at codegen instead.
+                if (
+                    self.aot_mode
+                    and config.aot_inductor.use_minimal_arrayref_interface
+                    and r.get_name() not in self.constants
+                    and not ir.is_contiguous_strides_for_shape(
+                        r.get_stride(), r.get_size()
+                    )
+                ):
+                    r = ir.ExternKernel.require_contiguous(r)
+                result_correct_strides.append(r)
 
         self.graph_outputs = result_correct_strides
         value: ir.IRNode
@@ -2384,6 +2399,18 @@ class GraphLowering(torch.fx.Interpreter):
                     if curr.has_large_inner_fn(threshold=100):
                         result.realize()
 
+            # With fusion disabled, give every op its own buffer instead of
+            # inlining it into its consumers. Views and inputs are not
+            # Pointwise/Reduction in a StorageBox, so they are left alone.
+            if (
+                config.no_fusion
+                and is_call_function
+                and isinstance(result, TensorBox)
+                and isinstance(result.data, StorageBox)
+                and isinstance(result.data.data, (Pointwise, Reduction))
+            ):
+                result.realize()
+
         assign_origin_node(result, n)
         self.register_users_of(result)
 
@@ -2874,6 +2901,7 @@ class GraphLowering(torch.fx.Interpreter):
                         raise RuntimeError(
                             "When autotune_at_compile_time is False, AOTInductor generates "
                             "both JIT code and AOT code. The JIT code failed to run."
+                            "\n" + str(exc)
                         ) from exc
 
                 # Prepend config header with kernel compile results
@@ -3132,9 +3160,13 @@ class GraphLowering(torch.fx.Interpreter):
         fusion decisions).
         """
         from .scheduler import Scheduler
+        from .tunableop import run_queued_pretunes
 
         with config.patch("triton.store_cubin", False):
             self.scheduler = Scheduler(self.operations)
+        # Past finalize() and past the scheduler's own extern winners, so the
+        # queued ones now read decided layouts.
+        run_queued_pretunes(self)
 
     def codegen(self) -> tuple[ValueWithLineMap, ValueWithLineMap]:
         with dynamo_timed("GraphLowering.codegen", log_pt2_compile_event=True):
@@ -3360,6 +3392,20 @@ class GraphLowering(torch.fx.Interpreter):
         return (
             name in self.graph_inputs and self.is_zero_dim_cpu_buffer(name)
         ) or name in self.zero_dim_cpu_tensor_list
+
+    @functools.cached_property
+    def input_symbols(self) -> OrderedSet[sympy.Symbol]:
+        symbols = OrderedSet[sympy.Symbol]()
+        for name, value in self.graph_inputs.items():
+            if isinstance(value, ir.TensorBox):
+                layout = self.graph_inputs_original[name].get_layout()
+                expressions = (*layout.size, *layout.stride)
+            else:
+                expressions = (value,)
+            for expr in expressions:
+                if isinstance(expr, sympy.Symbol):
+                    symbols.add(expr)
+        return symbols
 
 
 class SubgraphLowering(GraphLowering):
