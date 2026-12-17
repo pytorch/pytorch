@@ -2219,7 +2219,7 @@ at::Tensor _convert_weight_to_int4pack_cuda(
   TORCH_CHECK(
       nTilesTensor % (kNTileSize / kNTileSizeTensor) == 0,
       "_convert_weight_to_int4pack_cuda: on ROCm, N % ", kNTileSize, " must be 0 or greater than ",
-      kNTileSizeTensor, ", got N = ", in.size(0));
+      kNTileSizeTensor, ", got N = ", in.size(0), ". Pad N to a multiple of ", kNTileSize, ".");
 
   // k-tiles are packed back to back in the innermost dimension in order to
   // allow for 4/8/16 byte loads

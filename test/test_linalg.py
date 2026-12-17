@@ -6857,10 +6857,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @dtypesIfCPU(torch.bfloat16, torch.float16, torch.float32)
     @dtypes(torch.bfloat16, torch.float16)
     @decorateIf(
-        unittest.expectedFailure,
-        lambda p: p['n'] % 16 == 8 and torch.device(p['device']).type == 'cpu',
-    )
-    @decorateIf(
         unittest.skip('XPU int4 dequant (used for M > 1) requires N % 16 == 0'),
         lambda p: p['n'] % 16 == 8 and torch.device(p['device']).type == 'xpu',
     )
@@ -6935,8 +6931,13 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                 a, b_int4pack, q_group, b_scales_and_zeros
             )
 
+        if self.device_type == 'cpu' and n % 16 != 0:
+            with self.assertRaisesRegex(RuntimeError, "dividable by 16"):
+                convert_weight_to_int4pack(b_bf16)
+            return
+
         if TEST_WITH_ROCM and self.device_type == 'cuda' and n % 16 == 8:
-            # The ROCm int4 kernels use 16-row tiles, so both ops reject N % 16 == 8
+            # ROCm packs N in 16-row tiles: the pack op rejects N % 16 in 1..8 and the mm op rejects an odd B.size(0)
             with self.assertRaisesRegex(RuntimeError, "N % 16 must be 0 or greater than 8"):
                 convert_weight_to_int4pack(b_bf16)
             _, b_scales_and_zeros = _group_quantize_tensor(b_bf16, n_bit=4, q_group_size=q_group)
