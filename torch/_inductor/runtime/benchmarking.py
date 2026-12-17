@@ -590,6 +590,7 @@ class TritonBenchmarker(Benchmarker):
         - The runtime of `callable`, in milliseconds. If `kwargs["quantiles"]` is specified,
         this is the first requested quantile. Else, if `kwargs["return_mode"]` is specified,
         this is the requested return mode. Otherwise, this is the median.
+        An explicit `quantiles=None` is treated the same as omitting `quantiles`.
         """
         if not is_vetted_benchmarking:
             may_ban_benchmarking()
@@ -598,9 +599,19 @@ class TritonBenchmarker(Benchmarker):
         for kwarg in list(kwargs.keys()):
             if kwarg not in do_bench_params:
                 del kwargs[kwarg]
+        # An explicit quantiles=None is the same as omitting quantiles:
+        # Triton's do_bench would otherwise fall back to its own
+        # return_mode default ("mean"), while this wrapper's documented
+        # default is the median, and quantiles=None with
+        # return_mode="all" would return only the first sample.
+        if kwargs.get("quantiles") is None:
+            kwargs.pop("quantiles", None)
         try:
             if "quantiles" in kwargs:
-                return self.triton_do_bench(_callable, **kwargs)[0]
+                result = self.triton_do_bench(_callable, **kwargs)
+                # Triton returns a scalar float for a single quantile and a
+                # list otherwise, so only index into a list result.
+                return result[0] if isinstance(result, list) else result
             elif "return_mode" in kwargs:
                 return self.triton_do_bench(_callable, **kwargs)
             return self.triton_do_bench(_callable, **kwargs, return_mode="median")
