@@ -96,6 +96,16 @@ class TestObjectCollectives(DistributedTestBase):
         else:
             self.assertEqual(None, object_list[0])
 
+    @with_comms()
+    def test_send_recv_object_list_empty(self):
+        # Previously the sender raised while the receiver hung waiting for sizes.
+        if self.rank == 0:
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                dist.send_object_list([], 1)
+        if self.rank == 1:
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                dist.recv_object_list([], 0)
+
     @parametrize("weights_only", [True, False])
     @with_comms()
     def test_broadcast_object_list(self, weights_only):

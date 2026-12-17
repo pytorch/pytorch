@@ -108,10 +108,10 @@ class TestSerialization(TestCase):
             )
             torch.save(qmodule(input_tensor), expected_file)
 
-        input_tensor = torch.load(input_file)
-        # weights_only = False as sometimes get ScriptObject here
+        input_tensor = torch.load(input_file, weights_only=False)
+        # weights_only=False: legacy (non-zip) fixtures, some with ScriptObjects
         qmodule.load_state_dict(torch.load(state_dict_file, weights_only=False))
-        expected = torch.load(expected_file)
+        expected = torch.load(expected_file, weights_only=False)
         self.assertEqual(qmodule(input_tensor), expected, atol=prec)
 
     def _test_obs(
