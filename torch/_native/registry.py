@@ -36,9 +36,12 @@ _OpRuntimeInitFn = Callable[[], bool]
 def _call_eager_router(
     core: Callable[P, R], disabled: Callable[P, R], *args: P.args, **kwargs: P.kwargs
 ) -> R:
-    if _get_eval_frame_callback() is None:
-        return core(*args, **kwargs)
-    return disabled(*args, **kwargs)
+    router = core if _get_eval_frame_callback() is None else disabled
+    if torch._C._is_torch_function_mode_enabled():
+        # The public operator has already passed through __torch_function__.
+        with torch._C.DisableTorchFunction():
+            return router(*args, **kwargs)
+    return router(*args, **kwargs)
 
 
 # Preserve the callback that the wrapper inspects and the disabled call restores.
