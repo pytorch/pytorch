@@ -1510,6 +1510,62 @@ class ScheduleTest(TestCase):
         [
             Schedule1F1B,
             ScheduleGPipe,
+        ],
+    )
+    def test_eval_does_not_corrupt_existing_grads(self, ScheduleClass):
+        # Regression test for #210003: with scale_grads=True (default) and
+        # n_microbatches > 1, a forward-only eval() call divided existing .grad
+        # tensors by n_microbatches because perform_reduce_grad called
+        # scale_grads even when has_backward was False.
+        store = FakeStore()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=1, store=store
+        )
+        d_hid, n_microbatches = 4, 4
+        device = "cpu"
+        model = torch.nn.Linear(d_hid, d_hid, bias=False)
+        x = torch.randn(n_microbatches, d_hid, device=device)
+        target = torch.randn(n_microbatches, d_hid, device=device)
+
+        def loss_fn(y, t):
+            return torch.nn.functional.mse_loss(y, t)
+
+        try:
+            stage = PipelineStage(
+                model,
+                stage_index=0,
+                num_stages=1,
+                device=device,
+                input_args=x[:1],
+            )
+            schedule = ScheduleClass(stage, n_microbatches=n_microbatches, loss_fn=loss_fn)
+
+            # Run a training step to populate .grad
+            schedule.step(x, target=target)
+            grad_after_step = {
+                name: p.grad.clone()
+                for name, p in model.named_parameters()
+                if p.grad is not None
+            }
+            self.assertTrue(len(grad_after_step) > 0, "step() produced no gradients")
+
+            # Forward-only eval must not modify the existing .grad tensors
+            schedule.eval(x, target=target)
+            for name, p in model.named_parameters():
+                if name in grad_after_step:
+                    self.assertEqual(
+                        p.grad,
+                        grad_after_step[name],
+                        msg=f"{ScheduleClass.__name__}: eval() corrupted .grad for {name}",
+                    )
+        finally:
+            torch.distributed.destroy_process_group()
+
+    @parametrize(
+        "ScheduleClass",
+        [
+            Schedule1F1B,
+            ScheduleGPipe,
             ScheduleInterleaved1F1B,
             ScheduleInterleavedZeroBubble,
             ScheduleLoopedBFS,

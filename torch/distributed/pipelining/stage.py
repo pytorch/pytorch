@@ -1411,7 +1411,11 @@ class _PipelineStageBase(ABC):
 
     def perform_reduce_grad(self, grad_scale_factor: int):
         r"""Finalize FSDP gradient accumulation and scale stage gradients."""
-        if isinstance(self.submod, FSDPModule) and self.has_backward:
+        if not self.has_backward:
+            # eval() disables backward; skip gradient scaling so existing
+            # .grad tensors from a prior training step() are not modified.
+            return
+        if isinstance(self.submod, FSDPModule):
             self.start_gradient_reduction()
             self.wait_for_gradient_reduction(grad_scale_factor)
             return
