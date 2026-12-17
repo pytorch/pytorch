@@ -117,7 +117,6 @@ SIMPLE_OPS_LIST = [
     aten.detach,
     aten.select,
     aten.squeeze,
-    aten.zero_,
     aten.transpose,
     aten.t,
     aten.gather,
@@ -152,10 +151,18 @@ def _set_wrapper_metadata(
 def register_inplace_view(op: OpType) -> Callable[..., Any]:
     """Register an in-place view op, which must also update the wrapper's own metadata."""
 
-    def impl(self: ComplexTensor, *args: Any, **kwargs: Any) -> ComplexTensor:
+    def impl(
+        self: ComplexTensor | InterleavedComplexTensor, *args: Any, **kwargs: Any
+    ) -> ComplexTensor | InterleavedComplexTensor:
+        if isinstance(self, InterleavedComplexTensor):
+            data = op(aten.alias(self._data), *args, **kwargs)
+            _set_wrapper_metadata(self, data)
+            self._data = data
+            return self
+
         # Run on aliases first so that an error leaves both components untouched.
-        re = op(aten.alias(self.re), *args, **kwargs)
-        im = op(aten.alias(self.im), *args, **kwargs)
+        re = op(aten.alias(self._re), *args, **kwargs)
+        im = op(aten.alias(self._im), *args, **kwargs)
         _set_wrapper_metadata(self, re)
         self._re = re
         self._im = im
@@ -316,6 +323,13 @@ def fill__impl(
     self: ComplexTensor | torch.Tensor, value: ComplexTensor
 ) -> ComplexTensor | torch.Tensor:
     self.copy_(fill_impl(self, value))
+    return self
+
+
+@register_complex(aten.zero_)
+def zero__impl(self: ComplexTensor) -> ComplexTensor:
+    self.re.zero_()
+    self.im.zero_()
     return self
 
 
@@ -1011,7 +1025,7 @@ def logical_not_impl(self: ComplexTensor, *args: Any, **kwargs: Any) -> torch.Te
 
 @register_complex(aten.view_as_real)
 def view_as_real_impl(self: ComplexTensor) -> torch.Tensor:
-    re, im = self.re, self.im
+    re, im = split_complex_tensor(self)
     out = torch.stack([re, im], dim=-1)
     if re.is_contiguous() or not is_non_overlapping_and_dense_or_false(re):
         return out
@@ -1047,11 +1061,11 @@ def copy__impl(
         src_re, src_im = split_complex_arg(src)
         return self.copy_(src_re)
 
-    self_re, self_im = split_complex_arg(self)
     src_re, src_im = split_complex_arg(src)
 
-    ret_re = self_re.copy_(src_re, *args, **kwargs)
-    ret_im = self_im.copy_(src_im, *args, **kwargs)
+    # `split_complex_arg(self)` would copy neg views, losing the writes.
+    ret_re = self.real.copy_(src_re, *args, **kwargs)
+    ret_im = self.imag.copy_(src_im, *args, **kwargs)
 
     return ComplexTensor(ret_re, ret_im)
 
@@ -1097,25 +1111,50 @@ def conj_physical_impl(self: ComplexTensor) -> ComplexTensor:
 @register_complex(aten._conj)
 def _conj_impl(self: ComplexTensor) -> ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return ComplexTensor(aten.alias(self.re), -self.im)
+    if isinstance(self, InterleavedComplexTensor):
+        out = aten.alias(self)
+        torch._C._set_conj(out, not self.is_conj())
+        return out
+
+    re, im = split_complex_tensor(self)
+    return ComplexTensor(aten.alias(re), -im)
 
 
 @register_complex(aten._neg_view)
 def _neg_view_impl(self: ComplexTensor) -> ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return ComplexTensor(-self.re, -self.im)
+    if isinstance(self, InterleavedComplexTensor):
+        out = aten.alias(self)
+        torch._C._set_neg(out, not self.is_neg())
+        return out
+
+    re, im = split_complex_tensor(self)
+    return ComplexTensor(-re, -im)
 
 
 @register_complex(aten.resolve_conj)
-def resolve_conj_impl(self: ComplexTensor) -> ComplexTensor:
+def resolve_conj_impl(self: ComplexTensor) -> InterleavedComplexTensor | ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return self
+    conj = self.is_conj()
+    if not conj:
+        return aten.alias(self)
+
+    re, im = split_complex_arg(self)
+    if self.is_neg():
+        return ComplexTensor(aten._neg_view(-re), aten._neg_view(-im))
+    return ComplexTensor(re.clone(), im.clone())
 
 
 @register_complex(aten.resolve_neg)
-def resolve_neg_impl(self: ComplexTensor) -> ComplexTensor:
+def resolve_neg_impl(self: ComplexTensor) -> InterleavedComplexTensor | ComplexTensor:
     # See "NOTE conj/neg (hameerabbasi)"
-    return self
+    neg = self.is_neg()
+    if not neg:
+        return aten.alias(self)
+
+    re, im = split_complex_arg(self)
+    im = aten._neg_view(-im) if self.is_conj() else im.clone()
+    return ComplexTensor(re.clone(), im)
 
 
 @register_complex(aten.index_add)
@@ -1147,17 +1186,8 @@ def index_add__impl(
     source: ComplexTensor,
     **kwargs: Any,
 ) -> ComplexTensor:
-    alpha = kwargs.pop("alpha", None)
-    if alpha is not None:
-        source = source * alpha
-
-    self_re, self_im = split_complex_arg(self)
-    source_re, source_im = split_complex_arg(source)
-
-    ret_re = self_re.index_add_(dim, index, source_re)
-    ret_im = self_im.index_add_(dim, index, source_im)
-
-    return ComplexTensor(ret_re, ret_im)
+    self.copy_(index_add_impl(self, dim, index, source, **kwargs))
+    return self
 
 
 @register_complex(aten.masked_fill)
@@ -1178,13 +1208,8 @@ def masked_fill_impl(
 def masked_fill__impl(
     self: ComplexTensor, mask: torch.Tensor, value: complex
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    value_re, value_im = split_complex_arg(value)
-
-    ret_re = self_re.masked_fill_(mask, value_re)
-    ret_im = self_im.masked_fill_(mask, value_im)
-
-    return ComplexTensor(ret_re, ret_im)
+    self.copy_(masked_fill_impl(self, mask, value))
+    return self
 
 
 @register_complex(aten.constant_pad_nd)
@@ -1226,13 +1251,8 @@ def scatter_add_impl(
 def scatter_add__impl(
     self: ComplexTensor, dim: int, index: torch.Tensor, src: ComplexTensor
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    src_re, src_im = split_complex_arg(src)
-
-    out_re = self_re.scatter_add_(dim, index, src_re)
-    out_im = self_im.scatter_add_(dim, index, src_im)
-
-    return ComplexTensor(out_re, out_im)
+    self.copy_(scatter_add_impl(self, dim, index, src))
+    return self
 
 
 @register_complex(aten.index_put_)
@@ -1242,13 +1262,8 @@ def index_put__impl(
     values: ComplexTensor,
     accumulate: bool = False,
 ) -> ComplexTensor:
-    self_re, self_im = split_complex_arg(self)
-    values_re, values_im = split_complex_arg(values)
-
-    out_re = self_re.index_put_(indices, values_re, accumulate=accumulate)
-    out_im = self_im.index_put_(indices, values_im, accumulate=accumulate)
-
-    return ComplexTensor(out_re, out_im)
+    self.copy_(index_put_impl(self, indices, values, accumulate))
+    return self
 
 
 @register_complex(aten.index_put)
