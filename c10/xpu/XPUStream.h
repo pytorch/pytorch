@@ -9,22 +9,23 @@ namespace c10::xpu {
 /*
  * Note [Stream Management]
  *
- * An XPUStream is an abstraction of an actual SYCL queue in which SYCL kernel
- * can execute. Currently, there are several pools per device to manage SYCL
- * queue, and a device's pool is lazily created.
+ * An XPUStream is an abstraction of an actual SYCL queue on which SYCL kernels
+ * can execute. Each device has three pools, one for each priority: "low",
+ * "normal", and "high", see Note [XPU Stream priorities]. Each pool holds 32
+ * in-order queues.
  *
- * There are three pools per device, one for each priority: "low", "normal" and
- * "high", see Note [XPU Stream priorities]. Each pool holds 32 in-order queues.
- * When a queue is requested from a pool, one of its queues is returned
- * round-robin. That is, the first queue requested is at index 0, the second at
- * index 1... to index 31, then index 0 again.
+ * The current stream is maintained per thread and per device. Initially, it
+ * points to the queue at index 31 (the last queue) of the "normal" priority
+ * pool.
  *
- * This means that if 33 queues of the same priority are requested, the first
- * and last queues requested are actually the same queue (under the covers) and
- * kernels enqueued on them cannot run concurrently.
+ * When a stream is requested from a pool, its queue index is selected in
+ * round-robin order: 0, 1, ..., 31, then 0 again. This means that if 33 streams
+ * of the same priority are requested, the first and last requests return the
+ * same underlying queue, and kernels enqueued on that queue cannot run
+ * concurrently.
  *
- * The default current queue of each device is the last queue (index 31) of the
- * "normal priority" pool.
+ * Queues are created lazily, one at a time, when first requested. Queues that
+ * have not yet been requested are not created.
  *
  * It is safe to enqueue a kernel on the same queue from two different
  * threads as the SYCL specification described.
@@ -203,7 +204,7 @@ C10_XPU_API void setCurrentXPUStream(XPUStream stream);
 C10_XPU_API std::ostream& operator<<(std::ostream& stream, const XPUStream& s);
 
 /**
- * Block all reserved SYCL queues in the stream pools on the device, and wait
+ * Block all created SYCL queues in the stream pools on the device, and wait
  * for their synchronizations.
  */
 C10_XPU_API void syncStreamsOnDevice(DeviceIndex device = -1);
