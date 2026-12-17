@@ -20,7 +20,7 @@ from typing_extensions import TypedDict
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from torch.autograd.profiler_util import FunctionEvent
+    from torch.autograd.profiler_util import FunctionEvent, FunctionEventAvg
 
 
 # What ``load_chrome_trace`` makes of JSON text. A number with a fraction or
@@ -451,6 +451,28 @@ _COMPARED_FUNCTION_EVENT_ATTRIBUTES = (
     "python_module_id",
 )
 
+# The attributes of a ``FunctionEventAvg`` that are compared as they are.
+_COMPARED_AVERAGE_ATTRIBUTES = (
+    "key",
+    "count",
+    "node_id",
+    "device_type",
+    "use_device",
+    "overload_name",
+    "input_shapes",
+    "stack",
+    "scope",
+    "is_async",
+    "is_remote",
+    "is_legacy",
+    "is_user_annotation",
+    "flops",
+    "cpu_memory_usage",
+    "device_memory_usage",
+    "self_cpu_memory_usage",
+    "self_device_memory_usage",
+)
+
 # The attributes of both that are times in microseconds: sums of floats,
 # compared rounded to whole nanoseconds.
 _COMPARED_TIME_ATTRIBUTES = (
@@ -492,6 +514,20 @@ def _build_record_from_function_event(event: FunctionEvent) -> FunctionEventReco
         (child.name, round(child.time_range.start * 1000))
         for child in event.cpu_children
     ]
+
+    return record
+
+
+def _build_record_from_average(average: FunctionEventAvg) -> FunctionEventRecord:
+    """Builds the record of one entry of ``key_averages()``: its attributes by
+    name and its times in whole nanoseconds. An attribute that the entry lacks
+    is None."""
+    record: FunctionEventRecord = {
+        name: getattr(average, name, None) for name in _COMPARED_AVERAGE_ATTRIBUTES
+    }
+
+    for name in _COMPARED_TIME_ATTRIBUTES:
+        record[f"{name}_ns"] = round(getattr(average, name) * 1000)
 
     return record
 
@@ -543,4 +579,29 @@ def assert_function_events_equal(
         [_build_record_from_function_event(event) for event in old],
         [_build_record_from_function_event(event) for event in new],
         "events",
+    )
+
+
+def assert_key_averages_equal(
+    old: Sequence[FunctionEventAvg], new: Sequence[FunctionEventAvg]
+) -> None:
+    """Raises ``AssertionError`` unless ``new`` holds the averages of ``old``,
+    in any order.
+
+    ``old`` and ``new`` are two ``key_averages()`` results of one profile.
+    """
+
+    def get_sort_key_of_record(record: FunctionEventRecord) -> tuple[str, str, str]:
+        """A key that puts the averages in the same order whatever order they
+        come in: by what they average, then by the whole record as text."""
+        return (
+            str(record["key"]),
+            str(record["device_type"]),
+            json.dumps(record, sort_keys=True, default=str),
+        )
+
+    _assert_records_equal(
+        sorted(map(_build_record_from_average, old), key=get_sort_key_of_record),
+        sorted(map(_build_record_from_average, new), key=get_sort_key_of_record),
+        "averages",
     )

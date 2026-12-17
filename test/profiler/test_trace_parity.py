@@ -11,6 +11,7 @@ from typing import TypeAlias
 from trace_parity import (
     assert_chrome_traces_equal,
     assert_function_events_equal,
+    assert_key_averages_equal,
     ChromeTrace,
     EXPECTED_DIFFERENCES,
     load_chrome_trace,
@@ -241,6 +242,25 @@ class TestEventComparison(TestCase):
         with self.assertRaises(AssertionError):
             assert_function_events_equal(
                 events, [event for event in events if event.name != "aten::mul"]
+            )
+
+    def test_averages_equal_themselves_in_any_order_and_not_a_changed_or_shorter_list(
+        self,
+    ) -> None:
+        averages = self.cpu_profile.key_averages()
+
+        assert_key_averages_equal(averages, averages)
+        assert_key_averages_equal(averages, averages[::-1])
+
+        changed = copy.deepcopy(averages)
+        next(average for average in changed if average.key == "aten::add").count += 1
+
+        with self.assertRaisesRegex(AssertionError, r"(?s)averages differ.*'count'"):
+            assert_key_averages_equal(averages, changed)
+
+        with self.assertRaises(AssertionError):
+            assert_key_averages_equal(
+                averages, [average for average in averages if average.key != "region"]
             )
 
 
