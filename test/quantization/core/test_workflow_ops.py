@@ -1346,8 +1346,8 @@ class TestFusedObsFakeQuantDevice(TestCase):
         self.assertEqual(dX, x.grad)
         self.assertTrue(x.grad.dtype == torch.float32)
 
-instantiate_device_type_tests(TestFakeQuantizeOpsLearnablePerTensor, globals())
-instantiate_device_type_tests(TestFusedObsFakeQuantDevice, globals())
+instantiate_device_type_tests(TestFakeQuantizeOpsLearnablePerTensor, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFusedObsFakeQuantDevice, globals(), allow_xpu=True)
 if __name__ == '__main__':
     raise RuntimeError("This test file is not meant to be run directly, use:\n\n"
                        "\tpython test/test_quantization.py TESTNAME\n\n"
