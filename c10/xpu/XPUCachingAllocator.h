@@ -153,12 +153,16 @@ C10_XPU_API SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0});
 C10_DEPRECATED_MESSAGE(
     "Deprecated in 2.17, removal target 2.19; please use "
     "c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr) instead.")
-C10_XPU_API CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr);
+inline CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr) {
+  return c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr);
+}
 
 C10_DEPRECATED_MESSAGE(
-    "Deprecated in 2.17, removal target 2.19;  please use "
+    "Deprecated in 2.17, removal target 2.19; please use "
     "c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(handle) instead.")
-C10_XPU_API std::shared_ptr<void> getIpcDevPtr(std::string handle);
+inline std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  return c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(std::move(handle));
+}
 
 C10_XPU_API void createOrIncrefPool(
     c10::DeviceIndex device,
