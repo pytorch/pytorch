@@ -308,6 +308,48 @@ class TestCheckpoint(TestCase):
 
             self.assertEqual(grad_with_checkpointing, grad_no_checkpointing)
 
+    def test_selective_checkpoint_rng_cpu(self):
+        # https://github.com/pytorch/pytorch/issues/208691
+        # A saved random op must not shift the RNG stream seen by a later
+        # recomputed random op in the same checkpointed region.
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        def f(x):
+            a = torch.sin(x) * torch.rand_like(x)  # random op 1
+            b = torch.sin(a) * torch.rand_like(x)  # random op 2
+            return b.sum()
+
+        def save_first_random_op():
+            counts = {False: 0, True: 0}
+
+            def policy(ctx, op, *args, **kwargs):
+                if op is torch.ops.aten.rand_like.default:
+                    i = counts[ctx.is_recompute]
+                    counts[ctx.is_recompute] += 1
+                    if i == 0:
+                        return CheckpointPolicy.MUST_SAVE
+                return CheckpointPolicy.PREFER_RECOMPUTE
+
+            return create_selective_checkpoint_contexts(policy)
+
+        x = torch.randn(1000, requires_grad=True)
+
+        torch.manual_seed(0)
+        f(x).backward()
+        reference = x.grad.clone()
+        x.grad = None
+
+        torch.manual_seed(0)
+        checkpoint(
+            f, x, use_reentrant=False, context_fn=save_first_random_op
+        ).backward()
+
+        self.assertEqual(x.grad, reference)
+
+
     def test_checkpoint_non_tensor(self):
         def run_fn(tensor1, tensor2):
             if tensor2 is None:
