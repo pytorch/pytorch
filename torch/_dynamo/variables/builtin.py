@@ -43,9 +43,7 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import graph_break_hints, polyfills, variables
 from ..exc import (
-    handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -127,13 +125,11 @@ from .object_protocol import (
     pyanyset_checkexact,
     pycallable_check,
     pydict_checkexact,
-    pyindex_check,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
     pynumber_absolute,
     pynumber_add,
-    pynumber_as_ssize_t,
     pynumber_float,
     pynumber_index,
     pynumber_inplace_add,
@@ -3815,29 +3811,6 @@ def _constant_fold_on_unsupported(
     return wrapper
 
 
-def _bytes_from_size_or_iterable(
-    fn: type, tx: "InstructionTranslatorBase", arg: VariableTracker
-) -> VariableTracker | None:
-    """Shared tail of bytes_new_impl and bytearray___init___impl: an __index__
-    argument is a size, unless __index__ raises TypeError, which falls through to
-    iteration. Returns None if arg cannot be unpacked."""
-    if pyindex_check(maybe_get_python_type(arg)):
-        try:
-            count = pynumber_as_ssize_t(tx, arg, OverflowError)
-        except ObservedTypeError:
-            handle_observed_exception(tx)
-        else:
-            return constant_fold(fn, tx, [count], {})
-
-    try:
-        unpacked = arg.unpack_var_sequence(tx)
-        # Each item is converted with PyNumber_Index (_getbytevalue, _PyBytes_FromList).
-        values = [pynumber_index(tx, v).as_python_constant() for v in unpacked]
-    except NotImplementedError:
-        return None
-    return constant_fold(fn, tx, [VariableTracker.build(tx, values)], {})
-
-
 class ByteArrayBuiltinVariable(TypeVariable):
     """Variable tracker for the `bytearray` builtin constructor."""
 
@@ -3905,9 +3878,12 @@ class ByteArrayBuiltinVariable(TypeVariable):
         if arg.is_python_constant():
             return constant_fold(self._fn, tx, args, kwargs)
 
-        result = _bytes_from_size_or_iterable(bytearray, tx, arg)
-        if result is not None:
-            return result
+        try:
+            unpacked = arg.unpack_var_sequence(tx)
+            values = [v.as_python_constant() for v in unpacked]
+            return VariableTracker.build(tx, bytearray(values))
+        except NotImplementedError:
+            pass
 
         unimplemented(
             gb_type="bytearray constructor",
@@ -4066,26 +4042,6 @@ class BytesBuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         if not args and not kwargs:
             return ConstantVariable.create(b"")
-        if kwargs or len(args) != 1 or args[0].is_python_constant():
-            return constant_fold(self._fn, tx, args, kwargs)
-
-        # bytes_new_impl: __bytes__ (looked up on the type) wins over both the
-        # __index__ size and iteration.
-        arg = args[0]
-        arg_type = maybe_get_python_type(arg)
-        bytes_attr = inspect.getattr_static(arg_type, "__bytes__", _MISSING_SENTINEL)
-        if bytes_attr is None:
-            raise_type_error(tx, "'NoneType' object is not callable")
-        if bytes_attr is not _MISSING_SENTINEL:
-            result = arg.call_method(tx, "__bytes__", [], {})
-            if not issubclass(result.python_type(), bytes):
-                msg = f"__bytes__ returned non-bytes (type {result.python_type_name()})"
-                raise_type_error(tx, msg)
-            return result
-
-        result = _bytes_from_size_or_iterable(bytes, tx, arg)
-        if result is not None:
-            return result
         return constant_fold(self._fn, tx, args, kwargs)
 
 
