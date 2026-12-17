@@ -5269,12 +5269,41 @@ class KeyedJaggedTensorVariable(UserDefinedObjectVariable):
 
 
 class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
-    """Model subscription on UPB's read-only descriptor name maps."""
+    """Model subscription on protobuf's read-only C/UPB descriptor maps."""
+
+    _cpp_pyext_module: object | None = None
+    _cpp_descriptor_map_type: type | None = None
+
+    @classmethod
+    def _get_cpp_descriptor_map_type(cls, pyext: object) -> type | None:
+        if cls._cpp_pyext_module is not pyext:
+            pool_cls = getattr(pyext, "DescriptorPool", None)
+            map_type: type | None = None
+            if pool_cls is not None:
+                try:
+                    # Minimal FileDescriptorProto(name="_.proto") to probe the
+                    # unexported DescriptorMapping C type from pyext.
+                    fd = pool_cls().AddSerializedFile(b"\n\x07_.proto")
+                    map_type = type(fd.message_types_by_name)
+                except Exception:
+                    map_type = None
+            cls._cpp_pyext_module = pyext
+            cls._cpp_descriptor_map_type = map_type
+        return cls._cpp_descriptor_map_type
 
     @staticmethod
     def is_matching_object(obj: object) -> bool:
+        obj_type = type(obj)
         upb = sys.modules.get("google._upb._message")
-        return upb is not None and type(obj) is getattr(upb, "_ByNameMap", None)
+        if upb is not None and obj_type is getattr(upb, "_ByNameMap", None):
+            return True
+        pyext = sys.modules.get("google.protobuf.pyext._message")
+        if pyext is not None:
+            return (
+                obj_type
+                is ProtobufDescriptorMapVariable._get_cpp_descriptor_map_type(pyext)
+            )
+        return False
 
     def mp_subscript_impl(
         self, tx: "InstructionTranslatorBase", key: VariableTracker
