@@ -16484,9 +16484,13 @@ class TestMetalFloatRounding(TestCaseMPS):
     @parametrize("src,dst", [
         (torch.float16, torch.float8_e8m0fnu),
         (torch.float16, torch.bfloat16),
+        (torch.float16, torch.float8_e4m3fn),
         (torch.bfloat16, torch.float8_e8m0fnu),
         (torch.bfloat16, torch.float16),
+        (torch.bfloat16, torch.float8_e4m3fn),
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu),
         (torch.float8_e8m0fnu, torch.float16),
+        (torch.float8_e8m0fnu, torch.float8_e4m3fn),
     ])
     @parametrize("layout", ["dense", "strided"])
     @parametrize("mode", ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"])
@@ -16500,7 +16504,25 @@ class TestMetalFloatRounding(TestCaseMPS):
         data = codes.to(device).view(src)
         if layout == "strided":
             cpu, data = cpu[1::2], data[1::2]
-        self.assertEqual(data.to(dst, round=mode).cpu().view(torch.uint8), cpu.to(dst, round=mode).view(torch.uint8))
+        actual = data.to(dst, round=mode).cpu()
+        expected = cpu.to(dst, round=mode)
+        # Metal canonicalizes NaNs during half->float conversion; NaN sign and payload may differ.
+        nan = expected.float().isnan()
+        self.assertEqual(actual.float().isnan(), nan)
+        bit_dtype = torch.int16 if dst.itemsize == 2 else torch.uint8
+        self.assertEqual(actual.view(bit_dtype)[~nan], expected.view(bit_dtype)[~nan])
+
+    @parametrize("dtype", [torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.float8_e5m3fnu])
+    @parametrize("mode", ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"])
+    def test_rounding_unsupported_target_transfer(self, device, dtype, mode):
+        cpu = torch.tensor([0.0, -0.0, 1.0, -1.0, 1.5, -1.5, math.inf, -math.inf, math.nan])
+        expected = cpu.to(dtype, round=mode)
+        actual = cpu.to(device).to("cpu", dtype, round=mode)
+        self.assertEqual(actual.device.type, "cpu")
+        self.assertEqual(actual.dtype, dtype)
+        nan = expected.float().isnan()
+        self.assertEqual(actual.float().isnan(), nan)
+        self.assertEqual(actual.view(torch.uint8)[~nan], expected.view(torch.uint8)[~nan])
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e8m0fnu])
     @parametrize("mode", ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"])
