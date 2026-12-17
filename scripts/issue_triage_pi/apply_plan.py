@@ -45,7 +45,8 @@ from labels import (
 BOT_TRIAGED = "bot-triaged"
 PT2_QUEUES = frozenset({"oncall: pt2", "oncall: export"})
 TRIAGE_REVIEW = "triage review"
-TRIAGE_BOT = "github-actions[bot]"
+# github-actions[bot] is the GITHUB_TOKEN fallback and pre-App history.
+TRIAGE_BOTS = frozenset({"github-actions[bot]", "pytorch-triage-apply[bot]"})
 LABELING_DECISIONS = {"label", "redirect_oncall", "triage_review"}
 # Decisions that close the issue, and the template each must post.
 CLOSING_TEMPLATES = {
@@ -71,27 +72,12 @@ STORAGE_HOSTS = (
 )
 
 
-def gh_api(args: list[str], *, read: bool = False, retry: bool = True) -> str:
-    """Run a GitHub API request and return its output.
-
-    ``read=True`` forces a GET and uses ``TRIAGE_READ_GH_TOKEN`` if non-empty.
-    Otherwise, use the inherited ``GH_TOKEN``. Always remove
-    ``TRIAGE_READ_GH_TOKEN`` from the subprocess environment so writes cannot
-    access the App token.
-
-    ``retry=False`` makes one attempt instead of three. Use it for optional
-    reads that should fail fast and for writes that must not be replayed
-    against a stale snapshot.
-    """
-    env = os.environ.copy()
-    read_token = env.pop("TRIAGE_READ_GH_TOKEN", "")
-    if read and read_token:
-        env["GH_TOKEN"] = read_token
-    command = ["gh", "api", *(["--method", "GET"] if read else []), *args]
+def gh_api(args: list[str], *, retry: bool = True) -> str:
+    """Run `gh api`; disable retries for optional reads and snapshot-derived writes."""
     attempts = 3 if retry else 1
     for attempt in range(1, attempts + 1):
         result = subprocess.run(
-            command, capture_output=True, text=True, timeout=30, env=env
+            ["gh", "api", *args], capture_output=True, text=True, timeout=30
         )
         if result.returncode == 0:
             return result.stdout
@@ -176,15 +162,15 @@ def fetch_issue(
     repo: str, number: int, *, all_comments: bool = False
 ) -> tuple[dict, list[str]]:
     """The issue and the bodies of the triage bot's comments on it."""
-    issue = json.loads(gh_api([f"repos/{repo}/issues/{number}"], read=True))
+    issue = json.loads(gh_api([f"repos/{repo}/issues/{number}"]))
     endpoint = f"repos/{repo}/issues/{number}/comments?per_page=100"
     if all_comments:
-        pages = json.loads(gh_api(["--paginate", "--slurp", endpoint], read=True))
+        pages = json.loads(gh_api(["--paginate", "--slurp", endpoint]))
         comments = [comment for page in pages for comment in page]
     else:
-        comments = json.loads(gh_api([endpoint], read=True))
+        comments = json.loads(gh_api([endpoint]))
     return issue, [
-        c["body"] or "" for c in comments if c["user"]["login"] == TRIAGE_BOT
+        c["body"] or "" for c in comments if c["user"]["login"] in TRIAGE_BOTS
     ]
 
 
@@ -221,9 +207,7 @@ def fetch_umbrella_target(repo: str, source: int, plan: dict) -> dict | None:
         return None
     try:
         return json.loads(
-            gh_api(
-                [f"repos/{repo}/issues/{annotation['issue']}"], read=True, retry=False
-            )
+            gh_api([f"repos/{repo}/issues/{annotation['issue']}"], retry=False)
         )
     except RuntimeError:
         return None
@@ -234,9 +218,7 @@ def fetch_possible_duplicate(repo: str, source: int, plan: dict) -> dict | None:
     if type(number) is not int or number <= 0 or number == source or "umbrella" in plan:
         return None
     try:
-        return json.loads(
-            gh_api([f"repos/{repo}/issues/{number}"], read=True, retry=False)
-        )
+        return json.loads(gh_api([f"repos/{repo}/issues/{number}"], retry=False))
     except RuntimeError:
         return None
 
@@ -561,7 +543,7 @@ def labels_before_triage(events: list[dict]) -> set[str]:
     for event in events:
         if event["event"] not in ("labeled", "unlabeled"):
             continue
-        if (event.get("actor") or {}).get("login") == TRIAGE_BOT:
+        if (event.get("actor") or {}).get("login") in TRIAGE_BOTS:
             break
         name = event["label"]["name"]
         if event["event"] == "labeled":
@@ -638,10 +620,7 @@ def apply_effects(
         )
     if effects.redact_body:
         # Use the current body, not the model's input snapshot or proposed prose.
-        current = (
-            json.loads(gh_api([f"repos/{repo}/issues/{issue}"], read=True))["body"]
-            or ""
-        )
+        current = json.loads(gh_api([f"repos/{repo}/issues/{issue}"]))["body"] or ""
         redacted = redact_external_links(current)
         if redacted != current:
             gh_api(
@@ -771,8 +750,7 @@ def main() -> int:
                     "--paginate",
                     "--slurp",
                     f"repos/{args.repo}/issues/{args.issue}/events?per_page=100",
-                ],
-                read=True,
+                ]
             )
         )
         existing = labels_before_triage([event for page in pages for event in page])

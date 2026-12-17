@@ -1829,13 +1829,12 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs):
         ]
         for round_ in zip_longest(*variants):
             for variant in round_:
-                if variant is not None:
-                    args, kwargs = variant
-                    yield SampleInput(
-                        t.detach().requires_grad_(requires_grad),
-                        args=args,
-                        kwargs=kwargs,
-                    )
+                if variant is None:
+                    continue
+                args, kwargs = variant
+                yield SampleInput(
+                    t.detach().requires_grad_(requires_grad), args=args, kwargs=kwargs
+                )
 
     # Interleave the inputs, 0-d first and then the highest rank first, so that every input is
     # within the first INDUCTOR_MAX_INPUTS samples instead of only the first inputs' many
