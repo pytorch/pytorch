@@ -491,6 +491,9 @@ def contiguous_last_dim(x):
             if strides and strides[-1] == 1:
                 return x
     strides = x.maybe_get_stride_hint()
+    if strides is None:
+        # views without strides (expand, reshape, ...) are realized by the template
+        return x
     if strides and strides[-1] == 1:
         if isinstance(x.maybe_get_layout(), (FixedLayout, NonOwningLayout)):
             return x
