@@ -11,6 +11,8 @@ import enum
 import functools
 import gc
 import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import itertools
 import json
@@ -96,6 +98,7 @@ from torch.testing._internal.common_methods_invocations import (
     sample_inputs_take_along_dim,
 )
 from torch.testing._internal.common_utils import (
+    disable_gc,
     freeze_rng_state,
     instantiate_parametrized_tests,
     IS_FBCODE,
@@ -2222,6 +2225,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             fn([])
         with self.assertRaises(ValueError):
             opt([])
+
+    def test_min_max_incomparable_constants_type_error(self):
+        cases = {
+            "max": lambda: max(1, "a"),
+            "min": lambda: min(1, "a"),
+            "max_iterable": lambda: max([1, "a"]),
+            "min_three": lambda: min(3, 1, None),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
 
     def test_int_base_indexable(self):
         # int(x, base) resolves base via __index__ (PyNumber_AsSsize_t), so a
@@ -8849,6 +8871,112 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(out, x + 1)
         del x, out
         self.assertIsNone(x_ref())
+
+    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
+    @torch._dynamo.config.patch(run_gc_after_compile=False)
+    def test_release_input_memory_graph_break_in_enumerate_loop(self):
+        # A graph break inside the loop skips the whole frame; the suspended
+        # enumerate() generator must not keep the frame's inputs alive.
+        @torch._dynamo.disable
+        def opaque(t):
+            return t
+
+        def fn(xs, y):
+            for _, x in enumerate(xs):
+                opaque(x)
+            return y + 1
+
+        xs = [torch.randn(4)]
+        y = torch.randn(4)
+        y_ref = weakref.ref(y)
+        expected = y + 1
+        with disable_gc():
+            out = torch.compile(fn, backend="eager")(xs, y)
+            self.assertEqual(out, expected)
+            del y, out
+            self.assertIsNone(y_ref())
+
+    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
+    @torch._dynamo.config.patch(run_gc_after_compile=False)
+    def test_release_input_memory_with_mutation_user_stacks(self):
+        # TORCH_TRACE makes SideEffects record a user stack per mutated variable.
+        # Signature.__init__ builds a dict from a generator expression, so one
+        # key reaches the generator's tracer and through it the OutputGraph; the
+        # frame's inputs must still be freed by refcount alone.
+        from torch._logging._internal import trace_log
+
+        @torch._dynamo.disable
+        def opaque(t):
+            return t
+
+        def g(a, b=1):
+            return a + b
+
+        def fn(x, y):
+            n = len(inspect.signature(g).parameters)
+            opaque(x)
+            return y + n
+
+        x = torch.randn(4)
+        y = torch.randn(4)
+        y_ref = weakref.ref(y)
+        expected = y + 2
+        handler = logging.NullHandler()
+        trace_log.addHandler(handler)
+        try:
+            with disable_gc():
+                out = torch.compile(fn, backend="eager")(x, y)
+                self.assertEqual(out, expected)
+                del y, out
+                self.assertIsNone(y_ref())
+        finally:
+            trace_log.removeHandler(handler)
+
+    @skipIfWindows(msg="Tensor lifetime checks are unreliable on Windows")
+    @torch._dynamo.config.patch(
+        run_gc_after_compile=False, side_effect_replay_policy="silent"
+    )
+    def test_release_input_memory_with_stored_generator(self):
+        # A generator stored on an object attribute or in a closure cell is kept
+        # in SideEffects.store_attr_mutations; its tracer's output points back at
+        # the OutputGraph. "silent" skips user-stack capture, so only that table
+        # can hold the generator.
+        class State:
+            pass
+
+        @torch._dynamo.disable
+        def opaque():
+            pass
+
+        def store_on_attr(x):
+            state = State()
+            state.values = (n for n in (2, 3))
+            y = x + next(state.values)
+            for _ in range(2):
+                opaque()
+            return y
+
+        def store_in_cell(x):
+            values = (n for n in (2, 3))
+
+            def get():
+                return values
+
+            y = x + next(get())
+            for _ in range(2):
+                opaque()
+            return y
+
+        for fn in (store_on_attr, store_in_cell):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                x = torch.tensor([1, 3])
+                x_ref = weakref.ref(x)
+                with disable_gc():
+                    out = torch.compile(fn, backend="eager")(x)
+                    self.assertEqual(out, torch.tensor([3, 5]))
+                    del x, out
+                    self.assertIsNone(x_ref())
 
     def test_update_locals_and_stack_uses_shared_cache(self):
         def fn(x):
@@ -21604,6 +21732,31 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_split(t), torch.tensor(13))
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
+
+    @parametrize("op", ["spec", "relative", "package", "escape", "version", "compile"])
+    def test_constant_folded_stdlib_call_exception_is_catchable(self, op):
+        call = {
+            "spec": lambda: importlib.util.find_spec("os.path.nope"),
+            "relative": lambda: importlib.util.find_spec(".x"),
+            "package": lambda: importlib.util.find_spec(".nope", package="json"),
+            "escape": lambda: re.escape(1),
+            "version": lambda: importlib.metadata.version("no_such_dist"),
+            "compile": lambda: re.compile("("),
+        }[op]
+        # PackageNotFoundError and re.error are defined in modules Dynamo skips,
+        # so those graph break and run eagerly rather than raise in the graph.
+        fullgraph = op not in ("version", "compile")
+
+        def fn(x):
+            try:
+                call()
+            except Exception as e:
+                return x + 1, type(e).__name__, str(e)
+            return x, None, None
+
+        x = torch.zeros(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+        self.assertEqual(opt_fn(x), fn(x))
 
     @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
     def test_constant_fold_skips_unspecialized_float(self, op):
