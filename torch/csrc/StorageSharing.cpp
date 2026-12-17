@@ -302,7 +302,7 @@ static PyObject* THPStorage_shareDevice(PyObject* self, PyObject* /*noargs*/) {
   THPObjectPtr _event_sync_required(Py_NewRef(Py_None));
   if (storage.data()) {
     auto shandle = c10::getDeviceAllocator(storage.device_type())
-                       ->shareIpcHandle(storage.mutable_data());
+                       ->getShareIpcHandle(storage.mutable_data());
     _handle = PyBytes_FromStringAndSize(
         shandle.handle.c_str(), static_cast<Py_ssize_t>(shandle.handle.size()));
     _offset_bytes = PyLong_FromSsize_t(static_cast<Py_ssize_t>(shandle.offset));
