@@ -75,6 +75,8 @@ env:
 
 jobs:
   test:
+    env:
+      CPP_FAKETENSOR: ${{ matrix.fake_tensor == 'cpp' && '1' || '0' }}
     # Don't run on forked repos or empty test matrix
     if: github.repository_owner == 'pytorch' && toJSON(fromJSON(inputs.test-matrix).include) != '[]'
     strategy:
@@ -123,8 +125,14 @@ jobs:
           ECR_DOCKER_IMAGE: ${{ steps.calculate-docker-image.outputs.docker-image }}
         shell: bash
         run: |
-          tag=${ECR_DOCKER_IMAGE##*:}
-          echo "docker pull ghcr.io/pytorch/ci-image:${tag/:/-}"
+          name="${ECR_DOCKER_IMAGE%:*}"
+          tag="${ECR_DOCKER_IMAGE##*:}"
+          # Trusted images are mirrored to their own GHCR package
+          repository="pytorch/ci-image"
+          if [[ "${name}" == */trusted/ci-image ]]; then
+            repository="pytorch/trusted/ci-image"
+          fi
+          echo "docker pull ghcr.io/${repository}:${tag}"
 
       - name: Pull docker image
         uses: pytorch/test-infra/.github/actions/pull-docker-image@main
@@ -268,6 +276,7 @@ jobs:
             -e IN_WHEEL_TEST \
             -e SHARD_NUMBER \
             -e TEST_CONFIG \
+            -e CPP_FAKETENSOR \
             -e NUM_TEST_SHARDS \
             -e REENABLED_ISSUES \
             -e CONTINUE_THROUGH_ERROR \

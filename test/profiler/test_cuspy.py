@@ -34,7 +34,9 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TemporaryFileName,
@@ -69,16 +71,6 @@ def _isolated(test_fn):
             )
 
     return wrapper
-
-
-def _fresh_event_node_recorder(test):
-    """The ``_EventNodeRecorder`` singleton, reset first (and again at teardown) so the test
-    starts from an unarmed recorder with an empty map and leaves none behind."""
-    from torch.profiler._cuspy._event_nodes import _EventNodeRecorder, _reset_for_test
-
-    _reset_for_test()
-    test.addCleanup(_reset_for_test)
-    return _EventNodeRecorder()
 
 
 # A minimal protobuf scanner for asserting on .pftrace output (the perfetto python lib is not
@@ -153,6 +145,7 @@ def _pftrace_render_stage_extra(packets):
     return per_stage
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
 class TestCuspyRecordsCUDA(TestCase):
     """Pure Cuspy + metadata unit tests (no GPU)."""
@@ -240,9 +233,9 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertTrue(cfg["use_approx_timestamps"])
         self.assertTrue(cfg["configured"])
 
-        # First-come-first-serve: a second configure() is ignored.
+        # Before collection starts, later calls can supply parsed arguments.
         cuspy_core.configure(buffer_size=4096)
-        self.assertEqual(cuspy_core.get_config()["buffer_size"], 2048)
+        self.assertEqual(cuspy_core.get_config()["buffer_size"], 4096)
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_singleton_snapshots_config(self):
@@ -543,79 +536,12 @@ class TestCuspyRecordsCUDA(TestCase):
             json.loads(both["kernel"]["metadata"][0]), {"func": "ReduceScatter"}
         )
 
-    def test_recorder_keeps_node_id_order_and_refuses_opaque_bodies(self):
-        # The recorder takes event nodes in the order get_graph_data() returns them (node-id
-        # == node-creation order) with no DAG-derived sorting: sync id follows node id, not
-        # execution order, so ordering by dependency depth mislabels nodes on any fork/join
-        # graph. Graphs with child/conditional bodies are refused outright -- get_graph_data()
-        # does not descend into them, so their event nodes are invisible here. Pure host-side.
-        def node(ntype, tid, deps):
-            return {"node_type": ntype, "tools_id": tid, "dependencies": deps}
-
-        class FakeGraph:
-            def __init__(self, nodes):
-                self._nodes = nodes
-                self._recorded_exec_ids: set[int] = set()
-
-            def get_graph_data(self):
-                return {"nodes": self._nodes, "exec_graph_id": 7}
-
-        # Fork/join: the deeper branch's event node is created FIRST (lower node id) but sits
-        # at greater dependency depth. Node-id order must win.
-        deep_first = [
-            node("kernel", (7 << 32) | 0, []),
-            node("kernel", (7 << 32) | 1, [0]),
-            node("kernel", (7 << 32) | 2, [1]),
-            node("event_record", (7 << 32) | 3, [2]),  # deep branch, created first
-            node("event_record", (7 << 32) | 4, [0]),  # shallow branch, created second
-        ]
-        r = _fresh_event_node_recorder(self)
-        r._on_instantiate(FakeGraph(deep_first))
-        self.assertEqual(
-            r.graph_event_nodes[7], [(7 << 32) | 3, (7 << 32) | 4]
-        )  # NOT depth order, which would invert these
-
-        # No event nodes -> nothing tracked at all.
-        r2 = _fresh_event_node_recorder(self)
-        r2._on_instantiate(FakeGraph([node("kernel", (7 << 32) | 0, [])]))
-        self.assertNotIn(7, r2.graph_event_nodes)
-
-        # Opaque bodies -> refuse, even though a top-level event node is present.
-        for opaque in ("child_graph", "conditional"):
-            r3 = _fresh_event_node_recorder(self)
-            r3._on_instantiate(
-                FakeGraph(
-                    [
-                        node("event_record", (7 << 32) | 0, []),
-                        node(opaque, (7 << 32) | 1, [0]),
-                    ]
-                )
-            )
-            self.assertNotIn(7, r3.graph_event_nodes, opaque)
-
-    def test_event_node_recorder_purge(self):
-        # The recorder holds each graph's ordered event nodes; purge drops a destroyed graph.
-        r = _fresh_event_node_recorder(self)
-        r.graph_event_nodes = {7: [11, 13], 8: None}
-        r.purge_exec_ids({7})
-        self.assertNotIn(7, r.graph_event_nodes)
-        self.assertIn(8, r.graph_event_nodes)
-
-    def test_graph_recorders_are_singletons(self):
-        # Both instantiate-hook recorders are process-wide singletons (like Cuspy): a
-        # later construction hands back the one instance WITHOUT re-initializing it, which is
-        # what lets an observer created mid-run (at prepare_trace) share the map a recorder
-        # armed before warm-up capture has been filling.
-        from torch.profiler._cuspy._event_nodes import _EventNodeRecorder
+    def test_graph_dependency_recorder_is_singleton(self):
+        # An observer created mid-run shares the dependency map recorded during capture.
         from torch.profiler._cuspy._graph_deps import (
             _GraphDependencyRecorder,
             _reset_for_test,
         )
-
-        r = _fresh_event_node_recorder(self)
-        r.graph_event_nodes[7] = [11]
-        self.assertIs(_EventNodeRecorder(), r)
-        self.assertEqual(_EventNodeRecorder().graph_event_nodes[7], [11])
 
         _reset_for_test()
         self.addCleanup(_reset_for_test)
@@ -623,37 +549,6 @@ class TestCuspyRecordsCUDA(TestCase):
         d.deps[9] = [8]
         self.assertIs(_GraphDependencyRecorder(), d)
         self.assertEqual(_GraphDependencyRecorder().deps[9], [8])
-
-    def test_resolve_window(self):
-        # The window orchestration: keys each launch by correlation id -> exec graph id (from a
-        # graphed work record's graph_node_id), orders that launch's event records by sync id,
-        # and resolves each record to its node POSITIONALLY. Pure (no numpy/CUDA).
-        from torch.profiler._cuspy._event_nodes import resolve_window
-
-        exec_id = 7
-        n0, n1 = (exec_id << 32) | 11, (exec_id << 32) | 13
-        r = _fresh_event_node_recorder(self)
-        r.graph_event_nodes = {exec_id: [n0, n1]}
-
-        corr_exec_pairs = [
-            (900, (exec_id << 32) | 55)
-        ]  # a graphed kernel in launch 900
-        # Two event records for launch 900, delivered out of sync-id order.
-        event_rows = [(900, 2), (900, 1)]
-        resolved = resolve_window(r, corr_exec_pairs, event_rows)
-        self.assertEqual(resolved, [n1, n0])  # sync 2 -> node1, sync 1 -> node0
-
-        # A recycled CUDA event object would give both records the same event_id; positional
-        # resolution keys on sync-id order, not the object, so the two records still map to
-        # distinct nodes instead of collapsing onto the first.
-        second = resolve_window(r, corr_exec_pairs, [(900, 10), (900, 20)])
-        self.assertEqual(second, [n0, n1])
-
-        # A launch whose event-record count does not match the graph's stays unresolved.
-        self.assertEqual(resolve_window(r, corr_exec_pairs, [(900, 1)]), [None])
-
-        # Event records with no matching graphed work record (unknown launch) stay unresolved.
-        self.assertEqual(resolve_window(r, [], [(0, 0)]), [None])
 
     def test_add_graph_event_node_spans(self):
         # The window-bucketed event-node span frame keeps only rows resolved to a graph node
@@ -664,11 +559,13 @@ class TestCuspyRecordsCUDA(TestCase):
         from torch.profiler._cuspy.observers.profiler import _add_graph_event_node_spans
 
         node = (7 << 32) | 11
+        source = (3 << 32) | 11
         cols = {
             "cuda_event": {
                 "event_id": np.array([5, 6, 7], dtype=np.int64),
                 # row 1 resolved+in-window; row 2 unresolved; row 3 resolved but out of window
                 "graph_node_id": np.array([node, 0, node], dtype=np.int64),
+                "source_graph_node_id": np.array([source, 0, source], dtype=np.int64),
                 "start_ns": np.array([1500, 1500, 9999], dtype=np.int64),
                 "end_ns": np.array([1500, 1500, 9999], dtype=np.int64),
                 "device_id": np.array([0, 0, 0], dtype=np.int64),
@@ -683,6 +580,7 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertEqual(
             gen["graph_node_id"].tolist(), [node]
         )  # only the first row survives
+        self.assertEqual(gen["source_graph_node_id"].tolist(), [source])
         self.assertEqual(gen["graph_id"].tolist(), [7])
         self.assertEqual(gen["start_ns"].tolist(), [1500])
         self.assertEqual(gen["stream_id"].tolist(), [7])
@@ -691,6 +589,7 @@ class TestCuspyRecordsCUDA(TestCase):
         cols2 = {
             "cuda_event": {
                 "graph_node_id": np.array([0], dtype=np.int64),
+                "source_graph_node_id": np.array([0], dtype=np.int64),
                 "start_ns": np.array([1500], dtype=np.int64),
                 "end_ns": np.array([1500], dtype=np.int64),
                 "device_id": np.array([0], dtype=np.int64),
@@ -722,6 +621,7 @@ class TestCuspyRecordsCUDA(TestCase):
                 "cuda_event": {
                     "event_id": np.array([5], dtype=np.int64),
                     "graph_node_id": np.array([node], dtype=np.int64),
+                    "source_graph_node_id": np.array([0], dtype=np.int64),
                     "start_ns": np.array([1500], dtype=np.int64),
                     "end_ns": np.array([1500], dtype=np.int64),
                     "device_id": np.array([0], dtype=np.int64),
@@ -748,45 +648,72 @@ class TestCuspyRecordsCUDA(TestCase):
         _add_graph_event_node_spans(plain, 1000, 2000)
         self.assertNotIn("logical_lane", plain["graph_event_node"])
 
-    def test_attach_event_node_ids_uses_installed_resolver(self):
-        # The annotation column must come from the installed resolver (the same one the GPU-op
-        # column builders use), not a direct read of torch.cuda._graph_annotations -- an
-        # installed resolver may merge a node's annotation list into one dict, and only a dict
-        # gets spread into the exported event's args.
+    @parametrize("graph_fields", [True, False])
+    def test_cuda_event_columns_uses_installed_resolver(self, graph_fields):
         import numpy as np
 
-        from torch.profiler._cuspy.observers.profiler import _attach_event_node_ids
+        from torch.profiler._cuspy.observers.profiler import (
+            _add_graph_event_node_spans,
+            _cuda_event_columns,
+        )
+        from torch.profiler._cuspy.records import CudaEvent
 
-        exec_id = 7
-        n0 = (exec_id << 32) | 11
-        r = _fresh_event_node_recorder(self)
-        r.graph_event_nodes = {exec_id: [n0]}
-
-        columns = {
-            "kernel": {
-                "correlation_id": np.array([900], dtype=np.int64),
-                "graph_node_id": np.array([(exec_id << 32) | 55], dtype=np.int64),
-            },
-            "cuda_event": {
-                "event_id": np.array([5], dtype=np.int64),
-                "correlation_id": np.array([900], dtype=np.int64),
-                "cuda_event_sync_id": np.array([1], dtype=np.int64),
-            },
+        n0, n1, n2 = [(7 << 32) | i for i in (11, 13, 15)]
+        s0, s1, s2 = [(3 << 32) | i for i in (11, 13, 15)]
+        graph_nodes = [n1, n0, n1, n2] if graph_fields else [0] * 4
+        source_nodes = [s1, s0, 0, s2] if graph_fields else [0] * 4
+        # Reused event/sync IDs and out-of-order timestamps must not reorder or merge rows.
+        raw = {
+            CudaEvent.EVENT_ID.id: np.array([5, 5, 5, 6], dtype=np.uint32),
+            CudaEvent.CUDA_EVENT_SYNC_ID.id: np.array([2, 1, 2, 1], dtype=np.uint32),
+            CudaEvent.CORRELATION_ID.id: np.array(
+                [900, 900, 901, 901], dtype=np.uint32
+            ),
+            CudaEvent.DEVICE_ID.id: np.array([0, 0, 0, 0], dtype=np.uint32),
+            CudaEvent.CONTEXT_ID.id: np.array([1, 1, 1, 1], dtype=np.uint32),
+            CudaEvent.STREAM_ID.id: np.array([7, 8, 7, 8], dtype=np.uint32),
+            CudaEvent.DEVICE_TIMESTAMP.id: np.array(
+                [1800, 1500, 1700, 1600], dtype=np.uint64
+            ),
+            CudaEvent.GRAPH_NODE_ID.id: np.array(graph_nodes, dtype=np.uint64),
+            CudaEvent.SOURCE_GRAPH_NODE_ID.id: np.array(source_nodes, dtype=np.uint64),
         }
-        seen: list[int] = []
+        capture = {"roofline_id": "capture", "stream": 61}
+        executable = {"roofline_id": "exec", "stream": 62}
+        registry = {s1: capture, n0: executable, n1: executable}
+        resolver = MagicMock(side_effect=registry.get)
+        ce = _cuda_event_columns(raw, lambda ts: ts.astype(np.int64) - 100, resolver)
 
-        def resolver(g):
-            seen.append(g)
-            return {"roofline_id": "fsdp.all_gather_collective", "stream": 61}
-
-        _attach_event_node_ids(columns, r, resolver)
-        ce = columns["cuda_event"]
-        self.assertEqual(ce["graph_node_id"].tolist(), [n0])
-        self.assertEqual(seen, [n0])
+        self.assertEqual(ce["graph_node_id"].tolist(), graph_nodes)
+        self.assertEqual(ce["source_graph_node_id"].tolist(), source_nodes)
+        for name, field in (
+            ("event_id", CudaEvent.EVENT_ID),
+            ("cuda_event_sync_id", CudaEvent.CUDA_EVENT_SYNC_ID),
+            ("correlation_id", CudaEvent.CORRELATION_ID),
+            ("device_id", CudaEvent.DEVICE_ID),
+            ("context_id", CudaEvent.CONTEXT_ID),
+            ("stream_id", CudaEvent.STREAM_ID),
+        ):
+            self.assertEqual(ce[name].tolist(), raw[field.id].tolist())
+            self.assertEqual(ce[name].dtype, np.dtype(np.int64))
+        self.assertEqual(ce["start_ns"].tolist(), [1700, 1400, 1600, 1500])
+        self.assertEqual(ce["end_ns"].tolist(), ce["start_ns"].tolist())
         self.assertEqual(
             ce["annotation"].tolist(),
-            [{"roofline_id": "fsdp.all_gather_collective", "stream": 61}],
+            [capture, executable, executable, None] if graph_fields else [None] * 4,
         )
+        self.assertEqual(
+            [c.args[0] for c in resolver.call_args_list],
+            [s1, s0, n0, n1, s2, n2] if graph_fields else [],
+        )
+        columns = {"cuda_event": ce}
+        _add_graph_event_node_spans(columns, 1000, 2000)
+        if graph_fields:
+            spans = columns["graph_event_node"]
+            self.assertEqual(spans["graph_node_id"].tolist(), graph_nodes)
+            self.assertEqual(spans["source_graph_node_id"].tolist(), source_nodes)
+        else:
+            self.assertNotIn("graph_event_node", columns)
 
     def test_graph_event_node_rendered_and_arrowed(self):
         # A resolved graph event-record node renders as an "EventRecord" point span under cat
@@ -863,48 +790,6 @@ class TestCuspyRecordsCUDA(TestCase):
             if e.get("cat") == _FLOW_CATEGORY and e.get("ph") == "f"
         }
         self.assertIn(2500 / 1000.0, finish_ts)
-
-    def test_attach_event_node_ids(self):
-        # End-to-end host-side: given a window's kernel + cuda_event columns, learn the
-        # mapping (records ordered by sync id, launch keyed by correlation id -> exec graph id
-        # from the kernel's graph_node_id) and attach graph_node_id + annotation to the
-        # cuda_event frame.
-        import numpy as np
-
-        from torch.profiler._cuspy.observers.profiler import _attach_event_node_ids
-
-        exec_id = 7
-        n0, n1 = (exec_id << 32) | 11, (exec_id << 32) | 13
-        r = _fresh_event_node_recorder(self)
-        r.graph_event_nodes = {exec_id: [n0, n1]}
-
-        columns = {
-            "kernel": {
-                "correlation_id": np.array([900], dtype=np.int64),
-                "graph_node_id": np.array([(exec_id << 32) | 55], dtype=np.int64),
-            },
-            # Records delivered out of execution order: sorting by sync id recovers it.
-            "cuda_event": {
-                "event_id": np.array([6, 5], dtype=np.int64),
-                "correlation_id": np.array([900, 900], dtype=np.int64),
-                "cuda_event_sync_id": np.array([2, 1], dtype=np.int64),
-            },
-        }
-        _attach_event_node_ids(columns, r)
-        ce = columns["cuda_event"]
-        # Rows arrive out of execution order; resolution is POSITIONAL by sync id, so the
-        # sync-1 row (event_id 5) takes the first ordered node n0 and the sync-2 row
-        # (event_id 6) takes n1 -- realigned to the input order [6, 5] -> [n1, n0].
-        # There is deliberately no event_id -> node lookup to assert against: a producer
-        # recycles one cudaEvent_t across nodes, so event_id is stable but not unique to a
-        # node, and keying on it would collapse every recycled record onto one node.
-        self.assertEqual(ce["graph_node_id"].tolist(), [n1, n0])
-        self.assertEqual(ce["annotation"].tolist(), [None, None])
-
-        # No recorder -> no-op (bridge disabled).
-        plain = {"cuda_event": {"event_id": np.array([1], dtype=np.int64)}}
-        _attach_event_node_ids(plain, None)
-        self.assertNotIn("graph_node_id", plain["cuda_event"])
 
     def test_window_graph_deps_collapses_event_nodes(self):
         # A dependency arrow must span a kernel -> event_record -> wait_event -> kernel chain
@@ -1561,7 +1446,7 @@ class TestCuspyRecordsCUDA(TestCase):
             columns, 1, {}, [], event_id, (wait_off, wait_ids)
         )
         self.assertIsNotNone(result)
-        specs, _gfx, stage_cols, _extra, _launch, _tables, _panel, meta = result
+        specs, _gfx, stage_cols, _extra, _launch, _tables, _panel, meta, *_ = result
         name_by_iid = {iid: name for iid, name, _cat in specs}
         self.assertEqual(name_by_iid[5], "EventRecord")
         self.assertEqual(name_by_iid[6], "HostNode")
@@ -1963,8 +1848,7 @@ class TestCuspyRecordsCUDA(TestCase):
             render_op_lane = {}  # correlation (render event_id) -> (device, lane_id)
             for i in range(len(ts)):
                 niid = int(name_iid[i])
-                # kernels/annotations carry a name_iid into the global table; memcpy/memset
-                # fall back to the stage spec name ("Memcpy"/"Memset").
+                # Named events use the global table; memsets fall back to the stage name.
                 name = name_table[niid - 1] if niid else name_by_iid[int(stage[i])]
                 label = name_by_iid[int(stream_iid[i])]
                 lane_id = int(label[1 : label.index("]")])
@@ -2643,6 +2527,249 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertEqual(submission_id_sets[0], {node_a_event_id})
 
 
+@unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+@instantiate_parametrized_tests
+class TestCuspyHes(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        from torch.profiler._cuspy import core
+
+        core._reset_for_test()
+        self.cupti = MagicMock()
+        self.cupti.get_version.return_value = 130500
+        self.cupti.subscribe.return_value = 1234
+        self.native = MagicMock()
+        self.native.buffer_request_callback_address.return_value = 1
+        self.native.buffer_complete_callback_address.return_value = 2
+        self.native.approximate_time_callback_address.return_value = 3
+        self.cupti.arm_approx_timestamp_callback.return_value = True
+        self.driver = MagicMock()
+        self.driver.CUresult.CUDA_SUCCESS = 0
+        self.driver.cuInit.return_value = (0,)
+        for p in (
+            patch.object(core.cupti_python, "pylibcupti", return_value=self.cupti),
+            patch.object(core, "_cuspy_native", self.native),
+            patch.object(core, "_has_active_cuda_context", return_value=False),
+            patch.object(torch.cuda, "is_initialized", return_value=False),
+            patch.object(torch.version, "cuda", "13.5"),
+            patch.dict(sys.modules, {"cuda.bindings": MagicMock(driver=self.driver)}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.cuspy = core.Cuspy()
+        for p in (
+            patch.object(self.cuspy._clock, "calibrate"),
+            patch.object(self.cuspy, "flush"),
+            patch.object(self.cuspy, "_drain_and_dispatch"),
+            patch.object(self.cuspy, "_drain_and_dispatch_loop"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(core._reset_for_test)
+        self.addCleanup(self.cuspy.stop)
+
+    def test_hes_configuration_and_repeated_windows(self):
+        from torch.profiler._cuspy import core
+
+        order = MagicMock()
+        for method, name in (
+            (self.cupti.subscribe, "subscribe"),
+            (self.cupti.activity_enable_hes, "hes"),
+            (self.driver.cuInit, "init"),
+        ):
+            order.attach_mock(method, name)
+        core.enable_hes_early()
+        self.assertEqual([c[0] for c in order.mock_calls], ["subscribe", "hes", "init"])
+        self.assertTrue(self.cupti.subscribe.call_args.kwargs["allow_multiple"])
+        self.cupti.arm_user_defined_records.assert_not_called()
+        self.native.configure_buffers.assert_not_called()
+        core.configure(buffer_size=8192, background_flush_period_s=0.5)
+        core.configure(background_drain_period_s=0.25)
+        for _ in range(2):
+            observer = self.cuspy.register([], lambda _columns: None)
+            self.assertEqual(self.native.configure_buffers.call_args.args, (8192,))
+            self.assertEqual(
+                self.native.configure_decoder.call_args.args[4:6], (True, 500_000_000)
+            )
+            self.assertEqual(self.cuspy.background_drain_period_s, 0.25)
+            core.configure(buffer_size=8192)
+            with self.assertRaisesRegex(RuntimeError, "configuration cannot change"):
+                core.configure(buffer_size=4096)
+            self.cuspy.unregister(observer)
+            self.assertEqual(self.cuspy._subscriber, 1234)
+        self.cupti.subscribe.assert_called_once()
+        self.cupti.unsubscribe.assert_not_called()
+        core.release_hes()
+        self.cupti.unsubscribe.assert_called_once_with(1234)
+        self.assertFalse(core.has_live_subscription())
+        self.cupti.finalize.assert_not_called()
+
+    @parametrize("failure", ["subscribe", "udr"])
+    def test_failed_registration_allows_configuration_and_retry(self, failure):
+        from torch.profiler._cuspy import core, cupti_python
+
+        if failure == "subscribe":
+            core.configure(use_approx_timestamps=True)
+            self.cupti.subscribe.side_effect = [
+                cupti_python.CuptiError("subscribe failed"),
+                1234,
+            ]
+        else:
+            core.enable_hes_early()
+            wrapper = object.__new__(cupti_python._PyLibCupti)
+            wrapper._lib = MagicMock()
+            wrapper._lib.cuptiActivitySetAttribute_v2.return_value = 0
+            wrapper._lib.cuptiActivityRegisterCallbacks_v2.side_effect = [1, 0]
+            self.cupti.arm_user_defined_records.side_effect = (
+                wrapper.arm_user_defined_records
+            )
+        with self.assertRaises((RuntimeError, cupti_python.CuptiError)):
+            self.cuspy.register([], lambda _columns: None)
+        self.assertFalse(self.cuspy._config_frozen)
+        self.assertEqual(self.cuspy._observers, [])
+        core.configure(buffer_size=8192, use_approx_timestamps=False)
+        observer = self.cuspy.register([], lambda _columns: None)
+        self.assertEqual(self.cuspy.buffer_size, 8192)
+        self.assertTrue(self.cuspy._started)
+        self.cuspy.unregister(observer)
+        core.release_hes()
+        self.assertFalse(core.has_live_subscription())
+
+    @parametrize("before_hes", [False, True])
+    def test_approx_requires_exclusive_subscription(self, before_hes):
+        from torch.profiler._cuspy import core
+
+        if before_hes:
+            core.configure(use_approx_timestamps=True)
+            core.enable_hes_early()
+            self.assertFalse(self.cupti.subscribe.call_args.kwargs["allow_multiple"])
+        else:
+            core.enable_hes_early()
+            original = core.get_config()
+            with self.assertRaisesRegex(
+                RuntimeError, "requires exclusive CUPTI ownership"
+            ):
+                core.configure(buffer_size=8192, use_approx_timestamps=True)
+            self.assertEqual(core.get_config(), original)
+            self.cupti.unsubscribe.assert_not_called()
+        core.configure(buffer_size=8192)
+        self.assertEqual(self.cuspy.buffer_size, 8192)
+        core.release_hes()
+
+    @parametrize("failure", ["hes", "driver"])
+    def test_failed_early_hes_releases_subscription(self, failure):
+        from torch.profiler._cuspy import core
+
+        operation = (
+            self.cupti.activity_enable_hes if failure == "hes" else self.driver.cuInit
+        )
+        operation.side_effect = RuntimeError("initialization failed")
+        with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+            core.enable_hes_early()
+        self.cupti.unsubscribe.assert_called_once_with(1234)
+        self.assertFalse(core.is_hes_enabled())
+        core.configure(buffer_size=8192)
+        self.assertEqual(self.cuspy.buffer_size, 8192)
+
+    @parametrize("consumer", ["observer", "callback"])
+    def test_release_requires_closed_consumers(self, consumer):
+        from torch.profiler._cuspy import core
+
+        core.enable_hes_early()
+        if consumer == "observer":
+            observer = self.cuspy.register([], lambda _columns: None)
+
+            def close() -> None:
+                self.cuspy.unregister(observer)
+        else:
+            handler = self.cuspy.register_callback_handler(0, 0, lambda *args: None)
+
+            def close() -> None:
+                self.cuspy.unregister_callback_handler(handler)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "closing all Cuspy activity observers"
+        ):
+            core.release_hes()
+        self.cupti.unsubscribe.assert_not_called()
+        close()
+        core.release_hes()
+        core.release_hes()
+        self.cupti.unsubscribe.assert_called_once_with(1234)
+        self.assertFalse(core.has_live_subscription())
+
+    def test_release_retries_failed_unsubscribe(self):
+        from torch.profiler._cuspy import core, cupti_python
+
+        core.enable_hes_early()
+        self.cupti.unsubscribe.side_effect = [
+            cupti_python.CuptiError("unsubscribe failed"),
+            None,
+        ]
+        with self.assertRaisesRegex(cupti_python.CuptiError, "unsubscribe failed"):
+            core.release_hes()
+        self.assertTrue(core.is_hes_enabled())
+        core.release_hes()
+        self.assertEqual(self.cupti.unsubscribe.call_count, 2)
+        self.assertFalse(core.has_live_subscription())
+
+    def test_failed_clock_change_leaves_configuration_unchanged(self):
+        from torch.profiler._cuspy import core, cupti_python
+
+        core.configure(use_approx_timestamps=True)
+        core.enable_hes_early()
+        before = core.get_config()
+        self.cupti.disarm_approx_timestamp_callback.return_value = False
+        with self.assertRaises(cupti_python.CuptiError):
+            core.configure(buffer_size=8192, use_approx_timestamps=False)
+        self.assertEqual(core.get_config(), before)
+
+    def test_configuration_waits_for_activity_setup(self):
+        from torch.profiler._cuspy import core
+
+        entered, resume, configured = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        errors = []
+
+        def arm(*args):
+            entered.set()
+            with self.assertRaisesRegex(RuntimeError, "configuration cannot change"):
+                core.configure(buffer_size=8192)
+            if not resume.wait(5):
+                raise RuntimeError("setup did not resume")
+
+        def configure():
+            try:
+                core.configure(buffer_size=8192)
+            except RuntimeError as error:
+                errors.append(error)
+            finally:
+                configured.set()
+
+        self.cupti.arm_user_defined_records.side_effect = arm
+        setup = threading.Thread(target=self.cuspy.register_callbacks)
+        writer = threading.Thread(target=configure)
+        setup.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            writer.start()
+            self.assertFalse(configured.wait(0.1))
+        finally:
+            resume.set()
+            setup.join(5)
+            if writer.ident is not None:
+                writer.join(5)
+        self.assertFalse(setup.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("configuration cannot change", str(errors[0]))
+        self.assertNotEqual(self.cuspy.buffer_size, 8192)
+
+
 @unittest.skipIf(not TEST_CUDA, "CUDA required")
 class TestCuspyCUDA(TestCase):
     """Collection through Cuspy directly (not via torch.profiler.profile)."""
@@ -2685,143 +2812,115 @@ class TestCuspyCUDA(TestCase):
         not TEST_CUDA_GRAPH_TOOLS_ID,
         "requires cudaGraphNodeGetToolsId (cuda-bindings >= 13.1 and CUDA driver >= 13.1)",
     )
-    def test_event_node_recorder_arm_before_capture(self):
-        # End-to-end usage, and the ordering contract it depends on: the recorder learns a
-        # graph's ordered event-record nodes from a graph-INSTANTIATE hook, so it has to be
-        # armed before the graph is captured. Arming afterwards is too late -- that graph's
-        # instantiate already fired, it is never recorded, and every CUDA_EVENT record from
-        # its launches then resolves to None (resolve_window refuses to guess).
-        def capture_graph_with_event_node():
-            x = torch.randn(8, 8, device="cuda")
-            # external=True is what makes capture emit an event-record NODE. A default
-            # (internal) event is folded into a plain cross-stream dependency edge and
-            # produces no node at all, so the bridge would have nothing to resolve. This
-            # is the same external form NCCL uses under NCCL_GRAPH_MIXING_SUPPORT=1.
-            ev = torch.cuda.Event(external=True)
-            # Warm up off the default stream before capture (allocator + kernels).
-            s = torch.cuda.Stream()
-            s.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    (x @ x).relu()
-            torch.cuda.current_stream().wait_stream(s)
+    @_isolated
+    def test_cuda_event_native_graph_fields(self):
+        from collections import Counter
 
-            # keep_graph=True keeps the template alive so get_graph_data() can read it
-            # after capture; it also defers instantiate(), which is what fires the hook.
-            g = torch.cuda.CUDAGraph(keep_graph=True)
-            with torch.cuda.graph(g):
-                y = x @ x
-                ev.record()
-                y.relu()
-            g.instantiate()
-            return g
+        import numpy as np
 
-        r = _fresh_event_node_recorder(self)
+        from cuda.bindings import runtime
+        from cupti.cupti import ActivityKind
 
-        # Captured while unarmed: the hook never ran, so this graph is absent.
-        before = capture_graph_with_event_node()
-        before_exec_id = before.get_graph_data()["exec_graph_id"]
-        self.assertNotIn(before_exec_id, r.graph_event_nodes)
+        from torch.cuda._utils import _check_cuda_bindings
+        from torch.profiler._cuspy.core import Cuspy
+        from torch.profiler._cuspy.records import CudaEvent
 
-        r.arm()
-        self.assertIsNotNone(r._handle)
-        r.arm()  # idempotent: a second arm must not stack a duplicate hook
-
-        after = capture_graph_with_event_node()
-        data = after.get_graph_data()
-        # Assert rather than skip: if capture stops emitting event-record nodes this test
-        # must fail loudly, not quietly pass while covering nothing.
-        self.assertTrue(
-            any(n["node_type"] == "event_record" for n in data["nodes"]),
-            "external event did not produce an event_record node",
-        )
-
-        exec_id = data["exec_graph_id"]
-        self.assertIn(exec_id, r.graph_event_nodes)
-        ordered = r.graph_event_nodes[exec_id]
-        # Totally ordered -> a list of tools_ids; each carries the exec graph id up top.
-        self.assertIsNotNone(ordered)
-        self.assertTrue(ordered)
-        for tools_id in ordered:
-            self.assertEqual(tools_id >> 32, exec_id)
-
-        # The earlier graph is still absent -- arming does not retroactively record it.
-        self.assertNotIn(before_exec_id, r.graph_event_nodes)
-
-    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH_TOOLS_ID,
-        "requires cudaGraphNodeGetToolsId (cuda-bindings >= 13.1 and CUDA driver >= 13.1)",
-    )
-    def test_event_nodes_on_concurrent_branches_use_node_id_order(self):
-        # The serial-chain case above is the one where every candidate ordering agrees. This
-        # is the case that separates them: two event nodes on CONCURRENT branches of differing
-        # depth. The recorder must report them in node-id (creation) order, which is what
-        # cuda_event_sync_id follows -- ordering by dependency depth inverts them here, and
-        # does so silently because the two depths are distinct.
-        x = torch.randn(8, 8, device="cuda")
-        s_deep, s_shallow = torch.cuda.Stream(), torch.cuda.Stream()
-        warm = torch.cuda.Stream()
-        warm.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(warm):
+        driver_version = _check_cuda_bindings(runtime.cudaDriverGetVersion())
+        x = torch.ones(8, 8, device="cuda")
+        deep, shallow = torch.cuda.Stream(), torch.cuda.Stream()
+        reused, other = torch.cuda.Event(external=True), torch.cuda.Event(external=True)
+        deep.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(deep):
             for _ in range(3):
-                (x @ x).relu()
-        torch.cuda.current_stream().wait_stream(warm)
+                (x * 2).relu()
+        torch.cuda.current_stream().wait_stream(deep)
 
-        ev_deep = torch.cuda.Event(external=True)
-        ev_shallow = torch.cuda.Event(external=True)
-        r = _fresh_event_node_recorder(self)
-        r.arm()
-
+        # Capture and instantiate before creating the CUPTI subscriber; no hooks are needed.
         g = torch.cuda.CUDAGraph(keep_graph=True)
         with torch.cuda.graph(g):
-            y = x @ x
-            s_deep.wait_stream(torch.cuda.current_stream())
-            s_shallow.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s_deep):  # longer branch, event created FIRST
+            y = x + 1
+            deep.wait_stream(torch.cuda.current_stream())
+            shallow.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(deep):
                 a = (y * 2).relu()
-                a = (a @ a).relu()
-                ev_deep.record()
-            with torch.cuda.stream(s_shallow):  # shorter branch, event created SECOND
-                b = y + 1
-                ev_shallow.record()
-            torch.cuda.current_stream().wait_stream(s_deep)
-            torch.cuda.current_stream().wait_stream(s_shallow)
-            (a + b).sum()
+                reused.record()
+                a = a + 1
+                reused.record()
+            with torch.cuda.stream(shallow):
+                b = y + 2
+                other.record()
+            torch.cuda.current_stream().wait_stream(deep)
+            torch.cuda.current_stream().wait_stream(shallow)
+            a + b
         g.instantiate()
-
         data = g.get_graph_data()
-        nodes = data["nodes"]
-        ev_nodes = [n for n in nodes if n["node_type"] == "event_record"]
-        self.assertEqual(len(ev_nodes), 2, "expected one event node per branch")
+        event_nodes = [n for n in data["nodes"] if n["node_type"] == "event_record"]
+        self.assertEqual(len(event_nodes), 3)
+        self.assertEqual(
+            sorted(Counter(n["event_ptr"] for n in event_nodes).values()), [1, 2]
+        )
 
-        # get_graph_data() returns nodes in increasing node id -- the invariant the recorder
-        # relies on to skip sorting entirely.
-        ids = [n["tools_id"] for n in nodes]
-        self.assertEqual(ids, sorted(ids))
+        raw = g.raw_cuda_graph()
+        _, count = _check_cuda_bindings(runtime.cudaGraphGetNodes(raw, numNodes=0))
+        nodes, count = _check_cuda_bindings(
+            runtime.cudaGraphGetNodes(raw, numNodes=count)
+        )
+        source_ids = {}
+        for node in nodes[:count]:
+            source_id = _check_cuda_bindings(runtime.cudaGraphNodeGetToolsId(node))
+            source_ids[source_id & 0xFFFFFFFF] = source_id
+        graph_fields = (
+            CudaEvent.GRAPH_NODE_ID,
+            CudaEvent.GRAPH_ID,
+            CudaEvent.SOURCE_GRAPH_ID,
+            CudaEvent.SOURCE_GRAPH_NODE_ID,
+        )
+        expected = []
+        for node in event_nodes:
+            exec_node_id = node["tools_id"]
+            source_node_id = source_ids[node["node_id"]]
+            expected.append(
+                (
+                    exec_node_id,
+                    data["exec_graph_id"],
+                    source_node_id >> 32,
+                    source_node_id,
+                )
+            )
 
-        recorded = r.graph_event_nodes[data["exec_graph_id"]]
-        self.assertEqual(recorded, [n["tools_id"] for n in ev_nodes])
-        self.assertEqual(recorded, sorted(recorded))
+        kind = ActivityKind.CUDA_EVENT
+        fields = {*graph_fields, CudaEvent.EVENT_ID, CudaEvent.DEVICE_TIMESTAMP}
+        batches = []
 
-        # And the branches really are at different dependency depths, so a depth sort would
-        # have produced a different (wrong) order here rather than coincidentally agreeing.
-        by_index = {n["tools_id"]: i for i, n in enumerate(nodes)}
-        depth: dict[int, int] = {}
+        def collect(cols):
+            self.assertEqual(set(cols), {kind})
+            batches.append(cols[kind])
 
-        def node_depth(i):
-            if i in depth:
-                return depth[i]
-            deps = nodes[i]["dependencies"]
-            depth[i] = 0 if not deps else 1 + max(node_depth(j) for j in deps)
-            return depth[i]
+        cuspy = Cuspy()
+        self.assertFalse(cuspy._started)
+        self.assertIsNone(cuspy._subscriber)
+        observer = cuspy.register({kind: fields}, collect)
+        self.addCleanup(cuspy.unregister, observer)
+        replays = 3
+        for _ in range(replays):
+            g.replay()
+        torch.cuda.synchronize()
+        # g, reused, and other must remain alive until CUPTI has flushed their records.
+        cuspy.flush(sync=True)
 
-        d = [node_depth(by_index[t]) for t in recorded]
-        self.assertNotEqual(d[0], d[1], "branches should differ in depth")
-        if d[0] > d[1]:
-            self.assertNotEqual(
-                recorded, [t for _, t in sorted(zip(d, recorded))]
-            )  # depth order != node-id order
+        self.assertTrue(batches, "CUDA_EVENT collection returned no records")
+        columns = {
+            field: np.concatenate([batch[field.id] for batch in batches])
+            for field in fields
+        }
+        self.assertEqual(len(columns[CudaEvent.EVENT_ID]), replays * len(event_nodes))
+        actual = list(zip(*(columns[field].tolist() for field in graph_fields)))
+        if driver_version >= 13050:
+            self.assertCountEqual(actual, expected * replays)
+            self.assertTrue((columns[CudaEvent.DEVICE_TIMESTAMP] > 0).all())
+        else:
+            # CUPTI remains 13.5; an older driver/compat leaves all four graph fields zero.
+            self.assertEqual(actual, [(0, 0, 0, 0)] * (replays * len(event_nodes)))
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_v2_columnar_collection(self):
@@ -3667,7 +3766,7 @@ class TestCuspyProfilerCUDA(TestCase):
         cuspy_core._reset_for_test()
         self.addCleanup(cuspy_core._reset_for_test)
 
-    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipUnless(
         SM100OrLater, "hardware event sampling requires GB200+ (sm_100)"
     )
@@ -3680,10 +3779,38 @@ class TestCuspyProfilerCUDA(TestCase):
                 "-c",
                 """
 import torch
+from cupti.cupti import ActivityKind
 from torch.profiler._cuspy import core as cuspy_core
+from torch.profiler._cuspy.records import Kernel
 
 cuspy_core.enable_hes_early()
-assert cuspy_core.is_hes_enabled()
+if not cuspy_core.is_hes_enabled():
+    raise AssertionError("HES was not enabled")
+cuspy_core.configure(buffer_size=2 * 1024 * 1024)
+collector = cuspy_core.Cuspy()
+if collector.buffer_size != 2 * 1024 * 1024:
+    raise AssertionError("buffer configuration after early HES was ignored")
+subscriber = collector._subscriber
+if subscriber is None:
+    raise AssertionError("early HES did not retain its subscriber")
+cuspy_core.enable_hes_early()
+for _ in range(2):
+    seen = []
+    kind = ActivityKind.CONCURRENT_KERNEL
+    observer = collector.register(
+        {kind: {Kernel.END}},
+        lambda cols: seen.append(cols[kind]) if kind in cols else None,
+    )
+    torch.randn(256, 256, device="cuda").sum().item()
+    collector.flush(sync=True)
+    collector.unregister(observer)
+    if not any(len(fields[Kernel.END.id]) for fields in seen):
+        raise AssertionError("HES + UDR produced no kernel records")
+    if collector._subscriber != subscriber:
+        raise AssertionError("HES subscriber changed between collection sessions")
+cuspy_core.release_hes()
+if cuspy_core.has_live_subscription():
+    raise AssertionError("release_hes retained the HES subscriber")
 """,
             ],
             text=True,
@@ -4296,9 +4423,12 @@ cuspy_core.enable_hes_early()
                 try:
                     cuspy_core.enable_hes_early()
                 except CuptiError as e:
-                    # HES is unsupported on this platform (cuptiActivityEnableHWTrace
-                    # -> CUPTI_ERROR_NOT_SUPPORTED): skip the HES leg of the parity check.
-                    if "CUPTI_ERROR_NOT_SUPPORTED" not in str(e):
+                    # Skip only an explicit unsupported-platform result from the
+                    # subscriber-scoped ENABLE_HES attribute; preserve other errors.
+                    if (
+                        "cuptiActivitySetAttribute_v2(ENABLE_HES) failed with "
+                        "CUPTI_ERROR_NOT_SUPPORTED"
+                    ) not in str(e):
                         raise
                     print("SKIP_HES"); raise SystemExit(0)
                 if not cuspy_core.is_hes_enabled():
@@ -4557,6 +4687,853 @@ cuspy_core.enable_hes_early()
             p.returncode, 0, f"subprocess failed:\nstdout={p.stdout}\nstderr={p.stderr}"
         )
         self.assertIn("OK", p.stdout)
+
+
+@instantiate_parametrized_tests
+class TestCuspyPftrace(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "annotation",
+        [
+            None,
+            {
+                "record_function": "copy_region",
+                "memory bandwidth (GB/s)": "annotation",
+            },
+        ],
+    )
+    @parametrize(
+        "suffix, include_copy_kinds",
+        [("json", True), ("pftrace.gz", True), ("pftrace.gz", False)],
+    )
+    @parametrize(
+        "copy_bytes, durations_ns, expected",
+        [
+            ([4096, 1024], [2000, 2000], [2.048, 0.512]),
+            ([1, 1], [3, 10**12], [1 / 3, 1e-12]),
+            ([0], [1000], [0.0]),
+            ([4096], [0], [None]),
+            ([1024, 4096, 4096], [2000, 0, -1000], [0.512, None, None]),
+        ],
+    )
+    def test_pftrace_memcpy_bandwidth(
+        self, annotation, suffix, include_copy_kinds, copy_bytes, durations_ns, expected
+    ):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        n = len(copy_bytes)
+        starts = np.arange(n, dtype=np.int64) * 10000 + 1000
+        columns = {
+            key: np.full(n, value, dtype=np.int64)
+            for key, value in {
+                "device_id": 0,
+                "context_id": 1,
+                "stream_id": 7,
+                "correlation_id": 50,
+                "graph_id": 0,
+                "graph_node_id": 0,
+                "copy_kind": 1,
+                "src_kind": 2,
+                "dst_kind": 3,
+                "flags": 0,
+                "channel": 0,
+                "channel_type": 0,
+            }.items()
+        }
+        columns.update(
+            {
+                "start_ns": starts,
+                "end_ns": starts + np.array(durations_ns, dtype=np.int64),
+                "bytes": np.array(copy_bytes, dtype=np.int64),
+                "annotation": np.array([annotation] * n, dtype=object),
+            }
+        )
+        if not include_copy_kinds:
+            for key in ("copy_kind", "src_kind", "dst_kind"):
+                columns.pop(key)
+        window = {"columns": {"gpu_memcpy": columns}, "user_annotations": {}}
+        key = "memory bandwidth (GB/s)"
+        with tempfile.TemporaryDirectory() as directory:
+            cpu_path = os.path.join(directory, "cpu.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            output_path = os.path.join(directory, "out." + suffix)
+            merge_trace_window_into_chrome_trace(cpu_path, output_path, window)
+            if suffix == "json":
+                with open(output_path) as f:
+                    events = json.load(f)["traceEvents"]
+                extras = [e["args"] for e in events if e.get("cat") == "gpu_memcpy"]
+            else:
+                extras = list(
+                    _pftrace_render_stage_extra(_pftrace_packets(output_path)).values()
+                )
+
+        self.assertEqual(len(extras), n)
+        for args, num_bytes, bandwidth in zip(extras, copy_bytes, expected):
+            self.assertEqual(int(args["bytes"]), num_bytes)
+            if bandwidth is None:
+                self.assertNotIn(key, args)
+            else:
+                self.assertEqual(float(args[key]), bandwidth)
+                if suffix == "json":
+                    self.assertIsInstance(args[key], float)
+            if annotation is not None:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @staticmethod
+    def _copy_render_columns():
+        import numpy as np
+
+        def columns(starts, stream):
+            ts = np.array(starts, dtype=np.int64)
+            return {
+                "start_ns": ts,
+                "end_ns": ts + 100,
+                "device_id": np.zeros(len(ts), dtype=np.int64),
+                "stream_id": np.full(len(ts), stream, dtype=np.int64),
+            }
+
+        kernel = columns([100, 300], 7)
+        kernel["name"] = np.array(["kernel_a", "kernel_a"], dtype=object)
+        copies = columns([500, 700, 900, 1100], 8)
+        copies.update(
+            {
+                "bytes": np.full(4, 4096, dtype=np.int64),
+                "copy_kind": np.array([1, 1, 8, 8], dtype=np.int64),
+                "src_kind": np.array([2, 2, 3, 3], dtype=np.int64),
+                "dst_kind": np.full(4, 3, dtype=np.int64),
+            }
+        )
+        return {
+            "kernel": kernel,
+            "gpu_memcpy": copies,
+            "gpu_memset": columns([1300], 9),
+        }
+
+    @staticmethod
+    def _copy_render_payload(columns):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _build_render_stages
+
+        n = sum(len(c["start_ns"]) for c in columns.values())
+        names = []
+        render = _build_render_stages(
+            columns,
+            1,
+            {},
+            names,
+            np.arange(1, n + 1, dtype=np.uint64),
+            (np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.uint64)),
+        )
+        return names, render
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("bytes_mode", ["present", "missing", "none"])
+    @parametrize("annotated", [False, True])
+    def test_pftrace_copy_bandwidth_native(self, bytes_mode, annotated):
+        import numpy as np
+
+        from torch._C._profiler import _cuspy as native
+        from torch.profiler._cuspy import trace
+
+        columns = self._copy_render_columns()
+        copies = columns["gpu_memcpy"]
+        copies["bytes"] = np.array([1, 1, 0, 4096], dtype=np.int64)
+        copies["end_ns"] = copies["start_ns"] + np.array(
+            [3, 10**12, 100, 0], dtype=np.int64
+        )
+        include_bytes = bytes_mode == "present"
+        if bytes_mode == "missing":
+            copies.pop("bytes")
+        elif bytes_mode == "none":
+            copies["bytes"] = None
+        if annotated:
+            copies["annotation"] = np.array(
+                [{"record_function": "copy_region"}] * 4, dtype=object
+            )
+        with patch.object(
+            trace,
+            "_memory_bandwidth_args",
+            side_effect=AssertionError("Python bandwidth"),
+        ):
+            names, render = self._copy_render_payload(columns)
+        self.assertEqual(render[9], (2, 4) if include_bytes else None)
+        if not annotated:
+            self.assertEqual(render[7][1], b"")
+        raw = gzip.decompress(native.encode_pftrace(0, [], names, [], [], render))
+        packets = [v for fn, _wt, v in _pb_fields(raw) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(set(extras), set(range(1, 8)))
+        expected = {3: 1 / 3, 4: 1e-12, 5: 0.0} if include_bytes else {}
+        for event_id, args in extras.items():
+            key = "memory bandwidth (GB/s)"
+            if event_id in expected:
+                self.assertEqual(float(args[key]), expected[event_id])
+            else:
+                self.assertNotIn(key, args)
+        if include_bytes:
+            self.assertEqual(extras[5]["bytes"], "0")
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "rows, message",
+        [
+            ((0,), "2-tuple"),
+            ((0, 1, 2), "2-tuple"),
+            ((-1, 1), "nonnegative"),
+            ((0, -1), "nonnegative"),
+            ((8, 0), "exceeds"),
+            ((6, 2), "exceeds"),
+        ],
+    )
+    def test_pftrace_copy_bandwidth_invalid_range(self, rows, message):
+        from torch._C._profiler import _cuspy as native
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        render = (*render[:9], rows)
+        with self.assertRaisesRegex(ValueError, message):
+            native.encode_pftrace(0, [], names, [], [], render)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize("include_copies", [False, True])
+    def test_render_copy_metadata_fast_path(self, include_copies):
+        from torch.profiler._cuspy import trace
+
+        columns = self._copy_render_columns()
+        if not include_copies:
+            columns = {"kernel": columns["kernel"]}
+        with patch.object(trace, "_memcpy_name", wraps=trace._memcpy_name) as naming:
+            names, render = self._copy_render_payload(columns)
+        self.assertEqual(naming.call_count, 2 if include_copies else 0)
+        self.assertEqual(render[7][1], b"")
+        self.assertEqual(render[7][0].tolist(), [0] * (len(render[2][0]) + 1))
+        expected = ["kernel_a", "kernel_a"]
+        if include_copies:
+            expected += [
+                "Memcpy HtoD (Pinned -> Device)",
+                "Memcpy HtoD (Pinned -> Device)",
+                "Memcpy DtoD (Device -> Device)",
+                "Memcpy DtoD (Device -> Device)",
+                None,
+            ]
+        self.assertEqual(
+            [names[i - 1] if i else None for i in render[2][7].tolist()], expected
+        )
+        self.assertEqual(len(render[8]), 3 if include_copies else 0)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize("shape", [(1,), (4, 1)])
+    def test_render_copy_metadata_invalid_shape(self, shape):
+        import numpy as np
+
+        columns = self._copy_render_columns()
+        columns["gpu_memcpy"]["src_kind"] = np.zeros(shape, dtype=np.int64)
+        with self.assertRaisesRegex(ValueError, "one value per event"):
+            self._copy_render_payload(columns)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize(
+        "kind_rows, expected_ids, added_names",
+        [
+            ([], [], []),
+            (
+                [(8, 3, 3), (1, 2, 3), (8, 3, 3), (2, 3, 2)],
+                [3, 2, 3, 4],
+                ["Memcpy DtoD (Device -> Device)", "Memcpy DtoH (Device -> Pinned)"],
+            ),
+            (
+                [(255, 255, 255), (0, 99, 99)],
+                [3, 3],
+                ["Memcpy <unknown> (Unrecognized -> Unrecognized)"],
+            ),
+            (
+                [(999, 999, 999), (-1, -1, -1)],
+                [3, 3],
+                ["Memcpy <unknown> (Unrecognized -> Unrecognized)"],
+            ),
+        ],
+    )
+    def test_memcpy_names_preserve_first_seen_ids(
+        self, kind_rows, expected_ids, added_names
+    ):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _intern_memcpy_names
+
+        columns = [
+            np.array([row[i] for row in kind_rows], dtype=np.int64) for i in range(3)
+        ]
+        names = ["existing", "Memcpy HtoD (Pinned -> Device)"]
+        expected_names = names + added_names
+        name_to_iid = {name: i for i, name in enumerate(names)}
+        ids = _intern_memcpy_names(columns, name_to_iid, names)
+        self.assertEqual(ids.tolist(), expected_ids)
+        self.assertEqual(ids.dtype, np.dtype(np.uint64))
+        self.assertEqual(names, expected_names)
+        self.assertEqual(
+            name_to_iid, {name: i for i, name in enumerate(expected_names)}
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("annotated", [False, True])
+    @parametrize("missing_src", [False, True])
+    def test_pftrace_copy_metadata_mixed_stages(self, annotated, missing_src):
+        import numpy as np
+
+        columns = self._copy_render_columns()
+        copies = columns["gpu_memcpy"]
+        if missing_src:
+            del copies["src_kind"]
+        if annotated:
+            copies["annotation"] = np.array(
+                [{"record_function": "copy_region", "copy kind": "annotation"}] * 4,
+                dtype=object,
+            )
+        names, render = self._copy_render_payload(columns)
+        encoded = gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+        )
+        packets = [v for fn, _wt, v in _pb_fields(encoded) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(len(extras), 7)
+        for event_id in (1, 2, 7):
+            for key in ("copy kind", "src kind", "dst kind"):
+                self.assertNotIn(key, extras[event_id])
+        for event_id, direction, source in (
+            (3, "HtoD", "pinned"),
+            (4, "HtoD", "pinned"),
+            (5, "DtoD", "device"),
+            (6, "DtoD", "device"),
+        ):
+            args = extras[event_id]
+            self.assertEqual(args["copy kind"], direction)
+            self.assertEqual(args["dst kind"], "device")
+            self.assertEqual(args["bytes"], "4096")
+            if missing_src:
+                self.assertNotIn("src kind", args)
+            else:
+                self.assertEqual(args["src kind"], source)
+            if annotated:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "entry, message",
+        [
+            (("copy kind", 0, None), "4-tuple"),
+            (("copy kind", -1, (1,), {}), "offset must be nonnegative"),
+            (("copy kind", 1, (7,), {}), "values exceed the render-stage rows"),
+            (("copy kind", 0, (2, 2), {}), "values must be one-dimensional"),
+        ],
+    )
+    def test_pftrace_copy_metadata_invalid_column(self, entry, message):
+        import numpy as np
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        if len(entry) == 4:
+            key, offset, shape, mapping = entry
+            spec = (key, offset, np.zeros(shape, np.int64), mapping)
+        else:
+            spec = (entry[0], entry[1], np.zeros(1, np.int64))
+        render = (*render[:8], [spec])
+        with self.assertRaisesRegex(ValueError, message):
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    def test_pftrace_copy_metadata_sparse_enum_names(self):
+        import numpy as np
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        values = np.array([-1, 0, 5, 300, 999], dtype=np.int64)
+        mapping = {-1: "neg", 0: "zero", 5: "", 300: "high"}
+        render = (*render[:8], [("custom kind", 1, values, mapping)])
+        encoded = gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+        )
+        packets = [v for fn, _wt, v in _pb_fields(encoded) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(
+            [extras[eid]["custom kind"] for eid in range(2, 7)],
+            ["neg", "zero", "", "high", "999"],
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "annotation",
+        [None, {"record_function": "copy_region", "copy kind": "annotation"}],
+    )
+    @parametrize(
+        "copy_kind, src_kind, dst_kind, expected, expected_name",
+        [
+            (
+                1,
+                1,
+                3,
+                ("HtoD", "pageable", "device"),
+                "Memcpy HtoD (Pageable -> Device)",
+            ),
+            (1, 2, 3, ("HtoD", "pinned", "device"), "Memcpy HtoD (Pinned -> Device)"),
+            (
+                2,
+                3,
+                1,
+                ("DtoH", "device", "pageable"),
+                "Memcpy DtoH (Device -> Pageable)",
+            ),
+            (2, 3, 2, ("DtoH", "device", "pinned"), "Memcpy DtoH (Device -> Pinned)"),
+            (3, 1, 4, ("HtoA", "pageable", "array"), "Memcpy HtoA (Pageable -> Array)"),
+            (4, 4, 1, ("AtoH", "array", "pageable"), "Memcpy AtoH (Array -> Pageable)"),
+            (5, 4, 4, ("AtoA", "array", "array"), "Memcpy AtoA (Array -> Array)"),
+            (6, 4, 3, ("AtoD", "array", "device"), "Memcpy AtoD (Array -> Device)"),
+            (7, 3, 4, ("DtoA", "device", "array"), "Memcpy DtoA (Device -> Array)"),
+            (8, 3, 3, ("DtoD", "device", "device"), "Memcpy DtoD (Device -> Device)"),
+            (
+                8,
+                5,
+                6,
+                ("DtoD", "managed", "device_static"),
+                "Memcpy DtoD (Managed -> Device Static)",
+            ),
+            (
+                8,
+                6,
+                7,
+                ("DtoD", "device_static", "managed_static"),
+                "Memcpy DtoD (Device Static -> Managed Static)",
+            ),
+            (
+                9,
+                1,
+                2,
+                ("HtoH", "pageable", "pinned"),
+                "Memcpy HtoH (Pageable -> Pinned)",
+            ),
+            (10, 3, 3, ("PtoP", "device", "device"), "Memcpy PtoP (Device -> Device)"),
+            (
+                0,
+                0,
+                0,
+                (0, "unknown", "unknown"),
+                "Memcpy <unknown> (Unknown -> Unknown)",
+            ),
+            (
+                99,
+                98,
+                97,
+                (99, 98, 97),
+                "Memcpy <unknown> (Unrecognized -> Unrecognized)",
+            ),
+        ],
+    )
+    def test_pftrace_memcpy_direction(
+        self, annotation, copy_kind, src_kind, dst_kind, expected, expected_name
+    ):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        def i64(value):
+            return np.array([value, value], dtype=np.int64)
+
+        columns = {
+            "gpu_memcpy": {
+                "start_ns": np.array([1000, 3000], dtype=np.int64),
+                "end_ns": np.array([2000, 4000], dtype=np.int64),
+                "device_id": i64(0),
+                "context_id": i64(1),
+                "stream_id": i64(7),
+                "correlation_id": i64(50),
+                "graph_id": i64(1),
+                "graph_node_id": i64(101),
+                "annotation": np.array([annotation, annotation], dtype=object),
+                "bytes": i64(4096),
+                "copy_kind": np.array([copy_kind, 8], dtype=np.int64),
+                "src_kind": np.array([src_kind, 3], dtype=np.int64),
+                "dst_kind": np.array([dst_kind, 3], dtype=np.int64),
+                "flags": i64(0),
+                "channel": i64(0),
+                "channel_type": i64(0),
+            },
+        }
+        window = {"columns": columns, "user_annotations": {}}
+        keys = ("copy kind", "src kind", "dst kind")
+        expected_copies = [expected, ("DtoD", "device", "device")]
+        expected_names = [expected_name, "Memcpy DtoD (Device -> Device)"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            cpu_path = os.path.join(directory, "cpu.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            json_path = os.path.join(directory, "out.json")
+            merge_trace_window_into_chrome_trace(cpu_path, json_path, window)
+            with open(json_path) as f:
+                chrome_events = json.load(f)["traceEvents"]
+            copy_events = [e for e in chrome_events if e.get("cat") == "gpu_memcpy"]
+            self.assertEqual(len(copy_events), 2)
+            self.assertEqual([e["name"] for e in copy_events], expected_names)
+            self.assertEqual(
+                [tuple(e["args"][key] for key in keys) for e in copy_events],
+                expected_copies,
+            )
+
+            pftrace_path = os.path.join(directory, "out.pftrace.gz")
+            merge_trace_window_into_chrome_trace(cpu_path, pftrace_path, window)
+            packets = _pftrace_packets(pftrace_path)
+            stages = _pftrace_render_stage_extra(packets)
+
+        names = {}
+        render_events = []
+        for packet in packets:
+            for fn, _wt, value in _pb_fields(packet):
+                if fn == 12:  # TracePacket.interned_data
+                    for ifn, _iwt, interned in _pb_fields(value):
+                        if ifn == 2:  # InternedData.event_names
+                            entry = {n: v for n, _w, v in _pb_fields(interned)}
+                            names[entry[1]] = entry[2].decode()
+                elif fn == 53:  # TracePacket.gpu_render_stage_event
+                    render_events.append({n: v for n, _w, v in _pb_fields(value)})
+        self.assertEqual([names[event[20]] for event in render_events], expected_names)
+        for event in render_events:
+            self.assertNotIn(19, event)  # kernel_iid
+            self.assertNotIn(21, event)  # launch
+
+        self.assertEqual(len(stages), 2)
+        self.assertEqual(
+            [tuple(args[key] for key in keys) for args in stages.values()],
+            [tuple(map(str, values)) for values in expected_copies],
+        )
+        for args in stages.values():
+            self.assertEqual(args["bytes"], "4096")
+            if annotation is None:
+                self.assertNotIn("record_function", args)
+            else:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @staticmethod
+    def _encode_csr(column, offsets, values, n=2):
+        import numpy as np
+
+        ts = np.arange(n, dtype=np.int64) + 1000
+        ids = np.ones(n, dtype=np.uint64)
+        group = [ts, ts + 10, ids, ids, [], [], [], [], None, None, None]
+        stages = [
+            ts,
+            ts + 10,
+            np.arange(1, n + 1, dtype=np.int64),
+            ts,
+            ids,
+            ids,
+            ids,
+            None,
+            None,
+        ]
+        render = [[], [], tuple(stages), [], None, None, None, None]
+        csr = (offsets, values)
+        if column == "json_annos":
+            group[7] = [csr]
+        elif column == "gpu_corr":
+            group[9] = csr
+        elif column == "event_wait":
+            stages[8] = csr
+            render[2] = tuple(stages)
+        else:
+            render[7] = csr
+        return gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(
+                0,
+                [(1, 0, True, 1, 1, "proc")],
+                ["op"],
+                [],
+                [tuple(group)],
+                tuple(render),
+            )
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    def test_csr_offsets_overflow(self):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _csr_offsets
+
+        offsets = _csr_offsets([range(2**31 - 1), range(8), range(0)])
+        self.assertEqual(offsets.dtype, np.dtype(np.int64))
+        self.assertEqual(offsets.tolist(), [0, 2**31 - 1, 2**31 + 7, 2**31 + 7])
+
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("column", ["json_annos", "gpu_corr", "event_wait", "render metadata"])
+    @parametrize("dtype", ["int32", "int64"])
+    @parametrize("n", [0, 2])
+    @parametrize("layout", ["contiguous", "unaligned", "strided"])
+    def test_pftrace_csr_valid(self, column, dtype, n, layout):
+        import numpy as np
+
+        if column in ("json_annos", "render metadata"):
+            blobs = [b'{"csr_a":1}', b'{"csr_b":2}'][:n]
+            offsets = np.array(
+                [0] + list(np.cumsum([len(b) for b in blobs])), dtype=dtype
+            )
+            values = b"".join(blobs)
+        else:
+            offsets = np.arange(n + 1, dtype=dtype)
+            values = np.array([123, 456][:n], dtype=np.int64)
+        if layout == "unaligned":
+            aligned = offsets
+            offsets = np.ndarray(
+                aligned.shape,
+                dtype=aligned.dtype,
+                buffer=bytearray(aligned.nbytes + 1),
+                offset=1,
+            )
+            offsets[:] = aligned
+        elif layout == "strided":
+            offsets = np.repeat(offsets, 2)[::2]
+        raw = self._encode_csr(column, offsets, values, n)
+        packets = [v for fn, _wt, v in _pb_fields(raw) if fn == 1]
+        if column == "render metadata":
+            expected = {
+                i + 1: {f"csr_{name}": str(i + 1)}
+                for i, name in enumerate(["a", "b"][:n])
+            }
+            self.assertEqual(_pftrace_render_stage_extra(packets), expected)
+        elif column == "json_annos":
+            events = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 11]
+            annotations = [
+                [
+                    {fn: v for fn, _wt, v in _pb_fields(a)}
+                    for fn, _wt, a in _pb_fields(e)
+                    if fn == 4
+                ]
+                for e in events
+                if any(fn == 4 for fn, _wt, _v in _pb_fields(e))
+            ]
+            self.assertEqual(
+                annotations, [[{10: b"csr_a", 4: 1}], [{10: b"csr_b", 4: 2}]][:n]
+            )
+        elif column == "event_wait":
+            stages = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 53]
+            waits = [[v for fn, _wt, v in _pb_fields(s) if fn == 18] for s in stages]
+            self.assertEqual(waits, [[v] for v in values.tolist()])
+        else:
+            events = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 11]
+            corrs = [v for e in events for fn, _wt, v in _pb_fields(e) if fn == 3000]
+            submitted = [[v for fn, _wt, v in _pb_fields(c) if fn == 1] for c in corrs]
+            self.assertEqual(submitted, [[v] for v in values.tolist()])
+
+    @parametrize("column", ["json_annos", "gpu_corr", "event_wait", "render metadata"])
+    @parametrize(
+        "offsets, error",
+        [
+            ([], r"n \+ 1"),
+            ([0, 1], r"n \+ 1"),
+            ([0, 1, 2, 3], r"n \+ 1"),
+            ([[0, 1, 2]], "one-dimensional"),
+            ([1, 1, 2], "start at zero"),
+            ([-2147483638, -2147483631, -2147483624], "start at zero"),
+            ([0, -1, 2], "non-decreasing"),
+            ([0, 3, 2], "non-decreasing"),
+            ([0, 1, 1], "data length"),
+            ([0, 1, 3], "data length"),
+            ([0, 1, 2**32 + 2], "data length"),
+        ],
+    )
+    def test_pftrace_csr_invalid(self, column, offsets, error):
+        import numpy as np
+
+        values = (
+            b"{}"
+            if column in ("json_annos", "render metadata")
+            else np.ones(2, dtype=np.int64)
+        )
+        with self.assertRaisesRegex(ValueError, f"{column}.*{error}"):
+            self._encode_csr(column, np.array(offsets, dtype=np.int64), values)
+
+    @staticmethod
+    def _kernel_shmem_columns():
+        import numpy as np
+
+        # Kernel 0: static + dynamic (16 + 2048 = 2064)
+        # Kernel 1: static only (16 + 0 = 16)
+        # Kernel 2: zero shared memory (0 + 0 = 0, explicitly emitted on kernel launches)
+        return {
+            "start_ns": np.array([1000, 2000, 3000], dtype=np.int64),
+            "end_ns": np.array([1500, 2500, 3500], dtype=np.int64),
+            "device_id": np.zeros(3, dtype=np.int64),
+            "context_id": np.ones(3, dtype=np.int64),
+            "stream_id": np.full(3, 7, dtype=np.int64),
+            "correlation_id": np.array([1, 2, 3], dtype=np.int64),
+            "name": np.array(["k_both", "k_static", "k_zero"], dtype=object),
+            "grid_x": np.ones(3, dtype=np.int64),
+            "grid_y": np.ones(3, dtype=np.int64),
+            "grid_z": np.ones(3, dtype=np.int64),
+            "block_x": np.full(3, 128, dtype=np.int64),
+            "block_y": np.ones(3, dtype=np.int64),
+            "block_z": np.ones(3, dtype=np.int64),
+            "registers_per_thread": np.full(3, 32, dtype=np.int64),
+            "static_shared_memory": np.array([16, 16, 0], dtype=np.int64),
+            "dynamic_shared_memory": np.array([2048, 0, 0], dtype=np.int64),
+            "priority": np.zeros(3, dtype=np.int64),
+            "queued": np.zeros(3, dtype=np.int64),
+            "channel": np.zeros(3, dtype=np.int64),
+            "channel_type": np.zeros(3, dtype=np.int64),
+            "graph_id": np.zeros(3, dtype=np.int64),
+            "graph_node_id": np.zeros(3, dtype=np.int64),
+            "annotation": np.array([None, None, None], dtype=object),
+        }
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    def test_kernel_shared_memory_missing_columns(self):
+        from torch.profiler._cuspy.trace import _trace_window_entries
+
+        kernels = self._kernel_shmem_columns()
+        _, events = _trace_window_entries({"columns": {"kernel": kernels}}, base_ns=0)
+        js_kernels = [e for e in events if e.get("cat") == "kernel"]
+        self.assertEqual(
+            [e["args"]["shared memory"] for e in js_kernels], [2064, 16, 0]
+        )
+
+        # Missing either or both shared-memory columns omits shared memory in both
+        # Chrome JSON and PFTrace while keeping registers_per_thread (1) and thread_count (3).
+        for drop_keys in (
+            ("static_shared_memory", "dynamic_shared_memory"),
+            ("static_shared_memory",),
+            ("dynamic_shared_memory",),
+        ):
+            with self.subTest(drop_keys=drop_keys):
+                partial = {k: v for k, v in kernels.items() if k not in drop_keys}
+                _names, render = self._copy_render_payload({"kernel": partial})
+                launch_args = render[4][7]
+                self.assertEqual([iid for iid, _vals, _skip in launch_args], [1, 3])
+                _, partial_events = _trace_window_entries(
+                    {"columns": {"kernel": partial}}, base_ns=0
+                )
+                for e in partial_events:
+                    if e.get("cat") == "kernel":
+                        self.assertNotIn("shared memory", e["args"])
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    def test_pftrace_kernel_shared_memory(self):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        kernels = self._kernel_shmem_columns()
+        copies = {
+            "start_ns": np.array([4000], dtype=np.int64),
+            "end_ns": np.array([5000], dtype=np.int64),
+            "device_id": np.zeros(1, dtype=np.int64),
+            "context_id": np.ones(1, dtype=np.int64),
+            "stream_id": np.full(1, 7, dtype=np.int64),
+            "correlation_id": np.array([4], dtype=np.int64),
+            "bytes": np.array([4096], dtype=np.int64),
+            "copy_kind": np.array([1], dtype=np.int64),
+            "src_kind": np.array([2], dtype=np.int64),
+            "dst_kind": np.array([3], dtype=np.int64),
+            "flags": np.zeros(1, dtype=np.int64),
+            "channel": np.zeros(1, dtype=np.int64),
+            "channel_type": np.zeros(1, dtype=np.int64),
+            "graph_id": np.zeros(1, dtype=np.int64),
+            "graph_node_id": np.zeros(1, dtype=np.int64),
+            "annotation": np.array([None], dtype=object),
+        }
+        window = {"columns": {"kernel": kernels, "gpu_memcpy": copies}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu_path = os.path.join(tmp, "cpu.json")
+            pf_path = os.path.join(tmp, "out.pftrace.gz")
+            js_path = os.path.join(tmp, "out.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            merge_trace_window_into_chrome_trace(cpu_path, pf_path, window)
+            merge_trace_window_into_chrome_trace(cpu_path, js_path, window)
+
+            with open(js_path) as f:
+                js_events = [
+                    e
+                    for e in json.load(f)["traceEvents"]
+                    if e.get("ph") == "X" and e.get("cat") == "kernel"
+                ]
+            self.assertEqual(
+                [e["args"]["shared memory"] for e in js_events], [2064, 16, 0]
+            )
+
+            packets = _pftrace_packets(pf_path)
+            arg_names = {}
+            for p in packets:
+                for fn, _wt, interned in _pb_fields(p):
+                    if fn != 12:
+                        continue
+                    for ifn, _iwt, raw in _pb_fields(interned):
+                        if ifn == 1001:
+                            kv = {n: v for n, _, v in _pb_fields(raw)}
+                            arg_names[kv[1]] = kv[2].decode()
+            stage_launch_args = []
+            for p in packets:
+                for fn, _wt, stage in _pb_fields(p):
+                    if fn != 53:
+                        continue
+                    launches = [v for sfn, _, v in _pb_fields(stage) if sfn == 21]
+                    if not launches:
+                        stage_launch_args.append(None)
+                        continue
+                    args = {}
+                    for lfn, _, arg in _pb_fields(launches[0]):
+                        if lfn == 3:
+                            kv = {n: v for n, _, v in _pb_fields(arg)}
+                            args[arg_names[kv[1]]] = kv[4]
+                    stage_launch_args.append(args)
+
+            # 3 kernels carry shared_mem_dynamic (including 0); memcpy has no launch.
+            self.assertEqual(len(stage_launch_args), 4)
+            self.assertEqual(
+                [a["shared_mem_dynamic"] for a in stage_launch_args[:3]], [2064, 16, 0]
+            )
+            self.assertIsNone(stage_launch_args[3])
 
 
 class TestCuspyNative(TestCase):

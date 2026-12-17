@@ -892,8 +892,11 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     # After we have computed a DispatchKey to dispatch on, we query the C++
     # Dispatcher for the kernel to be dispatched on. If the kernel is a Python
     # kernel, then we directly pass the PyObject args to the Python kernel.
-    # if the kernel is a C++ kernel, then we perform a C++ Dispatcher redispatch
-    # (which ends up doing the expensive at::Tensor copies).
+    # If the kernel is a C++ kernel, then we convert the args to IValues and
+    # call it through the C++ Dispatcher (callBoxed, which recomputes the key
+    # set, and ends up doing the expensive at::Tensor copies). A redispatch
+    # (OpOverload.redispatch), and a call whose key set has the Python key, go
+    # through redispatch_boxed instead.
     dispatch: Callable[_P, _T]
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
 
@@ -1062,21 +1065,12 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def _is_pyobj_dispatcher_enabled(self) -> bool:
         return self._pyobj_dispatcher is not None
 
-    def _can_enable_pyobj_dispatch(self) -> bool:
-        # TODO(#187974): Support non-Tensor returns by normalizing Python kernel
-        # returns against the operator schema in the PyObject fast path.
-        return all(
-            isinstance(ret.type, torch.TensorType) for ret in self._schema.returns
-        )
-
     def _enable_pyobj_dispatch(self, enabled: bool = True) -> None:
         if self._is_pyobj_dispatcher_enabled() == enabled:
             return
         if not enabled:
             self._pyobj_dispatcher = None
             self._op = self._cpp_dispatch_handle
-            return
-        if not self._can_enable_pyobj_dispatch():
             return
         dispatch, redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
             self._handle,
@@ -1160,6 +1154,33 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
                 # modes go out of scope (which in of itself takes time to loop through all operators).
                 return handler
 
+        if key == DispatchKey.Fake:
+            from torch._subclasses.fake_tensor import (
+                FakeTensorMode,
+                unset_fake_temporarily,
+            )
+
+            fake_handler = self.python_key_table.get(FakeTensorMode)
+            if fake_handler is not None:
+
+                @torch._disable_dynamo
+                def fake_mode_handler(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+                    with unset_fake_temporarily() as mode:
+                        if mode is not None:
+                            return fake_handler(mode, *args, **kwargs)
+
+                    # FakeTensor.__torch_dispatch__ enters the first input's mode.
+                    for arg in pytree.arg_tree_leaves(*args, **kwargs):
+                        if isinstance(arg, torch.Tensor):
+                            mode = torch._C._maybe_get_fake_mode(arg)
+                            if mode is not None:
+                                with mode:
+                                    return fake_mode_handler(*args, **kwargs)
+                    return self._op_dk(key, *args, **kwargs)
+
+                # Like PreDispatch, the active mode is resolved on each call.
+                return fake_mode_handler
+
         final_key = resolve_key(self, key)
 
         # See Note [Not Caching Per-Dispatch-Key Mode Handlers]
@@ -1207,6 +1228,39 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
 # TorchBindOpOverload will skip C++ dispatcher and purely dispatched in python
 # when its inputs contain FakeScriptObject in a similar way as higher order ops.
 class TorchBindOpOverload(OpOverload[_P, _T]):
+    def _get_dispatch(self, key: DispatchKey) -> DispatchKey | Callable[_P, _T]:
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        if (
+            key != DispatchKey.Fake
+            or self.has_kernel_for_dispatch_key(key)
+            or FakeTensorMode in self.python_key_table
+        ):
+            return super()._get_dispatch(key)
+
+        @torch._disable_dynamo
+        def handler(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            from torch._subclasses.fake_tensor import (
+                dispatch_torchbind_fake,
+                unset_fake_temporarily,
+            )
+
+            with unset_fake_temporarily() as mode:
+                if mode is not None:
+                    return dispatch_torchbind_fake(mode, self, args, kwargs)
+
+            # FakeTensor.__torch_dispatch__ enters the first input's mode.
+            for arg in pytree.arg_tree_leaves(*args, **kwargs):
+                if isinstance(arg, torch.Tensor):
+                    mode = torch._C._maybe_get_fake_mode(arg)
+                    if mode is not None:
+                        with mode:
+                            return handler(*args, **kwargs)
+            raise AssertionError(f"no fake mode found for {self} on the Fake key")
+
+        # Resolve registrations and the active mode on each call.
+        return handler
+
     def _fallthrough_keys(self) -> list[DispatchKey]:
         # TODO: we should be calling the fallback for these, but a fallthrough is almost close
         # enough to the fallback in most cases that we care about.
