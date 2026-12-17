@@ -1725,7 +1725,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
 
     @classmethod
-    def backend_str(cls, device):
+    def backend_str(cls):
         return "nccl"
 
     def _inputs(self):

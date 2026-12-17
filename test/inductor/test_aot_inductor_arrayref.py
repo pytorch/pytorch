@@ -429,8 +429,6 @@ CPU_TEST_FAILURES = {
 # Additional failures under lite mode, tracked in
 # https://github.com/pytorch/pytorch/issues/199205
 LITE_MODE_TEST_FAILURES = {
-    # Unsupported return type SymIntType for aten.sym_numel
-    "test_size_with_unbacked_add_expr": fail_stack_allocation(),
     # Runtime assert is not emitted
     "test_aoti_runtime_asserts_backed_symint": fail_stack_allocation(),
     # Profiler and debug printer instrumentation is not emitted for fallbacks
