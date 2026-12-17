@@ -2955,6 +2955,17 @@ class CommonTemplate:
     # Triton CPU split scan lowering uses tl.debug_barrier, which is not yet
     # implemented in the Triton CPU version pinned in CI.
     @xfail_if_triton_cpu
+    def test_split_cumsum_index_unaligned(self):
+        def fn(x, data):
+            return data[(x == 0).cumsum(0) - 1]
+
+        x = torch.zeros(2**14 + 1, dtype=torch.int64, device=self.device)
+        data = torch.randn(len(x), device=self.device)
+        self.common(fn, (x, data))
+
+    # Triton CPU split scan lowering uses tl.debug_barrier, which is not yet
+    # implemented in the Triton CPU version pinned in CI.
+    @xfail_if_triton_cpu
     def test_split_cumprod(self):
         def fn(a):
             return torch.cumprod(a, -1)
