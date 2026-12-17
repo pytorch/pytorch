@@ -156,7 +156,22 @@ class ContextWrappingVariable(VariableTracker):
                 WrappedMethodDescriptorVariable,
             ),
         ):
-            raise AssertionError(f"expected a function variable, got {type(args[0])}")
+            # set_grad_enabled changes mode in its constructor. A partial graph
+            # would replay that change before reconstructing the decorator,
+            # losing the previous mode needed by its eager __call__.
+            skip_frame = isinstance(self, GradModeVariable) and self.initialized
+            unimplemented(
+                gb_type="Unsupported context manager decorator target",
+                context=f"Decorator: {self}, target: {args[0]}",
+                explanation="Dynamo cannot trace this context manager decorating the given callable.",
+                hints=[
+                    "Use the same context manager in a with block around the call.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+                log_warning=True,
+                skip_frame=skip_frame,
+                preserve_skip_frame_after_inline=skip_frame,
+            )
 
         return self._wrap_function(args[0])
 
@@ -690,6 +705,7 @@ class GradModeVariable(ContextWrappingVariable):
         var = GradModeVariable(
             target_values=[target_value],
             initial_values=[torch.is_grad_enabled()],
+            initialized=initialized,
             **kwargs,
         )
         if initialized:
@@ -706,6 +722,7 @@ class GradModeVariable(ContextWrappingVariable):
         super().__init__(
             target_values=target_values, initial_values=initial_values, **kwargs
         )
+        self.initialized = initialized
         install_guard(self._guards_singleton)
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
@@ -725,29 +742,6 @@ class GradModeVariable(ContextWrappingVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         self._call_func(tx, self.initial_values)  # undo eager initialization
-        if len(args) == 1 and isinstance(
-            args[0], (variables.NNModuleVariable, variables.UnspecializedNNModuleVariable)
-        ):
-            if not tx.one_graph and not tx.error_on_graph_break:
-                warning_once(
-                    log,
-                    "Dynamo cannot compile a grad mode decorator applied to an nn.Module "
-                    "instance. Running this call in eager mode.",
-                )
-            unimplemented(
-                gb_type="Grad mode decorator applied to an nn.Module instance",
-                context=f"Decorator: {self}, target: {args[0]}",
-                explanation=(
-                    "Dynamo expects a function or method as the decorator target, "
-                    "but received an nn.Module instance. This works in eager mode, "
-                    "including gradient computation with torch.enable_grad(), "
-                    "but requires a graph break, which fullgraph=True disallows."
-                ),
-                hints=[
-                    "Use a with block around the module call, for example "
-                    "with torch.enable_grad(): out = module(x).",
-                ],
-            )
         return super().call_function(tx, args, kwargs)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:

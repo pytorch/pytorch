@@ -3422,12 +3422,12 @@
   ],
   "GB6100": [
     {
-      "Gb_type": "Grad mode decorator applied to an nn.Module instance",
+      "Gb_type": "Unsupported context manager decorator target",
       "Context": "Decorator: {self}, target: {args[0]}",
-      "Explanation": "Dynamo expects a function or method as the decorator target, but received an nn.Module instance. This works in eager mode, including gradient computation with torch.enable_grad(), but requires a graph break, which fullgraph=True disallows.",
+      "Explanation": "Dynamo cannot trace this context manager decorating the given callable.",
       "Hints": [
-        "Use a with block around the module call, for example ",
-        "with torch.enable_grad(): out = module(x)."
+        "Use the same context manager in a with block around the call.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],

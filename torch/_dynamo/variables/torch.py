@@ -584,9 +584,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
         )
 
         if self.value is torch.no_grad:
-            if len(args) == 1 and isinstance(
-                args[0], variables.functions.BaseUserFunctionVariable
-            ):
+            if len(args) == 1 and not args[0].is_constant_none():
                 ctx = GradModeVariable.create(tx, False)
                 return ctx.call_function(tx, args, kwargs)
             else:
@@ -632,9 +630,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             device = args[1] if len(args) > 1 else kwargs.get("device")
             return CUDAMemPoolContextVariable.create(tx, mempool, device)
         elif self.value is torch.enable_grad:
-            if len(args) == 1 and isinstance(
-                args[0], variables.functions.BaseUserFunctionVariable
-            ):
+            if len(args) == 1 and not args[0].is_constant_none():
                 ctx = GradModeVariable.create(tx, True)
                 return ctx.call_function(tx, args, kwargs)
             return GradModeVariable.create(tx, True)

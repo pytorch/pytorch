@@ -103,32 +103,72 @@ def _graph_break(x):
 
 
 class CtxManagerTests(torch._dynamo.test_case.TestCase):
-    def test_enable_grad_module_decorator(self):
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(8, 8)
-
-            def forward(self, x):
-                return torch.enable_grad()(self.linear)(x)
-
-        model = Model()
+    @parametrize("decorator", [torch.enable_grad, torch.no_grad])
+    @parametrize("direct", [False, True])
+    def test_context_decorator_module(self, decorator, direct):
+        layer = torch.nn.Linear(8, 8)
         x = torch.randn(1, 8, requires_grad=True)
-        with torch.no_grad():
-            expected = model(x)
-            actual = torch.compile(model, backend="eager")(x)
-            self.assertFalse(torch.is_grad_enabled())
-        self.assertEqual(actual, expected)
-        inputs = (x, *model.parameters())
-        self.assertEqual(
-            torch.autograd.grad(actual.sum(), inputs),
-            torch.autograd.grad(expected.sum(), inputs),
-        )
+        reason = "Unsupported context manager decorator target"
+        enabled = decorator is torch.enable_grad
 
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Grad mode decorator applied to an nn.Module"
-        ):
-            torch.compile(model, backend="eager", fullgraph=True)(x)
+        def fn(x):
+            wrapped = decorator(layer) if direct else decorator()(layer)
+            return wrapped(x), torch.is_grad_enabled()
+
+        with torch.set_grad_enabled(not enabled):
+            expected, _ = fn(x)
+            counters.clear()
+            compiled = torch.compile(fn, backend="eager")
+            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+                actual, after = compiled(x)
+            self.assertEqual(after, not enabled)
+            self.assertEqual(torch.is_grad_enabled(), not enabled)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.requires_grad, enabled)
+            self.assertIn(reason, "\n".join(logs.output))
+            # Calling the returned wrapper may cause additional graph breaks.
+            reasons = [msg for msg in counters["graph_break"] if reason in msg]
+            self.assertEqual(len(reasons), 1)
+
+            torch._dynamo.reset()
+            strict = torch.compile(fn, backend="eager", fullgraph=True)
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, reason):
+                strict(x)
+
+        if enabled:
+            inputs = (x, *layer.parameters())
+            grad = torch.ones_like(actual)
+            self.assertEqual(
+                torch.autograd.grad(actual, inputs, grad),
+                torch.autograd.grad(expected, inputs, grad),
+            )
+
+    @parametrize("mode", [True, False])
+    def test_set_grad_enabled_module_restores_mode(self, mode):
+        layer = torch.nn.Linear(8, 8)
+        x = torch.randn(1, 8, requires_grad=True)
+
+        def fn(x):
+            y = torch.set_grad_enabled(mode)(layer)(x)
+            return y, torch.is_grad_enabled(), x * 2
+
+        with torch.set_grad_enabled(not mode):
+            expected, _, _ = fn(x)
+            actual, after, later = torch.compile(fn, backend="eager")(x)
+            self.assertEqual(torch.is_grad_enabled(), not mode)
+            self.assertEqual(after, not mode)
+            self.assertEqual(later.requires_grad, not mode)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.requires_grad, mode)
+
+            torch._dynamo.reset()
+            strict = torch.compile(fn, backend="eager", fullgraph=True)
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported,
+                "Unsupported context manager decorator target",
+            ):
+                strict(x)
+            self.assertEqual(torch.is_grad_enabled(), not mode)
 
     def test_no_grad(self):
         def fn1(a, b):
