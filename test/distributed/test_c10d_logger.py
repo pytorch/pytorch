@@ -74,7 +74,7 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
         except Exception:
             pass
 
-    @with_comms(barrier_on_success=True)
+    @with_comms
     def test_exception_logger(self, device) -> None:
         device_type = torch.device(device).type
         rank_device = (
@@ -128,6 +128,9 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
             # In this test case, local_rank = global_rank, since we don't have multiple processes on one node.
             self.assertIn("local_rank", error_msg_dict.keys())
             self.assertIn(str(dist.get_rank()), error_msg_dict["local_rank"])
+
+        # Wait for all ranks to finish the assertions before teardown.
+        dist.barrier()
 
 
 instantiate_device_type_tests(C10dErrorLoggerTestDevice, globals(), allow_xpu=True)
