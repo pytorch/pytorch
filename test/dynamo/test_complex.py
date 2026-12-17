@@ -4,6 +4,7 @@ import unittest
 
 import torch
 import torch._dynamo.test_case
+from torch.testing._internal.common_dtype import complex_types
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -168,6 +169,40 @@ class ComplexTests(ComplexDynamoTestCase):
 
         mutate_c = torch.compile(mutate, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(mutate(), mutate_c())
+
+    @parametrize("dtype", complex_types())
+    def test_add(self, dtype):
+        def f(a, b):
+            # a + 1.0 covers ComplexTensor's scalar add; the decomposition skips it
+            return a + b, torch.add(a, b, alpha=2), a + 1.0, (a + b).real
+
+        fn_c = torch.compile(f, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
+        a = torch.randn(4, 8, dtype=dtype)
+        b = torch.randn(4, 8, dtype=dtype)
+
+        self.assertEqual(fn_c(a, b), f(a, b))
+        self.assertEqual(fn_c(a, a), f(a, a))
+
+    @parametrize("dtype", complex_types())
+    @parametrize("use_alpha", [False, True])
+    def test_add_backward(self, dtype, use_alpha):
+        from torch._inductor.utils import run_fw_bw_and_get_code
+
+        def loss(a):
+            if use_alpha:
+                return torch.add(a, a, alpha=2).real.sum()
+            return (a * a).real.sum()
+
+        a = torch.randn(4, 8, dtype=dtype, requires_grad=True)
+        a_ref = a.detach().clone().requires_grad_()
+        expected = loss(a_ref)
+        expected.backward()
+
+        compiled = torch.compile(loss, backend="inductor", fullgraph=True)
+        result, (_, backward_code) = run_fw_bw_and_get_code(lambda: compiled(a))
+        self.assertEqual(result, expected)
+        self.assertEqual(a.grad, a_ref.grad)
+        self.assertNotIn("torch.ops.aten.add.Tensor(", backward_code)
 
     def test_view_as_real(self):
         def f():
