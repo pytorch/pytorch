@@ -266,6 +266,17 @@ TEST(ParseTest, RocprofDispatchRecordWait) {
   EXPECT_EQ(cfg.rocprofDispatchRecordWait(), milliseconds(100));
 }
 
+TEST(ParseTest, CuptiAcquireWait) {
+  Config cfg;
+  EXPECT_EQ(cfg.cuptiAcquireWait(), milliseconds(250));
+  EXPECT_TRUE(cfg.parse("CUPTI_ACQUIRE_WAIT_MSECS=0"));
+  EXPECT_EQ(cfg.cuptiAcquireWait(), milliseconds(0));
+  EXPECT_TRUE(cfg.parse("CUPTI_ACQUIRE_WAIT_MSECS=1500"));
+  EXPECT_EQ(cfg.cuptiAcquireWait(), milliseconds(1500));
+  EXPECT_FALSE(cfg.parse("CUPTI_ACQUIRE_WAIT_MSECS=-5"));
+  EXPECT_EQ(cfg.cuptiAcquireWait(), milliseconds(1500));
+}
+
 // The two keys stay independent. Configs in the wild already set the CUPTI one,
 // so letting it reach the rocprof path would enable it on every ROCm run.
 TEST(ParseTest, CuptiPerThreadBufferDoesNotEnableRocprof) {

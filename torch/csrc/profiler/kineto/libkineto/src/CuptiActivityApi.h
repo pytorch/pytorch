@@ -114,13 +114,13 @@ class CuptiActivityApi {
   // calling cuptiFinalize(). Call before any other CUPTI use in the trace.
   // Cancels a teardown that no CUDA call has claimed yet, and resubscribes
   // if a teardown finalized CUPTI. Returns true once the trace holds CUPTI,
-  // including when it already did. Blocks for up to 10 s while another
-  // thread is finalizing or resubscribing; if that does not finish in time,
-  // logs a warning and returns false, and the caller must run the trace
-  // without CUPTI. A later call may succeed. Safe to call concurrently with
-  // release() and enableCuptiActivities(). In a child of fork() it makes no
-  // CUPTI call, never blocks, and returns true.
-  [[nodiscard]] bool acquire();
+  // including when it already did. Blocks for up to `waitLimit` while
+  // another thread is finalizing or resubscribing; if that does not finish
+  // in time, logs a warning and returns false, and the caller must run the
+  // trace without CUPTI. A later call may succeed. Safe to call concurrently
+  // with release() and enableCuptiActivities(). In a child of fork() it makes
+  // no CUPTI call, never blocks, and returns true.
+  [[nodiscard]] bool acquire(std::chrono::milliseconds waitLimit);
 
   // Gives CUPTI back at the end of a trace. No-op if not held, so it is safe
   // to call for a trace that never acquired. With TEARDOWN_CUPTI enabled,
@@ -242,9 +242,6 @@ class CuptiActivityApi {
 
  protected:
   bool canRejectBuffer_{false};
-  // How long acquire() waits for another thread to finish finalizing or
-  // resubscribing. Protected so that tests can shorten it.
-  std::chrono::milliseconds acquireWaitLimit_{std::chrono::seconds(10)};
   // Every change to state_ in the owning process goes through one of these
   // two. Both move it from `from` to `to` only if it is currently `from`, and
   // return whether they did. Use tryTransition() where another thread may

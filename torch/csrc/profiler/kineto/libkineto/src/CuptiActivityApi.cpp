@@ -524,7 +524,7 @@ void CuptiActivityApi::disableCuptiActivities(
   externalCorrelationEnabled_.store(false, std::memory_order_relaxed);
 }
 
-bool CuptiActivityApi::acquire() {
+bool CuptiActivityApi::acquire(milliseconds waitLimit) {
 #ifndef _WIN32
   int32_t noOwner = 0;
   cuptiPid_.compare_exchange_strong(noOwner, static_cast<int32_t>(getpid()));
@@ -538,7 +538,7 @@ bool CuptiActivityApi::acquire() {
   }
   std::lock_guard<std::mutex> guard(lifecycleMutex_);
   auto& callbackApi = CuptiCallbackApi::singleton();
-  const auto deadline = steady_clock::now() + acquireWaitLimit_;
+  const auto deadline = steady_clock::now() + waitLimit;
 
   while (true) {
     const auto state = state_.load();
@@ -572,8 +572,10 @@ bool CuptiActivityApi::acquire() {
                        << (state == LifecycleState::Finalizing
                                ? "finalizing"
                                : "resubscribing")
-                       << " after " << acquireWaitLimit_.count()
-                       << " ms; this trace will have no GPU activities";
+                       << " after " << waitLimit.count()
+                       << " ms; this trace will have no GPU activities. Set "
+                          "CUPTI_ACQUIRE_WAIT_MSECS in the Kineto config to "
+                          "wait longer.";
           return false;
         }
         break;
