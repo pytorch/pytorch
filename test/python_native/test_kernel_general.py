@@ -1015,6 +1015,8 @@ class TestKernelGeneral(TestCase):
         split, col = {"gensplit1", "gensplit2"}, {"coltile", "coltile2b"}
         shapes = {
             "row": ((64, 256), [1], {"rowtile"}),
+            # B200 routes these rows to the ragged-vector rowtile kernel; elsewhere the
+            # non-ragged one serves them.
             "ragged_row": ((64, 1023), [1], {"rowtile"}),
             "wide_row": ((4, 1 << 20), [1], {"xcta"}),
             "prime_row": ((3, 1000003), [1], split),
