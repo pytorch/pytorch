@@ -32,7 +32,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch.nn
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import graph_break_hints, trace_rules, variables
 from ..exc import (
@@ -83,6 +83,7 @@ from .user_defined import can_guard_class_function_code, UserDefinedObjectVariab
 
 
 if TYPE_CHECKING:
+    from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
@@ -285,6 +286,11 @@ class NNModuleVariable(VariableTracker):
         "nn_module_stack_source",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        return ReconstructionStatus.UNKNOWN
 
     def __init__(
         self, module_type: type, module_key: str, value: torch.nn.Module, **kwargs: Any
