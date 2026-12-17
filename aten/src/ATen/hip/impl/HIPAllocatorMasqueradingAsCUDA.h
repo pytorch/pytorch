@@ -127,6 +127,13 @@ public:
     allocator_->beginAllocateToPool(device, mempool_id, filter);
   }
 
+  void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::function<bool(hipStream_t)> filter) override {
+    allocator_->beginAllocateToPoolNoGrow(device, mempool_id, filter);
+  }
+
   void endAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id) override {
@@ -159,12 +166,17 @@ public:
   bool checkPoolLiveAllocations(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) override {
-    return allocator_->checkPoolLiveAllocations(device, mempool_id, expected_live_allocations);
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) override {
+    return allocator_->checkPoolLiveAllocations(device, mempool_id, expected_live_allocations, include_in_flight);
   }
 
   HIPCachingAllocator::ShareableHandle getShareIpcHandle(void* ptr) override {
     return allocator_->getShareIpcHandle(ptr);
+  }
+
+  HIPCachingAllocator::ShareableHandle shareIpcHandle(void* ptr) override {
+    return getShareIpcHandle(ptr);
   }
 
   std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
