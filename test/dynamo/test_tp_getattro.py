@@ -337,7 +337,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         cases = {
             "property": lambda: MyObj().prop,
             "descriptor": lambda: MyObj().desc,
-            "getattr": lambda: MyObj().prop,
+            "getattr": lambda: getattr(MyObj(), "prop", None),
             "hasattr": lambda: hasattr(MyObj(), "prop"),
             "getattr_raises": lambda: Outer().prop,
             "nn_module": lambda: Mod().prop,
@@ -353,6 +353,19 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             with self.subTest(name):
                 opt = torch.compile(fn, backend="eager", fullgraph=True)
                 self.assertEqual(opt(torch.zeros(1)), fn(None))
+
+        # An input object takes the guarded __getattr__ fallback path; a second
+        # instance must reuse the graph.
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        def read_attrs(x, o):
+            return x + 1, o.prop, o.desc
+
+        opt = torch.compile(read_attrs, backend=cnt, fullgraph=True)
+        for obj in (MyObj(), MyObj()):
+            _, prop, desc = opt(torch.zeros(1), obj)
+            self.assertEqual((prop, desc), ("fallback_prop", "fallback_desc"))
+        self.assertEqual(cnt.frame_count, 1)
 
     def test_udov_non_function_getattr_graph_breaks(self):
         """Non-function __getattr__ (callable instance) triggers a graph break."""
