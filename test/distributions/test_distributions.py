@@ -3863,16 +3863,26 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(Kumaraswamy(1.0, 1.0).sample((1,)).size(), (1,))
 
     def test_kumaraswamy_mode(self):
-        # The mode maximizes the density; it is only defined (and interior)
-        # when concentration1 >= 1, concentration0 >= 1, and not both are 1.
         xs = torch.linspace(1e-4, 1 - 1e-4, 20001, dtype=torch.double)
-        for a, b in [(2.0, 3.0), (5.0, 5.0), (1.5, 1.0), (1.0, 2.0)]:
+        for a, b in [(2.0, 3.0), (5.0, 5.0), (1.0001, 2.0)]:
             d = Kumaraswamy(torch.tensor(a).double(), torch.tensor(b).double())
             expected = xs[d.log_prob(xs).argmax()]
             self.assertEqual(d.mode, expected, atol=1e-3, rtol=0)
-        for a, b in [(0.5, 3.0), (3.0, 0.5), (1.0, 1.0)]:
-            d = Kumaraswamy(torch.tensor(a), torch.tensor(b))
-            self.assertTrue(torch.isnan(d.mode))
+
+        # A finite maximum at an endpoint is distinct from an unbounded
+        # density or a uniform distribution with no unique mode.
+        self.assertEqual(Kumaraswamy(1.0, 3.0).mode, torch.tensor(0.0))
+        self.assertEqual(Kumaraswamy(3.0, 1.0).mode, torch.tensor(1.0))
+        for a, b in [(0.5, 3.0), (3.0, 0.5), (0.5, 0.5), (1.0, 1.0)]:
+            self.assertTrue(torch.isnan(Kumaraswamy(a, b).mode))
+
+    def test_kumaraswamy_mode_grad(self):
+        # At a == 1, log(a - 1) would give a NaN gradient even if masked.
+        a = torch.tensor([1.0, 3.0, 2.0, 0.5, 1.0], requires_grad=True)
+        b = torch.tensor([3.0, 1.0, 3.0, 2.0, 1.0], requires_grad=True)
+        Kumaraswamy(a, b).mode.nansum().backward()
+        self.assertTrue(torch.isfinite(a.grad).all())
+        self.assertTrue(torch.isfinite(b.grad).all())
 
     def test_weibull_mode(self):
         # The closed form holds for concentration >= 1. For concentration < 1 the

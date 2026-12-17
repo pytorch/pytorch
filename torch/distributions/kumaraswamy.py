@@ -84,11 +84,14 @@ class Kumaraswamy(TransformedDistribution):
         # mode = ((a - 1) / (a * b - 1)) ** (1 / a) with a = concentration1 and
         # b = concentration0. Evaluate in log-space for numerical stability.
         a, b = self.concentration1, self.concentration0
-        valid = (a >= 1) & (b >= 1) & ((a > 1) | (b > 1))
-        safe_a = torch.where(valid, a, torch.full_like(a, 2.0))
-        safe_b = torch.where(valid, b, torch.full_like(b, 2.0))
+        # At a == 1 and b > 1 the mode is zero. Avoid log(0) even in
+        # the masked branch so that backward does not produce NaNs.
+        use_formula = (a > 1) & (b >= 1)
+        safe_a = torch.where(use_formula, a, 2.0)
+        safe_b = torch.where(use_formula, b, 2.0)
         log_mode = ((safe_a - 1).log() - (safe_a * safe_b - 1).log()) / safe_a
-        return torch.where(valid, log_mode.exp(), torch.full_like(log_mode, nan))
+        boundary = torch.where((a == 1) & (b > 1), torch.zeros_like(log_mode), nan)
+        return torch.where(use_formula, log_mode.exp(), boundary)
 
     @property
     def variance(self) -> Tensor:
