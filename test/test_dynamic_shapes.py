@@ -3051,6 +3051,32 @@ class TestFloorDiv(TestCase):
             3 * CleanDiv(x.node.expr, 2),
         )
 
+    @skipIfTorchDynamo("directly exercises ShapeEnv guard registration")
+    def test_divisibility_after_symbol_replacement(self):
+        shape_env = ShapeEnv()
+        x, y, z, d, e = (
+            create_symint(shape_env, hint, duck=False).node.expr
+            for hint in (24, 24, 24, 4, 4)
+        )
+        shape_env.evaluate_expr(sympy.Eq(Mod(x, d), 0))
+        # Matching hints alone must not establish divisibility.
+        self.assertEqual(shape_env.simplify(FloorDiv(y, d)), FloorDiv(y, d))
+        shape_env._set_replacement(x, y, "test")
+        self.assertIsInstance(shape_env.simplify(FloorDiv(y, d)), CleanDiv)
+        shape_env._set_replacement(y, z, "test")
+        shape_env._set_replacement(d, e, "test")
+        self.assertIsInstance(shape_env.simplify(FloorDiv(z, e)), CleanDiv)
+        self.assertIn(Mod(x, d), shape_env.divisible)
+
+        # Consume the initial refresh. Repeating the equivalent guard must
+        # not invalidate every FloorDiv axiom again.
+        shape_env._maybe_evaluate_static(sympy.Eq(z + e, e))
+        self.assertFalse(shape_env._resimplify_floor_div_axioms)
+        shape_env.evaluate_expr(sympy.Eq(Mod(z, e), 0))
+        self.assertFalse(shape_env._resimplify_floor_div_axioms)
+        shape_env._add_divisible(Mod(z, 3))
+        self.assertTrue(shape_env._resimplify_floor_div_axioms)
+
     @skipIfTorchDynamo("directly exercises ShapeEnv runtime assertions")
     def test_floordiv_simplify_with_unbacked_runtime_assert(self):
         shape_env = ShapeEnv()
