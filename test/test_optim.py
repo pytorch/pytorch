@@ -480,22 +480,32 @@ class TestOptimRenewed(TestCase):
                     self.count += 1
                 return func(*args, **(kwargs or {}))
 
-        params = [
-            torch.randn(3, 2, device=device, requires_grad=True) for _ in range(2)
-        ]
-        params_ref = [p.detach().clone().requires_grad_() for p in params]
-        lr = torch.tensor(0.1, device=device)
-        optimizer = SGD(params, lr=lr, momentum=0.9, foreach=foreach, capturable=True)
-        optimizer_ref = SGD(params_ref, lr=0.1, momentum=0.9, foreach=foreach)
-        for _ in range(3):
-            for p, p_ref in zip(params, params_ref, strict=True):
-                p.grad = torch.randn_like(p)
-                p_ref.grad = p.grad.clone()
-            with HostReadCounter() as counter:
-                optimizer.step()
-            optimizer_ref.step()
-            self.assertEqual(counter.count, 0)
-        self.assertEqual(params, params_ref)
+        for kwargs in (
+            {"momentum": 0.9},
+            {"momentum": 0.9, "dampening": 0.5},
+            {"momentum": 0.9, "nesterov": True, "weight_decay": 0.1},
+            {"weight_decay": 0.1, "maximize": True},
+        ):
+            with self.subTest(**kwargs):
+                params = [
+                    torch.randn(3, 2, device=device, requires_grad=True)
+                    for _ in range(2)
+                ]
+                params_ref = [p.detach().clone().requires_grad_() for p in params]
+                lr = torch.tensor(0.1, device=device)
+                optimizer = SGD(
+                    params, lr=lr, foreach=foreach, capturable=True, **kwargs
+                )
+                optimizer_ref = SGD(params_ref, lr=0.1, foreach=foreach, **kwargs)
+                for _ in range(3):
+                    for p, p_ref in zip(params, params_ref, strict=True):
+                        p.grad = torch.randn_like(p)
+                        p_ref.grad = p.grad.clone()
+                    with HostReadCounter() as counter:
+                        optimizer.step()
+                    optimizer_ref.step()
+                    self.assertEqual(counter.count, 0)
+                self.assertEqual(params, params_ref)
 
     @parametrize("with_lrsched", [True, False])
     @optims(
