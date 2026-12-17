@@ -70,7 +70,7 @@ def get_mem_and_flops(f, memory_budget=None):
         return round(get_act_mem(f), 1), get_bw_flops(f)
 
 
-@unittest.skipUnless(HAS_TRITON and not TEST_WITH_ROCM, "Requires Triton without ROCm")
+@unittest.skipIf(TEST_WITH_ROCM, "Requires a non-ROCm accelerator")
 class MemoryBudgetTestDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -199,6 +199,7 @@ class MemoryBudgetTestDevice(TestCase):
                 self.assertEqual(mem, mem_achieved)
 
     @onlyAccelerator
+    @unittest.skipUnless(HAS_TRITON, "requires triton")
     def test_custom_triton_kernel(self, device):
         if not has_triton_for_device(device):
             self.skipTest(f"Triton is unavailable on {device}")
@@ -297,6 +298,7 @@ class MemoryBudgetTestDevice(TestCase):
         self.assertEqual(comp_flops, eager_flops + 4)
 
     @onlyAccelerator
+    @unittest.skipUnless(HAS_TRITON, "requires triton")
     @config.patch(activation_memory_budget_runtime_estimator="profile")
     def test_profile(self, device):
         def f(x, ws):
