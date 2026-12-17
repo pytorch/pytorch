@@ -902,11 +902,16 @@ def with_comms(
 
             self.init_pg(eager_init, backend)
 
+            # Don't destroy the process group if the test fails: it blocks
+            # while peer ranks are in a collective, hiding the original error
+            # until the test times out. The failing rank exits instead and
+            # the parent terminates the others (multi-process harnesses).
+            # Skips are not failures, so they still tear down.
             try:
                 func(self, *args, **kwargs)  # type: ignore[misc]
-            except Exception as e:
+            except unittest.SkipTest:
                 dist.destroy_process_group()
-                raise e
+                raise
 
             self.destroy_pg()
 
@@ -1124,6 +1129,9 @@ class LocalDTensorOpTestBase(DTensorOpTestBase):
         from torch.distributed.tensor import _random as random
 
         random._rng_tracker = None
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        self._pg = None
         super().tearDown()
         torch.autograd._enable_record_function(True)
 
@@ -1184,6 +1192,9 @@ class LocalDTensorTestBase(DTensorTestBase):
         from torch.distributed.tensor import _random as random
 
         random._rng_tracker = None
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        self._pg = None
         super().tearDown()
         torch.autograd._enable_record_function(True)
 
