@@ -496,8 +496,10 @@ static PyObject* pyobject_dispatch_vectorcall(
   auto* self = reinterpret_cast<PyObjectDispatchFunc*>(callable);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  // Let the C++ dispatcher consume the one-shot skip, just as it does for
-  // operators that don't use PyObject dispatch.
+  // Let the C++ dispatcher consume the one-shot skip, as it does for operators
+  // that don't use PyObject dispatch. Redispatch keeps dropping the Python key
+  // for the skip: the caller chose the key set, and routing back through it
+  // would re-enter __torch_function__.
   if (torch::peek_should_skip_torch_function() ||
       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
       [[unlikely]] {

@@ -1,5 +1,7 @@
 # Owner(s): ["module: unknown"]
 import copy
+import inspect
+from unittest.mock import patch
 
 import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
@@ -67,6 +69,16 @@ class TestPerOverloadAPI(TestCase):
         self.assertEqual(b, torch.tensor(4))
 
         self.assertRaises(RuntimeError, lambda: add_tensoroverload(a, a, out=b))
+
+        # __call__ forwards to the current target without a Python frame
+        alias = torch.ops.aten.alias.default
+        x = torch.ones(2)
+        self.assertEqual(inspect.signature(alias), torch._ops._OP_OVERLOAD_SIGNATURE)
+        self.assertEqual(alias(self=x), x)
+        self.assertEqual(type(alias).__call__(alias, self=x), x)
+        with patch.object(alias, "_op", lambda *, self: self + 1):
+            self.assertEqual(alias(self=x), x + 1)
+        self.assertEqual(alias(x), x)
 
     def test_copy_higher_order_operator(self):
         cond = torch.ops.higher_order.cond

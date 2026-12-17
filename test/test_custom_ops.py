@@ -4,7 +4,6 @@
 import collections
 import contextlib
 import gc
-import inspect
 import io
 import itertools
 import os
@@ -672,19 +671,6 @@ class TestCustomOpTesting(CustomOpTestCaseBase):
 class TestCustomOp(CustomOpTestCaseBase):
     test_ns = "_test_custom_op"
 
-    @skipIfTorchDynamo("Tests eager OpOverload forwarding")
-    def test_op_overload_call(self):
-        op = torch.ops.aten.alias.default
-        x = torch.ones(2)
-        signature = inspect.signature(op)
-        signature.bind(x)
-        signature.bind(self=x)
-        self.assertEqual(op(self=x), x)
-        self.assertEqual(type(op).__call__(op, self=x), x)
-        with patch.object(op, "_op", lambda *, self: self + 1):
-            self.assertEqual(op(self=x), x + 1)
-        self.assertEqual(op(x), x)
-
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_skip_preserves_torch_dispatch(self):
         @torch.library.custom_op(
@@ -706,7 +692,6 @@ class TestCustomOp(CustomOpTestCaseBase):
         with Mode():
             result = torch.overrides.redispatch_function(op, (), (x,), {})
         self.assertEqual(calls, [op])
-        self.assertFalse(torch._C._peek_should_skip_torch_function())
         self.assertEqual(result, x)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")

@@ -1015,7 +1015,10 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     else:
         # Resolve the current dispatch target without a Python forwarding frame.
         # PyObject dispatch handles the one-shot __torch_function__ skip in C++.
-        __call__ = _OpOverloadCall(operator.attrgetter("_op"))
+        __call__ = _OpOverloadCall(
+            operator.attrgetter("_op"),
+            doc="Call the operator through its current dispatch target.",
+        )
 
     # Use positional-only argument to avoid naming collision with aten ops arguments
     # that are named "self". This way, all the aten ops can be called by kwargs.
