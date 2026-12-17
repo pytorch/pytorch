@@ -17,6 +17,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    onlyCUDA,
 )
 from torch.testing._internal.common_dtype import (
     all_types,
@@ -1395,8 +1396,10 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             device=device,
             dtype=dtype,
         )
-        # Construct explicit +NaN and -NaN bit patterns so both radix-sort ends
-        # (leading -NaN, trailing +NaN) and bitonic-sort tails are exercised.
+        # Construct explicit +NaN and -NaN bit patterns to exercise both
+        # +NaN-only (has_leading_nan == False), radix-sort +/-NaN (M > 128,
+        # leading -NaN and trailing +NaN), and warp-merge/bitonic +/-NaN
+        # (M <= 128, all NaNs at the tail) layouts.
         nan_bits = {
             torch.float16: (torch.int16, 0x7E00, -0x0200),
             torch.bfloat16: (torch.int16, 0x7FC0, -0x0040),
@@ -1411,15 +1414,15 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             device=device,
             dtype=dtype,
         )
+        matched = [True, False, True, True, True, False, True, False, True]
         cases = [
-            (
-                torch.cat([pos_nan, neg_nan, vals]),
-                [True, False, True, True, True, False, True, False, True],
-            ),
-            (
-                torch.cat([neg_nan.repeat(600), pos_nan.repeat(600), vals]),
-                [True, False, True, True, True, False, True, False, True],
-            ),
+            # +NaN-only cases (trailing NaNs only, has_leading_nan == False)
+            (torch.cat([pos_nan, vals]), matched),
+            (torch.cat([pos_nan.repeat(200), vals]), matched),
+            (pos_nan.repeat(200), [False] * elements.numel()),
+            # Mixed +NaN/-NaN cases (radix sort puts -NaN at head, +NaN at tail)
+            (torch.cat([pos_nan, neg_nan, vals]), matched),
+            (torch.cat([neg_nan.repeat(600), pos_nan.repeat(600), vals]), matched),
             (
                 torch.cat([neg_nan.repeat(600), pos_nan.repeat(600)]),
                 [False] * elements.numel(),
@@ -1432,38 +1435,73 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             actual = self._run_isin(path, elements, test_elements, invert=invert)
             self.assertEqual(actual, expected)
 
-        # Also cover bitonic-sort size (256 < M < 1024) on the sorted path.
+        # Cover warp-merge / bitonic sort (M <= 128, all NaNs placed at the tail
+        # even when -NaN is present) reaching isin_sorted_bsearch_kernel
+        # (requires N * M > 32e6 so LDS scan is bypassed).
         if path == "sorting":
-            big_elements = elements.repeat(600)
-            bitonic_test = torch.cat([neg_nan.repeat(150), pos_nan.repeat(150), vals])
-            expected = torch.tensor(
-                [True, False, True, True, True, False, True, False, True],
-                device=device,
+            n_rep = 60000
+            big_elements = elements.repeat(n_rep)
+            small_sort_test = torch.cat(
+                [neg_nan.repeat(30), pos_nan.repeat(29), vals]
             )
+            self.assertLessEqual(small_sort_test.numel(), 128)
+            expected = torch.tensor(matched, device=device)
             if invert:
                 expected = expected.logical_not()
             self.assertEqual(
-                torch.isin(big_elements, bitonic_test, invert=invert),
-                expected.repeat(600),
+                torch.isin(big_elements, small_sort_test, invert=invert),
+                expected.repeat(n_rep),
             )
 
     @dtypes(torch.int64, torch.float32, torch.bfloat16)
     @parametrize("invert", [False, True])
     def test_isin_strided_and_out_views(self, device, dtype, invert):
-        # Covers small (LDS scan), medium (broadcast for tiny N), and large
-        # (sorted binary search) test_elements with strided inputs and strided
-        # out tensors.
+        # Covers LDS scan (64x16, 256x88), broadcast (500x300), and sorted
+        # binary search (5000x500) with strided inputs and strided out tensors.
         for n_elem, n_test in ((64, 16), (256, 88), (500, 300), (5000, 500)):
             e_full = torch.randint(0, 200, (n_elem * 2,), device=device).to(dtype)
             t_full = torch.randint(0, 200, (n_test * 2,), device=device).to(dtype)
             e = e_full[::2]
             t = t_full[::2]
-            ref = torch.isin(e.cpu(), t.cpu(), invert=invert).to(device)
+            if invert:
+                ref = (e.unsqueeze(-1) != t).all(-1)
+            else:
+                ref = (e.unsqueeze(-1) == t).any(-1)
             self.assertEqual(torch.isin(e, t, invert=invert), ref)
             out_full = torch.empty((n_elem * 2,), dtype=torch.bool, device=device)
             out = out_full[::2]
             torch.isin(e, t, invert=invert, out=out)
             self.assertEqual(out, ref)
+
+    @onlyCUDA
+    @parametrize("invert", [False, True])
+    def test_isin_dtype_fallbacks(self, device, invert):
+        # Unsigned types not supported by CUDA sort must still work for both
+        # small M (LDS scan) and mid-size inputs (N >= 4096, 256 < M < 6e6 / N)
+        # via the broadcast fallback.
+        for udt in (torch.uint16, torch.uint32, torch.uint64):
+            for n_elem, n_test in ((64, 16), (5000, 300)):
+                e = torch.randint(0, 500, (n_elem,), device=device).to(udt)
+                t = torch.randint(0, 500, (n_test,), device=device).to(udt)
+                ref = (
+                    (e.unsqueeze(-1) != t).all(-1)
+                    if invert
+                    else (e.unsqueeze(-1) == t).any(-1)
+                )
+                self.assertEqual(torch.isin(e, t, invert=invert), ref)
+
+        # Dtypes outside the fused scan dispatch (e.g. Float8, ComplexHalf)
+        # must keep working for small test_elements via the broadcast path.
+        for dt in (torch.float8_e4m3fn, torch.complex32):
+            for n_test in (1, 4):
+                e = torch.arange(32, device=device, dtype=torch.float32).to(dt)
+                t = torch.arange(n_test, device=device, dtype=torch.float32).to(dt)
+                ref = (
+                    (e.unsqueeze(-1) != t).all(-1)
+                    if invert
+                    else (e.unsqueeze(-1) == t).any(-1)
+                )
+                self.assertEqual(torch.isin(e, t, invert=invert), ref)
 
     @parametrize("path", ["default", "sorting"])
     def test_isin_different_dtypes(self, device, path):

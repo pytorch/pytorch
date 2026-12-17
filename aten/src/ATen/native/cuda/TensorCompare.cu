@@ -6,9 +6,11 @@
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/TensorCompare.h>
 #include <ATen/native/cuda/Loops.cuh>
+#include <ATen/native/cuda/TensorCompare.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/util/TypeSafeSignMath.h>
 
 #include <algorithm>
 
@@ -203,21 +205,6 @@ __global__ void isin_lds_scan_kernel(
 }
 
 template <typename scalar_t>
-__device__ __forceinline__ bool isin_nan_is_negative(scalar_t x) {
-  if constexpr (std::is_same_v<scalar_t, float>) {
-    return (__float_as_uint(x) & 0x80000000u) != 0;
-  } else if constexpr (std::is_same_v<scalar_t, double>) {
-    return __double_as_longlong(x) < 0;
-  } else if constexpr (
-      std::is_same_v<scalar_t, c10::Half> ||
-      std::is_same_v<scalar_t, c10::BFloat16>) {
-    return (x.x & 0x8000) != 0;
-  } else {
-    return false;
-  }
-}
-
-template <typename scalar_t>
 __global__ void isin_sorted_bsearch_kernel(
     const scalar_t* __restrict__ elements,
     int64_t numel,
@@ -228,10 +215,10 @@ __global__ void isin_sorted_bsearch_kernel(
   constexpr bool is_float = std::is_floating_point_v<scalar_t> ||
       std::is_same_v<scalar_t, c10::Half> ||
       std::is_same_v<scalar_t, c10::BFloat16>;
-  // Bitonic sort places all NaNs at the tail; CUB/rocPRIM radix sort places
-  // negative NaNs at the head and positive NaNs at the tail. Reading
-  // sorted_test[0] once lets binary search step past leading -NaNs and
-  // trailing +NaNs without an extra NaN-replacement pass.
+  // Bitonic / warp-merge sort (M <= 128) places all NaNs at the tail;
+  // radix sort (M > 128) places negative NaNs at the head and positive NaNs
+  // at the tail. Reading sorted_test[0] once lets binary search step past
+  // leading -NaNs and trailing +NaNs without an extra NaN-replacement pass.
   bool has_leading_nan = false;
   if constexpr (is_float) {
     has_leading_nan = at::_isnan(sorted_test[0]);
@@ -249,7 +236,7 @@ __global__ void isin_sorted_bsearch_kernel(
       bool go_right;
       if constexpr (is_float) {
         if (has_leading_nan && at::_isnan(mid_val)) {
-          go_right = isin_nan_is_negative(mid_val);
+          go_right = c10::_signbit(mid_val);
         } else {
           go_right = mid_val < val;
         }
@@ -325,7 +312,6 @@ void isin_sorted_bsearch_cuda(
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }),
       AT_EXPAND(AT_ALL_TYPES),
-      AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES),
       kHalf,
       kBFloat16);
 }
