@@ -233,8 +233,10 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
     // Works still in flight would otherwise wait out their own timeout; a work
     // the caller still holds reads this shared state, never this object. Only
     // after stopWatchdog(): the watchdog aborts the process on a non-NORMAL
-    // state, as abort() also avoids by stopping it first.
-    *comm_state_ = CommState::ERROR;
+    // state, as abort() also avoids by stopping it first. A failure the
+    // watchdog already recorded (e.g. TIMEOUT) is kept as the cause.
+    auto expected = CommState::NORMAL;
+    comm_state_->compare_exchange_strong(expected, CommState::ERROR);
 
     if (xccl_comm_) {
       if (xccl_api_) {
@@ -721,8 +723,8 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::sendImpl(
   // As in nccl2, issue the single op inside a group. Measured on 4 XPUs, an
   // ungrouped blocking send/recv hangs even for a lone pair while the other
   // ranks move on to a collective, and for exchange and ring patterns; the
-  // same patterns complete when grouped (see the send/recv tests in
-  // test_c10d_xccl2.py).
+  // same patterns complete when grouped (see the send/recv tests that [8/N]
+  // adds in test_c10d_xccl2.py).
   XCCL_CHECK(
       xccl_api_,
       xccl_comm_,

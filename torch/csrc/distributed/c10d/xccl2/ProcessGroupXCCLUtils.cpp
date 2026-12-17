@@ -218,8 +218,11 @@ void ProcessGroupXCCL::checkWorkQueue() {
   // As in nccl2, abort hooks run where a failure is detected, not only where
   // the process is torn down: with abort_process_on_timeout_or_error_ off the
   // process survives, and the hooks (e.g. a debug-info dump) are the only
-  // record of the failure. Unlike nccl2 they run once, on the transition, since
-  // a surviving process re-detects the same failed work on every tick.
+  // record of the failure. Here they run on the transition out of NORMAL,
+  // where nccl2 runs them on every detection, since a surviving process
+  // re-detects the same failed work on every tick. abortProcess() runs them
+  // again when it tears the process down, so, as in nccl2, a hook must
+  // tolerate running more than once per failure.
   switch (status) {
     case WorkXCCL::WorkStatus::TIMEDOUT:
       if (comm_state_->exchange(CommState::TIMEOUT) == CommState::NORMAL) {
