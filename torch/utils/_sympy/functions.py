@@ -35,6 +35,7 @@ _Ts = TypeVarTuple("_Ts")
 # (dmp_sqr / dmp_rr_div) that scales poorly in the number of symbols.
 # safe_gcd() falls back to simple_floordiv_gcd past this threshold.
 _MAX_ADD_TERMS_FOR_POLY_GCD = 20
+_NEEDS_SYMPY_INTEGER_FIX = TorchVersion(sympy.__version__) < TorchVersion("1.15.0")
 
 
 def _is_wide_add(expr: sympy.Basic) -> bool:
@@ -47,6 +48,32 @@ def safe_gcd(a: sympy.Basic, b: sympy.Basic) -> sympy.Basic:
     if _is_wide_add(a) or _is_wide_add(b):
         return simple_floordiv_gcd(a, b)
     return sympy.gcd(a, b)
+
+
+def _divide_out(expr: sympy.Expr, factor: sympy.Expr) -> sympy.Expr:
+    """Divide out a factor that divides expr exactly.
+
+    Divides term by term so that the result keeps the structure of expr (e.g.
+    factored products), and falls back to sympy.cancel for a polynomial factor
+    from sympy.gcd that does not divide each term syntactically. Avoids
+    sympy.simplify, which recurses into the arguments of every nested function
+    and is exponential in the nesting depth of shape expressions (#206153).
+
+    Like sympy.simplify, pulls common factors out of a sum (s*x + x -> x*(s + 1)),
+    because later divisibility checks such as the period check in
+    ModularIndexing only recognize multiples in factored form. gcd_terms only
+    looks at the top-level terms, so this stays cheap. It gets the list of
+    quotient terms rather than their sum, because sympy.Add would flatten a term
+    like (b + 1) into the sum and hide the common factor in a*(b + 1) + (b + 1).
+    """
+    terms = [term / factor for term in sympy.Add.make_args(expr)]
+    if not all(sympy.fraction(term)[1] == 1 for term in terms):
+        terms = list(sympy.Add.make_args(sympy.cancel(expr / factor)))
+    if len(terms) == 1:
+        return terms[0]
+    factored = sympy.gcd_terms(terms, clear=False, fraction=False)
+    # Re-evaluate so that a pure numeric content distributes again (2*x + 2).
+    return sympy.Mul(*factored.args) if isinstance(factored, sympy.Mul) else factored
 
 
 # Portions of this file are adapted from the Sympy codebase, which was
@@ -106,6 +133,34 @@ __all__ = [
 ]
 
 
+def _is_integer_check_safe(expr: sympy.Basic) -> bool:
+    """Return whether rounding an expression is known to be a no-op.
+
+    Trust integer literals, symbols declared ``integer=True``, integer-returning
+    division, indexing, and rounding functions, and modulo functions whose
+    operands are recursively trusted. SymPy's inferred ``is_integer`` on
+    composite expressions and other PyTorch functions are not sufficient.
+    """
+
+    if isinstance(expr, sympy.Integer):
+        return True
+    if isinstance(expr, sympy.Symbol):
+        return expr.is_integer is True
+    if isinstance(expr, (Mod, PythonMod)):
+        return all(_is_integer_check_safe(arg) for arg in expr.args)
+    return isinstance(
+        expr,
+        (
+            FloorDiv,
+            ModularIndexing,
+            CeilToInt,
+            FloorToInt,
+            TruncToInt,
+            RoundToInt,
+        ),
+    )
+
+
 def _is_symbols_binary_summation(expr: sympy.Expr) -> bool:
     # No need to check that two args are not the same, since expr is pre-optimized but we do it anyway.
     return (
@@ -138,6 +193,16 @@ def fuzzy_eq(x: bool | None, y: bool | None) -> bool | None:
     if None in (x, y):
         return None
     return x == y
+
+
+def _is_integer(expr: sympy.Expr) -> bool:
+    if expr.is_integer is not True:
+        return False
+    # Work around https://github.com/sympy/sympy/pull/28442: expressions with
+    # fractional coefficients can incorrectly report is_integer=True.
+    if _NEEDS_SYMPY_INTEGER_FIX:
+        return all(r.q == 1 for r in expr.atoms(sympy.Rational))
+    return True
 
 
 def simple_floordiv_gcd(p: sympy.Basic, q: sympy.Basic) -> sympy.Basic:
@@ -282,20 +347,7 @@ class FloorDiv(sympy.Function):
             for term in sympy.Add.make_args(base):
                 quotient = term / divisor
 
-                # This is a sympy bug fixed in https://github.com/sympy/sympy/pull/28442
-                # sympy can generate a quotient with (1/22)*.... such that quotient.is_integer is True
-                # FloorDiv should not allow that as output. see
-                quotient_is_integer = None
-                if isinstance(quotient, sympy.Mul) and TorchVersion(
-                    sympy.__version__
-                ) < TorchVersion("1.15.0"):
-                    rationals = quotient.atoms(sympy.Rational)
-                    all_rationals_ints = all(r.q == 1 for r in rationals)
-                    quotient_is_integer = quotient.is_integer and all_rationals_ints
-                else:
-                    quotient_is_integer = quotient.is_integer
-
-                if quotient_is_integer:
+                if _is_integer(quotient):
                     terms.append(term)
                     quotients += quotient
 
@@ -311,9 +363,7 @@ class FloorDiv(sympy.Function):
             if equal_valued(gcd, 1) and isinstance(divisor, sympy.Add):
                 gcd = safe_gcd(base, divisor)
             if not equal_valued(gcd, 1):
-                return FloorDiv(
-                    sympy.simplify(base / gcd), sympy.simplify(divisor / gcd)
-                )
+                return FloorDiv(_divide_out(base, gcd), _divide_out(divisor, gcd))
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
 
@@ -353,21 +403,35 @@ class ModularIndexing(sympy.Function):
                 gcd = safe_gcd(base, divisor)
                 if gcd != 1:
                     return ModularIndexing(
-                        sympy.simplify(base / gcd),
-                        sympy.simplify(divisor / gcd),
-                        modulus,
+                        _divide_out(base, gcd), _divide_out(divisor, gcd), modulus
                     )
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
 
-        # Guard on width: the per-term gcd calls are cheap (via safe_gcd),
-        # but the result feeds into downstream sympy.expand() which blows up
-        # on wide Add expressions (e.g. in sizevars.simplify).
-        if isinstance(base, sympy.Add) and not _is_wide_add(base):
-            new_terms: list[sympy.Integer] = []
+        # Drop integer multiples of the period, including single-term bases.
+        # GCD alone also accepts fractional multiples. Skip wide sums because
+        # the result feeds into expensive downstream sympy.expand() calls.
+        if not _is_wide_add(base):
+            terms = sympy.Add.make_args(base)
+            period = modulus * divisor
+            new_terms: list[sympy.Expr] = []
             all_nonnegative: bool = True
-            for term in base.args:
-                if safe_gcd(term, modulus * divisor) != modulus * divisor:
+            for term in terms:
+                quotient = term / period
+                is_multiple = _is_integer(quotient)
+                if (
+                    isinstance(period, sympy.Add)
+                    and quotient.is_integer is None
+                    and not _is_wide_add(period)
+                    and period.free_symbols <= term.free_symbols
+                ):
+                    try:
+                        is_multiple = safe_gcd(term, period) == period and _is_integer(
+                            sympy.cancel(quotient)
+                        )
+                    except sympy.PolynomialError:
+                        pass  # https://github.com/pytorch/pytorch/issues/108276
+                if not is_multiple:
                     if term.is_nonnegative is not True:
                         # workaround for https://github.com/triton-lang/triton/issues/619,
                         # if terms are not provably nonnegative, // can produce
@@ -379,7 +443,7 @@ class ModularIndexing(sympy.Function):
                     else:
                         new_terms.append(term)
 
-            if len(new_terms) != len(base.args) and all_nonnegative:
+            if len(new_terms) != len(terms) and all_nonnegative:
                 return ModularIndexing(sum(new_terms), divisor, modulus)
 
         if isinstance(base, FloorDiv):
@@ -563,6 +627,8 @@ class CeilToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
+        if _is_integer_check_safe(number):
+            return number
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.ceil(float(number)))
         return None
@@ -581,7 +647,7 @@ class FloorToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
-        if isinstance(number, sympy.Integer):
+        if _is_integer_check_safe(number):
             return number
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.floor(float(number)))
@@ -1397,10 +1463,19 @@ class ToFloat(sympy.Function):
 
 class Identity(sympy.Function):
     """
-    Prevents expansion and other optimizations
+    Prevents expansion and other optimizations.
+
+    Identity(number) simplifies to just the number, e.g. Identity(0) -> 0.
+    Use evaluate=False if you need to keep the Identity.
     """
 
     precedence = 10
+
+    @classmethod
+    def eval(cls, arg: sympy.Expr) -> sympy.Expr | None:
+        if arg.is_Number and arg.is_comparable:
+            return arg
+        return None
 
     def __repr__(self) -> str:  # type: ignore[override]
         return f"Identity({self.args[0]})"

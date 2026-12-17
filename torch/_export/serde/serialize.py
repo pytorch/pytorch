@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import base64
+import builtins
 import copy
 import copyreg
 import dataclasses
@@ -196,7 +197,11 @@ _SYM_OPS = {
     operator.gt,
     operator.neg,
     operator.pos,
+    operator.abs,
     math.trunc,
+    math.floor,
+    math.ceil,
+    builtins.round,
     torch.sym_not,
     operator.mul,
     operator.add,
@@ -210,6 +215,7 @@ _SYM_OPS = {
     torch.sym_max,
     torch.sym_min,
     torch.sym_sqrt,
+    torch.sym_sum,
     operator.truediv,
     operator.and_,
     operator.or_,
@@ -1183,7 +1189,15 @@ class GraphModuleSerializer(metaclass=Final):
         else:
             if op not in _SYM_OPS:
                 raise AssertionError(f"op {op} is not in _SYM_OPS")
-            args_names = list(inspect.signature(op).parameters.keys())
+            params = list(inspect.signature(op).parameters.values())
+            args_names = [p.name for p in params]
+            # A varargs op such as sym_sum(*args) gets one input per positional arg.
+            if params and params[-1].kind == inspect.Parameter.VAR_POSITIONAL:
+                args_names += [params[-1].name] * (len(args) - len(params))
+            if len(args) > len(args_names):
+                raise AssertionError(
+                    f"op {op} got {len(args)} args but its signature takes {len(args_names)}"
+                )
         serialized_args = []
         for args_name, arg in zip(args_names, args):
             serialized_args.append(
@@ -1430,7 +1444,9 @@ class GraphModuleSerializer(metaclass=Final):
                         return Argument.create(as_bools=[])
                     elif isinstance(elem_type, torch.IntType):
                         return Argument.create(as_ints=[])
-                    elif isinstance(elem_type, torch.FloatType):
+                    # An empty Scalar[] has no element to pick int or float
+                    # from; it deserializes to [] either way.
+                    elif isinstance(elem_type, (torch.FloatType, torch.NumberType)):
                         return Argument.create(as_floats=[])
                     elif isinstance(elem_type, torch.StringType):
                         return Argument.create(as_strings=[])
@@ -2059,7 +2075,9 @@ class GraphModuleSerializer(metaclass=Final):
                         name = self._output_node_name_at_index(user_node, i)
                     args.append(self.serialize_tensor_output(name, m))
                 output_arguments.append(Argument.create(as_tensors=args))
-            elif isinstance(meta, (int, SymInt, float, SymFloat)):
+            elif isinstance(
+                meta, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+            ):
                 user_node_name = self._output_node_name_at_index(node, idx)
                 output_arguments.append(self.serialize_output(user_node_name, meta))
             else:
@@ -2386,6 +2404,10 @@ class GraphModuleDeserializer(metaclass=Final):
         elif serialized_target.startswith("math"):
             module = math  # type: ignore[misc]
             serialized_target_names = serialized_target.split(".")[1:]
+        elif serialized_target.startswith("builtins."):
+            name = serialized_target.removeprefix("builtins.")
+            fn = getattr(builtins, name, None)
+            return fn if callable(fn) and fn in _SYM_OPS else serialized_target
         elif serialized_target.startswith("#"):
             return self.deserialize_extension_operator(serialized_target)
         else:  # TODO(zhxchen17) Don't catch all here.
@@ -3290,7 +3312,6 @@ class GraphModuleDeserializer(metaclass=Final):
                 )
                 if arg is None:
                     raise AssertionError("arg should not be None")
-                # pyrefly: ignore [bad-argument-type]
                 self.generate_getitem(meta_val, fx_node, arg, 0, deserialized_metadata)
                 fx_node.meta["val"] = tuple(meta_val)
                 self.serialized_name_to_node[fx_node.name] = fx_node
@@ -3325,15 +3346,13 @@ class GraphModuleDeserializer(metaclass=Final):
         self,
         meta_val,
         fx_node: torch.fx.Node,
-        arg: TensorArgument | SymIntArgument | SymFloatArgument,
+        arg: TensorArgument | SymIntArgument | SymFloatArgument | SymBoolArgument,
         idx: int,
         deserialized_metadata: dict[str, Any],
     ):
         if isinstance(arg, TensorArgument):
             name = arg.name
-        elif isinstance(arg, SymIntArgument):
-            name = arg.as_name
-        elif isinstance(arg, SymFloatArgument):
+        elif isinstance(arg, (SymIntArgument, SymBoolArgument, SymFloatArgument)):
             name = arg.as_name
         else:
             raise AssertionError(
@@ -3359,7 +3378,9 @@ class GraphModuleDeserializer(metaclass=Final):
         deserialized_metadata: dict[str, Any],
     ):
         for idx, arg in enumerate(args):
-            if isinstance(arg, (TensorArgument, SymIntArgument, SymFloatArgument)):
+            if isinstance(
+                arg, (TensorArgument, SymIntArgument, SymBoolArgument, SymFloatArgument)
+            ):
                 self.generate_getitem(
                     meta_val, fx_node, arg, idx, deserialized_metadata
                 )
@@ -3367,7 +3388,7 @@ class GraphModuleDeserializer(metaclass=Final):
 
             if not isinstance(arg, Argument):
                 raise AssertionError(f"expected Argument, got {type(arg).__name__}")
-            if arg.type in ("as_tensor", "as_sym_int", "as_sym_float"):
+            if arg.type in ("as_tensor", "as_sym_int", "as_sym_float", "as_sym_bool"):
                 self.generate_getitem(
                     meta_val, fx_node, arg.value, idx, deserialized_metadata
                 )
