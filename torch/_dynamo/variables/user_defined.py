@@ -4135,18 +4135,26 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if type_attr is torch.nn.Module.__init__:
             type_attr = unpatched_nn_module_init
 
-        # Step 2: Data descriptors on the type take priority over instance dict.
-        if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-            return self.resolve_data_descriptor(tx, name, type_attr, source)
+        try:
+            # Step 2: Data descriptors on the type take priority over instance dict.
+            if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+                return self.resolve_data_descriptor(tx, name, type_attr, source)
 
-        # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
-        result = self.lookup_instance_dict(tx, name)
-        if result is not None:
-            return result
+            # Step 3: Instance __dict__, returned as-is (no descriptor invocation).
+            result = self.lookup_instance_dict(tx, name)
+            if result is not None:
+                return result
 
-        # Step 4-5: Non-data descriptor or plain class attribute.
-        if type_attr is not NO_SUCH_SUBOBJ:
-            return self.resolve_type_attr(tx, name, type_attr, source)
+            # Step 4-5: Non-data descriptor or plain class attribute.
+            if type_attr is not NO_SUCH_SUBOBJ:
+                return self.resolve_type_attr(tx, name, type_attr, source)
+        except ObservedAttributeError:
+            # slot_tp_getattr_hook calls __getattr__ on any AttributeError from
+            # __getattribute__, including one raised by a descriptor's __get__
+            # (e.g. a property).
+            if self._check_for_getattr() is None:
+                raise
+            handle_observed_exception(tx)
 
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
@@ -4170,7 +4178,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ) or tx.output.side_effects.has_pending_mutation_of_attr(
             self, "__dict__", AttrMutationKind.GENERIC_SETATTR
         )
-        if not self._object_has_getattribute and not has_instance_mutations:
+        if (
+            type_attr is NO_SUCH_SUBOBJ
+            and not self._object_has_getattribute
+            and not has_instance_mutations
+        ):
             try:
                 resolved = type(self.value).__getattribute__(self.value, name)
                 source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
