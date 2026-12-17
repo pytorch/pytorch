@@ -70,7 +70,8 @@ class TestPerOverloadAPI(TestCase):
 
         self.assertRaises(RuntimeError, lambda: add_tensoroverload(a, a, out=b))
 
-        # __call__ forwards to the current target without a Python frame
+        # __call__ is a descriptor: the signature comes from the instance
+        # __signature__ and calls forward to the current _op target.
         alias = torch.ops.aten.alias.default
         x = torch.ones(2)
         self.assertEqual(inspect.signature(alias), torch._ops._OP_OVERLOAD_SIGNATURE)

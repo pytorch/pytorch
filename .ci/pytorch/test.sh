@@ -2439,7 +2439,7 @@ test_torch_function_benchmark() {
   python pyspybench.py SubTensor -n 1
   python pyspybench.py WithTorchFunction -n 1
   python pyspybench.py SubWithTorchFunction -n 1
-  python op_overload.py
+  python op_overload.py --min-run-time 0.01
   popd
   assert_git_not_dirty
 }

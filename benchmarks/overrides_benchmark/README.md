@@ -4,8 +4,9 @@
 
 Run `python op_overload.py` from this directory with the same Python version and
 CPU settings on the base and feature builds. Use the same script for both builds.
-No `py-spy` installation is needed. The script warms up each case and uses a CPU
-clock without accelerator synchronization.
+No `py-spy` installation is needed. The script warms up each case and uses a
+wall-clock timer without accelerator synchronization. Pass `--min-run-time <s>`
+to shorten runs; CI uses a small value.
 
 Report the median and interquartile range (ns/call) and replicate count for every
 row across multiple fresh processes. Compare wrapped and direct Python calls
