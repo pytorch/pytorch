@@ -372,7 +372,9 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupXCCL::split(
   // a non-ascending `ranks` the members still join the parent-wide split (as
   // NOCOLOR, to keep the parent in sync with non-members) but then bootstrap
   // the child through the store with their user-ordered rank instead.
-  // TODO: drop once oneCCL honors the split key.
+  // TODO: drop once oneCCL honors the split key, which MLSL-5141 ("OFI split
+  // communicators ignore the key, so ranks are not ordered per MPI_Comm_split
+  // semantics") addresses.
   const bool bootstrapChild = !std::is_sorted(ranks.begin(), ranks.end());
   if (it != ranks.end()) {
     newRank = static_cast<int>(std::distance(ranks.begin(), it));
