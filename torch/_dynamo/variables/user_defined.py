@@ -1642,6 +1642,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             SourcelessUserDefinedObjectBuilder,
             wrap_fx_proxy,
         )
+        from .builtin import constant_fold
         from .ctx_manager import (
             CurrentDeviceContextVariable,
             get_device_context_manager,
@@ -1704,14 +1705,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            # constant fold
-            return VariableTracker.build(
-                tx,
-                self.as_python_constant()(  # type: ignore[operator]
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                ),
-            )
+            # constant_fold raises a failing call such as Color(3) as an
+            # observed exception the traced code can catch.
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
