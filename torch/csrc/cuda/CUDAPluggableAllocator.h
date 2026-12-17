@@ -114,6 +114,10 @@ struct TORCH_CUDA_CPP_API CUDAPluggableAllocator
   std::shared_ptr<void> getIpcDevPtr(std::string handle) override;
   c10::cuda::CUDACachingAllocator::ShareableHandle getShareIpcHandle(
       void* /*ptr*/) override;
+  c10::cuda::CUDACachingAllocator::ShareableHandle shareIpcHandle(
+      void* ptr) override {
+    return getShareIpcHandle(ptr);
+  }
   void recordHistory(
       bool enabled,
       c10::cuda::CUDACachingAllocator::CreateContextFn context_recorder,

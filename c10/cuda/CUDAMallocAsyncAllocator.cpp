@@ -675,6 +675,10 @@ struct CudaMallocAsyncAllocator : public CUDAAllocator {
         "If you need it, please file an issue describing your use case.");
   }
 
+  ShareableHandle shareIpcHandle(void* ptr) override {
+    return getShareIpcHandle(ptr);
+  }
+
   std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
     TORCH_CHECK(
         false,
