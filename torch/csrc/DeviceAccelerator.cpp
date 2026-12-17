@@ -191,7 +191,10 @@ void initModule(PyObject* module) {
   // Accelerator Graph class binding
   py::class_<at::accelerator::Graph, std::shared_ptr<at::accelerator::Graph>>(
       m, "_acceleratorGraph")
-      .def(py::init<bool>(), py::arg("keep_graph") = false)
+        .def(
+          py::init<bool, std::optional<int64_t>>(),
+          py::arg("keep_graph") = false,
+          py::arg("num_rng_states") = py::none())
       .def(
           "capture_begin",
           [](at::accelerator::Graph& self,

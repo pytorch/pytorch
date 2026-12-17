@@ -3345,6 +3345,37 @@ class TestBlockStateAbsorption(TestCase):
 
 
 class TestXpuGraphRng(TestCase):
+    @parametrize("num_rng_states", [None, 8, 9])
+    def test_accelerator_graph_rng_capacity(self, device, num_rng_states):
+        graph = (
+            torch.accelerator.Graph()
+            if num_rng_states is None
+            else torch.accelerator.Graph(num_rng_states=num_rng_states)
+        )
+        generators = [torch.Generator(device=device).manual_seed(i) for i in range(9)]
+        outputs = [torch.empty(128, device=device) for _ in generators]
+        expected = [
+            torch.empty_like(output).uniform_(generator=generator.clone_state())
+            for output, generator in zip(outputs, generators)
+        ]
+        stream = torch.xpu.Stream(device=device)
+        stream.wait_stream(torch.xpu.current_stream(device))
+        with torch.xpu.stream(stream), graph:
+            for output, generator in zip(outputs[:8], generators[:8]):
+                output.uniform_(generator=generator)
+            if num_rng_states == 8:
+                with self.assertRaisesRegex(
+                    RuntimeError, "XPU graph RNG state limit exceeded"
+                ):
+                    outputs[8].uniform_(generator=generators[8])
+            else:
+                outputs[8].uniform_(generator=generators[8])
+
+        torch.xpu.current_stream(device).wait_stream(stream)
+        graph.replay()
+        count = 8 if num_rng_states == 8 else 9
+        self.assertEqual(outputs[:count], expected[:count])
+
     @parametrize("use_default_generator", [False, True])
     def test_graph_rng_overlapping_captures(self, device, use_default_generator):
         generator = (

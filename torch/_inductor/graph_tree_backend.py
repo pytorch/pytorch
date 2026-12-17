@@ -329,7 +329,7 @@ class XPUGraphTreeGraphInterface(GraphTreeGraphInterface):
         from torch._inductor import config
 
         return torch.xpu.XPUGraph(
-            keep_graph=config.cudagraph_keep_graph,
+            keep_graph=config.xpugraph_keep_graph,
             num_rng_states=max(8, 1 + num_generators),
         )
 
