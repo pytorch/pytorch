@@ -2490,6 +2490,7 @@ class TestFlexAttention(InductorTestCase):
     @supported_platform
     @skip_on_cpu
     @common_utils.parametrize("mask_H", [None, 4])
+    @expected_not_implemented_on_mps  # checks gradients; backward NIE on MPS
     def test_block_mask_from_conv_input(self, device, mask_H):
         conv = nn.Conv2d(64, 128, 3, padding=1, device=device)
         x = torch.randn(2, 64, 1, 512, device=device)
