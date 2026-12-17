@@ -112,20 +112,27 @@ REGISTER_DISPATCH(clamp_scalar_stub, &clamp_scalar_kernel_impl)
 REGISTER_DISPATCH(clamp_min_scalar_stub, &clamp_min_scalar_kernel_impl)
 REGISTER_DISPATCH(clamp_max_scalar_stub, &clamp_max_scalar_kernel_impl)
 
-struct Msg {
+// Align Msg so the slow-path copy from .param to .local uses vectorized
+// loads/stores. Taking the address of a by-value kernel parameter (msg.msg)
+// directly causes NVCC to copy the entire 256-byte struct into local memory
+// unconditionally in the kernel prologue; copying into a local inside the
+// failure branch keeps the success path free of local memory traffic.
+struct alignas(8) Msg {
  static constexpr size_t MAX_MSG_LENGTH = 256;
  char msg[MAX_MSG_LENGTH];
 };
 template <typename scalar_t>
 __global__ void _assert_async_cuda_kernel(const scalar_t* input, Msg msg) {
-  CUDA_KERNEL_ASSERT_MSG(input[0] != 0, msg.msg);
-}
-
-__global__ void _assert_async_cuda_kernel(const c10::complex<float>* input, Msg msg) {
-  CUDA_KERNEL_ASSERT_MSG(input[0] != c10::complex<float>(0, 0), msg.msg);
-}
-__global__ void _assert_async_cuda_kernel(const c10::complex<double>* input, Msg msg) {
-  CUDA_KERNEL_ASSERT_MSG(input[0] != c10::complex<double>(0, 0), msg.msg);
+  bool nonzero;
+  if constexpr (c10::is_complex<scalar_t>::value) {
+    nonzero = input[0] != scalar_t(0, 0);
+  } else {
+    nonzero = input[0] != 0;
+  }
+  if (C10_UNLIKELY(!nonzero)) {
+    [[maybe_unused]] Msg local_msg = msg;
+    CUDA_KERNEL_ASSERT_MSG(false, local_msg.msg);
+  }
 }
 
 void _assert_async_msg_cuda(const Tensor& self_tensor, std::string_view assert_msg) {
