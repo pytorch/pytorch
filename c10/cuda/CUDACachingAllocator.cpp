@@ -804,7 +804,7 @@ struct ExpandableSegment {
         // of device memory is the direct scalar read in
         // _local_scalar_dense_cuda_impl, which requires this allocator's
         // raw_deleter, and IPC-rebuilt storages install their own deleter
-        // (_new_shared_cuda).
+        // (_new_shared_device).
         /*host_access=*/header.handle_type !=
             Expandable_Segments_Handle_Type::FABRIC_HANDLE);
 // older build setups (e.g. multiwheels) do not have this syscall, added 2020
