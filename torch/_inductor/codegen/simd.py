@@ -6503,6 +6503,9 @@ class SIMDScheduling(BaseScheduling):
         pointwise_ranges, reduction_ranges = node.get_ranges()
         if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
             return []
+        # A pointwise node of a reduction kernel has no reduction ranges to tile.
+        if not is_pointwise and not reduction_ranges:
+            return []
 
         # Hint availability only gates profitability; it does not prove that
         # a tiling is valid. Compatibility checks validate the symbolic ranges
