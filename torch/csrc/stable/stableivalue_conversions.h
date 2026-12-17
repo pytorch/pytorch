@@ -1,8 +1,10 @@
 #pragma once
 
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
+#include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/device_struct.h>
+#include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/generator_struct.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/symint.h>
@@ -368,6 +370,22 @@ struct FromImpl<torch::stable::Generator> {
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+// Specialization for torch::stable::accelerator::Stream => StableIValue
+// Returns a new owning handle to the same underlying stream.
+template <>
+struct FromImpl<torch::stable::accelerator::Stream> {
+  static StableIValue call(
+      const torch::stable::accelerator::Stream& val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    StreamHandle handle = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_stream_handle(val.get(), &handle));
+    return torch::stable::detail::from(handle);
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
 // =============================================================================
 // FROM CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 // =============================================================================
@@ -647,30 +665,7 @@ struct ToImpl<DeviceType> {
       StableIValue val,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
-    int32_t shim_devicetype = torch::stable::detail::to<int32_t>(val);
-    if (shim_devicetype == aoti_torch_device_type_cpu()) {
-      return DeviceType::CPU;
-    } else if (shim_devicetype == aoti_torch_device_type_cuda()) {
-      return DeviceType::CUDA;
-    } else if (shim_devicetype == aoti_torch_device_type_meta()) {
-      return DeviceType::Meta;
-    } else if (shim_devicetype == aoti_torch_device_type_xpu()) {
-      return DeviceType::XPU;
-    } else if (shim_devicetype == aoti_torch_device_type_mps()) {
-      return DeviceType::MPS;
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    } else if (shim_devicetype == aoti_torch_device_type_mtia()) {
-      return DeviceType::MTIA;
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    } else if (shim_devicetype == aoti_torch_device_type_privateuse1()) {
-      return DeviceType::PrivateUse1;
-    } else {
-      STD_TORCH_CHECK(
-          false,
-          "Not yet supported DeviceType ",
-          std::to_string(shim_devicetype),
-          ", please file an issue describing your use case.");
-    }
+    return device_type_from_shim(torch::stable::detail::to<int32_t>(val));
   }
 };
 
@@ -757,6 +752,22 @@ struct ToImpl<torch::stable::Generator> {
   }
 };
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+// Specialization for StableIValue => torch::stable::accelerator::Stream
+// The resulting accelerator::Stream steals ownership of the input's
+// underlying StreamHandle.
+template <>
+struct ToImpl<torch::stable::accelerator::Stream> {
+  static torch::stable::accelerator::Stream call(
+      StableIValue val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    return torch::stable::accelerator::Stream(
+        torch::stable::detail::to<StreamHandle>(val));
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 // =============================================================================
 // TO CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0

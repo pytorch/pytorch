@@ -20,6 +20,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCPU,
     onlyCUDA,
+    onlyCUDAAndPRIVATEUSE1,
 )
 from torch.testing._internal.common_dtype import all_types_and
 from torch.testing._internal.common_utils import (
@@ -75,6 +76,7 @@ class TestLibtorchAgnostic(TestCase):
     - libtorch_agn_2_14: Extension built with TORCH_TARGET_VERSION=2.14.0
     - libtorch_agn_2_15: Extension built with TORCH_TARGET_VERSION=2.15.0
     - libtorch_agn_2_16: Extension built with TORCH_TARGET_VERSION=2.16.0
+    - libtorch_agn_2_17: Extension built with TORCH_TARGET_VERSION=2.17.0
 
     Tests should be decorated with @skipIfTorchVersionLessThan to indicate the
     version that they target.
@@ -170,6 +172,16 @@ class TestLibtorchAgnostic(TestCase):
                 )
         else:
             print(f"Skipping 2.16 extension (running on PyTorch {torch.__version__})")
+
+        if (current_major > 2) or (current_major == 2 and current_minor >= 17):
+            try:
+                import libtorch_agn_2_17  # noqa: F401
+            except Exception:
+                install_cpp_extension(
+                    extension_root=base_dir / "libtorch_agn_2_17_extension"
+                )
+        else:
+            print(f"Skipping 2.17 extension (running on PyTorch {torch.__version__})")
 
     def assertStableError(self, error_type, *, regex_before, regex_after):
         regex = regex_before if _torchVersionLessThan(2, 13) else regex_after
@@ -1477,6 +1489,76 @@ class TestLibtorchAgnostic(TestCase):
         # and returns the current device (should be 0)
         out = libtorch_agnostic.ops.test_device_guard_set_index()
         self.assertEqual(out, 0)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDAAndPRIVATEUSE1
+    def test_get_stream_from_pool(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        target = torch.device(device)
+        self.assertEqual(libtorch_agnostic.ops.new_stream(target, 1).device, target)
+        first = libtorch_agnostic.ops.stream_from_global_pool(target, True)
+        second = libtorch_agnostic.ops.stream_from_global_pool(target, True)
+        self.assertEqual(first.device, target)
+        self.assertEqual(second.device, target)
+        self.assertNotEqual(first.stream_id, second.stream_id)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_stream_roundtrip(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        original = torch.Stream(device=device)
+        returned, stream_device = libtorch_agnostic.ops.stream_and_device(original)
+        self.assertIsInstance(returned, torch.Stream)
+        self.assertEqual(returned, original)
+        self.assertEqual(stream_device, original.device)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_stream_device_type(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        stream = torch.Stream(device=device)
+        self.assertEqual(
+            libtorch_agnostic.ops.stream_device_type(stream),
+            torch.device(self.device_type),
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_stream_device_index(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        stream = torch.Stream(device=device)
+        self.assertEqual(
+            libtorch_agnostic.ops.stream_device_index(stream), stream.device_index
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDAAndPRIVATEUSE1
+    def test_stream_comparisons(self, device):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        first = torch.Stream(device=device)
+        second = torch.Stream(device=device)
+        self.assertNotEqual(first.stream_id, second.stream_id)
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, first), (True, False)
+        )
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, second), (False, True)
+        )
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDA
+    @deviceCountAtLeast(2)
+    def test_stream_comparisons_across_devices(self, devices):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        first = torch.cuda.default_stream(devices[0])
+        second = torch.cuda.default_stream(devices[1])
+        self.assertEqual(first.stream_id, second.stream_id)
+        self.assertEqual(
+            libtorch_agnostic.ops.compare_streams(first, second), (False, True)
+        )
 
     @onlyCUDA
     def test_stream(self, device):

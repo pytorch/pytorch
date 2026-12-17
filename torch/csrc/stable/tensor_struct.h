@@ -16,7 +16,6 @@
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable)
 
-using accelerator::DeviceIndex;
 using torch::headeronly::IntHeaderOnlyArrayRef;
 using torch::headeronly::Layout;
 using torch::headeronly::ScalarType;

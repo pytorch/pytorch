@@ -19,7 +19,6 @@
 HIDDEN_NAMESPACE_BEGIN(torch, stable)
 
 using DeviceType = torch::headeronly::DeviceType;
-using DeviceIndex = torch::stable::accelerator::DeviceIndex;
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 

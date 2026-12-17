@@ -1,6 +1,5 @@
 #pragma once
 
-#include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/version.h>
 #include <torch/headeronly/core/DeviceType.h>
@@ -8,12 +7,21 @@
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/util/shim_utils.h>
 
+#include <cstdint>
 #include <string>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable)
 
 using DeviceType = torch::headeronly::DeviceType;
-using DeviceIndex = torch::stable::accelerator::DeviceIndex;
+
+// This is bigger than DeviceIndex in c10/core/Device.h but it is the type we
+// can converge on in this world as DeviceIndex in libtorch is not stable.
+/**
+ * @brief Device index type for stable ABI.
+ *
+ * Minimum compatible version: PyTorch 2.9.
+ */
+using DeviceIndex = int32_t;
 
 // The torch::stable::Device class is an approximate copy of c10::Device.
 // It has some slight modifications:
@@ -187,3 +195,11 @@ class Device {
 };
 
 HIDDEN_NAMESPACE_END(torch, stable)
+
+HIDDEN_NAMESPACE_BEGIN(torch, stable, accelerator)
+
+// BC: Preserve the accelerator::DeviceIndex spelling for callers that include
+// device_struct.h directly.
+using torch::stable::DeviceIndex;
+
+HIDDEN_NAMESPACE_END(torch, stable, accelerator)
