@@ -3638,6 +3638,8 @@ class GraphModule(torch.nn.Module):
             )
         self.assertEqual(actual, expected)
 
+    # Cloned into the compiled-autograd suite, which can't trace create_fw_bw_graph
+    @torch._dynamo.compiled_autograd._disable()
     def test_flex_attention_backward_joint_graph_warns(self):
         from torch._higher_order_ops.flex_attention import create_fw_bw_graph
         from torch.nn.attention.flex_attention import create_block_mask
@@ -3672,11 +3674,11 @@ class GraphModule(torch.nn.Module):
                 (),
             )
 
-        msg = "cannot be compiled with a precomputed joint_graph"
+        msg = "graph-breaks on flex_attention_backward with a precomputed joint_graph"
         compiled = torch.compile(backward, backend="eager")
         with torch.no_grad():
             with warnings.catch_warnings():
-                warnings.filterwarnings("error", message=msg)
+                warnings.filterwarnings("error", message=f".*{msg}")
                 expected = compiled(x, logsumexp, None)
             with self.assertWarnsRegex(UserWarning, msg):
                 actual = compiled(x, logsumexp, joint_graph)

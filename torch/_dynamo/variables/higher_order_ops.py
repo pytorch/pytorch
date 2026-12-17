@@ -5015,12 +5015,13 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             return self._call_function_fallback(tx, args, kwargs)
 
         if self._uses_pretraced_graphs(fw_graph, joint_graph):
-            # Compiled autograd also gets here, but with a GraphModule fw_graph
-            if not issubclass(fw_graph.python_type(), torch.nn.Module):
+            # Users can't act on this warning when compiled autograd makes the call
+            if not torch._dynamo.compiled_autograd.in_compiled_autograd_region:
                 torch._dynamo.utils.warn_once(
-                    "flex_attention_backward cannot be compiled with a precomputed joint_graph. "
-                    "Without torch.compile it uses an unfused implementation that materializes "
-                    "the full scores matrix. Pass joint_graph=None to generate a fused kernel."
+                    "torch.compile graph-breaks on flex_attention_backward with a precomputed joint_graph "
+                    "and runs it eagerly with an unfused implementation that materializes the full scores "
+                    "matrix. Pass joint_graph=None so torch.compile can derive the joint graph (and, with "
+                    "the inductor backend, generate a fused kernel)."
                 )
             return self._call_function_fallback(tx, args, kwargs)
 
