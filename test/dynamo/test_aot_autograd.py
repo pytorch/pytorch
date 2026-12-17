@@ -2540,6 +2540,39 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         # Should only compile once regardless of batch size changes
         self.assertEqual(cnt.frame_count, 1)
 
+    @parametrize("binding", ["alias", "exact", "both_names"])
+    @fx_config.patch(translation_validation=False)
+    def test_partitioner_saves_aliased_size_for_bw(self, binding):
+        shape_env = ShapeEnv(should_record_events=False)
+        size, alias = (make_symbol(SymT.SIZE, i, integer=True) for i in range(2))
+        for symbol in (size, alias):
+            shape_env.var_to_range[symbol] = ValueRanges(2, 10)
+            shape_env.add_backed_var_to_val(symbol, 3)
+
+        # FX splitting can lift a placeholder whose raw name differs from
+        # the symbol used by the saved expression in the child graph.
+        graph = torch.fx.Graph()
+        primal = graph.placeholder("primals_1")
+        primal.meta["val"] = shape_env.create_symintnode(alias, hint=3)
+        if binding == "exact":
+            exact = graph.placeholder("primals_2")
+            exact.meta["val"] = shape_env.create_symintnode(size, hint=3)
+        shape_env._set_replacement(alias, size, "test")
+        expr = (alias if binding == "both_names" else size) + 1
+        derived = graph.call_function(operator.add, (primal, 1))
+        derived.meta["val"] = shape_env.create_symintnode(expr, hint=4)
+        graph.output((primal, derived)).meta["desc"] = [None, None]
+
+        _, bw = _extract_fwd_bwd_modules(
+            torch.fx.GraphModule({}, graph), [], [derived], num_fwd_outputs=1
+        )
+        # Prefer the exact binding, and save a single placeholder even if
+        # the raw and replaced expressions request both names.
+        self.assertEqual(
+            [n.meta["val"].node._expr for n in bw.graph.find_nodes(op="placeholder")],
+            [size if binding == "exact" else alias, expr],
+        )
+
     @fx_config.patch(translation_validation=False)
     def test_partitioner_saves_unreplaced_input_symbols_for_bw(self):
         shape_env = ShapeEnv(should_record_events=False)
