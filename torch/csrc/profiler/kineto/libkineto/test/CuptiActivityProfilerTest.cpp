@@ -995,11 +995,15 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   // Convert the JSON object to a string and check
   // if the substring exists
   std::string jsonString = jsonData.dump();
-  EXPECT_EQ(3, countSubstrings(jsonString, "65664"));
+  // Match numeric values together with their key: the bare digits can also
+  // appear inside the relative timestamps.
+  auto field = [](const char* key, const char* value) {
+    return fmt::format("\"{}\":{}", key, value);
+  };
   EXPECT_EQ(3, countSubstrings(jsonString, kInMsgNelems));
-  EXPECT_EQ(3, countSubstrings(jsonString, "65664"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kInMsgNelems, "65664")));
   EXPECT_EQ(3, countSubstrings(jsonString, kOutMsgNelems));
-  EXPECT_EQ(3, countSubstrings(jsonString, "131328"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kOutMsgNelems, "131328")));
   EXPECT_EQ(3, countSubstrings(jsonString, kInSplit));
   EXPECT_EQ(3, countSubstrings(jsonString, expectedInSplitStr));
   EXPECT_EQ(3, countSubstrings(jsonString, kOutSplit));
@@ -1007,15 +1011,17 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   EXPECT_EQ(3, countSubstrings(jsonString, kCollectiveName));
   EXPECT_EQ(3, countSubstrings(jsonString, "_allgather_base"));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupName));
-  EXPECT_EQ(3, countSubstrings(jsonString, "12341234"));
+  EXPECT_EQ(
+      3,
+      countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupDesc));
   EXPECT_EQ(3, countSubstrings(jsonString, "test_purpose"));
   EXPECT_EQ(3, countSubstrings(jsonString, kGroupRanks));
   EXPECT_EQ(3, countSubstrings(jsonString, expectedGroupRanksStr));
   EXPECT_EQ(3, countSubstrings(jsonString, kSeqNum));
-  EXPECT_EQ(3, countSubstrings(jsonString, "4242424242"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kSeqNum, "4242424242")));
   EXPECT_EQ(3, countSubstrings(jsonString, kCommsId));
-  EXPECT_EQ(3, countSubstrings(jsonString, "12345678"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kCommsId, "12345678")));
 #endif
 }
 

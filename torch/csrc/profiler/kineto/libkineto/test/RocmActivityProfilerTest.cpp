@@ -1096,12 +1096,16 @@ TEST_F(RocmActivityProfilerTest, GpuNCCLCollectiveTest) {
   // Convert the JSON object to a string and check
   // if the substring exists
   std::string jsonString = jsonData.dump();
+  // Match numeric values together with their key: the bare digits can also
+  // appear inside the relative timestamps.
+  auto field = [](const char* key, const char* value) {
+    return fmt::format("\"{}\":{}", key, value);
+  };
   // Check that the metadata fields are present in the JSON file
-  EXPECT_EQ(2, countSubstrings(jsonString, "65664"));
   EXPECT_EQ(2, countSubstrings(jsonString, kInMsgNelems));
-  EXPECT_EQ(2, countSubstrings(jsonString, "65664"));
+  EXPECT_EQ(2, countSubstrings(jsonString, field(kInMsgNelems, "65664")));
   EXPECT_EQ(2, countSubstrings(jsonString, kOutMsgNelems));
-  EXPECT_EQ(2, countSubstrings(jsonString, "131328"));
+  EXPECT_EQ(2, countSubstrings(jsonString, field(kOutMsgNelems, "131328")));
   EXPECT_EQ(2, countSubstrings(jsonString, kInSplit));
   EXPECT_EQ(2, countSubstrings(jsonString, expectedInSplitStr));
   EXPECT_EQ(2, countSubstrings(jsonString, kOutSplit));
@@ -1109,7 +1113,9 @@ TEST_F(RocmActivityProfilerTest, GpuNCCLCollectiveTest) {
   EXPECT_EQ(2, countSubstrings(jsonString, kCollectiveName));
   EXPECT_EQ(2, countSubstrings(jsonString, "_allgather_base"));
   EXPECT_EQ(2, countSubstrings(jsonString, kProcessGroupName));
-  EXPECT_EQ(2, countSubstrings(jsonString, "12341234"));
+  EXPECT_EQ(
+      2,
+      countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
   EXPECT_EQ(2, countSubstrings(jsonString, kProcessGroupDesc));
   EXPECT_EQ(2, countSubstrings(jsonString, "test_purpose"));
   EXPECT_EQ(2, countSubstrings(jsonString, kGroupRanks));
