@@ -3,10 +3,14 @@
 import contextlib
 import json
 import math
+import os
 import re
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
+import warnings
 
 import torch
 
@@ -5089,7 +5093,13 @@ print("tunableop_keys_ok")
                 # The target does not guarantee that fewer workgroups will be launched.
                 # On gfx950, this test size should launch fewer workgroups when carveout is set.
                 if torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
-                    self.assertLess(carveout_66, no_carveout, info)
+                    if carveout_66 >= no_carveout:
+                        warnings.warn(
+                            f"gfx950 carveout grid was not smaller: carveout_66={carveout_66} "
+                            f"no_carveout={no_carveout}. {info}",
+                            UserWarning,
+                            stacklevel=1,
+                        )
             else:
                 with open(f.name) as file:
                     no_carveout, carveout_0, carveout_66, no_carveout_again = [
@@ -5108,6 +5118,80 @@ print("tunableop_keys_ok")
                     # correct behavior
                     self.assertNotEqual(no_carveout, carveout_66)
                     self.assertNotEqual(carveout_66, carveout_0)
+
+    @skipCUDAIfNotRocm
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    def test_sm_carveout_hipblaslt_sm_count_target(self, device) -> None:
+        # The SM carveout reaches hipBLASLt as the matmul descriptor attribute
+        # HIPBLASLT_MATMUL_DESC_SM_COUNT_TARGET = cu_count - carveout. The target does
+        # not guarantee a change in the launched grid, so check the value hipBLASLt
+        # receives instead. hipBLASLt logs each hipblasLtMatmulDescSetAttribute call
+        # with HIPBLASLT_LOG_MASK=16 (API trace). It reads the mask once, when its
+        # first API call runs, so the calls run in a fresh process that has it set.
+        if _get_torch_rocm_version() < (10, 0):
+            self.skipTest("SM carveout is passed as SM_COUNT_TARGET only on ROCm 10.0 or later")
+        cu_count = torch.cuda.get_device_properties(device).multi_processor_count
+        carveout = 66
+        script = r"""
+import torch
+
+torch.cuda.set_device(__DEVICE__)
+dtype = __DTYPE__
+x = torch.randn(256, 256, device="cuda", dtype=torch.float32).to(dtype)
+y = torch.randn(256, 256, device="cuda", dtype=torch.float32).to(dtype).t()
+scale = torch.ones((), device="cuda", dtype=torch.float32)
+
+def run(label, carveout):
+    print(f"STEP {label}", flush=True)
+    torch._C._set_sm_carveout_experimental(carveout)
+    torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+
+run("no_carveout", None)
+run("carveout_0", 0)
+run("carveout", __CARVEOUT__)
+run("no_carveout_again", None)
+print("DONE", flush=True)
+"""
+        script = (
+            script.replace("__DEVICE__", repr(device))
+            .replace("__DTYPE__", repr(e4m3_type))
+            .replace("__CARVEOUT__", str(carveout))
+        )
+        env = dict(os.environ, HIPBLASLT_LOG_MASK="16")
+        for var in ("HIPBLASLT_LOG_LEVEL", "HIPBLASLT_LOG_FILE"):
+            env.pop(var, None)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout[-4000:])
+        self.assertIn("DONE", proc.stdout)
+
+        # hipBLASLt logs the attribute value through a void*, so it is printed in hex:
+        # "... attr=MATMUL_DESC_SM_COUNT_TARGET ... bufData=0x<value>".
+        sm_count_target = re.compile(r"attr=MATMUL_DESC_SM_COUNT_TARGET\b.*?bufData=(0x[0-9a-fA-F]+)")
+        targets = {}
+        step = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("STEP "):
+                step = line[len("STEP "):]
+                targets[step] = []
+            elif step is not None:
+                match = sm_count_target.search(line)
+                if match:
+                    targets[step].append(int(match.group(1), 16))
+
+        info = f"cu_count={cu_count} sm_count_target per step={targets}\n{proc.stdout[-4000:]}"
+        # The attribute is only set while a carveout is set.
+        self.assertEqual(targets["no_carveout"], [], info)
+        self.assertEqual(targets["carveout_0"], [cu_count], info)
+        self.assertEqual(targets["carveout"], [cu_count - carveout], info)
+        self.assertEqual(targets["no_carveout_again"], [], info)
 
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
