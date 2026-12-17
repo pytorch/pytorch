@@ -482,7 +482,13 @@ def _wrap_sync_node(
                 if user in visited:
                     return False
                 if user.op == "output":
-                    return sync_is_bwd
+                    # Joint output.args mixes the forward and backward slices.
+                    # An external backward wait_event's partition-scoped deps
+                    # are graph inputs (primals, SymInts, tangents). Only a
+                    # backward dep may be rewritten; replacing a forward
+                    # placeholder here makes forward extraction see
+                    # getitem(backward control_deps) as an output.
+                    return sync_is_bwd and is_bwd_node(dep)
                 return is_bwd_node(user) == sync_is_bwd
 
             return pred
@@ -495,9 +501,18 @@ def _wrap_sync_node(
             if user.op == "output":
                 return dep_is_bwd
             # Backward syncs are invalidated wholesale during forward extraction,
-            # so forward-partition users (e.g. epilogue must_be_in_forward copy_
-            # nodes at the end of the joint graph) must never depend on them.
-            if sync_is_bwd and is_fwd_node(user):
+            # so a user that lives in forward must not be rewired through them.
+            # Explicit forward tags always stay put. Untagged nodes
+            # (partitioner_tag is None: from_fun view regenerations and forward
+            # RNG offset updates emitted after backward tagging ends) are
+            # forward too, unless they consume a backward dep. Untagged
+            # backward epilogue nodes (mutated-tangent copy_, backward RNG
+            # offset) read backward deps and still need this ordering edge.
+            if (
+                sync_is_bwd
+                and not is_bwd_node(user)
+                and (is_fwd_node(user) or not dep_is_bwd)
+            ):
                 return False
             return True
 

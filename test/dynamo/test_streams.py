@@ -508,6 +508,124 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertEqual(bwd_arg.meta.get("partitioner_tag"), bwd_tag)
         graph.lint()
 
+    @parametrize("bwd_tag", ["is_backward", "must_be_in_backward"])
+    def test_bwd_sync_does_not_rewire_untagged_forward_users(
+        self, bwd_tag: str
+    ) -> None:
+        # Forward epilogue nodes emitted after backward tagging ends
+        # (from_fun view regenerations, forward RNG offset updates) have
+        # partitioner_tag None. A backward sync must not thread them through
+        # its control_deps. Untagged users of a backward dep are backward
+        # epilogue and stay ordered after the sync. An explicit forward tag
+        # stays put even when its dep is backward.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        buf = graph.placeholder("buf")
+        buf.meta["val"] = torch.ones(4)
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.ones(4)
+        fwd_val = graph.call_function(torch.ops.aten.add.Tensor, (x, 1))
+        fwd_val.meta.update({"val": torch.ones(4), "partitioner_tag": "is_forward"})
+
+        bwd_dep = graph.call_function(torch.ops.aten.mul.Tensor, (x, 2))
+        bwd_dep.meta.update({"val": torch.ones(4), "partitioner_tag": "is_backward"})
+
+        bwd_sync = graph.call_function(torch.ops.streams.record_event.default, (0, 0))
+        bwd_sync.meta["partitioner_tag"] = bwd_tag
+
+        # Untagged forward view of a forward value. No partitioner_tag.
+        fwd_view = graph.call_function(torch.ops.aten.select.int, (fwd_val, 0, 0))
+        fwd_view.meta["val"] = torch.ones(())
+
+        bwd_user = graph.call_function(torch.ops.aten.mul.Tensor, (fwd_val, 3))
+        bwd_user.meta.update({"val": torch.ones(4), "partitioner_tag": "is_backward"})
+
+        # Untagged backward epilogue reading a backward dep.
+        bwd_epi = graph.call_function(torch.ops.aten.add.Tensor, (bwd_dep, 1))
+        bwd_epi.meta["val"] = torch.ones(4)
+
+        # Explicit forward user of a backward dep must not be rewired either.
+        fwd_copy = graph.call_function(torch.ops.aten.copy_.default, (buf, bwd_dep))
+        fwd_copy.meta.update(
+            {"val": torch.ones(4), "partitioner_tag": "must_be_in_forward"}
+        )
+
+        graph.output((fwd_view, bwd_user, bwd_epi))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        self.assertEqual(fwd_view.args, (fwd_val, 0, 0))
+        self.assertEqual(fwd_copy.args, (buf, bwd_dep))
+        for user in (bwd_user, bwd_epi):
+            arg = user.args[0]
+            self.assertIs(arg.target, operator.getitem)
+            self.assertIs(arg.args[0].target, control_deps)
+            self.assertEqual(arg.meta.get("partitioner_tag"), bwd_tag)
+        graph.lint()
+
+    @parametrize("bwd_tag", ["is_backward", "must_be_in_backward"])
+    def test_bwd_external_wait_does_not_rewrite_forward_outputs(
+        self, bwd_tag: str
+    ) -> None:
+        # External wait_event (event recorded outside the graph) threads
+        # partition-scoped placeholders through control_deps. The joint output
+        # also returns those forward placeholders; only backward deps may be
+        # rewritten there.
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        primal = graph.placeholder("primals_1")
+        primal.meta.update({"val": torch.ones(4), "partitioner_tag": "is_forward"})
+        tangent = graph.placeholder("tangents_1")
+        tangent.meta.update({"val": torch.ones(()), "partitioner_tag": "is_backward"})
+
+        fwd_out = graph.call_function(torch.ops.aten.sum.default, (primal,))
+        fwd_out.meta.update({"val": torch.ones(()), "partitioner_tag": "is_forward"})
+
+        # No matching record_event: the event was recorded outside the graph.
+        wait = graph.call_function(torch.ops.streams.wait_event.default, (0, 0))
+        wait.meta["partitioner_tag"] = bwd_tag
+
+        # Uses the primal on the backward stream so the primal is a
+        # partition-scoped dep, and is itself an output so DCE keeps it.
+        bwd_user = graph.call_function(torch.ops.aten.mul.Tensor, (primal, tangent))
+        bwd_user.meta.update({"val": torch.ones(4), "partitioner_tag": "is_backward"})
+
+        graph.output((primal, fwd_out, bwd_user, tangent))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        out = next(n for n in graph.nodes if n.op == "output")
+        flat_outs = torch.utils._pytree.tree_leaves(out.args)
+        self.assertIn(primal, flat_outs)
+        self.assertIn(fwd_out, flat_outs)
+        # The tangent placeholder is backward, so its output use is rewritten.
+        self.assertNotIn(tangent, flat_outs)
+        rewritten = [
+            n
+            for n in flat_outs
+            if isinstance(n, torch.fx.Node) and n.target is operator.getitem
+        ]
+        self.assertEqual(len(rewritten), 1)
+        self.assertIs(rewritten[0].args[0].target, control_deps)
+        # Backward compute users of the forward primal are still ordered.
+        self.assertIs(bwd_user.args[0].target, operator.getitem)
+        self.assertIs(bwd_user.args[0].args[0].target, control_deps)
+        graph.lint()
+
     def test_empty_synchronize_event_anchors_record(self) -> None:
         self._assert_empty_sync_anchors_record(
             torch.ops.streams.synchronize_event.default, (0,)

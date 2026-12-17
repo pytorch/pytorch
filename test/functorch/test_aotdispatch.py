@@ -12064,6 +12064,140 @@ def forward(self, primals_1, tangents_1):
                 f"{tag}/{part_name}: backward control_deps missing from bw_module",
             )
 
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("tag", ["must_be_in_backward", "is_backward"])
+    def test_bwd_sync_preserves_untagged_forward_view(self, tag):
+        """Untagged forward epilogue views (partitioner_tag is None) must not be
+        rewired through a backward sync. Forward extraction would otherwise
+        fail with 'Node select was invalid, but is output'."""
+        import torch.fx as fx
+        from torch._functorch._aot_autograd.streams import (
+            _SYNC_OPS,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import (
+            control_deps as cd_hop,
+        )
+
+        g = fx.Graph()
+        with FakeTensorMode():
+            t = torch.randn(4)
+            row = t[0]
+        p_x = g.placeholder("primals_0")
+        p_x.meta = {"val": t}
+        tang = g.placeholder("tangents_0")
+        tang.meta = {"val": row}
+
+        fwd_val = g.call_function(torch.ops.aten.add.Tensor, (p_x, 1))
+        fwd_val.meta = {"val": t, "partitioner_tag": "is_forward"}
+
+        bwd_sync = g.call_function(_SYNC_OPS[0], (0, 0))
+        bwd_sync.meta = {"partitioner_tag": tag}
+
+        # No partitioner_tag: stands in for a from_fun view regenerated
+        # after backward tagging has ended.
+        fwd_view = g.call_function(torch.ops.aten.select.int, (fwd_val, 0, 0))
+        fwd_view.meta = {"val": row}
+
+        bwd_mul = g.call_function(torch.ops.aten.mul.Tensor, (fwd_val, tang))
+        bwd_mul.meta = {"val": row, "partitioner_tag": "is_backward"}
+
+        g.output((fwd_view, bwd_mul))
+        gm = fx.GraphModule(torch.nn.Module(), g)
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        self.assertEqual(
+            fwd_view.args,
+            (fwd_val, 0, 0),
+            f"{tag}: untagged forward view was rewired through backward sync",
+        )
+
+        for part_name, part_fn in (
+            ("min_cut", min_cut_rematerialization_partition),
+            ("default", default_partition),
+        ):
+            fw_mod, bw_mod = part_fn(copy.deepcopy(gm), [t, row], num_fwd_outputs=1)
+            fw_mod.graph.lint()
+            bw_mod.graph.lint()
+            self.assertTrue(
+                any(n.target is torch.ops.aten.select.int for n in fw_mod.graph.nodes),
+                f"{tag}/{part_name}: untagged forward view missing from fw_module",
+            )
+            self.assertFalse(
+                any(
+                    n.target is cd_hop
+                    and n.meta.get("partitioner_tag")
+                    in ("is_backward", "must_be_in_backward")
+                    for n in fw_mod.graph.nodes
+                ),
+                f"{tag}/{part_name}: backward control_deps leaked into fw_module",
+            )
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("tag", ["must_be_in_backward", "is_backward"])
+    def test_bwd_external_wait_does_not_rewrite_forward_outputs(self, tag):
+        """A backward wait_event on an external event must not replace forward
+        placeholders in the joint output. That rewrite fails forward extraction
+        with 'Node getitem was invalid, but is output'."""
+        import torch.fx as fx
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import (
+            control_deps as cd_hop,
+        )
+
+        g = fx.Graph()
+        with FakeTensorMode():
+            t = torch.randn(4)
+            scalar = t.sum()
+        primal = g.placeholder("primals_0")
+        primal.meta = {"val": t, "partitioner_tag": "is_forward"}
+        tangent = g.placeholder("tangents_0")
+        tangent.meta = {"val": scalar, "partitioner_tag": "is_backward"}
+
+        fwd_out = g.call_function(torch.ops.aten.sum.default, (primal,))
+        fwd_out.meta = {"val": scalar, "partitioner_tag": "is_forward"}
+
+        # Event index is not recorded in this graph, so the wait is external
+        # and its live placeholders are partition-scoped.
+        wait = g.call_function(torch.ops.streams.wait_event.default, (0, 0))
+        wait.meta = {"partitioner_tag": tag}
+        bwd_user = g.call_function(torch.ops.aten.mul.Tensor, (primal, tangent))
+        bwd_user.meta = {"val": t, "partitioner_tag": "is_backward"}
+
+        g.output((primal, fwd_out, bwd_user))
+        gm = fx.GraphModule(torch.nn.Module(), g)
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        flat_outs = pytree.tree_leaves(g.output_node().args)
+        self.assertIn(primal, flat_outs)
+        self.assertIn(fwd_out, flat_outs)
+
+        for part_name, part_fn in (
+            ("min_cut", min_cut_rematerialization_partition),
+            ("default", default_partition),
+        ):
+            fw_mod, bw_mod = part_fn(copy.deepcopy(gm), [t, scalar], num_fwd_outputs=2)
+            fw_mod.graph.lint()
+            bw_mod.graph.lint()
+            fw_out_node = fw_mod.graph.output_node()
+            fw_leaves = pytree.tree_leaves(fw_out_node.args)
+            self.assertFalse(
+                any(
+                    isinstance(n, fx.Node)
+                    and n.target is operator.getitem
+                    and isinstance(n.args[0], fx.Node)
+                    and n.args[0].target is cd_hop
+                    for n in fw_leaves
+                ),
+                f"{tag}/{part_name}: forward output goes through backward control_deps",
+            )
+            self.assertTrue(
+                any(n.target is cd_hop for n in bw_mod.graph.nodes),
+                f"{tag}/{part_name}: backward control_deps missing from bw_module",
+            )
+
 
 class TestPartitioningDevice(AOTTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -12264,6 +12398,86 @@ class TestPartitioningDevice(AOTTestCase):
         self.assertEqual(out_test, out_ref, atol=1e-4, rtol=1e-4)
         self.assertEqual(x_test.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
         self.assertEqual(w_test.grad, w_ref.grad, atol=1e-4, rtol=1e-4)
+
+    @onlyAccelerator
+    def test_bwd_external_wait_event_compiles(self, device):
+        """External wait_event in a backward hook must not rewrite forward outputs.
+
+        torch.compile(dynamic=True) of this function crashes with
+        AssertionError: Node getitem was invalid, but is output
+        when the backward wait rewrites a primal or SymInt in output.args.
+        """
+        device_mod = torch.get_device_module(torch.device(device).type)
+        ev = device_mod.Event()
+        ev.record()
+
+        def fn(x):
+            s = x.shape[0]
+            z = x.sum()
+
+            def hook(grad):
+                device_mod.current_stream().wait_event(ev)
+                return grad * 2.0
+
+            z.register_hook(hook)
+            return s, z
+
+        torch.manual_seed(0)
+        x_ref = torch.randn(4, device=device, requires_grad=True)
+        s_ref, z_ref = fn(x_ref)
+        z_ref.backward()
+
+        x = x_ref.detach().clone().requires_grad_(True)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="aot_eager", dynamic=True)
+        s, z = compiled(x)
+        self.assertEqual(s, s_ref)
+        self.assertEqual(z, z_ref)
+        z.backward()
+        device_mod.synchronize()
+        self.assertEqual(x.grad, x_ref.grad)
+
+    @onlyAccelerator
+    def test_bwd_hook_sync_untagged_forward_view_compiles(self, device):
+        """A backward-hook stream sync plus a lazily regenerated forward view
+        must compile. The view's from_fun epilogue node is untagged and used
+        to be rewired through the backward sync, failing with
+        AssertionError: Node select was invalid, but is output.
+        """
+        device_mod = torch.get_device_module(torch.device(device).type)
+
+        def fn(x, w):
+            y = x @ w
+
+            def hook(grad):
+                ev = device_mod.Event()
+                ev.record()
+                device_mod.current_stream().wait_event(ev)
+                return grad * 2.0
+
+            y.register_hook(hook)
+            t = (x + 1.0).clone()
+            v = t[0]
+            t.add_(2.0)
+            return v, y.sum()
+
+        torch.manual_seed(0)
+        x_ref = torch.randn(4, 4, device=device, requires_grad=True)
+        w_ref = torch.randn(4, 4, device=device, requires_grad=True)
+        v_ref, s_ref = fn(x_ref, w_ref)
+        s_ref.backward()
+
+        x = x_ref.detach().clone().requires_grad_(True)
+        w = w_ref.detach().clone().requires_grad_(True)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        v, s = compiled(x, w)
+        self.assertEqual(v, v_ref)
+        self.assertEqual(s, s_ref)
+        s.backward()
+        device_mod.synchronize()
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(w.grad, w_ref.grad)
 
     @onlyAccelerator
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
