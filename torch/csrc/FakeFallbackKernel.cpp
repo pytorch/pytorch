@@ -431,7 +431,7 @@ std::function<py::object(py::object)> make_fake_device_stamp(
     if (!THPVariable_Check(obj.ptr())) {
       return obj;
     }
-    at::Tensor t = THPVariable_Unpack(obj.ptr());
+    const at::Tensor& t = THPVariable_Unpack(obj.ptr());
     if (!t.defined() || t.is_fake()) {
       return obj;
     }
@@ -1134,11 +1134,6 @@ void fakeFallback(
           }
         });
   }
-  auto* modeless_fallback = at::impl::getModelessFakeFallback();
-  if (mode == nullptr && modeless_fallback != nullptr) {
-    modeless_fallback(op, dispatchKeySet, stack);
-    return;
-  }
   if (mode == nullptr) {
     unsupported(op, "fake tensors without a mode");
   }
@@ -1170,6 +1165,19 @@ void fakeFallback(
             .add(c10::DispatchKey::Meta),
         stack);
     return;
+  }
+
+  // Keep in sync with the Storage check in validate() in fake_tensor.py
+  for (const auto i : c10::irange(num_arguments)) {
+    const auto& arg = (*stack)[arguments_begin + i];
+    TORCH_CHECK(
+        !arg.isStorage() || arg.toStorage().device().is_meta(),
+        "Found a real storage on device ",
+        arg.toStorage().device(),
+        " in ",
+        op.operator_name(),
+        ", but a fake mode can only use fake (meta) storages. Copy it outside "
+        "the mode.");
   }
 
   bool has_mode_fakes = false;

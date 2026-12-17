@@ -28,27 +28,34 @@ from .heuristics.template.triton import (
     ROCmConfigHeuristic,
     XPUConfigHeuristic,
 )
+from .kernel_configs import kernel_config_rules, lookup_kernel_configs
 from .kernel_inputs import KernelInputs, MMKernelInputs
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
 from .runtime.hints import DeviceProperties, ReductionHint
 from .scheduler import BaseSchedulerNode, Scheduler, WhyNoFuse
 from .select_algorithm import ExternKernelChoice
-from .utils import _use_autotune_backend, get_current_backend, ModularIndexingUse
+from .utils import (
+    _use_autotune_backend,
+    get_current_backend,
+    is_gpu,
+    ModularIndexingUse,
+)
 from .virtualized import V
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
     from functools import partial
 
     from triton import Config as TritonConfig
 
     from . import ir
-    from .codegen.common import KernelTemplate
+    from .codegen.common import BackendFeature, KernelTemplate
     from .codegen.simd_kernel_features import SIMDKernelFeatures
     from .codegen.triton import TritonKernel
     from .ir import ChoiceCaller
+    from .kernel_configs import KernelConfig, KernelDescriptor
     from .kernel_template_choice import KernelTemplateChoice
 
     from torch.utils._ordered_set import OrderedSet  # isort: skip
@@ -135,6 +142,34 @@ class FusionScore:
         )
 
 
+def _backend_features(device_type: str | None) -> OrderedSet[BackendFeature] | None:
+    """The features of device_type's Inductor backend; None without one."""
+    if device_type is None:
+        return None
+    from .codegen.common import (
+        get_backend_features,
+        get_scheduling_for_device,
+        init_backend_registration,
+    )
+
+    # the graph registers the backends and caches the lookup; decompositions
+    # run before there is a graph
+    cached = getattr(V.graph, "get_backend_features", None)
+    if cached is None:
+        init_backend_registration()
+    if get_scheduling_for_device(device_type) is None:
+        return None  # no Inductor backend, e.g. meta tensors during tracing
+    return cached(device_type) if cached else get_backend_features(device_type)
+
+
+def _numel_hint(numel: int | sympy.Expr | None) -> int | None:
+    if numel is None:
+        return None
+    if isinstance(numel, sympy.Expr) and not numel.is_number:
+        return V.graph.sizevars.optimization_hint(numel)
+    return int(numel)
+
+
 class InductorChoices:
     """
     This class contains a collection of default heuristics that affect performance of our generated
@@ -151,6 +186,10 @@ class InductorChoices:
     must implement uuid() for cache key computation. When multiple handlers
     are configured, the first handler that overrides each method is used.
     """
+
+    # Version of the torch._inductor.kernel_configs API that an override of
+    # extra_kernel_configs targets. Overrides must set it; a mismatch disables them.
+    kernel_config_api_version: int | None = None
 
     def get_config_heuristics(
         self, device_type: str | None = "cuda"
@@ -270,7 +309,9 @@ class InductorChoices:
 
         Default is a no-op. Subclasses may override to inject additional
         autotuning candidates. Backward calls provide sixteen input nodes, four
-        subgraphs, and the output buffers in ``mutated_inputs``.
+        subgraphs, and the output buffers in ``mutated_inputs``. The output
+        buffers (dq and dv in ``mutated_inputs``, dk in ``layout``) may be wider
+        than the inputs when the backward HOP is called with ``grad_dtype``.
         """
         return choices
 
@@ -385,7 +426,6 @@ class InductorChoices:
             return True
         # Since the following backends are not using get_mm_configs yet through the singular call,
         if not (config.max_autotune or config.max_autotune_gemm):
-            # no danger of using other backends than ATEN
             if not config.max_autotune_allow_flexible_layouts and op_name not in [
                 # The historical implementation for mm and addmm allowed had flexible layouts in the
                 # not max-autotune world
@@ -394,7 +434,12 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            return False
+            # Templates need a fixed layout. Only extern choices can keep a
+            # flexible one.
+            return any(
+                not isinstance(ktc.template, ExternKernelChoice)
+                for ktc in adjusted_choices
+            )
 
         if not config.max_autotune_allow_flexible_layouts:
             # we always need to fix the layout
@@ -538,6 +583,12 @@ class InductorChoices:
         """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations"""
         return kernel_kwargs
 
+    def extra_kernel_configs(self, kernel: KernelDescriptor) -> Sequence[KernelConfig]:
+        """Hook to add autotuning configs to a generated Triton kernel. Called once
+        per kernel at codegen; see torch._inductor.kernel_configs."""
+        rules = kernel_config_rules(config.triton.extra_kernel_configs)
+        return lookup_kernel_configs(rules, kernel)
+
     def override_best_choice(
         self,
         best_choice: ChoiceCaller,
@@ -545,6 +596,14 @@ class InductorChoices:
     ) -> ChoiceCaller:
         """Hook to override the autotuning best choice after benchmarking."""
         return best_choice
+
+    def extern_choice_preference(self, timings: dict[ChoiceCaller, float]) -> float:
+        """Factor by which another choice must beat the fastest ExternKernelCaller
+        choice of an autotuned op, given the op's benchmark ``timings``. It applies
+        at autotuning selection, in ``MultiTemplateBuffer.get_min_choice`` and in
+        the MultiTemplateBuffer fusion decisions; values <= 1.0 disable it. The
+        default is config.max_autotune_extern_gemm_preference."""
+        return config.max_autotune_extern_gemm_preference
 
     def multi_template_fusion_decision(
         self,
@@ -576,7 +635,7 @@ class InductorChoices:
         *,
         numel: int | sympy.Expr | None = None,
         reduction_numel: int | sympy.Expr | None = None,
-        kind: ModularIndexingUse,
+        kind: ModularIndexingUse | Callable[[], ModularIndexingUse],
     ) -> bool:
         """
         Decide whether a load/store index may contain ModularIndexing/FloorDiv
@@ -590,13 +649,80 @@ class InductorChoices:
         (an int or an expression of the graph's size variables); a reduction
         also passes reduction_numel, the number of elements reduced into each
         output, so that an override can tell 64 sums of 4097 elements from
-        4097 sums of 64.
+        4097 sums of 64. A callable kind (View.create classifies a view by
+        tracing its loads) is only called when the answer depends on it.
 
-        The default follows config.avoid_modular_indexing for every device
-        and construct. Override it through V.set_choices_handler to decide
-        per backend, construct or size.
+        config.avoid_modular_indexing forces the answer. Otherwise backends
+        that declare BackendFeature.PREFER_AFFINE_INDEXING (MTIA, Pallas) get
+        affine indices, everything that is not a Triton GPU backend
+        (including a device without an Inductor backend, such as meta tensors
+        during tracing) inlines as before, and Triton GPU backends (CUDA,
+        ROCm, XPU and out-of-tree ones) follow what benchmarks on CUDA
+        showed: splitting a reduction at a dim boundary when its flat split
+        loads through FloorDiv/ModularIndexing and iterating a strided
+        slice_scatter in split space are faster at nearly every size (a
+        reduction over dims that are row-major contiguous in every operand
+        keeps the flat split, which leaves only the modulus of its masked
+        tail; reductions over the same ranges that read a common buffer split
+        alike so that they still fuse, the first one lowered deciding, which
+        makes the answer to "reduction_linear" also keep the flat split of a
+        later sibling whose loads need ModularIndexing), realizing a merged
+        view only pays off for large tensors of fresh compute when it costs
+        no pass of its own (kind "view": several users, or computed from the
+        result of a reduction over the same elements, reading its large
+        inputs in row-major order; "view_pass" and a copy of an existing
+        buffer never do), and the alternatives to %, // for repeat, roll,
+        index arithmetic and loop reindexing are slower than the modular
+        index. The one exception that holds in every mode: index arithmetic
+        on an affine-preferring backend without indirect indexing (Pallas)
+        has no affine form there and stays inlined.
+        TORCHINDUCTOR_AVOID_MODULAR_INDEXING=0 restores inlining on
+        every backend; with the heuristic, the reductions that split at a dim
+        boundary on Triton GPUs regroup partial sums and no longer match the
+        previous release bitwise, except under config.batch_invariant, which
+        keeps the flat split. Of the sizes, the heuristic only uses numel, for
+        views.
         """
-        return not config.avoid_modular_indexing
+        from .codegen.common import BackendFeature
+        from .ir import get_device_type, is_triton
+
+        if config.avoid_modular_indexing is not None and kind != "index":
+            return not config.avoid_modular_indexing
+        if isinstance(device, str):
+            device = torch.device(device)
+        device_type = get_device_type(device)
+        features = _backend_features(device_type)
+        if (
+            kind == "index"
+            and features is not None
+            and BackendFeature.PREFER_AFFINE_INDEXING in features
+            and BackendFeature.INDIRECT_INDEXING not in features
+        ):
+            return True  # a gather can only be expressed as a direct index here
+        if config.avoid_modular_indexing is not None:
+            return not config.avoid_modular_indexing
+        if device_type is None or features is None:
+            return True
+        if BackendFeature.PREFER_AFFINE_INDEXING in features:
+            return False
+        if not (is_gpu(device_type) and is_triton(device_type)):
+            return True
+        if callable(kind):
+            # every view kind inlines below the threshold, so skip the trace
+            hint = _numel_hint(numel)
+            if hint is not None and hint < config.realize_modular_view_min_numel:
+                return True
+            kind = kind()
+        if kind == "reduction":
+            # the dim-aligned split is not stable across batch sizes
+            # everywhere the flat split is
+            return config.batch_invariant
+        if kind == "slice_scatter":
+            return False
+        if kind == "view":
+            hint = _numel_hint(numel)
+            return hint is None or hint < config.realize_modular_view_min_numel
+        return True
 
     @staticmethod
     def should_use_cooperative_reduction(
@@ -679,7 +805,7 @@ class InductorChoices:
 
         # If multi_kernel is enabled, we do more aggressive persistent reduction.
         # This may result in some persistent reductions slower than the
-        # corresponding non-persistent reductions. MultiKernel will do benchmarking
+        # corresponding non-persistent reductions. BenchmarkedMultiKernel will do benchmarking
         # to pick the faster one.
         if config.triton.multi_kernel:
             threshold *= 16

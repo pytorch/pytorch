@@ -623,6 +623,7 @@ def l1_loss(
     size_average: bool | None = None,
     reduce: bool | None = None,
     reduction: str = "mean",
+    weight: TensorLikeType | None = None,
 ) -> TensorLikeType:
     """
     Reference implementation of torch.nn.functional.l1_loss
@@ -634,6 +635,17 @@ def l1_loss(
         reduction = _get_string_reduction_arg(size_average=size_average, reduce=reduce)
     _check_reduction_value(reduction)
     loss = torch.abs(input - target)
+    if weight is not None:
+        torch._check(
+            weight.shape == input.shape,
+            lambda: "Weights and input must have the same size.",
+        )
+        weighted_loss = loss * weight
+        if reduction == "sum":
+            return torch.sum(weighted_loss)
+        elif reduction == "mean":
+            return torch.sum(weighted_loss) / torch.sum(weight)
+        return weighted_loss
     return _apply_loss_reduction(loss, reduction)
 
 
