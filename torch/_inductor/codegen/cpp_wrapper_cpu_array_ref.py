@@ -619,6 +619,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
 
     @override
     def generate_return(self, output_refs: list[str]):
+        self._end_call_site_record()
         cst_names = V.graph.constants.keys()
         arr_iface = (
             not V.graph.is_const_graph
