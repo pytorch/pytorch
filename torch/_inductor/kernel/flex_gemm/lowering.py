@@ -439,13 +439,24 @@ def require_tma_loadable_tile_captures(
 
     sizevars = V.graph.sizevars
 
-    def loadable(arg: TensorBox, unit_dims: tuple[int, ...], alignment: int) -> bool:
-        if ir.is_storage_and_layout(arg) and isinstance(
+    def is_flexible(arg: TensorBox) -> bool:
+        return ir.is_storage_and_layout(arg) and isinstance(
             arg.get_layout(), ir.FlexibleLayout
-        ):
-            # strides are not final yet; the require below freezes it in place
-            return False
+        )
+
+    def final_stride(arg: TensorBox) -> list[Any] | None:
+        # a flexible layout is judged by the padded strides freeze_layout gives it
+        if is_flexible(arg):
+            return list(ir.fixed_layout_snapshot(arg).stride)
         stride = arg.maybe_get_stride_hint()
+        return None if stride is None else list(stride)
+
+    def freeze_in_place(arg: TensorBox) -> None:
+        if is_flexible(arg):
+            ir.as_storage_and_layout(arg, freeze=False)[0].data.freeze_layout()
+
+    def loadable(arg: TensorBox, unit_dims: tuple[int, ...], alignment: int) -> bool:
+        stride = final_stride(arg)
         if stride is None:
             return False
         for unit in unit_dims:
@@ -467,11 +478,7 @@ def require_tma_loadable_tile_captures(
                 # QuACK's batched vector ABI requires unit vector stride and
                 # a batch stride divisible by 4 elements after squeezing.
                 vector_dim = -1 if kind == "row" else -2
-                # flexible strides are not final; the require freezes them in place
-                flexible = ir.is_storage_and_layout(arg) and isinstance(
-                    arg.get_layout(), ir.FlexibleLayout
-                )
-                stride = None if flexible else arg.maybe_get_stride()
+                stride = final_stride(arg)
                 if (
                     stride is None
                     or not statically_known_equal(stride[vector_dim], 1)
@@ -485,12 +492,16 @@ def require_tma_loadable_tile_captures(
                             arg, ir.FlexibleLayout.contiguous_strides(padded)
                         ),
                     )
+                else:
+                    freeze_in_place(arg)
             else:
                 arg = cast(TensorBox, ir.ExternKernel.require_contiguous(arg))
         alignment = max(16 // arg.get_dtype().itemsize, 1)
         if kind in unit_dims and ir.is_unaligned(arg):
             arg = ir.ExternKernel.copy_input(arg)
-        if kind in unit_dims and not loadable(arg, unit_dims[kind], alignment):
+        if kind in unit_dims and loadable(arg, unit_dims[kind], alignment):
+            freeze_in_place(arg)
+        elif kind in unit_dims:
             *outer, n = arg.get_size()
             padded = [*outer, ceildiv(n, alignment) * alignment]
             arg = cast(
