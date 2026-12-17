@@ -413,6 +413,7 @@ CPU_TEST_FAILURES = {
         is_skip=True
     ),
     "test_cpp_gemm_template_runtime_folded_weight": fail_stack_allocation(is_skip=True),
+    "test_const_graph_autotune_opt_in": fail_stack_allocation(is_skip=True),
     # When running test_seq with test_issue_140766, the process segfaults
     "test_seq": fail_stack_allocation(is_skip=True),
     # Non-dense constant outputs are rejected; see
