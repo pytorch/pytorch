@@ -4096,6 +4096,10 @@ Args:
               &::c10d::Backend::endCoalescing,
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_cancel_coalescing",
+              &::c10d::Backend::cancelCoalescing,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "supports_tensor_alloc",
               [](::c10d::Backend& self, c10::Device device) {
                 return self.supportsTensorAlloc(device.index());

@@ -162,6 +162,7 @@ class CoalescingProcessGroup(test_c10d_common.DummyProcessGroup):
         super().__init__(rank, world)
         self.start_coalescing_count = 0
         self.end_coalescing_count = 0
+        self.cancel_coalescing_count = 0
 
     @property
     def supports_coalescing(self):
@@ -173,6 +174,9 @@ class CoalescingProcessGroup(test_c10d_common.DummyProcessGroup):
     def end_coalescing(self, device):
         self.end_coalescing_count += 1
         return create_work([])
+
+    def cancel_coalescing(self, device):
+        self.cancel_coalescing_count += 1
 
 
 class ReconfigurableProcessGroup(dist.ProcessGroup):
@@ -435,6 +439,25 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(pg.start_coalescing_count, 1)
         self.assertEqual(pg.end_coalescing_count, 1)
         self.assertEqual(len(cm.works), 1)
+
+    def test_coalescing_manager_error(self):
+        # Cancelling discards through the hook; it never ends the window.
+        pg = CoalescingProcessGroup(0, 1)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                raise ValueError("body failed")
+        self.assertEqual(pg.cancel_coalescing_count, 1)
+        self.assertEqual(pg.end_coalescing_count, 0)
+        # A mismatch ends the window, which leaves nothing to cancel.
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with _coalescing_manager(pg, torch.device("cpu")):
+                dist.all_reduce(torch.ones(2), group=pg)
+                dist.all_reduce(torch.ones(2), group=pg, config={"value": 1})
+        self.assertEqual(pg.end_coalescing_count, 1)
+        self.assertEqual(pg.cancel_coalescing_count, 1)
+        # No window is open, so there is nothing to cancel.
+        pg._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(pg.cancel_coalescing_count, 1)
 
     def test_coalescing_manager_start_error(self):
         class PG(CoalescingProcessGroup):
