@@ -32,15 +32,16 @@ from torch._C._distributed_c10d import (
     ReduceScatterOptions,
     WorkResult,
 )
-from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
+    at_least_x_gpu_in_world,
     MultiProcContinuousTest,
     MultiProcessTestCase,
     requires_gloo,
     requires_nccl,
     requires_nccl_version,
     skip_if_lt_x_gpu,
+    skip_if_lt_x_gpu_in_world,
 )
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
@@ -82,7 +83,7 @@ def coll_config(**kwargs):
     not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
 )
-@unittest.skipIf(not TEST_MULTIGPU, "NCCL test requires 2+ GPUs")
+@unittest.skipIf(not at_least_x_gpu_in_world(2), "NCCL test requires 2+ GPUs")
 class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
     @property
     def world_size(self):
@@ -97,7 +98,7 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
 
     def _init_process_group(self, *, store=None, high_priority_stream=False):
         self.assertEqual(os.environ["NCCL_GRAPH_MIXING_SUPPORT"], "0")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         opts = dist.ProcessGroupNCCL.Options()
         opts.is_high_priority_stream = high_priority_stream
         if store is None:
@@ -131,9 +132,11 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
         def false_branch(tensor):
             return tensor - 1
 
-        tensor = torch.full((4,), self.rank + 1, dtype=torch.float32, device=self.rank)
-        predicate = torch.tensor(True, device=self.rank)
-        capture_stream = torch.cuda.Stream(device=self.rank)
+        tensor = torch.full(
+            (4,), self.rank + 1, dtype=torch.float32, device=self.local_rank
+        )
+        predicate = torch.tensor(True, device=self.local_rank)
+        capture_stream = torch.cuda.Stream(device=self.local_rank)
         capture_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(capture_stream):
             all_reduce(tensor)
@@ -175,8 +178,10 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
         group_name = self._init_process_group()
         world_size = self.world_size
         num_cond_nodes = 40
-        levels = torch.arange(num_cond_nodes, device=self.rank)
-        predicates = torch.ones(num_cond_nodes, dtype=torch.bool, device=self.rank)
+        levels = torch.arange(num_cond_nodes, device=self.local_rank)
+        predicates = torch.ones(
+            num_cond_nodes, dtype=torch.bool, device=self.local_rank
+        )
 
         def all_reduce(tensor):
             result = torch.ops._c10d_functional.all_reduce(tensor, "sum", group_name)
@@ -210,9 +215,11 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
             tensor = nested(tensor)
             return all_reduce(tensor) / world_size
 
-        tensor = torch.full((4,), self.rank + 1, dtype=torch.float32, device=self.rank)
+        tensor = torch.full(
+            (4,), self.rank + 1, dtype=torch.float32, device=self.local_rank
+        )
         depths = (40, 0, 1, 20, 39, 40)
-        capture_stream = torch.cuda.Stream(device=self.rank)
+        capture_stream = torch.cuda.Stream(device=self.local_rank)
         capture_stream.wait_stream(torch.cuda.current_stream())
         graphs = []
         python_recursion_limit = sys.getrecursionlimit()
@@ -265,10 +272,10 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
                 store=dist.PrefixStore(str(generation), store),
                 high_priority_stream=high_priority_stream,
             )
-            send = torch.full((4,), self.rank + 1.0, device=self.rank)
+            send = torch.full((4,), self.rank + 1.0, device=self.local_rank)
             recv = torch.empty_like(send)
             parent_input = torch.ones_like(send)
-            pred = torch.tensor(True, device=self.rank)
+            pred = torch.tensor(True, device=self.local_rank)
 
             def exchange(send, recv):
                 ops = [
@@ -281,7 +288,7 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
             dist.all_reduce(parent_input, async_op=True).wait()
             exchange(send, recv)
             torch.cuda.synchronize()
-            stream = torch.cuda.Stream(device=self.rank)
+            stream = torch.cuda.Stream(device=self.local_rank)
             stream.wait_stream(torch.cuda.current_stream())
             graph = torch.cuda.CUDAGraph(keep_graph=True)
             try:
@@ -295,7 +302,7 @@ class ProcessGroupNCCL2ConditionalGraphTest(MultiProcessTestCase):
                         nccl_streams = waited_streams - {child_stream}
                         self.assertEqual(len(nccl_streams), 1)
                         pooled_stream = torch.cuda.ExternalStream(
-                            nccl_streams.pop(), device=self.rank
+                            nccl_streams.pop(), device=self.local_rank
                         )
                     finally:
                         graph.end_capture_to_conditional_node()
@@ -331,10 +338,10 @@ class ProcessGroupNCCL2GraphCleanupTest(MultiProcessTestCase):
         self._spawn_processes()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("cache_enabled,num_collectives", [(True, 512), (False, 1)])
     def test_graph_cleanup(self, device, cache_enabled, num_collectives) -> None:
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(torch.device(device).type, self.local_rank)
         torch.cuda.set_device(device)
         env = {
             "TORCH_NCCL_CUDA_EVENT_CACHE": str(int(cache_enabled)),
@@ -425,14 +432,14 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_watchdog_does_not_release_python_backed_tensor(self) -> None:
         class TensorSubclass(torch.Tensor):
             pass
@@ -448,7 +455,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         dist.barrier()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_wait_tensor_releases_work_tensors(self) -> None:
         output = torch.ops._c10d_functional.all_reduce(
             torch.ones(4, device=self.device), "sum", dist.group.WORLD
@@ -461,7 +468,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertIsNone(output_ref())
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_wait_tensors_releases_coalesced_work_tensors(self) -> None:
         outputs = torch.ops._c10d_functional.all_reduce_coalesced(
             [torch.ones(4, device=self.device) for _ in range(2)],
@@ -476,7 +483,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertEqual([ref() for ref in output_refs], [None, None])
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_retains_inputs_under_capture(self) -> None:
         torch.cuda.set_device(self.device)
         pg = dist.distributed_c10d._get_default_group()
@@ -498,7 +505,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             self.assertEqual([ref() for ref in refs], [None, None])
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_single_coalesced_op(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
         tensors = [torch.ones(4, device=self.device) for _ in range(2)]
@@ -510,7 +517,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         work.wait()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_result_callback_issues_collective(self) -> None:
         # Results are published with no queue lock held, so a result callback
         # may issue an op on the same group.
@@ -540,7 +547,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             self.assertNotEqual(threads[0], threading.get_ident())
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_future_result(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
         tensors = [torch.ones(4, device=self.device) for _ in range(2)]
@@ -553,7 +560,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertEqual(result, WorkResult.SUCCESS)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_p2p_future_result(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
         send_t = torch.full((4,), float(self.rank + 1), device=self.device)
@@ -589,7 +596,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_p2p_issue_error(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
         # Non-contiguous: issuing the batch fails its contiguity check on every
@@ -612,7 +619,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertEqual(t, torch.full_like(t, self.world_size))
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_shared_options_type(self) -> None:
         self.assertIs(dist.ProcessGroupNCCL2.Options, dist.ProcessGroupNCCL.Options)
         opts = dist.ProcessGroupNCCL2.Options()
@@ -623,7 +630,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 22), "Need NCCL 2.22+ for collective time estimation")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_time_estimate(self) -> None:
         torch.cuda.set_device(self.device)
         process_group = dist.distributed_c10d._get_default_group()
@@ -635,7 +642,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertGreater(context.estimated_time, 0)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_allocate_tensor(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         if not backend.supports_tensor_alloc(self.device):
@@ -649,7 +656,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_reduction_semantics(self) -> None:
         tensor = torch.ones(4, dtype=torch.bool, device=self.device)
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
@@ -672,7 +679,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 24), "Need NCCL 2.24+ for Float8")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_float8_reduction(self) -> None:
         if torch.cuda.get_device_capability(self.device) < (9, 0):
             self.skipTest("Float8 reductions require sm90 or newer")
@@ -682,7 +689,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             self.assertEqual(tensor, torch.full_like(tensor, self.world_size))
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_float4_transport(self) -> None:
         tensor = torch.full(
             (4,), self.rank + 1, dtype=torch.uint8, device=self.device
@@ -694,7 +701,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ephemeral_timeout(self) -> None:
         self.addCleanup(dist.set_timeout, self.timeout)
         dist.set_timeout(timedelta(seconds=3))
@@ -723,7 +730,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.fail("ephemeral timeout was not reset after collective completion")
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_all_gather_zero_sized(self) -> None:
         # All zero-sized outputs
         input_empty = torch.empty(0, device=self.device)
@@ -754,19 +761,19 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
                 )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_barrier_async_block_current_stream(self) -> None:
         # Catches #202500 where barrier ignored async_op and defaulted to host-blocking,
         # deadlocking when block_current_stream was called.
         store = dist.distributed_c10d._get_default_store()
         # Connect the ring first: the first collective blocks until peers join.
-        dist.barrier(device_ids=[self.rank])
+        dist.barrier(device_ids=[self.local_rank])
         for i in range(5):
             # Holding the peer back keeps rank 0's barrier pending, so a host sync
             # in block_current_stream() can't return.
             if self.rank != 0:
                 store.wait([f"barrier_block_go_{i}"], timedelta(seconds=60))
-            work = dist.barrier(async_op=True, device_ids=[self.rank])
+            work = dist.barrier(async_op=True, device_ids=[self.local_rank])
             work.block_current_stream()
             if self.rank == 0:
                 store.set(f"barrier_block_go_{i}", "1")
@@ -775,7 +782,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @requires_nccl()
     @requires_gloo()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_cpu_only_subgroup(self) -> None:
         self.assertIsNotNone(dist.group.WORLD.bound_device_id)
         pg = dist.new_group(backend="cpu:gloo")
@@ -788,7 +795,7 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @requires_nccl()
     @requires_gloo()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_cpu_only_subgroup_explicit_device_id(self) -> None:
         with self.assertRaisesRegex(
             RuntimeError, "No backend type associated with device type cuda"
@@ -818,9 +825,9 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             pass
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_work_outlives_process_group(self) -> None:
-        device = torch.device("cuda", self.rank)
+        device = torch.device("cuda", self.local_rank)
         torch.cuda.set_device(device)
         dist.init_process_group(
             "nccl2",
@@ -857,10 +864,10 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
         and torch.cuda.nccl.version() < (2, 30, 7),
         "nccl2 reconfigure requires RCCL 2.30.7 or later",
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("blocking_wait", [False, True])
     def test_reconfigure_old_work(self, blocking_wait: bool) -> None:
-        device = torch.device("cuda", self.rank)
+        device = torch.device("cuda", self.local_rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
         store = dist.FileStore(self.file_name, self.world_size)
@@ -998,7 +1005,7 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
         return dist.ProcessGroupNCCL2(store, self.rank, self.world_size, opts)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encryption_psk_validation(self) -> None:
         with self.assertRaisesRegex(ValueError, "NUL"):
             self._new_pg(_TEST_PSK + "\0")
@@ -1013,14 +1020,14 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
             self._new_pg(_TEST_PSK[::-1])
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encryption_psk_requires_first_group(self) -> None:
         self._new_pg(None)
         with self.assertRaisesRegex(RuntimeError, "first nccl2 group"):
             self._new_pg(_TEST_PSK)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encryption_psk_env(self) -> None:
         bad_psk = "y" * 31
         with mock.patch.dict(os.environ, {"TORCH_NCCL_ENCRYPTION_PSK": bad_psk}):
@@ -1038,9 +1045,9 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
             self._new_pg(None)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encryption_psk_split(self) -> None:
-        device = torch.device("cuda", self.rank)
+        device = torch.device("cuda", self.local_rank)
         dist.init_process_group(
             "nccl2",
             world_size=self.world_size,
@@ -1055,9 +1062,9 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encryption_psk_shrink(self) -> None:
-        device = torch.device("cuda", self.rank)
+        device = torch.device("cuda", self.local_rank)
         dist.init_process_group(
             "nccl2",
             world_size=self.world_size,
@@ -1074,9 +1081,9 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_encrypted_allreduce(self) -> None:
-        device = torch.device("cuda", self.rank)
+        device = torch.device("cuda", self.local_rank)
         torch.cuda.set_device(device)
         try:
             dist.init_process_group(
@@ -1114,11 +1121,11 @@ class _ProcessGroupNCCL2OptionsTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     def _check_all_reduce(self) -> None:
         t = torch.full((4,), float(self.rank), device=self.device)
@@ -1129,7 +1136,7 @@ class _ProcessGroupNCCL2OptionsTest(MultiProcContinuousTest):
 
 class ProcessGroupNCCL2CommPtrTest(_ProcessGroupNCCL2OptionsTest):
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_comm_ptr(self) -> None:
         # The legacy backend returns the communicator of the current device.
         torch.cuda.set_device(self.device)
@@ -1156,7 +1163,7 @@ class ProcessGroupNCCL2LazyInitTest(_ProcessGroupNCCL2OptionsTest):
         return opts
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_new_group_defers_comm(self) -> None:
         group = dist.new_group(pg_options=self._lazy_opts(), device_id=self.device)
         backend = group._get_backend(self.device)
@@ -1177,7 +1184,7 @@ class ProcessGroupNCCL2LazyInitTest(_ProcessGroupNCCL2OptionsTest):
         dist.destroy_process_group(group)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_new_group_with_nonmembers(self) -> None:
         # Only members bootstrap the communicator; non-members don't split.
         group = dist.new_group(
@@ -1209,7 +1216,7 @@ class ProcessGroupNCCL2DictConfigTest(_ProcessGroupNCCL2OptionsTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_requires_nccl_2_31(self) -> None:
         if torch.cuda.nccl.version() >= (2, 31, 0):
             self.skipTest("NCCL 2.31+ supports collective configs")
@@ -1222,7 +1229,7 @@ class ProcessGroupNCCL2DictConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_time_estimate_config(self) -> None:
         process_group = dist.distributed_c10d._get_default_group()
         tensor = torch.ones(1024, device=self.device)
@@ -1284,7 +1291,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize(
         "op",
         [
@@ -1312,7 +1319,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize(
         "op",
         [
@@ -1357,7 +1364,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize(
         "config, exc, error",
         [
@@ -1381,7 +1388,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_invalid_algorithm(self) -> None:
         group = dist.new_group(pg_options=self.opts(), device_id=self.device)
         try:
@@ -1394,7 +1401,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_all_to_all_splits(self) -> None:
         size = self.world_size
         tensor = torch.full((size * 2,), float(self.rank), device=self.device)
@@ -1418,7 +1425,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("name", ["all_reduce", "all_gather_single", "reduce_scatter_single"])
     @parametrize("native_batch", [False, True])
     def test_coalescing_config(self, name, native_batch) -> None:
@@ -1443,7 +1450,7 @@ class ProcessGroupNCCL2CollectiveConfigTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 31), "Need NCCL 2.31+ for collective configs")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_equal_configs(self) -> None:
         # Equal but distinct config instances coalesce into one batch.
         size = self.world_size
@@ -1603,7 +1610,7 @@ class ProcessGroupNCCL2EagerNewGroupTest(_ProcessGroupNCCL2OptionsTest):
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        os.environ["LOCAL_RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = dist.FileStore(rdvz_file, world_size)
         device = cls.device_type
         if isinstance(device, property):
@@ -1615,12 +1622,12 @@ class ProcessGroupNCCL2EagerNewGroupTest(_ProcessGroupNCCL2OptionsTest):
             store=store,
             pg_options=cls.opts(),
             timeout=cls.timeout,
-            device_id=torch.device("cuda", rank),
+            device_id=torch.device("cuda", cls.local_rank),
         )
         cls.pg = dist.distributed_c10d._get_default_group()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_new_group_with_nonmembers(self) -> None:
         ranks = [0]
         group = dist.new_group(ranks=ranks)
@@ -1641,7 +1648,7 @@ class ProcessGroupNCCL2EagerNewGroupTest(_ProcessGroupNCCL2OptionsTest):
 class ProcessGroupNCCL2ShrinkTest(_ProcessGroupNCCL2OptionsTest):
     @requires_nccl()
     @requires_nccl_version((2, 27), "Need NCCL 2.27+ for communicator shrink")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_shrink_group(self) -> None:
         tensor = torch.ones(4, device=self.device)
         group = dist.new_group(device_id=self.device)
@@ -1668,7 +1675,7 @@ class ProcessGroupNCCL2ConfigTest(_ProcessGroupNCCL2OptionsTest):
         return opts
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_collective_with_config(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         self.assertEqual(backend.options.config.cga_cluster_size, 2)
@@ -1705,7 +1712,7 @@ class ProcessGroupNCCL2CommNameTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 27, 3), "Need NCCL 2.27.3+ for commName")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_comm_name(self) -> None:
         self._check_all_reduce()
         before = len(self._logged_comm_names())
@@ -1753,7 +1760,7 @@ class ProcessGroupNCCL2CommNameTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 27, 3), "Need NCCL 2.27.3+ for commName")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_shrink_comm_name(self) -> None:
         group = dist.new_group(device_id=self.device, group_desc="zzz_shrink")
         dist.barrier(group=group)
@@ -1772,7 +1779,7 @@ class ProcessGroupNCCL2CommNameTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 27, 3), "Need NCCL 2.27.3+ for commName")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_lazy_comm_name(self) -> None:
         self._check_all_reduce()
         before = len(self._logged_comm_names())
@@ -1815,7 +1822,7 @@ class ProcessGroupNCCL2CommNameTest(_ProcessGroupNCCL2OptionsTest):
         and torch.cuda.nccl.version() < (2, 30, 7),
         "nccl2 reconfigure requires RCCL 2.30.7 or later",
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_reconfigure_comm_name(self) -> None:
         torch.cuda.set_device(self.device)
         store = dist.distributed_c10d._get_default_store()
@@ -1862,7 +1869,7 @@ class ProcessGroupNCCL2NonblockingTest(_ProcessGroupNCCL2OptionsTest):
         return opts
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_collectives_with_nonblocking_communicator(self) -> None:
         self._check_all_reduce()
 
@@ -1887,7 +1894,7 @@ class ProcessGroupNCCL2NonblockingTest(_ProcessGroupNCCL2OptionsTest):
         self.assertEqual(output, tensor)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_split_with_nonblocking_communicator(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         opts = self.opts()
@@ -1899,7 +1906,7 @@ class ProcessGroupNCCL2NonblockingTest(_ProcessGroupNCCL2OptionsTest):
 
     @requires_nccl()
     @requires_nccl_version((2, 27), "Need NCCL 2.27+ for communicator shrink")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_shrink_with_nonblocking_communicator(self) -> None:
         group = dist.new_group(pg_options=self.opts(), device_id=self.device)
         dist.barrier(group=group)
@@ -1929,7 +1936,7 @@ class ProcessGroupNCCL2EnvironmentConfigTest(_ProcessGroupNCCL2OptionsTest):
         return dist.ProcessGroupNCCL2.Options()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_environment_config(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         self.assertEqual(backend.options.config.blocking, 0)
@@ -1948,7 +1955,7 @@ class ProcessGroupNCCL2TimingTest(_ProcessGroupNCCL2OptionsTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalescing_window_keeps_op_duration(self) -> None:
         # The sleep and its events run on the current device.
         torch.cuda.set_device(self.device)
@@ -1981,7 +1988,7 @@ class ProcessGroupNCCL2TimingTest(_ProcessGroupNCCL2OptionsTest):
         )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_result_callback_issues_collective(self) -> None:
         # With timing on, FlightRecorderHook holds the Work until its result,
         # and the callback's op releases it on the watchdog.
@@ -2017,7 +2024,7 @@ class ProcessGroupNCCL2NonblockingOptionPrecedenceTest(_ProcessGroupNCCL2Options
         return opts
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_explicit_option_takes_precedence(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         self.assertEqual(backend.options.config.blocking, 1)
@@ -2033,18 +2040,18 @@ class ProcessGroupNCCL2ScalableInitTest(_ProcessGroupNCCL2OptionsTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_collective_with_scalable_init(self) -> None:
         self._check_all_reduce()
 
 
-@unittest.skipIf(torch.cuda.device_count() < 3, "requires at least 3 GPUs")
+@unittest.skipIf(not at_least_x_gpu_in_world(3), "requires at least 3 GPUs")
 class ProcessGroupNCCL2UnevenScalableInitTest(ProcessGroupNCCL2ScalableInitTest):
     world_size = 3
     ranks_per_root = 2
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     def test_collective_with_scalable_init(self) -> None:
         self._check_all_reduce()
 
@@ -2067,11 +2074,11 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     def _new_subgroup(self, timeout=timedelta(seconds=60)):
         return dist.new_group(
@@ -2103,7 +2110,7 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
 
 class ProcessGroupNCCL2AbortTest(_ProcessGroupNCCL2SubgroupTest):
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_backend_abort_on_healthy_group(self) -> None:
         pg = self._new_subgroup()
         self._check_all_reduce(pg)
@@ -2117,7 +2124,7 @@ class ProcessGroupNCCL2AbortTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_abort_process_group_on_healthy_group(self) -> None:
         pg = self._new_subgroup()
         self._check_all_reduce(pg)
@@ -2126,7 +2133,7 @@ class ProcessGroupNCCL2AbortTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_destroy_process_group_returns(self) -> None:
         pg = self._new_subgroup()
         self._check_all_reduce(pg)
@@ -2137,7 +2144,7 @@ class ProcessGroupNCCL2AbortTest(_ProcessGroupNCCL2SubgroupTest):
 
 class ProcessGroupNCCL2WatchdogNoTearDownTest(_ProcessGroupNCCL2SubgroupTest):
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_timeout_without_process_abort(self) -> None:
         # NoHandling is how a stock NCCL user opts out of the process being
         # taken down by the watchdog; nccl2 reads the same variable, when the
@@ -2170,7 +2177,7 @@ class ProcessGroupNCCL2WatchdogNoTearDownTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_timeout_publishes_results(self) -> None:
         # The watchdog publishes a timeout, and finalize() resolves a work
         # queued behind the timed-out one, which inherits the timeout, so
@@ -2200,7 +2207,7 @@ class ProcessGroupNCCL2WatchdogNoTearDownTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_shutdown_drain_timeout_resolves_queued(self) -> None:
         # Shutdown stops the watchdog first, so finalize() itself finds the
         # timeout while the communicator is still healthy; the work queued
@@ -2227,7 +2234,7 @@ class ProcessGroupNCCL2WatchdogNoTearDownTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_timeout_with_communicator_cleanup(self) -> None:
         env = {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "2"}
         with mock.patch.dict(os.environ, env):
@@ -2259,7 +2266,7 @@ class ProcessGroupNCCL2BlockingWaitTest(_ProcessGroupNCCL2SubgroupTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_wait_times_out_and_process_survives(self) -> None:
         pg = self._new_subgroup(timeout=timedelta(seconds=5))
         self._check_all_reduce(pg)
@@ -2279,7 +2286,7 @@ class ProcessGroupNCCL2BlockingWaitTest(_ProcessGroupNCCL2SubgroupTest):
 
 class ProcessGroupNCCL2DumpOnTimeoutTest(_ProcessGroupNCCL2SubgroupTest):
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_flight_recorder_dumped_on_timeout(self) -> None:
         # The dump is written by the abort hook c10d::FlightRecorderHook
         # registers, which nccl2 runs when it detects the timeout. NoHandling
@@ -2376,7 +2383,7 @@ class ProcessGroupNCCL2DumpOnTimeoutTest(_ProcessGroupNCCL2SubgroupTest):
 # MultiProcContinuousTest reuses the processes across a class's tests.
 class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_flight_recorder_dump_is_bounded(self) -> None:
         # Symbolizing a traceback may need the GIL, so the attempt that
         # includes stack traces is made under a bounded wait and abandoned for
@@ -2430,11 +2437,11 @@ class ProcessGroupNCCL2ExpandableSegmentsTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
@@ -2442,7 +2449,7 @@ class ProcessGroupNCCL2ExpandableSegmentsTest(MultiProcContinuousTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_large_in_place_all_gather(self) -> None:
         numel = 16 * 1024 * 1024
         output = torch.empty(
@@ -2473,7 +2480,7 @@ class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
@@ -2487,7 +2494,7 @@ class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
         if cls.register_default_pool:
             os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"] = "1"
         torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
-        torch.cuda.set_device(rank)
+        torch.cuda.set_device(cls.local_rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
     @classmethod
@@ -2510,7 +2517,7 @@ class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
             return f"buffer {hex(segment['address'])} size" in f.read()
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_segment_registration(self) -> None:
         dist.all_reduce(torch.ones(1, device=self.device))
         default = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
@@ -2601,7 +2608,7 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
@@ -2609,9 +2616,9 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
         # only hook that runs in the worker processes; setUp runs in the
         # dispatcher, on rank -1. MemPool and use_mem_pool bind to the current
         # device, so without this every rank would pool on device 0 while its
-        # tensors live on cuda:rank -- only rank 0 would register anything and
+        # tensors live on cuda:local_rank -- only rank 0 would register anything and
         # the collective below would hang.
-        torch.cuda.set_device(rank)
+        torch.cuda.set_device(cls.local_rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
     def _backend(self):
@@ -2643,18 +2650,18 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
             backend.deregister_mem_pool(pool)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool(self) -> None:
         self._check_all_reduce_over_pool(symm=False)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_symmetric(self) -> None:
         self._check_all_reduce_over_pool(symm=True)
 
     @requires_nccl()
     @unittest.skipUnless(torch.version.hip is not None, "ROCm-only contract")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_symmetric_rejects_unrelated_allocator(
         self,
     ) -> None:
@@ -2672,7 +2679,7 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
         del tensor
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_round_trip(self) -> None:
         # Megatron re-enters its allocator context once per bucket: deregister,
         # grow the pool, register again. Neither leg may trip over a segment
@@ -2695,7 +2702,7 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
             backend.deregister_mem_pool(pool)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_deregister_unregistered_mem_pool_raises(self) -> None:
         backend = self._backend()
         pool = torch.cuda.MemPool(backend.mem_allocator)
@@ -2703,7 +2710,7 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
             backend.deregister_mem_pool(pool)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_conflicting_symm_raises(self) -> None:
         backend = self._backend()
         pool = torch.cuda.MemPool(backend.mem_allocator)
@@ -2722,7 +2729,7 @@ class ProcessGroupNCCLLazyMemPoolTest(ProcessGroupNCCL2MemPoolTest):
         return "nccl-lazy"
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_with_pair_comms(self) -> None:
         # Once a pair comm exists the allocator hook registers new pool segments
         # with it too; only the primary holds the pool registration. Allocating
@@ -2773,17 +2780,17 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
         # NCCL reads its environment once per process, before the first comm.
         os.environ["NCCL_WIN_ENABLE"] = "0"
-        torch.cuda.set_device(rank)
+        torch.cuda.set_device(cls.local_rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for NCCL_WIN_ENABLE")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_register_mem_pool_symmetric_later_allocation_raises(self) -> None:
         dist.all_reduce(torch.zeros(1, device=self.device))
         backend = dist.get_backend_impl(device=self.device)
@@ -2807,7 +2814,7 @@ class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
         return "nccl-lazy"
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_reconfigure_not_supported(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         self.assertFalse(backend.supports_reconfigure)
@@ -2828,7 +2835,7 @@ class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
             )
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_lazy_pair_channels(self) -> None:
         backend = dist.get_backend_impl(device=self.device)
         before_collective = backend._num_active_channels()
@@ -2898,11 +2905,11 @@ class _DeterministicNVLSTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:
@@ -2928,7 +2935,7 @@ class ProcessGroupNCCL2DeterministicNVLSDisabledTest(_DeterministicNVLSTest):
     deterministic = True
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_deterministic_disables_nvls(self) -> None:
         self.assertEqual(self._all_reduce_and_read_algo(), "^NVLS")
 
@@ -2938,7 +2945,7 @@ class ProcessGroupNCCL2DeterministicNVLSPresetTest(_DeterministicNVLSTest):
     preset_nccl_algo = "Ring"
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_deterministic_respects_user_nccl_algo(self) -> None:
         self.assertEqual(self._all_reduce_and_read_algo(), "Ring")
 
@@ -2947,7 +2954,7 @@ class ProcessGroupNCCL2NonDeterministicNVLSTest(_DeterministicNVLSTest):
     deterministic = False
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_non_deterministic_does_not_force_nccl_algo(self) -> None:
         self.assertIsNone(self._all_reduce_and_read_algo())
 
@@ -2965,14 +2972,14 @@ class ProcessGroupNCCL2ObservabilityTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def setUp(self) -> None:
         super().setUp()
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_profiler_sequence_number_is_per_group(self) -> None:
         # TracingGuard used to record a process-global counter of its own
         # instead of the issuing group's sequence_number_, so a rank's
@@ -3037,7 +3044,7 @@ class ProcessGroupNCCL2ObservabilityTest(MultiProcContinuousTest):
                 dist.destroy_process_group(group)
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_split_group_child_global_ranks(self) -> None:
         # nccl2's split() copied everything into the child's options except the
         # parent-global rank map, which FlightRecorderHook then falls back to
