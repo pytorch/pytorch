@@ -43,7 +43,6 @@ from torch.testing._internal.common_utils import (
     NAVI4_ARCH,
     skipIfCppFakeTensor,
     skipIfRocm,
-    skipIfRocmArch,
     skipIfTorchDynamo,
     run_tests,
     decorateIf,
@@ -6193,18 +6192,22 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                           torch.nn.functional.scaled_dot_product_attention(query, key, value).sum().backward())
 
     @onlyCUDA
-    # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
-    @skipIfRocmArch(MI350_ARCH)
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Platform does not support fused SDPA")
+    @parametrize("sdpa_backend", ["aotriton", "ck"] if PLATFORM_SUPPORTS_CK_SDPA else ["aotriton"])
     @setSdpaBackendsToDefaultFinally
-    def test_mem_eff_backwards_determinism(self, device):
+    def test_mem_eff_backwards_determinism(self, device, sdpa_backend):
+        # CK mem-efficient attention is fp16/bf16 only, so the fp32 this test has
+        # always used would be rejected before reaching the CK backward.
+        dtype = torch.bfloat16 if sdpa_backend == "ck" else torch.float32
         if TEST_WITH_ROCM:
-            # CK's mem-efficient backward ignores deterministic mode; pin AOTriton.
-            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+            # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
+            if dtype == torch.float32 and isRocmArchAnyOf(MI350_ARCH):
+                self.skipTest("AOTriton's fp32 forward is not deterministic on gfx950")
+            torch.backends.cuda.preferred_rocm_fa_library(sdpa_backend)
         # Without deterministic mode this shape uses num_splits_key > 1, whose grad_q accumulation order is racy
         shape = (1, 1, 4096, 64)
-        query, key, value = (torch.rand(shape, device=device, requires_grad=True) for _ in range(3))
-        upward_grad = torch.rand(shape, device=device)
+        query, key, value = (torch.rand(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+        upward_grad = torch.rand(shape, device=device, dtype=dtype)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
             out = F.scaled_dot_product_attention(query, key, value)
             expected = torch.autograd.grad(out, (query, key, value), upward_grad)
@@ -6499,6 +6502,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                     self.assertTrue(torch.isfinite(actual).all())
                     self.assertTrue(torch.isfinite(expected).all())
                     self.assertEqual(actual.float(), expected, atol=atol, rtol=rtol)
+        finally:
+            torch.backends.cuda.preferred_rocm_fa_library(previous_library)
+
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "ROCm CK SDPA regression")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is not available")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("is_causal", [False, True])
+    def test_flash_attention_ck_backwards_determinism(self, device, dtype: torch.dtype, is_causal: bool):
+        previous_library = torch.backends.cuda.preferred_rocm_fa_library()
+        try:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
+            # Long enough for the non-deterministic backward to split dq accumulation across workgroups.
+            shape = (1, 1, 4096, 64)
+            q, k, v = (torch.randn(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+            grad_out = torch.randn(shape, device=device, dtype=dtype)
+            with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads = torch.autograd.grad(out, (q, k, v), grad_out)
+                for _ in range(20):
+                    rerun = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                    self.assertEqual(torch.autograd.grad(rerun, (q, k, v), grad_out), grads, atol=0, rtol=0)
+            refs = query_key_value_clones(q, k, v, dtype=torch.float32)
+            with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
+                out_ref = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
+                grads_ref = torch.autograd.grad(out_ref, refs, grad_out.float())
+                out_lp_ref = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads_lp_ref = torch.autograd.grad(out_lp_ref, (q, k, v), grad_out)
+            fudge_factors = {"out": 10.0, "grad_query": 32.0, "grad_key": 16.0}
+            check_out_and_grad((out_ref, out_lp_ref, out), *zip(grads_ref, grads_lp_ref, grads), fudge_factors=fudge_factors)
         finally:
             torch.backends.cuda.preferred_rocm_fa_library(previous_library)
 
