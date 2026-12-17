@@ -78,6 +78,17 @@ class SGD(Optimizer):
             if foreach:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
 
+        for group in self.param_groups:
+            lr = group["lr"]
+            # A CPU lr is read on the host, so a captured step() would keep its
+            # value from capture time. fused ignores capturable.
+            if group["capturable"] and not group["fused"] and isinstance(lr, Tensor):
+                if any(p.device != lr.device for p in group["params"]):
+                    raise ValueError(
+                        "If capturable=True, a Tensor lr must be on the same device "
+                        f"as the params, but lr is on {lr.device}."
+                    )
+
     def __setstate__(self, state):
         super().__setstate__(state)
         for group in self.param_groups:

@@ -1569,6 +1569,10 @@ class TestOptimRenewed(TestCase):
 
             # load
             optim_input.kwargs[impl] = True
+            lr = optim_input.kwargs.get("lr")
+            if impl == "capturable" and isinstance(lr, torch.Tensor):
+                # SGD requires a capturable Tensor lr on the params' device
+                optim_input.kwargs["lr"] = lr.to(device)
             param_device = param.detach().clone().to(device=device)
             optimizer_device = optim_cls([param_device], **optim_input.kwargs)
             optimizer_device.load_state_dict(optim_state_dict_cpu)

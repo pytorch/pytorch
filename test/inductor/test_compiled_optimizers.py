@@ -266,8 +266,6 @@ KERNEL_COUNT_OVERRIDES = {
     "test_sgd_tensor_lr_cpu": lambda x: assert_expected_inline(x, """2"""),
     "test_sgd_tensor_lr_cuda": lambda x: assert_expected_inline(x, """2"""),
     "test_sgd_tensor_lr_xpu": lambda x: assert_expected_inline(x, """2"""),
-    "test_sgd_tensor_lr_capturable_cuda": lambda x: assert_expected_inline(x, """2"""),
-    "test_sgd_tensor_lr_capturable_xpu": lambda x: assert_expected_inline(x, """2"""),
 }
 # fmt: on
 
