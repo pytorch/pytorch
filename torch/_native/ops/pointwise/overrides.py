@@ -497,6 +497,7 @@ def _run_conversion(
     ):
         _COMPLEX_CAST_WARNED = True
         _warn_native("Casting complex values to real discards the imaginary part")
+    preset = ""
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
@@ -518,6 +519,13 @@ def _run_conversion(
         inputs = [_storage_view(src, word)]
         output = _storage_view(target, word)
         function, consts, compute, indexed = ops.get_fn("_identity"), (), word, False
+    elif not (zero or negative_in or negative_out or conjugate) and {
+        src.dtype,
+        target.dtype,
+    } == {torch.float32, torch.bfloat16}:
+        inputs, output = [src], target
+        function, consts = ops.get_fn("_identity"), ()
+        compute, indexed, preset = torch.float32, False, "copy"
     elif src.dtype.is_complex and target.dtype is torch.bool and not zero:
         word = torch.float32 if src.dtype is torch.complex64 else torch.float64
         view = _storage_view(src, word)
@@ -577,6 +585,7 @@ def _run_conversion(
         with_index=indexed,
         input_casts=tuple(t.dtype for t in inputs),
         result_dtypes=(compute,),
+        preset=preset,
     )
     return original
 
