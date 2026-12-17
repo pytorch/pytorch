@@ -27,6 +27,7 @@ from torch.utils.hooks import RemovableHandle
 
 from ._p2p import (
     _build_p2p_edge_groups,
+    _PP_EDGE_GROUPS,
     _preconnect_p2p_edge_groups,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
@@ -912,12 +913,11 @@ class _PipelineSchedule(ABC):
 
 
 def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.Work]:
-    """
-    Wrapper over batch_isend_irecv that avoids coalescing for homogeneous
-    batches (all-send or all-recv) to several peers.  Coalescing serializes ops
-    on a single CUDA stream, which causes head-of-line blocking when independent
-    P2P ops could otherwise overlap.  Ops to a single peer, and mixed batches,
-    still use batch_isend_irecv (one NCCL group).
+    """Batch directed edges and mixed operations.
+
+    On a shared group, keep all-send and all-recv lists unbatched so lazy
+    backends use the same peer channels regardless of each rank's list.
+    Mixed lists must be batched to avoid deadlock.
     """
     if len(p2p_ops) == 0:
         return []
@@ -943,13 +943,9 @@ def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.
             works += _batch_p2p(group_ops, desc=desc)
         return works
 
-    # Ops to a single peer on one communicator run serially on that
-    # communicator's stream whether or not they are coalesced, so issuing them
-    # one by one buys no overlap. Under CUDA graphs it costs time: each op
-    # becomes its own NCCL kernel node, the second depending on the first, and
-    # while that node waits at the head of a hardware queue it blocks unrelated
-    # work the driver placed behind it. Coalesce them into one NCCL group.
-    if len({p.group_peer for p in p2p_ops}) == 1:
+    # A directed edge already has its own communicator. Grouping its
+    # transfers can reduce NCCL launches without changing the route.
+    if p2p_ops[0].group in _PP_EDGE_GROUPS:
         return dist.batch_isend_irecv(p2p_ops)
 
     op_types = {p.op for p in p2p_ops}
