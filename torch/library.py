@@ -466,7 +466,28 @@ class Library:
             >>>     return self * (1 / other)
             >>> my_lib.impl("div.Tensor", div_cpu, "CPU")
         """
+        self._impl_with_options(
+            op_name,
+            fn,
+            dispatch_key,
+            with_keyset=with_keyset,
+            allow_override=allow_override,
+        )
 
+    def _impl_with_options(
+        self,
+        op_name,
+        fn,
+        dispatch_key="",
+        /,
+        *,
+        with_keyset=False,
+        allow_override=True,
+        skip_if_no_grad=False,
+    ):
+        """impl, plus skip_if_no_grad for an Autograd kernel: see Note
+        [Skipping custom_op's Autograd kernel] in
+        torch/csrc/utils/python_dispatch.cpp."""
         if not callable(fn):
             raise TypeError(
                 f"Input function is required to be a callable but found type {type(fn)}"
@@ -513,6 +534,7 @@ class Library:
             dispatch_key if dispatch_key != "" else "CompositeImplicitAutograd",
             fn,
             with_keyset,
+            skip_if_no_grad,
         )
 
         _impls.add(key)
@@ -1191,6 +1213,16 @@ def register_fake(
     (and may not directly access the storage or data of any input or
     intermediate Tensors).
 
+    .. note::
+        Under ``torch.compile``, Dynamo may call the operator with a Tensor
+        subclass that wraps FakeTensors. If that subclass's
+        ``__torch_dispatch__`` passes the operator through, the operator's own
+        implementation runs on fake data and this FakeTensor implementation is
+        not used. To run it, register a rule for the operator and subclass with
+        :func:`torch.library.register_torch_dispatch` that unwraps the subclass.
+        The rule also runs in eager mode. Rewrap the outputs if the operator
+        should return the subclass.
+
     This API may be used as a decorator (see examples).
 
     For a detailed guide on custom ops, please see
@@ -1844,6 +1876,10 @@ def opcheck(
       running the operator on real tensors and the result of running
       the operator on FakeTensors and checks that they have the same
       Tensor metadata (sizes/strides/dtype/device/etc).
+    - test_symbolic_faketensor: Experimental. If an explicit Meta/Fake kernel
+      can run with symbolic Tensor input sizes without adding shape guards.
+      Size constraints must use torch._check or TORCH_SYM_CHECK. This opt-in
+      check does not validate output metadata.
     - test_aot_dispatch_dynamic: If the operator has correct behavior
       with PyTorch compilation APIs (torch.compile/export/FX).
       This checks that the outputs (and gradients, if applicable) are the
@@ -1865,7 +1901,12 @@ def opcheck(
             found in torch.ops.* (e.g. torch.ops.aten.sin, torch.ops.mylib.foo)
         args: The args to the operator
         kwargs: The kwargs to the operator
-        test_utils: Tests that we should run. Default: all of them.
+        test_utils: Tests that we should run. By default, this runs
+            ``"test_schema"``, ``"test_autograd_registration"``,
+            ``"test_faketensor"``, and ``"test_aot_dispatch_dynamic"``.
+            ``"ALL"`` also runs ``"test_aot_dispatch_static"``. Experimental
+            checks, such as ``"test_symbolic_faketensor"``, must be specified
+            explicitly.
             Example: ("test_schema", "test_faketensor")
         raise_exception: If we should raise an exception on the first
             error. If False, we will return a dict with information

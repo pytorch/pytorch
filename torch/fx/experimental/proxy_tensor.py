@@ -15,6 +15,7 @@ import operator
 import threading
 import typing
 import typing_extensions
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import _GeneratorContextManager, contextmanager, ExitStack, nullcontext
@@ -56,7 +57,7 @@ from torch._library.opaque_object import (
     should_hoist,
 )
 from torch._logging import trace_structured
-from torch._ops import HigherOrderOperator, OpOverload
+from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
 from torch._subclasses.fake_impls import fast_detach
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
@@ -74,6 +75,7 @@ from torch._subclasses.fake_tensor import (
 )
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch._subclasses.meta_utils import is_sparse_any
+from torch.cuda.graph_annotations import mark_kernels
 from torch.fx import GraphModule, Proxy, Tracer
 from torch.fx.experimental.dynamic_spec import (
     _coerce_to_shapes_spec,
@@ -134,7 +136,10 @@ __all__ = [
 ]
 
 _ProxyTracer = Union["PythonKeyTracer", "_GraphAppendingTracerEx"]
-_TracingMode: TypeAlias = Literal["real", "fake", "symbolic"]
+_TracingMode: TypeAlias = Literal["real", "fake", "symbolic", "cuda_graph"]
+_DecompositionTable: TypeAlias = (
+    Mapping[OperatorBase, Callable[..., Any]] | Mapping[OpOverload, Callable[..., Any]]
+)
 
 _AnyScriptObject = (torch.ScriptObject, FakeScriptObject)
 _AnyScriptObjectType = torch.ScriptObject | FakeScriptObject
@@ -183,8 +188,8 @@ def fake_signature(fn: Callable[_P, R], nargs: int) -> Callable[_P, R]:
 
 @contextmanager
 def decompose(
-    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
-) -> Generator[Mapping[OpOverload, Callable[..., Any]], None, None]:
+    decomposition_table: _DecompositionTable | None,
+) -> Generator[_DecompositionTable, None, None]:
     mode = get_proxy_mode()
     if mode is None:
         raise AssertionError("Expected proxy mode to be set")
@@ -806,7 +811,10 @@ def extract_val(val: _ExtractValType, include_real: bool = False) -> _ExtractVal
     elif isinstance(val, dict):
         return {k: extract_val(v) for k, v in val.items()}
     elif isinstance(val, Tensor):
-        if not val.is_sparse:
+        # Only strided, non-quantized tensors can be described by empty_strided.
+        # Other layouts (sparse COO/CSR/CSC/BSR/BSC) and quantized tensors don't
+        # have strides or a meta kernel for it, so we record no metadata for them.
+        if val.layout == torch.strided and not val.is_quantized:
             # NB: Kinda hacky, but we should try to get val as the metadata
             # everywhere
             # TODO: This doesn't properly track storages.  A more robust
@@ -932,6 +940,14 @@ def track_tensor(
         if not callable(proxy_callable):
             raise AssertionError("proxy_callable must be callable")
         if isinstance(outer_s, SymInt):
+            existing = _lookup_sympy_expr(tracer, outer_s.node.expr)
+            if existing is not None:
+                # Don't go through set_proxy_slot: a sympy_expr_tracker entry
+                # for outer_s would not be skipped while existing's own lazy
+                # proxy is being forced, so that proxy would resolve to itself.
+                if outer_s not in tracer.symnode_tracker:
+                    tracer.symnode_tracker[outer_s] = existing.proxy
+                return
             with _enable_thunkify(tracer):
                 set_proxy_slot(
                     outer_s,
@@ -1565,8 +1581,13 @@ def proxy_call(
         name=proxy_mode.tracer.graph._target_to_str(func.overloadpacket.__name__),
     )
 
-    with _enable_thunkify(proxy_mode.tracer):
-        out = func(*args, **kwargs)
+    if proxy_mode.cuda_graph_tracing_mode:
+        kernel_scope = mark_kernels({"make_fx_op": proxy_out.node.name})
+        with _enable_thunkify(proxy_mode.tracer), kernel_scope:
+            out = func(*args, **kwargs)
+    else:
+        with _enable_thunkify(proxy_mode.tracer):
+            out = func(*args, **kwargs)
 
     # In some circumstances, we will be tracing in a situation where a tensor
     # is *statically* known to be a constant (currently, this only happens if
@@ -1597,16 +1618,15 @@ def proxy_call(
 
     constant = None
 
-    def tensor_numel_in_limit(t: Tensor) -> bool:
-        return t.numel() <= CONSTANT_NUMEL_LIMIT
+    def is_tensor_value_cacheable(t: Tensor) -> bool:
+        # CUDA graph capture defers computation until replay, so no value is ready to cache.
+        deferred = proxy_mode.cuda_graph_tracing_mode and t.is_cuda
+        return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
 
     # If this is a lift, the input tensor is guaranteed to be a
     # constant, so we keep a copy of the original argument along so
     # we can query it if we're asked to item() it at some later point
-    if (
-        func is torch.ops.aten.lift_fresh_copy.default
-        and out.numel() <= CONSTANT_NUMEL_LIMIT
-    ):
+    if func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out):
         with unset_fake_temporarily():
             if not isinstance(args[0], (Proxy, Tensor)):
                 raise AssertionError(f"Expected Proxy or Tensor, got {type(args[0])}")
@@ -1615,7 +1635,7 @@ def proxy_call(
         torch.Tag.nondeterministic_seeded not in func.tags
         and all_constant
         and any_constant
-        and pytree.tree_all_only(Tensor, tensor_numel_in_limit, out)
+        and pytree.tree_all_only(Tensor, is_tensor_value_cacheable, out)
     ):
         # NB: do NOT include factories as constants
         with unset_fake_temporarily():
@@ -2245,12 +2265,13 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         pre_dispatch: bool = False,
         _allow_fake_constant: bool = False,
         _error_on_data_dependent_ops: bool = True,
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
+        decomposition_table: _DecompositionTable | None = None,
     ) -> None:
         dk = torch._C.DispatchKey.PreDispatch if pre_dispatch else None
         super().__init__(dk)
         self.tracer = tracer
         self.tracing_mode = tracing_mode
+        self.cuda_graph_tracing_mode = tracing_mode == "cuda_graph"
         self.pre_dispatch = pre_dispatch
         self._allow_fake_constant = _allow_fake_constant
         self._error_on_data_dependent_ops = _error_on_data_dependent_ops
@@ -2261,12 +2282,8 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         # ProxyTorchDispatchMode state was (if there was any).
         # This lets us properly reset the state on exit.
         self.enter_stack: list[ProxyTorchDispatchMode | None] = []
-        self.decomposition_table: Mapping[OpOverload, Callable[..., Any]] = (
-            decomposition_table or {}
-        )
-        self._decomposition_table_stack: list[
-            Mapping[OpOverload, Callable[..., Any]]
-        ] = []
+        self.decomposition_table: _DecompositionTable = decomposition_table or {}
+        self._decomposition_table_stack: list[_DecompositionTable] = []
         self.decomp_layers: int = 0
         # See invoke_subgraph
         self._invoke_subgraph_names: set[str] = set()
@@ -2321,8 +2338,8 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
     @contextmanager
     def enable_decompositions(
         self,
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
-    ) -> Generator[Mapping[OpOverload, Callable[..., Any]], None, None]:
+        decomposition_table: _DecompositionTable | None,
+    ) -> Generator[_DecompositionTable, None, None]:
         table = decomposition_table or {}
         self._decomposition_table_stack.append(self.decomposition_table)
         self.decomposition_table = table
@@ -2443,7 +2460,7 @@ class DecompositionInterpreter(fx.Interpreter):
         self,
         module: fx.GraphModule,
         new_graph: fx.Graph,
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
+        decomposition_table: _DecompositionTable | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(module, **kwargs)  # type: ignore[arg-type]
@@ -2519,7 +2536,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
         self,
         module: fx.GraphModule,
         should_decompose: Callable[[fx.Node], bool],
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
+        decomposition_table: _DecompositionTable | None,
         **kwargs: object,
     ) -> None:
         """
@@ -2534,7 +2551,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
     def recursive_wrap(
         gm: fx.GraphModule,
         should_decompose: Callable[[fx.Node], bool],
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
+        decomposition_table: _DecompositionTable | None,
         **kwargs: object,
     ) -> _SelectiveDecomposeInterpreter:
         """
@@ -2584,7 +2601,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
 def selective_decompose(
     joint_gm: fx.GraphModule,
     *args: object,
-    decomposition: Mapping[OpOverload, Callable[..., Any]] | None,
+    decomposition: _DecompositionTable | None,
     should_decompose: Callable[..., bool],
     trace_joint_graph: bool,
 ) -> fx.GraphModule:
@@ -3020,10 +3037,95 @@ class _ModuleStackTracerForGraphModuleDeserialization(_ModuleStackTracer):
         return Tracer.create_node(self, *args, **kwargs)  # type: ignore[arg-type]
 
 
+@contextmanager
+def _capture_cuda_graph(
+    args: tuple[object, ...], *, allow_missing_kernels: bool
+) -> Generator[None, None, None]:
+    if torch._guards.detect_fake_mode(args) is not None:
+        raise ValueError("make_fx(tracing_mode='cuda_graph') requires real tensors")
+    if not torch.cuda.is_available():
+        raise RuntimeError("make_fx(tracing_mode='cuda_graph') requires CUDA")
+    devices = {
+        arg.device
+        for arg in pytree.tree_iter(args)
+        if isinstance(arg, torch.Tensor) and arg.is_cuda
+    }
+    if len(devices) > 1:
+        raise ValueError(f"CUDA graph capture requires a single device, got {devices}")
+    device = next(iter(devices), None)
+    with torch.cuda.device(device), torch.autograd.set_multithreading_enabled(False):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "make_fx cannot start a CUDA graph inside an active capture"
+            )
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        try:
+            # CUPTI tags each node with the mark_kernels scope open when the node is
+            # created, on any stream, and records its Python launch site.
+            with torch.cuda.graph(
+                graph,
+                stream=torch.cuda.Stream(),
+                capture_error_mode="relaxed",
+                enable_annotations=True,
+                annotation_config={"backend": "cupti", "record_py_stacks": True},
+            ):
+                yield
+            graph.instantiate()
+            _check_cuda_launches(graph, allow_missing_kernels)
+        finally:
+            graph.reset()
+
+
+def _check_cuda_launches(
+    graph: torch.cuda.CUDAGraph, allow_missing_kernels: bool
+) -> None:
+    from torch.cuda import graph_annotations
+
+    annotations = graph_annotations.get_kernel_annotations()
+    stacks = graph_annotations.get_kernel_py_stacks()
+    missing: list[str] = []
+    for node in graph.get_graph_data()["nodes"]:
+        kind, tools_id = node["node_type"], node["tools_id"]
+        if kind in ("child_graph", "conditional"):
+            missing.append(f"{kind} node {node['index']} (launches inside not checked)")
+            continue
+        if kind not in ("kernel", "memcpy", "memset", "batch_mem_op"):
+            continue
+        if any("make_fx_op" in a for a in annotations.get(tools_id, ())):
+            continue
+        name = node["kernel_name"] or kind
+        stack = stacks.get(tools_id)
+        missing.append(f"{name}\n{stack}" if stack else name)
+    if not missing:
+        return
+
+    message = (
+        "CUDA launches missing from the make_fx graph:\n"
+        + "\n".join(missing)
+        + "\nWrap the launching function in a torch.library.custom_op."
+    )
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {
+            "name": "make_fx_missing_cuda_launches",
+            "encoding": "string",
+        },
+        payload_fn=lambda: message,
+    )
+    if not allow_missing_kernels:
+        raise RuntimeError(
+            f"{message}\nPass allow_missing_kernels=True to inspect the incomplete trace."
+        )
+    warnings.warn(
+        f"{message}\nThe FX graph may be incomplete and produce incorrect results on replay.",
+        RuntimeWarning,
+    )
+
+
 class _MakefxTracer:
     def __init__(
         self,
-        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
+        decomposition_table: _DecompositionTable | None,
         tracing_mode: _TracingMode,
         _allow_non_fake_inputs: bool,
         pre_dispatch: bool,
@@ -3035,11 +3137,12 @@ class _MakefxTracer:
         proxy_module_inputs: bool = False,
         _disable_torch_fn_metadata_mode: bool = False,
         dynamic_shapes: ShapesSpec | None = None,
+        allow_missing_kernels: bool = True,
     ) -> None:
         # Configurations that are used to initialize the context managers and their states.
         # Should not modify them during tracing.
-        self.decomposition_table: dict[OpOverload, Callable[..., Any]] = dict(
-            decomposition_table or {}
+        self.decomposition_table: dict[OperatorBase, Callable[..., Any]] = dict(
+            (decomposition_table or {}).items()
         )
         self.decomposition_table.setdefault(
             torch.ops.aten.sym_numel.default, torch._decomp.decompositions.sym_numel
@@ -3074,6 +3177,7 @@ class _MakefxTracer:
             nullcontext()
         )
         self.record_stack_traces = record_stack_traces
+        self.allow_missing_kernels = allow_missing_kernels
         self.parent_tracer: _MakefxTracer | None = parent_tracer
         self.proxy_module_inputs = proxy_module_inputs
         self._disable_torch_fn_metadata_mode = _disable_torch_fn_metadata_mode
@@ -3197,7 +3301,7 @@ class _MakefxTracer:
                     )
                 self.fake_tensor_mode = fake_tensor_mode
             else:
-                if not self.tracing_mode == "real":
+                if self.tracing_mode not in ("real", "cuda_graph"):
                     raise AssertionError(
                         f"Unexpected tracing type: {self.tracing_mode}"
                     )
@@ -3264,7 +3368,7 @@ class _MakefxTracer:
         """Fakify ``args``. If ``self.dynamic_shapes`` is set, create
         tensors with dynamic dims accordingly.
         """
-        if self.tracing_mode == "real":
+        if self.tracing_mode in ("real", "cuda_graph"):
             return args
 
         from torch._dynamo.source import ConstantSource
@@ -3406,6 +3510,12 @@ class _MakefxTracer:
             ProxyTorchDispatchMode, self.proxy_mode
         )
         with ExitStack() as stack:
+            if self.tracing_mode == "cuda_graph":
+                stack.enter_context(
+                    _capture_cuda_graph(
+                        args, allow_missing_kernels=self.allow_missing_kernels
+                    )
+                )
             if self.fake_tensor_mode:
                 stack.enter_context(self.fake_tensor_mode)
             stack.enter_context(self.python_dispatcher_mode)
@@ -3495,7 +3605,7 @@ class _MakefxTracer:
 
     def _make_sub_tracer(
         self,
-        decomp_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
+        decomp_table: _DecompositionTable | None = None,
         tracing_mode: _TracingMode = "real",
     ) -> _MakefxTracer:
         return _MakefxTracer(
@@ -3517,7 +3627,7 @@ class _MakefxTracer:
     def trace_subgraph_custom_decomp(
         self,
         f: Callable[..., Any],
-        decomp_table: Mapping[OpOverload, Callable[..., Any]],
+        decomp_table: _DecompositionTable,
         *args: object,
     ) -> GraphModule:
         if not isinstance(decomp_table, Mapping):
@@ -3543,7 +3653,7 @@ def _set_make_fx_tracer(tracer: _MakefxTracer) -> Generator[None, None, None]:
 
 def make_fx(
     f: Callable[..., Any],
-    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
+    decomposition_table: _DecompositionTable | None = None,
     tracing_mode: _TracingMode = "real",
     _allow_non_fake_inputs: bool = False,
     *,
@@ -3555,6 +3665,7 @@ def make_fx(
     proxy_module_inputs: bool = False,
     _disable_torch_fn_metadata_mode: bool = False,
     dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+    allow_missing_kernels: bool = True,
 ) -> Callable[..., GraphModule]:
     """
     Given a function f, return a new function which when executed with valid
@@ -3570,6 +3681,18 @@ def make_fx(
 
     ``tracing_mode``:
         - ``"real"``: no fakification, traces with real tensors.
+        - ``"cuda_graph"``: trace with real tensors inside a temporary CUDA graph
+          capture on one device, so CUDA work is recorded and discarded while
+          Python and CPU side effects still happen. All GPU work must
+          participate in the capture, and the function cannot read a CUDA
+          tensor's value on the CPU. Every captured kernel and memory launch
+          must come from a recorded operator; launches that bypass the
+          dispatcher are reported with their Python launch sites, as a
+          RuntimeWarning by default or an error with
+          ``allow_missing_kernels=False``. Requires CUDA and CUPTI 13.5+,
+          cupti-python and cuda-bindings, and raises if another CUPTI client
+          already holds CUPTI (e.g. an earlier stock torch.profiler CUDA
+          session). TODO: attribute launches inside higher-order operators.
         - ``"fake"``: tensors become FakeTensors. By default all dims are
           static (concrete); if ``dynamic_shapes`` is set, the spec
           controls which dims become unbacked symbolic sizes — everything
@@ -3582,9 +3705,9 @@ def make_fx(
           unbacked symbols.
     """
 
-    if tracing_mode not in ["real", "fake", "symbolic"]:
+    if tracing_mode not in ["real", "fake", "symbolic", "cuda_graph"]:
         raise AssertionError(
-            f"tracing_mode must be real/fake/symbolic, got {tracing_mode}"
+            f"tracing_mode must be real/fake/symbolic/cuda_graph, got {tracing_mode}"
         )
 
     # If ``f`` carries an ``@dynamic_spec(...)`` decorator, the attached
@@ -3608,6 +3731,7 @@ def make_fx(
         proxy_module_inputs=proxy_module_inputs,
         _disable_torch_fn_metadata_mode=_disable_torch_fn_metadata_mode,
         dynamic_shapes=_coerce_to_shapes_spec(dynamic_shapes),
+        allow_missing_kernels=allow_missing_kernels,
     )
 
     @functools.wraps(f)
@@ -3697,7 +3821,7 @@ def get_isolated_graphmodule(
     args: tuple[object, ...],
     kwargs: dict[str, object],
     tracing_mode: _TracingMode = "real",
-    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
+    decomposition_table: _DecompositionTable | None = None,
 ) -> GraphModule:
     """A helper function used to get the GraphModule for the given func.
 

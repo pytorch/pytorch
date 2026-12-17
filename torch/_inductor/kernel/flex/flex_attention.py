@@ -18,7 +18,7 @@ from torch._inductor.virtualized import V
 from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
-from torch.utils._sympy.functions import CeilDiv, FloorDiv, Max
+from torch.utils._sympy.functions import CeilDiv, Max
 
 from ...ir import (
     ComputedBuffer,
@@ -48,11 +48,13 @@ from .common import (
     _flex_kernel_tuning_options,
     build_subgraph_buffer,
     can_skip_boundary_checks,
+    contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
     create_placeholder,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
+    get_gqa_shared_heads,
     infer_dense_strides,
     is_tensor_ir_node,
     load_flex_template,
@@ -98,11 +100,14 @@ def _sanitize_kernel_options_for_triton(
 
 
 def _check_out_dtype_supported(
-    backend: _Backend, out_dtype: torch.dtype, input_dtype: torch.dtype
+    backend: _Backend,
+    out_dtype: torch.dtype,
+    input_dtype: torch.dtype,
+    name: str = "out_dtype",
 ) -> None:
     if backend in ("FLASH", "FLYDSL") and out_dtype != input_dtype:
         raise NotImplementedError(
-            f"flex_attention out_dtype={out_dtype} is not supported with BACKEND='{backend}'."
+            f"flex_attention {name}={out_dtype} is not supported with BACKEND='{backend}'."
         )
 
 
@@ -463,6 +468,11 @@ def flex_attention(
             full_q_indices,
         ]
     )
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
 
     if _use_flex_flash_attention(
         subgraph,
@@ -548,8 +558,7 @@ def flex_attention(
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA broadcast factor.
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
-    kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
+    kernel_options.setdefault("GQA_SHARED_HEADS", get_gqa_shared_heads(Hq, Hkv))
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.
     # full_kv_num_blocks is None if partial blocks are not computed
@@ -818,7 +827,7 @@ def flex_attention(
 
 @SymbolicGridFn
 def flex_attention_backward_grid(
-    batch_size, q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
+    batch_size, _q_heads, num_queries, d_model, kv_heads, num_key_value, meta, *, cdiv
 ):
     """How is this kernel parallelized?
     We create a grid of (ceil_div(n_queries, query_block_size) * heads_ratio + ceil_div(n_kv, kv_block_size), batch_size, kv_heads)
@@ -827,7 +836,7 @@ def flex_attention_backward_grid(
     To do this will either require atomic updates to some grad values or to have a two pass kernel design.
     With NUM_XCCS the grid is flattened so the kernel can remap programs across XCCs.
     """
-    q_pids = cdiv(num_queries, meta["BLOCK_M2"]) * (q_heads // kv_heads)
+    q_pids = cdiv(num_queries, meta["BLOCK_M2"]) * meta["GQA_SHARED_HEADS"]
     num_pids = q_pids + cdiv(num_key_value, meta["BLOCK_N1"])
     if "NUM_XCCS" in meta:
         return (num_pids * batch_size * kv_heads, 1, 1)
@@ -975,28 +984,34 @@ def process_joint_outputs(
 @register_lowering(
     torch.ops.higher_order.flex_attention_backward, type_promotion_kind=None
 )
-def flex_attention_backward(*args, **kwargs):
+def flex_attention_backward(
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    grad_out,
+    grad_logsumexp,
+    fw_graph,
+    joint_graph,
+    block_mask,
+    scale,
+    kernel_options,
+    score_mod_other_buffers,
+    mask_mod_other_buffers,
+    *,
+    grad_dtype: torch.dtype | None = None,
+):
     """Lowering for the flex_attention_backward op in triton"""
-    (
-        query,
-        key,
-        value,
-        out,
-        logsumexp,
-        grad_out,
-        grad_logsumexp,
-        fw_graph,
-        joint_graph,
-        block_mask,
-        scale,
-        kernel_options,
-        score_mod_other_buffers,
-        mask_mod_other_buffers,
-    ) = args
     if query.get_device().type == "mps":
         raise NotImplementedError(
             "flex_attention backward is not yet supported on MPS. "
             "Use torch.no_grad() for inference."
+        )
+    grad_dtype = _resolve_out_dtype(query.get_dtype(), grad_dtype, "grad_dtype")
+    if grad_dtype != query.get_dtype() and query.get_device().type == "cpu":
+        raise NotImplementedError(
+            f"flex_attention_backward grad_dtype={grad_dtype} is not supported on cpu."
         )
     (
         _,  # q_length
@@ -1063,6 +1078,16 @@ def flex_attention_backward(*args, **kwargs):
             dq_kv_order,
         ]
     )
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
+    q_num_blocks = contiguous_last_dim(q_num_blocks)
+    q_indices = contiguous_last_dim(q_indices)
+    if full_q_num_blocks is not None:
+        full_q_num_blocks = contiguous_last_dim(full_q_num_blocks)
+        full_q_indices = contiguous_last_dim(full_q_indices)
 
     device = query.get_device()
     dtype = query.get_dtype()
@@ -1076,6 +1101,7 @@ def flex_attention_backward(*args, **kwargs):
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
     _check_out_dtype_supported(backend, out.get_dtype(), dtype)
+    _check_out_dtype_supported(backend, grad_dtype, dtype, "grad_dtype")
     if backend == "FLASH":
         _check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers, backward=True
@@ -1197,8 +1223,13 @@ def flex_attention_backward(*args, **kwargs):
         score_mod_other_buffers=score_mod_other_buffers,
     ):
         needs_block_mask = not is_trivial_mask_graph(mask_graph.graph_module)
+        # Defensive: the FLASH backward's LSE stride handling is unverified, so give
+        # it dense LSE and dLSE buffers like the forward produces.
+        logsumexp = cast(TensorBox, ExternKernel.require_contiguous(logsumexp))
         if grad_logsumexp is not None:
-            (grad_logsumexp,) = maybe_realize([grad_logsumexp])
+            grad_logsumexp = cast(
+                TensorBox, ExternKernel.require_contiguous(grad_logsumexp)
+            )
 
         score_is_trivial = is_trivial_score_graph(fw_graph.graph_module)
         return create_flex_flash_attention_backward_kernel(
@@ -1236,7 +1267,7 @@ def flex_attention_backward(*args, **kwargs):
 
     layout_broadcasted_k = FixedLayout(
         key.get_device(),
-        key.get_dtype(),
+        grad_dtype,
         key_size,
         stride=[sympy.sympify(s) for s in key_strides],
     )
@@ -1261,7 +1292,7 @@ def flex_attention_backward(*args, **kwargs):
     grad_query = empty_strided(
         query_size,
         stride=[sympy.sympify(s) for s in grad_query_strides],
-        dtype=query.get_dtype(),
+        dtype=grad_dtype,
         device=query.get_device(),
     )
 
@@ -1272,14 +1303,14 @@ def flex_attention_backward(*args, **kwargs):
     broadcasted_grad_value = empty_strided(
         value_size,
         stride=[sympy.sympify(s) for s in value_strides],
-        dtype=value.get_dtype(),
+        dtype=grad_dtype,
         device=value.get_device(),
     )
 
     kernel_options.setdefault("SM_SCALE", scale)
 
     # Determine GQA factor
-    gqa_shared_heads = FloorDiv(Hq, Hkv)
+    gqa_shared_heads = get_gqa_shared_heads(Hq, Hkv)
     kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
 
     # Inside of Triton kernel, only apply partial masking if partial blocks are computed.

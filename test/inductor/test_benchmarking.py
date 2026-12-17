@@ -38,6 +38,63 @@ ALL_BENCHMARKER_CLASSES = (
 )
 
 
+class _FakeKinetoEvent:
+    """The parts of a raw kineto event that the profiler benchmarker reads, plus the
+    thread it started on."""
+
+    def __init__(
+        self,
+        name,
+        device_type,
+        linked_correlation_id,
+        correlation_id,
+        activity_type,
+        start_ns,
+        end_ns,
+        device_resource_id=0,
+        thread_id=0,
+    ):
+        self._name = name
+        self._device_type = device_type
+        self._linked_correlation_id = linked_correlation_id
+        self._correlation_id = correlation_id
+        self._activity_type = activity_type
+        self._start_ns = start_ns
+        self._end_ns = end_ns
+        self._device_resource_id = device_resource_id
+        self._thread_id = thread_id
+
+    def name(self):
+        return self._name
+
+    def device_type(self):
+        return self._device_type
+
+    def linked_correlation_id(self):
+        return self._linked_correlation_id
+
+    def correlation_id(self):
+        return self._correlation_id
+
+    def activity_type(self):
+        return self._activity_type
+
+    def start_ns(self):
+        return self._start_ns
+
+    def end_ns(self):
+        return self._end_ns
+
+    def device_index(self):
+        return 0
+
+    def device_resource_id(self):
+        return self._device_resource_id
+
+    def start_thread_id(self):
+        return self._thread_id
+
+
 @instantiate_parametrized_tests
 class TestBenchmarker(TestCase):
     def setUp(self):
@@ -99,6 +156,92 @@ class TestBenchmarker(TestCase):
         timing = benchmarker.benchmark_gpu(_callable)
         self.assertGreater(timing, 0)
         self.assertEqual(self.get_counter_value(benchmarker_cls, "benchmark_gpu"), 1)
+
+    @parametrize(
+        "quantiles, expected",
+        (
+            ([0.5], 0.5),
+            ((0.5,), 0.5),
+            ([0.9, 0.5], 0.9),
+        ),
+    )
+    def test_benchmark_gpu_single_quantile_returns_scalar(self, quantiles, expected):
+        """Triton's do_bench returns a scalar float for a single quantile."""
+        benchmarker = TritonBenchmarker()
+        calls = []
+
+        def fake_do_bench(_callable, quantiles=None, **kwargs):
+            # Mirror Triton's _summarize_statistics: a single quantile
+            # unwraps to a scalar float, multiple quantiles stay a list.
+            # Record the exact quantiles forwarded, so a wrapper that
+            # reorders or drops them fails instead of passing on the
+            # return value alone.
+            calls.append(quantiles)
+            if quantiles is not None and len(quantiles) == 1:
+                return 0.5
+            return [0.9, 0.5]
+
+        # patch.dict shadows the cached_property without evaluating it,
+        # so the test also runs where Triton is not installed.
+        with patch.dict(benchmarker.__dict__, {"triton_do_bench": fake_do_bench}):
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None, is_vetted_benchmarking=True, quantiles=quantiles
+                ),
+                expected,
+            )
+            # The wrapper must forward the exact quantiles, exactly once.
+            self.assertEqual(calls, [quantiles])
+
+    def test_benchmark_gpu_quantiles_none_uses_default(self):
+        """An explicit quantiles=None is the same as omitting quantiles."""
+        benchmarker = TritonBenchmarker()
+
+        def fake_do_bench(_callable, quantiles=None, return_mode="mean", **kwargs):
+            # Mirror Triton's _summarize_statistics for fixed timings
+            # [1.0, 3.0, 14.0]: median 3.0, mean 6.0.
+            if quantiles is not None:
+                raise AssertionError("quantiles=None must not reach do_bench")
+            if return_mode == "all":
+                return [1.0, 3.0, 14.0]
+            if return_mode == "median":
+                return 3.0
+            if return_mode == "mean":
+                return 6.0
+            raise AssertionError(f"unexpected return_mode {return_mode!r}")
+
+        # patch.dict shadows the cached_property without evaluating it,
+        # so the test also runs where Triton is not installed.
+        with patch.dict(benchmarker.__dict__, {"triton_do_bench": fake_do_bench}):
+            # No quantiles requested: the wrapper's median default,
+            # not Triton's mean default.
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None, is_vetted_benchmarking=True, quantiles=None
+                ),
+                3.0,
+            )
+            # An explicit return_mode is still honoured.
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None,
+                    is_vetted_benchmarking=True,
+                    quantiles=None,
+                    return_mode="mean",
+                ),
+                6.0,
+            )
+            # quantiles=None with return_mode="all" returns all timings,
+            # not just the first sample.
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None,
+                    is_vetted_benchmarking=True,
+                    quantiles=None,
+                    return_mode="all",
+                ),
+                [1.0, 3.0, 14.0],
+            )
 
     @unittest.skipIf(not HAS_CPU and not HAS_GPU, "requires CPU or GPU")
     @unittest.expectedFailure
@@ -266,84 +409,36 @@ class TestBenchmarker(TestCase):
         from torch._inductor.runtime import benchmarking as _bench
         from torch.autograd import DeviceType
 
-        class FakeProfilerEvent:
-            def __init__(self, name, device_type, event_id, cpu_children=()):
-                self.name = name
-                self.device_type = device_type
-                self.id = event_id
-                self.cpu_children = list(cpu_children)
-
-        class FakeKinetoEvent:
-            def __init__(
-                self,
-                name,
-                device_type,
-                linked_correlation_id,
-                correlation_id,
-                activity_type,
-                start_ns,
-                end_ns,
-            ):
-                self._name = name
-                self._device_type = device_type
-                self._linked_correlation_id = linked_correlation_id
-                self._correlation_id = correlation_id
-                self._activity_type = activity_type
-                self._start_ns = start_ns
-                self._end_ns = end_ns
-
-            def name(self):
-                return self._name
-
-            def device_type(self):
-                return self._device_type
-
-            def linked_correlation_id(self):
-                return self._linked_correlation_id
-
-            def correlation_id(self):
-                return self._correlation_id
-
-            def activity_type(self):
-                return self._activity_type
-
-            def start_ns(self):
-                return self._start_ns
-
-            def end_ns(self):
-                return self._end_ns
-
-        child_event = FakeProfilerEvent("aten::sum", DeviceType.CPU, 11)
-        profiler_events = [
-            FakeProfilerEvent(
-                _bench._CALLABLE_PROFILE_EVENT_NAME,
-                DeviceType.CPU,
-                7,
-                (child_event,),
-            )
-        ]
+        # Each run gets the device operations that link to an op inside its _CALLABLE
+        # range, on any thread (op 40 stands for an autograd worker thread), or,
+        # unlinked, to one of its runtime calls, but not the device _CALLABLE
+        # annotation. Op and runtime correlation IDs are numbered separately:
+        # runtime call 11 in run 1 must not take op 11's kernel, and the flush
+        # kernel, launched by runtime call 7 outside every range, must not count
+        # toward run 0, whose _CALLABLE op ID is 7.
+        ev, name = _FakeKinetoEvent, _bench._CALLABLE_PROFILE_EVENT_NAME
+        cpu, xpu = DeviceType.CPU, DeviceType.XPU
         kineto_events = [
-            FakeKinetoEvent("unrelated", DeviceType.XPU, 0, 99, "kernel", 0, 1000),
-            FakeKinetoEvent(
-                "xpu_kernel", DeviceType.XPU, 11, 101, "kernel", 1000, 6000
-            ),
-            FakeKinetoEvent(
-                _bench._CALLABLE_PROFILE_EVENT_NAME,
-                DeviceType.XPU,
-                7,
-                7,
-                "gpu_user_annotation",
-                1000,
-                9000,
-            ),
+            ev("launch", cpu, 0, 99, "xpu_runtime", 100, 200),
+            ev("unrelated", xpu, 0, 99, "kernel", 300, 900),
+            ev(name, cpu, 0, 7, "user_annotation", 1000, 9000),
+            ev("aten::sum", cpu, 0, 11, "cpu_op", 1100, 1500),
+            ev("launch", cpu, 11, 31, "xpu_runtime", 1200, 1300),
+            ev("xpu_kernel", xpu, 11, 31, "kernel", 2000, 7000),
+            ev(name, xpu, 7, 7, "gpu_user_annotation", 2000, 7000),
+            ev("launch", cpu, 0, 7, "xpu_runtime", 9050, 9080),
+            ev("flush", xpu, 0, 7, "kernel", 9100, 9400),
+            ev(name, cpu, 0, 17, "user_annotation", 9500, 13000),
+            ev("aten::sum", cpu, 0, 23, "cpu_op", 9600, 9900),
+            ev("backward op", cpu, 0, 40, "cpu_op", 9600, 9700, thread_id=1),
+            ev("launch", cpu, 0, 32, "xpu_runtime", 9700, 9800),
+            ev("xpu_kernel", xpu, 23, 33, "kernel", 10000, 12000),
+            ev("triton_kernel", xpu, 0, 32, "kernel", 12000, 13000),
+            ev("sync", cpu, 0, 11, "xpu_runtime", 12500, 12600),
+            ev("xpu_kernel", xpu, 40, 41, "kernel", 13000, 14000),
         ]
-
-        self.assertEqual(
-            _bench._get_callable_device_kernel_time_us(
-                kineto_events, profiler_events, 1, DeviceType.XPU
-            ),
-            5.0,
-        )
+        times_us = _bench._get_callable_device_kernel_times_us(kineto_events, 2, xpu)
+        self.assertEqual(times_us, [5.0, 4.0])
 
     def test_gpu_benchmark_lock_without_registered_context_is_noop(self):
         from torch._inductor.runtime import benchmarking as _bench
@@ -797,13 +892,12 @@ class TestBenchmarker(TestCase):
 
     @unittest.skipIf(not HAS_GPU, "requires GPU")
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
-    @parametrize(
-        "hip_value, expected_buffer_size_bytes",
-        ((None, 1024), ("mock-hip", 256 * 1024 * 1024)),
-    )
+    @parametrize("hip_value", (None, "mock-hip"))
     def test_torch_profiler_benchmarker_reuses_inductor_helpers(
-        self, hip_value, expected_buffer_size_bytes, device=GPU_TYPE
+        self, hip_value, device=GPU_TYPE
     ):
+        from torch._inductor.runtime import benchmarking as _bench
+
         benchmarker = TorchProfilerBenchmarker()
         benchmarker.__dict__["L2_cache_size"] = 1024
         _, _callable = self.make_params(device, size=16)
@@ -822,23 +916,124 @@ class TestBenchmarker(TestCase):
             "get_event_pairs",
             wraps=benchmarker.get_event_pairs,
         ) as mock_get_event_pairs:
-            with patch.object(torch.version, "hip", hip_value):
+            with (
+                patch.object(torch.version, "hip", hip_value),
+                patch.object(_bench, "_rocm_mall_size", return_value=3072),
+            ):
                 with patch(
                     "torch._inductor.runtime.benchmarking.torch.empty",
                     side_effect=empty_spy,
                 ):
                     timing = benchmarker.benchmark_gpu(
                         _callable,
-                        rep=1,
+                        benchmark_iters=1,
                         estimation_iters=1,
                         memory_warmup_iters=0,
                     )
 
         self.assertGreater(timing, 0)
-        mock_get_event_pairs.assert_called_once_with(1, device_type=device)
+        # the estimation runs are profiled instead of timed with event pairs
+        mock_get_event_pairs.assert_not_called()
+        # the flush of InductorBenchmarker.get_cache_flush, which on ROCm with Triton
+        # reads an L2 + Infinity Cache sized buffer
+        if hip_value and device == "cuda" and _bench.has_triton():
+            expected_buffer_size_bytes = 1024 + 3072
+        else:
+            expected_buffer_size_bytes = 64 * 1024 * 1024 if device == "xpu" else 1024
         self.assertGreater(len(captured_buffer_lengths), 0)
         self.assertEqual(captured_buffer_lengths[0], expected_buffer_size_bytes // 4)
         self.assertEqual(captured_buffer_devices[0], device)
+
+    def test_torch_profiler_benchmarker_times_device_ops(self):
+        from torch._inductor.runtime import benchmarking as _bench
+        from torch.autograd import DeviceType
+
+        ev, name = _FakeKinetoEvent, _bench._CALLABLE_PROFILE_EVENT_NAME
+        cpu, cuda, annotation = DeviceType.CPU, DeviceType.CUDA, "gpu_user_annotation"
+
+        def run(corr, *stream_ops):
+            # Kineto events of one run: the host _CALLABLE range, a flush kernel
+            # before it, and on each stream `i` the operations `stream_ops[i]` under a
+            # device _CALLABLE span from the first one's start to the last one's end.
+            start = min(s for ops in stream_ops for s, _ in ops)
+            end = max(e for ops in stream_ops for _, e in ops)
+            events = [
+                ev(name, cpu, 0, corr, "user_annotation", start - 500, end),
+                ev("flush", cuda, 0, 0, "kernel", start - 400, start - 100),
+            ]
+            for stream, ops in enumerate(stream_ops):
+                span = (min(s for s, _ in ops), max(e for _, e in ops))
+                events.append(ev(name, cuda, 0, corr, annotation, *span, stream))
+                events += [ev("op", cuda, 0, 0, "kernel", *op, stream) for op in ops]
+            return events
+
+        # The estimation run has several operations in a range, so each benchmark
+        # run starts on an idle device. A run takes, per stream, the time at least
+        # one of its operations runs, summed over streams: 1 + 2 us on stream 0 (the
+        # operations nested in the first count once, the gap not at all) and 0.4 us
+        # on stream 1, whose operation runs in that gap; then 1 us; then 2 us.
+        estimation = run(1, [(0, 5000), (8000, 13000)])
+        stream0 = [(1000, 2000), (1200, 1500), (1400, 2000), (3000, 5000)]
+        benchmark = [
+            *run(1, stream0, [(2200, 2600)]),
+            *run(3, [(10000, 11000)]),
+            *run(5, [(21000, 23000)]),
+        ]
+
+        def bench(log, **kwargs):
+            sessions = iter([estimation, benchmark])
+
+            class FakeProfile:
+                def __init__(self, *args, **kwargs):
+                    events = next(sessions)
+                    self.profiler = types.SimpleNamespace(
+                        kineto_results=types.SimpleNamespace(events=lambda: events)
+                    )
+
+                def __enter__(self):
+                    log.append("profile")
+                    return self
+
+                def __exit__(self, *exc):
+                    log.append("end profile")
+                    return False
+
+            class FakeDeviceInterface:
+                def synchronize(self):
+                    log.append("sync")
+
+            class FakeTorchProfilerBenchmarker(TorchProfilerBenchmarker):
+                def get_cache_flush(self, memory_warmup_iters, *, device_type=None):
+                    return lambda: log.append("flush"), memory_warmup_iters // 2
+
+            with (
+                patch.object(
+                    _bench,
+                    "get_interface_for_device",
+                    return_value=FakeDeviceInterface(),
+                ),
+                patch.object(_bench.torch.profiler, "profile", FakeProfile),
+            ):
+                return FakeTorchProfilerBenchmarker().benchmark_gpu(
+                    lambda: log.append("callable"),
+                    estimation_iters=1,
+                    memory_warmup_iters=2,
+                    benchmark_iters=3,
+                    device_type="cuda",
+                    **kwargs,
+                )
+
+        log = []
+        result = bench(log, return_mode="all")
+        self.assertEqual(result, [0.0034, 0.001, 0.002])
+        self.assertEqual(
+            log,
+            ["sync", "callable", "sync"]
+            + ["profile", "flush", "callable", "sync", "end profile", "flush"]
+            + ["profile", *["flush", "sync", "callable", "sync"] * 3, "end profile"],
+        )
+        # the default return mode is the median
+        self.assertEqual(bench([]), 0.002)
 
     def test_inductor_benchmarker_flush_size_adds_rocm_mall(self):
         from torch._inductor.runtime import benchmarking as _bench
