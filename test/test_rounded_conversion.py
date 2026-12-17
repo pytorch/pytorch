@@ -12,6 +12,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
+    skipMPS,
 )
 from torch.testing._internal.common_dtype import float8_types_and
 from torch.testing._internal.common_utils import (
@@ -25,6 +26,14 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 
 MODES = ("to_nearest_even", "toward_zero", "toward_positive", "toward_negative")
+
+MPS_DTYPES = (
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float8_e4m3fn,
+    torch.float8_e8m0fnu,
+)
 
 FLOAT8_DTYPES = tuple(float8_types_and(torch.float8_e8m0fnu, torch.float8_e5m3fnu))
 # These only represent magnitudes: the conversions round |x|.
@@ -263,6 +272,10 @@ class TestRoundedConversion(TestCase):
     @parametrize("pair", PAIRS, name_fn=_pair_name)
     def test_matches_reference(self, device, pair):
         src, dst = pair
+        if self.device_type == "mps" and (
+            src not in MPS_DTYPES or dst not in MPS_DTYPES
+        ):
+            self.skipTest(f"MPS does not support {src} to {dst}")
         x = _all_inputs(src, dst)
         x_dev = x.to(device)
         for mode in MODES:
@@ -275,6 +288,10 @@ class TestRoundedConversion(TestCase):
     @parametrize("pair", PAIRS, name_fn=_pair_name)
     def test_default_matches_reference(self, device, pair):
         src, dst = pair
+        if self.device_type == "mps" and (
+            src not in MPS_DTYPES or dst not in MPS_DTYPES
+        ):
+            self.skipTest(f"MPS does not support {src} to {dst}")
         x = _all_inputs(src, dst)
         expected = _expected(x.double(), dst, "to_nearest_even")
         self.assertSameValues(x.to(device).to(dst), expected, x)
@@ -401,15 +418,18 @@ class TestRoundedConversion(TestCase):
             ),
         }
         for dtype, expected in cases.items():
+            if self.device_type == "mps" and dtype not in MPS_DTYPES:
+                continue
             for mode, values in zip(MODES[1:], expected):
                 with self.subTest(dtype=dtype, mode=mode):
-                    actual = x.to(dtype, round=mode).double().cpu()
+                    actual = x.to(dtype, round=mode).cpu().double()
                     self.assertEqual(
                         actual,
                         torch.tensor(values, dtype=torch.float64),
                         equal_nan=True,
                     )
 
+    @skipMPS
     @dtypes(torch.float16, torch.bfloat16)
     def test_double_rounding(self, device, dtype):
         # Just above the midpoint between 1 and the next value of dtype, but
@@ -444,6 +464,7 @@ class TestRoundedConversion(TestCase):
         torch.special.chebyshev_polynomial_t(x, 1, out=out)
         self.assertEqual(out.item(), 1 + eps)
 
+    @skipMPS
     @dtypes(torch.complex32, torch.bcomplex32)
     def test_double_rounding_complex(self, device, dtype):
         eps = torch.finfo(dtype.to_real()).eps
@@ -501,6 +522,15 @@ class TestRoundedConversion(TestCase):
             atol=0,
             rtol=0,
         )
+        # Non-contiguous (sliced) input and out= tensors exercise strided kernels.
+        s = torch.randn(4, 10, device=device)[:, 1::2]
+        expected_s = s.contiguous().to(torch.float16, round="toward_zero")
+        self.assertEqual(
+            s.to(torch.float16, round="toward_zero"), expected_s, atol=0, rtol=0
+        )
+        out_s = torch.empty((4, 11), dtype=torch.float16, device=device)[:, 1::2]
+        torch._to_dtype_rounded(s, torch.float16, "toward_zero", out=out_s)
+        self.assertEqual(out_s, expected_s, atol=0, rtol=0)
 
         # The binding converts with a single op, rather than converting and
         # then copying to the requested layout.
@@ -542,6 +572,8 @@ class TestRoundedConversion(TestCase):
             (torch.float8_e4m3fn, torch.bfloat16),
             (torch.float8_e8m0fnu, torch.bfloat16),
         ]:
+            if self.device_type == "mps" and src == torch.float8_e5m2:
+                continue
             with (
                 self.subTest(src=src, dst=dst),
                 self.assertRaisesRegex(RuntimeError, "rounding is only supported"),
@@ -551,11 +583,12 @@ class TestRoundedConversion(TestCase):
             x.to(device, round="toward_zero")
         with self.assertRaisesRegex(RuntimeError, "rounding is only supported"):
             torch._to_dtype_rounded(x, torch.float32, "toward_zero")
-        nested = torch.nested.nested_tensor(
-            [torch.randn(2), torch.randn(3)], device=device
-        )
-        with self.assertRaisesRegex(RuntimeError, "non-nested"):
-            nested.to(torch.float16, round="toward_zero")
+        if self.device_type != "mps":
+            nested = torch.nested.nested_tensor(
+                [torch.randn(2), torch.randn(3)], device=device
+            )
+            with self.assertRaisesRegex(RuntimeError, "non-nested"):
+                nested.to(torch.float16, round="toward_zero")
         with self.assertRaisesRegex(ValueError, "rounding mode must be one of"):
             torch._to_dtype_rounded(x, torch.float16, "nearest")
         with self.assertRaisesRegex(RuntimeError, "expected out to have dtype"):
@@ -564,19 +597,19 @@ class TestRoundedConversion(TestCase):
             )
 
     def test_autograd(self, device):
-        x = torch.randn(5, dtype=torch.float64, device=device, requires_grad=True)
-        y = x.to(torch.float32, round="toward_positive")
+        x = torch.randn(5, dtype=torch.float32, device=device, requires_grad=True)
+        y = x.to(torch.float16, round="toward_positive")
         self.assertTrue(y.requires_grad)
-        y.backward(torch.arange(5.0, device=device))
-        self.assertEqual(x.grad, torch.arange(5.0, dtype=torch.float64, device=device))
+        y.backward(torch.arange(5.0, dtype=torch.float16, device=device))
+        self.assertEqual(x.grad, torch.arange(5.0, dtype=torch.float32, device=device))
 
-        tangent = torch.randn(5, dtype=torch.float64, device=device)
+        tangent = torch.randn(5, dtype=torch.float32, device=device)
         with torch.autograd.forward_ad.dual_level():
             dual = torch.autograd.forward_ad.make_dual(x.detach(), tangent)
-            out = dual.to(torch.float32, round="toward_positive")
+            out = dual.to(torch.float16, round="toward_positive")
             _, out_tangent = torch.autograd.forward_ad.unpack_dual(out)
         # The tangent is converted like the gradient, not rounded in the mode.
-        self.assertEqual(out_tangent, tangent.to(torch.float32), atol=0, rtol=0)
+        self.assertEqual(out_tangent, tangent.to(torch.float16), atol=0, rtol=0)
 
     def test_fake(self, device):
         with FakeTensorMode():
@@ -631,23 +664,26 @@ class TestRoundedConversion(TestCase):
             atol=0,
             rtol=0,
         )
+        y = x.to(device, torch.float32, round="toward_positive", non_blocking=True)
+        torch.accelerator.synchronize()
+        self.assertEqual(y.cpu(), expected, atol=0, rtol=0)
+
+        x_dev = torch.randn(1000, dtype=torch.float32)
+        expected_dev = x_dev.to(torch.float16, round="toward_positive")
         self.assertEqual(
-            x.to(device).to("cpu", torch.float32, round="toward_positive"),
-            expected,
+            x_dev.to(device).to("cpu", torch.float16, round="toward_positive"),
+            expected_dev,
             atol=0,
             rtol=0,
         )
-        for y in (
-            x.to(device, torch.float32, round="toward_positive", non_blocking=True),
-            x.to(device).to(
-                "cpu", torch.float32, round="toward_positive", non_blocking=True
-            ),
-        ):
-            torch.accelerator.synchronize()
-            self.assertEqual(y.cpu(), expected, atol=0, rtol=0)
+        z = x_dev.to(device).to(
+            "cpu", torch.float16, round="toward_positive", non_blocking=True
+        )
+        torch.accelerator.synchronize()
+        self.assertEqual(z.cpu(), expected_dev, atol=0, rtol=0)
 
 
-instantiate_device_type_tests(TestRoundedConversion, globals())
+instantiate_device_type_tests(TestRoundedConversion, globals(), allow_mps=True)
 
 
 class TestRoundedConversionPython(TestCase):

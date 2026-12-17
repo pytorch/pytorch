@@ -25,6 +25,9 @@
 // - The fnuz formats have no negative zero (0x80 is their NaN): -0, and
 //   negative values that round to zero, become +0.
 
+#ifdef __METAL__
+#include <metal_stdlib>
+#else
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/BFloat16.h>
 #include <torch/headeronly/util/Float8_e4m3fn.h>
@@ -55,8 +58,15 @@
 #elif !defined(_MSC_VER) || _MSC_VER < 1927
 #error "FloatRounding.h needs __builtin_bit_cast (GCC 11, Clang 9, MSVC 19.27)"
 #endif
+#endif // __METAL__
 
+#ifdef __METAL__
+// Metal device functions do not use host symbol visibility attributes.
+namespace torch {
+namespace headeronly {
+#else
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
+#endif
 
 // The values are part of the ABI (e.g. of compiled extensions): do not reorder.
 // Other values are undefined.
@@ -71,6 +81,15 @@ namespace detail {
 
 // Unsigned integer with the size of T, to copy the bits of T to and from.
 template <typename T>
+#ifdef __METAL__
+using Bits = ::metal::conditional_t<
+    sizeof(T) == 1,
+    uint8_t,
+    ::metal::conditional_t<
+        sizeof(T) == 2,
+        uint16_t,
+        ::metal::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>>>;
+#else
 using Bits = std::conditional_t<
     sizeof(T) == 1,
     uint8_t,
@@ -78,6 +97,7 @@ using Bits = std::conditional_t<
         sizeof(T) == 2,
         uint16_t,
         std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>>>;
+#endif
 
 // This is std::bit_cast, which needs C++20 and, in device code, nvcc's
 // --expt-relaxed-constexpr (torch::headeronly::bit_cast can be std::bit_cast,
@@ -85,10 +105,18 @@ using Bits = std::conditional_t<
 // argument-dependent lookup would make ambiguous with c10::bit_cast for c10
 // types.
 template <typename To, typename From>
+#ifdef __METAL__
+inline To cast_bits(From x) {
+  // Metal's as_type builtin must be unqualified.
+  return as_type<To>(x);
+}
+#else
 C10_HOST_DEVICE constexpr To cast_bits(const From& x) {
   return __builtin_bit_cast(To, x);
 }
+#endif
 
+#ifndef __METAL__
 // Whether the default conversion to T saturates to the largest finite value on
 // overflow, rather than producing infinity or, without infinity, NaN.
 template <typename T>
@@ -110,11 +138,17 @@ constexpr T overflow_value() {
     return L::quiet_NaN();
   }
 }
+#endif // __METAL__
 
 // Requires x != 0. This is std::countl_zero, which needs C++20 and, in device
 // code, nvcc's --expt-relaxed-constexpr.
-C10_HOST_DEVICE inline int leading_zeros(uint64_t x) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#ifndef __METAL__
+C10_HOST_DEVICE
+#endif
+inline int leading_zeros(uint64_t x) {
+#if defined(__METAL__)
+  return ::metal::clz(x);
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   return __clzll(static_cast<long long>(x));
 #elif defined(_MSC_VER) && !defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)
   unsigned long index = 0;
@@ -142,7 +176,11 @@ struct FloatFormat {
   uint32_t nan;
   uint32_t overflow;
 };
+static_assert(
+    sizeof(FloatFormat) == 28,
+    "FloatFormat layout crosses the host/Metal boundary");
 
+#ifndef __METAL__
 // T's format: T is described by its std::numeric_limits and Saturates. T's
 // finite magnitudes, in increasing order, must have consecutive encodings
 // starting at 0, which holds for IEEE-like formats including their subnormals.
@@ -171,16 +209,26 @@ inline constexpr FloatFormat kFloatFormat = [] {
       cast_bits<Bits<T>>(L::quiet_NaN()),
       cast_bits<Bits<T>>(overflow_value<T>())};
 }();
+#endif // __METAL__
 
 // convert_with_rounding to the format dst, which must have fewer mantissa bits
 // than Src: returns the encoding of the result.
 template <typename Src>
+#ifdef __METAL__
+inline uint32_t
+#else
 C10_HOST_DEVICE C10_ALWAYS_INLINE uint32_t
+#endif
 convert_to_format(Src x, FloatFormat dst, FloatRoundingMode mode) {
+#ifdef __METAL__
+  using SrcL = ::metal::numeric_limits<Src>;
+  static_assert(::metal::is_same_v<Src, float>, "the source must be float");
+#else
   using SrcL = std::numeric_limits<Src>;
   static_assert(
       std::is_same_v<Src, float> || std::is_same_v<Src, double>,
       "the source must be float or double");
+#endif
 
   constexpr int kSrcMantBits = SrcL::digits - 1;
   // The bits that are neither the sign nor the mantissa.
@@ -290,6 +338,7 @@ convert_to_format(Src x, FloatFormat dst, FloatRoundingMode mode) {
 
 } // namespace detail
 
+#ifndef __METAL__
 // Converts x to the narrower floating-point type Dst with the given rounding
 // direction, with the semantics described at the top of this file.
 //
@@ -308,10 +357,18 @@ C10_HOST_DEVICE Dst convert_with_rounding(Src x, FloatRoundingMode mode) {
   const uint32_t bits = detail::convert_to_format(x, kDst, mode);
   return detail::cast_bits<Dst>(static_cast<detail::Bits<Dst>>(bits));
 }
+#endif // __METAL__
 
+#ifdef __METAL__
+} // namespace headeronly
+} // namespace torch
+#else
 HIDDEN_NAMESPACE_END(torch, headeronly)
+#endif
 
 namespace c10 {
+#ifndef __METAL__
 using torch::headeronly::convert_with_rounding;
+#endif
 using torch::headeronly::FloatRoundingMode;
 } // namespace c10

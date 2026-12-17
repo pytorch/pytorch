@@ -8,6 +8,7 @@ import random
 import unittest
 import warnings
 import shutil
+import struct
 import subprocess
 import tempfile
 import os
@@ -23,7 +24,7 @@ from collections import defaultdict
 from torch.export import Dim, export
 from torch.testing._internal import opinfo
 from torch.testing._internal.common_utils import \
-    (decorateIf, parametrize, preserves_unittest_skip_marks, run_tests, TestCase, MACOS_VERSION, IS_CI,
+    (decorateIf, HardwareClassification, parametrize, preserves_unittest_skip_marks, run_tests, TestCase, MACOS_VERSION, IS_CI,
      NoTest, skipIfSlowGradcheckEnv, suppress_warnings, serialTest, instantiate_parametrized_tests, xfailIf)
 from torch.testing._internal.common_mps import mps_ops_modifier, mps_ops_grad_modifier
 from torch.testing import make_tensor
@@ -16454,6 +16455,64 @@ class TestMetalLibrary(TestCaseMPS):
             lib.conv_weight_to_dhwio_float(source, destination, params,
                                            threads=(oc, ic, kd * kh), group_size=(oc, 1, 1), arg_casts="int32")
             self.assertEqual(destination, source.permute(2, 3, 4, 1, 0))
+
+
+class TestMetalFloatRounding(TestCaseMPS):
+    hw_classification = HardwareClassification.MPS
+
+    @parametrize("dtype", [torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.float8_e5m3fnu])
+    @parametrize("mode", ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"])
+    def test_rounding_unsupported_target_transfer(self, device, dtype, mode):
+        cpu = torch.tensor([0.0, -0.0, 1.0, -1.0, 1.5, -1.5, math.inf, -math.inf, math.nan])
+        expected = cpu.to(dtype, round=mode)
+        actual = cpu.to(device).to("cpu", dtype, round=mode)
+        self.assertEqual(actual.device.type, "cpu")
+        self.assertEqual(actual.dtype, dtype)
+        nan = expected.float().isnan()
+        self.assertEqual(actual.float().isnan(), nan)
+        self.assertEqual(actual.view(torch.uint8)[~nan], expected.view(torch.uint8)[~nan])
+
+    @parametrize("dtype,fmt", [
+        (torch.float16, (10, -14, True, 0x8000, 0x7BFF, 0x7E00, 0x7C00)),
+        (torch.bfloat16, (7, -126, True, 0x8000, 0x7F7F, 0x7FC0, 0x7F80)),
+        (torch.float8_e4m3fn, (3, -6, True, 0x80, 0x7E, 0x7F, 0x7E)),
+        (torch.float8_e8m0fnu, (0, -127, False, 0, 0xFE, 0xFF, 0xFF)),
+    ])
+    @parametrize("mode", ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"])
+    def test_float_rounding_header(self, device, dtype, fmt, mode):
+        path = os.path.join(_CONFORMANCE_REPO_ROOT, "torch/headeronly/util/FloatRounding.h")
+        lib = torch.mps.compile_shader(embed_headers(path) + """
+            kernel void round_values(device const uint* input [[buffer(0)]],
+                                     device uint* output [[buffer(1)]],
+                                     constant torch::headeronly::detail::FloatFormat& format [[buffer(2)]],
+                                     constant int& mode [[buffer(3)]],
+                                     uint idx [[thread_position_in_grid]]) {
+                output[idx] = torch::headeronly::detail::convert_to_format(
+                    as_type<float>(input[idx]), format,
+                    static_cast<torch::headeronly::FloatRoundingMode>(mode));
+            }
+        """)
+        bits = torch.tensor([
+            0, 1, 0x10000, 0x400000, 0x400001, 0x7FFFFF, 0x800000,
+            0x33000000, 0x33000001, 0x33800000, 0x38800000,
+            0x3F7FFFFF, 0x3F800000, 0x3F800001, 0x3F801000, 0x3F801001,
+            0x3F808000, 0x3F808001, 0x3FC00000, 0x43C80000, 0x43D80000,
+            0x7F000000, 0x7F000001, 0x7F7FFFFF, 0x7F800000, 0x7F800001, 0x7FC00000,
+        ], dtype=torch.int32)
+        bits = torch.cat([bits, bits ^ -(2**31), torch.randint(-(2**31), 2**31 - 1, (4096,), dtype=torch.int32)])
+        # Raw integer inputs preserve subnormal bits through Metal's float handling.
+        input = bits.to(device)
+        output = torch.empty_like(input)
+        params = torch.tensor(list(struct.pack("=ii?3xIIII", *fmt)), dtype=torch.uint8, device=device)
+        modes = ["to_nearest_even", "toward_zero", "toward_positive", "toward_negative"]
+        lib.round_values(input, output, params, modes.index(mode), arg_casts="int32")
+        expected = bits.view(torch.float32).to(dtype, round=mode)
+        bit_dtype = torch.int16 if dtype.itemsize == 2 else torch.uint8
+        expected = expected.view(bit_dtype).to(torch.int32) & ((1 << (8 * dtype.itemsize)) - 1)
+        self.assertEqual(output.cpu(), expected)
+
+
+instantiate_device_type_tests(TestMetalFloatRounding, globals(), only_for="mps", allow_mps=True)
 
 
 # TODO: Actually instantiate that test for the "mps" device to better reflect what it is doing.

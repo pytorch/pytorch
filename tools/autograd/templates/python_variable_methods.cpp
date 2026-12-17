@@ -435,7 +435,15 @@ static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> dev
     return convert(self);
   }
   static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("aten::_to_dtype_rounded", "out");
-  const auto has_kernel = [](Device d) {
+  const auto mps_supports_dtype = [](ScalarType st) {
+    return st == at::kFloat || st == at::kHalf || st == at::kBFloat16 ||
+        st == at::kFloat8_e4m3fn || st == at::kFloat8_e8m0fnu;
+  };
+  const auto has_kernel = [&](Device d) {
+    // Convert on the other device when MPS does not support the source or target dtype.
+    if (d.is_mps() && (!mps_supports_dtype(self.scalar_type()) || !mps_supports_dtype(target_dtype))) {
+      return false;
+    }
     return op.hasKernelForDispatchKey(c10::computeDispatchKey(std::nullopt, std::nullopt, d));
   };
   const auto target = *device;
@@ -448,7 +456,7 @@ static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> dev
   }
   TORCH_CHECK_NOT_IMPLEMENTED(
       has_kernel(target),
-      "Tensor.to(..., round=...) converts on a device with a kernel for it (e.g. CPU or CUDA), but got a conversion from ",
+      "Tensor.to(..., round=...) converts on a device with a kernel for it (e.g. CPU, CUDA or MPS), but got a conversion from ",
       self.device(), " to ", target);
   // The conversion reads the transferred tensor at once, and the caller cannot
   // synchronize with it: a transfer to the CPU must complete first.
