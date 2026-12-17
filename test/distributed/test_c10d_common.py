@@ -1407,7 +1407,7 @@ class CommonDistributedDataParallelTest:
     def _gpu_model_with_builtin_ddp_comm_hook(
         self, process_group, hook=None, gradient_as_bucket_view=False
     ):
-        device_id = gpus_for_rank(self.world_size)[self.rank][0]
+        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
         gpu_model = DistributedDataParallel(
             ModuleForDdpCommHook().to(device_id),
             device_ids=[device_id],
@@ -2114,7 +2114,7 @@ class AbstractCommTest:
                 self.assertEqual(rank_to_seq_num[0] + 1, rank_to_seq_num[1])
 
     def _test_sequence_num_incremented_default_group(self, backend_name):
-        torch.accelerator.set_device_index(self.rank)
+        torch.accelerator.set_device_index(self.local_rank)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
             backend_name,
@@ -2128,7 +2128,7 @@ class AbstractCommTest:
         )
 
     def _test_sequence_num_incremented_subgroup(self, backend_name):
-        torch.accelerator.set_device_index(self.rank)
+        torch.accelerator.set_device_index(self.local_rank)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
             backend_name,
@@ -2183,8 +2183,8 @@ class AbstractCommTest:
         in_group_ranks = list(filter(lambda x: x % 2 == 0, range(self.world_size)))
         group = dist.new_group(in_group_ranks)
 
-        x = torch.zeros(2, 2).to(self.rank)
-        xs = [torch.zeros(2, 2).to(self.rank) for _ in range(len(in_group_ranks))]
+        x = torch.zeros(2, 2).to(self.local_rank)
+        xs = [torch.zeros(2, 2).to(self.local_rank) for _ in range(len(in_group_ranks))]
         if self.rank not in in_group_ranks:
             msg = ".*{}.*does not belong to.*"
             with self.assertWarnsOnceRegex(UserWarning, msg.format("all_gather")):
@@ -2317,7 +2317,11 @@ class AbstractCommTest:
             rank=self.rank,
             store=store,
         )
-        device = "cuda" if backend == "nccl" else "xpu" if backend == "xccl" else "cpu"
+        device = (
+            torch.device(device_type, self.local_rank)
+            if backend in ("nccl", "xccl")
+            else torch.device("cpu")
+        )
         # test alltoall_base
         tensor = torch.tensor([1, 0, 0, 1], dtype=torch.bool, device=device)
         zeros = torch.tensor([0, 0, 0, 0], dtype=torch.bool, device=device)
@@ -3664,19 +3668,23 @@ class LocalRankTest(MultiProcessTestCase):
             pass
 
     def testWithoutEnv(self):
-        with self.assertRaisesRegex(RuntimeError, "LOCAL_RANK"):
-            dist.get_node_local_rank()
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("LOCAL_RANK", None)
+            with self.assertRaisesRegex(RuntimeError, "LOCAL_RANK"):
+                dist.get_node_local_rank()
 
     def testWithoutEnvWithFallback(self):
-        self.assertEqual(dist.get_node_local_rank(fallback_rank=2), 2)
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("LOCAL_RANK", None)
+            self.assertEqual(dist.get_node_local_rank(fallback_rank=2), 2)
 
     def testNodeLocalRankOverridesFallback(self):
-        os.environ["LOCAL_RANK"] = str(self.rank)
-        self.assertEqual(dist.get_node_local_rank(fallback_rank=123), self.rank)
+        os.environ["LOCAL_RANK"] = str(self.local_rank)
+        self.assertEqual(dist.get_node_local_rank(fallback_rank=123), self.local_rank)
 
     def testNodeLocalRank(self):
-        os.environ["LOCAL_RANK"] = str(self.rank)
-        self.assertEqual(dist.get_node_local_rank(), self.rank)
+        os.environ["LOCAL_RANK"] = str(self.local_rank)
+        self.assertEqual(dist.get_node_local_rank(), self.local_rank)
 
 
 class RecordCommTest(TestCase):

@@ -73,6 +73,7 @@ from torch.testing._internal.common_cuda import (
     TEST_MULTIGPU,
 )
 from torch.testing._internal.common_distributed import (
+    at_least_x_gpu_in_world,
     core_dumps_disabled,
     get_required_world_size,
     get_timeout,
@@ -87,6 +88,7 @@ from torch.testing._internal.common_distributed import (
     requires_single_node,
     requires_world_size,
     skip_if_lt_x_gpu,
+    skip_if_lt_x_gpu_in_world,
     skip_if_rocm_ver_atleast_multiprocess,
     sm_is_or_higher_than,
     TEST_SKIPS,
@@ -113,7 +115,6 @@ from torch.testing._internal.common_utils import (
     TemporaryFileName,
     TEST_ACCELERATOR,
     TEST_CUDA,
-    TEST_MULTIACCELERATOR,
     TEST_WITH_DEV_DBG_ASAN,
     TEST_WITH_ROCM,
     TEST_XPU,
@@ -477,7 +478,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         #
         # But if we are in Sandcastle, `skip_but_pass_in_sandcastle` would return 0.
         TEST_NAN_ASSERT_RETURN = (
-            0 if (IS_SANDCASTLE and not TEST_MULTIACCELERATOR) else signal.SIGABRT
+            0 if (IS_SANDCASTLE and not at_least_x_gpu_in_world(2)) else signal.SIGABRT
         )
         nan_assert_tests = (
             self.test_nan_assert_float16,
@@ -517,7 +518,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         return False
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @skip_if_lt_x_gpu(1)
     @xfailIf(TEST_XPU)  # XCCL does not raise DistBackendError: #torch-xpu-ops/5385
     def test_nccl_dist_backend_error(self):
@@ -532,7 +535,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         self.assertIsInstance(cm.exception, RuntimeError)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # constructs ProcessGroupNCCL directly: #torch-xpu-ops/3378
     def test_abort_pg(self):
         # Disable ASYNC_ERROR_HANDLING for this test to ensure we can programmatically
@@ -574,7 +579,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             thread.join()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("eager_init", [True, False])
     def test_close_pg(self, eager_init: bool):
         # Disable ASYNC_ERROR_HANDLING for this test to ensure we can programmatically
@@ -603,7 +610,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             dist.all_reduce(t)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_restart_pg(self):
         # Note: restart test passes steadily only for blocking mode for now.
         # TODO: expand this test to non-blocking mode
@@ -645,7 +654,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             dist.all_reduce(t1)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_cuda_event_cache_mthd_race(self):
         # This unit test is to test the case when the collective is launched in
         # a side thread and the thread dies before the cache has been fully recycled.
@@ -682,7 +693,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/166066")
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR,
+        not at_least_x_gpu_in_world(2),
         "Need 2+ accelerators",
     )
     @parametrize(
@@ -751,7 +762,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "0"
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nan_rank_filter(self):
         # Putting NaN at recv buffer, program should not fail as NaN checker
         # should not check on receive buffer
@@ -780,7 +791,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "0"
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nan_check(self):
         # Not expecting an error, NaN check should not make legit code fail
         device = torch.device(f"{device_type}:{self.local_rank:d}")
@@ -802,7 +813,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "0"
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no gather_single: #torch-xpu-ops/6260
     def test_gather_single(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -964,7 +975,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_extra_cuda_context(self):
         # Check if non-0 ranks would create extra CUDA/XPU context on device 0
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -982,7 +993,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             self._helper_test_extra_cuda_context_by_memory()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_extra_cuda_context_sync_ops(self):
         # Loop a bunch of sync ops and see if any of them creates extra context.
         # Requires nvml to check number of processes resident on a device.
@@ -1031,7 +1042,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_destruct_before_terminate_pg(self):
         # Disable ASYNC_ERROR_HANDLING for this test to ensure we can programmatically
         # abort the process group.
@@ -1046,7 +1059,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         del pg
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not raise DistBackendError: #torch-xpu-ops/5385
     def test_abort_in_destroy_pg(self):
         # Disable ASYNC_ERROR_HANDLING for this test to ensure we can programmatically
@@ -1068,7 +1083,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        device_module.device_count() < 2, "Need 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no comm_split_count: #torch-xpu-ops/5385
     def test_abort_in_destroy_multi_pgs(self):
@@ -1093,7 +1108,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        device_module.device_count() < 2, "Need 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no comm_split_count: #torch-xpu-ops/5385
     def test_abort_in_destroy_mixed_empty_pgs(self):
@@ -1117,7 +1132,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        device_module.device_count() < 2, "Need 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_file_store_check(self):
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
@@ -1200,7 +1215,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("backend", [None, NCCL_BACKEND])
     def test_set_nccl_pg_timeout(self, backend):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1229,7 +1246,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("backend", [None, NCCL_BACKEND])
     @xfailIf(TEST_XPU)  # XCCL Work does not support getTimeout: #torch-xpu-ops/5385
     def test_extend_nccl_pg_timeout(self, backend):
@@ -1286,7 +1305,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("eager_init", [True, False])
     def test_new_group(self, eager_init: bool):
         # Test the optimization of new groups that contain all world
@@ -1309,7 +1330,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @skip_but_pass_in_sandcastle_if(_is_ncclx(), "NCCL test not for NCCLX")
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no comm_split_count: #torch-xpu-ops/5385
     def test_comm_split_subgroup(self):
@@ -1335,7 +1358,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_comm_eager_init_subgroup(self):
         # Test `ncclCommSplit` for smaller subgroups of the world when
         # we've passed a specific device_id to init_process_group.
@@ -1377,7 +1402,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group(self):
         # Test `ncclCommSplit` for smaller subgroups of the world when
@@ -1421,7 +1448,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_initialized_parent_with_lazy_default(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1451,7 +1480,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         c10d.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # constructs ProcessGroupNCCL directly: #torch-xpu-ops/5385
     def test_comm_split_world_pg_created_after_another_nccl_pg(self):
         # Regression test: ProcessGroupNCCL::groupRanks() used to derive the
@@ -1496,7 +1527,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group_mixed_backend(self):
         # Test `ncclCommSplit` for smaller subgroups of the world when
@@ -1553,7 +1586,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group_out_of_order_ranks(self):
         # Out-of-order ranks are preserved: position in the list determines
@@ -1577,7 +1612,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group_backend_filter(self):
         # Hybrid parent (cpu:gloo + cuda:nccl-legacy); request only cuda:nccl-legacy in the
@@ -1634,7 +1671,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group_backend_validation(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1664,7 +1703,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no comm_split_count: #torch-xpu-ops/5385
     def test_non_blocking_init(self):
         # Test creating a pg using nonblocking mode but not eagerly
@@ -1687,7 +1728,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no comm_split_count: #torch-xpu-ops/5385
     def test_non_blocking_with_eager_init(self):
         # Test creating a pg eagerly with nonblocking mode when
@@ -1712,7 +1755,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         self.assertEqual(backend.comm_split_count(), 1)
         dist.destroy_process_group()
 
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_non_blocking_p2p(self):
         # Test creating a pg using nonblocking mode but not eagerly
         os.environ["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
@@ -1730,7 +1775,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             self.assertEqual(send_tensor, recv_tensor)
         dist.destroy_process_group()
 
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("eager_init", [True, False])
     def test_subgroup_p2p(self, eager_init: bool):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1755,7 +1802,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # _get_process_group_uid is NCCL-only: #torch-xpu-ops/5385
     def test_get_uid(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1768,7 +1817,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         self.assertEqual(_get_process_group_uid(pg_2), 1)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_set_process_group_desc(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -2378,7 +2429,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         log_test_info(self.rank, "Performance test completed")
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_deterministic_mode_no_break(self):
         torch.use_deterministic_algorithms(True)
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -2388,7 +2441,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.all_reduce(tensor)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_init_with_idx(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device_idx = self.local_rank
@@ -2404,7 +2459,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_block_current_stream(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -2421,7 +2478,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @requires_nccl_version(
         (2, 29, 7), "Need NCCL 2.29.7+ for backend.suspend and backend.memory_stats"
     )
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support suspend/resume: #torch-xpu-ops/5385
     def test_suspend(self):
         """Test that suspend can be called on the NCCL backend."""
@@ -2441,7 +2500,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @requires_nccl_version(
         (2, 29, 7), "Need NCCL 2.29.7+ for backend.memory_stats / ncclCommMemStats"
     )
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support getMemoryStats: #torch-xpu-ops/5385
     def test_get_memory_stats(self):
         """Test that get_memory_stats returns a dict of memory stats."""
@@ -2463,7 +2524,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         (2, 29, 7),
         "Need NCCL 2.29.7+ for backend.resume, backend.suspend and backend.memory_stats",
     )
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL does not support suspend/resume: #torch-xpu-ops/5385
     def test_resume(self):
         """Test the full suspend/resume cycle with collectives."""
@@ -2520,7 +2583,7 @@ class DistributedDataParallelTest(
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_complex_params_and_grads(self):
         # test ddp with complex parameters and gradients
         process_group = self._get_process_group()
@@ -2637,7 +2700,7 @@ class DistributedDataParallelTest(
             )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_mixed_real_and_complex_params(self):
         # test ddp with mixed real and complex parameters and gradients
         process_group = self._get_process_group()
@@ -2742,7 +2805,7 @@ class DistributedDataParallelTest(
                     )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # constructs ProcessGroupNCCL directly: #torch-xpu-ops/5385
     def test_nccl_propagate_error_reason(self):
         # Need to use TORCH_NCCL_BLOCKING_WAIT and not ASYNC_ERROR_HANDLING,
@@ -2798,12 +2861,12 @@ class DistributedDataParallelTest(
             self._test_nccl_backend(devices, int_devices)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_backend_single_device_module_device_ids_None(self):
         self._test_nccl_backend(None, None)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_backend_single_device_module_empty_device_ids(self):
         # This tests the backward compatibility of accepting an empty list as `device_ids`,
         # although we no longer document this in favor of the default value of `None`,
@@ -2818,14 +2881,14 @@ class DistributedDataParallelTest(
         self._test_nccl_backend(devices, None, multi_device=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_backend_1gpu_module_device_ids_integer_list(self):
         int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:1]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, int_devices)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_backend_1gpu_module_device_ids_torch_device_list(self):
         int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:1]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
@@ -2911,12 +2974,12 @@ class DistributedDataParallelTest(
         self.assertFalse(any(torch.isinf(p.grad).any() for p in ddp_model.parameters()))
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_fp16(self):
         self._test_fp16()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_fp16_grad_is_view(self):
         self._test_fp16(gradient_as_bucket_view=True)
 
@@ -3011,17 +3074,17 @@ class DistributedDataParallelTest(
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_arbitrary_forward_return_value(self):
         self._test_arbitrary_forward_return_value()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_arbitrary_forward_return_value_grad_is_view(self):
         self._test_arbitrary_forward_return_value(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_with_lazy_parameters(self):
         process_group = self._get_process_group()
         with self.assertRaisesRegex(
@@ -3149,37 +3212,37 @@ class DistributedDataParallelTest(
     # TODO: Combine the following tests once https://github.com/pytorch/pytorch/issues/55967
     # is resolved.
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["DETAIL"])
     def test_find_unused_parameters_kwarg_debug_detail(self):
         self._test_find_unused_parameters_kwarg()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["INFO"])
     def test_find_unused_parameters_kwarg_debug_info(self):
         self._test_find_unused_parameters_kwarg()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["OFF"])
     def test_find_unused_parameters_kwarg_debug_off(self):
         self._test_find_unused_parameters_kwarg()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["DETAIL"])
     def test_find_unused_parameters_kwarg_grad_is_view_debug_detail(self):
         self._test_find_unused_parameters_kwarg(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["INFO"])
     def test_find_unused_parameters_kwarg_grad_is_view_debug_info(self):
         self._test_find_unused_parameters_kwarg(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["OFF"])
     def test_find_unused_parameters_kwarg_grad_is_view_debug_off(self):
         self._test_find_unused_parameters_kwarg(gradient_as_bucket_view=True)
@@ -3235,17 +3298,17 @@ class DistributedDataParallelTest(
         loss2.backward()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_multiple_outputs_multiple_backward(self):
         self._test_multiple_outputs_multiple_backward()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_multiple_outputs_multiple_backward_grad_is_view(self):
         self._test_multiple_outputs_multiple_backward(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_no_grad(self):
         """
         Note: this test can be sped up by only running it on a CPU module
@@ -3344,17 +3407,17 @@ class DistributedDataParallelTest(
             input = input[torch.randperm(global_batch_size)]
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_accumulate_gradients_module(self):
         self._test_accumulate_gradients_module()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_accumulate_gradients_module_with_grad_is_view(self):
         self._test_accumulate_gradients_module(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_failure_recovery(self):
         process_group = self._get_process_group()
 
@@ -3424,7 +3487,7 @@ class DistributedDataParallelTest(
             loss.backward()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_pass_default_pg(self):
         dist.init_process_group(
             NCCL_BACKEND,
@@ -3566,7 +3629,7 @@ class DistributedDataParallelTest(
                             raise
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_grad_layout_1devicemodule_1replicaperprocess(self):
         dev0 = torch.device(
             device_type
@@ -3594,7 +3657,7 @@ class DistributedDataParallelTest(
         self._test_grad_layout(replica_devices, layer_devs, local_batch_size)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_param_layout_mismatch_error(self):
         process_group = self._get_process_group()
 
@@ -3647,7 +3710,7 @@ class DistributedDataParallelTest(
         return gpu_model
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_comm_hook_future_passing_gpu_nccl(self):
         """
         This unit test verifies whether the Future object is passed properly using nccl backend.
@@ -3816,17 +3879,17 @@ class DistributedDataParallelTest(
             self._run_and_verify_hook(gpu_model, 8, 0.25 * torch.ones(2, 2))
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_comm_hook_allreduce_hook_nccl(self):
         self._test_ddp_comm_hook_allreduce_hook_nccl()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_default_ddp_comm_hooks_nccl(self):
         self._test_default_ddp_comm_hooks_nccl()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_fp16_compress_wrapper_nccl(self):
         self._test_fp16_compress_wrapper()
 
@@ -3836,37 +3899,37 @@ class DistributedDataParallelTest(
         not BFLOAT16_AVAILABLE,
         "BFloat16 is only supported by CUDA 11+/XPU",
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_bf16_compress_wrapper_nccl(self):
         self._test_bf16_compress_wrapper()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_builtin_ddp_comm_hooks_nccl(self):
         self._test_builtin_ddp_comm_hooks_nccl()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_powerSGD_ddp_comm_hook_nccl(self):
         self._test_powerSGD_ddp_comm_hook_nccl()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_comm_hook_allreduce_hook_nccl_grad_is_view(self):
         self._test_ddp_comm_hook_allreduce_hook_nccl(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_comm_hook_allreduce_hook_nccl_static_graph(self):
         self._test_ddp_comm_hook_allreduce_hook_nccl(static_graph=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_default_ddp_comm_hooks_nccl_is_view(self):
         self._test_default_ddp_comm_hooks_nccl(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_fp16_compress_wrapper_is_view(self):
         self._test_fp16_compress_wrapper(gradient_as_bucket_view=True)
 
@@ -3876,22 +3939,22 @@ class DistributedDataParallelTest(
         not BFLOAT16_AVAILABLE,
         "BFloat16 is only supported by CUDA 11+/XPU",
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_bf16_compress_wrapper_is_view(self):
         self._test_bf16_compress_wrapper(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_builtin_ddp_comm_hooks_nccl_grad_is_view(self):
         self._test_builtin_ddp_comm_hooks_nccl(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_powerSGD_ddp_comm_hook_nccl_grad_is_view(self):
         self._test_powerSGD_ddp_comm_hook_nccl(gradient_as_bucket_view=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_comm_hook_allreduce_with_then_hook_nccl(self):
         """
         This unit test verifies whether a DDP communication hook that calls allreduce and then
@@ -3934,7 +3997,7 @@ class DistributedDataParallelTest(
             return input + self.a * self.f
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_weight_sharing(self):
         process_group = self._get_process_group()
 
@@ -3978,7 +4041,7 @@ class DistributedDataParallelTest(
                     )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_packed_sequence(self):
         """
         Tests that DDP with ``device_ids`` specified can run a forward and
@@ -4041,7 +4104,7 @@ class DistributedDataParallelTest(
             self.assertEqual(p1.grad, p2.grad)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_channels_last_contig(self):
         process_group = self._get_process_group()
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -4051,7 +4114,7 @@ class DistributedDataParallelTest(
         process_group.broadcast([tensor]).wait()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_ddp_complex_params(self):
         process_group = self._get_process_group()
         device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
@@ -4074,7 +4137,7 @@ class DistributedDataParallelTest(
         device_module.synchronize(device=device_id)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_bucket_cap_mb_list_initialization(self):
         """Test that bucket_cap_mb_list is properly converted to bucket_bytes_cap_list"""
         process_group = self._get_process_group()
@@ -4115,7 +4178,7 @@ class DistributedDataParallelTest(
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_bucket_cap_mb_list_default_behavior(self):
         """Test that default bucket_cap_mb is used when neither parameter is provided"""
         process_group = self._get_process_group()
@@ -4150,7 +4213,7 @@ class DistributedDataParallelTest(
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_bucket_cap_mb_alone(self):
         """Test that bucket_cap_mb works correctly when provided alone"""
         process_group = self._get_process_group()
@@ -4221,7 +4284,7 @@ class WorkHookTest(MultiProcessTestCase):
         return c10d.distributed_c10d._get_default_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_on_completion_hook_broadcast(self):
         pg = self._get_process_group()
         num_hook_fired = 0
@@ -4251,7 +4314,7 @@ class WorkHookTest(MultiProcessTestCase):
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_on_completion_hook_mixed_ops(self):
         pg = self._get_process_group()
         num_hook_fired = 0
@@ -4296,7 +4359,7 @@ class WorkHookTest(MultiProcessTestCase):
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_on_completion_hook_with_ddp(self):
         pg = self._get_process_group()
         num_hook_fired: dict[int, int] = {}
@@ -4348,7 +4411,7 @@ class WorkHookTest(MultiProcessTestCase):
     # We cannot disable workCleanupLoop() as hooks are fired in that thread.
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_on_completion_hook_all_gather_object(self):
         device_module.set_device(self.local_rank)
 
@@ -4389,7 +4452,7 @@ class WorkHookTest(MultiProcessTestCase):
         )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_on_completion_hook_seq(self):
         pg = self._get_process_group()
         num_hook_fired = 0
@@ -4455,7 +4518,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC"] = "1000"
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     def test_send_recv_non_dense_tensor(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
@@ -4476,7 +4539,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @skip_but_pass_in_sandcastle("Test does not pass when run locally")
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_nccl_errors_nonblocking(self):
@@ -4514,7 +4577,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
             )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_nccl_errors_blocking(self):
         self._reduce_timeout()
@@ -4553,7 +4616,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
     @with_nccl_blocking_wait
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_nccl_blocking_wait_with_barrier(self):
         self._reduce_timeout()
@@ -4561,7 +4624,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_nccl_non_blocking_wait_with_barrier(self):
         self._reduce_timeout()
@@ -4579,7 +4642,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_error_detection_and_propagation(self):
         def assert_fut_success(fut):
@@ -4638,7 +4701,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_restart_pg_after_error(self):
         self._reduce_timeout()
@@ -4729,7 +4792,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
             c10d.ProcessGroupNCCL(store, self.rank, self.world_size)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(3)
+    @skip_if_lt_x_gpu_in_world(3)
     @xfailIf(TEST_XPU)  # XCCL lacks NCCL error-handling env knobs: #torch-xpu-ops/5385
     def test_invalid_nccl_blocking_wait_env(self):
         self._run_invalid_nccl_blocking_wait_env("abc")
@@ -4906,7 +4969,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             pass
 
     @requires_nccl()
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("backend", ["nccl-legacy", "nccl2"])
     def test_ddp_releases_initial_bucket_after_backward(self, backend):
         from torch.multiprocessing.reductions import StorageWeakRef
@@ -4967,7 +5030,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             self.assertEqual(tensors, target)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_broadcast_coalesced_nccl(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -4983,7 +5046,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             self._test_broadcast_coalesced(process_group, device, root_rank)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_coalesced_manager_op_integrity(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -5103,7 +5166,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 22), "Need NCCL 2.22+ for configuring estimate comm time"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL lacks collective time estimation: #torch-xpu-ops/5383
     def test_time_estimate_nccl(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -5147,7 +5210,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(expected_tensor, t)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_pass_nccl_options_high_priority_stream(self):
         pg_opts = _pg_options()
         pg_opts.is_high_priority_stream = True
@@ -5157,7 +5220,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 18), "Need NCCL 2.17+ for configuring NCCL communicators"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL Options has no comm config: #torch-xpu-ops/5385
     def test_pass_nccl_options_config(self):
         pg_opts = c10d.ProcessGroupNCCL.Options()
@@ -5211,7 +5274,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 30), "Need NCCL 2.30+ for testing max_p2p_peers in ncclConfig_t"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL Options has no comm config: #torch-xpu-ops/5385
     def test_pass_nccl_options_config_max_p2p_peers(self):
         nccl_cfg = c10d.ProcessGroupNCCL.NCCLConfig()
@@ -5230,7 +5293,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 27, 3), "Need NCCL 2.27.3+ for testing comm_name in ncclConfig_t"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL Options has no comm config: #torch-xpu-ops/5385
     def test_pass_nccl_options_config_comm_name(self):
         nccl_cfg = c10d.ProcessGroupNCCL.NCCLConfig()
@@ -5257,7 +5320,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 27, 3), "Need NCCL 2.27.3+ for testing comm_name in ncclConfig_t"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL Options has no comm config: #torch-xpu-ops/5385
     def test_comm_name_defaults_to_group_desc_and_name(self):
         # When the user does not set config.comm_name, ProcessGroupNCCL populates
@@ -5294,7 +5357,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 31, 2), "Need NCCL 2.31.2+ for testing host_cft_mode in ncclConfig_t"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @xfailIf(TEST_XPU)  # XCCL Options has no comm config: #torch-xpu-ops/5385
     def test_pass_nccl_options_config_host_cft_mode(self):
         pg_opts = c10d.ProcessGroupNCCL.Options()
@@ -5311,7 +5374,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @requires_nccl_version(
         (2, 32, 3), "Need NCCL 2.32.3+ for testing nvls_host_mode in ncclConfig_t"
     )
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("nvls_host_mode", [0, 1, 2, 3, 2147483647])
     def test_pass_nccl_options_config_nvls_host_mode(self, nvls_host_mode):
         if c10d.ProcessGroupNCCL.get_build_nccl_version() < (2, 32, 3):
@@ -5385,7 +5448,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             self.assertEqual(expected_tensor, t)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_barrier_device_ids(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -5398,7 +5461,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         c10d.barrier(device_ids=[self.local_rank])
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_unwaited(self) -> None:
         # Verify that the process can terminate gracefully
         # even with unwaited tensors
@@ -5440,7 +5503,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 2)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_wait_tensor(self) -> None:
         # Verify that c10d_functional.wait_tensor() can be invoked on
         # output tensor of non-functional collective
@@ -5486,40 +5549,40 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(input1, input2)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["DETAIL"])
     def test_nccl_warn_not_in_group_debug_detail(self):
         self._test_warn_not_in_group(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["INFO"])
     def test_nccl_warn_not_in_group_debug_info(self):
         self._test_warn_not_in_group(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @with_dist_debug_levels(levels=["OFF"])
     def test_nccl_warn_not_in_group_debug_off(self):
         self._test_warn_not_in_group(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nncl_rank_membership(self):
         self._test_rank_membership(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_tensor_dtype_mismatch(self):
         self._test_tensor_dtype_mismatch(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_tensor_dtype_complex(self):
         self._test_tensor_dtype_complex(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_reduce_scatter_base_k(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -5537,7 +5600,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(output_tensor, input_tensors[self.rank] * self.world_size)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_reduce_scatter_tensor_coalesced(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -5556,7 +5619,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(output_tensors, input_tensors[self.rank] * self.world_size)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @skip_if_rocm_ver_atleast_multiprocess([7, 14])
     @parametrize("use_python_export", [False, True])
     def test_profiler_nccl_annotations_on_gpu_kernels(self, use_python_export):
@@ -5718,22 +5781,22 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         return self.local_rank
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     def test_new_group_local_sync(self):
         self._test_new_group_local_sync(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     def test_new_group_local_sync_sanity_check(self):
         self._test_new_group_local_sync_sanity_check(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     def test_new_group_local_sync_duplicated_pg(self):
         self._test_new_group_local_sync_duplicate_pg(backend=NCCL_BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     def test_new_group_ordered(self):
         self._test_new_group_ordered(backend=NCCL_BACKEND)
 
@@ -5753,7 +5816,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         return a_group if self.rank < 2 else b_group
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_gather_subgroup(self, group_rank):
         world_size = 4
@@ -5805,7 +5868,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_gather_object_subgroup(self, group_rank):
         world_size = 4
@@ -5846,7 +5909,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_reduce_subgroup(self, group_rank):
         world_size = 4
@@ -5869,7 +5932,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 c10d.reduce(x, dst=self.rank - 1, group=subgroup, async_op=False)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     @parametrize("async_op", [True, False])
     def test_send_recv_subgroup(self, async_op, group_rank):
@@ -5906,7 +5969,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                     c10d.send(x, dst=self.rank - 1, group=subgroup)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_batch_send_recv_subgroup(self, group_rank):
         world_size = 4
@@ -5940,7 +6003,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 work.wait()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_broadcast_subgroup(self, group_rank):
         world_size = 4
@@ -5964,7 +6027,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 c10d.broadcast(x, src=self.rank, group=subgroup)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize(
         "set_device",
         [SetDeviceMethod.TORCH_CUDA_SET, SetDeviceMethod.COLLECTIVE_ARGUMENT],
@@ -6002,7 +6065,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize(
         "set_device",
         [SetDeviceMethod.TORCH_CUDA_SET, SetDeviceMethod.COLLECTIVE_ARGUMENT],
@@ -6044,7 +6107,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
                 )
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_scatter_subgroup(self, group_rank):
         world_size = 4
@@ -6073,7 +6136,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         self.assertEqual(x, expected)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("group_rank", [True, False])
     def test_scatter_object_list_subgroup(self, group_rank):
         world_size = 4
@@ -6121,7 +6184,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         self.assertEqual(scatter_object_output_list, expected)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu_in_world(4)
     @parametrize("float8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
     def test_broadcast_float8(self, float8_dtype):
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -6479,7 +6542,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         pthread_setname_np(tid, name.encode())
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("timing_enabled", [True, False])
     @parametrize("include_collectives", [True, False])
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
@@ -6502,7 +6567,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("timing_enabled", [True, False])
     @parametrize("include_collectives", [True, False])
     @xfailIf(TEST_XPU)  # XCCL FR does not mark works completed: #torch-xpu-ops/5381
@@ -6534,7 +6601,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
     @parametrize("timing_enabled", [True, False])
     def test_fr_record_reset(self, timing_enabled):
@@ -6562,7 +6631,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_dump_pipe(self):
         def open_file_with_timeout(file_path, mode, timeout=1.0):
             start_time = time.time()
@@ -6598,7 +6669,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         self.parent.recv()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL FR does not mark works completed: #torch-xpu-ops/5381
     def test_long(self):
         os.environ["TORCH_FR_BUFFER_SIZE"] = "10"
@@ -6637,7 +6710,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     def test_barrier_profiling(self):
         os.environ["TORCH_FR_BUFFER_SIZE"] = "10"
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -6661,7 +6736,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL FR does not mark works completed: #torch-xpu-ops/5381
     def test_trace_while_all_works_retired(self):
         os.environ["TORCH_FR_BUFFER_SIZE"] = "10"
@@ -6685,7 +6762,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         self.assertEqual(last["state"], "completed")
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("timing_enabled", [True, False])
     @parametrize("only_active", [True, False])
     @xfailIf(TEST_XPU)  # XCCL FR does not mark works completed: #torch-xpu-ops/5381
@@ -6754,7 +6833,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
             device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize("timing_enabled", [True, False])
     @xfailIf(TEST_XPU)  # XCCL FR does not mark works completed: #torch-xpu-ops/5381
     def test_trace_while_stuck(self, timing_enabled):
@@ -6815,7 +6896,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
             device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize(
         "op_sizes_per_coalesce",
         [
@@ -6919,7 +7002,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
 
     # timing_enabled=True on XPU: XCCL flight recorder does not mark works completed: #torch-xpu-ops/5381
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     @parametrize(
         "op_sizes_per_coalesce",
@@ -7000,7 +7085,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
                 self.assertEqual(t["entries"][coalesced_op_idx]["state"], "scheduled")
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     def test_compiled_fire_and_forget_isend(self):
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -7074,7 +7159,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         return reqs
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     def test_compiled_isend_with_wait(self):
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -7096,7 +7181,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     def test_compiled_with_reduce_overhead(self):
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -7125,7 +7210,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         self.assertEqual(result, expected)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     @parametrize("tensor_size", [(10,), (5, 5), (2, 3, 4)])
     def test_compiled_paired_isend_irecv_with_waits(self, tensor_size):
@@ -7150,7 +7235,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     @parametrize("num_tensors", [1, 3, 5])
     def test_compiled_multiple_isend_with_waits(self, num_tensors):
@@ -7189,7 +7274,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
                 req.wait()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     @parametrize("num_iterations", [5, 10])
     def test_compiled_iterative_communication_with_waits(self, num_iterations):
@@ -7208,7 +7293,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     def test_compiled_isend_irecv_timing_stress_with_waits(self):
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -7235,7 +7320,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         device_module.synchronize(device=device)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     def test_p2p_interleave(self):
         if self.rank == self.MAIN_PROCESS_RANK:
@@ -7310,7 +7395,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         self.assertLess(float(local_max.item()), 1e-3)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @torch._dynamo.config.patch({"enable_p2p_compilation": True})
     @parametrize("num_steps", [2, 4])
     @parametrize("M", [256, 1024])
@@ -7366,7 +7451,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
 
     # timing_enabled=True on XPU: XCCL flight recorder does not mark works completed: #torch-xpu-ops/5381
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @parametrize(
         "op_sizes",
         [
@@ -7433,7 +7520,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
                 self.assertTrue("duration_ms" not in t["entries"][seq])
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("timing_enabled", [True, False])
     def test_allgather_uneven(self, timing_enabled):
         if timing_enabled and device_type == "xpu":
@@ -7483,7 +7570,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
 
     # TODO(whc) test out other ops (And combinations of ops, if that's valid?)
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("timing_enabled", [True, False])
     def test_coalescing_manager_collective(self, timing_enabled):
         """
@@ -7552,7 +7639,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
             self.assertTrue("duration_ms" not in t["entries"][0])
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
     @parametrize("timing_enabled", [True, False])
     def test_fr_record_reset_circular_buffer_full(self, timing_enabled):
@@ -7611,7 +7700,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
     @parametrize("timing_enabled", [True, False])
     def test_fr_record_reset_partial_overwrite(self, timing_enabled):
@@ -7663,7 +7754,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
     @parametrize("timing_enabled", [True, False])
     def test_fr_record_reset_wraparound(self, timing_enabled):
@@ -7719,7 +7812,9 @@ class NCCLTraceTest(NCCLTraceTestBase):
         dist.destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
+    @skip_but_pass_in_sandcastle_if(
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
+    )
     @xfailIf(TEST_XPU)  # XCCL lacks waitForPendingWorks: #torch-xpu-ops/5385
     @parametrize("timing_enabled", [True, False])
     def test_fr_record_multiple_resets(self, timing_enabled):
@@ -7824,7 +7919,7 @@ class NCCLTraceTestDumpOnTimeout(NCCLTraceTestDumpOnTimeoutBase):
     hw_classification = HardwareClassification.CUDA
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     @parametrize("timing_enabled", [True, False])
     def test_timeout_dumps(self, timing_enabled):
         # dump on heartbeatmonitor thread
@@ -7885,7 +7980,7 @@ class NCCLTraceTestTimeoutDumpOnStuckRanks(NCCLTraceTestDumpOnTimeoutBase):
         self.assertEqual(self.processes[1].exitcode, -6)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_timeout_dumps_on_stuck_ranks(self):
         # need rank0 to crash quicker after detecting timeout
         os.environ["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = "1"
@@ -7950,7 +8045,7 @@ class NcclErrorDumpTest(NCCLTraceTestBase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version((2, 4, 0), "Need NCCL 2.4+ for error checking")
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu_in_world(2)
     def test_nccl_errors_dump(self):
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
         os.environ["TORCH_FR_BUFFER_SIZE"] = "1000"
@@ -8032,7 +8127,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
         return 8
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_if_lt_x_gpu(8)
+    @skip_if_lt_x_gpu_in_world(8)
     def test_comm_split_group_larger_scale(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -8068,7 +8163,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_if_lt_x_gpu(8)
+    @skip_if_lt_x_gpu_in_world(8)
     def test_comm_recursive_split_group(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.local_rank}")
@@ -8128,7 +8223,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
-    @skip_if_lt_x_gpu(8)
+    @skip_if_lt_x_gpu_in_world(8)
     def test_split_group_partial_then_2d_teardown(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/190396.
         # destroy_process_group() used to hang when collectives were run on child
@@ -8163,7 +8258,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
         dist.destroy_process_group()
 
 
-@unittest.skipIf(torch.cuda.device_count() < 2, "2 CUDA GPUs required")
+@unittest.skipIf(not at_least_x_gpu_in_world(2), "2 CUDA GPUs required")
 class CollectiveAnnotationTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
     world_size = 2
