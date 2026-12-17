@@ -3140,9 +3140,22 @@ class aot_inductor:
     # only default autotuning; set to True to tune it like the main graph.
     autotune_const_graph: bool = False
 
-    # Fail the compile unless AOTI's CUDA graph runtime can capture and correctly
-    # replay the whole model, so it can run through
-    # AOTInductorModelContainerRunWithLazyCudaGraphs.
+    # Compile the model to run as CUDA graphs through AOTI's CUDA graph runtime.
+    # - The compile fails unless the runtime can capture and correctly replay
+    #   the whole model.
+    # - Default (copy) I/O mode: AOTInductorModelContainerRunWithLazyCudaGraphs
+    #   captures a graph per input layout (dtypes, sizes, strides) after the
+    #   layout's eager warm-up call, up to AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS
+    #   graphs, and runs other layouts eagerly; each replay copies the inputs
+    #   in and clones the outputs.
+    # - Static-inputs I/O mode, for callers that keep their inputs in fixed
+    #   buffers (AOTI_CUDA_GRAPH_IO_STATIC_INPUTS in aoti_runtime/interface.h):
+    #   - the caller captures graphs explicitly, per model instance, on its own
+    #     input tensors, and replays read and write them in place;
+    #   - outputs belong to the graph and stay valid only until that instance's
+    #     next call;
+    #   - a call whose inputs moved or changed dtype, size or stride raises
+    #     instead of running eagerly.
     cudagraphs: bool = False
 
     # flag to force weight to be appended to the shared library and mapped by the runtime
