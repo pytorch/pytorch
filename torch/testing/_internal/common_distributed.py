@@ -109,6 +109,36 @@ TEST_SKIPS = {
 }
 
 
+def node_count() -> int:
+    """Number of nodes the current launch spans.
+
+    Read from the launcher's environment because the device-count gates are
+    static skips evaluated at import and before any process group exists. So
+    the real per-node counts cannot be reduced across the world. For this reason
+    the nodes are assumed homogeneous.
+
+    Return: 1 unless a cross-node launcher set both WORLD_SIZE and LOCAL_WORLD_SIZE
+    """
+    try:
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
+    except (KeyError, ValueError):
+        return 1
+    if world_size <= 0 or local_world_size <= 0:
+        return 1
+    return max(1, world_size // local_world_size)
+
+
+def world_device_count() -> int:
+    """Accelerators across the whole world, not just this node.
+
+    A 2-node x 1-GPU launch has two devices in its world even through each node
+    reports one. Test requirements count the world's devices, so measuring them
+    against a single node's share skips the whole suite and still exits 0.
+    """
+    return torch.accelerator.device_count() * node_count()
+
+
 @dataclass
 class DistTestCases:
     # Backends that do not support a specific collective
@@ -137,14 +167,14 @@ def requires_ddp_rank(device):
 
 def skip_if_no_gpu(func):
     """Skips if the world size exceeds the number of devices, ensuring that if the
-    test is run, each rank has its own device via``torch.accelerator.set_device_index(rank)``."""
+    test is run, each rank has its own device via``torch.accelerator.set_device_index(local_rank)``."""
 
     @wraps(func)
     def wrapper(*args, **kwargs):
         if not torch.accelerator.is_available():
             sys.exit(TEST_SKIPS["no_accelerator"].exit_code)
         world_size = int(os.environ["WORLD_SIZE"])
-        if torch.accelerator.device_count() < world_size:
+        if torch.accelerator.device_count() < world_size // node_count():
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
 
         return func(*args, **kwargs)
@@ -221,29 +251,68 @@ def import_transformers_or_skip():
 
 
 def at_least_x_gpu(x):
+    """True when the current node has at least x accelerators on its node."""
     return torch.accelerator.is_available() and torch.accelerator.device_count() >= x
+
+
+def at_least_x_gpu_in_world(x):
+    """True when the world has at least x accelerators across all its nodes.
+
+    Evaluated at import, like the decorators built on it, so it reads the
+    launcher's environment rather than a process group. Identical to `at_least_x_gpu`
+    unless a cross-node launcher set both WORLD_SIZE and LOCAL_WORLD_SIZE.
+    """
+    return torch.accelerator.is_available() and world_device_count() >= x
+
+
+def _skip_if_lt_x_gpu(x, allow_cpu, available, min_gpus_required):
+    """Shared body of the skip_if_lt_x_gpu* decorators."""
+
+    def decorator(func):
+        decorated = unittest.skipUnless(
+            available or (allow_cpu and not torch.accelerator.is_available()),
+            TEST_SKIPS[f"multi-device-{x}"].message,
+        )(func)
+
+        # Record the accelerator requirement so the collection-time GPU-count
+        # resolver (test/conftest.py) can read it without running the test.
+        decorated._min_gpus_required = min_gpus_required
+        return decorated
+
+    return decorator
 
 
 def skip_if_lt_x_gpu(x, *, allow_cpu=False):
     """Skip if fewer than x accelerators available.
+
+    Node local only.
 
     Args:
         x: Minimum number of accelerators required.
         allow_cpu: If True, run the test on CPU-only machines (no accelerators).
     """
 
-    def decorator(func):
-        decorated = unittest.skipUnless(
-            at_least_x_gpu(x) or (allow_cpu and not torch.accelerator.is_available()),
-            TEST_SKIPS[f"multi-device-{x}"].message,
-        )(func)
+    return _skip_if_lt_x_gpu(x, allow_cpu, at_least_x_gpu(x), x)
 
-        # Record the accelerator requirement so the collection-time GPU-count
-        # resolver (test/conftest.py) can read it without running the test.
-        decorated._min_gpus_required = x
-        return decorated
 
-    return decorator
+def skip_if_lt_x_gpu_in_world(x, *, allow_cpu=False):
+    """Skip if the world has fewer than x accelerators across all its nodes.
+
+    The stamped `_min_gpus_required` is this node's share, not x. A test gated
+    on 8 devices in the world needs only 8 // node_count() on any one runner,
+    and test/conftest.py reads that stamp at collection to decide whether a
+    runner is big enough. Stamping x would deselect exactly the cross-node tests
+    this gate exists to admit. On one node the share is x, so single-node
+    collection is unchanged. This assumes the multi-nodes have symmetric number
+    of gpus.
+
+    Args:
+        x: Minimum number of accelerators required across the world.
+        allow_cpu: If True, run the test on CPU-only machines (no accelerators).
+    """
+    nodes = node_count()
+    per_node = (x + nodes - 1) // nodes
+    return _skip_if_lt_x_gpu(x, allow_cpu, at_least_x_gpu_in_world(x), per_node)
 
 
 def requires_world_size(n: int):
@@ -264,9 +333,10 @@ def requires_world_size(n: int):
 
     def decorator(func):
         func._required_world_size = n
-        available = torch.accelerator.device_count()
+        available = world_device_count()
         return unittest.skipUnless(
-            available >= n, f"requires {n} accelerators, found {available}"
+            available >= n,
+            f"requires {n} accelerators across the world, found {available}",
         )(func)
 
     return decorator
@@ -1314,7 +1384,7 @@ class DistributedTestBase(MultiProcessTestCase):
         store = torch.distributed.FileStore(self.file_name, num_visible_devices)
         if torch.accelerator.is_available() and backend != c10d.Backend.GLOO:
             accelerator = torch.accelerator.current_accelerator()
-            device = torch.device(f"{accelerator.type}:{self.rank}")
+            device = torch.device(f"{accelerator.type}:{self.local_rank}")
             torch.set_default_device(device)
             torch.accelerator.set_device_index(device)
         torch.distributed.init_process_group(
@@ -1327,7 +1397,10 @@ class DistributedTestBase(MultiProcessTestCase):
 
     def rank_to_device(self, device):
         num_visible_devices = torch.get_device_module(device).device_count()
-        return {i: [i % num_visible_devices] for i in range(self.world_size)}
+        return {
+            i: [(i % self.local_world_size) % num_visible_devices]
+            for i in range(self.world_size)
+        }
 
 
 def run_subtests(
