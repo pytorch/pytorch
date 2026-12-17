@@ -1105,9 +1105,11 @@ class CachingAutotuner(KernelInterface):
                 f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
                 "dual_index_dtype_kernels kernel, which this graph compiles on its "
                 "first launch, once a size passes int32. To run it without compiling, "
-                "compile the graph into a precompile artifact, which compiles this "
-                "version with the graph, or set "
-                "torch._inductor.config.dual_index_dtype_kernels=False.",
+                "compile the graph into a precompile artifact "
+                "(torch.compiler.precompile), which compiles this version with the "
+                "graph, or set torch._inductor.config.dual_index_dtype_kernels=False "
+                "together with avoid_32bit_indexing_guards=True, which builds one "
+                "64-bit kernel with no guard on the sizes.",
             )
             _set_triton_ptxas_path()
             _set_triton_libdevice_path(
