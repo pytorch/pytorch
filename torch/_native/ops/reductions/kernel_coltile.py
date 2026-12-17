@@ -67,7 +67,7 @@ _THREADS_PER_BLOCK = 32
 _WIDE_ACC_THREADS_PER_BLOCK = 64  # 3-field traits (Welford): see above
 # By default every planned warp (at most the planner's _MAX_WARPS) gets its own worker;
 # policies that pick fewer workers have each stride over several original warp trees.
-_ORDERED_WORKER_WARPS = _MAX_WARPS
+_ORDERED_WORKERS = _MAX_WARPS
 _ORDERED_WORKER_CHOICES = tuple(1 << i for i in range(_MAX_WARPS.bit_length()))
 _ORDERED_TILE_CHOICES = (8, 16, WARP)
 # Multi-field lane replays partially unroll their 32-lane loop by this factor. On B200,
@@ -106,7 +106,7 @@ class OrderedColConfig(NamedTuple):
     # take the default mapping, so a non-default entry compiles a second kernel for the
     # same R. Split views it skips decline.
     min_blocks: int
-    worker_warps: int = _ORDERED_WORKER_WARPS
+    workers: int = _ORDERED_WORKERS  # block rows, each a group of tile_columns threads
     tile_columns: int = WARP
     full_tiles: bool = False
     # The outputs this mapping was measured with; None applies to any outputs.
@@ -118,10 +118,10 @@ class OrderedColConfig(NamedTuple):
 _ORDERED_COL_CONFIGS: dict[tuple[int, int], dict[str, OrderedColConfig]] = {}
 
 
-def _check_ordered_mapping(worker_warps: int, tile_columns: int) -> None:
-    if worker_warps not in _ORDERED_WORKER_CHOICES:
+def _check_ordered_mapping(workers: int, tile_columns: int) -> None:
+    if workers not in _ORDERED_WORKER_CHOICES:
         raise ValueError(
-            f"worker_warps must be one of {_ORDERED_WORKER_CHOICES}, got {worker_warps}"
+            f"workers must be one of {_ORDERED_WORKER_CHOICES}, got {workers}"
         )
     if tile_columns not in _ORDERED_TILE_CHOICES:
         raise ValueError(
@@ -334,7 +334,7 @@ class _OrderedColReduce:
         C: int,
         nouts: int,
         *,
-        worker_warps: int = _ORDERED_WORKER_WARPS,
+        workers: int = _ORDERED_WORKERS,
         tile_columns: int = WARP,
         full_tiles: bool = False,
     ) -> None:
@@ -346,7 +346,7 @@ class _OrderedColReduce:
             raise ValueError("ordered columns fold a single planner batch")
         if plan.shape == "split" and plan.wpr == 1:
             raise ValueError("ordered columns do not support one-warp split plans")
-        _check_ordered_mapping(worker_warps, tile_columns)
+        _check_ordered_mapping(workers, tile_columns)
         self.trait = trait
         self.plan = plan
         self.R = R
@@ -365,7 +365,7 @@ class _OrderedColReduce:
         # Split plans launch one block row per partition.
         self.partitions = plan.split[0] if plan.shape == "split" else 1
         # Workers stride over the plan's warp trees; rows with fewer warps use one each.
-        self.workers = min(worker_warps, plan.wpr)
+        self.workers = min(workers, plan.wpr)
         self.tile_columns = tile_columns
         # Exact looped plans tile the row without padded warps or leaves past R. Skipping
         # their leaf masks, and the shared-memory merge for one-warp rows, ran B200 argmax
@@ -623,7 +623,7 @@ def reduce_ordered_col(
     Looped plans leave the dtype check to callers (kernel_general's _ORDERED_COL_DTYPES).
     """
     if config is not None:
-        _check_ordered_mapping(config.worker_warps, config.tile_columns)
+        _check_ordered_mapping(config.workers, config.tile_columns)
     if not x.is_cuda:
         raise AssertionError(f"want a CUDA input, got {x.device}")
     device = x.get_device()
@@ -688,7 +688,7 @@ def reduce_ordered_col(
         C,
         trait.nfields if split else nouts,
         full_tiles=config.full_tiles,
-        worker_warps=config.worker_warps,
+        workers=config.workers,
         tile_columns=config.tile_columns,
     )
     outs = [
