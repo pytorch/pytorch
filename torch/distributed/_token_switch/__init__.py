@@ -385,7 +385,6 @@ class TokenSwitchNCCL(TokenSwitch):
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
     rows, even when the actual receive count is smaller.
 
-    Callers must serialize conflicting host access to mutable routing state.
     Native operations use the caller's current CUDA stream. Routing creation,
     dispatch, combine and their backward passes share staging buffers
     across all routing handles in a group. Use one stream per group, or
@@ -393,19 +392,21 @@ class TokenSwitchNCCL(TokenSwitch):
     and graph replays must also be ordered with all other group work. Reading
     a receive count waits for its device result.
 
-    When tensors or routing state cross streams, establish producer/consumer
-    dependencies and keep their storage alive until all uses finish. Before
-    replacing or releasing storage, synchronize back to its allocation stream
-    or use :meth:`~torch.Tensor.record_stream` to protect its lifetime.
+    When tensors cross streams, establish explicit producer/consumer stream
+    dependencies and keep their storage alive until all uses finish; before
+    replacing or releasing storage, synchronize back to its allocation stream.
 
     Keep this switch and its routing handles alive until every CUDA Graph
     that uses them has been destroyed. When they are dropped, NCCL EP
-    resources are reclaimed on later creation calls or process group shutdown.
-    If the process group is aborted, its remaining NCCL EP resources and
-    the tensor storage they reference remain allocated until process exit.
-    Run group and routing creation, explicit close, and process group shutdown
-    outside CUDA Graph capture. Serialize process group shutdown or abort with
-    group and routing creation and with explicit close.
+    resources are reclaimed on later creation calls or
+    :func:`~torch.distributed.destroy_process_group`. If the process group is
+    aborted (for example via ``_abort_process_group()`` or backend abort), its
+    remaining NCCL EP resources and the tensor storage they reference remain
+    allocated until process exit. Run group and routing creation, explicit
+    close, and :func:`~torch.distributed.destroy_process_group` outside CUDA
+    Graph capture. Serialize :func:`~torch.distributed.destroy_process_group`
+    and ``_abort_process_group()`` with group and routing creation and with
+    explicit close.
     """
 
     def __init__(
