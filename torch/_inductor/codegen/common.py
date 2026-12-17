@@ -2291,10 +2291,10 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
-        # True when this value has the kernel's index dtype in a body the int64 version
-        # reuses: dtype records int32, but the value is int64 in the int64 version.
-        # index_expr marks its results, and the ops in _INDEX_DTYPE_AGNOSTIC_OPS mark
-        # their int32 results when an input is marked.
+        # Only set while Kernel.write_index_dtype_as_placeholder is on, that is, in a body
+        # the int64 version reuses. True when this value is an index_expr result, or the
+        # int32 result of an op in _INDEX_DTYPE_AGNOSTIC_OPS on such a value: its dtype
+        # records int32, but the same code computes an int64 value in the int64 version.
         self.index_dtype_derived = False
 
     def __str__(self) -> str:
