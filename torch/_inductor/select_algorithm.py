@@ -39,6 +39,7 @@ from torch._dynamo.utils import (
 )
 from torch._inductor.await_utils import await_sync
 from torch._inductor.utils import clear_on_fresh_cache
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._filelock import FileLock
 from torch.utils._ordered_set import OrderedSet
 
@@ -90,6 +91,7 @@ from .runtime.tiling import pointwise_prefixes
 from .runtime.triton_compat import HAS_WARP_SPEC
 from .runtime.triton_heuristics import FixedGrid
 from .utils import (
+    _BATCH_INVARIANT_MAX_EXAMPLE_BYTES,
     ceildiv,
     do_bench_using_profiling,
     FakeIndentedBuffer,
@@ -4746,8 +4748,10 @@ class AlgorithmSelectorCache(PersistentCache):
         self.prescreening_cache.clear()
 
     def pick_deterministic_choice(self, choices: list[ChoiceCaller]) -> ChoiceCaller:
-        if len(choices) < 2:
-            raise AssertionError(f"expected at least 2 choices, got {len(choices)}")
+        # A sole choice gets here only as a CUTLASS kernel, whose output_node
+        # fetches its workspace size without example inputs.
+        if not choices:
+            raise AssertionError("expected at least 1 choice, got 0")
         externs = [
             choice for choice in choices if isinstance(choice, ExternKernelCaller)
         ]
@@ -4810,7 +4814,18 @@ class AlgorithmSelectorCache(PersistentCache):
                 _maybe_pretune_tunableop(choices[0])
                 return node, choices[0]
 
-        if config.deterministic_mode_enabled():
+        # Under batch_invariant an unbacked batch is hinted at a fixed size, so
+        # skip benchmarks whose example inputs would not fit, whatever the batch,
+        # at any hint a choice benchmarks at (multi-kernel hint overrides).
+        choice_hints = [getattr(c, "hint_override", None) for c in choices]
+        if config.deterministic_mode_enabled() or (
+            config.batch_invariant
+            and not self._batch_invariant_examples_fit(
+                name,
+                [*input_nodes, layout],
+                [h for h in choice_hints if isinstance(h, int)],
+            )
+        ):
             choice = self.pick_deterministic_choice(choices)
             node = choice.output_node()
             _maybe_pretune_tunableop(choice)
@@ -6792,11 +6807,11 @@ class AlgorithmSelectorCache(PersistentCache):
         )
 
     @staticmethod
-    def benchmark_example_value(node, hint_override: int | None = None):
-        """
-        Convert an ir.Buffer into a concrete torch.Tensor we can use for
-        benchmarking.
-        """
+    def _example_value_exprs(node):
+        """The unhinted sizes _example_value_args reads for node: the view's
+        (offset, size, stride) and the allocated node's (size, stride, offset,
+        allocation size). Also returns the allocated node, which is a view's
+        base, and node's dtype before any dtype view is unwrapped."""
         if isinstance(node, ir.Layout):
             node = ir.Buffer(name="fake", layout=node)
         # triton templates want the base tensor.
@@ -6805,69 +6820,88 @@ class AlgorithmSelectorCache(PersistentCache):
         original_dtype = node.get_dtype()
         # Read before unwrapping: the view's offset is relative to the buffer
         # being unwrapped away, and unwrap_view would drop it.
-        view_offset = V.graph.sizevars.optimization_hint_with_override(
+        view = (
             node.get_layout().offset,
+            node.get_size(),
+            get_strides_with_layout_constraints(node),
+        )
+        if isinstance(node, ir.BaseView):
+            node = node.unwrap_view()
+        # Inplace padding may reinterpret a tensor to a larger tensor if the
+        # stride is large enough. The V.graph.get_allocation_size takes this into account.
+        # So we need call as_strided in the end to 'view' the tensor with the correct
+        # sizes/strides
+        base = (
+            node.get_size(),
+            get_strides_with_layout_constraints(node),
+            node.layout.offset,
+            V.graph.get_allocation_size(node),
+        )
+        return view, base, node, original_dtype
+
+    @staticmethod
+    def _example_value_args(node, hint_override: int | None = None):
+        """generate_example_value's arguments for node, and node's dtype before
+        any dtype view is unwrapped."""
+        view, base, node, original_dtype = AlgorithmSelectorCache._example_value_exprs(
+            node
+        )
+        view_offset, view_size, view_stride = view
+        size, stride, offset, allocation_size = base
+        hint = functools.partial(
+            V.graph.sizevars.optimization_hint_with_override,
+            hint_override=hint_override,
+        )
+        hints = functools.partial(
+            V.graph.sizevars.optimization_hints_with_override,
             hint_override=hint_override,
         )
         # The kernel indexes the whole view, which reaches past the buffer for a
         # positive offset, so size the fake input for the view's span as well.
         view_span = torch._prims_common.compute_required_storage_length(
-            V.graph.sizevars.optimization_hints_with_override(
-                node.get_size(),
-                hint_override=hint_override,
-            ),
-            V.graph.sizevars.optimization_hints_with_override(
-                get_strides_with_layout_constraints(node),
-                hint_override=hint_override,
-            ),
-            0,
+            hints(view_size), hints(view_stride), 0
         )
-        if isinstance(node, ir.BaseView):
-            node = node.unwrap_view()
-
-        # Inplace padding may reinterpret a tensor to a larger tensor if the
-        # stride is large enough. The V.graph.get_allocation_size takes this into account.
-        # So we need call as_strided in the end to 'view' the tensor with the correct
-        # sizes/strides
-        result = AlgorithmSelectorCache.generate_example_value(
-            V.graph.sizevars.optimization_hints_with_override(
-                node.get_size(),
-                hint_override=hint_override,
-            ),
-            V.graph.sizevars.optimization_hints_with_override(
-                get_strides_with_layout_constraints(node),
-                hint_override=hint_override,
-            ),
+        args = (
+            hints(size),
+            hints(stride),
             node.get_device(),
             node.get_dtype(),
-            V.graph.sizevars.optimization_hint_with_override(
-                node.layout.offset,
-                hint_override=hint_override,
-            ),
-            V.graph.sizevars.optimization_hints_with_override(
-                V.graph.get_allocation_size(node),
-                hint_override=hint_override,
-            ),
-            view_offset,
+            hint(offset),
+            hints(allocation_size),
+            hint(view_offset),
             view_span,
         )
+        return args, original_dtype
+
+    @staticmethod
+    def benchmark_example_value(node, hint_override: int | None = None):
+        """
+        Convert an ir.Buffer into a concrete torch.Tensor we can use for
+        benchmarking.
+        """
+        args, original_dtype = AlgorithmSelectorCache._example_value_args(
+            node, hint_override
+        )
+        result = AlgorithmSelectorCache.generate_example_value(*args)
         # Restore dtype if it was lost by unwrapping a dtype view
         if result.dtype != original_dtype:
             result = result.view(original_dtype)
         return result
 
     @staticmethod
-    def generate_example_value(
-        size,
-        stride,
-        device,
-        dtype,
-        extra_size,
-        allocation_size=None,
-        view_offset=0,
-        view_span=None,
+    def _example_value_nbytes(node, hint_override: int | None = None) -> int:
+        """Bytes of storage benchmark_example_value allocates for node."""
+        args, _ = AlgorithmSelectorCache._example_value_args(node, hint_override)
+        size, stride, _, dtype, *rest = args
+        *_, backing_size = AlgorithmSelectorCache._example_storage(size, stride, *rest)
+        return backing_size * dtype.itemsize
+
+    @staticmethod
+    def _example_storage(
+        size, stride, extra_size, allocation_size=None, view_offset=0, view_span=None
     ):
-        # Named for rand_strided, which the generated code calls positionally.
+        """generate_example_value's layout: (reserve, reserve_span, shift,
+        backing_size), with backing_size the elements it allocates."""
         reserve = size if allocation_size is None else allocation_size
         reserve_span = torch._prims_common.compute_required_storage_length(
             reserve, stride, 0
@@ -6885,6 +6919,25 @@ class AlgorithmSelectorCache(PersistentCache):
         # whichever of the two reaches further past it. A negative extra_size
         # means the buffer has no leading region, not that it needs less of one.
         backing_size = max(extra_size, 0) + shift + max(reserve_span, view_span)
+        return reserve, reserve_span, shift, backing_size
+
+    @staticmethod
+    def generate_example_value(
+        size,
+        stride,
+        device,
+        dtype,
+        extra_size,
+        allocation_size=None,
+        view_offset=0,
+        view_span=None,
+    ):
+        # Named for rand_strided, which the generated code calls positionally.
+        reserve, reserve_span, shift, backing_size = (
+            AlgorithmSelectorCache._example_storage(
+                size, stride, extra_size, allocation_size, view_offset, view_span
+            )
+        )
         # rand_strided allocates reserve_span + extra_size, and only pads behind,
         # so the view's room in front of the buffer is requested as padding.
         pad_after = backing_size - reserve_span
@@ -6900,6 +6953,43 @@ class AlgorithmSelectorCache(PersistentCache):
                 dtype=dtype,
                 extra_size=pad_after,
             ).as_strided(size, stride, shift)
+
+    @staticmethod
+    def _batch_invariant_examples_fit(name, nodes, hint_overrides=()) -> bool:
+        """Whether the example tensors for nodes fit _BATCH_INVARIANT_MAX_EXAMPLE_BYTES
+        at every hint a benchmark can allocate them at (the default hint,
+        config.multi_kernel_hints and hint_overrides) when their sizes depend
+        on an unbacked symbol, whose hint is not a real size; sizes made of real
+        sizes always fit."""
+        exprs = [AlgorithmSelectorCache._example_value_exprs(n)[:2] for n in nodes]
+        if not free_unbacked_symbols(exprs):
+            return True
+        budget = _BATCH_INVARIANT_MAX_EXAMPLE_BYTES
+        for hint in OrderedSet([None, *config.multi_kernel_hints, *hint_overrides]):
+            nbytes = sum(
+                AlgorithmSelectorCache._example_value_nbytes(n, hint) for n in nodes
+            )
+            if nbytes > budget:
+                break
+        else:
+            return True
+        log.debug(
+            "batch_invariant: not autotuning %s, its example inputs need %d bytes "
+            "at %s, over the %d-byte budget",
+            name,
+            nbytes,
+            "the default hint" if hint is None else f"hint override {hint}",
+            budget,
+        )
+        if config.max_autotune or config.max_autotune_gemm:
+            torch._logging.warning_once(
+                log,
+                "batch_invariant: some autotune selections were skipped because "
+                "their example inputs would take more than %d bytes at the batch "
+                "size hint; they use the default choice (details at debug level)",
+                budget,
+            )
+        return False
 
     @staticmethod
     def key_of(node):

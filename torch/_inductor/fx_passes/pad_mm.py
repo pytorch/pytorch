@@ -23,8 +23,12 @@ from torch._inductor.autoheuristic.autoheuristic_utils import (
     pad_mm_precondition,
 )
 from torch._inductor.runtime.caching import encoders, memoizers
+from torch._prims_common import compute_required_storage_length
 from torch._subclasses.fake_tensor import is_fake_tensor
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import (
+    free_unbacked_symbols,
+    statically_known_true,
+)
 from torch.utils._mode_utils import no_dispatch
 
 from ...utils._triton import has_triton_for_device
@@ -657,6 +661,31 @@ def _should_pad(
         cached_pad = get_cached_should_pad(key)
         if cached_pad is not None:
             return cached_pad
+
+        # Under batch_invariant an unbacked batch is hinted at a fixed size, so
+        # skip the benchmark if an estimate of what it allocates (the operands
+        # and the output, plus a padded copy of each) would not fit; see
+        # _BATCH_INVARIANT_MAX_EXAMPLE_BYTES. Then pad the misaligned static dims
+        # as force_shape_pad does: not padding made a misaligned LM-head mm
+        # about 5x slower.
+        operands = [t for t in (mat1, mat2, input) if is_fake_tensor(t)]
+        if torch._inductor.config.batch_invariant and free_unbacked_symbols(
+            [(*t.size(), *t.stride(), t.storage_offset()) for t in operands]
+        ):
+            out_numel = m_concrete * n_concrete
+            if op is torch.ops.aten.bmm:
+                out_numel *= hint_symbols([mat1.shape[0]])[0]
+            nbytes = out_numel * mat1.element_size() + sum(
+                t.element_size()
+                * compute_required_storage_length(
+                    hint_symbols(t.size()),
+                    hint_symbols(t.stride()),
+                    hint_symbols([t.storage_offset()])[0],
+                )
+                for t in operands
+            )
+            if 2 * nbytes > utils._BATCH_INVARIANT_MAX_EXAMPLE_BYTES:
+                return True
 
         def realize_tensor(t):
             if is_fake_tensor(t):

@@ -4786,6 +4786,17 @@ def triton_fp_fusion_enabled() -> bool:
     return not (config.deterministic_mode_enabled() or config.batch_invariant)
 
 
+# batch_invariant hints an unbacked batch at a fixed size whatever the real batch,
+# so the example inputs of a compile-time benchmark, sized from the hints, can be
+# far larger than any real input. Such a benchmark is skipped when what it
+# allocates would take more than this many bytes in total, per autotune
+# selection or per pad_mm decision. The budget bounds an example-allocation
+# estimate, not peak memory. It is batch-independent only for fixed hints and
+# otherwise identical shapes (not for backed dims), and fusion benchmarks,
+# custom input generators and TunableOp allocate outside it.
+_BATCH_INVARIANT_MAX_EXAMPLE_BYTES = 2 << 30
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None

@@ -15,6 +15,7 @@ from torch._dynamo.utils import counters
 from torch._inductor import test_operators
 from torch._inductor.cpu_vec_isa import VecAMX
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -29,6 +30,7 @@ from torch.testing._internal.common_quantized import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_ARM64,
     IS_CPU_EXT_SVE_SUPPORTED,
     IS_MACOS,
@@ -3770,6 +3772,136 @@ class TestSelectAlgorithmDynamicShapes(_DynamicShapesTestBase):
         with verify(dtype) as (atol, rtol):
             self.common(mod, (u, v), atol=atol, rtol=rtol)
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
+
+
+class TestBatchInvariantExampleBudget(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    # name -> (size, stride), with "u0" an unbacked batch hinted at 4096. kv_view
+    # is kv_cache[1], a static view whose base is allocated at the hint.
+    LAYOUTS = {
+        "kv_cache": (("u0", 8, 4096, 128), (8 * 4096 * 128, 4096 * 128, 128, 1)),
+        "wide": (("u0", 300000000), (300000000, 1)),
+        "strided": (("u0", 1), (2**28, 1)),
+        "small": (("u0", 64), (64, 1)),
+        "static": ((1 << 16, 1 << 16), (1 << 16, 1)),
+    }
+    FITS = {"small": True, "static": True}
+
+    def _graph(self):
+        from torch._inductor.graph import GraphLowering
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[u0] = 4096
+        gm = torch.fx.symbolic_trace(lambda x: x)
+        return GraphLowering(gm, shape_env=shape_env), u0
+
+    def _node(self, name, u0):
+        from torch._inductor import ir
+
+        size, stride = self.LAYOUTS["kv_cache" if name == "kv_view" else name]
+        dtype = torch.half if name.startswith("kv") else torch.float32
+        size = [u0 if d == "u0" else d for d in size]
+        cpu = torch.device("cpu")
+        buf = ir.Buffer(
+            name=f"buf_{name}", layout=ir.FixedLayout(cpu, dtype, size, stride)
+        )
+        if name != "kv_view":
+            return buf
+        row = ir.FixedLayout(cpu, dtype, size[1:], stride[1:], offset=stride[0])
+        return ir.ReinterpretView(data=buf, layout=row)
+
+    @parametrize("name", [*LAYOUTS, "kv_view"])
+    def test_example_value_nbytes_is_the_storage_span(self, name):
+        selector = select_algorithm.AlgorithmSelectorCache
+        graph, u0 = self._graph()
+        with V.set_graph_handler(graph):
+            node = self._node(name, u0)
+            nbytes = selector._example_value_nbytes(node)
+            fits = selector._batch_invariant_examples_fit("bi_mm", [node])
+        size, stride = self.LAYOUTS["kv_cache" if name == "kv_view" else name]
+        size = [4096 if d == "u0" else d for d in size]
+        span = torch._prims_common.compute_required_storage_length(size, stride, 0)
+        self.assertEqual(nbytes, span * node.get_dtype().itemsize)
+        self.assertEqual(fits, self.FITS.get(name, False))
+
+    @parametrize("name", ["kv_cache", "kv_view", "small", "static"])
+    @parametrize("batch_invariant", [False, True])
+    def test_batch_invariant_skips_benchmark_over_budget(self, name, batch_invariant):
+        class Benchmarked(Exception):
+            pass
+
+        graph, u0 = self._graph()
+        choices = [unittest.mock.MagicMock(), unittest.mock.MagicMock()]
+        with (
+            V.set_graph_handler(graph),
+            inductor_config.patch(batch_invariant=batch_invariant),
+            patch.object(
+                select_algorithm.AlgorithmSelectorCache,
+                "make_precompile_fn",
+                side_effect=Benchmarked,
+            ),
+        ):
+            node = self._node(name, u0)
+            selector = select_algorithm.AlgorithmSelectorCache()
+            if batch_invariant and not self.FITS.get(name, False):
+                _, choice = selector("bi_mm", choices, [node], node.get_layout())
+                self.assertIs(choice, choices[0])
+            else:
+                with self.assertRaises(Benchmarked):
+                    selector("bi_mm", choices, [node], node.get_layout())
+
+    @parametrize("source", ["choice", "multi_kernel_hints"])
+    def test_hint_override_over_budget_is_not_benchmarked(self, source):
+        # [u0, 64] f32 is 1 MiB at the default hint but 64 GiB at 2**28.
+        from torch._inductor.select_algorithm import AlgorithmSelectorCache
+
+        override = 2**28
+        choices = [unittest.mock.MagicMock(hint_override=None) for _ in range(2)]
+        if source == "choice":
+            choices[1].hint_override = override
+        hints = [override] if source == "multi_kernel_hints" else []
+        graph, u0 = self._graph()
+        with (
+            V.set_graph_handler(graph),
+            inductor_config.patch(batch_invariant=True, multi_kernel_hints=hints),
+            patch.object(
+                AlgorithmSelectorCache, "make_precompile_fn", side_effect=AssertionError
+            ),
+            patch.object(
+                AlgorithmSelectorCache,
+                "benchmark_example_value",
+                side_effect=AssertionError,
+            ),
+        ):
+            node = self._node("small", u0)
+            selector = AlgorithmSelectorCache()
+            _, choice = selector("bi_mm", choices, [node], node.get_layout())
+        self.assertIs(choice, choices[0])
+
+    def test_sole_cutlass_choice_over_budget_is_not_benchmarked(self):
+        from torch._inductor.codegen.cutlass.kernel import CUTLASSTemplateCaller
+        from torch._inductor.select_algorithm import AlgorithmSelectorCache
+
+        choices = [unittest.mock.MagicMock(spec=CUTLASSTemplateCaller)]
+        graph, u0 = self._graph()
+        with (
+            V.set_graph_handler(graph),
+            inductor_config.patch(batch_invariant=True),
+            patch.object(
+                AlgorithmSelectorCache, "make_precompile_fn", side_effect=AssertionError
+            ),
+        ):
+            node = self._node("kv_cache", u0)
+            selector = AlgorithmSelectorCache()
+            _, choice = selector("bi_mm", choices, [node], node.get_layout())
+        self.assertIs(choice, choices[0])
+        choices[0].output_node.assert_called_once()
+
+
+instantiate_parametrized_tests(TestBatchInvariantExampleBudget)
 
 
 instantiate_device_type_tests(TestSelectAlgorithm, globals(), only_for="cpu")

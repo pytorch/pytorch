@@ -2591,6 +2591,67 @@ class TestBatchInvariantDecodeRouting(common_utils.TestCase):
         self.assertFalse(_takes_default_tiles(options(None), 128, 64))
 
 
+class TestBatchInvariantFlexConfigs(common_utils.TestCase):
+    def test_over_budget_selection_takes_default_config(self):
+        # Under batch_invariant an over-budget selection is not benchmarked, so
+        # the flex lowerings offer only the non-autotune (default) configs.
+        from torch._inductor import config, ir
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.kernel.flex.common import configs_within_example_budget
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[u0] = 4096
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x), shape_env=shape_env)
+        cpu = torch.device("cpu")
+        stride = [8 * 4096 * 128, 4096 * 128, 128, 1]
+        kv = ir.Buffer(
+            name="kv",
+            layout=ir.FixedLayout(cpu, torch.half, [u0, 8, 4096, 128], stride),
+        )
+        small = ir.Buffer(
+            name="small", layout=ir.FixedLayout(cpu, torch.half, [u0, 8, 16, 128])
+        )
+        with (
+            V.set_graph_handler(graph),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+            config.patch(max_autotune=True),
+        ):
+            getters = {
+                "flex_decoding": functools.partial(
+                    V.choices.get_flex_decode_configs, 128, torch.half, "cuda"
+                ),
+                "flex_attention": functools.partial(
+                    V.choices.get_flex_attention_fwd_configs,
+                    128,
+                    4096,
+                    torch.half,
+                    "cuda",
+                    128,
+                ),
+                "flex_attention_backward": functools.partial(
+                    V.choices.get_flex_attention_bwd_configs, 128, torch.half, "cuda"
+                ),
+            }
+            for name, get_configs in getters.items():
+                with config.patch(max_autotune=False):
+                    defaults = get_configs()
+                sweep = get_configs()
+                self.assertNotEqual(defaults, sweep)
+                for node, batch_invariant, expected in (
+                    (kv, True, defaults),
+                    (kv, False, sweep),
+                    (small, True, sweep),
+                ):
+                    with config.patch(batch_invariant=batch_invariant):
+                        configs = configs_within_example_budget(
+                            name, get_configs, [node], node.get_layout()
+                        )
+                    self.assertEqual(configs, expected, name)
+
+
 class TestFlexDecodingIndices(common_utils.TestCase):
     @unittest.skipIf(not TEST_ON_CUDA, "requires CUDA")
     def test_block_m_batch_and_kv_head_indices_match_eager(self):

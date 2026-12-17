@@ -521,6 +521,17 @@ class DeterministicTest(TestCase):
         compiled_sub(a2)
         self.assertEqual(cnt_sub.frame_count, 1)
 
+    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
+    @inductor_config.patch(batch_invariant=True, max_autotune=True)
+    def test_batch_invariant_max_autotune_kv_cache_memory(self):
+        device = getattr(torch, GPU_TYPE)
+        q = torch.randn(2, 8, 1, 128, dtype=torch.half, device=GPU_TYPE)
+        k = torch.randn(2, 8, 4096, 128, dtype=torch.half, device=GPU_TYPE)
+        device.reset_peak_memory_stats()
+        out = torch.compile(lambda q, k: q @ k.transpose(-1, -2))(q, k)
+        self.assertLess(device.max_memory_allocated(), 4 << 30)
+        self.assertEqual(out, q @ k.transpose(-1, -2))
+
     def _flex_decode_inputs(self, q_len, hkv, batch=8, hq=8, kernel_options=None):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 

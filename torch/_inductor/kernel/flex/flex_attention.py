@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from collections.abc import Sequence
@@ -58,6 +59,7 @@ from .common import (
     _flex_kernel_tuning_options,
     build_subgraph_buffer,
     can_skip_boundary_checks,
+    configs_within_example_budget,
     create_indices_fake,
     create_num_blocks_fake_generator,
     create_placeholder,
@@ -610,12 +612,29 @@ def flex_attention(
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_KV_BLOCK_SIZE)
     SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
 
-    unrefined_configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
-        head_dim,
-        seq_len_q,
-        dtype,
-        query.get_device().type,
-        V.graph.sizevars.guard_int(v_head_dim),
+    input_nodes = [
+        query,
+        key,
+        value,
+        logsumexp,
+        max_scores,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+    ]
+    unrefined_configs: list[FlexConfig] = configs_within_example_budget(
+        "flex_attention",
+        functools.partial(
+            V.choices.get_flex_attention_fwd_configs,
+            head_dim,
+            seq_len_q,
+            dtype,
+            query.get_device().type,
+            V.graph.sizevars.guard_int(v_head_dim),
+        ),
+        [*input_nodes, *score_mod_other_buffers, *mask_mod_other_buffers],
+        layout,
     )
     # Not a top-level import: the heuristics module imports kernel templates,
     # and importing the kernel package imports this module.
@@ -765,17 +784,7 @@ def flex_attention(
 
         error = flex_attention_template.maybe_append_choice(
             choices=choices,
-            input_nodes=[
-                query,
-                key,
-                value,
-                logsumexp,
-                max_scores,
-                kv_num_blocks,
-                kv_indices,
-                full_kv_num_blocks,
-                full_kv_indices,
-            ],
+            input_nodes=input_nodes,
             layout=layout,
             subgraphs=[
                 subgraph_buffer,
@@ -1352,7 +1361,8 @@ def flex_attention_backward(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
-    configs: list[FlexBwDConfig] = V.choices.get_flex_attention_bwd_configs(
+    get_configs = functools.partial(
+        V.choices.get_flex_attention_bwd_configs,
         head_dim,
         dtype,
         query.get_device().type,
@@ -1396,6 +1406,17 @@ def flex_attention_backward(
         *joint_outputs.mutated_grads,
     ]
 
+    configs: list[FlexBwDConfig] = configs_within_example_budget(
+        "flex_attention_backward",
+        get_configs,
+        [
+            *bwd_input_nodes,
+            *score_mod_other_buffers,
+            *mask_mod_other_buffers,
+            *joint_outputs.mutated_grads,
+        ],
+        layout_broadcasted_k,
+    )
     for conf in configs:
         # Performance tuning
         # Triton heuristics

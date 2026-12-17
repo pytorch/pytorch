@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 """Triton Implementation of the flex_attention Kernel for short query length (FlexDecoding)"""
 
+import functools
 import logging
 from typing import Any
 
@@ -25,6 +26,7 @@ from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
     can_skip_boundary_checks,
+    configs_within_example_budget,
     create_indices_fake,
     create_num_blocks_fake_generator,
     freeze_irnodes,
@@ -293,7 +295,6 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     choices: list[Any] = []
     dtype = key.get_dtype()
     head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
-    configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
 
     # TODO: fix autotuning.
 
@@ -388,6 +389,25 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     num_consumer_groups, num_buffers_warp_spec = 0, 0
     invalid_block_options: dict[str, Any] | None = None
 
+    input_nodes = [
+        query,
+        key,
+        value,
+        buf_M,
+        buf_L,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+    ]
+    configs = configs_within_example_budget(
+        "flex_decoding",
+        functools.partial(
+            V.choices.get_flex_decode_configs, head_dim, dtype, device.type
+        ),
+        [*input_nodes, *score_mod_other_buffers, *mask_mod_other_buffers],
+        layout_acc,
+    )
     for conf in configs:
         cur_kernel_options = original_kernel_options.copy()
         # Remove prefix for forward kernels options and delete backward kernel options.
@@ -477,17 +497,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
         flex_decoding_template.maybe_append_choice(
             choices=choices,
-            input_nodes=[
-                query,
-                key,
-                value,
-                buf_M,
-                buf_L,
-                kv_num_blocks,
-                kv_indices,
-                full_kv_num_blocks,
-                full_kv_indices,
-            ],
+            input_nodes=input_nodes,
             layout=layout_acc,
             subgraphs=[
                 score_mod_subgraph,

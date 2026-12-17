@@ -1260,6 +1260,10 @@ def mark_batch_invariant(
         dim: Dimension index or sequence of dimension indices to mark (default: 0).
         optimization_size: Positive integer optimization-size hint override.
             Defaults to ``torch._inductor.config.batch_invariant_size_hint``.
+            Max-autotune allocates example inputs at this size. Without
+            ``torch._inductor.config.batch_invariant``, which skips benchmarks
+            whose example inputs would be too large, nothing guards that, so
+            lower it for very large inputs such as a KV cache.
     """
     if isinstance(t, torch.fx.Proxy):
         return
