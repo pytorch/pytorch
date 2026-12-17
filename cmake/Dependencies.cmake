@@ -1206,7 +1206,7 @@ if(USE_ROCM)
 
     set(CAFFE2_USE_HIPDNN OFF)
     if(USE_HIPDNN AND hipdnn_frontend_FOUND)
-      list(APPEND Caffe2_PUBLIC_HIP_DEPENDENCY_LIBS hipdnn_frontend)
+      list(APPEND Caffe2_HIP_DEPENDENCY_LIBS hipdnn_frontend)
       set(CAFFE2_USE_HIPDNN ON)
     elseif(USE_HIPDNN)
       caffe2_update_option(USE_HIPDNN OFF)
@@ -1235,6 +1235,8 @@ if(USE_ROCM)
     caffe2_update_option(USE_ROCM OFF)
     caffe2_update_option(USE_HIPSPARSELT OFF)
     set(CAFFE2_USE_HIPSPARSELT OFF)
+    caffe2_update_option(USE_HIPDNN OFF)
+    set(CAFFE2_USE_HIPDNN OFF)
   endif()
 
   # Add ROCm includes as SYSTEM includes (lower priority than regular includes).
