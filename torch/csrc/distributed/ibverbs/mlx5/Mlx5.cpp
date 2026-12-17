@@ -97,9 +97,12 @@ bool isSupported(Context& ctx) {
 }
 
 ExportedQueue::ExportedQueue(
-    c10::intrusive_ptr<QueuePair> qp,
+    QueuePair::DataPathGuard guard,
+    std::string deviceName,
     const QueueInfo& info)
-    : qp_(std::move(qp)), info_(info) {}
+    : deviceName_(std::move(deviceName)),
+      info_(info),
+      guard_(std::move(guard)) {}
 
 ExportedQueue::~ExportedQueue() {
   close();
@@ -107,20 +110,25 @@ ExportedQueue::~ExportedQueue() {
 
 bool ExportedQueue::closed() {
   std::lock_guard<std::mutex> lock(mutex_);
-  return closed_;
+  return !guard_;
 }
 
 void ExportedQueue::close() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!closed_) {
-    qp_->releaseDataPath();
-    closed_ = true;
-  }
+  guard_.release();
 }
 
 const QueueInfo& ExportedQueue::info() {
   std::lock_guard<std::mutex> lock(mutex_);
-  TORCH_CHECK(!closed_, qp_->deviceName(), ": the exported queue is closed");
+  TORCH_CHECK(guard_, deviceName_, ": the exported queue is closed");
+  return info_;
+}
+
+std::optional<QueueInfo> ExportedQueue::tryInfo() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!guard_) {
+    return std::nullopt;
+  }
   return info_;
 }
 
@@ -133,9 +141,9 @@ c10::intrusive_ptr<ExportedQueue> exportQueue(
   }
   const auto& lib = mlx5Lib();
   QueueInfo info{};
-  qp->takeDataPath([&](abi::ibv_qp* q,
-                       abi::ibv_cq* sendCq,
-                       abi::ibv_cq* recvCq) {
+  auto guard = qp->takeDataPath([&](abi::ibv_qp* q,
+                                    abi::ibv_cq* sendCq,
+                                    abi::ibv_cq* recvCq) {
     if (!lib.is_supported(q->context->device)) {
       throw IbVerbsError(
           EOPNOTSUPP,
@@ -191,13 +199,9 @@ c10::intrusive_ptr<ExportedQueue> exportQueue(
         cqInfo(dvSend),
         cqInfo(dvRecv)};
   });
-  try {
-    return c10::intrusive_ptr<ExportedQueue>::unsafe_steal_from_new(
-        new ExportedQueue(qp, info));
-  } catch (...) {
-    qp->releaseDataPath();
-    throw;
-  }
+  std::string deviceName = qp->deviceName();
+  return c10::intrusive_ptr<ExportedQueue>::unsafe_steal_from_new(
+      new ExportedQueue(std::move(guard), std::move(deviceName), info));
 }
 
 } // namespace torch::distributed::ibverbs::mlx5
