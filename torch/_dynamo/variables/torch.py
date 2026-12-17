@@ -112,7 +112,7 @@ from ._autograd_grad_args import (
     _collect_placeholder_nodes,
     _collect_tensors_with_sources,
 )
-from .base import AsPythonConstantNotImplementedError, Method, typestr, VariableTracker
+from .base import AsPythonConstantNotImplementedError, Method, VariableTracker
 from .ctx_manager import (
     AutocastModeVariable,
     ProfilerContextVariable,
@@ -384,6 +384,96 @@ dispatch_key_set_functions = {
     torch._C._dispatch_tls_local_include_set,
     torch._C._dispatch_tls_local_exclude_set,
 }
+
+
+def _inplace_view_op_targets_input(tx, tensor_var) -> bool:
+    """Whether mutating ``tensor_var`` would mutate a graph input's fake tensor.
+
+    The crash this guard prevents happens because the inplace view changes the
+    input's own fake tensor metadata, and guard creation later indexes the
+    input's original rank and raises ``IndexError``. A source-less alias that
+    returns the input itself in eager (``x.contiguous()``, ``x.to(x.dtype)``,
+    ``x.mul_(1)``, ...) shares the fake tensor, so it is included. A sourced
+    view (``x.real``, ``x[0]``, ...) has its own fake tensor; mutating it does
+    not touch the input's metadata and is safe to trace.
+    """
+    from .tensor import TensorVariable
+
+    if not isinstance(tensor_var, TensorVariable):
+        return False
+    fake = tensor_var.as_proxy().node.meta.get("example_value")
+    if fake is None:
+        return False
+    # Use the root tracer: inside a higher-order op, tx.output.graph is the
+    # subgraph, whose placeholders have no grapharg.
+    for node in tx.output.root_tracer.graph.find_nodes(op="placeholder"):
+        arg = node.meta.get("grapharg")
+        if arg is not None and arg.fake_tensor is fake:
+            return True
+    return False
+
+
+def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs) -> None:
+    """Graph-break when an inplace view op is applied to a graph input.
+
+    A traced inplace view mutates the graph input's fake tensor, and guard
+    creation later indexes the input's original rank and raises IndexError.
+    Shared by the tensor-method path (``torch.Tensor.unsqueeze_(x, 0)``) and
+    the ``torch.ops`` path (``torch.ops.aten.unsqueeze_(x, 0)``).
+    """
+    from .tensor import TensorVariable
+
+    if not isinstance(tensor_var, TensorVariable):
+        return
+    if isinstance(op, torch._ops.OpOverload):
+        if torch.Tag.inplace_view not in op.tags:
+            return
+    elif isinstance(op, torch._ops.OpOverloadPacket):
+        if not op.__name__.endswith("_"):
+            return
+        overloads = op.overloads()
+        tagged = [
+            torch.Tag.inplace_view in getattr(op, overload_name).tags
+            for overload_name in overloads
+        ]
+        if not any(tagged):
+            return
+        if not all(tagged):
+            # Mixed tags: only the selected overload is an inplace view. aten
+            # packets tag every overload uniformly; custom ops may tag only
+            # some of them, and a call to an untagged overload must be traced.
+            from .._pt2_compliant_ops import resolve_op_overload
+
+            proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
+            op = resolve_op_overload(tx.output, op, proxy_args, proxy_kwargs)
+            if torch.Tag.inplace_view not in op.tags:
+                return
+    else:
+        return
+    if (
+        (op is torch.ops.aten.t_ or op is torch.ops.aten.t_.default)
+        and tensor_var.ndim is not None
+        and tensor_var.ndim < 2
+    ):
+        # ``t_`` on a tensor with fewer than 2 dims is ``transpose_(0, 0)`` in
+        # eager, i.e. a no-op that leaves the metadata unchanged.
+        return
+    if not _inplace_view_op_targets_input(tx, tensor_var):
+        return
+    unimplemented(
+        gb_type="Inplace op on input tensor",
+        context=str(op),
+        explanation="Attempted to trace an inplace view op on input tensor.",
+        hints=[
+            *graph_break_hints.SUPPORTABLE,
+            "Avoid mutating a graph input's tensor metadata with in-place view ops. "
+            "If the mutation is only needed inside the compiled region, replace the "
+            "in-place call with an out-of-place view, for example `x = x.transpose(1, 2)` "
+            "instead of `x.transpose_(1, 2)`.",
+            "If you need to mutate the input tensor's metadata, move the in-place view "
+            "call outside `torch.compile`.",
+        ],
+    )
 
 
 @functools.cache
@@ -3966,31 +4056,12 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 )
 
         if self.is_tensor_method():
-            from .tensor import TensorVariable
-
             name = self.value.__name__
             # Guard against inplace view op on input tensor (not supported)
-            if args and isinstance(args[0], TensorVariable):
-                tensor_var = args[0]
-                # Check if input tensor and inplace_view op specifically
-                if name.endswith("_") and hasattr(torch.ops.aten, name):
-                    fn = getattr(torch.ops.aten, name)
-                    if (
-                        hasattr(fn, "overloads")
-                        and hasattr(fn, fn.overloads()[0])
-                        and torch.Tag.inplace_view
-                        in getattr(fn, fn.overloads()[0]).tags
-                        and tensor_var.graph_input_source(tx) is not None
-                    ):
-                        unimplemented(
-                            gb_type="Inplace op on input tensor",
-                            context="",
-                            explanation=f"Attempted to trace an inplace view op on input tensor {typestr(self.value)}.",
-                            hints=[
-                                *graph_break_hints.SUPPORTABLE,
-                                "Ensure you do not modify input tensor in place.",
-                            ],
-                        )
+            if args and name.endswith("_") and hasattr(torch.ops.aten, name):
+                _inplace_view_op_on_input(
+                    tx, getattr(torch.ops.aten, name), args[0], args, kwargs
+                )
             # call_tensor_method records `x.<name>(...)`, which resolves on
             # type(x) when the graph runs. If a tensor subclass overrides the
             # method, fall through so the graph calls the descriptor itself.
@@ -4001,6 +4072,23 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 or mro_lookup(self_type, name) is mro_lookup(torch.Tensor, name)
             ):
                 return self.call_tensor_method(tx, list(args), kwargs)
+
+        # `is_tensor_method()` covers the `torch.Tensor.unsqueeze_(x, 0)` form;
+        # `x.unsqueeze_(0)` is handled by `TensorVariable.tp_getattro_impl`. Calls
+        # made through the ops API, `torch.ops.aten.unsqueeze_(x, 0)`
+        # (OpOverloadPacket) and `torch.ops.aten.unsqueeze_.default(x, 0)`
+        # (OpOverload), do not go through either. Guard them the same way:
+        # otherwise the inplace view is traced into the graph, mutating the
+        # graph input's fake tensor shape, and guard creation later raises
+        # IndexError while indexing the size list of the input with its
+        # original rank.
+        if isinstance(self.value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
+            # OpOverload/OpOverloadPacket.__call__ is (self, /, *args, **kwargs),
+            # so a keyword form like `torch.ops.aten.unsqueeze_.default(self=x, dim=0)`
+            # arrives with empty args.
+            tensor_var = args[0] if args else kwargs.get("self")
+            if tensor_var is not None:
+                _inplace_view_op_on_input(tx, self.value, tensor_var, args, kwargs)
 
         special_handler = self._get_handlers().get(self.value)
         if special_handler:
