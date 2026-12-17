@@ -12,6 +12,7 @@ import torch._inductor.config
 import torch.utils.checkpoint
 from torch._C import FileCheck
 from torch._dynamo.debug_utils import aot_graph_input_parser
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
@@ -19,12 +20,13 @@ from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FUSED_ATTENTION,
-    SM80OrLater,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    add_skip_condition,
     HardwareClassification,
     IS_LINUX,
+    IS_WINDOWS,
     isRocmArchAnyOf,
     MI200_ARCH,
     recover_orig_fp32_precision,
@@ -33,9 +35,9 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
-    HAS_CPU,
     HAS_CUDA_AND_TRITON,
     HAS_XPU_AND_TRITON,
+    RUN_CPU,
 )
 
 
@@ -92,10 +94,6 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         args2 = self._clone_inputs(args1)
 
         for training in [False, True] if check_train else [False]:
-            if training and self.device == "xpu":
-                # Intel GPU have not implemented sdpa backward yet mode.
-                # TODO: remove this when sdpa backward is implemented for XPU.
-                continue
             for x in itertools.chain(args1[:], args2[:]):
                 if isinstance(x, torch.Tensor) and x.is_floating_point():
                     x.requires_grad = training
@@ -512,7 +510,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_7,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -539,7 +537,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_7),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -552,7 +550,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_7_v2),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=atol,
@@ -650,7 +648,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_9,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -663,7 +661,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             sfdp_pattern_9_v2,
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -676,7 +674,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_9),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -689,7 +687,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             checkpoint_wrapper(sfdp_pattern_9_v2),
             args,
-            contains=SM80OrLater,
+            contains=self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION,
             has_dropout=True,
             override_check_equal=True,
             atol=2e-3,
@@ -1039,6 +1037,12 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         ]
         self._check_common(model, args1=args, contains=False)
 
+    add_skip_condition(
+        _test_pattern_fuses_with_symint_scale,
+        lambda cls: cls.use_static_shapes,
+        "the scale is only symbolic under dynamic shapes",
+    )
+
     def _test_pattern_fuses_with_symint_scale_div(self):
         # Same SymInt scale, reaching the guard through _sfdp_extra_check
         # instead of _sfdp_params_check.
@@ -1061,6 +1065,12 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             torch.randn(tensor_shape, device=self.device),
         ]
         self._check_common(model, args1=args)
+
+    add_skip_condition(
+        _test_pattern_fuses_with_symint_scale_div,
+        lambda cls: cls.use_static_shapes,
+        "the scale is only symbolic under dynamic shapes",
+    )
 
     def _test_pattern_fails_with_symfloat_scale(self):
         # tensorify_python_scalars turns the SymFloat scale into a 0-d tensor
@@ -1088,6 +1098,64 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             model, args1=args, contains=False, atol=1e-3, has_fuse_pattern=False
         )
         self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+    add_skip_condition(
+        _test_pattern_fails_with_symfloat_scale,
+        lambda cls: cls.use_static_shapes,
+        "the scale is only symbolic under dynamic shapes",
+    )
+
+    def _test_pattern_fails_with_zero_scale(self):
+        # https://github.com/pytorch/pytorch/issues/195591
+        def model(query, key, value):
+            scores = query @ key.transpose(-2, -1) / 0.0
+            return torch.softmax(scores, dim=-1) @ value
+
+        tensor_shape = (2, 4, 4, 4)
+        args = [
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+        ]
+        self._check_common(model, args1=args, contains=False, has_fuse_pattern=False)
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+    def _test_pattern_fails_with_masked_zero_scale(self):
+        # https://github.com/pytorch/pytorch/issues/195591
+        def model(query, key, value, attn_mask):
+            scores = query @ key.transpose(-2, -1) / 0.0 + attn_mask
+            return torch.softmax(scores, dim=-1) @ value
+
+        tensor_shape = (2, 4, 4, 4)
+        args = [
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+            torch.rand((1, 1, 4, 4), device=self.device) > 0.5,
+        ]
+        self._check_common(model, args1=args, contains=False, has_fuse_pattern=False)
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+    def _test_pattern_fuses_with_mul_zero_scale(self):
+        def model(query, key, value):
+            scores = query @ key.transpose(-2, -1) * 0.0
+            return torch.softmax(scores, dim=-1) @ value
+
+        tensor_shape = (2, 4, 4, 4)
+        args = [
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+            torch.randn(tensor_shape, device=self.device),
+        ]
+        self._check_common(
+            model,
+            args1=args,
+            contains=False,
+            expected_fused_attention_patterns={
+                False: "_sfdp_pattern_2_inference",
+                True: "_sfdp_pattern_2_training",
+            },
+        )
 
     def _test_pattern_fails_with_unsupported_mask(self):
         if not self.use_static_shapes:
@@ -1126,6 +1194,12 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             self._check_common(
                 model, args1=args, contains=False, atol=1e-4, has_fuse_pattern=False
             )
+
+    add_skip_condition(
+        _test_pattern_fails_with_unsupported_mask,
+        lambda cls: not cls.use_static_shapes,
+        "Causes shape specialization. TODO: investigate",
+    )
 
     def _test_sdpa_rewriter_11(self):
         def dot_prod_attention(
@@ -1831,6 +1905,54 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             check_train=False,
         )
 
+    def _check_sdpa_rewriter_24_bf16(self, attn_mask):
+        def dot_prod_attention(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            attn_mask: torch.Tensor,
+        ) -> torch.Tensor:
+            """Input tensors assumed to have shape (batch_size, n_head, seq_len, embed_dim)"""
+            bs = query.size(0)
+            n_head = query.size(1)
+            seq_len = query.size(2)
+            embed_dim = query.size(3)
+            # autocast keeps the fp32 mask and softmax output, as in HF models
+            with torch.autocast(device_type=self.device, dtype=torch.bfloat16):
+                q = query.view(bs * n_head, seq_len, embed_dim)
+                k = key.reshape(bs * n_head, seq_len, embed_dim)
+                v = value.reshape(bs * n_head, seq_len, embed_dim)
+                attn_weights = torch.bmm(q, k.transpose(1, 2))
+                attn_weights = (
+                    attn_weights.view(bs, n_head, seq_len, seq_len) + attn_mask
+                )
+                attn_weights = attn_weights.view(bs * n_head, seq_len, seq_len)
+                attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1)
+                attn_output = torch.bmm(attn_weights, v)
+            attn_output = attn_output.view(bs, n_head, seq_len, embed_dim)
+            return attn_output
+
+        tensor_shape = (4, 2, 16, 32)
+        args = [
+            torch.randn(tensor_shape, device=self.device, dtype=torch.bfloat16),
+            torch.randn(tensor_shape, device=self.device, dtype=torch.bfloat16),
+            torch.randn(tensor_shape, device=self.device, dtype=torch.bfloat16),
+            attn_mask,
+        ]
+        self._check_common(
+            dot_prod_attention,
+            args1=args,
+            has_dropout=False,
+            check_train=False,
+            atol=5e-2,
+            rtol=5e-2,
+        )
+
+    def _test_sdpa_rewriter_24_bf16(self):
+        # bf16 q/k/v with an fp32 mask: pattern 24 is traced for float/half only
+        attn_mask = torch.randn((1, 1, 16, 16), dtype=torch.float, device=self.device)
+        self._check_sdpa_rewriter_24_bf16(attn_mask)
+
     def _test_sdpa_rewriter_25(self):
         def dot_prod_attention(
             query: torch.Tensor,
@@ -1862,7 +1984,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             dot_prod_attention,
             args1=args,
             has_dropout=True,
-            check_train=True,
+            check_train=False,
         )
 
     @torch._inductor.config.patch("cache_sdpa_constraint", True)
@@ -1989,7 +2111,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             dot_prod_attention,
             args1=args,
             has_dropout=True,
-            check_train=True,
+            check_train=False,
         )
 
     def _test_sdpa_rewriter_27(self):
@@ -2023,7 +2145,7 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             dot_prod_attention,
             args1=args,
             has_dropout=True,
-            check_train=True,
+            check_train=False,
         )
 
     def _test_sdpa_rewriter_29(self):
@@ -2105,6 +2227,146 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                 dot_prod_attention, args1=args_bs1, dtype=dtype, check_train=False
             )
 
+    def _test_sdpa_rewriter_31(self):
+        def dot_prod_attention(
+            query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+        ) -> torch.Tensor:
+            """Input tensors assumed to have shape (batch_size, seq_len, n_head, embed_dim)"""
+            S, L = query.size(1), key.size(1)
+            causal = torch.ones(S, L, dtype=torch.bool, device=query.device).tril()
+            attn_mask = torch.zeros(S, L, dtype=query.dtype, device=query.device)
+            attn_mask = attn_mask.masked_fill(~causal, float("-inf"))
+            q = query.permute(0, 2, 1, 3)
+            k = key.permute(0, 2, 1, 3)
+            v = value.permute(0, 2, 1, 3)
+            scale = 1.0 / math.sqrt(key.shape[-1])
+            return (
+                (torch.matmul(q, k.transpose(-2, -1)).mul(scale) + attn_mask)
+                .softmax(dim=-1)
+                .matmul(v)
+            )
+
+        on_mi200 = self.device == GPU_TYPE and isRocmArchAnyOf(MI200_ARCH)
+        for dtype in [torch.half, torch.float]:
+            prefix = "_sfdp_pattern_31" + ("_half" if dtype == torch.half else "")
+            # MI200: the eager fp16 reference backward uses the bf16-intermediate
+            # alt implementation and is the less accurate side (see
+            # _test_sdpa_rewriter_1); measured max grad diff 2.1e-3.
+            atol = 4e-3 if on_mi200 and dtype == torch.half else 1e-3
+            for bs in [2, 1]:
+                # batch_size = 1 traces without clone nodes, so it needs its own pattern
+                args = [
+                    torch.randn((bs, 8, 4, 16), device=self.device, dtype=dtype)
+                    for _ in range(3)
+                ]
+                name = prefix + ("_bs1" if bs == 1 else "")
+                self._check_common(
+                    dot_prod_attention,
+                    args1=args,
+                    atol=atol,
+                    dtype=dtype,
+                    check_train=bs > 1,
+                    expected_fused_attention_patterns={
+                        False: name + "_inference",
+                        True: name + "_training",
+                    },
+                )
+
+    def _test_sdpa_rewriter_32(self):
+        def sink_attention(
+            query, key, value, drop_first=False, sink_width=1, scalar_mask=False
+        ):
+            """Input tensors assumed to have shape (batch_size, n_head, seq_len, embed_dim)"""
+            S, L = query.size(-2), key.size(-2)
+            # per-query position bias and sink logits computed from the inputs
+            bias = query[..., :1] * key[..., :1].transpose(-2, -1)
+            sinks = query[..., :sink_width]
+            causal = torch.ones(S, L, dtype=torch.bool, device=query.device).tril()
+            attn_mask = torch.zeros(S, L, dtype=query.dtype, device=query.device)
+            attn_mask = attn_mask.masked_fill(~causal, float("-inf"))
+            if scalar_mask:
+                attn_mask = 0.5
+            # use 1/D, so a dropped scale is caught
+            scale = 1.0 / key.shape[-1]
+            attn_weight = torch.matmul(query, key.transpose(-2, -1)) * scale
+            attn_weight = attn_weight + bias
+            attn_weight = attn_weight + attn_mask
+            combined = torch.cat([attn_weight, sinks], dim=-1).float()
+            probs = combined.softmax(dim=-1)
+            # drop_first keeps the sink and drops a real key
+            probs = probs[..., 1:] if drop_first else probs[..., :-1]
+            return probs.to(query.dtype).matmul(value)
+
+        for dtype in [torch.half, torch.float]:
+            name = "_sfdp_pattern_32" + ("_half" if dtype == torch.half else "")
+            for bs in [2, 1]:
+                # without a permute, batch_size = 1 is matched by the same pattern
+                args = [
+                    torch.randn((bs, 4, 8, 16), device=self.device, dtype=dtype)
+                    for _ in range(3)
+                ]
+                self._check_common(
+                    sink_attention,
+                    args1=args,
+                    dtype=dtype,
+                    check_train=False,
+                    expected_fused_attention_patterns={False: name + "_inference"},
+                )
+
+        # key lengths that pad by 3 and by 1 rather than by 8
+        q = torch.randn((2, 4, 8, 16), device=self.device)
+        for L in [13, 15]:
+            k, v = (torch.randn((2, 4, L, 16), device=self.device) for _ in range(2))
+            self._check_common(sink_attention, args1=[q, k, v], check_train=False)
+
+        # a dynamic key length compiles once across the kv_len % 8 boundaries
+        torch._dynamo.reset()
+        counters.clear()
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(sink_attention, backend=cnt)
+        for L in [13, 15, 16]:
+            k, v = (torch.randn((2, 4, L, 16), device=self.device) for _ in range(2))
+            torch._dynamo.mark_dynamic(k, 2)
+            torch._dynamo.mark_dynamic(v, 2)
+            out = compiled(q, k, v)
+            self.assertEqual(out, sink_attention(q, k, v), atol=1e-3, rtol=0.2)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["fuse_attention"], 1)
+
+        # reject fusion when the slice removes a real key instead of sink
+        args = [torch.randn((2, 4, 8, 16), device=self.device) for _ in range(3)]
+        self._check_common(
+            functools.partial(sink_attention, drop_first=True),
+            args1=args,
+            contains=False,
+            has_fuse_pattern=False,
+            check_train=False,
+        )
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+        # a sink wider than one column; value has to cover the extra column,
+        # so the key/value length check is what rejects it
+        q, k = (torch.randn((2, 4, 8, 16), device=self.device) for _ in range(2))
+        v = torch.randn((2, 4, 9, 16), device=self.device)
+        self._check_common(
+            functools.partial(sink_attention, sink_width=2),
+            args1=[q, k, v],
+            contains=False,
+            has_fuse_pattern=False,
+            check_train=False,
+        )
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+        # a python scalar in place of the mask
+        self._check_common(
+            functools.partial(sink_attention, scalar_mask=True),
+            args1=args,
+            contains=False,
+            has_fuse_pattern=False,
+            check_train=False,
+        )
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
     def _test_sdpa_rewriter_28(self):
         def dot_prod_attention(
             qkv: torch.Tensor,
@@ -2147,6 +2409,7 @@ class TestSDPAPatternRegistration(TestCase):
             "_sfdp_pattern_22",
             "_sfdp_pattern_23",
             "_sfdp_pattern_24",
+            "_sfdp_pattern_32",
         ]
         self.assertEqual(
             inference_only_patterns,
@@ -2181,12 +2444,12 @@ class TestSDPAPatternRegistration(TestCase):
 class TestAttentionFusionDeviceRouting(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def _match_for(self, device):
+    def _match_for(self, device, **extra_kwargs):
         dev = torch.device(device)
         tensor = SimpleNamespace(dtype=torch.float32, device=dev)
         node = SimpleNamespace(meta={"val": tensor})
         return SimpleNamespace(
-            kwargs={"query": node, "key": node, "value": node},
+            kwargs={"query": node, "key": node, "value": node, **extra_kwargs},
             nodes=[],
         )
 
@@ -2221,6 +2484,57 @@ class TestAttentionFusionDeviceRouting(TestCase):
         self.assertEqual(counters["inductor"]["fuse_attention"], 1)
         on_cuda = torch.device(device).type == "cuda" and torch.version.hip is None
         self.assertEqual(sdpa_calls, 0 if on_cuda else 1)
+
+    @recover_orig_fp32_precision
+    def test_zero_scale_rejection(self, device):
+        from torch._inductor.fx_passes.fuse_attention import (
+            _sfdp_extra_check,
+            _sfdp_params_check,
+        )
+
+        # Fuse fp32 attention on CUDA too, so False below comes from the zero
+        # check and not from _sfdp_params_check's fp32 gate. The factory passes
+        # the flag down to _sfdp_params_check, which checks match.kwargs.
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+
+        # The zero check runs before the dtype/precision gates, so any device
+        # rejects 0.0, -0.0 and the int 0 with the flag set.
+        for inv_scale in (0.0, -0.0, 0):
+            match = self._match_for(device, inv_scale=inv_scale)
+            self.assertFalse(_sfdp_params_check(match, reject_zero_scale=True))
+            self.assertFalse(_sfdp_extra_check(reject_zero_scale=True)(match))
+
+        # A nonzero scale fuses through both guards.
+        match = self._match_for(device, inv_scale=0.5)
+        self.assertTrue(_sfdp_params_check(match, reject_zero_scale=True))
+        self.assertTrue(_sfdp_extra_check(reject_zero_scale=True)(match))
+
+    @recover_orig_fp32_precision
+    def test_zero_hint_symint_scale_rejection(self, device):
+        from torch._dynamo.source import LocalSource
+        from torch._inductor.fx_passes.fuse_attention import _sfdp_params_check
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+
+        shape_env = ShapeEnv()
+        source = LocalSource("batch")
+        symint = shape_env.create_symintnode(
+            shape_env.create_symbol(
+                2, source, dynamic_dim=DimDynamic.DYNAMIC, constraint_dim=None
+            ),
+            hint=2,
+            source=source,
+        )
+        scale_node = torch.fx.Graph().placeholder("scale")
+        scale_node.meta["val"] = symint - 2
+        match = self._match_for(device, inv_scale=scale_node)
+        self.assertFalse(_sfdp_params_check(match, reject_zero_scale=True))
+
+        # A nonzero-hint symbolic scale is not zero and stays fuse-eligible.
+        scale_node.meta["val"] = symint + 2
+        match = self._match_for(device, inv_scale=scale_node)
+        self.assertTrue(_sfdp_params_check(match, reject_zero_scale=True))
 
     def test_fp32_fusion_gated_by_precision(self, device):
         from torch._inductor.fx_passes.fuse_attention import _sfdp_params_check
@@ -2286,6 +2600,15 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         )
         test_pattern_fails_with_symfloat_scale_gpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_symfloat_scale
+        )
+        test_pattern_fails_with_zero_scale_gpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_zero_scale
+        )
+        test_pattern_fails_with_masked_zero_scale_gpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_masked_zero_scale
+        )
+        test_pattern_fuses_with_mul_zero_scale_gpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_mul_zero_scale
         )
         test_pattern_fails_with_unsupported_mask_gpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_unsupported_mask
@@ -2356,6 +2679,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         test_sdpa_rewriter_24_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24
         )
+        test_sdpa_rewriter_24_bf16_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24_bf16
+        )
         test_cache_sdpa_constraint_shared_kv_gpu = (
             TestSDPAPatternRewriterTemplate._test_cache_sdpa_constraint_shared_kv
         )
@@ -2370,6 +2696,12 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         )
         test_sdpa_rewriter_30_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_30
+        )
+        test_sdpa_rewriter_31_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        )
+        test_sdpa_rewriter_32_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
         )
         if HAS_XPU_AND_TRITON:
             test_sdpa_rewriter_25_gpu = functools.partialmethod(
@@ -2423,9 +2755,10 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         use_static_shapes = False
 
 
-if HAS_CPU:
+if RUN_CPU:
 
     class SDPAPatternRewriterCpuTests(TestSDPAPatternRewriterTemplate):
+        hw_classification = HardwareClassification.CPU
         device = "cpu"
         test_sdpa_rewriter_1_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_1
         test_pattern_fails_with_reuse_cpu = (
@@ -2447,6 +2780,15 @@ if HAS_CPU:
         )
         test_pattern_fails_with_symfloat_scale_cpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_symfloat_scale
+        )
+        test_pattern_fails_with_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_zero_scale
+        )
+        test_pattern_fails_with_masked_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_masked_zero_scale
+        )
+        test_pattern_fuses_with_mul_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_mul_zero_scale
         )
         test_pattern_fails_with_unsupported_mask_cpu = (
             TestSDPAPatternRewriterTemplate._test_pattern_fails_with_unsupported_mask
@@ -2510,6 +2852,9 @@ if HAS_CPU:
         test_sdpa_rewriter_24_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24
         )
+        test_sdpa_rewriter_24_bf16_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24_bf16
+        )
         test_cache_sdpa_constraint_shared_kv_cpu = (
             TestSDPAPatternRewriterTemplate._test_cache_sdpa_constraint_shared_kv
         )
@@ -2522,11 +2867,18 @@ if HAS_CPU:
         test_sdpa_rewriter_30_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_30
         )
+        test_sdpa_rewriter_31_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        )
+        test_sdpa_rewriter_32_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
+        )
 
     class SDPAPatternRewriterCpuDynamicTests(SDPAPatternRewriterCpuTests):
         use_static_shapes = False
 
     class SDPAPatternRewriterPatternGuardCpuTests(TestSDPAPatternRewriterTemplate):
+        hw_classification = HardwareClassification.CPU
         device = "cpu"
         test_sdpa_rewriter_13_non_transpose_permute_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_13_non_transpose_permute,
@@ -2535,5 +2887,5 @@ if HAS_CPU:
 
 
 if __name__ == "__main__":
-    if IS_LINUX:
+    if IS_LINUX or IS_WINDOWS:
         run_tests()

@@ -16,7 +16,7 @@ from ..decorators import substitute_in_graph
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
 
 __all__ = [
@@ -49,14 +49,16 @@ def any(iterable: Iterable[object], /) -> bool:
 
 @substitute_in_graph(builtins.enumerate, is_embedded_type=True)  # type: ignore[arg-type]
 def enumerate(iterable: Iterable[_T], start: int = 0) -> Iterable[tuple[int, _T]]:
-    if not isinstance(start, int):
-        raise TypeError(
-            f"{type(start).__name__!r} object cannot be interpreted as an integer"
-        )
+    if type(start) is not int:
+        start = operator.index(start)
+    it = iter(iterable)
 
-    for x in iterable:
-        yield start, x
-        start += 1
+    def _enumerate(start: int) -> Iterator[tuple[int, _T]]:
+        for x in it:
+            yield start, x
+            start += 1
+
+    return _enumerate(start)
 
 
 @substitute_in_graph(builtins.sum, can_constant_fold_through=True)  # type: ignore[arg-type]

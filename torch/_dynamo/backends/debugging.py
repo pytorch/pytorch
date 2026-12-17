@@ -155,7 +155,7 @@ def torchscript(
 ) -> torch.jit.ScriptModule:
     from torch.fx._lazy_graph_module import _unwrap_lazy_graph_module
 
-    return torch.jit.script(_unwrap_lazy_graph_module(gm))
+    return torch.jit._script.script(_unwrap_lazy_graph_module(gm))
 
 
 def invoke_subgraph_inner_compiler(
@@ -301,7 +301,7 @@ class AOTEagerOutputCode(OutputCode):
 
     def post_compile(self, *args: Any, **kwargs: Any) -> None:
         if self.gm is None and self._serialized_gm is not None:
-            from torch._subclasses import FakeTensorMode
+            from torch._subclasses.fake_tensor import FakeTensorMode
             from torch.fx._graph_pickler import GraphPickler
             from torch.fx.experimental.symbolic_shapes import ShapeEnv
             from torch.fx.graph import _BoxedCodeGen
@@ -474,6 +474,7 @@ def aot_eager_decomp_partition(
             partition_fn=functools.partial(
                 min_cut_rematerialization_partition, compiler="inductor"
             ),
+            keep_inference_input_mutations=True,
         )(gm, fake_tensor_inputs)
 
 
@@ -501,6 +502,7 @@ def aot_eager_decomp_partition_with_mode(
         partition_fn=functools.partial(
             min_cut_rematerialization_partition, compiler="inductor"
         ),
+        keep_inference_input_mutations=True,
     )(gm, fake_tensor_inputs)
 
 

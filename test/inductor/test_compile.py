@@ -363,6 +363,9 @@ class TestStandaloneInductor(TestCase):
         ]
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config(self):
         with (
             config.patch({"cpp.march": "x86-64"}),
@@ -375,6 +378,9 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(arch_flags, ["march=x86-64"])
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config_ppc64le(self):
         with (
             config.patch({"cpp.march": "power9"}),
@@ -441,6 +447,35 @@ class TestStandaloneInductor(TestCase):
         with config.patch({"cuda.arch": "90a"}):
             self.assertEqual(compile_utils._aoti_cuda_target_arch(), "90a")
 
+    def test_is_datacenter_blackwell_arch(self):
+        from torch._inductor.codegen.cuda import cuda_env
+
+        def clear_caches():
+            cuda_env.get_cuda_arch.cache_clear()
+            cuda_env.is_datacenter_blackwell_arch.cache_clear()
+
+        self.addCleanup(clear_caches)
+        cases = {
+            "90": False,
+            "100": True,
+            "103": True,
+            "110": True,
+            "120": False,
+            "121": False,
+        }
+        for arch, expected in cases.items():
+            clear_caches()
+            with (
+                self.subTest(arch=arch),
+                config.patch({"cuda.arch": arch}),
+                mock.patch("torch.version.hip", None),
+            ):
+                self.assertEqual(cuda_env.is_datacenter_blackwell_arch(), expected)
+
+        clear_caches()
+        with config.patch({"cuda.arch": "110"}), mock.patch("torch.version.hip", "7.0"):
+            self.assertFalse(cuda_env.is_datacenter_blackwell_arch())
+
     @mock.patch.dict(os.environ, {"TORCH_CUDA_ARCH_LIST": "8.0;8.6"})
     @mock.patch(
         "torch._inductor.codegen.cuda.compile_utils._nvcc_arch_as_compile_option",
@@ -466,6 +501,119 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("arch=compute_80,code=sm_80", cmd)
         self.assertIn("arch=compute_86,code=sm_86", cmd)
         self.assertNotIn("arch=compute_100a,code=sm_100a", cmd)
+
+    def test_rocm_multiarch_code_object_uses_O3(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run") as run,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w"):
+                pass
+            rocm_multiarch_utils.compile_llvm_ir_to_code_object(
+                llvm_ir_path, os.path.join(tmp_dir, "kernel.hsaco"), "gfx90a"
+            )
+
+        run.assert_called_once()
+        # clang defaults to -O0; match the level Triton uses for single-arch kernels.
+        self.assertIn("-O3", run.call_args.args[0])
+
+    def _bundle_for_gfx90a_and_gfx942(
+        self, failing_archs, kernels=("kernel",), bundler_fails=False
+    ):
+        # The compiler, the bundler and subprocess.run are mocked; clang fails for
+        # failing_archs with output that, like the IR verifier's, alternates a
+        # repeated message with the node it is about, and the bundler fails if
+        # bundler_fails.
+        from torch._inductor import rocm_multiarch_utils
+
+        def run(cmd, **kwargs):
+            if bundler_fails and cmd[0] == "bundler":
+                raise subprocess.CalledProcessError(1, cmd, stderr="bundler failed\n")
+            if any(f"-mcpu={arch}" in cmd for arch in failing_archs):
+                stderr = (
+                    "bad operand\n!1 = !{}\n" * 3 + "fatal error: Broken module found\n"
+                )
+                raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+            # clang ends with the output path, the bundler with --output=<path>
+            with open(cmd[-1].removeprefix("--output="), "w"):
+                pass
+
+        torch._logging.warning_once.cache_clear()
+        self.addCleanup(torch._logging.warning_once.cache_clear)
+        bundled = []
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_bundler", return_value="bundler"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run", side_effect=run),
+            self.assertLogs(rocm_multiarch_utils.log, "DEBUG") as logs,
+        ):
+            for kernel in kernels:
+                llvm_ir_path = os.path.join(tmp_dir, f"{kernel}.ll")
+                with open(llvm_ir_path, "w"):
+                    pass
+                bundled.append(
+                    rocm_multiarch_utils.compile_multiarch_bundle_from_llvm_ir(
+                        llvm_ir_path,
+                        os.path.join(tmp_dir, f"{kernel}.hsaco"),
+                        ["gfx90a", "gfx942"],
+                        kernel_name=f"triton_{kernel}",
+                    )
+                )
+        return bundled, logs.output
+
+    def test_rocm_multiarch_warns_once_for_archs_left_out(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(["gfx942"], ("k1", "k2"))
+
+        self.assertEqual(bundled, [True, True])
+        (warning,) = [out for out in logs if out.startswith("WARNING:")]
+        self.assertIn("could not be compiled for gfx942", warning)
+        self.assertNotIn("gfx90a", warning)
+        self.assertIn("aot_inductor.multi_arch_kernel_targets", warning)
+        self.assertIn(
+            "DEBUG:torch._inductor.rocm_multiarch_utils:"
+            "Kernel triton_k1 was not compiled for gfx942",
+            logs,
+        )
+        clang_outputs = [out for out in logs if "-mcpu=gfx942" in out]
+        self.assertEqual(len(clang_outputs), 2)
+        for clang_output in clang_outputs:
+            self.assertTrue(clang_output.startswith("DEBUG:"))
+            self.assertEqual(clang_output.count("bad operand"), 1)
+
+    def test_rocm_multiarch_raises_clang_error_if_no_arch_compiles(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "Kernel triton_kernel could not be compiled for any target"
+        ) as cm:
+            self._bundle_for_gfx90a_and_gfx942(["gfx90a", "gfx942"])
+
+        error = str(cm.exception)
+        self.assertIn("-mcpu=gfx90a", error)
+        self.assertEqual(error.count("bad operand"), 1)
+        self.assertIn("fatal error: Broken module found", error)
+        self.assertIsInstance(cm.exception.__cause__, subprocess.CalledProcessError)
+        self.assertIn("-mcpu=gfx90a", cm.exception.__cause__.cmd)
+
+    def test_rocm_multiarch_no_warning_if_bundling_fails(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(
+            ["gfx942"], bundler_fails=True
+        )
+
+        self.assertEqual(bundled, [False])
+        self.assertFalse([out for out in logs if out.startswith("WARNING:")])
+        (bundler_output,) = [out for out in logs if "bundler failed" in out]
+        self.assertTrue(bundler_output.startswith("DEBUG:"))
+        self.assertIn("--output=", bundler_output)
 
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
@@ -507,6 +655,17 @@ class TestStandaloneInductor(TestCase):
             self.assertIn("-gencode arch=compute_80,code=sm_80", cmake_contents)
             self.assertIn("-gencode arch=compute_86,code=sm_86", cmake_contents)
             self.assertIn("-gencode arch=compute_90,code=sm_90", cmake_contents)
+
+    @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a"})
+    @mock.patch("torch.cuda.get_arch_list", return_value=["gfx_default"])
+    def test_rocm_target_archs_from_config(self, _get_arch_list):
+        from torch._inductor.rocm_multiarch_utils import get_rocm_target_archs
+
+        archs = ["gfx942", "gfx950"]
+        with config.patch({"aot_inductor.multi_arch_kernel_targets": archs}):
+            self.assertEqual(get_rocm_target_archs(), archs)
+        with mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}):
+            self.assertEqual(get_rocm_target_archs(), ["gfx_default"])
 
     def test_aoti_cuda_save_kernel_recompiles_for_target_arch(self):
         from torch._inductor.runtime.triton_heuristics import (
@@ -634,6 +793,124 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(bin_type, "cubin")
         self.assertEqual(asm, "current ptx")
         self.assertEqual(asm_type, "ptx")
+
+    def test_save_gpu_kernel_static_lds_zeroes_cached_shared_mem(self):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        shared = 135040
+
+        def hip_asm(static_lds):
+            amdgcn = f".amdhsa_group_segment_fixed_size {static_lds}\n"
+            return {"hsaco": b"hsaco", "amdgcn": amdgcn}
+
+        cuda_asm = {"cubin": b"cubin", "ptx": "ptx"}
+        for device_type, asm, version, is_fbtriton, expected in [
+            ("hip", hip_asm(shared), (3, 10), False, 0),
+            ("hip", hip_asm(shared), (3, 9), False, shared),
+            # fbTriton 3.9 backports static LDS.
+            ("hip", hip_asm(shared), (3, 9), True, 0),
+            # A gated build whose kernels still use dynamic LDS.
+            ("hip", hip_asm(0), (3, 9), True, shared),
+            # No listing and no readable code object: the version gate decides.
+            ("hip", {"hsaco": b"hsaco"}, (3, 10), False, 0),
+            ("hip", hip_asm(shared), (3, 8), True, shared),
+            ("cuda", cuda_asm, (3, 10), False, shared),
+            ("cuda", cuda_asm, (3, 9), True, shared),
+        ]:
+            with (
+                self.subTest(
+                    device_type=device_type,
+                    asm=asm,
+                    version=version,
+                    is_fbtriton=is_fbtriton,
+                ),
+                mock.patch(
+                    "torch._inductor.runtime.static_triton_launcher.get_triton_version",
+                    return_value=version,
+                ),
+                mock.patch(
+                    "torch._inductor.runtime.static_triton_launcher.has_fbtriton",
+                    return_value=is_fbtriton,
+                ),
+                mock.patch(
+                    "torch._inductor.codecache.CudaKernelParamCache.set"
+                ) as cache_set,
+            ):
+                autotuner = object.__new__(CachingAutotuner)
+                autotuner.inductor_meta = {"kernel_name": "triton_kernel"}
+                autotuner.triton_meta = {}
+                autotuner.device_props = types.SimpleNamespace(
+                    type=device_type, cc="gfx90a" if device_type == "hip" else 100
+                )
+                binary = types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(
+                        name="kernel", num_warps=1, shared=shared
+                    ),
+                    asm=dict(asm),
+                )
+                launcher = types.SimpleNamespace(
+                    bin=binary,
+                    config=types.SimpleNamespace(kwargs={}, num_warps=1, num_stages=1),
+                    def_args=[],
+                    call_args=[],
+                    global_scratch=None,
+                    profile_scratch=None,
+                )
+                autotuner.save_gpu_kernel("stream", launcher)
+                _, params, _, _, _, _ = cache_set.call_args.args
+                self.assertEqual(params["shared_mem"], expected)
+
+    def test_rocm_multiarch_sanitizes_alias_scope_domain(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        domain = '!1 = !{!"amdg.AsyncOps", i1 false, !"Domain of the async ops"}\n'
+        without_flag = '!1 = !{!"amdg.AsyncOps", !"Domain of the async ops"}\n'
+        # Not domains that can be rewritten: a scope, a loop property, a
+        # domain whose scopes are disjoint and a node whose first operand is
+        # a number.
+        rest = (
+            '!2 = !{!"amdg.AsyncCopies", !1, !"Scope of the async copies"}\n'
+            '!3 = !{!"llvm.loop.vectorize.enable", i1 false}\n'
+            '!4 = distinct !{!4, i1 true, !"Disjoint scopes"}\n'
+            '!5 = !{i32 1, i1 false, !"Not a domain"}\n'
+        )
+        for reads_flag, expected in [
+            (False, without_flag + rest),
+            (True, domain + rest),
+        ]:
+            with (
+                self.subTest(reads_flag=reads_flag),
+                tempfile.TemporaryDirectory() as tmp_dir,
+                mock.patch.object(
+                    rocm_multiarch_utils,
+                    "_rocm_clang_reads_disjoint_flag",
+                    return_value=reads_flag,
+                ),
+            ):
+                llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+                with open(llvm_ir_path, "w") as f:
+                    f.write(domain + rest)
+                sanitized = rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(
+                    llvm_ir_path
+                )
+                with open(sanitized) as f:
+                    self.assertEqual(f.read(), expected)
+
+        # IR as the pinned Triton emits it is left alone, without running clang.
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "_rocm_clang_reads_disjoint_flag"
+            ) as reads_flag,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w") as f:
+                f.write(without_flag + rest)
+            self.assertEqual(
+                rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(llvm_ir_path),
+                llvm_ir_path,
+            )
+            reads_flag.assert_not_called()
 
     @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
     def test_cpp_compiler_search_splits_compiler_command(self):

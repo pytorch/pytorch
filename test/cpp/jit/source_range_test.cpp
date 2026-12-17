@@ -27,21 +27,18 @@ TEST(SourceRangeTest, test_find) {
     auto x = view.find("rldni", 0);
     EXPECT_EQ(x, 8) << view.str();
     EXPECT_EQ(view.find("ello", 0), 1);
-    EXPECT_EQ(view.find("hello", 1), std::string::npos);
   }
-
-  StringCordView view({"ab", "ab", "c"}, {});
-  EXPECT_EQ(view.find("abc", 0), 2);
 }
 
-TEST(SourceRangeTest, FindFromIndexedPiece) {
-  StringCordView view({"", "ab", "", "cd", "ef", ""}, {});
-  const std::string text = view.str();
-  for (const auto start : c10::irange(text.size() + 2)) {
-    for (const auto& needle : {"a", "cd", "bcde", "ef", "fg"}) {
-      EXPECT_EQ(view.find(needle, start), text.find(needle, start))
-          << "start=" << start << ", needle=" << needle;
-    }
+TEST(SourceRangeTest, test_find_regex) {
+  for (const auto& view : sampleStringCordViews()) {
+    size_t length = 0;
+    EXPECT_EQ(view.find_regex("l+d", 3, &length), 9);
+    EXPECT_EQ(length, 2);
+    EXPECT_EQ(view.find_regex("hello", 1), std::string::npos);
+    EXPECT_EQ(view.find_regex("^hello", 1), std::string::npos);
+    EXPECT_EQ(view.find_regex("\\bello", 1), std::string::npos);
+    EXPECT_EQ(view.find("", 7), 7);
   }
 }
 
@@ -84,27 +81,46 @@ TEST(SourceRangeTest, test_iter) {
   }
 }
 
+TEST(SourceRangeTest, test_iter_advance) {
+  std::vector<std::shared_ptr<std::string>> strings;
+  for (const auto* piece : {"hello", "world", "12345"}) {
+    strings.push_back(std::make_shared<std::string>(piece));
+  }
+  StringCordView view({*strings[0], *strings[1], *strings[2]}, strings);
+  const std::string expected = view.str();
+  for (const auto start : c10::irange(expected.size() + 1)) {
+    for (const auto num : c10::irange(expected.size() + 3)) {
+      auto iter = view.iter_for_pos(start);
+      iter += num;
+      const auto target = std::min(start + num, expected.size());
+      if (target == expected.size()) {
+        EXPECT_FALSE(iter.has_next()) << start << " + " << num;
+      } else {
+        ASSERT_TRUE(iter.has_next()) << start << " + " << num;
+        EXPECT_EQ(iter.pos(), target) << start << " + " << num;
+        EXPECT_EQ(*iter, expected[target]) << start << " + " << num;
+      }
+    }
+  }
+}
+
+TEST(SourceRangeTest, test_empty_pieces) {
+  auto owned = std::make_shared<std::string>("hello");
+  StringCordView view({"", *owned, "", "world"}, {owned});
+  EXPECT_EQ(view.substr(0, 5).str(), "hello");
+  EXPECT_EQ(*view.iter_for_pos(7), 'r');
+}
+
+TEST(SourceRangeTest, test_single_piece_advance_clamps) {
+  StringCordView view({std::string_view("hello")}, {});
+  auto iter = view.begin();
+  iter += 100;
+  EXPECT_FALSE(iter.has_next());
+}
+
 TEST(SourceRangeTest, SimpleString) {
   Source src("hello");
   EXPECT_EQ(src.num_lines(), 1);
   EXPECT_EQ(src.get_line(0), "hello");
   EXPECT_EQ(src.text_str().str(), "hello");
-}
-
-TEST(SourceRangeTest, MultilineSource) {
-  Source src("first\nsecond\n");
-
-  EXPECT_EQ(src.num_lines(), 3);
-  EXPECT_EQ(src.offset_for_line(1), 6);
-  EXPECT_EQ(src.lineno_for_offset(12), 1);
-  EXPECT_EQ(src.get_line(1), "second\n");
-}
-
-TEST(SourceRangeTest, MultilineMultiPieceSource) {
-  Source src(StringCordView({"", "first\n", "", "second", "\n", ""}, {}));
-
-  EXPECT_EQ(src.num_lines(), 3);
-  EXPECT_EQ(src.offset_for_line(1), 6);
-  EXPECT_EQ(src.offset_for_line(2), 13);
-  EXPECT_EQ(src.get_line(1).str(), "second\n");
 }

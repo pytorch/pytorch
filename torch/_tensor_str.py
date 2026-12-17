@@ -129,10 +129,15 @@ def tensor_totype(t):
 
 class _Formatter:
     def __init__(self, tensor):
-        self.floating_dtype = tensor.dtype.is_floating_point
         self.int_mode = True
         self.sci_mode = False
         self.max_width = 1
+
+        if tensor.dtype == torch.float6_e2m3fn_x4:  # type: ignore[attr-defined]
+            # Like torch.float4_e2m1fn_x2, this packed dtype has no casts, so it
+            # prints the bytes of each element as 3 uint8 values.
+            tensor = tensor.unsqueeze(-1).view(torch.uint8)
+        self.floating_dtype = tensor.dtype.is_floating_point
 
         with torch.no_grad():
             tensor_view = tensor.reshape(-1)
@@ -295,10 +300,17 @@ def _vector_str(self, indent, summarize, formatter1, formatter2=None):
 def _tensor_str_with_formatter(self, indent, summarize, formatter1, formatter2=None):
     dim = self.dim()
 
-    if dim == 0:
+    if self.dtype == torch.float6_e2m3fn_x4:  # type: ignore[attr-defined]
+        # Each element prints as a vector of its 3 bytes, so summarization
+        # elides whole elements and never bytes within one.
+        if dim == 0:
+            return _vector_str(
+                self.unsqueeze(-1).view(torch.uint8), indent, False, formatter1
+            )
+        dim += 1
+    elif dim == 0:
         return _scalar_str(self, formatter1, formatter2)
-
-    if dim == 1:
+    elif dim == 1:
         return _vector_str(self, indent, summarize, formatter1, formatter2)
 
     if summarize and self.size(0) > 2 * PRINT_OPTS.edgeitems:
@@ -446,7 +458,11 @@ def _str_intern(inp, *, tensor_contents=None):
     # Tensor printing performs tensor operations like slice, indexing, etc to make it in a
     # representable format. These operations on ipu/xla/lazy/mtia tensor results in compilations. Hence,
     # to avoid compilations, copying the tensor to cpu before printing.
-    if self.device.type in ["xla", "lazy", "ipu", "mtia"]:
+    from torch._subclasses.fake_tensor import is_fake_tensor
+
+    if self.device.type in ["xla", "lazy", "ipu", "mtia"] and not (
+        self.is_meta or is_fake_tensor(self) or torch._is_functional_tensor(self)
+    ):
         self = self.to("cpu")
 
     # TODO: add an API to map real -> complex dtypes

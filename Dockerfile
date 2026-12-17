@@ -53,6 +53,22 @@ TORCH_PACKAGES="torch torchvision torchaudio"
 if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${CUDA_PATH}" = "cu132" ]; then
     TORCH_PACKAGES="torch torchvision"
 fi
+# On the test channel (release candidates), torchvision is not built for CUDA 13.5
+# and newer: install torch from its own index, then torchvision from the cu134 one
+# with a second `pip install` (torchvision only requires a minimum torch version,
+# which the installed torch satisfies). torchaudio is not installed. Applies to any
+# CUDA >= 13.5, so later releases need no change here.
+TORCHVISION_PACKAGES=""
+TORCHVISION_INDEX_ARGS=""
+CUDA_PATH_NUMBER="${CUDA_PATH#cu}"
+case "${CUDA_PATH_NUMBER}" in
+    ""|*[!0-9]*) CUDA_PATH_NUMBER=0 ;;
+esac
+if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${INSTALL_CHANNEL}" = "whl/test" ] && [ "${CUDA_PATH_NUMBER}" -ge 135 ]; then
+    TORCH_PACKAGES="torch"
+    TORCHVISION_PACKAGES="torchvision"
+    TORCHVISION_INDEX_ARGS="--index-url https://download.pytorch.org/${INSTALL_CHANNEL}/cu134/"
+fi
 EOF
 
 # Work out exactly which versions `pip install torch torchvision torchaudio`
@@ -147,7 +163,24 @@ for path, pins in locks.items():
     with open(path, "w") as f:
         f.write("".join(f"{pin}\n" for pin in sorted(pins, key=str.lower)))
 PY
-cat /torch.lock /deps-pinned.lock /deps-floating.lock
+: > /torchvision.lock
+if [ -n "${TORCHVISION_PACKAGES}" ]; then
+    echo "Resolving ${TORCHVISION_PACKAGES} from ${TORCHVISION_INDEX_ARGS}"
+    # shellcheck disable=SC2086
+    pip3 install --dry-run --ignore-installed --quiet --report /tmp/torchvision-report.json ${TORCHVISION_INDEX_ARGS} ${TORCHVISION_PACKAGES}
+    python3 - <<'PY'
+import json
+
+wanted = {"torchvision"}
+pins = [
+    f"{item['metadata']['name']}=={item['metadata']['version']}\n"
+    for item in json.load(open("/tmp/torchvision-report.json"))["install"]
+    if item["metadata"]["name"].lower() in wanted
+]
+open("/torchvision.lock", "w").write("".join(sorted(pins)))
+PY
+fi
+cat /torch.lock /deps-pinned.lock /deps-floating.lock /torchvision.lock
 EOF
 
 FROM ${BASE_IMAGE} as official
@@ -170,6 +203,27 @@ RUN if test -n "${CUDA_VERSION}" -a "${TARGETPLATFORM}" != "linux/arm64"; then \
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc && \
         rm -rf /var/lib/apt/lists/*; \
     fi
+
+# Install CUDA toolkit for devel images
+# Before the Python layers on purpose: a layer is rebuilt whenever one before it
+# changes, and the torch layers change every night.
+ARG BUILD_TYPE
+RUN if [ "${BUILD_TYPE}" = "dev" ] && [ -n "${CUDA_VERSION}" ]; then \
+    apt-get update && apt-get install -y --no-install-recommends \
+        wget gnupg2 ca-certificates && \
+    # Add NVIDIA repository
+    NVARCH=$(uname -m | sed 's/x86_64/x86_64/' | sed 's/aarch64/sbsa/') && \
+    wget -qO - https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${NVARCH}/3bf863cc.pub | apt-key add - && \
+    echo "deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${NVARCH} /" > /etc/apt/sources.list.d/cuda.list && \
+    # Install CUDA toolkit
+    CUDA_PKG_VERSION=$(echo ${CUDA_VERSION} | cut -d'.' -f1,2 | tr '.' '-') && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        cuda-toolkit-${CUDA_PKG_VERSION} && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    # Configure LD
+    echo "/usr/local/cuda/lib64" >> /etc/ld.so.conf.d/cuda.conf && \
+    ldconfig; \
+fi
 
 # The Python environment is installed here, directly into the image, in layers
 # ordered from the one that changes least to the one that changes every night.
@@ -204,6 +258,21 @@ RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torc
     --mount=type=bind,from=resolve-torch-deps,source=/torch.lock,target=/tmp/torch.lock \
     . /torch_pip_args.sh && \
     pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} -r /tmp/torch.lock
+# 5. torchvision from its own index when it is not on torch's (test channel,
+#    CUDA >= 13.5). Not --no-deps: pip keeps the torch installed above, which
+#    satisfies torchvision's requirement, and adds what torchvision needs besides
+#    (pillow). The check after it fails the build if pip replaced torch anyway.
+RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torch_pip_args.sh \
+    --mount=type=bind,from=resolve-torch-deps,source=/torch.lock,target=/tmp/torch.lock \
+    --mount=type=bind,from=resolve-torch-deps,source=/torchvision.lock,target=/tmp/torchvision.lock \
+    . /torch_pip_args.sh && \
+    if [ -s /tmp/torchvision.lock ]; then \
+        pip3 install --break-system-packages --no-cache-dir ${TORCHVISION_INDEX_ARGS} -r /tmp/torchvision.lock && \
+        expected=$(grep -i '^torch==' /tmp/torch.lock | cut -d= -f3) && \
+        installed=$(python3 -c 'import torch; print(torch.__version__)') && \
+        echo "torch ${installed} (expected ${expected})" && \
+        test "${installed}" = "${expected}"; \
+    fi
 RUN pip3 install --break-system-packages --no-cache-dir torchelastic
 RUN IS_CUDA=$(python3 -c 'import torch ; print(torch.cuda._is_compiled())'); \
     echo "Is torch compiled with cuda: ${IS_CUDA}"; \
@@ -223,28 +292,6 @@ ENV PYTORCH_VERSION ${PYTORCH_VERSION}
 WORKDIR /workspace
 
 FROM official as dev
-ARG CUDA_VERSION
-ARG BUILD_TYPE
-
-# Install CUDA toolkit for devel images
-# Only runs when building devel-image target (BUILD_TYPE != official)
-RUN if [ "${BUILD_TYPE}" = "dev" ] && [ -n "${CUDA_VERSION}" ]; then \
-    apt-get update && apt-get install -y --no-install-recommends \
-        wget gnupg2 ca-certificates && \
-    # Add NVIDIA repository
-    NVARCH=$(uname -m | sed 's/x86_64/x86_64/' | sed 's/aarch64/sbsa/') && \
-    wget -qO - https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${NVARCH}/3bf863cc.pub | apt-key add - && \
-    echo "deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${NVARCH} /" > /etc/apt/sources.list.d/cuda.list && \
-    # Install CUDA toolkit
-    CUDA_PKG_VERSION=$(echo ${CUDA_VERSION} | cut -d'.' -f1,2 | tr '.' '-') && \
-    apt-get update && apt-get install -y --no-install-recommends \
-        cuda-toolkit-${CUDA_PKG_VERSION} && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    # Configure LD
-    echo "/usr/local/cuda/lib64" >> /etc/ld.so.conf.d/cuda.conf && \
-    ldconfig; \
-fi
-
 # Set CUDA environment (always set, needed even if CUDA already in base)
 ENV PATH=/usr/local/cuda/bin:${PATH}
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}

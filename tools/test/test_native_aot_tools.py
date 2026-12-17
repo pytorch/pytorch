@@ -55,6 +55,9 @@ def _fake_cute_compile():
         seen["options"] = kwargs.get("options")
         return types.SimpleNamespace(export_to_c=lambda **kw: None)
 
+    def record_compression_arch(compiled: Any, arch: str | None) -> None:
+        seen["compression_arch"] = arch
+
     fake_cute = types.ModuleType("cutlass.cute")
     # cast: a ModuleType instance has no declared attributes, so plain assignment
     # fails type checking (idiom from test/test_utils.py).
@@ -66,6 +69,9 @@ def _fake_cute_compile():
             sys.modules, {"cutlass": fake_cutlass, "cutlass.cute": fake_cute}
         ),
         mock.patch.object(toolchains.CuteDslToolchain, "_warm_up_exporter"),
+        mock.patch.object(
+            toolchains, "compress_cute_embedded_cubin", record_compression_arch
+        ),
     ):
         yield seen
 
@@ -251,6 +257,7 @@ class TestExportJobs(unittest.TestCase):
                     b["options"] = opts
                 tc.export(b, "/tmp", arch="sm_90a")
                 self.assertTrue(seen["options"].endswith("--gpu-arch sm_90a"))
+                self.assertEqual(seen["compression_arch"], "sm_90a")
                 if opts:
                     self.assertTrue(seen["options"].startswith(opts))
             # No arch: the detect-from-device path must not inject --gpu-arch.
@@ -258,6 +265,44 @@ class TestExportJobs(unittest.TestCase):
                 {"prefix": "p", "fn": None, "fake_args": (), "tensor_args": []}, "/tmp"
             )
             self.assertNotIn("--gpu-arch", seen["options"] or "")
+            self.assertIsNone(seen["compression_arch"])
+
+        if importlib.util.find_spec("cutlass") is None:
+            return
+        import struct
+
+        from cutlass._mlir import ir
+        from tools.native_aot import cuda_image
+
+        cubin = b"\x7fELFfake"
+        data = struct.pack("<IHHQ", 0xBA55ED50, 1, 16, 16 + len(cubin))
+        data += struct.pack("<HHIQ", 2, 0, 16, len(cubin)) + cubin
+        escaped = "".join(f"\\{byte:02X}" for byte in data)
+        array = f"!llvm.array<{len(data)} x i8>"
+        for result in (cubin, b"x"):
+            with self.subTest(result=result), ir.Context():
+                module = ir.Module.parse(f"""module {{
+llvm.mlir.global private constant @image("{escaped}") : {array}
+llvm.func @use() -> !llvm.ptr {{
+%0 = llvm.mlir.addressof @image : !llvm.ptr
+%1 = llvm.getelementptr %0[0, 0] : (!llvm.ptr) -> !llvm.ptr, {array}
+    llvm.return %1 : !llvm.ptr
+}}
+}}""")
+                image, function = module.body.operations
+                gep = function.regions[0].blocks[0].operations[1]
+                compiled = types.SimpleNamespace(__cubin__=cubin, ir_module=module)
+                with mock.patch.object(
+                    cuda_image, "compress_cubin", return_value=result
+                ):
+                    cuda_image.compress_cute_embedded_cubin(compiled, "sm_100")
+                expected = data if result is cubin else result
+                value = ir.StringAttr(image.attributes["value"]).value_bytes
+                self.assertEqual(value, expected)
+                n = len(expected)
+                dtype = ir.TypeAttr.get(ir.Type.parse(f"!llvm.array<{n} x i8>"))
+                self.assertEqual(image.attributes["global_type"], dtype)
+                self.assertEqual(gep.attributes["elem_type"], dtype)
 
     def test_cutedsl_export_pins_the_host_isa(self):
         # Unpinned, the DSL follows the build machine's CPU, so an AVX512 builder's
@@ -271,8 +316,12 @@ class TestExportJobs(unittest.TestCase):
         with _fake_cute_compile() as seen:
             tc.export(dict(b), "/tmp", arch="sm_90a")
             self.assertIn(f"--host-target '{pin}'", seen["options"])
+            self.assertEqual(seen["options"].count("--host-target"), 1)
             tc.export(dict(b, options="--host-target 'llvm -mcpu=neoverse-n1'"), "/tmp")
-            self.assertEqual(seen["options"], "--host-target 'llvm -mcpu=neoverse-n1'")
+            self.assertEqual(
+                tc._declared_host_target(seen["options"]), "llvm -mcpu=neoverse-n1"
+            )
+            self.assertEqual(seen["options"].count("--host-target"), 1)
 
     def test_export_refuses_an_unpinned_machine(self) -> None:
         # Falling back to the DSL default would target the builder's CPU, which is the
@@ -1020,13 +1069,21 @@ def _fake_triton(**metadata):
     cast(Any, fake_triton).compile = fake_compile
     cast(Any, fake_triton).compiler = fake_compiler
     cast(Any, fake_triton).runtime = _Poisoned("triton.runtime")
-    with mock.patch.dict(
-        sys.modules,
-        {
-            "triton": fake_triton,
-            "triton.compiler": fake_compiler,
-            "triton.backends.compiler": fake_backends_compiler,
-        },
+
+    def fake_compress_cubin(data: bytes, arch: str) -> bytes:
+        seen["compression_arch"] = arch
+        return data[:4]
+
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {
+                "triton": fake_triton,
+                "triton.compiler": fake_compiler,
+                "triton.backends.compiler": fake_backends_compiler,
+            },
+        ),
+        mock.patch.object(toolchains, "compress_cubin", fake_compress_cubin),
     ):
         yield seen
 
@@ -1058,10 +1115,11 @@ class TestTritonExport(unittest.TestCase):
         ):
             self.assertEqual(seen["target"], ("cuda", 100, 32))
             self.assertEqual(seen["options"].get("arch"), "sm100")
+            self.assertEqual(seen["compression_arch"], "sm_100a")
             self.assertEqual(extra["symbol"], "_fake_kernel")
             self.assertEqual((extra["shared"], extra["block_x"]), (256, 8 * 32))
             with open(os.path.join(d, "fake_bmm_f32.cubin"), "rb") as f:
-                self.assertEqual(f.read(), b"\x7fELF-fake")
+                self.assertEqual(f.read(), b"\x7fELF")
 
     def test_hopper_target_overrides_blackwell_environment(self):
         with (
@@ -1070,6 +1128,7 @@ class TestTritonExport(unittest.TestCase):
         ):
             self.assertEqual(seen["target"], ("cuda", 90, 32))
             self.assertEqual(seen["options"].get("arch"), "sm90")
+            self.assertEqual(seen["compression_arch"], "sm_90a")
 
     def test_signatures_preserve_types_constants_and_alignment(self):
         # Dropped from the signature and not passed on, the hint would be inert and
@@ -1690,7 +1749,7 @@ class TestFunctionalIntrospection(unittest.TestCase):
 
     def test_functional_hook_rejects_aliases_and_mutation(self) -> None:
         from torchgen.gen import get_grouped_native_functions, parse_native_yaml
-        from torchgen.model import DispatchKey
+        from torchgen.model import DispatchKey, Location, NativeFunction
         from torchgen.native_aot import NativeAotManifest, validate_native_aot_manifests
 
         native = os.path.join(REPO, "aten", "src", "ATen", "native")
@@ -1698,16 +1757,112 @@ class TestFunctionalIntrospection(unittest.TestCase):
             os.path.join(native, "native_functions.yaml"),
             os.path.join(native, "tags.yaml"),
         )
-        grouped = get_grouped_native_functions(parsed.native_functions)
-        for op in ("view", "add.out", "missing_native_aot_op"):
+        grouped = list(get_grouped_native_functions(parsed.native_functions))
+        manual, _ = NativeFunction.from_yaml(
+            {
+                "func": "native_aot_manual(Tensor self) -> Tensor",
+                "manual_kernel_registration": True,
+            },
+            Location(__file__, 1),
+            valid_tags=set(),
+            ignore_keys=set(),
+        )
+        grouped.append(manual)
+        for op, error in (
+            ("view", "fresh Tensor returns"),
+            ("add.out", "fresh Tensor returns"),
+            ("missing_native_aot_op", "fresh Tensor returns"),
+            ("isfinite", "generated CUDA or CompositeExplicitAutograd"),
+            ("_add_relu.Tensor", "generated CUDA or CompositeExplicitAutograd"),
+            ("native_aot_manual", "manual kernel registration"),
+        ):
             with self.subTest(op=op):
                 manifest = NativeAotManifest(
                     op=op, dispatch_key=DispatchKey.CUDA, structured=False
                 )
-                with self.assertRaisesRegex(RuntimeError, "returning fresh tensors"):
+                with self.assertRaisesRegex(RuntimeError, error):
                     validate_native_aot_manifests(
-                        {(DispatchKey.CUDA, op): manifest}, grouped
+                        {(DispatchKey.CUDA, op): manifest},
+                        grouped,
+                        backend_indices=parsed.backend_indices,
                     )
+
+    def test_functional_hook_selects_required_tensor(self) -> None:
+        from torchgen.gen import get_grouped_native_functions, parse_native_yaml
+        from torchgen.model import DispatchKey
+        from torchgen.native_aot import (
+            first_tensor_arg,
+            NativeAotManifest,
+            validate_native_aot_manifests,
+        )
+
+        native = os.path.join(REPO, "aten", "src", "ATen", "native")
+        parsed = parse_native_yaml(
+            os.path.join(native, "native_functions.yaml"),
+            os.path.join(native, "tags.yaml"),
+        )
+        grouped = get_grouped_native_functions(parsed.native_functions)
+        functions = {str(f.func.name): f for f in parsed.native_functions}
+        for op, tensor in (
+            ("remainder.Scalar_Tensor", "other"),
+            ("convolution", "input"),
+            ("uniform_", "self"),
+        ):
+            with self.subTest(op=op):
+                manifest = NativeAotManifest(
+                    op=op, dispatch_key=DispatchKey.CUDA, structured=False
+                )
+                validate_native_aot_manifests(
+                    {(DispatchKey.CUDA, op): manifest},
+                    grouped,
+                    backend_indices=parsed.backend_indices,
+                )
+                self.assertEqual(first_tensor_arg(functions[op]), tensor)
+        manifest = NativeAotManifest(
+            op="empty.memory_format", dispatch_key=DispatchKey.CUDA, structured=False
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "require a non-optional Tensor argument"
+        ):
+            validate_native_aot_manifests(
+                {(DispatchKey.CUDA, manifest.op): manifest},
+                grouped,
+                backend_indices=parsed.backend_indices,
+            )
+
+
+@unittest.skipIf(importlib.util.find_spec("cutlass") is None, "CuTeDSL required")
+class TestCuteExportArgs(unittest.TestCase):
+    def test_postponed_and_missing_scalar_annotations(self) -> None:
+        import cutlass
+        import cutlass.cute as cute
+
+        helper = native_aot_decl.load_by_path(
+            "native_aot_export_args",
+            os.path.join(REPO, "torch", "_native", "cutedsl", "aot.py"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "kernel.py")
+            with open(path, "w") as f:
+                f.write("""from __future__ import annotations
+import cutlass
+import cutlass.cute as cute
+
+def kernel(x: cute.Tensor, n: cutlass.Int32, stream: object) -> None:
+    pass
+
+def missing(x: cute.Tensor, n, stream: object) -> None:
+    pass
+""")
+            module = native_aot_decl.load_by_path("native_aot_annotation_kernel", path)
+        tensor = cute.runtime.make_fake_tensor(
+            cutlass.Float32, (cute.sym_int32(),), stride=(1,), assumed_align=16
+        )
+        result = helper.export_args(module.kernel, tensor, prefix="annotations")
+        self.assertEqual(result["scalar_args"], [{"name": "n", "ctype": "int32_t"}])
+        self.assertIsInstance(result["fake_args"][1], cutlass.Int32)
+        with self.assertRaisesRegex(TypeError, "'n' requires a type annotation"):
+            helper.export_args(module.missing, tensor, prefix="missing")
 
 
 class TestAtomicWrites(unittest.TestCase):
@@ -2401,6 +2556,14 @@ class TestSourceClosureAndRuntimes(unittest.TestCase):
 
 
 class TestToolchainRegistry(unittest.TestCase):
+    def test_missing_parent_runtime_is_reported(self) -> None:
+        class MissingRuntime(toolchains.Toolchain):
+            REQUIRED_RUNTIMES = ("_native_aot_missing_test_package.bindings",)
+
+        self.assertEqual(
+            MissingRuntime.missing_runtimes(), list(MissingRuntime.REQUIRED_RUNTIMES)
+        )
+
     def test_cutedsl_registered(self):
         self.assertIn("cutedsl", toolchains.TOOLCHAINS)
 
@@ -2409,7 +2572,7 @@ class TestToolchainRegistry(unittest.TestCase):
         # collection, so the registration is what a triton declaration stands on.
         tc = toolchains.get_toolchain("triton")
         self.assertEqual((tc.kind, tc.artifact_exts), ("triton", (".cubin",)))
-        self.assertEqual(tc.REQUIRED_RUNTIMES, ("triton",))
+        self.assertEqual(tc.REQUIRED_RUNTIMES, ("triton", "cuda.bindings.nvfatbin"))
 
     def test_unknown_kind_raises(self):
         with self.assertRaisesRegex(RuntimeError, "unknown toolchain kind"):
@@ -3304,6 +3467,7 @@ class TestShouldRun(unittest.TestCase):
             # The DISTRIBUTIONS, which is what pip takes...
             self.assertIn("nvidia-cutlass-dsl", msg)
             self.assertIn("apache-tvm-ffi", msg)
+            self.assertIn("cuda-bindings>=13.2,<14", msg)
             # ...which kind is short of what...
             self.assertIn("cutedsl needs cutlass", msg)
             # ...whose build it is, since a ROCm one demands nothing...
@@ -5764,6 +5928,13 @@ class TestOrphanCheckIsCalled(unittest.TestCase):
 
 
 class TestModulePathOrder(unittest.TestCase):
+    def test_gzip_roundtrip_from_script_directory(self) -> None:
+        code = "import gzip; print(gzip.decompress(gzip.compress(b'payload')).decode())"
+        output = subprocess.check_output(
+            [sys.executable, "-c", code], cwd=os.path.dirname(_TOOLS_FILE)
+        )
+        self.assertEqual(output, b"payload\n")
+
     def test_the_repo_root_is_appended_never_prepended(self):
         # The repo root's torch/ SOURCE tree shadows the installed wheel if inserted.
         for mod in ("build_stage2.py", "export.py", "gen_aot_lib.py"):

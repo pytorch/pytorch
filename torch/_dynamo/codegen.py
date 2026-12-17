@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, TYPE_CHECKING, Union
 
 import torch.nn
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import is_opaque_constant_type
 from torch.utils._ordered_set import OrderedSet
 
@@ -46,7 +47,7 @@ from .variables.functions import (
     ContextlibContextManagerLocalGeneratorObjectVariable,
     LocalGeneratorObjectVariable,
 )
-from .variables.lazy import ComputedLazyConstantVariable
+from .variables.lazy import ComputedLazyConstantVariable, LazyConstantVariable
 from .variables.nn_module import NNModuleVariable
 from .variables.script_object import CustomClassObjectVariable
 from .variables.tensor import (
@@ -61,6 +62,7 @@ from .variables.torch_function import TensorWithTFOverrideVariable
 if TYPE_CHECKING:
     from torch._dynamo.variables.builder import GraphArg
 
+    from .side_effects import SideEffects
     from .symbolic_convert import InstructionTranslatorBase
 
 
@@ -83,6 +85,23 @@ def _pregraph_marker_exit_template(cm, utils_module):
         utils_module.record_pregraph_bytecode_exit(cm)
 
 
+def _contains_unrealized_lazy_constant(
+    value: VariableTracker, side_effects: "SideEffects"
+) -> bool:
+    found = False
+
+    def check(vt: VariableTracker) -> None:
+        nonlocal found
+        if (
+            isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
+            and not vt.is_realized()
+        ):
+            found = True
+
+    VariableTracker.visit(check, value, side_effects=side_effects)
+    return found
+
+
 @dataclasses.dataclass
 class GraphOutputEntry:
     index: int
@@ -101,6 +120,9 @@ class PyCodegen:
         graph_output_var: str | None = None,
         tempvars: dict[VariableTracker | Source, Any] | None = None,
         overridden_sources: dict[Source, Source] | None = None,
+        *,
+        reconstruction_graph_outputs: bool = False,
+        eager_resume_args: VariableTracker | None = None,
     ) -> None:
         self.root = root
         self.top_of_stack: VariableTracker | Source | None = None
@@ -114,6 +136,8 @@ class PyCodegen:
         self.tempvars: dict[VariableTracker | Source, Any] = tempvars or {}
         self.tx = tx
         self.graph_output_var = graph_output_var
+        self.reconstruction_graph_outputs = reconstruction_graph_outputs
+        self.eager_resume_args = eager_resume_args
         self.code_options = self.tx.output.code_options
         self.cell_and_freevars = self.tx.cell_and_freevars
         self.new_var = self.tx.output.new_var
@@ -133,12 +157,16 @@ class PyCodegen:
         self.pycodes.append(pycode.format(*[a.reconstruct_pycode(self) for a in args]))
 
     def restore_stack(
-        self, stack_values: list[Any], *, value_from_source: bool = True
+        self,
+        stack_values: list[Any],
+        *,
+        value_from_source: bool = True,
     ) -> None:
         prev = self.value_from_source
         self.value_from_source &= value_from_source
         try:
-            self.foreach(stack_values)
+            for value in stack_values:
+                self(value)
             # `restore_stack` is called once per codegen pass (e.g. pass1 for
             # use tracking, pass2 for actual emission). Reset the stack counter
             # so each pass produces the same `__stackN` names.
@@ -147,6 +175,60 @@ class PyCodegen:
                 self.add_pycode(f"{self.tx.new_pycode_varname('stack')} = {{}}", v)
         finally:
             self.value_from_source = prev
+
+    def can_reconstruct(
+        self,
+        value: VariableTracker | Source,
+        *,
+        allow_cache: bool = True,
+        visiting: set[int] | None = None,
+    ) -> ReconstructionStatus:
+        """Conservatively classify reconstruction without realizing or emitting code."""
+        if visiting is None:
+            visiting = set()
+        value_id = id(value)
+        if value_id in visiting:
+            return ReconstructionStatus.UNKNOWN
+        visiting.add(value_id)
+        try:
+            if allow_cache and self.top_of_stack is value:
+                return ReconstructionStatus.PROVEN
+            if isinstance(value, Source):
+                if self.overridden_sources:
+                    value = self.overridden_sources.get(value, value)
+                if allow_cache and self.tempvars.get(value) is not None:
+                    return ReconstructionStatus.PROVEN
+                return value.can_reconstruct(self, visiting=visiting)
+
+            if allow_cache and self.tempvars.get(value) is not None:
+                return ReconstructionStatus.PROVEN
+            if type.__instancecheck__(LocalGeneratorObjectVariable, value.unwrap()):
+                return ReconstructionStatus.UNKNOWN
+
+            if (
+                allow_cache
+                and value.source is not None
+                and (
+                    self.value_from_source
+                    or isinstance(value.mutation_type, ValueMutationExisting)
+                )
+            ):
+                return self.can_reconstruct(value.source, visiting=visiting)
+            return value.can_reconstruct(self, visiting=visiting)
+        finally:
+            visiting.remove(value_id)
+
+    def can_reconstruct_values(
+        self, values: Iterable[VariableTracker], *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        result = ReconstructionStatus.PROVEN
+        for value in values:
+            status = self.can_reconstruct(value, visiting=visiting)
+            if status is ReconstructionStatus.IMPOSSIBLE:
+                return ReconstructionStatus.IMPOSSIBLE
+            if status is ReconstructionStatus.UNKNOWN:
+                result = ReconstructionStatus.UNKNOWN
+        return result
 
     def graph_output_vars(self) -> list[VariableTracker]:
         return [x.variable for x in self.graph_outputs.values()]
@@ -321,18 +403,37 @@ class PyCodegen:
             if (
                 isinstance(value.mutation_type, ValueMutationExisting)
                 or self.value_from_source
+                # Unrealized lazy constants have no graph value for export to capture
+                or (isinstance(value, LazyConstantVariable) and not value.is_realized())
             ):
                 return self(value.source)
 
-        if isinstance(value, ComputedLazyConstantVariable) and not value.is_realized():
-            # Recompute from the operands at runtime instead of burning in the value
+        if isinstance(value, ComputedLazyConstantVariable) and (
+            not value.is_realized()
+            or (
+                self.graph_output_var is None
+                and isinstance(value.realize(), SymNodeVariable)
+            )
+        ):
+            # The common case is an unrealized ComputedLazyConstant which we want to recompute from its operands.
+            # However there's a special case where a cycle can form and a (realized) ComputedLazyConstant becomes both a
+            # graph output and an indirect graph input.  There's probably a more general fix, but for now we handle it
+            # by detecting when no graph outputs are available and the value is symbolic (which is needed for the cycle
+            # to form)
             self.uses[value] += 1
             self.call_reconstruct(value)
             if allow_cache and value in self.tempvars:
                 self._output.append(create_dup_top())
                 self.add_cache(value)
-        elif value.is_python_constant() and is_safe_constant(
-            value.as_python_constant()
+        elif (
+            # is_python_constant() would realize (and value-guard) lazy constants
+            # that can be reloaded or recomputed instead
+            value is not self.eager_resume_args
+            and not _contains_unrealized_lazy_constant(
+                value, self.tx.output.side_effects
+            )
+            and value.is_python_constant()
+            and is_safe_constant(value.as_python_constant())
         ):
             output.append(self.create_load_const(value.as_python_constant()))
         elif isinstance(value, TensorWithTFOverrideVariable):
@@ -687,9 +788,9 @@ class PyCodegen:
         name = re.sub(r"^.*[.]", "", mod.__name__)
         if global_scope.get(name, None) is mod:
             return self.create_load_global(name, add=True)
-        prefix = f"___module_{name}"
-        global_name = self.tx.output.install_global_by_id(prefix, mod)
-        return self.create_load_global(global_name, add=True)
+        # An import alias, which a saved package binds again when it is loaded.
+        alias = self.tx.import_source(mod.__name__, mod).global_name
+        return self.create_load_global(alias, add=True)
 
     def mark_source_temp(self, source: Source) -> None:
         """

@@ -54,6 +54,14 @@ def has_triton_package() -> bool:
 
 
 @functools.cache
+def has_fbtriton() -> bool:
+    return (
+        has_triton_package()
+        and importlib.util.find_spec("triton.runtime.fbcode_gating") is not None
+    )
+
+
+@functools.cache
 def get_triton_constexpr_function_type() -> type | None:
     """Check if Triton is installed and has constexpr_function, introduced in v3.5."""
     if not has_triton_package():
@@ -236,12 +244,13 @@ def has_triton_cuda_tma_device() -> bool:
 
 @functools.cache
 def has_datacenter_blackwell_tma_device() -> bool:
+    """Same SM 10.x and 11.x range as Inductor's is_datacenter_blackwell_arch()."""
     import torch
 
     if (
         torch.cuda.is_available()
         and torch.cuda.get_device_capability() >= (10, 0)
-        and torch.cuda.get_device_capability() < (11, 0)
+        and torch.cuda.get_device_capability() < (12, 0)
         and not torch.version.hip
     ):
         return has_triton_tma_device() and has_triton_tensor_descriptor_host_tma()
