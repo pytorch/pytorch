@@ -845,7 +845,7 @@ class TestOrderedColRoute(TestCase):
             ("vec_linear", "tree vector folds"),
             ("batches", "single planner batch"),
             ("wpr", "one-warp split plan"),
-            ("worker_warps", "worker_warps must be one of"),
+            ("workers", "workers must be one of"),
             ("tile_columns", "tile_columns must be one of"),
             ("nouts", "a split plan writes 1 partials, got nouts=2"),
         ],
@@ -866,7 +866,7 @@ class TestOrderedColRoute(TestCase):
             "wpr": {"shape": "split", "wpr": 1},
             "nouts": {"shape": "split", "wpr": 2},
         }
-        mapping = {"worker_warps": 3, "tile_columns": 7}
+        mapping = {"workers": 3, "tile_columns": 7}
         bad = plan._replace(**invalid.get(field, {}))
         kwargs = {field: mapping[field]} if field in mapping else {}
         nouts = 2 if field == "nouts" else 1
@@ -1453,9 +1453,7 @@ class TestOrderedColDevice(TestCase):
         output = torch.int64 if op == "argmax" else torch.float32
         outputs = [output] * (2 if op == "var_mean" else 1)
         nouts = len(outputs)
-        cfg = ct.OrderedColConfig(
-            0, worker_warps=warps, tile_columns=width, full_tiles=full
-        )
+        cfg = ct.OrderedColConfig(0, workers=warps, tile_columns=width, full_tiles=full)
         key = f"mapping_{op}_{rows}x{cols}_w{warps}_t{width}"
         with (
             native._unconditional_masked(),
@@ -1493,10 +1491,10 @@ class TestOrderedColDevice(TestCase):
         rows, cols = 32768, 64
         x = torch.randn(rows, cols, device=device)
         f32, i64 = [torch.float32], [torch.int64]
-        local = ct.OrderedColConfig(4, worker_warps=8, tile_columns=16, full_tiles=True)
-        other = ct.OrderedColConfig(4, worker_warps=4, tile_columns=8)
+        local = ct.OrderedColConfig(4, workers=8, tile_columns=16, full_tiles=True)
+        other = ct.OrderedColConfig(4, workers=4, tile_columns=8)
         # A two-field trait whose entry applies only to the outputs it was measured with.
-        arg = ct.OrderedColConfig(4, worker_warps=8, tile_columns=8, out_dtypes=(_I64,))
+        arg = ct.OrderedColConfig(4, workers=8, tile_columns=8, out_dtypes=(_I64,))
         cc = torch.cuda.get_device_capability(device)
         table = {cc: {T.SumOps: local, T.ArgMaxOps: arg}, (1, 0): {T.SumOps: other}}
         shapes, strides = [(rows, cols)], [(cols, 1)]
@@ -1557,7 +1555,7 @@ class TestOrderedColDevice(TestCase):
                     rows=rows,
                 )
                 self.assertEqual(fallback.tile_columns, ct.WARP)
-                workers = min(ct._ORDERED_WORKER_WARPS, plan.wpr)
+                workers = min(ct._ORDERED_WORKERS, plan.wpr)
                 ops = [_ordered_fields(k) for k in ct._CACHE if k[1] == "select_mean"]
                 launched = {tuple(map(f.get, names)) for f in ops}
                 self.assertEqual(launched, {(workers, ct.WARP, True)})

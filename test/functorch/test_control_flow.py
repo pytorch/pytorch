@@ -52,6 +52,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    TEST_CUDA,
     TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -7052,7 +7053,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -7110,7 +7110,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -8437,10 +8436,9 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
             self.assertEqual(x, torch.ones_like(x))
             self.assertEqual(iteration, torch.zeros_like(iteration))
 
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
-        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
-    )
+    # The kwargs check runs before any graph capture, so this does not need
+    # conditional-node support.
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
     def test_while_loop_cudagraph_kwargs_error(self):
         def cond_fn(iteration):
             return iteration < 1
@@ -13025,6 +13023,26 @@ class TestControlFlowTracedDevice(TestCase):
             data = org_data.clone()
             output = torch.compile(fn)(predicate_true, data)
             self.assertEqual(output, org_data + 1)
+
+    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
+    def test_cond_out_kwarg_input_mutation(self, device):
+        def true_fn(x, out):
+            torch.mul(x, 2.0, out=out)
+            return x + 1
+
+        def false_fn(x, out):
+            return x - 1
+
+        def fn(pred, x, out):
+            return torch.cond(pred, true_fn, false_fn, (x, out))
+
+        x = torch.randn(8, device=device)
+        pred = torch.tensor(True, device=device)
+        with torch.no_grad():
+            out = torch.zeros(8, device=device)
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(pred, x, out)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(out, x * 2)
 
 
 class TestAutoFunctionalizeControlFlow(TestCase):
