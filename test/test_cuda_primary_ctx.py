@@ -245,6 +245,7 @@ if torch._C._cuda_hasPrimaryContext(0):
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM, "deferred device switching is CUDA-only")
     @skipIfTorchDynamo("tests TorchScript device restoration")
     def test_jit_synchronize(self):
         torch.empty(1, device="cuda:1")
@@ -267,6 +268,7 @@ if torch._C._cuda_hasPrimaryContext(0):
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM, "deferred device switching is CUDA-only")
     @skipIfTorchDynamo("tests Dynamo device cleanup directly")
     def test_compile_device_cleanup(self):
         @torch.compile(backend="eager", fullgraph=True)
