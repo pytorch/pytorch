@@ -1486,20 +1486,6 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         # nn_module_stack_source appropriately to resemble mod.linear.
         self.nn_module_stack_source = self.source
 
-    def get_source_by_walking_mro(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> DictGetItemSource:
-        hint = None
-        if name == "forward" and self.source is not None:
-            hint = (
-                f"Dynamo resolved {strip_local_scope(self.source.name)!r}.forward "
-                "from the module's class because this instance had no forward "
-                "attribute. It guarded that lookup choice so an instance-level "
-                "replacement cannot reuse the trace. Even reading forward "
-                "without calling it can install this guard."
-            )
-        return super().get_source_by_walking_mro(tx, name, recompile_hint=hint)
-
     def _wrap_source(self, attr_source: Source) -> Source:
         # the vt is already wrapped with UnspecializedNNModuleSource
         return attr_source
