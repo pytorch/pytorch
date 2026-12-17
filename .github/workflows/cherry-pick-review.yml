@@ -1,0 +1,217 @@
+# Owner(s): ["module: ci"]
+name: Cherry-pick request review
+
+# Advisory review of cherry-pick requests posted on a release tracker issue
+# (labelled `release tracker`, e.g. pytorch/pytorch#207155) against the
+# tracker's cherry-pick criteria. Release-branch-only requests are skipped.
+#
+#   gate     runs scripts/cherry_pick_review/gate.py from the default branch:
+#            parses the request, reads the PRs and issues it names through the
+#            API, and checks what needs no judgment (trunk PR landed and not
+#            reverted, release PR base, clean cherry-pick, CI). Executes no
+#            pull-request content.
+#   review   the model reads the gate's files OFFLINE (no Bash, no network
+#            besides Bedrock, no GitHub token) and returns a verdict that must
+#            match the JSON schema below.
+#   publish  validates and neutralizes that verdict and posts it as a reply on
+#            the tracker issue, updating that reply when the request is edited.
+#            It posts only when the repository variable
+#            CHERRY_PICK_REVIEW_POST is "true" (or a manual run asks to);
+#            otherwise the reply goes to the job summary only.
+#
+# The bot recommends; it never touches the release PR and never approves or
+# merges anything. The release managers decide. Its replies do not retrigger
+# this workflow: comments made with GITHUB_TOKEN start no workflow runs, and
+# they do not contain the request template.
+# Phase 2 is selected by adding the `cherry-pick phase 2` label to the tracker.
+#
+# DO NOT make this a required check: text in a request or PR could steer the
+# model, so its verdict must not gate anything.
+
+on:
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      tracker_issue:
+        description: "Release tracker issue number"
+        required: true
+        type: string
+      comment_id:
+        description: "ID of the request comment on the tracker"
+        required: true
+        type: string
+      post:
+        description: "Post the review on the tracker issue (otherwise job summary only)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  gate:
+    # Every issue comment in the repository triggers this workflow; this
+    # condition skips all but requests on a release tracker without a runner.
+    if: >-
+      github.repository == 'pytorch/pytorch' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (!github.event.issue.pull_request &&
+        contains(github.event.issue.labels.*.name, 'release tracker') &&
+        contains(github.event.comment.body, 'Link to release branch PR')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: cherry-pick-review-${{ github.event.comment.id || inputs.comment_id }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
+    steps:
+      - name: Checkout the default branch (trusted scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/cherry_pick_review
+            scripts/pr_review
+      - name: Collect the facts
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number || inputs.tracker_issue }}
+          COMMENT_ID: ${{ github.event.comment.id || inputs.comment_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ && "$COMMENT_ID" =~ ^[0-9]+$ ]] || { echo "::error::bad issue or comment id"; exit 1; }
+          python3 -m scripts.cherry_pick_review.gate --issue "$ISSUE" --comment-id "$COMMENT_ID" --out cp-review
+      - name: Upload the facts
+        if: steps.gate.outputs.skip == 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cp-review-input
+          path: cp-review/
+          retention-days: 14
+
+  review:
+    needs: gate
+    if: needs.gate.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: cherry-pick-review-model-${{ github.event.comment.id || inputs.comment_id }}
+      cancel-in-progress: true
+    # The Bedrock role for jobs that read untrusted content; assumable only from
+    # this environment, which deploys from main.
+    environment: claude-untrusted
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      # Untrusted model output; publish validates it before using any of it.
+      verdict: ${{ steps.claude.outputs.structured_output }}
+    steps:
+      - name: Checkout the default branch (prompt)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+          sparse-checkout: scripts/cherry_pick_review
+      - name: Download the facts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cp-review-input
+          path: /tmp/cp-review
+      # After the trusted checkout and the artifact download, which need
+      # storage endpoints that vary, and before anything reads the untrusted
+      # files: from here on egress is limited to Bedrock and Claude Code setup.
+      - name: Harden runner
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2
+        with:
+          egress-policy: block
+          disable-sudo: true
+          allowed-endpoints: >
+            sts.us-east-1.amazonaws.com:443
+            bedrock-runtime.us-east-1.amazonaws.com:443
+            api.anthropic.com:443
+            claude.ai:443
+            downloads.claude.ai:443
+            release-assets.githubusercontent.com:443
+            github.com:443
+            api.github.com:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            registry.npmjs.org:443
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/gha_workflow_claude_untrusted
+          aws-region: us-east-1
+          role-duration-seconds: 3600
+      - name: Review the request
+        id: claude
+        timeout-minutes: 20
+        env:
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
+          NODE_VERSION: "24"
+        uses: anthropics/claude-code-action/base-action@9ca9355b36297178e28d37c799d1c9c8a28e6507 # Claude Code 2.1.280
+        with:
+          use_bedrock: "true"
+          prompt_file: trusted/scripts/cherry_pick_review/prompt.md
+          claude_args: |
+            --model global.anthropic.claude-opus-5-5
+            --effort high
+            --allowedTools "Read(//tmp/cp-review/**),Grep(//tmp/cp-review/**),Glob(//tmp/cp-review/**)"
+            --disallowedTools "Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**),ScheduleWakeup"
+            --setting-sources user
+            --strict-mcp-config
+            --max-turns 30
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
+
+  publish:
+    needs: [gate, review]
+    if: always() && needs.gate.outputs.skip == 'false' && needs.review.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout the default branch (trusted scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/cherry_pick_review
+            scripts/pr_review
+      - name: Download the facts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cp-review-input
+          path: cp-review
+      - name: Validate and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERDICT: ${{ needs.review.outputs.verdict }}
+          POST: ${{ (github.event_name == 'workflow_dispatch' && inputs.post) || (github.event_name == 'issue_comment' && vars.CHERRY_PICK_REVIEW_POST == 'true') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          printf '%s' "$VERDICT" > out/verdict.json
+          ARGS=()
+          [ "$POST" = "true" ] && ARGS+=(--post)
+          python3 -m scripts.cherry_pick_review.publish \
+            --facts cp-review/facts.json \
+            --structured-output out/verdict.json \
+            --run-url "$RUN_URL" "${ARGS[@]}"

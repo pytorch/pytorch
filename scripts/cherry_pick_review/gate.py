@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Collect the facts for the automated review of one cherry-pick request.
+
+A cherry-pick request is a comment on a release tracker issue (labelled
+`release tracker`) in the template the tracker asks for:
+
+    Link to landed trunk PR (if applicable):
+    * https://github.com/pytorch/pytorch/pull/<trunk>
+
+    Link to release branch PR:
+    * https://github.com/pytorch/pytorch/pull/<release>
+
+    Criteria Category:
+    * <category and justification>
+
+This script runs from the default branch and executes no pull-request content.
+It reads the comment, the tracker, the PRs and the issues they link through the
+REST API, checks what can be checked without judgment (is the trunk PR landed
+and not reverted, does the release PR target the tracker's branch, is it a
+clean cherry-pick of the trunk PR, what does its CI say) and writes everything
+under --out for the model and the publisher:
+
+    facts.json          the checks and metadata (trusted, computed here)
+    trunk_pr_<n>.md     title and body of each trunk PR (untrusted text)
+    release_pr_<n>.md   title and body of each release PR (untrusted text)
+    issue_<n>.md        title, labels and body of each linked issue (untrusted)
+    request.md          the request comment (untrusted text)
+    trunk.diff          the trunk PRs' diffs (untrusted)
+    release.diff        the release PRs' diffs (untrusted)
+
+Requests for release-branch-only changes are not reviewed: the gate records
+`skip` and the workflow stops.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+
+API = "https://api.github.com"
+TRACKER_LABEL = "release tracker"
+# Applied to the tracker by a release manager when Phase 2 starts. A label rather
+# than a date parsed from the tracker body: the body writes dates day-first and
+# its wording changes between releases.
+PHASE2_LABEL = "cherry-pick phase 2"
+MERGED_LABEL = "Merged"
+REVERTED_LABEL = "Reverted"
+MERGE_BOT = "pytorchmergebot"
+
+MAX_BODY = 20_000
+MAX_ISSUE_BODY = 6_000
+MAX_DIFF = 400_000
+MAX_ISSUES = 8
+MAX_PRS = 5
+
+_TRACKER_TITLE = re.compile(r"\[v\.?(\d+)\.(\d+)\.(\d+)\]")
+_TRUNK_SECTION = re.compile(
+    r"Link to landed trunk PR[^\n]*?:(.*?)(?=Link to release branch PR)", re.S | re.I
+)
+_RELEASE_SECTION = re.compile(
+    r"Link to release branch PR[^\n]*?:(.*?)(?=Criteria Category)", re.S | re.I
+)
+_CATEGORY_SECTION = re.compile(r"Criteria Category[^\n]*?:(.*)", re.S | re.I)
+_PR_REF = re.compile(
+    r"(?:https?://github\.com/pytorch/pytorch/pull/|(?<![\w/#])#)(\d+)", re.I
+)
+_ISSUE_URL = re.compile(r"https?://github\.com/pytorch/pytorch/issues/(\d+)", re.I)
+_CLOSING_REF = re.compile(
+    r"\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b[:\s]+"
+    r"(?:https?://github\.com/pytorch/pytorch/issues/|#)(\d+)",
+    re.I,
+)
+_RELEASE_ONLY = re.compile(r"release[\s_-]*(?:branch[\s_-]*)?(?:only|specific)", re.I)
+_CHERRY_PICK_TRAILER = re.compile(r"\(cherry picked from commit ([0-9a-f]{7,40})\)")
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (unit tested)
+# ---------------------------------------------------------------------------
+
+
+def parse_request(body: str) -> dict[str, Any] | None:
+    """Split a request comment into its three template fields.
+
+    Returns None when the comment is not a request (no release-branch field).
+    """
+    release = _RELEASE_SECTION.search(body)
+    if not release:
+        return None
+    trunk = _TRUNK_SECTION.search(body)
+    category = _CATEGORY_SECTION.search(body)
+    trunk_text = trunk.group(1) if trunk else ""
+    category_text = category.group(1).strip() if category else ""
+    return {
+        "trunk_prs": _unique(int(n) for n in _PR_REF.findall(trunk_text))[:MAX_PRS],
+        "release_prs": _unique(int(n) for n in _PR_REF.findall(release.group(1)))[
+            :MAX_PRS
+        ],
+        "category": category_text,
+        "issue_refs": _unique(int(n) for n in _ISSUE_URL.findall(body)),
+    }
+
+
+def is_release_only(request: dict[str, Any]) -> bool:
+    """A release-branch-only change: no trunk PR, or a release-only category."""
+    first_line = request["category"].lstrip("*- \t\n").split("\n", 1)[0]
+    if _RELEASE_ONLY.search(first_line):
+        return True
+    return not request["trunk_prs"]
+
+
+def linked_issues(text: str) -> list[int]:
+    """Issues a PR body closes (`Fixes #123`) or links by URL."""
+    return _unique(
+        [int(n) for n in _CLOSING_REF.findall(text)]
+        + [int(n) for n in _ISSUE_URL.findall(text)]
+    )
+
+
+def parse_diff(diff_text: str) -> dict[str, Counter]:
+    """Map each file in a unified diff to the multiset of its changed lines."""
+    files: dict[str, Counter] = {}
+    current: Counter | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            path = line.rsplit(" b/", 1)[-1]
+            current = files.setdefault(path, Counter())
+        elif current is None or line.startswith(("+++", "---")):
+            continue
+        elif line.startswith(("+", "-")):
+            current[line] += 1
+    return files
+
+
+def compare_diffs(trunk_diff: str, release_diff: str) -> dict[str, Any]:
+    """Whether the release PRs change exactly what the trunk PRs changed.
+
+    Compares the added and removed lines file by file, ignoring hunk positions,
+    which differ between main and the release branch.
+    """
+    trunk = parse_diff(trunk_diff)
+    release = parse_diff(release_diff)
+    only_release = sorted(set(release) - set(trunk))
+    only_trunk = sorted(set(trunk) - set(release))
+    differing = sorted(p for p in set(trunk) & set(release) if trunk[p] != release[p])
+    if not trunk_diff.strip():
+        status = "no_trunk_diff"
+    elif not (only_release or only_trunk or differing):
+        status = "identical"
+    else:
+        status = "differs"
+    return {
+        "status": status,
+        "files_only_in_release": only_release[:50],
+        "files_only_in_trunk": only_trunk[:50],
+        "files_differing": differing[:50],
+    }
+
+
+def revert_state(labels: list[str], comments: list[dict[str, Any]]) -> str:
+    """`never`, `reverted`, or `relanded` (reverted, then merged again).
+
+    The `Reverted` label stays on a PR that was relanded, so the label alone
+    cannot tell the two apart. The merge bot's comments can: a revert ends with
+    "has been successfully reverted" and a reland starts with "Merge started".
+    """
+    if REVERTED_LABEL not in labels:
+        return "never"
+    last_revert = last_merge = ""
+    for comment in comments:
+        if comment.get("user", {}).get("login") != MERGE_BOT:
+            continue
+        body = comment.get("body") or ""
+        if "has been successfully reverted" in body:
+            last_revert = max(last_revert, comment["created_at"])
+        elif "Merge started" in body:
+            last_merge = max(last_merge, comment["created_at"])
+    return "relanded" if last_merge > last_revert else "reverted"
+
+
+def tracker_release(title: str) -> dict[str, str] | None:
+    match = _TRACKER_TITLE.search(title)
+    if not match:
+        return None
+    major, minor, patch = (int(g) for g in match.groups())
+    return {
+        "version": f"{major}.{minor}.{patch}",
+        "release_branch": f"release/{major}.{minor}",
+        "previous_minor": f"{major}.{minor - 1}" if minor > 0 else "",
+    }
+
+
+def ci_summary(check_runs: list[dict[str, Any]], total: int) -> dict[str, int]:
+    counts = {"total": total, "success": 0, "failure": 0, "pending": 0, "other": 0}
+    for run in check_runs:
+        if run.get("status") != "completed":
+            counts["pending"] += 1
+        elif run.get("conclusion") in ("success", "neutral", "skipped"):
+            counts["success"] += 1
+        elif run.get("conclusion") in ("failure", "timed_out", "startup_failure"):
+            counts["failure"] += 1
+        else:
+            counts["other"] += 1
+    return counts
+
+
+def _unique(values) -> list[int]:
+    seen: list[int] = []
+    for value in values:
+        if value not in seen:
+            seen.append(value)
+    return seen
+
+
+# ---------------------------------------------------------------------------
+# GitHub access
+# ---------------------------------------------------------------------------
+
+
+class GitHub:
+    def __init__(self, repo: str, token: str) -> None:
+        self.repo = repo
+        self.token = token
+
+    def _request(self, path: str, accept: str = "application/vnd.github+json"):
+        url = path if path.startswith("https://") else f"{API}/repos/{self.repo}{path}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": accept,
+                "Authorization": f"Bearer {self.token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+
+    def json(self, path: str) -> Any:
+        return json.loads(self._request(path))
+
+    def comments(self, number: int, max_pages: int = 5) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.json(f"/issues/{number}/comments?per_page=100&page={page}")
+            result += batch
+            if len(batch) < 100:
+                break
+        return result
+
+    def check_runs(self, sha: str, max_pages: int = 10) -> dict[str, Any]:
+        runs: list[dict[str, Any]] = []
+        total = 0
+        for page in range(1, max_pages + 1):
+            batch = self.json(f"/commits/{sha}/check-runs?per_page=100&page={page}")
+            total = batch.get("total_count", 0)
+            runs += batch.get("check_runs", [])
+            if len(runs) >= total or not batch.get("check_runs"):
+                break
+        return {"check_runs": runs, "total_count": total}
+
+    def diff(self, number: int) -> str:
+        raw = self._request(f"/pulls/{number}", accept="application/vnd.github.v3.diff")
+        return raw[:MAX_DIFF].decode("utf-8", "replace")
+
+    def is_on_main(self, sha: str) -> bool:
+        try:
+            status = self.json(f"/compare/main...{sha}").get("status")
+        except urllib.error.HTTPError:
+            return False
+        return status in ("behind", "identical")
+
+
+def _labels(obj: dict[str, Any]) -> list[str]:
+    return [label["name"] for label in obj.get("labels", [])]
+
+
+def _write(out: Path, name: str, text: str) -> None:
+    (out / name).write_text(text, encoding="utf-8")
+
+
+def collect(
+    gh: GitHub, issue_number: int, comment_id: int, out: Path
+) -> dict[str, Any]:
+    tracker = gh.json(f"/issues/{issue_number}")
+    comment = gh.json(f"/issues/comments/{comment_id}")
+    facts: dict[str, Any] = {
+        "tracker": {"number": issue_number},
+        "request": {
+            "comment_id": comment_id,
+            "url": comment["html_url"],
+            "author": comment["user"]["login"],
+        },
+        "skip": False,
+        "skip_reason": "",
+    }
+
+    def skip(reason: str) -> dict[str, Any]:
+        facts["skip"] = True
+        facts["skip_reason"] = reason
+        return facts
+
+    if TRACKER_LABEL not in _labels(tracker):
+        return skip("not_a_release_tracker")
+    release = tracker_release(tracker["title"])
+    if release is None:
+        return skip("tracker_title_has_no_version")
+    facts["tracker"].update(release)
+    facts["tracker"]["phase"] = 2 if PHASE2_LABEL in _labels(tracker) else 1
+
+    request = parse_request(comment["body"] or "")
+    if request is None or not request["release_prs"]:
+        return skip("not_a_cherry_pick_request")
+    facts["request"].update(
+        {k: request[k] for k in ("trunk_prs", "release_prs", "issue_refs")}
+    )
+    if is_release_only(request):
+        return skip("release_branch_only_change")
+    _write(out, "request.md", comment["body"][:MAX_BODY])
+
+    issue_numbers = list(request["issue_refs"])
+    trunk_diffs = []
+    facts["trunk_prs"] = []
+    for number in request["trunk_prs"]:
+        pr = gh.json(f"/issues/{number}")
+        labels = _labels(pr)
+        body = pr.get("body") or ""
+        _write(out, f"trunk_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
+        issues = linked_issues(body)
+        issue_numbers += issues
+        trunk_diffs.append(gh.diff(number))
+        reverts = (
+            revert_state(labels, gh.comments(number))
+            if REVERTED_LABEL in labels
+            else "never"
+        )
+        facts["trunk_prs"].append(
+            {
+                "number": number,
+                "title": pr["title"][:300],
+                "state": pr["state"],
+                "author": pr["user"]["login"],
+                "labels": labels,
+                "landed": MERGED_LABEL in labels,
+                "reverted": reverts == "reverted",
+                "revert_state": reverts,
+                "linked_issues": issues,
+            }
+        )
+    trunk_diff = "\n".join(trunk_diffs)
+    _write(out, "trunk.diff", trunk_diff)
+
+    release_diffs = []
+    facts["release_prs"] = []
+    trunk_numbers = set(request["trunk_prs"])
+    for number in request["release_prs"]:
+        pr = gh.json(f"/pulls/{number}")
+        body = pr.get("body") or ""
+        _write(out, f"release_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
+        release_diffs.append(gh.diff(number))
+        commits = gh.json(f"/pulls/{number}/commits?per_page=100")
+        picked = []
+        for commit in commits:
+            picked += _CHERRY_PICK_TRAILER.findall(commit["commit"]["message"])
+        trailer_prs = set()
+        for sha in picked:
+            if not gh.is_on_main(sha):
+                continue
+            message = gh.json(f"/commits/{sha}")["commit"]["message"]
+            trailer_prs |= {int(n) for n in _PR_REF.findall(message)}
+        runs = gh.check_runs(pr["head"]["sha"])
+        facts["release_prs"].append(
+            {
+                "number": number,
+                "title": pr["title"][:300],
+                "state": pr["state"],
+                "base": pr["base"]["ref"],
+                "base_matches_tracker": pr["base"]["ref"] == release["release_branch"],
+                "additions": pr["additions"],
+                "deletions": pr["deletions"],
+                "changed_files": pr["changed_files"],
+                "commits": len(commits),
+                "cherry_picked_from": picked,
+                "cherry_picks_landed_trunk_pr": bool(trunk_numbers & trailer_prs),
+                "ci": ci_summary(
+                    runs.get("check_runs", []), runs.get("total_count", 0)
+                ),
+            }
+        )
+    release_diff = "\n".join(release_diffs)
+    _write(out, "release.diff", release_diff)
+    facts["diff_comparison"] = compare_diffs(trunk_diff, release_diff)
+
+    facts["issues"] = []
+    for number in _unique(issue_numbers)[:MAX_ISSUES]:
+        try:
+            issue = gh.json(f"/issues/{number}")
+        except urllib.error.HTTPError:
+            continue
+        if "pull_request" in issue:
+            continue
+        labels = _labels(issue)
+        _write(
+            out,
+            f"issue_{number}.md",
+            f"# {issue['title']}\n\nLabels: {', '.join(labels)}\n\n"
+            f"{(issue.get('body') or '')[:MAX_ISSUE_BODY]}",
+        )
+        facts["issues"].append(
+            {
+                "number": number,
+                "title": issue["title"][:300],
+                "state": issue["state"],
+                "labels": labels,
+            }
+        )
+    return facts
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument(
+        "--repo", default=os.environ.get("GITHUB_REPOSITORY", "pytorch/pytorch")
+    )
+    parser.add_argument("--issue", type=int, required=True)
+    parser.add_argument("--comment-id", type=int, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    gh = GitHub(args.repo, os.environ["GH_TOKEN"])
+    facts = collect(gh, args.issue, args.comment_id, args.out)
+    (args.out / "facts.json").write_text(json.dumps(facts, indent=2), encoding="utf-8")
+    print(json.dumps({k: facts[k] for k in ("skip", "skip_reason")}))
+
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as f:
+            f.write(f"skip={'true' if facts['skip'] else 'false'}\n")
+            f.write(f"skip_reason={facts['skip_reason']}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
