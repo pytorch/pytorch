@@ -1759,11 +1759,13 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     def backend_str(cls, device):
         return "nccl"
 
-    def _switch(self, close_on_cleanup=True):
+    def _switch(self, close_on_cleanup=True, group=None):
         torch.cuda.set_device(self.rank)
-        dist.barrier()
+        if group is None:
+            dist.barrier()
+            group = dist.distributed_c10d._get_default_group()
         switch = TokenSwitchNCCL(
-            dist.distributed_c10d._get_default_group(),
+            group,
             self.world_size * NCCL_EXPERTS_PER_RANK,
             16,
             self.world_size * 16,
@@ -1834,8 +1836,8 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         gc.collect()
 
     @skip_if_lt_x_gpu(2)
-    def test_release_routing_during_graph_capture(self):
-        switch, routing = self._inputs()
+    def test_release_during_graph_capture(self):
+        switch, routing = self._inputs(close_on_cleanup=False)
         graph = torch.cuda.CUDAGraph()
         value = torch.zeros((), device="cuda")
         with torch.cuda.graph(graph):
@@ -1844,22 +1846,18 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         graph.replay()
         self.assertEqual(value.item(), 1)
         del graph
-        replacement = switch.create_routing(self._ids(), layout="flat")
-        self.assertEqual(replacement.handle.get_num_recv_tokens(), 16)
+        routing = switch.create_routing(self._ids(), layout="flat")
+        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
 
-    @skip_if_lt_x_gpu(2)
-    def test_release_group_during_capture_on_another_stream(self):
-        switch, routing = self._inputs(close_on_cleanup=False)
         original_stream = torch.cuda.current_stream()
         graph = torch.cuda.CUDAGraph()
-        value = torch.zeros((), device="cuda")
         with torch.cuda.graph(graph):
             value.add_(1)
             with torch.cuda.stream(original_stream):
                 if self.rank == 0:
                     del routing, switch
         graph.replay()
-        self.assertEqual(value.item(), 1)
+        self.assertEqual(value.item(), 2)
         del graph
 
         # Rank zero is done with the first group, but its peers still use it.
@@ -1870,32 +1868,21 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         self._switch()
 
     @skip_if_lt_x_gpu(2)
-    def test_destroy_process_group_with_live_routing(self):
-        torch.cuda.set_device(self.rank)
+    def test_destroy_process_group_ep_cleanup(self):
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
         options = dist.ProcessGroupNCCL2.Options()
         options.lazy_init = True
-        group = dist.new_group(
-            backend="nccl2",
-            pg_options=options,
-            device_id=torch.device("cuda", self.rank),
+        lazy_group = dist.new_group(
+            backend="nccl2", pg_options=options, device_id=device
         )
-        switch = TokenSwitchNCCL(
-            group,
-            self.world_size * NCCL_EXPERTS_PER_RANK,
-            16,
-            self.world_size * 16,
-            128,
-        )
+        switch = self._switch(close_on_cleanup=False, group=lazy_group)
         routing = switch.create_routing(self._ids(), layout="flat")
-        dist.destroy_process_group(group)
+        dist.destroy_process_group(lazy_group)
         with self.assertRaisesRegex(ValueError, "group is closed"):
             routing.handle.get_num_recv_tokens()
         switch.close()
 
-    @skip_if_lt_x_gpu(2)
-    def test_shutdown_aborts_when_ep_cleanup_fails(self):
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
         group = dist.new_group(backend="nccl2", device_id=device)
 
         def cleanup_group():
@@ -1903,13 +1890,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
                 dist.destroy_process_group(group)
 
         self.addCleanup(cleanup_group)
-        switch = TokenSwitchNCCL(
-            group,
-            self.world_size * NCCL_EXPERTS_PER_RANK,
-            16,
-            self.world_size * 16,
-            128,
-        )
+        switch = self._switch(close_on_cleanup=False, group=group)
         routing = switch.create_routing(self._ids(), layout="flat")
         self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
         torch.cuda.synchronize(device)
@@ -1933,72 +1914,52 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             routing.handle.get_num_recv_tokens()
         switch.close()
 
-    def _run_backend_abort_marks_ep_aborted(self, backend_name):
+    @skip_if_lt_x_gpu(2)
+    def test_backend_abort_marks_ep_aborted(self):
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
-        group = dist.new_group(backend=backend_name, device_id=device)
-        self.addCleanup(dist.destroy_process_group, group)
-        switch = TokenSwitchNCCL(
-            group,
-            self.world_size * NCCL_EXPERTS_PER_RANK,
-            16,
-            self.world_size * 16,
-            128,
-        )
-        routing = switch.create_routing(self._ids(), layout="flat")
-        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-        torch.cuda.synchronize(device)
-        dist.barrier(group)
-        torch.cuda.synchronize(device)
-        dist.barrier()
-        backend = group._get_backend(device)
-        self.assertTrue(backend.supports_abort_hooks)
-        self.assertNotEqual(backend.comm_ptr, 0)
-        backend.abort()
-        self.assertEqual(backend.comm_ptr, 0)
-        with self.assertRaisesRegex(ValueError, "group is closed"):
-            routing.handle.get_num_recv_tokens()
-        switch.close()
+        for backend_name in ("nccl2", "nccl-lazy"):
+            group = dist.new_group(backend=backend_name, device_id=device)
+            self.addCleanup(dist.destroy_process_group, group)
+            switch = self._switch(close_on_cleanup=False, group=group)
+            routing = switch.create_routing(self._ids(), layout="flat")
+            self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+            fired = []
+            if backend_name == "nccl-lazy":
+                send_buf = torch.full((4,), float(self.rank + 1), device=device)
+                recv_buf = torch.zeros(4, device=device)
+                if self.rank == 0:
+                    dist.send(send_buf, dst=1, group=group)
+                    dist.recv(recv_buf, src=1, group=group)
+                elif self.rank == 1:
+                    dist.recv(recv_buf, src=0, group=group)
+                    dist.send(send_buf, dst=0, group=group)
+            torch.cuda.synchronize(device)
+            dist.barrier(group)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            backend = group._get_backend(device)
+            self.assertTrue(backend.supports_abort_hooks)
+            self.assertNotEqual(backend.comm_ptr, 0)
+            if backend_name == "nccl-lazy":
+                hook_id = 4242
 
-    @skip_if_lt_x_gpu(2)
-    def test_nccl2_backend_abort_marks_ep_aborted(self):
-        self._run_backend_abort_marks_ep_aborted("nccl2")
+                def self_unregister(backend=backend, fired=fired, hook_id=hook_id):
+                    fired.append(1)
+                    # Unregister on the second invocation (inside the pair-comm
+                    # abort loop) on ranks with a pair comm so a lock held
+                    # across abort() would deadlock.
+                    if self.rank >= 2 or len(fired) >= 2:
+                        backend.unregister_abort_hook(hook_id)
 
-    @skip_if_lt_x_gpu(2)
-    def test_nccl_lazy_backend_abort_marks_ep_aborted(self):
-        self._run_backend_abort_marks_ep_aborted("nccl-lazy")
-
-    @skip_if_lt_x_gpu(2)
-    def test_nccl_lazy_abort_hook_self_unregisters_with_pair_comm(self):
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        group = dist.new_group(backend="nccl-lazy", device_id=device)
-        self.addCleanup(dist.destroy_process_group, group)
-        send_buf = torch.full((4,), float(self.rank + 1), device=device)
-        recv_buf = torch.zeros(4, device=device)
-        if self.rank == 0:
-            dist.send(send_buf, dst=1, group=group)
-            dist.recv(recv_buf, src=1, group=group)
-        elif self.rank == 1:
-            dist.recv(recv_buf, src=0, group=group)
-            dist.send(send_buf, dst=0, group=group)
-        torch.cuda.synchronize(device)
-        dist.barrier(group)
-        backend = group._get_backend(device)
-        hook_id = 4242
-        fired = []
-
-        def self_unregister():
-            fired.append(1)
-            # Unregister on the second invocation (inside the pair-comm abort
-            # loop) on ranks with a pair comm so a lock held across abort()
-            # would deadlock.
-            if self.rank >= 2 or len(fired) >= 2:
-                backend.unregister_abort_hook(hook_id)
-
-        backend.register_abort_hook(hook_id, self_unregister)
-        backend.abort()
-        self.assertEqual(len(fired), 2 if self.rank < 2 else 1)
+                backend.register_abort_hook(hook_id, self_unregister)
+            backend.abort()
+            self.assertEqual(backend.comm_ptr, 0)
+            if backend_name == "nccl-lazy":
+                self.assertEqual(len(fired), 2 if self.rank < 2 else 1)
+            with self.assertRaisesRegex(ValueError, "group is closed"):
+                routing.handle.get_num_recv_tokens()
+            switch.close()
 
     @skip_if_lt_x_gpu(2)
     def test_paused_ep_close_skips_destroy_after_backend_abort(self):
@@ -2009,13 +1970,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         torch.cuda.set_device(device)
         group = dist.new_group(backend="nccl2", device_id=device)
         self.addCleanup(dist.destroy_process_group, group)
-        switch = TokenSwitchNCCL(
-            group,
-            self.world_size * NCCL_EXPERTS_PER_RANK,
-            16,
-            self.world_size * 16,
-            128,
-        )
+        switch = self._switch(close_on_cleanup=False, group=group)
         routing = switch.create_routing(self._ids(), layout="flat")
         self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
         torch.cuda.synchronize(device)
@@ -2064,15 +2019,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
 
         with self.assertRaisesRegex(ValueError, "group is closed"):
             routing.handle.get_num_recv_tokens()
-
-    @skip_if_lt_x_gpu(2)
-    def test_rejects_insufficient_experts_per_local_team(self):
-        torch.cuda.set_device(self.rank)
-        group = dist.new_group(ranks=[0], backend="nccl")
-        if self.rank == 0:
-            self.addCleanup(dist.destroy_process_group, group)
-            with self.assertRaisesRegex(ValueError, "experts per local NCCL team"):
-                TokenSwitchNCCL(group, 1, 16, 16, 128)
 
     @skip_if_lt_x_gpu(2)
     def test_handle_retains_group(self):
@@ -2127,14 +2073,20 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             TokenSwitchNCCL(
                 pg, self.world_size * NCCL_EXPERTS_PER_RANK, 16, 16, 1 << 32
             )
+        solo_group = dist.new_group(ranks=[0], backend="nccl")
+        if self.rank == 0:
+            self.addCleanup(dist.destroy_process_group, solo_group)
+            with self.assertRaisesRegex(ValueError, "experts per local NCCL team"):
+                TokenSwitchNCCL(solo_group, 1, 16, 16, 128)
 
     @skip_if_lt_x_gpu(2)
     def test_sync_roundtrip_and_backward_on_caller_stream(self):
-        switch, routing = self._inputs()
+        switch = self._switch()
         ep = switch._ep
         caller = torch.cuda.Stream(priority=-1)
         caller.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(caller):
+            routing = switch.create_routing(self._ids(dtype=torch.int32), layout="flat")
             tokens, weights, received, scores, ids = self._buffers(self.rank)
             ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
             received = received.clone()
@@ -2159,21 +2111,13 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.assertEqual(source_grads, tokens)
             self.assertEqual(expert_grads, received)
             self.assertEqual(score_grads, weights)
-
-    @skip_if_lt_x_gpu(2)
-    def test_int32_routing_on_producer_stream(self):
-        switch = self._switch()
-        producer = torch.cuda.Stream(priority=-1)
-        producer.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(producer):
-            for shift in range(1, 4):
-                ids = self._ids(shift, dtype=torch.int32)
-                routing = switch.create_routing(ids, layout="flat")
-                tokens, weights, received, scores, received_ids = self._buffers(
-                    self.rank
+            del routing
+            for shift in (2, 3):
+                routing = switch.create_routing(
+                    self._ids(shift, dtype=torch.int32), layout="flat"
                 )
-                switch._ep._nccl_ep_dispatch(
-                    routing.handle, tokens, weights, received, scores, received_ids
+                ep._nccl_ep_dispatch(
+                    routing.handle, tokens, weights, received, scores, ids
                 )
                 self.assertEqual(received[:16].clone(), self._source(shift)[0])
                 del routing
