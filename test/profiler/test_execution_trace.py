@@ -662,6 +662,20 @@ class TestExecutionTrace(_TestExecutionTraceBase):
                 f"Expected {expected_loop_events} loop events, got {loop_count}"
             )
 
+    def test_execution_trace_non_ascii_path(self, device):
+        use_device = device != "cpu"
+        with tempfile.TemporaryDirectory(prefix="donn\u00e9es_") as tmp_dir:
+            filename = os.path.join(tmp_dir, "trace.et.json")
+            et = ExecutionTraceObserver().register_callback(filename)
+            et.start()
+            with record_function("## LOOP 0 ##"):
+                self.payload(device, use_device=use_device)
+            et.stop()
+            et.unregister_callback()
+            nodes = self.get_execution_trace_root(filename)
+        if not any(n["name"].startswith("## LOOP ") for n in nodes):
+            raise AssertionError("Expected to find the loop event")
+
     def test_execution_trace_repeat_in_loop(self, device):
         use_device = device != "cpu"
         iter_list = {3, 4, 6, 8}
