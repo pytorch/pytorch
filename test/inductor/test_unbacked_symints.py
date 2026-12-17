@@ -1814,7 +1814,11 @@ class TestUnbackedSymints(InductorTestCase):
             self.assertEqual(cnt.frame_count, 1)
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
-        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+        from torch.nn.attention.flex_attention import (
+            BlockMask,
+            create_block_mask,
+            flex_attention,
+        )
         from torch.utils._triton import has_triton
 
         def fn(q, k, v):
@@ -1872,11 +1876,8 @@ class TestUnbackedSymints(InductorTestCase):
             backend=make_backend(),
             fullgraph=True,
         )
-        # The deferred check unifies the two unbacked input batches, so Dynamo fails
-        # its own entry guard on this frame instead of raising the flex error, a
-        # known Dynamo limitation.
-        guard_pat = r"size\(\)\[0\] == .*size\(\)\[0\]"
-        with self.assertRaisesRegex(AssertionError, guard_pat):
+        # The block mask pins query's batch to 4, so value's batch must be 4 too.
+        with self.assertRaisesRegex(RuntimeError, r"\bu\d+ >= 4\b"):
             compiled_bm(q4, v4)
 
         # With unbacked query and key batches, key's batch must match query's unless it
@@ -1892,7 +1893,7 @@ class TestUnbackedSymints(InductorTestCase):
         )
         expected9 = flex_attention(q9, kv9, kv9, block_mask=bm)
         self.assertEqual(compiled_kv(q9, kv9), expected9)
-        with self.assertRaisesRegex(AssertionError, guard_pat):
+        with self.assertRaisesRegex(RuntimeError, r"\bu\d+ >= 4\b"):
             compiled_kv(q9, kv1)
 
         # An unbacked key batch that cannot be 1 still has to match a batch-1 value.
@@ -1904,30 +1905,26 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn, backend=make_backend(), fullgraph=True)(q5, k5, v5)
 
-        # Backed dynamic sizes keep main's behavior: a value batch that differs from
-        # key's fails in the broadcast, not in the key/value check.
+        # Key and value share a batch for every kind of size: backed, concrete, and
+        # an unbacked KV sequence length.
         q6 = torch.randn(4, 2, 16, 16, device=device)
         v6 = torch.randn(2, 2, 16, 16, device=device)
         torch._dynamo.mark_dynamic(q6, 0)
         torch._dynamo.mark_dynamic(v6, 0)
-        with self.assertRaisesRegex(RuntimeError, "must match the existing size"):
+        with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn_shared_qk, backend="eager", fullgraph=True)(q6, v6)
 
-        # Concrete batch sizes keep main's checks: value may still broadcast (eager
-        # backend only; the Triton templates do not support it on main either).
         q = torch.randn(4, 2, 16, 16, device=device)
         v = torch.randn(1, 2, 16, 16, device=device)
-        expected = fn(q, q, v.expand(4, -1, -1, -1))
-        self.assertEqual(fn(q, q, v), expected)
-        static_fn = torch.compile(fn_shared_qk, backend="eager", dynamic=False)
-        self.assertEqual(static_fn(q, v), expected)
-
-        # Static batches broadcast too when only the KV sequence length is unbacked.
+        with self.assertRaisesRegex(ValueError, msg):
+            fn(q, q, v)
+        with self.assertRaisesRegex(ValueError, msg):
+            torch.compile(fn_shared_qk, backend="eager", dynamic=False)(q, v)
         k7, v7 = q.clone(), v.clone()
         torch._dynamo.decorators.mark_unbacked(k7, 2)
         torch._dynamo.decorators.mark_unbacked(v7, 2)
-        out7 = torch.compile(fn, backend="eager", fullgraph=True)(q, k7, v7)
-        self.assertEqual(out7, expected)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, k7, v7)
 
         # An unbacked query batch pinned to key's static batch still needs value to match key.
         q8 = q.clone()
@@ -1944,29 +1941,103 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, msg):
             torch.compile(fn, backend="eager", fullgraph=True)(q, q, v9)
 
-        # Backed sizes keep main's checks, also when 0/1 aren't specialized: the
-        # eager backend broadcasts a batch-1 value, and a batch-1 key with a block
-        # mask of query's batch is accepted.
+        # Also without 0/1 specialization: a batch-1 key and value with a block mask of
+        # query's batch broadcast, and value must still match key.
         v1 = torch.randn(1, 2, 16, 16, device=device)
         bm4 = create_block_mask(causal, 4, None, 128, 128, device=device)
         q128, k128 = torch.randn(4, 2, 128, 16, device=device), v4[:1].clone()
         with torch.fx.experimental._config.patch(backed_size_oblivious=True):
-            for f, args in (
-                (fn, (q, q, v1)),
-                (
-                    lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
-                    (q128, k128, k128),
-                ),
-                (
-                    lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
-                    (q128, k128, q128),
-                ),
-            ):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
+                backend="eager",
+                dynamic=True,
+                fullgraph=True,
+            )
+            self.assertEqual(
+                compiled(q128, k128, k128),
+                flex_attention(q128, k128, k128, block_mask=bm4),
+            )
+            for f, args in ((fn, (q, q, v1)), (compiled, (q128, k128, q128))):
                 torch._dynamo.reset()
-                compiled = torch.compile(
-                    f, backend="eager", dynamic=True, fullgraph=True
-                )
-                self.assertEqual(compiled(*args), f(*args))
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.compile(f, backend="eager", dynamic=True, fullgraph=True)(
+                        *args
+                    )
+
+        # The block mask's batch must be query's or 1, and a batch-1 key and value
+        # only broadcast to a non-empty query batch.
+        def from_kv_blocks(batch):
+            return BlockMask.from_kv_blocks(
+                torch.ones(batch, 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(batch, 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+
+        kv = torch.randn(1, 2, 128, 16, device=device)
+        with self.assertRaisesRegex(ValueError, "block_mask to have the same batch"):
+            flex_attention(kv, kv, kv, block_mask=from_kv_blocks(4))
+        q0 = torch.randn(0, 2, 128, 16, device=device)
+        with self.assertRaisesRegex(ValueError, "empty query batch"):
+            flex_attention(q0, kv, kv, block_mask=from_kv_blocks(0))
+
+        # A block mask without a batch dim counts as batch 1, also when its leading
+        # (head) dim happens to equal query's batch.
+        rank2_bm = BlockMask.from_kv_blocks(
+            torch.ones(4, 1, dtype=torch.int32, device=device),
+            torch.zeros(4, 1, 1, dtype=torch.int32, device=device),
+            BLOCK_SIZE=128,
+        )
+        q4h = torch.randn(4, 4, 128, 16, device=device)
+        self.assertEqual(
+            flex_attention(q4h, q4h, q4h, block_mask=rank2_bm).shape, q4h.shape
+        )
+        kv4h = torch.randn(1, 4, 128, 16, device=device)
+        with self.assertRaisesRegex(
+            ValueError, "block_mask and query to have the same"
+        ):
+            flex_attention(q4h, kv4h, kv4h, block_mask=rank2_bm)
+
+        # An unbacked query batch broadcasts a batch-1 key and value with a block mask
+        # of the same batch, on one graph.
+        def fn_bm_of_query(q, k, v):
+            return flex_attention(q, k, v, block_mask=from_kv_blocks(q.size(0)))
+
+        cnt_bq = torch._dynamo.testing.CompileCounter()
+        compiled_bq = torch.compile(fn_bm_of_query, backend=cnt_bq, fullgraph=True)
+        for batch in (4, 3):
+            qb = torch.randn(batch, 2, 128, 16, device=device)
+            torch._dynamo.decorators.mark_unbacked(qb, 0, min=1)
+            self.assertEqual(compiled_bq(qb, kv, kv), fn_bm_of_query(qb, kv, kv))
+        self.assertEqual(cnt_bq.frame_count, 1)
+
+        # With query, key and value on one unbacked batch, a block mask with its own
+        # unbacked batch is checked at run time: query's batch or 1.
+        def fn_shared_qkv(qkv, block_mask):
+            return flex_attention(qkv, qkv, qkv, block_mask=block_mask)
+
+        def unbacked_bm(batch):
+            block_mask = from_kv_blocks(batch)
+            bm_tensors = (
+                block_mask.kv_num_blocks,
+                block_mask.kv_indices,
+                block_mask.q_num_blocks,
+                block_mask.q_indices,
+            )
+            for t in bm_tensors:
+                torch._dynamo.decorators.mark_unbacked(t, 0)
+            return block_mask
+
+        q4b = torch.randn(4, 2, 128, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q4b, 0)
+        cnt_bm = torch._dynamo.testing.CompileCounter()
+        compiled_bm2 = torch.compile(fn_shared_qkv, backend=cnt_bm, fullgraph=True)
+        for batch in (4, 1):
+            bmb = unbacked_bm(batch)
+            self.assertEqual(compiled_bm2(q4b, bmb), fn_shared_qkv(q4b, bmb))
+        with self.assertRaisesRegex(RuntimeError, "block_mask to have the same batch"):
+            compiled_bm2(q4b, unbacked_bm(3))
+        self.assertEqual(cnt_bm.frame_count, 1)
 
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]

@@ -35,7 +35,6 @@ from torch._higher_order_ops.flex_attention import (
 )
 from torch._higher_order_ops.utils import setup_compilation_env
 from torch.fx.experimental.symbolic_shapes import (
-    guard_or_false,
     has_free_unbacked_symbols,
     statically_known_true,
 )
@@ -2370,71 +2369,6 @@ def _enforce_mem_layouts(
     return query, key, value
 
 
-def _check_traced_kv_batch(
-    bq: int | torch.SymInt,
-    bk: int | torch.SymInt,
-    bv: int | torch.SymInt,
-    bm_b: int | torch.SymInt | None,
-) -> None:
-    """flex_attention's batch-size checks when a batch is unbacked.
-
-    Batch sizes that can be decided get eager's checks. For unbacked sizes that
-    can't be decided nothing is guarded on; runtime asserts are deferred
-    instead, following the usual unbacked broadcasting policy (as
-    infer_size does): key's batch broadcasts against query's only when it is
-    statically 1, and then the block_mask's batch must match query's;
-    otherwise query's and key's batches must be equal. When key broadcasts
-    against an unbacked query batch, the backward requires query's batch to be
-    at most 1.
-    """
-
-    def _bm_mismatch_msg() -> str:
-        return (
-            "Expect query and key/value to have the same batch size, "
-            "or block_mask and query to have the same batch size."
-        )
-
-    def _check_kv_batch(bkv: int | torch.SymInt) -> None:
-        if guard_or_false(bq == bkv):
-            return
-        if guard_or_false(bq != bkv):
-            if bm_b is None:
-                raise ValueError(
-                    f"Expect query and key/value to have the same batch size, "
-                    f"or non-none block_mask, "
-                    f"but got block_mask=None, Bq={bq}, and Bkv={bkv}."
-                )
-            if guard_or_false(bm_b == bq):
-                return
-            if guard_or_false(bm_b != bq):
-                raise ValueError(
-                    f"Expect query and key/value to have the same batch size, "
-                    f"or block_mask and query to have the same batch size, "
-                    f"but got Bq={bq}, Bkv={bkv}, B_block_mask={bm_b}."
-                )
-            torch._check_value(bm_b == bq, _bm_mismatch_msg)
-            return
-
-        if (
-            bm_b is not None
-            and statically_known_true(bkv == 1)
-            and not statically_known_true(bm_b == 1)
-        ):
-            torch._check_value(bm_b == bq, _bm_mismatch_msg)
-        else:
-            torch._check_value(
-                bq == bkv,
-                lambda: "Expect query and key to have the same batch size.",
-            )
-
-    # Value must match key's batch, since the Triton templates index value with
-    # key's batch.
-    _check_kv_batch(bk)
-    torch._check_value(
-        bk == bv, lambda: "Expect key and value to have the same batch size."
-    )
-
-
 @overload
 def flex_attention(
     query: Tensor,
@@ -2619,28 +2553,40 @@ def flex_attention(
                 f"but got Hq={Hq} and Hkv={Hkv}."
             )
     bq, bk, bv = query.size(0), key.size(0), value.size(0)
-    bm_b = block_mask.kv_num_blocks.size(0) if block_mask is not None else None
-    # Only with an unbacked batch, where main's checks raise a data-dependent
-    # error. Static and backed batches keep main's checks, and value's batch is
-    # not compared, as on main: the eager backend broadcasts a batch-1 value, while
-    # the Triton templates can read past value when value's batch is 1 and key's
-    # is > 1.
-    if any(has_free_unbacked_symbols(b) for b in (bq, bk, bv)):
-        _check_traced_kv_batch(bq, bk, bv, bm_b)
-    elif query.size(0) != key.size(0):
-        if block_mask is None:
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or non-none block_mask, "
-                f"but got block_mask=None, Bq={query.size(0)}, and Bkv={key.size(0)}."
+    bm_b = None
+    if block_mask is not None:
+        kv_num_blocks = block_mask.kv_num_blocks
+        bm_b = kv_num_blocks.size(0) if kv_num_blocks.dim() == 3 else 1
+    # One batch contract for eager, backed and unbacked sizes. Key and value share a
+    # batch. They broadcast to query's batch only from batch 1 (as infer_size
+    # does), with a block_mask of query's batch; an unbacked key batch only when it
+    # is statically 1, since the backward decides the broadcast while compiling.
+    if (
+        bm_b is not None
+        and not statically_known_true(bq == bk)
+        and (
+            statically_known_true(bk == 1) if has_free_unbacked_symbols(bk) else bk == 1
+        )
+    ):
+        torch._check_value(bq > 0, "Cannot broadcast KV to an empty query batch.")
+        torch._check_value(
+            bm_b == bq,
+            "Expect query and key/value to have the same batch size, "
+            "or block_mask and query to have the same batch size.",
+        )
+    else:
+        torch._check_value(
+            bq == bk,
+            "Expect query and key/value to have the same batch size, "
+            "or key/value batch size 1 and a block_mask with query's batch size.",
+        )
+        if bm_b is not None:
+            torch._check_value(
+                (bm_b == bq) | (bm_b == 1),
+                "Expect block_mask to have the same batch size as query, or 1.",
             )
 
-        if block_mask.kv_num_blocks.size(0) != query.size(0):
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or block_mask and query to have the same batch size, "
-                f"but got Bq={query.size(0)}, Bkv={key.size(0)}, B_block_mask={block_mask.kv_num_blocks.size(0)}."
-            )
+    torch._check_value(bk == bv, "Expect key and value to have the same batch size.")
 
     if score_mod is None:
         score_mod = _identity
