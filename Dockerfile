@@ -53,10 +53,11 @@ TORCH_PACKAGES="torch torchvision torchaudio"
 if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${CUDA_PATH}" = "cu132" ]; then
     TORCH_PACKAGES="torch torchvision"
 fi
-# On the test channel (release candidates), torchvision is not built for CUDA 13.5
-# and newer: install torch from its own index, then torchvision from the cu134 one
-# with a second `pip install` (torchvision only requires a minimum torch version,
-# which the installed torch satisfies). torchaudio is not installed. Applies to any
+# On the test and release channels (release candidates and final releases),
+# torchvision is not built for CUDA 13.5 and newer: install torch from its own
+# index, then torchvision from the same channel's cu134 index with a second
+# `pip install` (torchvision only requires a minimum torch version, which the
+# installed torch satisfies). torchaudio is not installed. Applies to any
 # CUDA >= 13.5, so later releases need no change here.
 TORCHVISION_PACKAGES=""
 TORCHVISION_INDEX_ARGS=""
@@ -64,7 +65,7 @@ CUDA_PATH_NUMBER="${CUDA_PATH#cu}"
 case "${CUDA_PATH_NUMBER}" in
     ""|*[!0-9]*) CUDA_PATH_NUMBER=0 ;;
 esac
-if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${INSTALL_CHANNEL}" = "whl/test" ] && [ "${CUDA_PATH_NUMBER}" -ge 135 ]; then
+if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${INSTALL_CHANNEL}" != "whl/nightly" ] && [ "${CUDA_PATH_NUMBER}" -ge 135 ]; then
     TORCH_PACKAGES="torch"
     TORCHVISION_PACKAGES="torchvision"
     TORCHVISION_INDEX_ARGS="--index-url https://download.pytorch.org/${INSTALL_CHANNEL}/cu134/"
@@ -258,10 +259,11 @@ RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torc
     --mount=type=bind,from=resolve-torch-deps,source=/torch.lock,target=/tmp/torch.lock \
     . /torch_pip_args.sh && \
     pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} -r /tmp/torch.lock
-# 5. torchvision from its own index when it is not on torch's (test channel,
-#    CUDA >= 13.5). Not --no-deps: pip keeps the torch installed above, which
-#    satisfies torchvision's requirement, and adds what torchvision needs besides
-#    (pillow). The check after it fails the build if pip replaced torch anyway.
+# 5. torchvision from its own index when it is not on torch's (test or release
+#    channel, CUDA >= 13.5). Not --no-deps: pip keeps the torch installed
+#    above, which satisfies torchvision's requirement, and adds what torchvision
+#    needs besides (pillow). The check after it fails the build if pip replaced
+#    torch anyway.
 RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torch_pip_args.sh \
     --mount=type=bind,from=resolve-torch-deps,source=/torch.lock,target=/tmp/torch.lock \
     --mount=type=bind,from=resolve-torch-deps,source=/torchvision.lock,target=/tmp/torchvision.lock \
