@@ -90,7 +90,6 @@ class _Distribution:
         num_iters: Int32,
         grid_x: Int32,
         rank: Int32,
-        negative: Int32,
         stream: cuda.CUstream,
     ) -> None:
         divisors = []
@@ -112,7 +111,6 @@ class _Distribution:
             num_iters,
             rank,
             divisors,
-            negative,
         ).launch(grid=[grid_x, 1, 1], block=[_BLOCK, 1, 1], stream=stream)
 
     @cute.kernel
@@ -130,7 +128,6 @@ class _Distribution:
         num_iters: Int32,
         rank: Int32,
         divisors: Any,
-        negative: Int32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -172,7 +169,6 @@ class _Distribution:
                     params,
                     rank,
                     divisors,
-                    negative,
                 )
         for it in cutlass.range(full * Int32(_UNROLL), num_iters):
             self._one_iter(
@@ -187,7 +183,6 @@ class _Distribution:
                 params,
                 rank,
                 divisors,
-                negative,
             )
 
     @cute.jit
@@ -204,7 +199,6 @@ class _Distribution:
         params: tuple[Float32, Float32, Float32],
         rank: Int32,
         divisors: Any,
-        negative: Int32,
     ) -> None:
         c2, c3, k0, k1 = state
         argA, argB, argC = params
@@ -232,7 +226,6 @@ class _Distribution:
             if index < n:
                 value = values[slot]
                 if cutlass.const_expr(self.strided):
-                    value = -value if negative else value
                     offsets = iteration_offsets(
                         [mOut], divisors, rank, Int32(index), [Int32(0)]
                     )
@@ -296,7 +289,6 @@ def _compile_philox(
         Int32(1),
         Int32(1),
         Int32(1),
-        Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options=f"--gpu-arch=sm_{arch[0]}{arch[1]}",
     )
@@ -314,6 +306,10 @@ def fill_random(
     """Match native TI split order and Philox reservations for arbitrary strides."""
     from ._common import launch_plan, philox_args, state_dummy
 
+    if generator is not None and generator.device.type != "cuda":
+        raise RuntimeError(
+            f"Expected a 'cuda' device type for generator but found '{generator.device.type}'"
+        )
     count = out.numel()
     if count == 0:
         return out
@@ -324,11 +320,13 @@ def fill_random(
     with context:
         arch = _hw.caps(out.device).cc
         capture = torch.cuda.is_current_stream_capturing()
-        negative = out.is_neg()
+        original = out
+        if out.is_neg():
+            # Native fills a dense temporary before copying into a negative view.
+            out = torch.empty_like(out)
         iterator = None
         if (
             out.is_contiguous()
-            and not negative
             and count <= 2**31 - 1
             and (count - 1) * out.element_size() <= 2**31 - 1
         ):
@@ -338,7 +336,7 @@ def fill_random(
             views = []
             for sub in iterator.with_32bit_indexing():
                 target = sub.operand_view(0)
-                strided = negative or not target.is_contiguous()
+                strided = not target.is_contiguous()
                 if strided:
                     target = iteration_view(
                         target, sub.shape, sub.element_strides(0), ITERATION_DIMS
@@ -389,9 +387,10 @@ def fill_random(
                 num_iters,
                 grid,
                 rank,
-                int(negative),
             )
-    return out
+        if out is not original:
+            original.copy_(out)
+    return original
 
 
 def build(spec: dict[str, Any]) -> dict[str, Any]:

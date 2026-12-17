@@ -118,14 +118,6 @@ def _layout_operands(
     return tuple((t.dtype, tuple(t.shape), t.stride()) for t in operands)
 
 
-def _needs_native_narrowing(source: torch.dtype, destination: torch.dtype) -> bool:
-    # c10 narrows these types through FP32; the executor's scalar cast is direct.
-    return destination in (torch.float16, torch.bfloat16) and (
-        source is torch.float64
-        or (not source.is_floating_point and source.itemsize >= 4)
-    )
-
-
 def _supported(t: object, dtypes: Sequence[torch.dtype]) -> bool:
     # Resolving lazy neg/conj views can redispatch through copy_.
     return (
@@ -256,7 +248,6 @@ def _make_dtype_cond(
             and not (
                 (row.exact_out_dtype or generated_out) and target.dtype != result_dtype
             )
-            and not _needs_native_narrowing(result_dtype, target.dtype)
         )
 
     return cond

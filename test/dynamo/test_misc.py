@@ -2226,6 +2226,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         with self.assertRaises(ValueError):
             opt([])
 
+    def test_min_max_incomparable_constants_type_error(self):
+        cases = {
+            "max": lambda: max(1, "a"),
+            "min": lambda: min(1, "a"),
+            "max_iterable": lambda: max([1, "a"]),
+            "min_three": lambda: min(3, 1, None),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_int_base_indexable(self):
         # int(x, base) resolves base via __index__ (PyNumber_AsSsize_t), so a
         # non-constant __index__-able base must be accepted. Previously this

@@ -355,8 +355,8 @@ class _ElementwiseStrided(_PointwiseOp):
                     origin, strides, logical_strides = consts[-1]
                     logical = cutlass.Int64(i)
                     if origin >= 0:
-                        rest = origin + cutlass.Int64(offsets[self.nin])
-                        logical = cutlass.Int64(0)
+                        rest = logical
+                        logical = origin
                         for d in cutlass.range_constexpr(_INDEX_DIMS):
                             if strides[d] > 0:
                                 coord = rest // strides[d]
@@ -921,27 +921,14 @@ def _build_plan(
     return _Plan(path, shape, V, tuple(out_dtypes), compiled, rowgap, tma, iteration)
 
 
-def _logical_index_metadata(
-    tensor: torch.Tensor, origin: int
-) -> tuple[int, Shape, Shape]:
-    logical = make_contiguous_strides_for(tensor.shape)
-    axes = sorted(
-        (d for d, size in enumerate(tensor.shape) if size > 1),
-        key=lambda d: tensor.stride(d),
-        reverse=True,
-    )
-    span = 0
-    for d in reversed(axes):
-        if tensor.stride(d) <= span:
-            raise ValueError(
-                "split indexed pointwise outputs require separable strides"
-            )
-        span += (tensor.shape[d] - 1) * tensor.stride(d)
+def _logical_index_metadata(indices: torch.Tensor) -> tuple[int, Shape, Shape]:
+    axes = [d for d, size in enumerate(indices.shape) if size > 1]
+    strides = make_contiguous_strides_for(indices.shape)
     padding = (0,) * (_INDEX_DIMS - len(axes))
     return (
-        origin,
-        tuple(tensor.stride(d) for d in axes) + padding,
-        tuple(logical[d] for d in axes) + padding,
+        int(indices.storage_offset()),
+        tuple(strides[d] for d in axes) + padding,
+        tuple(indices.stride(d) for d in axes) + padding,
     )
 
 
@@ -1014,8 +1001,8 @@ def run(
                 result_dtypes,
                 load="direct",
                 preset=preset,
-                _index_metadata=_logical_index_metadata(outs[0], chunk.output_offset)
-                if with_index
+                _index_metadata=_logical_index_metadata(chunk.indices)
+                if chunk.indices is not None
                 else None,
             )
         return tuple(outs)
