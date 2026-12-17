@@ -718,10 +718,13 @@ test_python_smoke_b200() {
   # only where the CuTeDSL runtime does, so they are collected nowhere else.
   time env OPINFO_RESTRICT_TO_DSL=cutedsl python test/run_test.py --include test_ops -k "linear_cross_entropy or quantize_tensor" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   local pointwise_opinfo_filter
-  pointwise_opinfo_filter="$(cd test && python - <<'PY'
+  pointwise_opinfo_filter="$(cd test && TORCH_NATIVE_POINTWISE_TESTING=1 TORCH_DISABLE_NATIVE_JIT=0 TORCH_DISABLE_NATIVE_AOT=1 python - <<'PY'
+import torch
 from torch._native.ops.pointwise.table import POINTWISE_DEF_TABLE
 from torch.testing._internal.common_methods_invocations import op_db
 
+if "add.Tensor" not in torch.backends.python_native.get_dsl_operations("cutedsl"):
+    raise RuntimeError("B200 pointwise OpInfo sweep requires the CuTeDSL JIT overrides")
 names = {row.aten.split('.')[0] for row in POINTWISE_DEF_TABLE}
 names.update(('arange', 'linspace', 'full', 'full_like', 'fill', 'zero', 'copy', '_to_copy', 'zeros', 'zeros_like', 'ones', 'ones_like'))
 selected = {op.formatted_name for op in op_db if op.aten_name in names or op.name.replace('.', '_') in names}
@@ -812,8 +815,7 @@ test_distributed_rdma() {
 test_python_smoke_xpu() {
   # Smoke tests for XPU client
   time python test/run_test.py --include test_transformers test_xpu $PYTHON_TEST_EXTRA_OPTION
-  # Temporary disable sycl-tla backend test for XPU since it's not stable yet. We will re-enable it once the stability is improved.
-  # time test_xpu_sycl_tla_backend
+  time test_xpu_sycl_tla_backend
   assert_git_not_dirty
 }
 
@@ -933,11 +935,12 @@ test_xpu_sycl_tla_backend() {
   # shellcheck disable=SC1091
   source  /opt/intel/oneapi/mkl/latest/env/vars.sh
   sycl_tla_dir=$(realpath "./third_party/sycl-tla")
-  # sycl-tla pin is the v0.8 tag commit
+  # sycl-tla pin is the v0.9.1 tag commit
   rm -rf "${sycl_tla_dir}" && git init -q "${sycl_tla_dir}"
   git -C "${sycl_tla_dir}" fetch -q --depth 1 https://github.com/intel/sycl-tla.git "$(get_pinned_commit sycl-tla)"
   git -C "${sycl_tla_dir}" checkout -q FETCH_HEAD
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 test_lazy_tensor_meta_reference_disabled() {
@@ -3143,7 +3146,8 @@ elif [[ "${TEST_CONFIG}" = docs_test ]]; then
   test_docs_test
 elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
-elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
+# smoke_gb300 is the GB300 name for the same Blackwell smoke suite as smoke_b200.
+elif [[ "${TEST_CONFIG}" == smoke_b200 || "${TEST_CONFIG}" == smoke_gb300 ]]; then
   test_python_smoke_b200
 elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
   test_distributed_rdma
