@@ -68,7 +68,10 @@ class _BlockscaledTma:
                 f"unsupported quantization block size: {quant_block_size}"
             )
         self.qdata_dtype = qdata_dtype
-        self.is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
+        self.is_nvfp4 = (quant_block_size, qdata_dtype) == (
+            _NVFP4_BLOCK_SIZE,
+            cutlass.Float4E2M1FN,
+        )
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
         self.tile_k_size = tile_k_size

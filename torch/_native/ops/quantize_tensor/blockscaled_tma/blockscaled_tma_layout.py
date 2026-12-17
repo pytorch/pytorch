@@ -28,7 +28,10 @@ _CUDA_GRID_Y_MAX = 2**16 - 1
 _CUDA_GRID_Z_MAX = 2**16 - 1
 _CUDA_TMA_MAX_DIM = 2**32
 _TMA_ALIGNMENT_BYTES = 16
-_FP4_PACK_FACTOR = 2
+_PACK_FACTOR = {
+    torch.float4_e2m1fn_x2: 2,
+    torch.float8_e4m3fn: 1,
+}
 _DIM_M_K_ALIGNMENT = 16
 
 
@@ -76,7 +79,7 @@ class _BlockscaledTmaSpec(NamedTuple):
 
     @property
     def pack_factor(self) -> int:
-        return _FP4_PACK_FACTOR if self.qdata_dtype == torch.float4_e2m1fn_x2 else 1
+        return _PACK_FACTOR[self.qdata_dtype]
 
 
 def normalize_quantize_dim(dim: object, ndim: int) -> _SingleQuantDim:
@@ -472,7 +475,7 @@ def _build_blockscaled_tma_spec(
     if is_nvfp4:
         slow_axis, fast_axis = layout.matrix_axes
         # The compact output packs two FP4 values per byte. TMA needs aligned row strides.
-        packed_store_alignment = _TMA_ALIGNMENT_BYTES * _FP4_PACK_FACTOR
+        packed_store_alignment = _TMA_ALIGNMENT_BYTES * _PACK_FACTOR[qdata_dtype]
         if do_dim_k and K % packed_store_alignment != 0:
             raise ValueError(
                 f"NVFP4 requires input dimension {fast_axis} to be divisible by "
