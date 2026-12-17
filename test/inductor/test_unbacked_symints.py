@@ -2039,6 +2039,38 @@ class TestUnbackedSymints(InductorTestCase):
             compiled_bm2(q4b, unbacked_bm(3))
         self.assertEqual(cnt_bm.frame_count, 1)
 
+    @skipCPUIf(True, "flex_attention backward needs an accelerator")
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_unbacked_flex_attention_kv_broadcast_backward(self, device, backend):
+        from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+        # A batch-1 key and value broadcast to an unbacked query batch, with a block
+        # mask of query's batch, trains on one graph for every batch size.
+        def fn(q, k, v):
+            block_mask = BlockMask.from_kv_blocks(
+                torch.ones(q.size(0), 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(q.size(0), 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for batch in (4, 1, 3):
+            q = torch.randn(batch, 2, 128, 16, device=device, requires_grad=True)
+            k, v = (
+                torch.randn(1, 2, 128, 16, device=device, requires_grad=True)
+                for _ in range(2)
+            )
+            torch._dynamo.decorators.mark_unbacked(q, 0, min=1)
+            ref = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            compiled(q, k, v).sum().backward()
+            fn(*ref).sum().backward()
+            for t, r in zip((q, k, v), ref):
+                self.assertEqual(t.grad, r.grad, atol=2e-3, rtol=2e-3)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):
