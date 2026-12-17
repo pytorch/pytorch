@@ -1014,9 +1014,8 @@ def _restride_like(
     # Eager copies a dense input's strides exactly, but the permutation ignores
     # size-1 dims. Skip the copy when the strides already match, so the result
     # can still be fused into its consumers.
-    dense = utils.is_non_overlapping_and_dense_or_false(self)
     if (
-        dense
+        utils.is_non_overlapping_and_dense_or_false(self)
         and not has_free_unbacked_symbols(self.stride())
         and not statically_known_true(sym_eq(result.stride(), self.stride()))
     ):
@@ -1330,14 +1329,15 @@ def _foreach_lerp_scalarlist(
     )
 
 
+# TODO: widen the `decompositions` parameters of the aot_autograd APIs, AOTConfig,
+# and compile_fx, which are still typed dict[OpOverload, Callable[..., Any]] | None
+# and so reject these tables (dict is invariant in its key).
 @functools.cache
-def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
+def fast_random_decomps() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
 
 
-# TODO(aakhundov): replace this (and the above) Any by more
-# specific type and fix all the cascading mypy errors
-def select_decomp_table() -> dict[Any, Callable[..., Any]]:
+def select_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
         return decompositions
