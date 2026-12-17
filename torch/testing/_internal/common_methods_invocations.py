@@ -41,7 +41,7 @@ from torch.testing._internal.common_cuda import (
     _get_torch_cuda_version,
 )
 from torch.testing._internal.common_quantized import (
-    _bfloat16_to_float4_e2m1fn_x2,
+    _float32_to_float4_e2m1fn_x2,
 )
 from torch.testing._internal.common_utils import (
     getRocmVersion,
@@ -2324,6 +2324,16 @@ def sample_inputs_pca_lowrank(op_info, device, dtype, requires_grad=False, **kwa
         s1.kwargs['center'] = False
         s2.kwargs['center'] = True
         yield s1
+
+        # Centering random factors can leave a nearly rank-deficient matrix.
+        # Use orthogonal factors with distinct singular values for the centered sample.
+        a, (b,) = s2.input, s2.args
+        with torch.no_grad():
+            a = torch.linalg.qr(a - a.mean(dim=-2, keepdim=True)).Q.contiguous()
+            b = torch.linalg.qr(b).Q.contiguous()
+            a[..., 0].mul_(2)
+        s2.input = a.requires_grad_(requires_grad)
+        s2.args = (b.requires_grad_(requires_grad),)
         yield s2
 
 def np_sinc_with_fp16_as_fp32(x):
@@ -7667,6 +7677,7 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
         "swizzle_type": F.SwizzleType.NO_SWIZZLE,
     }
     yield SampleInput(input, kwargs=recipe)
+    yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
     yield SampleInput(input.t(), kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4})
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
@@ -7676,13 +7687,15 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
     from torch.nn import functional as F
 
     input = make_tensor((160, 192), device=device, dtype=dtype, requires_grad=False)
-    yield SampleInput(input, kwargs={
+    recipe = {
         "dim": (-2, -1),
         "qdata_dtype": torch.float8_e4m3fn,
         "scaling_algorithm": F.ScalingAlgorithm.MXFP_E8M0_RU,
         "scaling_type": F.ScalingType.BlockWise1x32,
         "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
-    })
+    }
+    yield SampleInput(input, kwargs=recipe)
+    yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):
@@ -9963,11 +9976,11 @@ def sample_inputs_scaled_mm(op_info, device, dtype, requires_grad, **kwargs):
             padded_num_k_blocks = math.ceil(num_k_blocks / 4) * 4
             scale_a_size = block_size_mn * math.ceil(mxfp4_M / block_size_mn) * padded_num_k_blocks
             scale_b_size = block_size_mn * math.ceil(mxfp4_N / block_size_mn) * padded_num_k_blocks
-            mat1 = _bfloat16_to_float4_e2m1fn_x2(
-                torch.randn(mxfp4_M, mxfp4_K, device=device, dtype=torch.bfloat16)
+            mat1 = _float32_to_float4_e2m1fn_x2(
+                torch.randn(mxfp4_M, mxfp4_K, device=device, dtype=torch.float32)
             )
-            mat2 = _bfloat16_to_float4_e2m1fn_x2(
-                torch.randn(mxfp4_N, mxfp4_K, device=device, dtype=torch.bfloat16)
+            mat2 = _float32_to_float4_e2m1fn_x2(
+                torch.randn(mxfp4_N, mxfp4_K, device=device, dtype=torch.float32)
             ).t()
             scale_tensor1 = torch.ones(scale_a_size, device=device, dtype=torch.float8_e8m0fnu)
             scale_tensor2 = torch.ones(scale_b_size, device=device, dtype=torch.float8_e8m0fnu)
@@ -10123,8 +10136,8 @@ def sample_inputs_scaled_mm_v2(op_info, device, dtype, requires_grad, **kwargs):
             # Single-level NVFP4
             # [M, K] -> [M, K // 2]
             # [K, N] -> [K // 2, N]
-            mat1_fp4 = _bfloat16_to_float4_e2m1fn_x2(mat1.to(torch.bfloat16))
-            mat2_fp4 = _bfloat16_to_float4_e2m1fn_x2(mat2.to(torch.bfloat16).t()).t()
+            mat1_fp4 = _float32_to_float4_e2m1fn_x2(mat1.float())
+            mat2_fp4 = _float32_to_float4_e2m1fn_x2(mat2.float().t()).t()
             scale1 = make_scale((M, K // 16)).to(torch.float8_e4m3fn)
             scale2 = make_scale((K // 16, N)).to(torch.float8_e4m3fn)
             samples.append(
@@ -10145,8 +10158,8 @@ def sample_inputs_scaled_mm_v2(op_info, device, dtype, requires_grad, **kwargs):
             # NVFP4
             # [M, K] -> [M, K // 2]
             # [K, N] -> [K // 2, N]
-            mat1_fp4 = _bfloat16_to_float4_e2m1fn_x2(mat1.to(torch.bfloat16))
-            mat2_fp4 = _bfloat16_to_float4_e2m1fn_x2(mat2.to(torch.bfloat16).t()).t()
+            mat1_fp4 = _float32_to_float4_e2m1fn_x2(mat1.float())
+            mat2_fp4 = _float32_to_float4_e2m1fn_x2(mat2.float().t()).t()
             scale1 = make_scale((M, K // 16)).to(torch.float8_e4m3fn)
             global_scale1 = make_scale((1, ))
             scale2 = make_scale((K // 16, N)).to(torch.float8_e4m3fn)
