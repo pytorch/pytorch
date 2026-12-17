@@ -1519,7 +1519,49 @@ class TestTorchDeviceType(TestCase):
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'max_pool3d_with_indices_backward_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
+
+    @onlyCUDA
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_deterministic_MaxPool3d(self, device, dtype):
+        # Deterministic mode with overlapping windows, where one input can be
+        # the argmax of several windows: padding, dilation, ceil_mode, unequal
+        # per-dim params, unbatched input and channels_last_3d, plus
+        # non-overlapping windows. Inputs come from a small set of values so that
+        # ties and shared maxima are common.
+        for shape, kernel, stride, padding, dilation, ceil_mode, channels_last in (
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1), False, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1), True, False),
+            ((2, 3, 9, 11, 13), (3, 2, 4), (1, 2, 3), (1, 1, 2), (1, 1, 1), True, False),
+            ((2, 3, 9, 11, 13), (3, 3, 2), (1, 2, 1), (1, 0, 1), (2, 1, 3), False, False),
+            ((1, 2, 17, 5, 31), (5, 1, 7), (3, 1, 2), (2, 0, 3), (1, 1, 1), True, False),
+            ((3, 5, 7, 6), (2, 3, 2), (1, 2, 1), (1, 1, 0), (1, 1, 1), True, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1), True, True),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (1, 2, 1), (1, 0, 1), (2, 1, 1), False, True),
+            ((2, 3, 8, 10, 12), (2, 2, 2), (2, 2, 2), (0, 0, 0), (1, 1, 1), False, False),
+        ):
+            input_tensor = torch.randint(-3, 4, shape, device=device).to(dtype)
+            if channels_last:
+                input_tensor = input_tensor.contiguous(memory_format=torch.channels_last_3d)
+            out, indices = torch.nn.functional.max_pool3d(
+                input_tensor, kernel, stride, padding, dilation, ceil_mode, return_indices=True
+            )
+            grad_out = make_tensor(out.shape, device=device, dtype=dtype, low=-1, high=1)
+            args = (kernel, stride, padding, dilation, ceil_mode)
+
+            with DeterministicGuard(True):
+                grad_in_1 = torch.ops.aten.max_pool3d_with_indices_backward(
+                    grad_out, input_tensor, *args, indices)
+                grad_in_2 = torch.ops.aten.max_pool3d_with_indices_backward(
+                    grad_out, input_tensor, *args, indices)
+            self.assertEqual(grad_in_1, grad_in_2, atol=0, rtol=0)
+
+            # Reference: scatter-add gradOutput at the saved argmax, in float64 on CPU.
+            n_planes = indices.numel() // indices.shape[-3:].numel()
+            ref = torch.zeros(n_planes, input_tensor.shape[-3:].numel(), dtype=torch.float64)
+            ref.scatter_add_(1, indices.cpu().reshape(n_planes, -1),
+                             grad_out.cpu().double().reshape(n_planes, -1))
+            self.assertEqual(grad_in_1.cpu(), ref.reshape(input_tensor.shape).to(dtype))
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_AdaptiveMaxPool2d(self, device):

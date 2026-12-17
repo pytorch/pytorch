@@ -23,6 +23,9 @@
 #include <ATen/ops/max_pool3d_with_indices_backward_native.h>
 #endif
 
+#include <algorithm>
+#include <limits>
+
 namespace at::native {
 namespace {
 
@@ -287,6 +290,127 @@ void max_pool3d_with_indices_backward_out_frame(
   }
 }
 
+// Deterministic backward for overlapping windows, used when
+// at::globalContext().deterministicAlgorithms() is set: one thread per
+// gradInput element gathers, in a fixed order, the gradOutput elements of every
+// window that covers it and whose saved index is this element. No atomics, and
+// every gradInput element is written. index is the element's offset in
+// gradInput, which is dense in its memory format.
+template <typename scalar_t, typename index_t>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void max_pool3d_with_indices_backward_gather(
+  scalar_t* __restrict__ gradInputData,
+  const scalar_t* __restrict__ gradOutputData,
+  const int64_t* __restrict__ indicesData,
+  const index_t total,
+  int features,
+  int itime, int iheight, int iwidth,
+  int otime, int oheight, int owidth,
+  int kT, int kH, int kW,
+  int dT, int dH, int dW,
+  int pT, int pH, int pW,
+  int dilationT, int dilationH, int dilationW,
+  bool channels_last)
+{
+  using accscalar_t = at::acc_type<scalar_t, /*is_cuda=*/true>;
+  // First and one-past-last output whose (dilated) window can cover input i.
+  auto out_start = [](int i, int pad, int k, int dilation, int stride) {
+    const int extent = (k - 1) * dilation + 1;
+    return i + pad < extent ? 0 : (i + pad - extent) / stride + 1;
+  };
+  auto out_end = [](int i, int pad, int stride, int osize) {
+    return ::min((i + pad) / stride + 1, osize);
+  };
+  CUDA_KERNEL_LOOP_TYPE(index, total, index_t) {
+    index_t rest = index;
+    int channel = 0;
+    if (channels_last) {
+      channel = rest % features;
+      rest /= features;
+    }
+    const int iColumn = rest % iwidth;
+    rest /= iwidth;
+    const int iRow = rest % iheight;
+    rest /= iheight;
+    const int iFrame = rest % itime;
+    // batch * features + feature (channels first) or batch (channels last)
+    rest /= itime;
+    const int64_t inputIndex =
+        (static_cast<int64_t>(iFrame) * iheight + iRow) * iwidth + iColumn;
+
+    const index_t outPlane = static_cast<index_t>(otime) * oheight * owidth;
+    const index_t outStride = channels_last ? features : 1;
+    const index_t outBase =
+        channels_last ? rest * outPlane * features + channel : rest * outPlane;
+
+    const int oT0 = out_start(iFrame, pT, kT, dilationT, dT);
+    const int oT1 = out_end(iFrame, pT, dT, otime);
+    const int oH0 = out_start(iRow, pH, kH, dilationH, dH);
+    const int oH1 = out_end(iRow, pH, dH, oheight);
+    const int oW0 = out_start(iColumn, pW, kW, dilationW, dW);
+    const int oW1 = out_end(iColumn, pW, dW, owidth);
+
+    accscalar_t gradient = accscalar_t(0);
+    for (int oFrame = oT0; oFrame < oT1; ++oFrame) {
+      for (int oRow = oH0; oRow < oH1; ++oRow) {
+        for (int oColumn = oW0; oColumn < oW1; ++oColumn) {
+          const index_t outIndex = outBase +
+              ((static_cast<index_t>(oFrame) * oheight + oRow) * owidth + oColumn) * outStride;
+          if (indicesData[outIndex] == inputIndex) {
+            gradient += static_cast<accscalar_t>(gradOutputData[outIndex]);
+          }
+        }
+      }
+    }
+    gradInputData[index] = static_cast<scalar_t>(gradient);
+  }
+}
+
+template <typename scalar_t>
+void max_pool3d_with_indices_backward_gather_out_frame(
+  scalar_t *gradInputData,
+  const Tensor& gradOutput,
+  const Tensor& indices,
+  int64_t gradInput_numel,
+  int features,
+  int itime, int iheight, int iwidth,
+  int otime, int oheight, int owidth,
+  int kT, int kH, int kW,
+  int dT, int dH, int dW,
+  int pT, int pH, int pW,
+  int dilationT, int dilationH, int dilationW,
+  bool channels_last)
+{
+  constexpr int threads = 256;
+  const int64_t blocks = std::min<int64_t>(
+      ceil_div(gradInput_numel, static_cast<int64_t>(threads)),
+      at::cuda::getCurrentDeviceProperties()->maxGridSize[0]);
+  auto launch = [&](auto index_zero) {
+    using index_t = decltype(index_zero);
+    max_pool3d_with_indices_backward_gather<scalar_t, index_t>
+      <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        gradInputData,
+        gradOutput.const_data_ptr<scalar_t>(),
+        indices.const_data_ptr<int64_t>(),
+        static_cast<index_t>(gradInput_numel),
+        features,
+        itime, iheight, iwidth,
+        otime, oheight, owidth,
+        kT, kH, kW,
+        dT, dH, dW,
+        pT, pH, pW,
+        dilationT, dilationH, dilationW,
+        channels_last);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  if (gradInput_numel <= std::numeric_limits<int>::max() &&
+      gradOutput.numel() <= std::numeric_limits<int>::max()) {
+    launch(int(0));
+  } else {
+    launch(int64_t(0));
+  }
+}
+
 void max_pool3d_with_indices_out_cuda_template(
            Tensor& output,
            Tensor& indices,
@@ -508,7 +632,6 @@ void max_pool3d_with_indices_backward_out_cuda_template(
   } else {
     gradInput.resize_as_(_input, at::MemoryFormat::ChannelsLast3d);
   }
-  gradInput.zero_();
 
   const int64_t nbatch = input.ndimension() == 5 ? input.size(-5) : 1;
   const int64_t nslices = input.size(-4);
@@ -534,7 +657,21 @@ void max_pool3d_with_indices_backward_out_cuda_template(
     otime, oheight, owidth,
     "max_pool3d_with_indices_backward_out_cuda_template()");
 
-  if (gradOutput.numel() == 0) {
+  // Each gradOutput element adds to one gradInput element. When windows do not
+  // overlap (stride >= dilated kernel extent in every dimension) every
+  // gradInput element receives at most one add, so the atomic scatter is
+  // deterministic. Otherwise, in deterministic mode, use the gather kernel,
+  // which writes every element and needs no zero-fill.
+  const bool windows_overlap =
+      dT < (kT - 1) * dilationT + 1 ||
+      dH < (kH - 1) * dilationH + 1 ||
+      dW < (kW - 1) * dilationW + 1;
+  const bool use_gather =
+      windows_overlap && globalContext().deterministicAlgorithms();
+  if (!use_gather || gradOutput.numel() == 0) {
+    gradInput.zero_();
+  }
+  if (gradOutput.numel() == 0 || gradInput.numel() == 0) {
     return;
   }
 
@@ -557,16 +694,30 @@ void max_pool3d_with_indices_backward_out_cuda_template(
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, input.scalar_type(),
     "max_pool3d_with_indices_backward_out_frame",
     [&] {
-      const int64_t totalZ = otime * nslices * nbatch;
       scalar_t *grad_input_data = work_grad_input.mutable_data_ptr<scalar_t>();
 
-      max_pool3d_with_indices_backward_out_frame(
-        grad_input_data, work_grad_output, work_indices,
-        nslices,
-        totalZ,
-        itime, iheight, iwidth,
-        nbatch, otime, oheight, owidth,
-        channels_last);
+      if (use_gather) {
+        max_pool3d_with_indices_backward_gather_out_frame(
+          grad_input_data, work_grad_output, work_indices,
+          work_grad_input.numel(),
+          nslices,
+          itime, iheight, iwidth,
+          otime, oheight, owidth,
+          kT, kH, kW,
+          dT, dH, dW,
+          pT, pH, pW,
+          dilationT, dilationH, dilationW,
+          channels_last);
+      } else {
+        const int64_t totalZ = otime * nslices * nbatch;
+        max_pool3d_with_indices_backward_out_frame(
+          grad_input_data, work_grad_output, work_indices,
+          nslices,
+          totalZ,
+          itime, iheight, iwidth,
+          nbatch, otime, oheight, owidth,
+          channels_last);
+      }
     }
   );
 }
@@ -628,9 +779,6 @@ Tensor& max_pool3d_with_indices_backward_out_cuda(const Tensor& gradOutput,
   const Tensor& indices,
   Tensor& gradInput)
 {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("max_pool3d_with_indices_backward_out_cuda");
   max_pool3d_with_indices_backward_out_cuda_template(
     gradInput,
     gradOutput,
@@ -654,9 +802,6 @@ Tensor max_pool3d_with_indices_backward_cuda(
   bool ceil_mode,
   const Tensor& indices)
 {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("max_pool3d_with_indices_backward_cuda");
   auto gradInput = at::empty(input.sizes(), input.options());
   max_pool3d_with_indices_backward_out_cuda_template(
     gradInput,
