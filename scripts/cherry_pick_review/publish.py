@@ -188,16 +188,27 @@ def policy_failures(
         failures.append("No cherry-pick criterion matches.")
     elif criterion not in allowed:
         failures.append(f"{CRITERIA[criterion]} is not accepted in Phase {phase}.")
-    if verdict["risk"] == "high":
+    # Phase 1 accepts only low-risk changes. Phase 2 accepts release-blocking
+    # fixes, which are not always small, so there only a high risk fails; the
+    # release managers weigh a medium one.
+    risk = verdict["risk"]
+    if phase == 1 and risk != "low":
+        failures.append(f"The change is rated {risk} risk; Phase 1 accepts only low.")
+    elif risk == "high":
         failures.append("The change is rated high risk.")
 
     if "release.diff" not in files_read:
         failures.append("The review did not read the release PR's diff.")
     status = facts.get("diff_comparison", {}).get("status")
-    if status == "differs" and "trunk.diff" not in files_read:
-        failures.append(
-            "The diffs differ, and the review did not read the trunk PR's diff."
-        )
+    if status == "differs":
+        if "trunk.diff" not in files_read:
+            failures.append(
+                "The diffs differ, and the review did not read the trunk PR's diff."
+            )
+        if "diff_comparison.md" not in files_read:
+            failures.append(
+                "The diffs differ, and the review did not read which files differ."
+            )
     return failures
 
 

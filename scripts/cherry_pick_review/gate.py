@@ -33,8 +33,12 @@ under --out for the model and the publisher:
     trunk.diff          the trunk PRs' diffs (untrusted)
     release.diff        the release PRs' diffs (untrusted)
 
-Requests for release-branch-only changes are not reviewed: the gate records
-`skip` and the workflow stops.
+Two kinds of request are not reviewed; the gate records `skip` and the
+workflow stops:
+  - release-branch-only changes;
+  - a revert on the release branch of a trunk PR that was reverted on main,
+    when the gate can verify it (see `verified_trunk_revert`): the release
+    branch then only follows main, and there is nothing to judge.
 """
 
 from __future__ import annotations
@@ -46,8 +50,12 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+
+T = TypeVar("T")
 
 
 API = "https://api.github.com"
@@ -98,6 +106,11 @@ _CHERRY_PICK_TRAILER = re.compile(r"\(cherry picked from commit ([0-9a-f]{7,40})
 # ghstack stack list, "see #123") do not.
 _PR_RESOLVED = "Pull Request resolved: https://github.com/pytorch/pytorch/pull/"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+# Lines in a revert commit's message: `git revert` writes the first, and the
+# `@pytorchbot cherry-pick` revert path adds the second naming the revert on
+# main (a manual `git cherry-pick -x` of that revert adds the trailer above).
+_REVERTS = "This reverts commit "
+_REVERTED_ON_MAIN = "Reverted on main by "
 MAX_COMMIT_MESSAGE = 20_000
 
 # The publisher writes its review into the request comment between these
@@ -152,6 +165,32 @@ def resolved_prs(message: str) -> set[int]:
             if number.isdigit():
                 prs.add(int(number))
     return prs
+
+
+def _sha_line(line: str, prefix: str) -> str | None:
+    """The full SHA after `prefix` on `line`, e.g. `This reverts commit <sha>.`"""
+    if not line.startswith(prefix):
+        return None
+    sha = line[len(prefix) :].rstrip(".")
+    return sha if _SHA.match(sha) else None
+
+
+def revert_trailers(message: str) -> tuple[list[str], list[str]]:
+    """The commits a revert commit undoes, and the reverts on main it copies.
+
+    Parsed line by line; only full SHAs count. The second list comes from
+    `Reverted on main by <sha>.` and `(cherry picked from commit <sha>)`.
+    """
+    reverted, on_main = [], []
+    for line in message[:MAX_COMMIT_MESSAGE].splitlines():
+        line = line.strip()
+        if sha := _sha_line(line, _REVERTS):
+            reverted.append(sha)
+        elif sha := _sha_line(line, _REVERTED_ON_MAIN):
+            on_main.append(sha)
+        elif (m := _CHERRY_PICK_TRAILER.fullmatch(line)) and _SHA.match(m.group(1)):
+            on_main.append(m.group(1))
+    return _unique(reverted), _unique(on_main)
 
 
 def edit_changes_nothing(previous: str, current: str) -> bool:
@@ -365,8 +404,8 @@ def ci_summary(check_runs: list[dict[str, Any]], total: int) -> dict[str, int]:
     return counts
 
 
-def _unique(values) -> list[int]:
-    seen: list[int] = []
+def _unique(values: Iterable[T]) -> list[T]:
+    seen: list[T] = []
     for value in values:
         if value not in seen:
             seen.append(value)
@@ -425,10 +464,11 @@ class GitHub:
         GitHub refuses to render a diff above its own limits (HTTP 406); that
         is reported as truncated with no text rather than failing the run.
         """
+        return self._diff(f"/pulls/{number}")
+
+    def _diff(self, path: str) -> tuple[str, bool]:
         try:
-            raw = self._request(
-                f"/pulls/{number}", accept="application/vnd.github.v3.diff"
-            )
+            raw = self._request(path, accept="application/vnd.github.v3.diff")
         except urllib.error.HTTPError as e:
             if e.code in (406, 422):
                 e.close()
@@ -436,12 +476,66 @@ class GitHub:
             raise
         return raw[:MAX_DIFF].decode("utf-8", "replace"), len(raw) > MAX_DIFF
 
+    def commit_diff(self, sha: str) -> tuple[str, bool]:
+        """A commit's diff, capped at MAX_DIFF, and whether it was cut short."""
+        return self._diff(f"/commits/{sha}")
+
     def is_on_main(self, sha: str) -> bool:
         try:
             status = self.json(f"/compare/main...{sha}").get("status")
         except urllib.error.HTTPError:
             return False
         return status in ("behind", "identical")
+
+
+def verified_trunk_revert(
+    gh: GitHub, request: dict[str, Any], release_branch: str
+) -> bool:
+    """The request reverts, on the release branch, a trunk PR reverted on main.
+
+    `@pytorchbot cherry-pick` makes such a request when the trunk PR landed
+    before the branch cut and was later reverted on main (category "Cherry-pick
+    revert - ..."). There is nothing to judge: the release branch follows main.
+    The request text is not trusted to say so. All of these must hold, or the
+    request is reviewed like any other:
+      - one trunk PR and one release PR, the release PR on the tracker's branch
+        and made of a single commit;
+      - that commit says it reverts commit L and copies the revert R on main;
+      - L and R are on main, R's message says it reverts L, and L is the commit
+        that landed the trunk PR (its `Pull Request resolved:` line);
+      - both diffs are complete and the release PR changes exactly the lines R
+        changed.
+    The commit messages only name L and R; what decides is main's history and
+    the diff, which the requester cannot change.
+    """
+    if len(request["trunk_prs"]) != 1 or len(request["release_prs"]) != 1:
+        return False
+    trunk, number = request["trunk_prs"][0], request["release_prs"][0]
+    pr = gh.json(f"/pulls/{number}")
+    if pr["base"]["ref"] != release_branch:
+        return False
+    commits = gh.json(f"/pulls/{number}/commits?per_page=100")
+    if len(commits) != 1:
+        return False
+    reverted, on_main = revert_trailers(commits[0]["commit"]["message"])
+    if len(reverted) != 1 or len(on_main) != 1:
+        return False
+    landed, revert = reverted[0], on_main[0]
+    if not (gh.is_on_main(revert) and gh.is_on_main(landed)):
+        return False
+    revert_commit = gh.json(f"/commits/{revert}")
+    if revert_trailers(revert_commit["commit"]["message"])[0] != [landed]:
+        return False
+    if trunk not in resolved_prs(gh.json(f"/commits/{landed}")["commit"]["message"]):
+        return False
+    release_diff, cut = gh.diff(number)
+    main_diff, main_cut = gh.commit_diff(revert)
+    if not (
+        diff_is_complete(release_diff, cut, pr["changed_files"])
+        and diff_is_complete(main_diff, main_cut, len(revert_commit.get("files", [])))
+    ):
+        return False
+    return compare_diffs(main_diff, release_diff)["status"] == "identical"
 
 
 def _labels(obj: dict[str, Any]) -> list[str]:
@@ -500,6 +594,8 @@ def collect(
     )
     if is_release_only(request):
         return skip("release_branch_only_change")
+    if verified_trunk_revert(gh, request, release["release_branch"]):
+        return skip("revert_of_a_trunk_revert")
     facts["request"]["imitates_review"] = imitates_review(body)
     _write(
         out,

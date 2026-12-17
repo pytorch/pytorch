@@ -31,8 +31,10 @@ from scripts.cherry_pick_review.gate import (
     parse_request,
     resolved_prs,
     revert_state,
+    revert_trailers,
     strip_review,
     tracker_release,
+    verified_trunk_revert,
 )
 from scripts.cherry_pick_review.publish import (
     END,
@@ -681,9 +683,23 @@ class TestPolicy(unittest.TestCase):
             "granted only by the release managers",
         )
 
-    def test_high_risk(self) -> None:
-        self.assertDowngraded(FACTS, _verdict(risk="high"), "rated high risk")
-        medium = enforce_policy(_verdict(risk="medium"), FACTS, READ_BOTH)
+    def test_phase_1_approves_only_low_risk(self) -> None:
+        self.assertDowngraded(
+            FACTS,
+            _verdict(risk="medium"),
+            "rated medium risk; Phase 1 accepts only low",
+        )
+        self.assertDowngraded(
+            FACTS, _verdict(risk="high"), "rated high risk; Phase 1 accepts only low"
+        )
+
+    def test_phase_2_rejects_only_high_risk(self) -> None:
+        phase2 = _facts(**{"tracker.phase": 2})
+        blocking = {"criterion": "phase2_release_blocking"}
+        self.assertDowngraded(
+            phase2, _verdict(risk="high", **blocking), "rated high risk."
+        )
+        medium = enforce_policy(_verdict(risk="medium", **blocking), phase2, READ_BOTH)
         self.assertEqual(medium["verdict"], "likely_approve")
 
     def test_the_release_diff_must_be_read(self) -> None:
@@ -697,10 +713,15 @@ class TestPolicy(unittest.TestCase):
             differs,
             _verdict(),
             "did not read the trunk PR's diff",
-            read=["release.diff"],
+            read=["release.diff", "diff_comparison.md"],
         )
-        both = enforce_policy(_verdict(), differs, READ_BOTH)
-        self.assertEqual(both["verdict"], "likely_approve")
+        self.assertDowngraded(
+            differs, _verdict(), "did not read which files differ", read=READ_BOTH
+        )
+        everything = enforce_policy(
+            _verdict(), differs, READ_BOTH + ["diff_comparison.md"]
+        )
+        self.assertEqual(everything["verdict"], "likely_approve")
 
     def test_checks_never_raise_a_verdict(self) -> None:
         for verdict in ("likely_deny", "needs_info"):
@@ -803,6 +824,137 @@ class HostileGitHub:
 
     def check_runs(self, sha: str):
         return {"check_runs": [], "total_count": 0}
+
+
+LANDED = "1" * 40
+MAIN_REVERT = "2" * 40
+REVERT_DIFF = (
+    "diff --git a/torch/x.py b/torch/x.py\n--- a/torch/x.py\n+++ b/torch/x.py\n"
+    "@@ -1,2 +1,2 @@\n-new = 1\n+old = 1\n"
+)
+
+
+class FakeRevert:
+    """A trunk PR #10 landed as LANDED, reverted on main by MAIN_REVERT, and
+    release PR #20 that reverts it on release/2.16, as @pytorchbot makes it."""
+
+    COMMENT = (
+        "Link to landed trunk PR (if applicable):\n* #10\n\n"
+        "Link to release branch PR:\n* #20\n\n"
+        "Criteria Category:\nCherry-pick revert - Critical\n"
+    )
+
+    def __init__(self, **changes) -> None:
+        self.release_message = (
+            'Revert "Change x (#10)"\n\n'
+            f"This reverts commit {LANDED}.\n\n"
+            f"Reverted on main by {MAIN_REVERT}.\n"
+        )
+        self.revert_message = (
+            f'Revert "Change x (#10)"\n\nThis reverts commit {LANDED}.\n\n'
+            "Reverted #10 on behalf of someone\n"
+        )
+        self.landed_message = (
+            "Change x (#10)\n\n"
+            "Pull Request resolved: https://github.com/pytorch/pytorch/pull/10\n"  # @lint-ignore
+        )
+        self.base = "release/2.16"
+        self.release_diff = REVERT_DIFF
+        self.on_main = {LANDED, MAIN_REVERT}
+        self.commits = 1
+        self.__dict__.update(changes)
+
+    def json(self, path: str):
+        responses = {
+            "/issues/207155": {
+                "title": "[v.2.16.0] Release Tracker",
+                "labels": [{"name": "release tracker"}],
+            },
+            "/issues/comments/1": {
+                "issue_url": "https://api.github.com/repos/pytorch/pytorch/issues/207155",  # @lint-ignore
+                "author_association": "MEMBER",
+                "user": {"login": "pytorchbot"},
+                "body": self.COMMENT,
+            },
+            "/pulls/20": {"base": {"ref": self.base}, "changed_files": 1},
+            "/pulls/20/commits?per_page=100": [
+                {"commit": {"message": self.release_message}}
+            ]
+            * self.commits,
+            f"/commits/{MAIN_REVERT}": {
+                "commit": {"message": self.revert_message},
+                "files": [{"filename": "torch/x.py"}],
+            },
+            f"/commits/{LANDED}": {"commit": {"message": self.landed_message}},
+        }
+        return responses[path]
+
+    def is_on_main(self, sha: str) -> bool:
+        return sha in self.on_main
+
+    def diff(self, number: int):
+        return self.release_diff, False
+
+    def commit_diff(self, sha: str):
+        return REVERT_DIFF, False
+
+
+class TestTrunkRevert(unittest.TestCase):
+    REQUEST = {"trunk_prs": [10], "release_prs": [20]}
+
+    def verified(self, **changes) -> bool:
+        return verified_trunk_revert(
+            FakeRevert(**changes), self.REQUEST, "release/2.16"
+        )
+
+    def test_trailers(self) -> None:
+        message = (
+            f"This reverts commit {LANDED}.\n"
+            f"Reverted on main by {MAIN_REVERT}.\n"
+            "This reverts commit 1234567.\n"  # short SHAs do not count
+        )
+        self.assertEqual(revert_trailers(message), ([LANDED], [MAIN_REVERT]))
+        picked = (
+            f"This reverts commit {LANDED}.\n(cherry picked from commit {MAIN_REVERT})"
+        )
+        self.assertEqual(revert_trailers(picked), ([LANDED], [MAIN_REVERT]))
+
+    def test_a_pytorchbot_revert_request_is_skipped(self) -> None:
+        self.assertTrue(self.verified())
+        with tempfile.TemporaryDirectory() as out:
+            facts = collect(FakeRevert(), 207155, 1, Path(out))
+        self.assertTrue(facts["skip"])
+        self.assertEqual(facts["skip_reason"], "revert_of_a_trunk_revert")
+
+    def test_a_release_diff_that_is_not_the_revert_is_reviewed(self) -> None:
+        extra = REVERT_DIFF + (
+            "diff --git a/torch/y.py b/torch/y.py\n--- a/torch/y.py\n"
+            "+++ b/torch/y.py\n@@ -1 +1 @@\n-a\n+b\n"
+        )
+        self.assertFalse(self.verified(release_diff=extra))
+
+    def test_the_chain_must_hold_on_main(self) -> None:
+        # The revert or the landed commit is not on main.
+        self.assertFalse(self.verified(on_main={LANDED}))
+        self.assertFalse(self.verified(on_main={MAIN_REVERT}))
+        # The revert on main undoes another commit.
+        other = FakeRevert().revert_message.replace(LANDED, "3" * 40)
+        self.assertFalse(self.verified(revert_message=other))
+        # The reverted commit landed another PR.
+        landed_11 = FakeRevert().landed_message.replace("pull/10", "pull/11")
+        self.assertFalse(self.verified(landed_message=landed_11))
+
+    def test_the_release_pr_shape(self) -> None:
+        self.assertFalse(self.verified(base="main"))
+        self.assertFalse(self.verified(commits=2))
+        self.assertFalse(self.verified(release_message="Revert x\n"))
+        self.assertFalse(
+            verified_trunk_revert(
+                FakeRevert(),
+                {"trunk_prs": [10, 11], "release_prs": [20]},
+                "release/2.16",
+            )
+        )
 
 
 class TestFactsHoldNoUserText(unittest.TestCase):
