@@ -57,28 +57,84 @@ def _active_devices() -> list[str]:
 DEVICES = _active_devices()
 
 
+# One thread posts RDMA writes with immediate on the send queue, rings the
+# doorbell, and polls the send and receive CQs. Write i copies src[i] to dst[i]
+# with immediate data i. The kernel stops at the first bad completion.
+POST_AND_POLL = r"""
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+struct Queues {
+  u64 sq, sq_cnt, qpn, sq_dbrec, bf, scq, scq_cnt, scq_dbrec;
+  u64 rq_dbrec, rq_cnt, rcq, rcq_cnt, rcq_dbrec, cqe_size;
+  u64 src, lkey, dst, rkey;
+};
+
+__device__ u32 be32(u32 x) { return __byte_perm(x, 0, 0x0123); }
+__device__ u64 be64(u64 x) { return ((u64)be32(x) << 32) | be32(x >> 32); }
+__device__ u64 now() {
+  u64 t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__device__ void st_sys(u64 p, u32 v) {
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+// Returns the last 8 bytes of entry ci, or 0 at the deadline. Checks only
+// the owner bit.
+__device__ u64 poll(u64 cq, u64 cnt, u64 size, u32 ci, u64 deadline) {
+  u64 at = cq + (ci & (cnt - 1)) * size + size - 8;
+  u32 owner = (ci / cnt) & 1;
+  while (now() < deadline) {
+    u64 tail;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(tail) : "l"(at) : "memory");
+    if (((tail >> 56) & 1) == owner) return tail;
+  }
+  return 0;
+}
+
+extern "C" __global__ void post_and_poll(const Queues* q, int writes, u64* out) {
+  u64 deadline = now() + 10000000000ull;
+  for (u32 i = 0; i < writes; ++i) {
+    volatile u64* wqe = (volatile u64*)(q->sq + (i & (q->sq_cnt - 1)) * 64);
+    // Control (RDMA write with immediate, 3 segments, CQ update), remote
+    // address, data segments.
+    wqe[0] = ((u64)be32((q->qpn << 8) | 3) << 32) | be32(((i & 0xFFFF) << 8) | 0x09);
+    wqe[1] = ((u64)be32(i) << 32) | (0x08ull << 24);
+    wqe[2] = be64(q->dst + 8 * i);
+    wqe[3] = be32(q->rkey);
+    wqe[4] = ((u64)be32(q->lkey) << 32) | be32(8);
+    wqe[5] = be64(q->src + 8 * i);
+    __threadfence_system();
+    st_sys(q->sq_dbrec, be32((i + 1) & 0xFFFF));
+    __threadfence_system();
+    u64 bell = ((u64)be32(q->qpn << 8) << 32) | be32(((i + 1) & 0xFFFF) << 8);
+    asm volatile("st.mmio.relaxed.sys.global.u64 [%0], %1;" ::"l"(q->bf), "l"(bell) : "memory");
+    u64 sent = poll(q->scq, q->scq_cnt, q->cqe_size, i, deadline);
+    u64 got = sent ? poll(q->rcq, q->rcq_cnt, q->cqe_size, i, deadline) : 0;
+    out[1] = sent;
+    out[2] = got;
+    if (!sent || !got) return;
+    const volatile u32* cqe = (const volatile u32*)(
+        q->rcq + (i & (q->rcq_cnt - 1)) * q->cqe_size + q->cqe_size - 64);
+    u32 imm = be32(cqe[9]), bytes = be32(cqe[11]);
+    out[3] = ((u64)imm << 32) | bytes;
+    u32 counter = (((sent >> 32) & 0xFF) << 8) | ((sent >> 40) & 0xFF);
+    if ((sent >> 60) != 0 || (got >> 60) != 1 || counter != (i & 0xFFFF) ||
+        imm != i || bytes != 8)
+      return;
+    st_sys(q->scq_dbrec, be32((i + 1) & 0xFFFFFF));
+    st_sys(q->rcq_dbrec, be32((i + 1) & 0xFFFFFF));
+    st_sys(q->rq_dbrec, be32((q->rq_cnt + i + 1) & 0xFFFF));
+    out[0] = i + 1;
+  }
+}
+"""
+
+
 def _gid_index(ctx: "rdma.Context") -> int:
-    if GID_INDEX is not None:
-        return int(GID_INDEX)
-    types = os.path.join(SYSFS, ctx.name, "ports", str(PORT), "gid_attrs", "types")
-    best, best_score = None, -1
-    for index in range(ctx.query_port(PORT).gid_tbl_len):
-        gid = ctx.query_gid(PORT, index)
-        if gid == bytes(16):
-            continue
-        try:
-            with open(os.path.join(types, str(index))) as f:
-                kind = f.read().strip()
-        except OSError:
-            kind = ""
-        score = (4 if "v2" in kind.lower() else 0) + (
-            0 if gid[:2] == b"\xfe\x80" else 2
-        )
-        if score > best_score:
-            best, best_score = index, score
-    if best is None:
-        raise unittest.SkipTest(f"{ctx.name} has no usable GID")
-    return best
+    return int(GID_INDEX) if GID_INDEX is not None else rdma.default_gid_index(ctx)
 
 
 def _poll(test: TestCase, cq: "rdma.CompletionQueue", count: int = 1):
@@ -510,6 +566,97 @@ class TestRdmaCudaMemory(TestCase):
         )
         _poll(self, a.send_cq)
         self.assertEqual(back, src * 2)
+
+    def test_nearest_devices(self):
+        names = rdma.nearest_devices(0)
+        self.assertGreater(len(names), 0)
+        self.assertEqual(names, sorted(names))
+        self.assertLessEqual(set(names), {d.name for d in rdma.get_device_list()})
+        rates = set()
+        for name in names:
+            with open(os.path.join(SYSFS, name, "ports", str(PORT), "rate")) as f:
+                rates.add(f.read().split()[0])
+        self.assertEqual(len(rates), 1)
+
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_gpu_queues(self, pair):
+        a, b = _endpoints(self, pair)
+        if not mlx5.is_supported(a.ctx) or not mlx5.is_supported(b.ctx):
+            self.skipTest("needs mlx5 devices and libmlx5")
+        gpu = mlx5.map_queues([a.qp, b.qp])
+        self.addCleanup(gpu.close)
+        send, recv = gpu.queues
+        self.assertEqual((send.qpn, recv.qpn), (a.qp.qp_num, b.qp.qp_num))
+        self.assertEqual(send.send_cq.cqe_size, recv.recv_cq.cqe_size)
+        # The doorbell records of a context share pages.
+        cq = a.ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = a.pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
+        with self.assertRaisesRegex(RuntimeError, "already mapped"):
+            mlx5.map_queues([qp])
+        # Wrap every ring at least twice, so the owner bit changes both ways.
+        cqs = (send.send_cq.cqe_cnt, recv.recv_cq.cqe_cnt)
+        writes = 2 * max(send.sq_wqe_cnt, recv.rq_wqe_cnt, *cqs) + 1
+        src = torch.arange(1000, 1000 + writes, dtype=torch.int64)
+        dst = torch.zeros(writes, dtype=torch.int64)
+        src_mr, dst_mr = a.register(src), b.register(dst)
+        # The order of struct Queues in POST_AND_POLL.
+        fields = [
+            send.sq_buf,
+            send.sq_wqe_cnt,
+            send.qpn,
+            send.sq_dbrec,
+            send.bf_reg,
+            send.send_cq.buf,
+            send.send_cq.cqe_cnt,
+            send.send_cq.dbrec,
+            recv.rq_dbrec,
+            recv.rq_wqe_cnt,
+            recv.recv_cq.buf,
+            recv.recv_cq.cqe_cnt,
+            recv.recv_cq.dbrec,
+            send.send_cq.cqe_size,
+            src.data_ptr(),
+            src_mr.lkey,
+            dst.data_ptr(),
+            dst_mr.rkey,
+        ]
+        queues = torch.tensor(fields, dtype=torch.int64, device="cuda")
+        out = torch.zeros(4, dtype=torch.int64, device="cuda")
+        kernel = torch.cuda._compile_kernel(POST_AND_POLL, "post_and_poll")
+        kernel(args=[queues, writes, out])
+        done, sent, got, imm_bytes = (v % (1 << 64) for v in out.tolist())
+        msg = f"send CQE 0x{sent:x}, receive CQE 0x{got:x}, imm/bytes 0x{imm_bytes:x}"
+        self.assertEqual(done, writes, msg)
+        self.assertEqual(dst, src)
+
+    def test_gpu_queues_release_on_failure(self):
+        a, b = _endpoints(self, "one_nic")
+        if not mlx5.is_supported(a.ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        a.qp.post_recv(0)
+        with self.assertRaisesRegex(RuntimeError, "host posted"):
+            mlx5.map_queues([b.qp, a.qp])
+        # The failed call closed the export of b.qp.
+        b.qp.close()
+
+    def test_gpu_queues_without_receives(self):
+        ctx = rdma.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = pd.create_qp(cq, cq, max_recv_wr=0)
+        self.addCleanup(qp.close)
+        with mlx5.map_queues([qp]) as gpu:
+            (queue,) = gpu.queues
+            self.assertEqual((queue.rq_wqe_cnt, queue.rq_buf), (0, 0))
+            self.assertEqual(queue.send_cq, queue.recv_cq)
+        self.assertTrue(gpu.closed)
 
 
 instantiate_parametrized_tests(TestRdmaVerbs)
