@@ -2291,12 +2291,18 @@ class FakeTensor(Tensor):
         has_scalar_only_inputs = False
         is_cpu_zero_dim = None
 
-        # find_common_device in aten/src/ATen/FakeFallbackKernel.cpp hardcodes
-        # the ops of these three sets for the C++ fake fallback; keep them in sync
+        # Keep these sets in sync with _find_common_device in
+        # torch/csrc/FakeFallbackKernel.cpp.
 
         # list of ops which can have args(tensor/tensorList) in mixed device
         mixed_device_fns = ordered_set(
             aten._foreach_copy.default,
+        )
+
+        # These ops keep the destination device when the value is a scalar tensor.
+        scalar_value_mixed_device_fns = ordered_set(
+            aten.fill.Tensor,
+            aten.fill_.Tensor,
         )
 
         # These in-place ops keep the destination tensor's device even if the
@@ -2342,6 +2348,12 @@ class FakeTensor(Tensor):
             is_bypass_zero_dim_cpu_tensor_check_op = (
                 func in bypass_zero_dim_cpu_tensor_check_ops
             )
+
+            if func in scalar_value_mixed_device_fns and t.dim() == 0:
+                # A meta value has no data to materialize on a real destination.
+                if is_device_meta(device):
+                    raise FakeTensorDeviceMismatchError(func, common_device, device)
+                return
 
             # mismatching devices !
             # if current tensor is cpu 0 dim, defer to existing device

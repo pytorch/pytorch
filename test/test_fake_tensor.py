@@ -2672,6 +2672,45 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                         x, w, b, [1, 1], [1, 1], [1, 1], False, [0, 0], 1
                     )
 
+    _fill_modes = [
+        subtest(FakeTensorMode, name="python"),
+        subtest(CppFakeTensorMode, name="cpp"),
+    ]
+
+    @onlyAccelerator
+    @parametrize("mode_cls", _fill_modes)
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device(self, device, mode_cls, shape):
+        device_pairs = [("cpu", device), (device, "cpu")]
+        if torch.accelerator.device_count() >= 2:
+            device_pairs.append((device, f"{self.device_type}:1"))
+
+        for op in (aten.fill.Tensor, aten.fill_.Tensor):
+            for destination_device, value_device in device_pairs:
+                with (
+                    self.subTest(
+                        op=op,
+                        destination_device=destination_device,
+                        value_device=value_device,
+                    ),
+                    mode_cls(),
+                ):
+                    destination = torch.empty(shape, device=destination_device)
+                    value = torch.tensor(1.0, device=value_device)
+                    result = op(destination, value)
+                    self.assertEqual(result.device, destination.device)
+                    self.assertTrue(is_fake_tensor(result))
+
+    @parametrize("mode_cls", _fill_modes)
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device_rejects_meta_value(self, device, mode_cls, shape):
+        for op in (aten.fill.Tensor, aten.fill_.Tensor):
+            with self.subTest(op=op), mode_cls():
+                destination = torch.empty(shape, device=device)
+                value = torch.empty((), device="meta")
+                with self.assertRaises(FakeTensorDeviceMismatchError):
+                    op(destination, value)
+
     @onlyAccelerator
     @parametrize("reverse", [False, True])
     @parametrize("constant", [False, True])

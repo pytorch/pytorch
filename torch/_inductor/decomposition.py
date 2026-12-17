@@ -22,6 +22,7 @@ from torch._decomp.decompositions import (
     _index_add,
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
     embedding_dense_backward as decomp_embedding_dense_backward,
+    fill_tensor as decomp_fill_tensor,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
 )
@@ -127,6 +128,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.clamp_max,
     aten.clamp_min,
     aten.embedding_dense_backward,  # we fall back on xpu
+    aten.fill.Tensor,  # we conditionally call this decomp
     aten.native_layer_norm,  # we fall back on mtia
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
@@ -443,6 +445,45 @@ def full(
         kwargs["dtype"] = type_to_dtype(type(fill_value))
         return torch.full(size, fill_value, **kwargs)
     return NotImplemented
+
+
+def _fill_can_overflow(src: torch.dtype, dst: torch.dtype) -> bool:
+    if torch.bool in (src, dst):
+        return False
+    if src.is_complex and not dst.is_complex:
+        return True  # A nonzero imaginary part is an error.
+    if src.is_floating_point and dst.is_floating_point and dst.itemsize == 1:
+        # Float8 formats can have equal finite ranges but differ in support for inf.
+        return True
+    if src.is_floating_point and not (dst.is_floating_point or dst.is_complex):
+        return True  # Even if all finite values fit, NaN and infinity do not.
+
+    def limits(dtype: torch.dtype) -> torch.finfo | torch.iinfo:
+        if dtype.is_floating_point or dtype.is_complex:
+            return torch.finfo(dtype)
+        return torch.iinfo(dtype)
+
+    source, dest = limits(src), limits(dst)
+    return source.min < dest.min or source.max > dest.max
+
+
+@register_decomposition(aten.fill.Tensor)
+def fill_tensor(self: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    # Native cross-device fill extracts a scalar and checks for overflow.
+    # Keep the fusible copy decomposition when the conversion cannot overflow.
+    if (
+        self.device != value.device
+        and self.dtype != value.dtype
+        and _fill_can_overflow(value.dtype, self.dtype)
+    ):
+        # Convert a CPU scalar once with native overflow checks and rounding.
+        # Broadcasting the converted scalar can then fuse with its consumers.
+        # A copy into an empty output could eliminate the overflow check.
+        if value.device.type == "cpu" and statically_known_true(self.numel() > 1):
+            scalar = aten.fill.Tensor(self.new_empty(()), value)
+            return aten.copy(self, scalar)
+        return NotImplemented
+    return decomp_fill_tensor(self, value)
 
 
 @register_decomposition([aten.index_add])

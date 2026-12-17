@@ -4320,6 +4320,9 @@ make_fallback(aten._efficient_attention_backward.default, sdpa_constraint)
 make_fallback(aten.index_reduce)
 make_fallback(aten.repeat_interleave.Tensor, override_decomp=True)
 
+# Reached when the Inductor fill_tensor decomposition defers to checked scalar fill.
+make_fallback(aten.fill.Tensor, override_decomp=True)
+
 make_fallback(aten._weight_norm_interface_backward.default, require_contiguous)
 
 

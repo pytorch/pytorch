@@ -22220,6 +22220,90 @@ if RUN_GPU or HAS_MPS:
         common = check_model_gpu
         device = GPU_TYPE
 
+        def test_full_cross_device_scalar_widening(self):
+            def fn(x, value):
+                return x + torch.full(x.shape, value, dtype=x.dtype, device=x.device)
+
+            x = torch.ones(16, device=self.device, dtype=torch.float32)
+            value = torch.tensor(1.5, dtype=torch.float16)
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), x, value
+            )
+            self.assertEqual(result, fn(x, value), exact_device=True)
+            self.assertNotIn("aten.fill.Tensor", "".join(codes))
+
+        def _check_fill_overflow(self, fn, value, overflow_value):
+            compiled = torch.compile(fn, fullgraph=True)
+            self.assertEqual(
+                compiled(value), fn(value), exact_device=True, atol=0, rtol=0
+            )
+
+            value.fill_(overflow_value)
+            with self.assertRaisesRegex(RuntimeError, "overflow"):
+                fn(value)
+            # The C++ wrapper reports the failed dispatcher call without the
+            # underlying overflow message.
+            msg = (
+                r'aoti_torch_call_dispatcher\("aten::fill", "Tensor", .*\)'
+                r" API call failed"
+                if config.cpp_wrapper
+                else "overflow"
+            )
+            with self.assertRaisesRegex(RuntimeError, msg):
+                compiled(value)
+
+        def test_full_cross_device_scalar_fill_size(self):
+            from torch._inductor.decomposition import select_decomp_table
+
+            dest = torch.empty(16, device=self.device, dtype=torch.float16)
+            gm = make_fx(aten.fill.Tensor, decomposition_table=select_decomp_table())(
+                dest, torch.tensor(1.5, dtype=torch.float32)
+            )
+            # Only the checked scalar conversion should reach native fill.
+            (fill,) = gm.graph.find_nodes(op="call_function", target=aten.fill.Tensor)
+            self.assertEqual(fill.meta["val"].shape, ())
+
+        def test_full_cross_device_scalar_narrowing(self):
+            def fn(value):
+                return (
+                    torch.full((16,), value, dtype=torch.float16, device=self.device)
+                    - 1
+                )
+
+            # The fill must round to half before the subtraction.
+            value = torch.tensor(1.0004, dtype=torch.float32)
+            self._check_fill_overflow(fn, value, 70000)
+
+        def test_full_cross_device_scalar_int_to_half_overflow(self):
+            def fn(value):
+                return torch.full((2,), value, dtype=torch.float16, device=self.device)
+
+            self._check_fill_overflow(fn, torch.tensor(3, dtype=torch.int64), 70000)
+
+        @requires_cuda_and_triton
+        def test_full_cross_device_scalar_empty_overflow(self):
+            def fn(value):
+                return torch.full((0,), value, dtype=torch.float16, device=self.device)
+
+            self._check_fill_overflow(fn, torch.tensor(3.0), 70000.0)
+
+        def test_full_cross_device_scalar_overflow(self):
+            def fn(value):
+                return torch.full((2,), value, dtype=torch.uint8, device="cpu")
+
+            value = torch.tensor(3.0, device=self.device)
+            self._check_fill_overflow(fn, value, 300.0)
+
+        @requires_cuda_and_triton
+        def test_full_cross_device_scalar_float8_inf(self):
+            def fn(value):
+                return torch.full(
+                    (4,), value, dtype=torch.float8_e5m2fnuz, device=self.device
+                )
+
+            value = torch.tensor(1.0, dtype=torch.float8_e5m2)
+            self._check_fill_overflow(fn, value, float("inf"))
+
         @requires_cuda_and_triton
         def test_noncontiguous_reshape_cat_backward(self):
             # Cross the 1024-element padding threshold with a non-aligned width.
