@@ -19,17 +19,23 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import torch
 from torch.testing._internal.common_distributed import (
+    at_least_x_gpu,
+    at_least_x_gpu_in_world,
     MultiProcessTestCase,
+    node_count,
     require_n_gpus_for_nccl_backend,
     requires_world_size,
     skip_if_lt_x_gpu,
+    skip_if_lt_x_gpu_in_world,
     skip_if_no_gpu,
     skip_if_small_worldsize,
     TEST_SKIPS,
+    world_device_count,
 )
 from torch.testing._internal.common_utils import IS_SANDCASTLE, run_tests, TestCase
 
@@ -234,6 +240,78 @@ class TestSkippedReason(TestCase):
         ):
             Skipped("test_fn").setUp()
         spawn_setup.assert_not_called()
+
+
+class TestWorldDeviceCount(TestCase):
+    """Device-count gates measure the world not just its local node's share."""
+
+    @contextmanager
+    def _launch(self, world_size=None, local_world_size=None):
+        with patch.dict(os.environ):
+            os.environ.pop("WORLD_SIZE", None)
+            os.environ.pop("LOCAL_WORLD_SIZE", None)
+            if world_size is not None:
+                os.environ["WORLD_SIZE"] = str(world_size)
+            if local_world_size is not None:
+                os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
+            yield
+
+    def test_node_count_defaults_to_one(self):
+        for world_size, local_world_size in (
+            (None, None),
+            (4, None),
+            (None, 2),
+            (0, 0),
+            ("x", 2),
+        ):
+            with self.subTest(world_size=world_size):
+                with self._launch(world_size, local_world_size):
+                    self.assertEqual(node_count(), 1)
+
+    def test_node_count_from_launch_geometry(self):
+        with self._launch(4, 2):
+            self.assertEqual(node_count(), 2)
+
+    def test_world_device_count_spans_nodes(self):
+        with (
+            self._launch(4, 2),
+            patch.object(torch.accelerator, "device_count", return_value=2),
+        ):
+            self.assertEqual(world_device_count(), 4)
+
+    def test_world_gate_runs_when_only_the_world_has_the_devices(self):
+        # 2 nodes x 1 GPU: a node-local gate skips the whole suit and exits 0.
+        with (
+            self._launch(2, 1),
+            patch.object(torch.accelerator, "is_available", return_value=True),
+            patch.object(torch.accelerator, "device_count", return_value=1),
+        ):
+            self.assertTrue(at_least_x_gpu_in_world(2))
+            # The node-local gate must NOT widen with it: tests that need two
+            # devices in one process are still unsatisfiable here
+            self.assertFalse(at_least_x_gpu(2))
+
+    def test_gate_still_skips_on_one_node(self):
+        with (
+            self._launch(),
+            patch.object(torch.accelerator, "is_available", return_value=True),
+            patch.object(torch.accelerator, "device_count", return_value=1),
+        ):
+            self.assertFalse(at_least_x_gpu(2))
+            self.assertFalse(at_least_x_gpu_in_world(2))
+
+    def test_world_gate_stamps_this_nodes_share(self):
+        with (
+            self._launch(8, 2),
+            patch.object(torch.accelerator, "device_count", return_value=2),
+        ):
+
+            @skip_if_lt_x_gpu_in_world(8)
+            def t(self):
+                pass
+
+            # 4 nodes x 2 GPUs. All runners should read 2.
+            self.assertEqual(t._min_gpus_required, 2)
 
 
 if __name__ == "__main__":
