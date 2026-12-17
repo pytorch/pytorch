@@ -637,6 +637,8 @@ class TestViewOps(TestCase):
         ):
             t.expand(2**40, size)
 
+    # Lazy checks contiguous storage size, which overflows for this expanded view.
+    @skipLazy
     def test_expand_large_numel(self, device):
         size = 2**31 + 1
         t = torch.tensor(1.0, device=device)
