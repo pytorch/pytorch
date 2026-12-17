@@ -1054,16 +1054,24 @@ def pynumber_float(
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)
-        if res.python_type() is not float:
-            raise_type_error(
-                tx,
-                f"__float__ returned non-float (type {res.python_type_name()})",
-            )
-        return res
+        if res.python_type() is float:
+            return res
+        if not issubclass(res.python_type(), float):
+            if sys.version_info >= (3, 15):
+                err_msg = f"{obj.python_qualified_name()}.__float__() must return a float, not {res.python_qualified_name()}"
+            else:
+                err_msg = f"{obj.python_type_name()}.__float__ returned non-float (type {res.python_type_name()})"
+            raise_type_error(tx, err_msg)
+        # A strict float subclass is converted to an exact float (CPython also
+        # emits a DeprecationWarning, which Dynamo does not model).
+        return pyfloat_as_double(tx, res)
 
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1674-L1685
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        index = pynumber_index(tx, obj)
+        if index.is_python_constant():
+            return ConstantVariable.create(pylong_as_double(tx, index))
+        return index.nb_float_impl(tx)
 
     # PyFloat_FromString fallback — handles str and bytes.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1691
