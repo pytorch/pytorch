@@ -1659,28 +1659,34 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         symbol, directly (sym_max(y, 1)) or through another such op
         (sym_max(y, 1) // 1), becomes the symbol's provider, so forcing its lazy
         proxy (thunkified, as under AOTAutograd) must not resolve y back to
-        itself and recurse forever.
+        itself and recurse forever. That also holds when a tensor size with the
+        same symbol is tracked, and reuses that proxy, before it is forced.
         """
         from torch.fx.experimental.proxy_tensor import (
             disable_proxy_modes_tracing,
             maybe_enable_thunkify,
         )
 
-        def make_f(size_fn):
+        def make_f(size_fn, reuse_before_force):
             def f(x):
                 with maybe_enable_thunkify():
                     with disable_proxy_modes_tracing():
                         y = x.shape[0] * 2 // 2
-                    return x.new_zeros(size_fn(y))
+                    size = size_fn(y)
+                    if reuse_before_force:
+                        x = x.new_zeros(x.shape[0] + 1)[1:]
+                    return x.new_zeros(size)
 
             return f
 
-        for name, size_fn in [
-            ("direct", lambda y: torch.sym_max(y, 1)),
-            ("indirect", lambda y: torch.sym_max(y, 1) // 1),
+        for name, size_fn, reuse_before_force in [
+            ("direct", lambda y: torch.sym_max(y, 1), False),
+            ("indirect", lambda y: torch.sym_max(y, 1) // 1, False),
+            ("reuse_before_force", lambda y: torch.sym_max(y, 1), True),
         ]:
             with self.subTest(name):
-                gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
+                f = make_f(size_fn, reuse_before_force)
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
 
     def test_build_proxy_untracked_symint_rounding(self):
@@ -2016,11 +2022,10 @@ class f(torch.nn.Module):
     def forward(self, a_1: "f32[s75, s96]", b_1: "f32[s57, s96]"):
         # No stacktrace found for following nodes
         sym_size_int: "Sym(s75)" = torch.ops.aten.sym_size.int(a_1, 0)
-        sym_size_int_1: "Sym(s57)" = torch.ops.aten.sym_size.int(b_1, 0)
+        sym_size_int_1: "Sym(s57)" = torch.ops.aten.sym_size.int(b_1, 0);  b_1 = None
         add: "Sym(s57 + s75)" = sym_size_int + sym_size_int_1;  sym_size_int = sym_size_int_1 = None
         sym_size_int_2: "Sym(s96)" = torch.ops.aten.sym_size.int(a_1, 1)
-        sym_size_int_3: "Sym(s96)" = torch.ops.aten.sym_size.int(b_1, 1);  b_1 = None
-        add_1: "Sym(2*s96)" = sym_size_int_2 + sym_size_int_3;  sym_size_int_2 = sym_size_int_3 = None
+        add_1: "Sym(2*s96)" = sym_size_int_2 + sym_size_int_2;  sym_size_int_2 = None
         new_empty: "f32[s57 + s75, 2*s96]" = torch.ops.aten.new_empty.default(a_1, [add, add_1], pin_memory = False);  a_1 = add = add_1 = None
         native_dropout = torch.ops.aten.native_dropout.default(new_empty, 0.5, True);  new_empty = None
         getitem: "f32[s57 + s75, 2*s96]" = native_dropout[0]
@@ -4596,6 +4601,19 @@ class TestUnbacked(TestCase):
         rebind_unbacked(shape_env, node, result)
 
         self.assertEqual(shape_env.replacements[old_expr], result_expr)
+
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
+    )
+    def test_unbacked_eq_multiple_of_backed_near_int_max(self):
+        @torch.compile(fullgraph=True, dynamic=True, backend="eager")
+        def f(x, ids):
+            mask = (ids == 7).unsqueeze(-1).expand_as(x)
+            torch._check(x[mask].numel() == x.shape[0] * 32)
+            return x.sum()
+
+        x = torch.randn(2, 4, 8)
+        self.assertEqual(f(x, torch.full((2, 4), 7)), x.sum())
 
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)

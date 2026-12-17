@@ -97,6 +97,7 @@ from torch.testing._internal.common_quantization import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     DeterministicGuard,
+    get_cycles_per_ms,
     HardwareClassification,
     IS_CI,
     IS_FBCODE,
@@ -745,6 +746,34 @@ class AOTInductorTestsTemplate:
                 )
                 FileCheck().check(file_extension).run(code)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
+    @runOnRocm
+    def test_triton_mm_multi_arch(self):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        example_inputs = (
+            torch.randn(512, 512, device=self.device),
+            torch.randn(512, 512, device=self.device),
+        )
+        # ROCm's clang has more to accept in the IR of a matmul template than
+        # in a pointwise kernel's, such as the alias scopes of its LDS loads.
+        _, code = run_and_get_cpp_code(
+            self.check_model,
+            Model(),
+            example_inputs,
+            options={
+                "aot_inductor.emit_multi_arch_kernel": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+            },
+            atol=1e-3,
+            rtol=1e-3,
+        )
+        # A single-arch kernel is a .hsaco file too.
+        FileCheck().check("_multiarch.hsaco").run(code)
+
     def test_small_constant(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
@@ -914,7 +943,7 @@ class AOTInductorTestsTemplate:
 
         # Hold the default stream so that the run below is still queued when
         # the in-place update starts copying; the copies must wait for it.
-        torch.cuda._sleep(1_000_000_000)
+        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
         out = optimized(*example_inputs)
         optimized.load_constants(
             new_weights, check_full_update=True, allow_h2d_copy=True
@@ -4613,6 +4642,39 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         model = Model(self.device)
         self.check_model(model, example_inputs)
         self.code_check_count(model, example_inputs, "empty_strided", 2)
+
+    @common_utils.parametrize("runtime_constant_folding", [False, True])
+    def test_buffer_mutation_runtime_constant_folding(self, runtime_constant_folding):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.zeros(4, 8))
+                self.steps = torch.nn.Buffer(torch.zeros(8))
+                self.weight = torch.nn.Buffer(torch.ones(4, 8))
+
+            def forward(self, x, idx):
+                # Reads of both buffers before and after their in-place
+                # updates must see the run-time values.
+                before = self.steps * 2
+                self.steps.add_(1)
+                self.cache[idx] = x
+                # Computed only from a constant, but then written in place.
+                scratch = self.weight * 2
+                scratch[idx] = x
+                return self.cache * 2 + before + self.steps + scratch
+
+        device = self.device
+        list_example_inputs = [
+            (torch.randn(1, 8, device=device), torch.tensor([i], device=device))
+            for i in (2, 0, 2)
+        ]
+        self.check_model_with_multiple_inputs(
+            Model(),
+            list_example_inputs,
+            options={
+                "aot_inductor.use_runtime_constant_folding": runtime_constant_folding
+            },
+        )
 
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_buffer_mutation_4(self):
