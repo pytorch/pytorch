@@ -10144,6 +10144,26 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         )
         self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=None)
 
+    @requires_gpu_and_triton
+    def test_fusion_triton_op(self):
+        @torch.library.triton_op("test_fusion::double", mutates_args=())
+        def double_op(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            M, N = x.shape
+            torch.library.wrap_triton(double_kernel_2d)[(M // 16, N // 32)](
+                x, out, M, N, BLOCK_M=16, BLOCK_N=32
+            )
+            return out
+
+        def fn(x, b):
+            return torch.sigmoid(double_op(x) + b)
+
+        x = torch.randn(64, 64, device=GPU_TYPE)
+        b = torch.randn(64, device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(fn), x, b)
+        self.assertEqual(out, fn(x, b))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=None)
+
 
 if HAS_GPU_AND_TRITON:
 
