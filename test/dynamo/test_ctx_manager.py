@@ -154,7 +154,11 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         with torch.set_grad_enabled(not mode):
             expected, _, _ = fn(x)
-            actual, after, later = torch.compile(fn, backend="eager")(x)
+            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+                actual, after, later = torch.compile(fn, backend="eager")(x)
+            self.assertIn(
+                "Unsupported context manager decorator target", "\n".join(logs.output)
+            )
             self.assertEqual(torch.is_grad_enabled(), not mode)
             self.assertEqual(after, not mode)
             self.assertEqual(later.requires_grad, not mode)
@@ -169,6 +173,78 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
             ):
                 strict(x)
             self.assertEqual(torch.is_grad_enabled(), not mode)
+
+    @parametrize("outer", [None, "outer"])
+    def test_disabled_hooks_module_restores_state(self, outer):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4, requires_grad=True)
+        disable = torch.autograd.graph.disable_saved_tensors_hooks
+
+        def fn(x):
+            return disable("inner")(layer)(x)
+
+        # A regression must not leave hooks disabled for subsequent tests.
+        if outer is None:
+            self.addCleanup(torch._C._autograd._saved_tensors_hooks_enable)
+        with disable(outer) if outer is not None else contextlib.nullcontext():
+            expected = fn(x)
+            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+                actual = torch.compile(fn, backend="eager")(x)
+            self.assertIn(
+                "Unsupported context manager decorator target", "\n".join(logs.output)
+            )
+            self.assertEqual(actual, expected)
+            if outer is not None:
+                with self.assertRaisesRegex(RuntimeError, outer):
+                    with torch.autograd.graph.save_on_cpu():
+                        pass
+            else:
+                with torch.autograd.graph.save_on_cpu():
+                    actual.square().sum().backward()
+                self.assertIsNotNone(x.grad)
+
+    @parametrize("capture", [False, True])
+    def test_record_function_module_decorator(self, capture):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4)
+
+        def fn(x):
+            return torch.profiler.record_function("layer")(layer)(x)
+
+        with torch._dynamo.config.patch(capture_profiler_record_function=capture):
+            expected = fn(x)
+            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+                actual = torch.compile(fn, backend="eager")(x)
+            self.assertIn(
+                "Unsupported context manager decorator target", "\n".join(logs.output)
+            )
+            self.assertEqual(actual, expected)
+
+    def test_inlined_decorator_fallback_does_not_skip_other_calls(self):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4, requires_grad=True)
+
+        def helper(x):
+            return torch.set_grad_enabled(False)(layer)(x)
+
+        def fn(x, decorate):
+            if decorate:
+                return helper(x)
+            return x.sin()
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+            result = compiled(x, True)
+        self.assertIn(
+            "Unsupported context manager decorator target", "\n".join(logs.output)
+        )
+        self.assertEqual(result, fn(x, True))
+        self.assertFalse(result.requires_grad)
+        self.assertTrue(torch.is_grad_enabled())
+        before = counter.frame_count
+        self.assertEqual(compiled(x, False), x.sin())
+        self.assertGreater(counter.frame_count, before)
 
     def test_no_grad(self):
         def fn1(a, b):

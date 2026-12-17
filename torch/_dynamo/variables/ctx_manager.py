@@ -156,10 +156,7 @@ class ContextWrappingVariable(VariableTracker):
                 WrappedMethodDescriptorVariable,
             ),
         ):
-            # set_grad_enabled changes mode in its constructor. A partial graph
-            # would replay that change before reconstructing the decorator,
-            # losing the previous mode needed by its eager __call__.
-            skip_frame = isinstance(self, GradModeVariable) and self.initialized
+            skip_frame = not self.can_reconstruct_as_decorator()
             unimplemented(
                 gb_type="Unsupported context manager decorator target",
                 context=f"Decorator: {self}, target: {args[0]}",
@@ -171,6 +168,8 @@ class ContextWrappingVariable(VariableTracker):
                 log_warning=True,
                 skip_frame=skip_frame,
                 preserve_skip_frame_after_inline=skip_frame,
+                # Other calls to this code may bypass the decorator entirely.
+                apply_to_code=not skip_frame,
             )
 
         return self._wrap_function(args[0])
@@ -191,6 +190,12 @@ class ContextWrappingVariable(VariableTracker):
             return WrappedUserFunctionVariable(fn, self)
         else:
             raise AssertionError("Unexpected arg type")
+
+    def can_reconstruct_as_decorator(self) -> bool:
+        # Opt in only if construction has no side effects and reconstruction
+        # preserves __call__. For example, disabling saved tensor hooks changes
+        # state at construction, and record_function may become a nullcontext.
+        return False
 
     def supports_graph_breaks(self) -> bool:
         r"""Whether this context can be reconstructed and re-entered in resume bytecode.
@@ -725,6 +730,10 @@ class GradModeVariable(ContextWrappingVariable):
         self.initialized = initialized
         install_guard(self._guards_singleton)
 
+    def can_reconstruct_as_decorator(self) -> bool:
+        # set_grad_enabled changes mode before the decorator is applied.
+        return not self.initialized
+
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         self._call_func(tx, self.target_values)
         return variables.ConstantVariable.create(None)
@@ -802,6 +811,9 @@ class InferenceModeVariable(ContextWrappingVariable):
             {},
         )
         return variables.ConstantVariable.create(None)
+
+    def can_reconstruct_as_decorator(self) -> bool:
+        return True
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         disabled_inference_mode_forcibly = False
@@ -1231,6 +1243,9 @@ class AutocastModeVariable(ContextWrappingVariable):
             "call_function", torch.amp._exit_autocast, (self.proxy,), {}
         )
         return variables.ConstantVariable.create(None)
+
+    def can_reconstruct_as_decorator(self) -> bool:
+        return True
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         ctx = torch.amp._enter_autocast(*self.target_values)
