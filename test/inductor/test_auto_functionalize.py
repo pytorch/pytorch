@@ -2325,6 +2325,32 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             got = torch.compile(f, fullgraph=True, dynamic=True)(dout, weight, 8)
             self.assertEqual(got, expected)
 
+    def test_mutate_same_size_dtype_view_of_diagonal_of_input(self):
+        # same-size view.dtype over a diagonal of a view.dtype of an input: the extern arg
+        # used to nest a ReinterpretView over a ReinterpretView and value-convert the input
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor(a!) x) -> ()")
+
+            def bump_impl(x):
+                x.add_(1)
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+
+            def f(b):
+                before = b * 1
+                torch.ops.mylib.bump(b.view(torch.int32).diagonal().view(torch.int32))
+                return before, b * 1
+
+            for dynamic in (False, True):
+                torch._dynamo.reset()
+                base = torch.randn(16)
+                b_eager = base.clone()[3:12].view(3, 3)
+                b_compiled = base.clone()[3:12].view(3, 3)
+                expected = f(b_eager)
+                got = torch.compile(f, fullgraph=True, dynamic=dynamic)(b_compiled)
+                self.assertEqual(got, expected)
+                self.assertEqual(b_compiled, b_eager)
+
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
 
