@@ -315,13 +315,8 @@ def sample_inputs_masked_std_var(op_info, device, dtype, requires_grad, **kwargs
 
     def masked_samples():
         # masked.{std, var} doesn't support `.var(unbiased)`
-        samples = (
-            sample_input
-            for sample_input in sample_inputs_std_var(
-                op_info, device, dtype, requires_grad, **kwargs
-            )
-            if not (len(sample_input.args) and isinstance(sample_input.args[0], bool))
-        )
+        std_var = sample_inputs_std_var(op_info, device, dtype, requires_grad, **kwargs)
+        samples = (s for s in std_var if not (s.args and isinstance(s.args[0], bool)))
         return _with_masks(samples, device, dtype, requires_grad, **kwargs)
 
     for sample_input in masked_samples():
