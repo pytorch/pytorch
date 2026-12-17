@@ -184,18 +184,34 @@ def parse_diff(diff_text: str) -> dict[str, Counter]:
     return files
 
 
-def compare_diffs(trunk_diff: str, release_diff: str) -> dict[str, Any]:
+def diff_is_complete(diff_text: str, truncated: bool, changed_files: int) -> bool:
+    """Whether `diff_text` holds the whole change.
+
+    False when the diff was cut at MAX_DIFF or GitHub refused to produce it
+    (`truncated`), or when it names fewer files than the PRs report changing:
+    a cut that happens to fall on a file boundary still drops whole files.
+    """
+    return not truncated and len(parse_diff(diff_text)) >= changed_files
+
+
+def compare_diffs(
+    trunk_diff: str, release_diff: str, complete: bool = True
+) -> dict[str, Any]:
     """Whether the release PRs change exactly what the trunk PRs changed.
 
     Compares the added and removed lines file by file, ignoring hunk positions,
-    which differ between main and the release branch.
+    which differ between main and the release branch. When either diff is not
+    complete the result is `incomplete`, never `identical`: the part that was
+    not read may be exactly where the release PR differs.
     """
     trunk = parse_diff(trunk_diff)
     release = parse_diff(release_diff)
     only_release = sorted(set(release) - set(trunk))
     only_trunk = sorted(set(trunk) - set(release))
     differing = sorted(p for p in set(trunk) & set(release) if trunk[p] != release[p])
-    if not trunk_diff.strip():
+    if not complete:
+        status = "incomplete"
+    elif not trunk_diff.strip():
         status = "no_trunk_diff"
     elif not (only_release or only_trunk or differing):
         status = "identical"
@@ -310,9 +326,21 @@ class GitHub:
                 break
         return {"check_runs": runs, "total_count": total}
 
-    def diff(self, number: int) -> str:
-        raw = self._request(f"/pulls/{number}", accept="application/vnd.github.v3.diff")
-        return raw[:MAX_DIFF].decode("utf-8", "replace")
+    def diff(self, number: int) -> tuple[str, bool]:
+        """The PR's diff, capped at MAX_DIFF, and whether it was cut short.
+
+        GitHub refuses to render a diff above its own limits (HTTP 406); that
+        is reported as truncated with no text rather than failing the run.
+        """
+        try:
+            raw = self._request(
+                f"/pulls/{number}", accept="application/vnd.github.v3.diff"
+            )
+        except urllib.error.HTTPError as e:
+            if e.code in (406, 422):
+                return "", True
+            raise
+        return raw[:MAX_DIFF].decode("utf-8", "replace"), len(raw) > MAX_DIFF
 
     def is_on_main(self, sha: str) -> bool:
         try:
@@ -395,7 +423,9 @@ def collect(
         _write(out, f"trunk_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
         issues = linked_issues(body)
         issue_numbers += issues
-        trunk_diffs.append(gh.diff(number))
+        diff, truncated = gh.diff(number)
+        trunk_diffs.append(diff)
+        changed_files = gh.json(f"/pulls/{number}")["changed_files"]
         reverts = (
             revert_state(labels, gh.comments(number))
             if REVERTED_LABEL in labels
@@ -412,6 +442,8 @@ def collect(
                 "reverted": reverts == "reverted",
                 "revert_state": reverts,
                 "linked_issues": issues,
+                "changed_files": changed_files,
+                "diff_complete": diff_is_complete(diff, truncated, changed_files),
             }
         )
     trunk_diff = "\n".join(trunk_diffs)
@@ -424,7 +456,8 @@ def collect(
         pr = gh.json(f"/pulls/{number}")
         body = pr.get("body") or ""
         _write(out, f"release_pr_{number}.md", f"# {pr['title']}\n\n{body[:MAX_BODY]}")
-        release_diffs.append(gh.diff(number))
+        diff, truncated = gh.diff(number)
+        release_diffs.append(diff)
         commits = gh.json(f"/pulls/{number}/commits?per_page=100")
         picked = []
         for commit in commits:
@@ -447,6 +480,7 @@ def collect(
                 "additions": pr["additions"],
                 "deletions": pr["deletions"],
                 "changed_files": pr["changed_files"],
+                "diff_complete": diff_is_complete(diff, truncated, pr["changed_files"]),
                 "commits": len(commits),
                 "cherry_picked_from": picked,
                 "cherry_picks_landed_trunk_pr": bool(trunk_numbers & trailer_prs),
@@ -457,7 +491,10 @@ def collect(
         )
     release_diff = "\n".join(release_diffs)
     _write(out, "release.diff", release_diff)
-    facts["diff_comparison"] = compare_diffs(trunk_diff, release_diff)
+    complete = all(
+        pr["diff_complete"] for pr in facts["trunk_prs"] + facts["release_prs"]
+    )
+    facts["diff_comparison"] = compare_diffs(trunk_diff, release_diff, complete)
 
     facts["issues"] = []
     for number in _unique(issue_numbers)[:MAX_ISSUES]:

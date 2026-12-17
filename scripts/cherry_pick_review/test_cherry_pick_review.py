@@ -8,20 +8,31 @@ from __future__ import annotations
 
 import json
 import unittest
+import urllib.error
 
 from scripts.cherry_pick_review.gate import (
     ci_summary,
     compare_diffs,
+    diff_is_complete,
     edit_changes_nothing,
+    GitHub,
     imitates_review,
     is_release_only,
     linked_issues,
+    MAX_DIFF,
     parse_request,
     revert_state,
     strip_review,
     tracker_release,
 )
-from scripts.cherry_pick_review.publish import END, render, START, validate, with_review
+from scripts.cherry_pick_review.publish import (
+    END,
+    enforce_policy,
+    render,
+    START,
+    validate,
+    with_review,
+)
 from scripts.pr_review.extract_verdict import Rejected
 
 
@@ -375,6 +386,61 @@ class TestTriggerHygiene(unittest.TestCase):
         edited = with_review(body, self.BLOCK)
         self.assertNotIn("(fake)", edited)
         self.assertEqual(edited.count(START), 1)
+
+
+class FakeGitHub(GitHub):
+    def __init__(self, response: bytes | int) -> None:
+        super().__init__("pytorch/pytorch", "token")
+        self.response = response
+
+    def _request(self, path: str, accept: str = "") -> bytes:
+        if isinstance(self.response, int):
+            raise urllib.error.HTTPError(path, self.response, "too large", {}, None)
+        return self.response
+
+
+class TestIncompleteDiffs(unittest.TestCase):
+    def test_a_diff_over_the_cap_is_marked_truncated(self) -> None:
+        text, truncated = FakeGitHub(
+            DIFF_A.encode() * (MAX_DIFF // len(DIFF_A) + 1)
+        ).diff(1)
+        self.assertTrue(truncated)
+        self.assertEqual(len(text), MAX_DIFF)
+        self.assertEqual(FakeGitHub(DIFF_A.encode()).diff(1), (DIFF_A, False))
+
+    def test_a_diff_github_refuses_is_marked_truncated(self) -> None:
+        self.assertEqual(FakeGitHub(406).diff(1), ("", True))
+        with self.assertRaises(urllib.error.HTTPError):
+            FakeGitHub(500).diff(1)
+
+    def test_completeness(self) -> None:
+        self.assertTrue(diff_is_complete(DIFF_A, False, 1))
+        self.assertFalse(diff_is_complete(DIFF_A, True, 1))
+        # Cut on a file boundary: whole files missing, no partial hunk to notice.
+        self.assertFalse(diff_is_complete(DIFF_A, False, 2))
+
+    def test_same_prefix_is_incomplete_not_identical(self) -> None:
+        # Both diffs agree on what was read; the release PR's extra change lies
+        # past the cut. The comparison must not call that identical.
+        result = compare_diffs(DIFF_A, DIFF_A, complete=False)
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_incomplete_downgrades_an_approval_and_asks_for_manual_review(self) -> None:
+        facts = {
+            **FACTS,
+            "diff_comparison": {**FACTS["diff_comparison"], "status": "incomplete"},
+        }
+        verdict = enforce_policy(validate(json.dumps(VERDICT)), facts)
+        self.assertEqual(verdict["verdict"], "needs_info")
+        block = render(verdict, facts, "RUN_URL")
+        self.assertIn("**Manual review required:**", block)
+        self.assertIn("incomplete: a diff was too large to read in full", block)
+        self.assertIn("Needs more information", block)
+
+    def test_complete_diffs_leave_the_verdict_alone(self) -> None:
+        verdict = validate(json.dumps(VERDICT))
+        self.assertEqual(enforce_policy(verdict, FACTS), verdict)
+        self.assertNotIn("Manual review", render(verdict, FACTS, "RUN_URL"))
 
 
 if __name__ == "__main__":

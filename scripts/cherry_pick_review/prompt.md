@@ -20,7 +20,12 @@ review.
     (`cherry_picked_from`), whether those are the landed trunk PR
     (`cherry_picks_landed_trunk_pr`), and its CI counts.
   - `diff_comparison`: whether the release PRs change exactly the lines the
-    trunk PRs changed (`identical`), or `differs`, with the files that differ.
+    trunk PRs changed (`identical`), or `differs`, with the files that differ,
+    or `incomplete` when a diff was too large to read in full (see
+    `diff_complete` on each PR). The diff files then hold only part of the
+    change, and what is missing may be where the release PR differs: do not
+    use `likely_approve`, and say in `summary` that the full diff needs a
+    manual check.
   - `issues[]`: the linked issues and their labels.
 - `request.md`: the request comment, including its Criteria Category and
   justification.

@@ -125,6 +125,22 @@ def _yes_no(value: object) -> str:
     return "yes" if value is True else "no" if value is False else "unknown"
 
 
+def diff_incomplete(facts: dict[str, Any]) -> bool:
+    return facts.get("diff_comparison", {}).get("status") == "incomplete"
+
+
+def enforce_policy(verdict: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    """Rules the model's verdict cannot override.
+
+    When a diff could not be read in full, neither the gate nor the model saw the
+    whole change, so the bot cannot say the release PR matches the trunk PR or
+    meets the criteria: `likely_approve` becomes `needs_info`.
+    """
+    if diff_incomplete(facts) and verdict["verdict"] == "likely_approve":
+        return {**verdict, "verdict": "needs_info"}
+    return verdict
+
+
 def _files(n: int) -> str:
     return f"{n} file" if n == 1 else f"{n} files"
 
@@ -142,6 +158,13 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         verdict["summary"],
         "",
     ]
+    if diff_incomplete(facts):
+        lines += [
+            "**Manual review required:** a diff was too large to read in full, so "
+            "this review could not confirm that the release PR contains only the "
+            "trunk change. Check the release PR's full diff.",
+            "",
+        ]
     if facts.get("request", {}).get("imitates_review"):
         lines += [
             "**Warning:** the request text above contains text that imitates this "
@@ -177,6 +200,7 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
             f"{len(comparison.get('files_only_in_trunk', []))} only in the trunk PR"
         ),
         "no_trunk_diff": "no trunk diff to compare",
+        "incomplete": "incomplete: a diff was too large to read in full; manual review required",
     }.get(comparison.get("status", ""), "not compared")
     lines += [f"| Release diff vs trunk diff | {status} |", "", "</details>"]
     if verdict["questions_for_author"]:
@@ -264,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(summary_path).write_text(message + "\n", encoding="utf-8")
         return 0
 
+    verdict = enforce_policy(verdict, facts)
     comment = render(verdict, facts, args.run_url)
     print(comment)
     if summary_path:
