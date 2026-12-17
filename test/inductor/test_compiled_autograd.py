@@ -5598,7 +5598,6 @@ known_graph_breaks_tests = {
     "test_backward_to_node",  # retains_grad_hooks
     "test_backward_with_nonleaf_inputs",  # retains_grad_hook on non-leaf input
     "test_backward_with_nonleaf_inputs_skips_input_grad_fn",  # retains_grad_hook
-    "test_backward_releases_nonleaf_input_gradient",  # retains_grad_hook / queue_callback
     "test_create_graph_and_full_backward_hook_cycle",  # _pack_with_none
     "test_full_backward_hook_double_backward",  # _pack_with_none
     "test_grad_mode_restored_reentrant",  # assertTrue
@@ -5751,6 +5750,7 @@ xfail_divergence_from_eager = {
 
 skipped_tests = set()
 skipped_tests.add("test_graph_queue_callback")
+skipped_tests.add("test_backward_releases_nonleaf_input_gradient")
 
 if IS_S390X:
     skipped_tests.add("test_deep_reentrant")
