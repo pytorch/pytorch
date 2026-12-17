@@ -16,6 +16,7 @@ if not torch.distributed.is_available():
     sys.exit(0)
 
 from torch.distributed import _rdma as rdma
+from torch.distributed._rdma import mlx5
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -161,7 +162,8 @@ class TestRdmaLoader(TestCase):
             self.skipTest("needs /proc/self/maps and glibc")
         code = (
             "from torch.distributed import _rdma as rdma\n"
-            "print(rdma.is_available(), rdma.has_dmabuf())\n"
+            "from torch.distributed._rdma import mlx5\n"
+            "print(rdma.is_available(), rdma.has_dmabuf(), mlx5.is_available())\n"
             "print(rdma.unavailable_reason())\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +174,7 @@ class TestRdmaLoader(TestCase):
             cmd = [sys.executable, "-c", code]
             out = subprocess.check_output(cmd, env=env, text=True)
         flags, reason = out.splitlines()[-2:]
-        self.assertEqual(flags, "False False")
+        self.assertEqual(flags, "False False False")
         self.assertIn("does not have these IBVERBS_1.1 symbols", reason)
 
     def test_build_without_bindings(self):
@@ -181,13 +183,14 @@ class TestRdmaLoader(TestCase):
             "del torch._C._rdma_init\n"
             "from torch.distributed._rdma import *\n"
             "from torch.distributed import _rdma as rdma\n"
-            "print(rdma.is_available(), rdma.has_dmabuf())\n"
+            "from torch.distributed._rdma import mlx5\n"
+            "print(rdma.is_available(), rdma.has_dmabuf(), mlx5.is_available())\n"
             "print(issubclass(rdma.RdmaError, torch.distributed.DistNetworkError))\n"
             "print(rdma.unavailable_reason())\n"
         )
         out = subprocess.check_output([sys.executable, "-c", code], text=True)
         flags, subclass, reason = out.splitlines()[-3:]
-        self.assertEqual((flags, subclass), ("False False", "True"))
+        self.assertEqual((flags, subclass), ("False False False", "True"))
         self.assertIn("no RDMA bindings", reason)
 
 
@@ -307,6 +310,72 @@ class TestRdmaVerbs(TestCase):
             self.assertEqual(_poll(self, a.send_cq)[0].opcode, rdma.WCOpcode.FETCH_ADD)
             self.assertEqual(old.item(), expected)
         self.assertEqual(counter.item(), 26)
+
+    def test_mlx5_is_supported(self):
+        ctx = rdma.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        driver = os.readlink(os.path.join(SYSFS, ctx.name, "device", "driver"))
+        mlx5_driver = os.path.basename(driver) == "mlx5_core"
+        self.assertEqual(mlx5.is_supported(ctx), mlx5.is_available() and mlx5_driver)
+
+    def _mlx5_endpoints(self) -> tuple[Endpoint, Endpoint]:
+        a, b = _endpoints(self, "one_nic")
+        if not mlx5.is_supported(a.ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        return a, b
+
+    def test_mlx5_export_queue(self):
+        a, _ = self._mlx5_endpoints()
+        q = mlx5.export_queue(a.qp)
+        self.addCleanup(q.close)
+        self.assertEqual(q.qpn, a.qp.qp_num)
+        self.assertIn(f"ExportedQueue(qpn={q.qpn},", repr(q))
+        for addr in (q.sq_buf, q.rq_buf, q.sq_dbrec, q.rq_dbrec, q.bf_reg):
+            self.assertNotEqual(addr, 0)
+        self.assertEqual(q.sq_dbrec - q.rq_dbrec, 4)
+        # 0 is a plain doorbell, for example with MLX5_SHUT_UP_BF=1.
+        self.assertEqual(q.bf_size & (q.bf_size - 1), 0)
+        self.assertEqual(q.sq_stride, 64)
+        self.assertGreaterEqual(q.sq_wqe_cnt, 32)
+        self.assertEqual(q.sq_wqe_cnt & (q.sq_wqe_cnt - 1), 0)
+        self.assertGreaterEqual(q.rq_wqe_cnt, 32)
+        self.assertGreaterEqual(q.rq_stride, 16)
+        for cq in (q.send_cq, q.recv_cq):
+            self.assertNotEqual(cq.buf, 0)
+            self.assertNotEqual(cq.dbrec, 0)
+            self.assertIn(cq.cqe_size, (64, 128))
+            self.assertGreaterEqual(cq.cqe_cnt, 64)
+            self.assertEqual(cq.cqe_cnt & (cq.cqe_cnt - 1), 0)
+        self.assertNotEqual(q.send_cq.cqn, q.recv_cq.cqn)
+        with self.assertRaisesRegex(RuntimeError, "owned externally"):
+            a.send_cq.poll()
+        with self.assertRaisesRegex(RuntimeError, "owned externally"):
+            a.qp.post_recv(0)
+        with self.assertRaisesRegex(RuntimeError, "owned externally"):
+            a.pd.create_qp(a.send_cq, a.recv_cq)
+        with self.assertRaisesRegex(RuntimeError, "taken before"):
+            mlx5.export_queue(a.qp)
+        with self.assertRaisesRegex(RuntimeError, "Release it first"):
+            a.qp.close()
+        q.close()
+        self.assertEqual(repr(q), "ExportedQueue(closed)")
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            q.sq_buf
+        a.qp.close()
+
+    def test_mlx5_export_needs_unused_queues(self):
+        a, b = self._mlx5_endpoints()
+        b.qp.post_recv(0)
+        with self.assertRaisesRegex(RuntimeError, "host posted"):
+            mlx5.export_queue(b.qp)
+        cq = a.ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        with a.pd.create_qp(a.send_cq, cq):
+            with self.assertRaisesRegex(RuntimeError, "another queue pair uses"):
+                mlx5.export_queue(a.qp)
+        mlx5.export_queue(a.qp).close()
+        with a.pd.create_qp(cq, cq) as qp, mlx5.export_queue(qp) as q:
+            self.assertEqual(q.send_cq.cqn, q.recv_cq.cqn)
 
     def test_close_order(self):
         ctx = rdma.open_device(DEVICES[0])
