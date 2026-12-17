@@ -2818,9 +2818,10 @@ class PipelineScheduleMulti(_PipelineSchedule):
         # The compute-only executor scales gradients without finalizing FSDP's
         # backward, so it cannot complete the reductions that a non-default
         # policy starts.
+        step_microbatches = type(self)._step_microbatches
         if (
             self._fsdp_policy._requires_full_backward
-            and type(self)._step_microbatches is PipelineScheduleMulti._step_microbatches
+            and step_microbatches is PipelineScheduleMulti._step_microbatches
         ):
             raise ValueError(
                 f"{type(self).__name__} runs a compute-only schedule without FSDP "

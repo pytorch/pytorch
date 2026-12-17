@@ -1253,9 +1253,7 @@ class PipelineStageFSDPPolicyTest(TestCase):
                 )
 
         with single_rank_process_group():
-            stage = OverridingStage(
-                torch.nn.Linear(8, 8), 0, 1, torch.device("cpu")
-            )
+            stage = OverridingStage(torch.nn.Linear(8, 8), 0, 1, torch.device("cpu"))
             self._schedule(stage, None).step(self.x, target=self.target)
             self.assertEqual(stage.backward_types, ["full", "full"])
 
