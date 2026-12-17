@@ -110,6 +110,9 @@ def _geometry_cpp(style, output):
     """
     # The iterator's output has the reduced dims set to one: the (contiguous) out viewed
     # that way, or, in covers_<op> before outputs exist, a probe like kernel_general._probe.
+    # Building it takes the out's mutable pointer, so _front first declines copy-on-write
+    # outs: covers_<op> must leave a declined call's out shared (as cutedsl_impl._out_cond
+    # does), and the dispatch prelude declines them too so that it agrees with covers_<op>.
     if output:
         probe = "out.view(keep)"
     else:
@@ -303,6 +306,9 @@ class _RowReduction:
             "row_class": row_class,
         }
 
+    def cpp_includes(self):
+        return "#include <c10/core/impl/COW.h>"
+
     def cpp_helpers(self):
         return (
             _TI_HELPER_CPP
@@ -334,6 +340,7 @@ inline bool _naot_reduction_env_enabled(const char* name) {
       {dtype_arg}
       if (!out.is_contiguous()) return false;
       if (reinterpret_cast<uintptr_t>(out.const_data_ptr()) % 16 != 0) return false;
+      if (c10::impl::cow::is_cow_data_ptr(out.storage().data_ptr())) return false;
     """
         else:
             # Without dtype=, an out= sets the result dtype, as in the dispatch prelude.
@@ -347,7 +354,8 @@ inline bool _naot_reduction_env_enabled(const char* name) {
       if (!({out_dtype_accept})) return false;
       if (out.has_value() &&
           (out->scalar_type() != out_st || !out->is_contiguous() ||
-           reinterpret_cast<uintptr_t>(out->const_data_ptr()) % 16 != 0)) return false;
+           reinterpret_cast<uintptr_t>(out->const_data_ptr()) % 16 != 0 ||
+           c10::impl::cow::is_cow_data_ptr(out->storage().data_ptr()))) return false;
     """
         ordered = " || ".join(
             f'_naot_reduction_env_enabled("{name}")' for name in self._order_envs
