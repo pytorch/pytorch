@@ -498,6 +498,35 @@ class TestLocalizeContract(TestCase):
         self.assertIs(ret, m)
 
     @_requires_green_contexts
+    def test_localize_filter_fn(self):
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 7)).cuda()
+
+        def select_layer(layer, fqn):
+            return isinstance(layer, nn.Linear) and fqn == "0"
+
+        with torch.inference_mode():
+            torch.cuda.localize(model, filter_fn=select_layer)
+        self.assertTrue(all(_is_localized_tensor(p) for p in model[0].parameters()))
+        self.assertFalse(any(_is_localized_tensor(p) for p in model[1].parameters()))
+
+    @_requires_green_contexts
+    @parametrize("parametrized", [False, True])
+    def test_localize_filter_fn_shared_parameter(self, parametrized):
+        from torch.nn.utils.parametrize import register_parametrization
+
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).cuda()
+        model[1].weight = model[0].weight
+        if parametrized:
+            register_parametrization(model[1], "weight", nn.Identity())
+        with (
+            torch.inference_mode(),
+            self.assertRaisesRegex(ValueError, "shares a parameter.*filter_fn"),
+        ):
+            torch.cuda.localize(model, filter_fn=lambda layer, fqn: fqn == "0")
+        self.assertIs(model[0].weight, model[1].weight)
+        self.assertFalse(any(_is_localized_tensor(p) for p in model.parameters()))
+
+    @_requires_green_contexts
     def test_localize_skips_instance_forward_override(self):
         model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).cuda()
         model[0].forward = mock.Mock(wraps=model[0].forward)

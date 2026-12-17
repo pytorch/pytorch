@@ -609,7 +609,7 @@ inference only. Whether it speeds up a model depends on the workload (see
 Limitations below). Training with localization enabled is unsupported.
 ```
 
-`torch.cuda.localize` applies the primitives above to an entire network. It
+`torch.cuda.localize` applies the primitives above to a network. By default it
 replaces the parameters of every supported layer (`torch.nn.Linear` by default)
 with tensors split across the device's locality domains. Each forward call then
 runs once per domain on that domain's green-context stream, reading weights from
@@ -671,10 +671,11 @@ This adds latency per localizable op and can dominate performance for small ops.
 `torch.cuda.localize` itself is also slower than a plain weight copy, because it
 reallocates weights through the localized allocator.
 
-**No cost model.** `torch.cuda.localize` localizes every registered op
-unconditionally, and not all ops benefit. Localization has a non-zero cost that
-can worsen performance on some workloads, so it is likely to speed up some parts
-of a model and slow down others.
+**No cost model.** Localization can speed up some layers and slow down others.
+Use `filter_fn` to select layers by module or fully qualified name. For example,
+`torch.cuda.localize(model, filter_fn=lambda mod, fqn: fqn != "lm_head")`
+skips the top-level `lm_head` layer. Layers that share a parameter must agree
+on whether to localize it when both are candidates for localization.
 
 **Numerics change.** For linear operations, localization splits output channels.
 Each branch computes complete output elements, and concatenation joins them

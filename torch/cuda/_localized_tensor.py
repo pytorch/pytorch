@@ -602,15 +602,19 @@ def _register_default_localizable_ops() -> None:
         _register_localizable_op(torch.ops.aten.linear.default, localized_args=(1, 2))
 
 
-def localize(module: nn.Module) -> nn.Module:
-    r"""Localize every localizable layer in ``module``'s tree (recursive, in place).
+def localize(
+    module: nn.Module,
+    *,
+    filter_fn: Callable[[nn.Module, str], bool] | None = None,
+) -> nn.Module:
+    r"""Localize selected layers in ``module``'s tree (recursive, in place).
 
     Description:
 
     * A layer is localizable if its type is registered as the ``module_type`` of
       a localizable op (see :func:`_register_localizable_op`). By default only
       :class:`torch.nn.Linear` is registered, through ``F.linear``.
-    * For each such layer reached from ``module``, the parameters named by the
+    * For each selected layer, the parameters named by the
       op's ``localized_args`` (``.weight`` and ``.bias`` for a linear) are
       replaced with a tensor subclass that splits along ``dim 0`` across the
       device's locality domains.
@@ -633,9 +637,9 @@ def localize(module: nn.Module) -> nn.Module:
     * Unregistered module types, and registered ones that are already
       localized, are left alone. A layer that overrides the registered
       ``forward`` on its class or instance is skipped with a warning.
-      If a parameter that would be localized is shared with such a skipped
-      layer, localization raises a :class:`ValueError` before swapping any
-      parameters.
+      If a parameter that would be localized is shared with such a layer or
+      one excluded by ``filter_fn``, localization raises a :class:`ValueError`
+      before swapping any parameters.
     * If a parameter's device does not support green-context localization
       (hardware without locality domains, or a driver older than CUDA 13.4),
       the parameter is left untouched and a warning is emitted once per
@@ -690,6 +694,11 @@ def localize(module: nn.Module) -> nn.Module:
         module: the module (or model) to walk. Mutated in place.
             :class:`torch.fx.GraphModule` instances, including nested
             GraphModules, are not supported.
+        filter_fn: Optional predicate called once per registered module instance
+            with the module and its first fully qualified name from
+            :meth:`~torch.nn.Module.named_modules` (empty for the root).
+            Return ``False`` to skip that layer without skipping its children
+            or undoing prior localization. By default all candidates are selected.
 
     Example::
 
@@ -752,11 +761,25 @@ def localize(module: nn.Module) -> nn.Module:
     # so every holder observes the result.
     targets: dict[int, torch.Tensor] = {}
     skipped_parameter_ids: set[int] = set()
-    for child in module.modules():
+    for fqn, child in module.named_modules():
         overridden_type = None
         for module_type, param_names in localizable_modules:
             if not isinstance(child, module_type):
                 continue
+            # Only the first matching registration evaluates the filter.
+            if (
+                overridden_type is None
+                and filter_fn is not None
+                and not filter_fn(child, fqn)
+            ):
+                skipped_parameter_ids.update(
+                    id(p) for p in child.parameters(recurse=False)
+                )
+                if is_parametrized(child):
+                    skipped_parameter_ids.update(
+                        id(p) for p in child.parametrizations.parameters()
+                    )
+                break
             # Custom forwards can mutate parameters through views or use raw pointers.
             forward = child.forward
             if (
@@ -808,8 +831,7 @@ def localize(module: nn.Module) -> nn.Module:
         if id(p) in skipped_parameter_ids:
             raise ValueError(
                 "localize() cannot localize a layer that shares a parameter with "
-                "a layer whose forward is overridden. Untie the parameter before "
-                "calling torch.cuda.localize()."
+                "a layer skipped by filter_fn or because it overrides forward."
             )
         if p.grad is not None:
             raise RuntimeError(
