@@ -841,6 +841,8 @@ class TestPointwiseKernel(TestCase):
             expected = torch.add(x, y)
             if out is not None:
                 expected = expected.to(out.dtype)
+        if case == "cuda_scalar_input":
+            self.assertTrue(overrides._make_cond(row, variant)(x, y, **kwargs))
         actual = overrides._make_impl(row, variant)(x, y, **kwargs)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
