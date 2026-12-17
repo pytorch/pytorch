@@ -7,7 +7,6 @@ import torch
 from torch import Tensor
 
 from .optimizer import (
-    _capturable_doc,
     _default_to_fused_or_foreach,
     _device_dtype_check_for_fused,
     _differentiable_doc,
@@ -220,7 +219,12 @@ SGD.__doc__ = (
             when momentum is non-zero. (default: False)
         {_maximize_doc}
         {_foreach_doc}
-        {_capturable_doc}
+        capturable (bool, optional): whether step() reads a Tensor lr on the
+            device instead of on the host, so that step() can be captured in a
+            CUDA graph. The Tensor lr must then be on the params' device. With a
+            float lr this flag changes nothing. A Tensor weight_decay is still read
+            on the host, and so is lr for params with sparse gradients.
+            (default: False)
         {_differentiable_doc}
         {_fused_doc}
     """
@@ -395,6 +399,8 @@ def _single_tensor_sgd(
         # Nested if is necessary to bypass jitscript rules
         if isinstance(lr, Tensor):
             if lr.requires_grad or (capturable and not grad.is_sparse):
+                # With bf16/fp16 params, addcmul_ and add_(alpha=-lr) can round
+                # lr differently, so their results can differ slightly.
                 param.addcmul_(grad, lr, value=-1)
             else:
                 # pyrefly: ignore [bad-argument-type]
@@ -491,6 +497,9 @@ def _multi_tensor_sgd(
         if not device_has_sparse_grad:
             # handle internal item() call if lr is a tensor
             if isinstance(lr, torch.Tensor) and capturable:
+                # With bf16/fp16 params, grads * lr is rounded to the param dtype
+                # before the add, so the result can differ slightly from the
+                # alpha=-lr path below, which rounds once.
                 grads_x_lr = torch._foreach_mul(device_grads, -lr)
                 torch._foreach_add_(device_params, grads_x_lr)
             else:
