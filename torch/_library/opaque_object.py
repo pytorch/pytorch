@@ -39,14 +39,14 @@ USE_REAL MEMBERS:
 Members registered with MemberType.USE_REAL are evaluated with the real
 object at trace time and the result is baked into the graph as a constant.
 
-For unpicklable opaque objects, torch.compile builds the FX graph /
-AOTAutograd cache key from these values: attributes are read and
-zero-argument methods are called. __eq__/__ne__ are skipped because their
-result also depends on the other operand, which is part of the graph. If a
-member takes parameters, cannot be evaluated, or is not a primitive value
-(str, int, float, bool, bytes or None), graphs using that object bypass the
-FX graph cache rather than risk a stale hit. Picklable opaque objects are
-keyed by their pickled state instead.
+For unpicklable symbolic opaque objects without a guard_fn or INLINED
+members, torch.compile builds the FX graph / AOTAutograd cache key from
+these values. Attributes are read and zero-argument methods are called.
+__eq__/__ne__ are skipped because their result also depends on the
+other operand, which is part of the graph. If a member takes parameters,
+cannot be evaluated, or returns anything other than an exact str, int,
+float, bool, bytes or None, the graph bypasses the cache. Picklable
+opaque objects are keyed by their pickled state.
 """
 
 import inspect
@@ -118,9 +118,7 @@ ReconstructFn: TypeAlias = Callable[
 class _OpaqueTypeInfo:
     class_name: str
     opaque_typ: Literal["symbolic", "constant"]
-    guard_fn: Callable[
-        [Any], list[Any]
-    ]  # Callable that takes the object and returns list of values to guard on
+    guard_fn: Callable[[Any], list[Any]] | None
     members: dict[str, MemberType]  # Maps member name to how it should be handled
     hoist: bool
     reconstruct_fn: ReconstructFn | None
@@ -551,14 +549,24 @@ _OPAQUE_KEY_PRIMITIVES = (str, int, float, bool, bytes, type(None))
 _OPAQUE_KEY_SKIPPED_METHODS = frozenset({"__eq__", "__ne__"})
 
 
-def _takes_no_parameters(fn: Callable[..., Any]) -> bool | None:
-    """Whether ``fn`` can be called with no arguments; None if unknown."""
+def _takes_no_parameters(fn: Callable[..., Any]) -> bool:
+    """Accept only known zero-parameter signatures, including bound pybind11 methods."""
     try:
-        signature = inspect.signature(fn)
+        return not inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        # No introspectable signature (e.g. some pybind11 methods): try it.
-        return None
-    return len(signature.parameters) == 0
+        # pybind11 puts the signature in the docstring. A successful call
+        # with defaults would not rule out other argument-dependent results.
+        if not inspect.isbuiltin(getattr(fn, "__func__", None)):
+            return False
+        doc = fn.__doc__ or ""
+        name = fn.__name__
+        return (
+            doc.count(f"{name}(") == 1
+            and re.fullmatch(
+                rf"{re.escape(name)}\(self: [\w.]+\) -> .+", doc.partition("\n")[0]
+            )
+            is not None
+        )
 
 
 def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
@@ -570,17 +578,17 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
     called; ``__eq__``/``__ne__`` are skipped because their result also depends
     on the other operand, which is part of the graph.
 
-    Returns ``None`` if ``obj`` is not a registered opaque object, if a member
-    cannot be evaluated without arguments, or if a member value is not a
-    primitive that can be serialized deterministically.
+    Return ``None`` if the key cannot represent the object's state. Constant
+    types specialize on the entire object. A guard function or an inlined
+    member may expose state beyond the USE_REAL values.
     """
     info = get_opaque_obj_info(type(obj))
-    if info is None:
+    if info is None or info.opaque_typ != "symbolic" or info.guard_fn is not None:
         return None
     members: list[tuple[str, Any]] = []
     for name in sorted(info.members):
         if info.members[name] is not MemberType.USE_REAL:
-            continue
+            return None
         try:
             value = getattr(obj, name)
         except Exception:
@@ -590,22 +598,13 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
         if inspect.ismethod(value) or isinstance(value, types.MethodWrapperType):
             if name in _OPAQUE_KEY_SKIPPED_METHODS:
                 continue
-            no_parameters = _takes_no_parameters(value)
-            if no_parameters is None:
-                # Unknown signature: try the call and see if it works.
-                try:
-                    value = value()
-                except Exception:
-                    return None
-            elif no_parameters:
-                try:
-                    value = value()
-                except Exception:
-                    return None
-            else:
-                # The result would depend on arguments we do not have.
+            if not _takes_no_parameters(value):
                 return None
-        if not isinstance(value, _OPAQUE_KEY_PRIMITIVES):
+            try:
+                value = value()
+            except Exception:
+                return None
+        if type(value) not in _OPAQUE_KEY_PRIMITIVES:
             return None
         members.append((name, value))
     return members

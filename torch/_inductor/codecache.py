@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import copyreg
 import dataclasses
+import enum
 import functools
 import hashlib
 import importlib
@@ -730,26 +731,17 @@ def _get_stable_obj_key(obj: object) -> str | None:
     Used by FxGraphCachePickler.reducer_override as a fallback for objects
     whose types don't support default pickling (e.g. pybind11 enums).
 
-    Registered opaque objects are keyed by their USE_REAL member values (see
-    Note [Opaque Objects] in torch/_library/opaque_object.py); other objects by
-    values obtained via known accessor patterns (pybind11 enum, Python enum,
-    etc.).  Returns ``None`` if no stable key can be produced, letting the
-    caller decide how to handle the failure.
+    For symbolic opaque objects, use the values Dynamo reads at trace time
+    (see Note [Opaque Objects] in torch/_library/opaque_object.py). Return
+    `None` if we cannot capture all the state the graph may depend on.
     """
     t = type(obj)
     type_id = f"{t.__module__}.{t.__qualname__}"
 
-    # Dynamo evaluates USE_REAL members on the real object at trace time and
-    # bakes the results into the graph as constants, so those values are what
-    # the key must capture.  Registered opaque objects never fall through to
-    # the accessor probes below: for objects like ProcessGroup the ``.name``
-    # probe embeds a bound method's address, which differs in every process
-    # and defeats the cache.
-    info = opaque_object.get_opaque_obj_info(t)
-    if info is not None:
-        if not info.members:
-            # Nothing about the instance is baked into the graph.
-            return f"{type_id}:[]"
+    # Enums are registered constants. Keep their name/value keys. For other
+    # registered types, never fall back to probing e.g. ProcessGroup.name,
+    # whose bound method repr includes the object's address.
+    if opaque_object.is_custom_class(t) and not isinstance(obj, enum.Enum):
         members = opaque_object.get_opaque_obj_cache_key_members(obj)
         if members is None:
             return None

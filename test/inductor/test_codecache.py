@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import base64
 import copy
+import enum
 import functools
 import hashlib
 import io
@@ -626,6 +627,9 @@ if not torch._library.opaque_object.is_custom_class(_OpaqueWithMembers):
 class _OpaqueWithArgs(torch._custom_class_base.CustomClassBase):
     """Test helper: USE_REAL method that takes a parameter (with a default)."""
 
+    def name(self) -> str:
+        return "must not fall back to name"
+
     def merge(self, other=None):
         return other
 
@@ -643,6 +647,9 @@ if not torch._library.opaque_object.is_custom_class(_OpaqueWithArgs):
 
 class _OpaqueWithNonPrimitive(torch._custom_class_base.CustomClassBase):
     """Test helper: USE_REAL member that returns a non-primitive value."""
+
+    def name(self) -> str:
+        return "must not fall back to name"
 
     def pair(self):
         return (1, 2)
@@ -5570,6 +5577,49 @@ class TestFxGraphCacheHashing(TestCase):
                     BypassFxGraphCache, "Cannot produce stable cache key"
                 ):
                     FxGraphCachePickler(gm).dumps(cls())
+
+    def test_unpicklable_enum_cache_key(self):
+        class Choice(enum.Enum):
+            FIRST = 1
+            SECOND = 2
+
+            def __reduce_ex__(self, protocol):
+                raise TypeError("cannot pickle")
+
+        self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, Choice, None)
+        pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
+        self.assertNotEqual(pickler.dumps(Choice.FIRST), pickler.dumps(Choice.SECOND))
+
+    def test_opaque_object_cache_key_bypasses_uncaptured_state(self):
+        opaque = torch._library.opaque_object
+        obj = _OpaqueWithMembers("a", 1)
+        info = opaque.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        with mock.patch.object(info, "members", {}):
+            self.assertIsNotNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "opaque_typ", "constant"):
+                self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "guard_fn", lambda x: [x.tag]):
+                self.assertIsNone(_get_stable_obj_key(obj))
+        with mock.patch.dict(info.members, {"tag": opaque.MemberType.INLINED}):
+            self.assertIsNone(_get_stable_obj_key(obj))
+
+    def test_opaque_object_cache_key_bypasses_primitive_subclasses(self):
+        class CustomInt(int):
+            def __repr__(self):
+                return "same"
+
+        self.assertIsNone(_get_stable_obj_key(_OpaqueWithMembers("a", CustomInt(1))))
+
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    def test_opaque_object_cache_key_bypasses_optional_pybind_argument(self):
+        from torch.distributed.tensor.placement_types import Shard
+
+        # is_shard(dim=None) succeeds without arguments, but passing a dim
+        # can change its result.
+        with mock.patch.object(_OpaqueWithArgs, "merge", Shard(0).is_shard):
+            self.assertIsNone(_get_stable_obj_key(_OpaqueWithArgs()))
 
 
 class TestCudaCompileCommand(TestCase):
