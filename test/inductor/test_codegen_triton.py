@@ -1713,7 +1713,9 @@ def helper(x):
         expr = CeilToInt(2 * FloorToInt(x))
         self.assertIs(expr.func, CeilToInt)
 
-        with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int32")):
+        with V.set_kernel_handler(
+            SimpleNamespace(index_dtype_or_placeholder="tl.int32")
+        ):
             self.assertEqual(
                 texpr(expr),
                 "triton_helpers.rounding_to_int(2*triton_helpers.rounding_to_int(x, tl.int32, 'floor'), tl.int32, 'ceil')",
