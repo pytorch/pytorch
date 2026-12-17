@@ -6,6 +6,7 @@ from unittest import skipIf as skipif
 
 import torch
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
     ops,
     skip,
@@ -88,7 +89,6 @@ class TestFwdGradients(TestGradients):
             skip("svd_lowrank", dtypes=(torch.complex128,)),
             skip("pca_lowrank", dtypes=(torch.complex128,)),
             xfail("polar"),
-            xfail("logcumsumexp", dtypes=(torch.complex128,)),
             xfail("scatter_reduce", variant_name="prod"),
             xfail("linalg.norm", variant_name="subgradients_at_zero"),
         }
@@ -154,7 +154,6 @@ class TestFwdGradients(TestGradients):
             skip("_batch_norm_with_update"),
             skip("nn.functional.scaled_dot_product_attention"),
             xfail("bernoulli"),
-            xfail("logcumsumexp", dtypes=(torch.complex128,)),
             xfail("nn.functional.feature_alpha_dropout", variant_name="with_train"),
             skip("nn.functional.multi_head_attention_forward"),
             xfail("scatter_reduce", variant_name="prod"),
@@ -190,6 +189,63 @@ class TestFwdGradients(TestGradients):
         self._forward_grad_helper(
             device, dtype, op, self._get_safe_inplace(op.get_inplace()), is_inplace=True
         )
+
+    def test_logcumsumexp_jvp_large_range(self, device):
+        # Regression for #196705: early-prefix JVP must not underflow to 0 when
+        # a later element along dim is much larger.
+        dtype = torch.float64
+
+        def f(t):
+            x = torch.stack((t, 1 - t, 2 * t + 3, -t, t + 2, 3 * t - 1)).reshape(2, 3)
+            w = torch.tensor([[1, 2, -1], [3, -2, 4]], dtype=t.dtype, device=t.device)
+            return (torch.logcumsumexp(x, dim=-1) * w).sum()
+
+        t = torch.tensor(-400.0, dtype=dtype, device=device)
+        _, actual = torch.func.jvp(f, (t,), (torch.ones_like(t),))
+        self.assertEqual(actual, torch.tensor(-5.0, dtype=dtype, device=device))
+
+    def test_logcumsumexp_jvp_nan_tangent(self, device):
+        # Pos/neg log-domain split must not drop NaN tangents.
+        dtype = torch.float64
+        x = torch.zeros(3, dtype=dtype, device=device)
+        t = torch.tensor([float("nan"), 1.0, 1.0], dtype=dtype, device=device)
+        _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (t,))
+        self.assertEqual(j, torch.full_like(j, float("nan")))
+
+    @dtypes(torch.float64, torch.complex128)
+    def test_logcumsumexp_jvp_neginf_prefix(self, device, dtype):
+        # An all -inf prefix has result -inf; its JVP must be 0, not NaN.
+        inf = float("inf")
+        x = torch.tensor([-inf, -inf, 0.0, 1.0], dtype=dtype, device=device)
+        _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (torch.ones_like(x),))
+        expected = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=dtype, device=device)
+        self.assertEqual(j, expected)
+
+    def test_logcumsumexp_jvp_zero_tangent_prefix_backward(self, device):
+        # Reverse-over-forward with a leading zero tangent must not give NaN
+        # primal gradients; complex must match the real path.
+        def grad_wrt_primal(dtype):
+            x = torch.tensor([0.3, -0.2, 0.5], dtype=dtype, device=device)
+            x.requires_grad_()
+            v = torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=device)
+            _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (v,))
+            j.real.sum().backward()
+            return x.grad
+
+        expected = grad_wrt_primal(torch.float64).to(torch.complex128)
+        self.assertTrue(expected.isfinite().all())
+        self.assertEqual(grad_wrt_primal(torch.complex128), expected)
+
+    @dtypes(torch.float16, torch.float64)
+    def test_logcumsumexp_jvp_very_negative_primal_backward(self, device, dtype):
+        # x <= -16 plus a -65504 filler used to overflow to -inf in half,
+        # giving NaN primal gradients under reverse-over-forward.
+        x = torch.tensor([-20.0, -10.0], dtype=dtype, device=device)
+        x.requires_grad_()
+        v = torch.ones_like(x)
+        _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (v,))
+        j.sum().backward()
+        self.assertTrue(x.grad.isfinite().all())
 
 
 instantiate_device_type_tests(TestFwdGradients, globals(), allow_xpu=True)
