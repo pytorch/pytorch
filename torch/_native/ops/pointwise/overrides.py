@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import math
-import os
-import sys
 import threading
-import warnings
 from typing import Any, get_args, TYPE_CHECKING
 
 import torch
@@ -27,7 +24,7 @@ from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.operator import variant_aten_name
 from ...utils.scalar import check_scalar, f32, round_float
-from ...utils.tensor import can_use_32bit_indexing
+from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
 from .layout import output_strides, row_gap_view
 from .signature import _native_dtypes, Functor, inspect_functor, specialize
 from .table import (
@@ -55,18 +52,6 @@ else:
 
 
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-_COMPLEX_CAST_WARNED = False
-
-
-def _warn_native(message: str) -> None:
-    stacklevel = 1
-    frame = sys._getframe()
-    package = tuple(path + os.sep for path in torch.__path__)
-    while frame is not None and frame.f_code.co_filename.startswith(package):
-        stacklevel += 1
-        frame = frame.f_back
-    del frame
-    warnings.warn(message, stacklevel=stacklevel)
 
 
 # Complex and float8 conversions use ATen.
@@ -116,14 +101,6 @@ def _layout_operands(
 ) -> tuple[tuple[torch.dtype, Shape, Shape], ...]:
     operands = ins[::-1] if row.aten == "rsub.Tensor" else ins
     return tuple((t.dtype, tuple(t.shape), t.stride()) for t in operands)
-
-
-def _needs_native_narrowing(source: torch.dtype, destination: torch.dtype) -> bool:
-    # c10 narrows these types through FP32; the executor's scalar cast is direct.
-    return destination in (torch.float16, torch.bfloat16) and (
-        source is torch.float64
-        or (not source.is_floating_point and source.itemsize >= 4)
-    )
 
 
 def _supported(t: object, dtypes: Sequence[torch.dtype]) -> bool:
@@ -233,6 +210,29 @@ def _out_tensor(
     return None
 
 
+def _has_partial_overlap(out: torch.Tensor, inp: torch.Tensor) -> bool:
+    # Allow exact dense aliases; defer partial or unresolved overlap to ATen.
+    if not torch._C._is_alias_of(out, inp):
+        return False
+    if (
+        out.dtype == inp.dtype
+        and out.shape == inp.shape
+        and out.stride() == inp.stride()
+        and const_data_ptr(out) == const_data_ptr(inp)
+        and is_non_overlapping_and_dense_or_false(inp)
+    ):
+        return False
+    if not inp.is_contiguous():
+        return True
+    out_begin = const_data_ptr(out)
+    inp_begin = const_data_ptr(inp)
+    out_end = out_begin + out.numel() * out.element_size()
+    inp_end = inp_begin + inp.numel() * inp.element_size()
+    if out_begin == inp_begin and out_end == inp_end:
+        return out.stride() != inp.stride()
+    return out_begin < inp_end and inp_begin < out_end
+
+
 def _make_dtype_cond(
     row: PointwiseDef, variant: PointwiseVariant
 ) -> Callable[[Sequence[torch.Tensor], torch.dtype, torch.Tensor | None], bool]:
@@ -256,7 +256,6 @@ def _make_dtype_cond(
             and not (
                 (row.exact_out_dtype or generated_out) and target.dtype != result_dtype
             )
-            and not _needs_native_narrowing(result_dtype, target.dtype)
         )
 
     return cond
@@ -455,146 +454,74 @@ _TRANSPOSE_DTYPES = _CONV_STORAGE_DTYPES + (torch.complex64, torch.complex128)
 
 
 def _conv_serveable(src: torch.Tensor, dst_dtype: torch.dtype) -> bool:
+    # FP64-to-uint16 edges require ATen's conversion.
+    if src.dtype is torch.float64 and dst_dtype is torch.uint16:
+        return False
     return (
-        isinstance(src, torch.Tensor)
-        and not cap.is_traced(src)
-        and src.layout is torch.strided
-        and src.dtype in _TRANSPOSE_DTYPES
-        and dst_dtype in _TRANSPOSE_DTYPES
+        _supported(src, _CONV_STORAGE_DTYPES)
+        and (
+            is_non_overlapping_and_dense_or_false(src) or row_gap_view(src) is not None
+        )
+        and dst_dtype in _CONV_STORAGE_DTYPES
+        and not (dst_dtype is torch.bool and src.dtype is torch.bool)
         and cap.device_ok(src, _ARCH_MAJORS, capabilities=_CAPABILITIES)
+        and cap.on_current_device(src)
     )
 
 
-def _copy_intermediate(src_dtype: torch.dtype, dst_dtype: torch.dtype) -> torch.dtype:
+def _needs_int64_detour(src_dtype: torch.dtype, dst_dtype: torch.dtype) -> bool:
+    # Match ATen's narrowing and signed-to-wider-unsigned conversions through Int64.
+    if dst_dtype.is_floating_point or dst_dtype is torch.bool:
+        return False
     if src_dtype.is_floating_point:
-        if dst_dtype in (torch.uint8, torch.int8, torch.int16):
-            return torch.int64
-        if dst_dtype is torch.uint16:
-            return torch.uint32
-    elif not dst_dtype.is_floating_point and dst_dtype is not torch.bool:
-        if (
-            not dst_dtype.is_signed
-            and src_dtype.is_signed
-            and torch.iinfo(dst_dtype).bits > torch.iinfo(src_dtype).bits
-        ):
-            return torch.int64
-    return dst_dtype
-
-
-def _storage_view(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    word = torch._utils._element_size(dtype)
-    lanes = tensor.element_size() // word
-    shape = tuple(tensor.shape) + ((lanes,) if lanes > 1 else ())
-    strides = tuple(s * lanes for s in tensor.stride()) + ((1,) if lanes > 1 else ())
-    return torch.empty(0, dtype=dtype, device=tensor.device).set_(
-        tensor.untyped_storage(), tensor.storage_offset() * lanes, shape, strides
-    )
+        return dst_dtype in (torch.uint8, torch.int8, torch.int16)
+    if dst_dtype.is_signed or not src_dtype.is_signed:
+        return False
+    return torch.iinfo(dst_dtype).bits > torch.iinfo(src_dtype).bits
 
 
 def _run_conversion(
     aten_name: str, src: torch.Tensor, target: torch.Tensor
 ) -> torch.Tensor:
-    global _COMPLEX_CAST_WARNED
-
-    original = target
-    if not src._is_zerotensor() and src.shape != target.shape:
+    # Bool storage uses Int8 views and stores normalized zero/one bytes.
+    ret = target
+    to_bool = target.dtype is torch.bool or src.dtype is torch.bool
+    if tuple(src.shape) != tuple(target.shape):
+        # Expand copy sources to the target shape; zero strides select generic indexing.
         src = src.expand(target.shape)
-    zero = src._is_zerotensor()
-    negative_in, negative_out = int(src.is_neg() and not zero), int(target.is_neg())
-    conjugate = int((src.is_conj() and not zero) != target.is_conj())
-    source_bool = src.dtype is torch.bool
-    target.data_ptr()
-    if (
-        src.numel() != 0
-        and not zero
-        and src.dtype.is_complex
-        and not (target.dtype.is_complex or target.dtype is torch.bool)
-        and (not _COMPLEX_CAST_WARNED or torch.is_warn_always_enabled())
-    ):
-        _COMPLEX_CAST_WARNED = True
-        _warn_native("Casting complex values to real discards the imaginary part")
-    same_bool = source_bool and target.dtype is torch.bool
-    linear_bool = (
-        same_bool
-        and not zero
-        and TensorIterator(
-            outputs=[target], const_inputs=[src], resize_outputs=False
-        ).is_contiguous
+    if src.dtype is torch.bool:
+        src = src.view(torch.int8)
+    if target.dtype is torch.bool:
+        target = target.view(torch.int8)
+    round_f32 = (
+        not to_bool
+        and target.dtype in (torch.float16, torch.bfloat16)
+        and src.dtype != target.dtype
     )
-    if (
-        src.dtype == target.dtype
-        and negative_in == negative_out
-        and not conjugate
-        and not zero
-        and (not same_bool or linear_bool)
-    ):
-        word = {1: torch.uint8, 2: torch.uint16, 4: torch.uint32, 8: torch.uint64}[
-            min(src.element_size(), 8)
-        ]
-        inputs = [_storage_view(src, word)]
-        output = _storage_view(target, word)
-        function, consts, compute, indexed = ops.get_fn("_identity"), (), word, False
-    elif src.dtype.is_complex and target.dtype is torch.bool and not zero:
-        word = torch.float32 if src.dtype is torch.complex64 else torch.float64
-        view = _storage_view(src, word)
-        inputs = [view.select(-1, 0), view.select(-1, 1)]
-        output = _storage_view(target, torch.int8)
-        function, consts, compute, indexed = (
-            ops.get_fn("_complex_to_bool"),
-            (),
-            torch.bool,
-            False,
-        )
+    if to_bool:
+        compute = src.dtype
+    elif round_f32:
+        # FP64 uses an odd FP32 bridge; other sources retain native FP32 rounding.
+        compute = torch.float32
+    elif _needs_int64_detour(src.dtype, target.dtype):
+        compute = torch.int64
     else:
-        component = target.dtype.is_complex
-        word = (
-            torch.float32
-            if target.dtype is torch.complex64
-            else torch.float64
-            if component
-            else target.dtype
-        )
-        output = _storage_view(
-            target, torch.int8 if target.dtype is torch.bool else word
-        )
-        imaginary_zero = component and not src.dtype.is_complex
-        if zero:
-            source = output
-        elif src.dtype.is_complex:
-            source_word = (
-                torch.float32 if src.dtype is torch.complex64 else torch.float64
-            )
-            source = _storage_view(src, source_word)
-            if not component:
-                source = source.select(-1, 0)
-        else:
-            source = _storage_view(src, torch.int8 if source_bool else src.dtype)
-            if component:
-                source = source.unsqueeze(-1).expand(*source.shape, 2)
-        compute = _copy_intermediate(source.dtype, word)
-        function = ops.copy_function(
-            dt.torch2cute[word], dt.torch2cute[compute], source_bool, component
-        )
-        input_flags = negative_in | (2 if src.dtype.is_complex and conjugate else 0)
-        consts = (dt.Int32(input_flags), dt.Int32(negative_out), dt.Int32(zero))
-        if component:
-            consts += (dt.Int32(conjugate), dt.Int32(imaginary_zero))
-        inputs, indexed = [source], component
+        compute = target.dtype
+    fn = "_to_bool" if to_bool else "_identity"
+    if round_f32:
+        fn = "_copy_float32"
     K.run(
-        function,
+        ops.get_fn(fn),
         (aten_name,),
-        len(inputs),
         1,
-        consts,
+        1,
+        (),
         dt.torch2cute[compute],
-        inputs,
-        (output.dtype,),
-        out=[output],
-        with_index=indexed,
-        input_casts=tuple(t.dtype for t in inputs),
-        result_dtypes=(compute,),
+        [src],
+        (target.dtype,),
+        out=[target],
     )
-    return original
+    return ret
 
 
 def _to_copy_cond(
@@ -611,14 +538,13 @@ def _to_copy_cond(
     # Layout, device and pinning changes use ATen.
     if kw or layout not in (None, torch.strided) or pin_memory:
         return False
-    if device is not None:
-        requested = torch.device(device)
-        if requested.type == "cuda" and requested.index is None:
-            requested = torch.device("cuda", torch.cuda.current_device())
-        if requested != x.device:
-            return False
+    if device is not None and torch.device(device) != x.device:
+        return False
+    if memory_format not in (None, torch.preserve_format, torch.contiguous_format):
+        return False
     dst = x.dtype if dtype is None else dtype
-    return _conv_serveable(x, dst)
+    # Rowvec preserves input gaps; _to_copy allocates contiguous output.
+    return dst != x.dtype and _conv_serveable(x, dst) and x.is_contiguous()
 
 
 def _to_copy_impl(
@@ -629,13 +555,12 @@ def _to_copy_impl(
     **kw: Any,
 ) -> torch.Tensor:
     dst = x.dtype if dtype is None else dtype
-    out = torch.empty_like(
-        x,
-        dtype=dst,
-        memory_format=torch.preserve_format if memory_format is None else memory_format,
+    out = (
+        torch.empty(x.shape, device=x.device, dtype=dst)
+        if memory_format is torch.contiguous_format
+        else torch.empty_strided(x.shape, x.stride(), device=x.device, dtype=dst)
     )
-    with torch.cuda.device(x.device):
-        return _run_conversion("_to_copy", x, out)
+    return _run_conversion("_to_copy", x, out)
 
 
 def _transpose_source_serveable(
@@ -807,21 +732,6 @@ def _transpose_copy_plan(
     return spec, TC._plan(src, out, spec)
 
 
-def _same_copy_data(out: torch.Tensor, src: torch.Tensor) -> bool:
-    return bool(
-        out is src
-        or (
-            torch._C._is_alias_of(out, src)
-            and out.storage_offset() == src.storage_offset()
-            and out.shape == src.shape
-            and out.stride() == src.stride()
-            and out.dtype == src.dtype
-            and out.is_neg() == src.is_neg()
-            and out.is_conj() == src.is_conj()
-        )
-    )
-
-
 def _copy_cond(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> bool:
@@ -829,44 +739,50 @@ def _copy_cond(
         self, _ARCH_MAJORS, capabilities=_CAPABILITIES
     ):
         return False
-    if (
-        not isinstance(src, torch.Tensor)
-        or src.device != self.device
-        or src.layout is not torch.strided
-        or self.layout is not torch.strided
+    # copy_ allows dtype casts and source broadcasting; cross-device copies use ATen.
+    if not (
+        isinstance(src, torch.Tensor)
+        and not self._is_zerotensor()
+        and src.device == self.device
+        and can_use_32bit_indexing(self)
     ):
         return False
-    same = src.dtype == self.dtype and src.dtype in _TRANSPOSE_DTYPES
-    if not (same or _conv_serveable(src, self.dtype)):
+    if (
+        self.dtype == src.dtype
+        and self.shape == src.shape
+        and self.is_contiguous()
+        and src.is_contiguous()
+    ):
         return False
-    if self._is_zerotensor():
+    planned = _transpose_copy_plan(self, src)
+    if planned is not None:
+        spec, plan = planned
+        return TC.indexing_supported(src, self, spec, plan=plan)
+    if not (_conv_serveable(src, self.dtype) and self.is_contiguous()):
         return False
-    if src._is_zerotensor() or _same_copy_data(self, src):
-        return True
+    if cap.is_traced(self) or self.is_neg() or self.is_conj():
+        return False
+    if const_data_ptr(self) % 16 != 0:
+        return False
+    if _has_partial_overlap(self, src):
+        return False
+    if self.numel() == 0:
+        return False
     try:
-        shape = torch.broadcast_shapes(self.shape, src.shape)
+        bshape = torch.broadcast_shapes(self.shape, src.shape)
     except RuntimeError:
         return False
-    if tuple(shape) != tuple(self.shape):
-        return False
-    torch._C._assert_no_tensor_overlap(self, [src])
-    return True
+    return tuple(bshape) == tuple(self.shape)
 
 
 def _copy_impl(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> torch.Tensor:
-    with torch.cuda.device(self.device):
-        if self._is_zerotensor():
-            raise AssertionError("copy_ executor requires a mutable output")
-        if _same_copy_data(self, src):
-            return self
-        planned = _transpose_copy_plan(self, src)
-        if planned is not None:
-            spec, plan = planned
-            if TC.indexing_supported(src, self, spec, plan=plan):
-                return TC.run(src, self, spec, plan=plan)
-        return _run_conversion("copy_", src, self)
+    planned = _transpose_copy_plan(self, src)
+    if planned is not None:
+        spec, plan = planned
+        return TC.run(src, self, spec, plan=plan)
+    return _run_conversion("copy_", src, self)
 
 
 def _quantized_copy_cond(
