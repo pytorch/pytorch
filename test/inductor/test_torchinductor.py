@@ -10092,6 +10092,31 @@ for dtype in (torch.int32, torch.int64):
             self.assertEqual(compiled(x, idx), model(x, idx))
         self.assertEqual(compiled.cache, model.cache)
 
+    def test_remove_no_ops_preserves_input_and_output_aliasing(self):
+        def fn(x):
+            y = x.sin()
+            return x / 1, x.clone().view(-1) * 1, y + 0, y - 0
+
+        x = torch.randn(4, 8, device=self.device)
+        expected = fn(x)
+        actual = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # Fresh results must stay independent even when the graph has no writes.
+        x.add_(1)
+        self.assertEqual(actual, expected)
+        actual[2].add_(1)
+        self.assertEqual(actual[3], expected[3])
+
+    def test_remove_no_ops_preserves_storage_offset(self):
+        def fn(x):
+            y = x[2:] + 0
+            # The first pass can remove the clone, changing the view's offset.
+            z = x[2:].clone().view(2, 3) * 1
+            return y.as_strided((2,), (1,), 0).sin(), z.as_strided((2,), (1,), 0).cos()
+
+        x = torch.arange(8.0, device=self.device)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
+
     def test_remove_noop_copy(self):
         def fn(x, y):
             x = x.cos()
