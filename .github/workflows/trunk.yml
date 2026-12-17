@@ -87,7 +87,7 @@ jobs:
       cuda-arch-list: '10.0'
       test-matrix: |
         { include: [
-          { config: "smoke_b200", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "smoke_gb300", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
         ]}
       python-version: "3.12"
       compiler: gcc13

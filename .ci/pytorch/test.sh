@@ -3128,7 +3128,7 @@ elif [[ "${TEST_CONFIG}" = docs_test ]]; then
   test_docs_test
 elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
-elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
+elif [[ "${TEST_CONFIG}" == smoke_b200 || "${TEST_CONFIG}" == smoke_gb300 ]]; then
   test_python_smoke_b200
 elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
   test_distributed_rdma
