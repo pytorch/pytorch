@@ -2413,6 +2413,17 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             BLOCK_SIZE=page_size,
         )
 
+        # The batch-1 references need a block mask of batch 1.
+        ref_block_mask = create_block_mask(
+            causal_mask,
+            1,
+            1,
+            max_seq_len,
+            max_seq_len,
+            device=device,
+            BLOCK_SIZE=page_size,
+        )
+
         # init 4 requests with different prefill length
         prefill_length = [5, 98, 47, 194]
         queries, keys, values = [], [], []
@@ -2454,7 +2465,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             q_ref, k_ref, v_ref = query_key_value_clones(q, k, v)
             q_gold, k_gold, v_gold = query_key_value_clones(q, k, v, torch.float64)
 
-            slice_block_mask = block_mask._adjust(1, k_ref.shape[2])
+            slice_block_mask = ref_block_mask._adjust(1, k_ref.shape[2])
             slice_block_mask.seq_lengths = (1, k_ref.shape[2])
             ref_out = flex_attention(
                 q_ref, k_ref, v_ref, score_mod, slice_block_mask, enable_gqa=False
