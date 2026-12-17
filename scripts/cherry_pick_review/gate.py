@@ -64,9 +64,6 @@ TRACKER_LABEL = "release tracker"
 # than a date parsed from the tracker body: the body writes dates day-first and
 # its wording changes between releases.
 PHASE2_LABEL = "cherry-pick phase 2"
-MERGED_LABEL = "Merged"
-REVERTED_LABEL = "Reverted"
-MERGE_BOT = "pytorchmergebot"
 
 MAX_BODY = 20_000
 MAX_ISSUE_BODY = 6_000
@@ -357,25 +354,27 @@ def comparison_markdown(comparison: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def revert_state(labels: list[str], comments: list[dict[str, Any]]) -> str:
-    """`never`, `reverted`, or `relanded` (reverted, then merged again).
+def land_events(events: list[dict[str, Any]]) -> tuple[list[str], bool]:
+    """The commits that closed the PR, oldest first, and whether it was
+    reopened after the last of them.
 
-    The `Reverted` label stays on a PR that was relanded, so the label alone
-    cannot tell the two apart. The merge bot's comments can: a revert ends with
-    "has been successfully reverted" and a reland starts with "Merge started".
+    pytorchmergebot lands a PR by pushing its commit to main, which closes the
+    PR with that commit (a `closed` event carrying `commit_id`); a revert,
+    including one made as part of a stack, reopens it (trymerge's
+    `gh_update_pr_state`). Comments cannot tell these apart: the bot posts
+    "Merge started" at the start of every attempt, including ones that fail,
+    and a stacked revert is worded differently. The caller still confirms the
+    last commit on main.
     """
-    if REVERTED_LABEL not in labels:
-        return "never"
-    last_revert = last_merge = ""
-    for comment in comments:
-        if comment.get("user", {}).get("login") != MERGE_BOT:
-            continue
-        body = comment.get("body") or ""
-        if "has been successfully reverted" in body:
-            last_revert = max(last_revert, comment["created_at"])
-        elif "Merge started" in body:
-            last_merge = max(last_merge, comment["created_at"])
-    return "relanded" if last_merge > last_revert else "reverted"
+    lands: list[str] = []
+    reopened = False
+    for event in events:
+        if event.get("event") == "closed" and event.get("commit_id"):
+            lands.append(str(event["commit_id"]))
+            reopened = False
+        elif event.get("event") == "reopened" and lands:
+            reopened = True
+    return lands, reopened
 
 
 def tracker_release(title: str) -> dict[str, str] | None:
@@ -442,6 +441,16 @@ class GitHub:
         result: list[dict[str, Any]] = []
         for page in range(1, max_pages + 1):
             batch = self.json(f"/issues/{number}/comments?per_page=100&page={page}")
+            result += batch
+            if len(batch) < 100:
+                break
+        return result
+
+    def events(self, number: int, max_pages: int = 10) -> list[dict[str, Any]]:
+        """The issue's events, oldest first."""
+        result: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.json(f"/issues/{number}/events?per_page=100&page={page}")
             result += batch
             if len(batch) < 100:
                 break
@@ -538,6 +547,25 @@ def verified_trunk_revert(
     return compare_diffs(main_diff, release_diff)["status"] == "identical"
 
 
+def land_state(gh: GitHub, number: int, state: str) -> tuple[str, str]:
+    """The commit that has the trunk PR landed on main ("" if none), and
+    `never`, `reverted` or `relanded`.
+
+    Labels cannot say this: `Merged` and `Reverted` both stay after a reland.
+    """
+    lands, reopened = land_events(gh.events(number))
+    if not lands:
+        return "", "never"
+    if reopened or state != "closed":
+        return "", "reverted"
+    sha = lands[-1]
+    if not (_SHA.match(sha) and gh.is_on_main(sha)):
+        return "", "never"
+    if number not in resolved_prs(gh.json(f"/commits/{sha}")["commit"]["message"]):
+        return "", "never"
+    return sha, "relanded" if len(lands) > 1 else "never"
+
+
 def _labels(obj: dict[str, Any]) -> list[str]:
     return [label["name"] for label in obj.get("labels", [])]
 
@@ -620,17 +648,16 @@ def collect(
         diff, truncated = gh.diff(number)
         trunk_diffs.append(diff)
         changed_files = gh.json(f"/pulls/{number}")["changed_files"]
-        reverts = (
-            revert_state(labels, gh.comments(number))
-            if REVERTED_LABEL in labels
-            else "never"
-        )
+        landed_commit, reverts = land_state(gh, number, pr["state"])
         facts["trunk_prs"].append(
             {
                 "number": number,
                 "state": pr["state"],
                 "labels": labels,
-                "landed": MERGED_LABEL in labels,
+                # Landed and not reverted since: the last commit that closed
+                # it is on main and its `Pull Request resolved:` line names it.
+                "landed": bool(landed_commit),
+                "landed_commit": landed_commit,
                 "reverted": reverts == "reverted",
                 "revert_state": reverts,
                 "linked_issues": issues,

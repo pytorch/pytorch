@@ -27,7 +27,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+import textwrap
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -272,6 +274,28 @@ def _files(n: int) -> str:
     return f"{n} file" if n == 1 else f"{n} files"
 
 
+def fenced(lines: list[str]) -> list[str]:
+    """Model text as a fenced block it cannot break out of.
+
+    `neutralize` defuses mentions, links and HTML but not markdown structure,
+    and leaves that to the renderer. Rendered as markdown, a summary could forge
+    a verdict line in the bot's style, a table or a heading, or open a fence
+    that turns the rest of the block, checks included, into inert code. Inside
+    a fence longer than any backtick run the text holds, nothing renders and no
+    line can close it early (a `~~~` line cannot close a backtick fence).
+    Lines are wrapped, because a code block does not wrap them.
+    """
+    wrapped = []
+    for line in lines:
+        indent = "  " if line.startswith("- ") else ""
+        wrapped += textwrap.wrap(line, 100, subsequent_indent=indent) or [""]
+    longest = max(
+        (len(run) for run in re.findall(r"`+", "\n".join(wrapped))), default=0
+    )
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}text", *wrapped, fence]
+
+
 def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
     """The review block. Only enums, numbers and booleans come from facts."""
     tracker = facts["tracker"]
@@ -282,7 +306,8 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
         f"Criterion: {CRITERIA[verdict['criterion']]}. Risk: {verdict['risk']}. "
         f"Claimed category matches the change: {_yes_no(verdict['category_matches_claim'])}.",
         "",
-        verdict["summary"],
+        "Summary (model-written, shown as plain text):",
+        *fenced(verdict["summary"].split("\n")),
         "",
         "Reviewed: "
         + ", ".join(
@@ -343,8 +368,13 @@ def render(verdict: dict[str, Any], facts: dict[str, Any], run_url: str) -> str:
     }.get(comparison.get("status", ""), "not compared")
     lines += [f"| Release diff vs trunk diff | {status} |", "", "</details>"]
     if verdict["questions_for_author"]:
-        lines += ["", "Questions for the requester:"]
-        lines += [f"- {q}" for q in verdict["questions_for_author"]]
+        lines += [
+            "",
+            "Questions for the requester (model-written, shown as plain text):",
+        ]
+        lines += fenced(
+            [f"- {' '.join(q.split())}" for q in verdict["questions_for_author"]]
+        )
     lines += [
         "",
         "<sub>Added by a bot; only a recommendation, the release managers approve or deny "
