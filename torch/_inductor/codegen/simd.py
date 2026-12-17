@@ -4166,8 +4166,7 @@ class SIMDScheduling(BaseScheduling):
                 else:
                     reduced += f".as_strided({shape}, {sizevar_list(layout.stride)})"
                 if owning:
-                    # The workspace tensor is in torch.float, need a cast if
-                    # the buffer is not.
+                    # The ATen finish is in torch.float, so cast if the buffer is not.
                     if (
                         buffer_dtype := V.graph.get_dtype(buffer_name)
                     ) != reduced_dtype:
@@ -4183,7 +4182,7 @@ class SIMDScheduling(BaseScheduling):
             # Write through the buffer, which may be a view into another
             # buffer's storage (e.g. a cat destination, see
             # https://github.com/pytorch/pytorch/issues/193061). copy_() also
-            # handles any dtype conversion from the torch.float workspace.
+            # handles any dtype conversion.
             wrapper.codegen_allocation(buffer)
             target = buffer_name
             if not in_memory_order:

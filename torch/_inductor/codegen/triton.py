@@ -8398,22 +8398,31 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     reduced += f".to({dtype})"
                 result.writeline(reduced)
                 continue
-            name = f"triton_mix_order_finish_{p_idx}"
-            self.mix_order_benchmark_defs.append(
-                self.mix_order_finish_source(
-                    reduction_type, dtype, finish_config, name, name
-                )
+            name = (
+                f"triton_mix_order_finish_{reduction_type}_{str(dtype).split('.')[-1]}"
+            )
+            src = self.mix_order_finish_source(
+                reduction_type, dtype, finish_config, name, name
+            )
+            if src not in self.mix_order_benchmark_defs:
+                self.mix_order_benchmark_defs.append(src)
+            out = f"finish{p_idx}"
+            result.writeline(
+                f"{out} = torch.empty(({rnumel},), device=args[{idx}].device, dtype={dtype})"
             )
             result.writeline(
-                f"{name}_out = torch.empty(({rnumel},), device=args[{idx}].device, dtype={dtype})"
-            )
-            result.writeline(
-                f"{name}.run(args[{idx}], {name}_out, {p_idx} * {nsplit} * {rnumel}, "
+                f"{name}.run(args[{idx}], {out}, {p_idx} * {nsplit} * {rnumel}, "
                 f"{rnumel}, {nsplit}, stream={stream_name})"
             )
 
     def mix_order_finish_config(self) -> dict[str, int] | None:
-        if not config.triton.mix_order_reduction_triton_finish:
+        device = V.graph.get_current_device_or_throw()
+        # Tuned on B200; other backends keep the ATen finish.
+        if (
+            not config.triton.mix_order_reduction_triton_finish
+            or device.type != "cuda"
+            or torch.version.hip is not None
+        ):
             return None
         sizevars = V.graph.sizevars
         nsplit = sizevars.optimization_hint_with_override(
@@ -8423,8 +8432,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.mix_order_row_groups * self.numels["r0_"],
             hint_override=self.hint_override,
         )
-        # One program walks every split of its columns, so ATen wins on very tall partials.
-        if nsplit > 16384:
+        return self.mix_order_finish_config_for(nsplit, rnumel)
+
+    @staticmethod
+    def mix_order_finish_config_for(nsplit: int, rnumel: int) -> dict[str, int] | None:
+        """Config of the finish of (nsplit, rnumel) partials, or None for ATen."""
+        # ATen's two-pass sum beats one program walking every split on tall, large partials.
+        if nsplit > 16384 and nsplit * rnumel > 2**23:
             return None
         xblock = 8 if rnumel <= 2048 else 16
         return {
@@ -8480,6 +8494,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "device": triton_meta_device_props(device),
             "constants": {},
             **self.triton_meta_common(),
+            # The body has no gdc_wait, so it must not start before the mix-order kernel ends.
             "launch_pdl": False,
             "configs": [config_of(signature)],
         }
@@ -8495,7 +8510,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         default = {"sum": "0.0", "prod": "1.0"}[reduction_type]
         combine = {"sum": "acc + tmp0", "prod": "acc * tmp0"}[reduction_type]
-        to_index = ".to(tl.int64)" if self.index_dtype == "tl.int64" else ""
         return textwrap.dedent(
             f"""
             @triton_heuristics.fixed_config(
@@ -8508,7 +8522,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             def {name}(in_ptr0, out_ptr0, ws_offset, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
                 xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[None, :]
                 xmask = xindex < xnumel
-                r0_base = tl.arange(0, R0_BLOCK)[:, None]{to_index}
+                r0_base = tl.arange(0, R0_BLOCK)[:, None]{self.index_dtype_suffix()}
                 acc = tl.full([R0_BLOCK, XBLOCK], {default}, tl.float32)
                 for r0_offset in tl.range(0, r0_numel, R0_BLOCK):
                     r0_index = r0_offset + r0_base
@@ -10173,24 +10187,26 @@ class TritonScheduling(SIMDScheduling):
         nsplit = kernel.mix_order_splits()
         rnumel = kernel.mix_order_row_groups * kernel.numels["r0_"]
         device = V.graph.get_current_device_or_throw()
-        out = f"{ws_name}_finish{idx}"
-        wrapper.writeline(
-            wrapper.make_allocation(out, device, out_dtype, (rnumel,), (1,))
+        out = WorkspaceArg(
+            count=rnumel,
+            zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+            device=device,
+            outer_name=f"{ws_name}_finish{idx}",
+            dtype=out_dtype,
         )
-        sizevar = wrapper.codegen_python_sizevar
+        # Not freed through memory planning: the output buffer may be a view of it.
+        wrapper.generate_workspace_allocation(out)
+        sizes = [sympy.sympify(e) for e in (idx * nsplit * rnumel, rnumel, nsplit)]
         wrapper.generate_kernel_call(
             kernel_name,
-            [
-                ws_name,
-                out,
-                sizevar(idx * nsplit * rnumel),
-                sizevar(rnumel),
-                sizevar(nsplit),
-            ],
+            [ws_name, out.outer_name, *map(wrapper.codegen_python_sizevar, sizes)],
             device=device,
             triton=True,
+            arg_types=[torch.float, out_dtype, *[sympy.Integer] * len(sizes)],
+            raw_keys=[None] * (2 + len(sizes)),
+            raw_args=[None, None, *sizes],
         )
-        return out
+        return out.outer_name
 
     def benchmark_fused_nodes(self, nodes, n_spills_threshold=8) -> tuple[float, str]:
         """

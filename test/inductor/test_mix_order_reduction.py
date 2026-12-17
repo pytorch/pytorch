@@ -563,9 +563,8 @@ class MixOrderReductionTest(TestBase):
             check = FileCheck().check(".run(")
             for i in range(2):
                 if triton_finish:
-                    name = f"triton_mix_order_finish_{i}"
-                    check.check(f"{name}_out = torch.empty(").check(f"dtype={dtype})")
-                    check.check(f"{name}.run(").check(f", {i} * ")
+                    check.check(f"finish{i} = torch.empty(").check(f"dtype={dtype})")
+                    check.check("triton_mix_order_finish_sum_").check(f", {i} * ")
                     continue
                 check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
                 if dtype != torch.float:
@@ -1845,9 +1844,10 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(cancelled, [split] * len(cancelled))
         return act, code
 
+    @parametrize("triton_finish", (False, True))
     @parametrize("split", (False, True))
     @parametrize("permuted", (False, True))
-    def test_outer_reduction_of_permuted_view(self, permuted, split):
+    def test_outer_reduction_of_permuted_view(self, permuted, split, triton_finish):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
 
@@ -1857,14 +1857,19 @@ class MixOrderReductionTest(TestBase):
             return t.sum((1, 2, 3, 4)), outer.sum(0)
 
         args = [_small_ints((16384, 4, 8, 2, 8)) for _ in range(2)]
-        act, code = self.compile_with_outer_split(f, args, 512, split)
+        with inductor_config.patch(
+            "triton.mix_order_reduction_triton_finish", triton_finish
+        ):
+            act, code = self.compile_with_outer_split(f, args, 512, split)
         self.assertEqual(act, f(*args))
         if not permuted:
-            self.assertRegex(code, r"(\.sum\(dim=0\)|_finish\d+)\.view\(")
+            finish = r"_finish\d+" if triton_finish else r"\.sum\(dim=0\)"
+            self.assertRegex(code, finish + r"\.view\(")
             self.assertNotIn(".copy_(", code)
 
+    @parametrize("triton_finish", (False, True))
     @parametrize("split", (False, True))
-    def test_outer_reduction_with_transposed_layout(self, split):
+    def test_outer_reduction_with_transposed_layout(self, split, triton_finish):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
 
@@ -1879,9 +1884,11 @@ class MixOrderReductionTest(TestBase):
         def f(x):
             return x.sum((1, 2)), x.transpose(1, 2).sum(0) @ w
 
-        act, code = self.compile_with_outer_split(f, (x,), 512, split)
+        with inductor_config.patch(
+            "triton.mix_order_reduction_triton_finish", triton_finish
+        ):
+            act, code = self.compile_with_outer_split(f, (x,), 512, split)
         self.assertEqual(act, f(x))
-        triton_finish = inductor_config.triton.mix_order_reduction_triton_finish
         self.assertEqual(1 + triton_finish, code.count("tl.load("))
         self.assertIn(".as_strided(", code)
         self.assertNotIn(".copy_(", code)
@@ -2484,8 +2491,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
             self.check_row_groups(f, args, 1)
         self.assertEqual(args, ref_args, atol=1e-3, rtol=1e-3, exact_dtype=False)
 
+    @parametrize("triton_finish", (False, True))
     @inductor_config.patch("triton.mix_order_reduction_autotune_split_size", True)
-    def test_row_groups_autotuned_split_size(self):
+    def test_row_groups_autotuned_split_size(self, triton_finish):
         # Every benchmarked split size runs over the 16 row groups.
         benchmarked = []
         generate = TritonScheduling._generate_kernel_code_for_mix_order_reduction
@@ -2496,20 +2504,27 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 benchmarked.append((kernel.mix_order_row_groups, src_code))
             return ws_name, src_code
 
-        with mock.patch.object(
-            TritonScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+        with (
+            mock.patch.object(
+                TritonScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+            ),
+            inductor_config.patch(
+                "triton.mix_order_reduction_triton_finish", triton_finish
+            ),
         ):
             self.check_row_groups(
                 _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
             )
         self.assertTrue(benchmarked)
+        finish = (
+            r"finish0, 0 \* \d+ \* 2048, 2048, \d+,"
+            if triton_finish
+            else r"\.view\(\d+, 2048\)\.sum\(dim=0\)"
+        )
         for row_groups, src_code in benchmarked:
             self.assertEqual(row_groups, 16)
             # The harness finishes the partials over 16 * 128 outputs.
-            self.assertRegex(
-                src_code,
-                r"\.view\(\d+, 2048\)\.sum\(dim=0\)|_out, 0 \* \d+ \* 2048, 2048, \d+,",
-            )
+            self.assertRegex(src_code, finish)
 
     def test_row_groups_split_size(self):
         # A row group gets at most 128 splits unless that needs over 128 rows per
@@ -3235,6 +3250,23 @@ class MixOrderReductionHeuristicTest(TestBase):
         )
         self.assertTrue(configs, "expected at least one config")
         return {c.kwargs["NUM_STAGES"] for c in configs}
+
+    def test_triton_finish_gate(self):
+        """ATen finishes partials that are both tall and large, where it is faster."""
+        from torch._inductor.codegen.triton import TritonKernel
+
+        for nsplit, rnumel, triton in (
+            (824, 8768, True),
+            (16384, 512, True),
+            (24576, 128, True),
+            (49152, 128, True),
+            (16385, 512, False),
+            (32768, 512, False),
+            (32768, 2048, False),
+        ):
+            with self.subTest(nsplit=nsplit, rnumel=rnumel):
+                finish = TritonKernel.mix_order_finish_config_for(nsplit, rnumel)
+                self.assertEqual(finish is not None, triton)
 
     def test_num_stages_support_matrix(self):
         cases = (
