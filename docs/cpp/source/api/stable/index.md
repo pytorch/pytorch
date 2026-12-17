@@ -58,6 +58,7 @@ For more information on the stable ABI, see the
 - `torch/csrc/stable/inference_mode.h` - Thread-local inference mode guard
 - `torch/csrc/stable/accelerator.h` - Accelerator support
 - `torch/csrc/stable/cpu.h` - Typed CPU capability queries
+- `torch/csrc/stable/c10d.h` - Process groups and collective work (2.17+)
 - `torch/csrc/stable/macros.h` - Stable API macros
 
 ## Stable API Categories
