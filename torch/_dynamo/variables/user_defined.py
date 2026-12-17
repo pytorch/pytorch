@@ -246,6 +246,8 @@ if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
+    from .tensor import TensorVariable
+
 
 _STANDARD_SETATTRS: tuple[Any, ...] = (object.__setattr__, BaseException.__setattr__)
 _STANDARD_DELATTRS: tuple[Any, ...] = (object.__delattr__, BaseException.__delattr__)
@@ -5400,19 +5402,36 @@ class RemovableHandleVariable(VariableTracker):
     REMOVED = -1
 
     @staticmethod
-    def create() -> "RemovableHandleVariable":
-        return RemovableHandleVariable(mutation_type=ValueMutationNew())
+    def create(
+        hooked_tensor: "TensorVariable | None" = None,
+        unhooked_proxy: torch.fx.Proxy | None = None,
+        hook_proxy: torch.fx.Proxy | None = None,
+    ) -> "RemovableHandleVariable":
+        return RemovableHandleVariable(
+            mutation_type=ValueMutationNew(),
+            hooked_tensor=hooked_tensor,
+            unhooked_proxy=unhooked_proxy,
+            hook_proxy=hook_proxy,
+        )
 
     def __init__(
         self,
         mutation_type: MutationType | None = None,
         # index of the registration in the side_effects owned register_hook/handle list, used during removal.
         idx: int | None = None,
+        # Set instead of idx for a hook on an intermediate tensor, which is
+        # registered in the graph by a register_hook_op node (hook_proxy).
+        hooked_tensor: "TensorVariable | None" = None,
+        unhooked_proxy: torch.fx.Proxy | None = None,
+        hook_proxy: torch.fx.Proxy | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.mutation_type = mutation_type
         self.idx = idx
+        self.hooked_tensor = hooked_tensor
+        self.unhooked_proxy = unhooked_proxy
+        self.hook_proxy = hook_proxy
 
     def remove(
         self,
@@ -5420,12 +5439,41 @@ class RemovableHandleVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.idx != self.REMOVED:
-            if self.idx is None:
-                raise AssertionError("idx must not be None for hook removal")
+        if self.idx == self.REMOVED:
+            return variables.ConstantVariable.create(None)
+        if self.idx is not None:
             tx.output.side_effects.remove_hook(self.idx)
-            self.idx = self.REMOVED
+        else:
+            self._remove_intermediate_hook(tx)
+        self.idx = self.REMOVED
         return variables.ConstantVariable.create(None)
+
+    def _remove_intermediate_hook(self, tx: "InstructionTranslatorBase") -> None:
+        if (
+            self.hooked_tensor is None
+            or self.unhooked_proxy is None
+            or self.hook_proxy is None
+        ):
+            raise AssertionError("expected an intermediate tensor hook to remove")
+        hook_tracer = self.hook_proxy.tracer
+        if hook_tracer is not tx.output.current_tracer:
+            unimplemented(
+                gb_type="Removing an intermediate tensor hook from a nested scope",
+                context=str(self.hooked_tensor),
+                explanation="Dynamo can only remove a hook on an intermediate tensor "
+                "in the same scope that registered it.",
+                hints=[
+                    "Remove the hook in the scope where it was registered.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+        # register_hook_op returns its input, so dropping the node and
+        # rerouting its users is the same as never registering the hook.
+        hook_node = self.hook_proxy.node
+        hook_node.replace_all_uses_with(self.unhooked_proxy.node)
+        hook_tracer.remove_node(hook_node)
+        if self.hooked_tensor.proxy is self.hook_proxy:
+            self.hooked_tensor.proxy = self.unhooked_proxy
 
     tp_methods = {"remove": Method(remove)}
 

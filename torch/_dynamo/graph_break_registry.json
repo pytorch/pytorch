@@ -5151,6 +5151,17 @@
       ]
     }
   ],
+  "GB8132": [
+    {
+      "Gb_type": "Removing an intermediate tensor hook from a nested scope",
+      "Context": "str(self.hooked_tensor)",
+      "Explanation": "Dynamo can only remove a hook on an intermediate tensor in the same scope that registered it.",
+      "Hints": [
+        "Remove the hook in the scope where it was registered.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB1208": [
     {
       "Gb_type": "Unsupported generator frame f_back",

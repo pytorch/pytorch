@@ -327,6 +327,36 @@ class HooksTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(x_compiled.grad, x_eager.grad)
 
+    def test_remove_hook_on_intermediate(self):
+        def fn(x):
+            y = x * 2
+            h = y.register_hook(lambda g: g * 100)
+            h.remove()
+            return y.sum()
+
+        x = torch.randn(3, requires_grad=True)
+        backend = torch._dynamo.testing.EagerAndRecordGraphs()
+        torch.compile(fn, backend=backend, fullgraph=True)(x).backward()
+        self.assertEqual(x.grad, torch.full((3,), 2.0))
+        self.assertNotIn("register_hook", backend.graphs[0].code)
+
+    def test_remove_one_of_two_hooks_on_intermediate(self):
+        def fn(x):
+            y = x * 2
+            h0 = y.register_hook(lambda g: g * 3)
+            z = y * 5
+            y.register_hook(lambda g: g + 1)
+            h0.remove()
+            h0.remove()
+            return (y + z).sum()
+
+        x_eager = torch.ones(2, requires_grad=True)
+        fn(x_eager).backward()
+
+        x_compiled = torch.ones(2, requires_grad=True)
+        torch.compile(fn, backend="aot_eager", fullgraph=True)(x_compiled).backward()
+        self.assertEqual(x_eager.grad, x_compiled.grad)
+
     def test_register_hook_identity_alias_fullgraph(self):
         def fn(x):
             y = x * x
