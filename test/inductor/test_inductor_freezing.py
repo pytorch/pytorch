@@ -891,7 +891,8 @@ class OptimizeForInferenceTemplate(TestCase):
             out_compiled, code = run_and_get_code(torch.compile(mod), x)
 
         self.assertEqual(out_compiled, out_eager)
-        self.assertEqual(_frozen_param_dtypes(code[0]), ["complex64"])
+        # The complex wrapper splits the constant into real and imaginary parts
+        self.assertEqual(_frozen_param_dtypes(code[0]), ["float32", "float32"])
 
     def test_fallback_pointwise_user_stays_folded(self):
         # Pointwise ops that fall back to ATen cannot fuse the cast, so the
