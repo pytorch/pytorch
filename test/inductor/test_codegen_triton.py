@@ -277,7 +277,11 @@ class TestCodegenTriton(InductorTestCase):
         buffer.get_layout.return_value = layout
         buffer.get_name.return_value = "buf0"
         buffer.has_tensor_output.return_value = True
-        kernel = SimpleNamespace(index_dtype="tl.int64", output_node=None)
+        kernel = SimpleNamespace(
+            index_dtype="tl.int64",
+            get_index_dtype_as_torch_dtype=lambda: torch.int64,
+            output_node=None,
+        )
         checker = TMACompatibilityChecker(
             kernel, torch.bfloat16, for_store=True, force=False, buffer_name="buf0"
         )
@@ -314,7 +318,11 @@ class TestCodegenTriton(InductorTestCase):
     def test_tma_descriptor_local_int32_indexing_fails_closed(self):
         int32_max = torch.iinfo(torch.int32).max
         size = sympy.Symbol("s", positive=True, integer=True)
-        kernel = SimpleNamespace(index_dtype="tl.int64", output_node=None)
+        kernel = SimpleNamespace(
+            index_dtype="tl.int64",
+            get_index_dtype_as_torch_dtype=lambda: torch.int64,
+            output_node=None,
+        )
 
         def can_use(
             *,
