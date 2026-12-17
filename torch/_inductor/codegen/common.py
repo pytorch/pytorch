@@ -2291,10 +2291,8 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
-        # Only set while Kernel.write_index_dtype_as_placeholder is on. True when this
-        # value's dtype follows the kernel's index dtype: int32 in the int32 version and
-        # int64 in the int64 version, though dtype records int32. These are index_expr
-        # results and the int32 results of the ops in _INDEX_DTYPE_AGNOSTIC_OPS on them.
+        # Whether this value's dtype follows the kernel's index dtype; see Note [Shared
+        # body for the int64 version] in codegen/simd.py.
         self.index_dtype_derived = False
 
     def __str__(self) -> str:
