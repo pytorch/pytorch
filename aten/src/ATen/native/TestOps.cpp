@@ -18,6 +18,7 @@
 #include <ATen/ops/_test_optional_filled_intlist_native.h>
 #include <ATen/ops/_test_optional_floatlist_native.h>
 #include <ATen/ops/_test_optional_intlist_native.h>
+#include <ATen/ops/_test_optional_tensorlist_native.h>
 #include <ATen/ops/_test_string_default_native.h>
 #include <ATen/ops/_test_warn_in_autograd_native.h>
 #include <ATen/ops/empty_like.h>
@@ -61,6 +62,20 @@ Tensor _test_optional_floatlist(
     out[i] = inp[i] + addends->at(i);
   }
   return output;
+}
+
+// Make a missing list observably different from an empty list.
+Tensor _test_optional_tensorlist(
+    const Tensor& values,
+    std::optional<TensorList> addends) {
+  if (!addends) {
+    return values.add(1);
+  }
+  auto result = values.clone();
+  for (const auto& addend : *addends) {
+    result.add_(addend);
+  }
+  return result;
 }
 
 // Test default strings can handle escape sequences properly (although commas are broken)
