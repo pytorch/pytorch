@@ -15054,9 +15054,7 @@ class TestCudaOptims(TestCase):
                 opt = torch.optim.SGD(
                     params, lr=lr, foreach=foreach, capturable=True, **kwargs
                 )
-                opt_ref = torch.optim.SGD(
-                    params_ref, lr=0.1, foreach=foreach, **kwargs
-                )
+                opt_ref = torch.optim.SGD(params_ref, lr=0.1, foreach=foreach, **kwargs)
                 grads = [[torch.randn_like(p) for p in params] for _ in range(5)]
 
                 # Warmup steps create the momentum buffers before capture.
