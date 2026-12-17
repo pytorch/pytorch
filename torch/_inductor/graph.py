@@ -60,6 +60,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.fx.node import Node
 from torch.fx.passes.reinplace import _is_view_op
+from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
@@ -101,6 +102,7 @@ from .ir import (
     TorchBindObject,
 )
 from .lowering import (
+    _sym_to_expr,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
     FALLBACK_ALLOW_LIST,
@@ -1634,7 +1636,13 @@ class GraphLowering(torch.fx.Interpreter):
                     V.active_user_lowering_ops.add(target)
                     try:
                         # pyrefly: ignore[bad-index]
-                        out = user_lowerings[target](*args, **kwargs)
+                        if target in symint_lowerings:
+                            user_args, user_kwargs = pytree.tree_map(
+                                _sym_to_expr, (args, kwargs)
+                            )
+                        else:
+                            user_args, user_kwargs = args, kwargs
+                        out = user_lowerings[target](*user_args, **user_kwargs)
                     finally:
                         V.active_user_lowering_ops.discard(target)
 
@@ -2061,7 +2069,13 @@ class GraphLowering(torch.fx.Interpreter):
             # The env holds sympy.Expr for symbolic scalars; pass the SymInts
             # recorded on the FX nodes instead of rebuilding them from sympy.
             val = a.meta.get("val")
-            return val if isinstance(val, SymTypes) else self.env[a]
+            if isinstance(val, SymTypes):
+                return val
+            val = self.env[a]
+            if isinstance(val, sympy.Basic) and not val.is_number:
+                msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+                raise AssertionError(msg)
+            return val
 
         return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
 

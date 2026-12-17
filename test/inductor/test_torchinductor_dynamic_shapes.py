@@ -635,6 +635,23 @@ _MAGIC_METHOD_CASES = {
 }
 
 
+def _symbolic_operands_backed(x, t):
+    n, m = x.shape
+    return x + (n // m + n % m) + (100 // n + 100 % n) + (10 - n) * (2 * n)
+
+
+def _symbolic_operands_unbacked(x, t):
+    u = t.item()
+    v = t.item() * 3
+    return x + (x.shape[0] // u + x.shape[0] % u) + (v // u + v % u)
+
+
+def _symbolic_operands_negative(x, t):
+    u = t.item()
+    n = x.shape[0]
+    return x + ((-u) // 3 + u % -4 + u // -5 + (-n) // 3 + n % -4 + abs(u - n))
+
+
 class TestInductorDynamic(DynamicShapesTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     # Lets instantiate_device_type_tests record the device it built each
@@ -1982,6 +1999,41 @@ class TestInductorDynamic(DynamicShapesTestCase):
                 self.assertGreater(num_magic_ops, 0)
                 self.assertEqual(new_guards, [])
                 self.assertEqual(new_asserts, 0)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @parametrize(
+        "fn",
+        [
+            _symbolic_operands_backed,
+            _symbolic_operands_unbacked,
+            _symbolic_operands_negative,
+        ],
+        name_fn=lambda fn: fn.__name__.removeprefix("_symbolic_operands_"),
+    )
+    def test_magic_method_lowerings_symbolic_operands(self, device, fn):
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        for n, t in ((7, 9), (8, -7), (9, 4), (5, -3)):
+            x = torch.randn(n, 3, device=device)
+            t = torch.tensor(t, device=device)
+            self.assertEqual(cfn(x, t), fn(x, t))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    def test_magic_method_lowering_without_meta_val(self, device):
+        def drop_add_vals(graph):
+            for node in graph.find_nodes(op="call_function", target=operator.add):
+                node.meta.pop("val", None)
+
+        def fn(x, t):
+            u = t.item() + 1
+            return x * (u == 10)
+
+        x = torch.ones(4, device=device)
+        t = torch.tensor(9, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with config.patch(post_grad_custom_post_pass=drop_add_vals):
+            with self.assertRaisesRegex(Exception, r"needs a SymType meta\['val'\]"):
+                cfn(x, t)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

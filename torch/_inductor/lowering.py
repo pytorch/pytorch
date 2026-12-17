@@ -533,6 +533,16 @@ def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
 
 
+def _contains_symtype(a: Any) -> bool:
+    if isinstance(a, SymTypes):
+        return True
+    if isinstance(a, (list, tuple)):
+        return any(map(_contains_symtype, a))
+    if isinstance(a, dict):
+        return any(map(_contains_symtype, a.values()))
+    return False
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -559,7 +569,7 @@ def _register_lowering(
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
         kwargs: dict[str, Any] = dict(kwargs)
-        if not symint_args:
+        if not symint_args and _contains_symtype((args, kwargs)):
             args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
         unpacked = False
         # TODO maybe we need to use pytrees here
@@ -591,8 +601,11 @@ def _register_lowering(
     aten_fn = get_overloads(aten_fn)
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
-    if symint_args:
-        symint_lowerings.update(aten_fn)
+    if lowering_dict is lowerings:
+        if symint_args:
+            symint_lowerings.update(aten_fn)
+        else:
+            symint_lowerings.difference_update(aten_fn)
     return wrapped
 
 
