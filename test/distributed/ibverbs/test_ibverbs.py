@@ -688,6 +688,33 @@ class TestIbVerbsCudaMemory(TestCase):
                 rates.add(f.read().split()[0])
         self.assertEqual(len(rates), 1)
 
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Unknown GPU NUMA node (-1 or "") must not falsely match unknown-NUMA
+        # NICs and drop real NICs.
+        devs = [SimpleNamespace(name="nic_real"), SimpleNamespace(name="nic_unknown")]
+        for gpu_numa in ("-1", ""):
+            fake_sysfs = {
+                os.path.join(SYSFS, "nic_real", "ports", "1", "state"): "4: ACTIVE",
+                os.path.join(SYSFS, "nic_real", "ports", "1", "rate"): "400 Gb/sec",
+                os.path.join(SYSFS, "nic_real", "device", "numa_node"): "0",
+                os.path.join(SYSFS, "nic_unknown", "ports", "1", "state"): "4: ACTIVE",
+                os.path.join(SYSFS, "nic_unknown", "ports", "1", "rate"): "100 Gb/sec",
+                os.path.join(SYSFS, "nic_unknown", "device", "numa_node"): gpu_numa,
+            }
+
+            def fake_read(path, _gpu=gpu_numa, _fs=fake_sysfs):
+                if path.startswith("/sys/bus/pci/devices/"):
+                    return _gpu
+                return _fs.get(path, "")
+
+            with (
+                patch.object(ibverbs, "get_device_list", return_value=devs),
+                patch.object(ibverbs, "_read", side_effect=fake_read),
+            ):
+                self.assertEqual(ibverbs.nearest_devices(0), ["nic_real"])
+
     @parametrize("pair", ["one_nic", "two_nics"])
     def test_gpu_queues(self, pair):
         a, b = _endpoints(self, pair)

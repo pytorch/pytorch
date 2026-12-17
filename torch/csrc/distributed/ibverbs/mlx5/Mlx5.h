@@ -3,6 +3,7 @@
 #include <c10/util/intrusive_ptr.h>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <c10/macros/Export.h>
@@ -42,7 +43,10 @@ struct QueueInfo {
   // The doorbell register, in a UAR page that other queue pairs of the
   // context can share. A bfSize of 0 means a plain doorbell. Otherwise the
   // register is a BlueFlame buffer of bfSize bytes, and libmlx5 alternates
-  // between two such buffers. An 8-byte doorbell write works for both.
+  // between two such buffers. An 8-byte doorbell write works for both; if host
+  // queue pairs on the same context may share this register, set
+  // MLX5_SHUT_UP_BF=1 so host 64-byte BlueFlame writes do not collide with
+  // external 8-byte doorbell writes.
   uint64_t bfReg;
   uint32_t bfSize;
   CqInfo sendCq;
@@ -50,7 +54,9 @@ struct QueueInfo {
 };
 
 // Holds the data path of a queue pair (QueuePair::takeDataPath) and the
-// addresses of its queues. The queue pair cannot close until close().
+// addresses of its queues. The queue pair cannot close until close() or
+// destruction; callers must keep the ExportedQueue alive until every external
+// user (e.g. GPU kernel) has finished referencing its exported addresses.
 class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
  public:
   ~ExportedQueue() override;
@@ -62,16 +68,20 @@ class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
   // that use them have finished.
   void close();
   const QueueInfo& info();
+  std::optional<QueueInfo> tryInfo();
 
  private:
   friend c10::intrusive_ptr<ExportedQueue> exportQueue(
       const c10::intrusive_ptr<QueuePair>& qp);
-  ExportedQueue(c10::intrusive_ptr<QueuePair> qp, const QueueInfo& info);
+  ExportedQueue(
+      QueuePair::DataPathGuard guard,
+      std::string deviceName,
+      const QueueInfo& info);
 
-  const c10::intrusive_ptr<QueuePair> qp_;
+  const std::string deviceName_;
   const QueueInfo info_;
   std::mutex mutex_;
-  bool closed_{false};
+  QueuePair::DataPathGuard guard_;
 };
 
 // The device of the queue pair must use the mlx5 provider. The state changes

@@ -80,8 +80,11 @@ void initMlx5(py::module& torch_C) {
       R"(Handle to an exported mlx5 queue pair's host rings, doorbell records, and UAR doorbell.
 
 Returned by :func:`export_queue`. Supports the context-manager protocol.
-Close after all external users (e.g. GPU kernels) have finished and before
-closing the underlying :class:`~torch.distributed._ibverbs.QueuePair`.)");
+Destroying or garbage-collecting this object automatically calls :meth:`close`
+and releases the hold on the underlying :class:`~torch.distributed._ibverbs.QueuePair`,
+so callers must keep the :class:`ExportedQueue` alive until all external users
+(e.g. GPU kernels) have finished referencing its exported addresses, and close
+it before closing the queue pair.)");
   m.def(
        "is_available",
        &mlx5::isAvailable,
@@ -116,7 +119,9 @@ Calls ``mlx5dv_init_obj`` to query the raw host ring, doorbell record, and
 UAR/BlueFlame doorbell register addresses. Exporting permanently takes the host
 data path: host ``post_*`` and ``poll`` calls on ``qp`` and its CQs raise
 ``RuntimeError`` and no other QP may use those CQs (even after the export closes).
-``qp.close()`` fails until the returned :class:`ExportedQueue` is closed.
+``qp.close()`` fails until the returned :class:`ExportedQueue` is closed or
+garbage-collected; keep the returned handle alive until every external user
+(e.g. GPU kernel) has finished referencing its exported addresses.
 
 Args:
     qp (QueuePair): Unused mlx5 RC queue pair with exclusive CQs.
@@ -234,16 +239,19 @@ Returns:
           "recv_cq",
           queueField(&QueueInfo::recvCq),
           R"(:class:`CqInfo` for the receive completion queue.)")
-      .def("__repr__", [](mlx5::ExportedQueue& q) {
-        if (q.closed()) {
-          return std::string("ExportedQueue(closed)");
-        }
-        const QueueInfo& i = q.info();
-        return "ExportedQueue(qpn=" + std::to_string(i.qpn) +
-            ", sq_wqe_cnt=" + std::to_string(i.sqWqeCnt) +
-            ", rq_wqe_cnt=" + std::to_string(i.rqWqeCnt) +
-            ", bf_size=" + std::to_string(i.bfSize) + ")";
-      });
+      .def(
+          "__repr__",
+          [](mlx5::ExportedQueue& q) {
+            auto info = q.tryInfo();
+            if (!info) {
+              return std::string("ExportedQueue(closed)");
+            }
+            return "ExportedQueue(qpn=" + std::to_string(info->qpn) +
+                ", sq_wqe_cnt=" + std::to_string(info->sqWqeCnt) +
+                ", rq_wqe_cnt=" + std::to_string(info->rqWqeCnt) +
+                ", bf_size=" + std::to_string(info->bfSize) + ")";
+          },
+          NoGil());
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
