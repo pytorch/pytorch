@@ -4,6 +4,8 @@
 #include <torch/csrc/distributed/rdma/Verbs.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <cstring>
+
 namespace torch::distributed::rdma {
 
 namespace {
@@ -53,6 +55,29 @@ py::class_<T, std::shared_ptr<T>> closeable(
 
 py::bytes gidBytes(const Gid& gid) {
   return py::bytes(reinterpret_cast<const char*>(gid.data()), gid.size());
+}
+
+Gid toGid(const std::string& raw) {
+  TORCH_CHECK_VALUE(
+      raw.size() == 16, "gid must have 16 bytes, but it has ", raw.size());
+  Gid gid;
+  std::memcpy(gid.data(), raw.data(), gid.size());
+  return gid;
+}
+
+QPInfo makeQpInfo(
+    uint32_t qpNum,
+    uint32_t psn,
+    uint16_t lid,
+    const std::string& gid,
+    uint8_t port,
+    uint8_t mtu) {
+  TORCH_CHECK_VALUE(qpNum <= 0xFFFFFF, "qp_num must be a 24-bit value");
+  TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(
+      mtu >= 1 && mtu <= 5, "mtu must be an ibv_mtu value from 1 to 5");
+  return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
 }
 
 PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -141,6 +166,40 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
 
+  py::class_<QPInfo>(m, "QPInfo")
+      .def(
+          py::init(&makeQpInfo),
+          py::arg("qp_num"),
+          py::arg("psn"),
+          py::arg("lid"),
+          py::arg("gid"),
+          py::arg("port"),
+          py::arg("mtu"))
+      .def_readonly("qp_num", &QPInfo::qpNum)
+      .def_readonly("psn", &QPInfo::psn)
+      .def_readonly("lid", &QPInfo::lid)
+      .def_property_readonly(
+          "gid", [](const QPInfo& i) { return gidBytes(i.gid); })
+      .def_readonly("port", &QPInfo::port)
+      .def_readonly("mtu", &QPInfo::mtu)
+      .def("to_bytes", [](const QPInfo& i) { return py::bytes(i.toBytes()); })
+      .def_static(
+          "from_bytes",
+          [](const py::bytes& data) { return QPInfo::fromBytes(data); },
+          py::arg("data"))
+      .def(
+          "__eq__",
+          [](const QPInfo& a, const QPInfo& b) {
+            return a.toBytes() == b.toBytes();
+          })
+      .def("__repr__", [](const QPInfo& i) {
+        return "QPInfo(qp_num=" + std::to_string(i.qpNum) +
+            ", psn=" + std::to_string(i.psn) +
+            ", lid=" + std::to_string(i.lid) +
+            ", port=" + std::to_string(i.port) +
+            ", mtu=" + std::to_string(i.mtu) + ")";
+      });
+
   py::class_<WorkCompletion>(m, "WorkCompletion")
       .def_readonly("wr_id", &WorkCompletion::wrId)
       .def_readonly("status", &WorkCompletion::status)
@@ -224,6 +283,33 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("iova"),
           py::arg("fd"),
           py::arg("access") = kMrAccess,
+          NoGil())
+      .def(
+          "create_qp",
+          [](ProtectionDomain& pd,
+             const std::shared_ptr<CompletionQueue>& sendCq,
+             const std::shared_ptr<CompletionQueue>& recvCq,
+             uint32_t maxSendWr,
+             uint32_t maxRecvWr,
+             uint32_t maxSendSge,
+             uint32_t maxRecvSge,
+             uint32_t maxInlineData) {
+            return releaseGilOnDelete(pd.createQp(
+                sendCq,
+                recvCq,
+                maxSendWr,
+                maxRecvWr,
+                maxSendSge,
+                maxRecvSge,
+                maxInlineData));
+          },
+          py::arg("send_cq"),
+          py::arg("recv_cq"),
+          py::arg("max_send_wr") = 256,
+          py::arg("max_recv_wr") = 256,
+          py::arg("max_send_sge") = 1,
+          py::arg("max_recv_sge") = 1,
+          py::arg("max_inline_data") = 0,
           NoGil());
 
   closeable(py::class_<MemoryRegion, std::shared_ptr<MemoryRegion>>(
@@ -243,6 +329,20 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_property_readonly("cqe", &CompletionQueue::cqe)
       .def(
           "poll", &CompletionQueue::poll, py::arg("max_entries") = 16, NoGil());
+
+  closeable(py::class_<QueuePair, std::shared_ptr<QueuePair>>(m, "QueuePair"))
+      .def_property_readonly("closed", &QueuePair::closed)
+      .def("close", &QueuePair::close, NoGil())
+      .def_property_readonly("qp_num", &QueuePair::qpNum)
+      .def_property_readonly(
+          "state", py::cpp_function(&QueuePair::state, NoGil()))
+      .def(
+          "local_info",
+          &QueuePair::localInfo,
+          py::arg("port"),
+          py::arg("gid_index"),
+          py::arg("psn") = 0,
+          NoGil());
 
   Py_RETURN_TRUE;
 }
