@@ -4030,8 +4030,7 @@ Your tensor subclass must implement __coerce_same_metadata_as_tangent__."""
 
         if not is_traceable_wrapper_subclass(x):
             # Compiled code reads raw storage and ignores the conj and neg bits.
-            if x.is_conj() or x.is_neg():
-                x = x.resolve_conj().resolve_neg()
+            x = x.resolve_conj().resolve_neg()
             return x, [x]
 
         if not isinstance(meta, SubclassCreationMeta):
