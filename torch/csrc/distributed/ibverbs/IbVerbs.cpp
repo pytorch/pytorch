@@ -953,7 +953,10 @@ int QueuePair::state() {
 
 QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
   TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(gidIndex >= 0, "gid index must not be negative");
   TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint32_t qpNum = checked()->qp_num;
   auto& context = pd_->context();
   PortAttr attr = context->queryPort(port);
   TORCH_CHECK(
@@ -964,7 +967,7 @@ QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
       " has invalid active_mtu ",
       attr.activeMtu);
   QPInfo info{};
-  info.qpNum = qpNum();
+  info.qpNum = qpNum;
   info.psn = psn;
   info.lid = attr.lid;
   info.gid = context->queryGid(port, gidIndex);
@@ -973,8 +976,10 @@ QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
   return info;
 }
 
-void QueuePair::modify(abi::ibv_qp_attr& attr, int mask, const char* step) {
-  std::lock_guard<std::mutex> lock(mutex_);
+void QueuePair::modifyLocked(
+    abi::ibv_qp_attr& attr,
+    int mask,
+    const char* step) {
   errno = 0;
   int rc = verbs().modify_qp(checked(), &attr, mask);
   if (rc != 0) {
@@ -991,15 +996,11 @@ void QueuePair::toInit(uint8_t port, unsigned int access, uint16_t pkeyIndex) {
   attr.port_num = port;
   attr.qp_access_flags = access;
   std::lock_guard<std::mutex> lock(mutex_);
-  errno = 0;
-  int rc = verbs().modify_qp(
-      checked(),
-      &attr,
+  modifyLocked(
+      attr,
       abi::IBV_QP_STATE | abi::IBV_QP_PKEY_INDEX | abi::IBV_QP_PORT |
-          abi::IBV_QP_ACCESS_FLAGS);
-  if (rc != 0) {
-    fail(deviceName(), "ibv_modify_qp (INIT)", errnoOf(rc));
-  }
+          abi::IBV_QP_ACCESS_FLAGS,
+      "INIT");
   port_ = port;
 }
 
@@ -1012,20 +1013,6 @@ void QueuePair::toRtr(
     std::optional<uint8_t> maxDestRdAtomic,
     uint8_t minRnrTimer,
     uint8_t sl) {
-  uint8_t port = 0;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    checked();
-    port = port_;
-  }
-  auto& context = pd_->context();
-  int pathMtu = mtu
-      ? *mtu
-      : std::min<int>(context->queryPort(port).activeMtu, remote.mtu);
-  TORCH_CHECK_VALUE(
-      pathMtu >= 1 && pathMtu <= 5,
-      "mtu must be an ibv_mtu value from 1 to 5, but it is ",
-      pathMtu);
   TORCH_CHECK_VALUE(
       minRnrTimer <= 31,
       "min_rnr_timer must be a 5-bit value (0 to 31), but it is ",
@@ -1034,6 +1021,17 @@ void QueuePair::toRtr(
       sl <= 15,
       "sl must be a 4-bit value (0 to 15), but it is ",
       static_cast<int>(sl));
+  std::lock_guard<std::mutex> lock(mutex_);
+  checked();
+  uint8_t port = port_;
+  auto& context = pd_->context();
+  int pathMtu = mtu
+      ? *mtu
+      : std::min<int>(context->queryPort(port).activeMtu, remote.mtu);
+  TORCH_CHECK_VALUE(
+      pathMtu >= 1 && pathMtu <= 5,
+      "mtu must be an ibv_mtu value from 1 to 5, but it is ",
+      pathMtu);
   abi::ibv_qp_attr attr{};
   attr.qp_state = abi::IBV_QPS_RTR;
   attr.path_mtu = pathMtu;
@@ -1052,7 +1050,7 @@ void QueuePair::toRtr(
   attr.ah_attr.dlid = remote.lid;
   attr.ah_attr.sl = sl;
   attr.ah_attr.port_num = port;
-  modify(
+  modifyLocked(
       attr,
       abi::IBV_QP_STATE | abi::IBV_QP_AV | abi::IBV_QP_PATH_MTU |
           abi::IBV_QP_DEST_QPN | abi::IBV_QP_RQ_PSN |
@@ -1079,6 +1077,8 @@ void QueuePair::toRts(
       rnrRetry <= 7,
       "rnr_retry must be a 3-bit value (0 to 7), but it is ",
       static_cast<int>(rnrRetry));
+  std::lock_guard<std::mutex> lock(mutex_);
+  checked();
   abi::ibv_qp_attr attr{};
   attr.qp_state = abi::IBV_QPS_RTS;
   attr.sq_psn = psn;
@@ -1089,7 +1089,7 @@ void QueuePair::toRts(
       ? *maxRdAtomic
       : static_cast<uint8_t>(
             std::clamp(pd_->context()->queryDevice().maxQpInitRdAtom, 0, 255));
-  modify(
+  modifyLocked(
       attr,
       abi::IBV_QP_STATE | abi::IBV_QP_SQ_PSN | abi::IBV_QP_TIMEOUT |
           abi::IBV_QP_RETRY_CNT | abi::IBV_QP_RNR_RETRY |
