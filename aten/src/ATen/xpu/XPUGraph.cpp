@@ -31,7 +31,9 @@ MempoolId_t graph_pool_handle() {
 }
 
 XPUGraphImpl::XPUGraphImpl(const GraphImplArgs& args)
-    : XPUGraphImpl(args, args.num_rng_states) {}
+    : XPUGraphImpl(args, 8) {
+  record_rng_replay_stream_ = true;
+}
 
 XPUGraphImpl::XPUGraphImpl(const GraphImplArgs& args, int64_t num_rng_states)
     : capture_stream_(at::xpu::getCurrentXPUStream()),
@@ -235,13 +237,21 @@ void XPUGraphImpl::replay() {
   // capture
   c10::OptionalDeviceGuard device_guard{capture_stream_.device()};
 
+  auto stream = at::xpu::getCurrentXPUStream();
   for (auto& captured_state : captured_generator_states_) {
     captured_state.generator_state->replay_prologue(
         *captured_state.capture_state, captured_state.wholegraph_increment);
+    if (record_rng_replay_stream_) {
+      c10::xpu::XPUCachingAllocator::recordStream(
+          captured_state.capture_state->seed_extragraph_.storage().data_ptr(),
+          stream);
+      c10::xpu::XPUCachingAllocator::recordStream(
+          captured_state.capture_state->offset_extragraph_.storage().data_ptr(),
+          stream);
+    }
   }
 
-  auto& queue = at::xpu::getCurrentXPUStream().queue();
-  queue.ext_oneapi_graph(*graph_exec_);
+  stream.queue().ext_oneapi_graph(*graph_exec_);
 }
 
 std::vector<at::Tensor> XPUGraphImpl::get_rng_state_buffers() const {

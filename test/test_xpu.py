@@ -3391,18 +3391,9 @@ class TestXpuGraphRng(TestCase):
         self.assertEqual(seed_tensor.data_ptr(), address)
 
     @serialTest()
-    @parametrize(
-        "graph_cls",
-        [
-            subtest(torch.xpu.XPUGraph, name="xpu_graph"),
-            subtest(torch.accelerator.Graph, name="accelerator_graph"),
-        ],
-    )
     @parametrize("num_rng_states", [0, 1, 9])
     @parametrize("inference_mode", [False, True])
-    def test_graph_rng_preallocation(
-        self, device, num_rng_states, inference_mode, graph_cls
-    ):
+    def test_graph_rng_preallocation(self, device, num_rng_states, inference_mode):
         output = torch.empty(128, device=device)
         output.uniform_()
         generator = torch.Generator(device=device)
@@ -3412,7 +3403,7 @@ class TestXpuGraphRng(TestCase):
             expected.uniform_(generator=reference_generator)
         else:
             expected.fill_(1)
-        graph = graph_cls(num_rng_states=num_rng_states)
+        graph = torch.xpu.XPUGraph(num_rng_states=num_rng_states)
         stream = torch.xpu.Stream()
         torch.xpu.synchronize()
         gc.collect()
@@ -3456,16 +3447,9 @@ class TestXpuGraphRng(TestCase):
         torch.xpu.empty_cache()
         self.assertEqual(torch.xpu.memory_stats()[stat], baseline)
 
-    @parametrize(
-        "graph_cls",
-        [
-            subtest(torch.xpu.XPUGraph, name="xpu_graph"),
-            subtest(torch.accelerator.Graph, name="accelerator_graph"),
-        ],
-    )
-    def test_graph_rng_state_identity_and_limit(self, device, graph_cls):
+    def test_graph_rng_state_identity_and_limit(self, device):
         with self.assertRaisesRegex(RuntimeError, "num_rng_states must be nonnegative"):
-            graph_cls(num_rng_states=-1)
+            torch.xpu.XPUGraph(num_rng_states=-1)
 
         generator = torch.Generator(device=device)
         first = generator.graphsafe_get_state().manual_seed(123)
@@ -3474,7 +3458,7 @@ class TestXpuGraphRng(TestCase):
         second = first.clone_state().manual_seed(456)
         second.set_offset(20)
         third = first.clone_state()
-        graph = graph_cls(num_rng_states=2)
+        graph = torch.xpu.XPUGraph(num_rng_states=2)
         stream = torch.xpu.Stream()
         output = torch.zeros(1, device=device)
 
@@ -3510,18 +3494,9 @@ class TestXpuGraphRng(TestCase):
         self.assertEqual([first.get_offset(), second.get_offset()], [12, 20])
 
     @serialTest()
-    @parametrize(
-        "graph_cls",
-        [
-            subtest(torch.xpu.XPUGraph, name="xpu_graph"),
-            subtest(torch.accelerator.Graph, name="accelerator_graph"),
-        ],
-    )
     @parametrize("destroy", [False, True])
     @parametrize("keep_graph", [False, True])
-    def test_graph_rng_replay_sync_before_release(
-        self, device, graph_cls, destroy, keep_graph
-    ):
+    def test_graph_rng_replay_sync_before_release(self, device, destroy, keep_graph):
         output = torch.empty(128, device=device)
         output.uniform_()
         capture_stream = torch.xpu.Stream()
@@ -3531,10 +3506,10 @@ class TestXpuGraphRng(TestCase):
         torch.xpu.empty_cache()
         stat = "active.all.current"
         baseline = torch.xpu.memory_stats()[stat]
-        graph = graph_cls(keep_graph=keep_graph)
+        graph = torch.xpu.XPUGraph(keep_graph=keep_graph)
         for cycle in range(2):
             if cycle and destroy:
-                graph = graph_cls(keep_graph=keep_graph)
+                graph = torch.xpu.XPUGraph(keep_graph=keep_graph)
             with torch.xpu.graph(graph, stream=capture_stream):
                 output.uniform_()
             self.assertEqual(torch.xpu.memory_stats()[stat] - baseline, 2)

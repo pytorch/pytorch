@@ -38,7 +38,7 @@ struct TORCH_XPU_API XPUGraphImpl : public at::GraphImplInterface {
   void capture_end() override;
   void instantiate() override;
   void replay() override;
-  std::vector<at::Tensor> get_rng_state_buffers() const override;
+  std::vector<at::Tensor> get_rng_state_buffers() const;
   void reset() override;
   MempoolId_t pool() const override;
   void enable_debug_mode() override;
@@ -71,6 +71,7 @@ struct TORCH_XPU_API XPUGraphImpl : public at::GraphImplInterface {
   std::vector<CapturedGeneratorState> captured_generator_states_;
   std::mutex captured_generator_states_mutex_;
   int64_t num_rng_states_;
+  bool record_rng_replay_stream_ = false;
 
   static constexpr c10::DeviceIndex UNDEFINED_DEVICE = -1;
   c10::DeviceIndex capture_dev_{UNDEFINED_DEVICE};
