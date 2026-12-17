@@ -16,7 +16,7 @@ namespace at::native {
 
 namespace {
 // An empty storage whose CUDA allocator is no longer the current one (the
-// current allocator was swapped after it was made, swapCurrentAllocator)
+// current allocator was replaced after it was made, e.g. by the capture router)
 // allocates from the current one. E.g. FSDP2's unsharded parameters, made once
 // and resized from 0 every step, follow the current allocator. A storage that
 // holds memory keeps its allocator.
