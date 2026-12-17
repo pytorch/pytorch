@@ -43,9 +43,7 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import graph_break_hints, polyfills, variables
 from ..exc import (
-    handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -127,13 +125,11 @@ from .object_protocol import (
     pyanyset_checkexact,
     pycallable_check,
     pydict_checkexact,
-    pyindex_check,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
     pynumber_absolute,
     pynumber_add,
-    pynumber_as_ssize_t,
     pynumber_float,
     pynumber_index,
     pynumber_inplace_add,
@@ -3876,24 +3872,12 @@ class ByteArrayBuiltinVariable(TypeVariable):
         if arg.is_python_constant():
             return constant_fold(self._fn, tx, args, kwargs)
 
-        # bytearray___init___impl: an __index__ argument is a size, unless
-        # __index__ raises TypeError, which falls through to iteration.
-        if pyindex_check(maybe_get_python_type(arg)):
-            try:
-                count = pynumber_as_ssize_t(tx, arg, OverflowError)
-            except ObservedTypeError:
-                handle_observed_exception(tx)
-            else:
-                return constant_fold(self._fn, tx, [count], {})
-
         try:
             unpacked = arg.unpack_var_sequence(tx)
-            # _getbytevalue converts each item with PyNumber_Index.
-            values = [pynumber_index(tx, v).as_python_constant() for v in unpacked]
+            values = [v.as_python_constant() for v in unpacked]
+            return VariableTracker.build(tx, bytearray(values))
         except NotImplementedError:
             pass
-        else:
-            return constant_fold(self._fn, tx, [VariableTracker.build(tx, values)], {})
 
         unimplemented(
             gb_type="bytearray constructor",

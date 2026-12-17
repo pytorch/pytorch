@@ -41,19 +41,6 @@ class BrokenIterable:
         raise ValueError("iter failed")
 
 
-class IterableIndexable(Indexable):
-    def __iter__(self):
-        return iter([7])
-
-
-class TypeErrorIndexable:
-    def __index__(self):
-        raise TypeError("no index")
-
-    def __iter__(self):
-        return iter([5])
-
-
 class ByteArrayTest(torch._dynamo.test_case.TestCase):
     """bytearray-specific tests, ported from CPython ByteArrayTest."""
 
@@ -112,18 +99,6 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(b, self.type2test())
         b = self.type2test(10)
         self.assertEqual(b, self.type2test([0] * 10))
-
-    @make_dynamo_test
-    def test_from_index_object(self):
-        # An __index__ argument is a size even when it is also iterable, unless
-        # __index__ raises TypeError; items are converted with __index__ too.
-        self.assertEqual(self.type2test(Indexable(3)), self.type2test(3))
-        self.assertEqual(self.type2test(IterableIndexable(2)), self.type2test(2))
-        self.assertEqual(self.type2test(TypeErrorIndexable()), self.type2test([5]))
-        self.assertEqual(self.type2test([Indexable(1), 2]), self.type2test([1, 2]))
-        self.assertRaises(ValueError, self.type2test, Indexable(-1))
-        self.assertRaises(ValueError, self.type2test, [Indexable(256)])
-        self.assertRaises(OverflowError, self.type2test, Indexable(2**70))
 
     # -- Error paths for constructor --
 
