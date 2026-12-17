@@ -2907,6 +2907,11 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
+    # Finish mix-order partials with a generated Triton kernel instead of an ATen sum.
+    mix_order_reduction_triton_finish = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_TRITON_FINISH", "1") == "1"
+    )
+
     # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows with an
     # outer reduction over B that keeps (G, F), such as a norm's weight gradient. It
     # was tuned on B200 and runs only on NVIDIA GPUs. See

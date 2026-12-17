@@ -524,8 +524,9 @@ class MixOrderReductionTest(TestBase):
             "triton.disallow_failing_autotune_kernels_TESTING_ONLY": True,
         }
     )
+    @parametrize("triton_finish", (False, True))
     @parametrize("dtype", (torch.float, torch.bfloat16))
-    def test_split_size_autotune_times_finish(self, dtype):
+    def test_split_size_autotune_times_finish(self, dtype, triton_finish):
         """Split-size autotuning also times the wrapper's finish of the
         partials, not just the kernel."""
         if not inductor_config.triton.mix_order_reduction:
@@ -545,8 +546,13 @@ class MixOrderReductionTest(TestBase):
             return x.sum(dim=-1), x.sum(dim=0), (x * x).sum(dim=0)
 
         x = torch.randn(32768, 768, dtype=dtype, device=GPU_TYPE)
-        with mock.patch.object(
-            SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+        with (
+            mock.patch.object(
+                SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+            ),
+            inductor_config.patch(
+                "triton.mix_order_reduction_triton_finish", triton_finish
+            ),
         ):
             self.check_numeric(f, (x,), tol=1e-3 if dtype == torch.float else 1e-2)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
@@ -556,6 +562,11 @@ class MixOrderReductionTest(TestBase):
             # One finish per column partial, the second offset past the first.
             check = FileCheck().check(".run(")
             for i in range(2):
+                if triton_finish:
+                    name = f"triton_mix_order_finish_{i}"
+                    check.check(f"{name}_out = torch.empty(").check(f"dtype={dtype})")
+                    check.check(f"{name}.run(").check(f", {i} * ")
+                    continue
                 check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
                 if dtype != torch.float:
                     check.check(f".to({dtype})")
@@ -563,6 +574,48 @@ class MixOrderReductionTest(TestBase):
             # The finish must run, not just appear in the source.
             mod = PyCodeCache.load(src)
             mod.call(mod.get_args())
+
+    @parametrize("dynamic", ("static", "backed", "unbacked"))
+    @parametrize("dtype", (torch.float, torch.bfloat16))
+    def test_triton_finish(self, dtype, dynamic):
+        """A generated Triton kernel finishes the partials and matches the ATen
+        finish. Rows, and so the number of splits, may be backed or unbacked; mix
+        order needs a static column count."""
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x):
+            # Lets an unbacked row count pass the mix-order size thresholds.
+            torch._check(x.size(0) >= 8192)
+            return x.sum(dim=-1), x.sum(dim=0), (x * x).sum(dim=0)
+
+        def rows_dynamic(x):
+            if dynamic == "backed":
+                torch._dynamo.mark_dynamic(x, 0)
+            elif dynamic == "unbacked":
+                torch._dynamo.decorators.mark_unbacked(x, 0)
+            return x
+
+        x = rows_dynamic(_small_ints((32768, 768), dtype))
+        outs = {}
+        for triton_finish in (False, True):
+            torch._dynamo.reset()
+            metrics.reset()
+            with inductor_config.patch(
+                "triton.mix_order_reduction_triton_finish", triton_finish
+            ):
+                compiled = torch.compile(f)
+                outs[triton_finish], (code,) = utils.run_and_get_code(compiled, x)
+                self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+                self.assertEqual("mix_order_finish" in code, triton_finish)
+                self.assertEqual(".sum(dim=0)" in code, not triton_finish)
+                if dynamic != "static":
+                    # Another row count reuses the code, with a ragged last split.
+                    y = rows_dynamic(_small_ints((20000 + 3, 768), dtype))
+                    self.assertEqual(compiled(y), f(y))
+                    self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertEqual(outs[True], outs[False], atol=0, rtol=0)
+        self.assertEqual(outs[True], f(x))
 
     @inductor_config.patch(split_reductions=False)
     def test_non_contiguous_input(self):
@@ -1807,7 +1860,7 @@ class MixOrderReductionTest(TestBase):
         act, code = self.compile_with_outer_split(f, args, 512, split)
         self.assertEqual(act, f(*args))
         if not permuted:
-            self.assertIn(".sum(dim=0).view(", code)
+            self.assertRegex(code, r"(\.sum\(dim=0\)|_finish\d+)\.view\(")
             self.assertNotIn(".copy_(", code)
 
     @parametrize("split", (False, True))
@@ -1828,7 +1881,8 @@ class MixOrderReductionTest(TestBase):
 
         act, code = self.compile_with_outer_split(f, (x,), 512, split)
         self.assertEqual(act, f(x))
-        self.assertEqual(1, code.count("tl.load("))
+        triton_finish = inductor_config.triton.mix_order_reduction_triton_finish
+        self.assertEqual(1 + triton_finish, code.count("tl.load("))
         self.assertIn(".as_strided(", code)
         self.assertNotIn(".copy_(", code)
 
@@ -2452,7 +2506,10 @@ class MixOrderReductionRowGroupsTest(TestBase):
         for row_groups, src_code in benchmarked:
             self.assertEqual(row_groups, 16)
             # The harness finishes the partials over 16 * 128 outputs.
-            self.assertRegex(src_code, r"\.view\(\d+, 2048\)\.sum\(dim=0\)")
+            self.assertRegex(
+                src_code,
+                r"\.view\(\d+, 2048\)\.sum\(dim=0\)|_out, 0 \* \d+ \* 2048, 2048, \d+,",
+            )
 
     def test_row_groups_split_size(self):
         # A row group gets at most 128 splits unless that needs over 128 rows per

@@ -3854,6 +3854,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # codegen_benchmark_post_call). Maps split-reduction intermediates to
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
+        self.mix_order_benchmark_defs: list[str] = []
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0
         self._pdl_has_wait = False
@@ -8245,6 +8246,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """
         result = IndentedBuffer()
         _argdefs, call_args, signature, _ = self.args.python_argdefs()
+        self.mix_order_benchmark_defs = []
 
         result.writelines(["", "", "def get_args():"])
         with result.indent():
@@ -8324,6 +8326,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     f"{str(Placeholder.KERNEL_NAME)}.run(*args, stream={stream_name})"
                 )
                 self.codegen_benchmark_post_call(result, call_args, signature)
+        for src in self.mix_order_benchmark_defs:
+            result.splice(src)
 
         # benchmark all configs
         result.writelines(["\n", "\n", "def benchmark_all_configs(args):"])
@@ -8378,16 +8382,142 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
 
         nsplit = hint(self.mix_order_splits())
-        for buffer_name, reduced in self.mix_order_partial_finishes(
-            f"args[{idx}]",
-            nsplit,
-            hint(self.mix_order_row_groups * self.numels["r0_"]),
-            self.mix_order_benchmark_rename,
+        rnumel = hint(self.mix_order_row_groups * self.numels["r0_"])
+        finish_config = self.mix_order_finish_config()
+        stream_name = get_raw_stream_name(V.graph.get_current_device_or_throw().index)
+        for p_idx, buffer_name, reduction_type in self.mix_order_partials(
+            self.mix_order_benchmark_rename
         ):
-            # Time the dtype cast. Layout handling is independent of split size.
-            if (dtype := V.graph.get_dtype(buffer_name)) != torch.float:
-                reduced += f".to({dtype})"
-            result.writeline(reduced)
+            dtype = V.graph.get_dtype(buffer_name)
+            if finish_config is None:
+                reduced = self.mix_order_aten_finish(
+                    f"args[{idx}]", nsplit, rnumel, p_idx, reduction_type
+                )
+                # Time the dtype cast. Layout handling is independent of split size.
+                if dtype != torch.float:
+                    reduced += f".to({dtype})"
+                result.writeline(reduced)
+                continue
+            name = f"triton_mix_order_finish_{p_idx}"
+            self.mix_order_benchmark_defs.append(
+                self.mix_order_finish_source(
+                    reduction_type, dtype, finish_config, name, name
+                )
+            )
+            result.writeline(
+                f"{name}_out = torch.empty(({rnumel},), device=args[{idx}].device, dtype={dtype})"
+            )
+            result.writeline(
+                f"{name}.run(args[{idx}], {name}_out, {p_idx} * {nsplit} * {rnumel}, "
+                f"{rnumel}, {nsplit}, stream={stream_name})"
+            )
+
+    def mix_order_finish_config(self) -> dict[str, int] | None:
+        if not config.triton.mix_order_reduction_triton_finish:
+            return None
+        sizevars = V.graph.sizevars
+        nsplit = sizevars.optimization_hint_with_override(
+            self.mix_order_splits(), hint_override=self.hint_override
+        )
+        rnumel = sizevars.optimization_hint_with_override(
+            self.mix_order_row_groups * self.numels["r0_"],
+            hint_override=self.hint_override,
+        )
+        # One program walks every split of its columns, so ATen wins on very tall partials.
+        if nsplit > 16384:
+            return None
+        xblock = 8 if rnumel <= 2048 else 16
+        return {
+            "XBLOCK": xblock,
+            "R0_BLOCK": 1024 // xblock,
+            "num_warps": 8,
+            "num_stages": 1,
+        }
+
+    def mix_order_finish_source(
+        self,
+        reduction_type: str,
+        out_dtype: torch.dtype,
+        finish_config: dict[str, int],
+        name: str,
+        descriptive_name: str,
+    ) -> str:
+        """Kernel reducing in_ptr0[ws_offset:] as (r0_numel, xnumel) over r0 into out_ptr0."""
+        nsplit = self.mix_order_splits()
+        rnumel = self.mix_order_row_groups * self.numels["r0_"]
+        device = V.graph.get_current_device_or_throw()
+        signature: list[Any] = [
+            WorkspaceArg(
+                count=nsplit * rnumel,
+                zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+                device=device,
+                outer_name="ws",
+                inner_name="in_ptr0",
+                dtype=torch.float,
+            ),
+            WorkspaceArg(
+                count=rnumel,
+                zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+                device=device,
+                outer_name="out",
+                inner_name="out_ptr0",
+                dtype=out_dtype,
+            ),
+            SizeArg("ws_offset", nsplit * rnumel),
+            SizeArg("xnumel", rnumel),
+            SizeArg("r0_numel", nsplit),
+        ]
+        argdefs = [ArgName(n) for n in ("in_ptr0", "out_ptr0", "ws_offset")]
+        argdefs += [ArgName("xnumel"), ArgName("r0_numel")]
+        for block in ("XBLOCK", "R0_BLOCK"):
+            if triton_version_uses_attrs_dict():
+                signature.append(ConstexprArg(block))
+            argdefs.append(ArgName(block, is_constexpr=True))
+        triton_meta = {
+            "signature": signature_to_meta(
+                signature, size_dtype=self.index_dtype, argdefs=argdefs
+            ),
+            "device": triton_meta_device_props(device),
+            "constants": {},
+            **self.triton_meta_common(),
+            "launch_pdl": False,
+            "configs": [config_of(signature)],
+        }
+        for arg_num in equal_1_arg_indices(signature):
+            triton_meta["constants"][argdefs[arg_num].name] = 1
+        inductor_meta = {
+            "grid_type": "Grid1D",
+            "kernel_name": descriptive_name,
+            "mutated_arg_names": [],
+            "num_load": 1,
+            "num_reduction": 1,
+            **self.inductor_meta_common(),
+        }
+        default = {"sum": "0.0", "prod": "1.0"}[reduction_type]
+        combine = {"sum": "acc + tmp0", "prod": "acc * tmp0"}[reduction_type]
+        to_index = ".to(tl.int64)" if self.index_dtype == "tl.int64" else ""
+        return textwrap.dedent(
+            f"""
+            @triton_heuristics.fixed_config(
+                config={finish_config!r},
+                filename=__file__,
+                triton_meta={triton_meta!r},
+                inductor_meta={inductor_meta!r}
+            )
+            @triton.jit
+            def {name}(in_ptr0, out_ptr0, ws_offset, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
+                xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[None, :]
+                xmask = xindex < xnumel
+                r0_base = tl.arange(0, R0_BLOCK)[:, None]{to_index}
+                acc = tl.full([R0_BLOCK, XBLOCK], {default}, tl.float32)
+                for r0_offset in tl.range(0, r0_numel, R0_BLOCK):
+                    r0_index = r0_offset + r0_base
+                    tmp0 = tl.load(in_ptr0 + (ws_offset + xindex + xnumel * r0_index), xmask & (r0_index < r0_numel), eviction_policy='evict_first', other={default})
+                    acc = {combine}
+                tmp1 = {get_triton_reduction_function(reduction_type)}(acc, 0)[None, :]
+                tl.store(out_ptr0 + xindex, tmp1.to({triton_type(out_dtype)}), xmask)
+            """
+        )
 
     def imports_for_benchmark_kernel(self):
         # Dedent BEFORE substituting get_raw_stream: a multi-line override would
@@ -10000,6 +10130,67 @@ class TritonScheduling(SIMDScheduling):
                 metrics.log_kernel_metadata(kernel_name, kernel_path, src_code)
 
         return kernel_name
+
+    def codegen_mix_order_finish(
+        self,
+        kernel,
+        node_schedule,
+        finish_config: dict[str, int],
+        ws_name: str,
+        idx: int,
+        reduction_type: str,
+        out_dtype: torch.dtype,
+    ) -> str:
+        wrapper = V.graph.wrapper_code
+        src_code = kernel.mix_order_finish_source(
+            reduction_type,
+            out_dtype,
+            finish_config,
+            str(Placeholder.KERNEL_NAME),
+            str(Placeholder.DESCRIPTIVE_NAME),
+        )
+        src_code = kernel.gen_common_triton_imports() + src_code
+        if src_code in wrapper.src_to_kernel:
+            kernel_name = wrapper.src_to_kernel[src_code]
+        else:
+            kernel_name = f"triton_red_mix_order_finish_{wrapper.next_kernel_suffix()}"
+            wrapper.src_to_kernel[src_code] = kernel_name
+            subs_name = kernel_name if config.triton.unique_kernel_names else "triton_"
+            final_src = src_code.replace(
+                str(Placeholder.DESCRIPTIVE_NAME), kernel_name
+            ).replace(str(Placeholder.KERNEL_NAME), subs_name)
+            _basename, _, kernel_path = get_path(code_hash(final_src.strip()), "py")
+            self._emit_kernel_to_wrapper(
+                wrapper,
+                kernel,
+                final_src,
+                kernel_name,
+                subs_name,
+                node_schedule,
+                kernel_path,
+                get_kernel_metadata,
+            )
+        nsplit = kernel.mix_order_splits()
+        rnumel = kernel.mix_order_row_groups * kernel.numels["r0_"]
+        device = V.graph.get_current_device_or_throw()
+        out = f"{ws_name}_finish{idx}"
+        wrapper.writeline(
+            wrapper.make_allocation(out, device, out_dtype, (rnumel,), (1,))
+        )
+        sizevar = wrapper.codegen_python_sizevar
+        wrapper.generate_kernel_call(
+            kernel_name,
+            [
+                ws_name,
+                out,
+                sizevar(idx * nsplit * rnumel),
+                sizevar(rnumel),
+                sizevar(nsplit),
+            ],
+            device=device,
+            triton=True,
+        )
+        return out
 
     def benchmark_fused_nodes(self, nodes, n_spills_threshold=8) -> tuple[float, str]:
         """

@@ -740,16 +740,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """
         raise NotImplementedError
 
-    def mix_order_partial_finishes(
-        self, ws_name: str, nsplit: str, rnumel: str, rename: dict[str, str]
-    ) -> list[tuple[str, str]]:
-        """
-        The wrapper's reduction of each mix-order partial in the workspace, as
-        ``(buffer_name, expr)``. The split-size benchmark times these same
-        expressions, so the two can't drift.
-        """
-        finishes = []
-        stride = f"({nsplit}) * ({rnumel})"
+    def mix_order_partials(self, rename: dict[str, str]) -> list[tuple[int, str, str]]:
+        """``(workspace index, buffer_name, reduction_type)`` of each live partial."""
+        partials = []
         for idx, partial_accum in enumerate(self.saved_partial_accumulate):
             buffer_name = rename.get(
                 partial_accum.buffer_name, partial_accum.buffer_name
@@ -759,14 +752,24 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 or buffer_name in self.removed_buffers
             ):
                 continue
-            finishes.append(
-                (
-                    buffer_name,
-                    f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
-                    f".view({nsplit}, {rnumel}).{partial_accum.reduction_type}(dim=0)",
-                )
-            )
-        return finishes
+            partials.append((idx, buffer_name, partial_accum.reduction_type))
+        return partials
+
+    @staticmethod
+    def mix_order_aten_finish(
+        ws_name: str, nsplit: str, rnumel: str, idx: int, reduction_type: str
+    ) -> str:
+        """The wrapper's ATen reduction of partial ``idx`` in the workspace."""
+        stride = f"({nsplit}) * ({rnumel})"
+        return (
+            f"{ws_name}[{idx} * {stride} : ({idx} + 1) * {stride}]"
+            f".view({nsplit}, {rnumel}).{reduction_type}(dim=0)"
+        )
+
+    def mix_order_finish_config(self) -> dict[str, int] | None:
+        """Config of the kernel that finishes the partials, or None for ATen. The
+        split-size benchmark uses the same choice, so the two can't drift."""
+        return None
 
     def get_unfused_epilogues(self) -> list[Any]:
         """Return epilogue nodes that were not fused into the kernel.
@@ -3898,6 +3901,19 @@ class SIMDScheduling(BaseScheduling):
                 )
         return kernel
 
+    def codegen_mix_order_finish(
+        self,
+        kernel,
+        node_schedule,
+        finish_config: dict[str, int],
+        ws_name: str,
+        idx: int,
+        reduction_type: str,
+        out_dtype: torch.dtype,
+    ) -> str:
+        """Emit the kernel that finishes partial ``idx``; return its output's name."""
+        raise NotImplementedError
+
     def _generate_kernel_code_for_mix_order_reduction(self, kernel, for_benchmark):
         """
         for_benchmark:
@@ -4102,9 +4118,8 @@ class SIMDScheduling(BaseScheduling):
             return f"[{', '.join(map(wrapper.codegen_python_sizevar, exprs))}]"
 
         nsplit = wrapper.codegen_python_sizevar(kernel.mix_order_splits())
-        for buffer_name, reduced in kernel.mix_order_partial_finishes(
-            ws_name, nsplit, str(row_groups * rnumel), rename
-        ):
+        finish_config = kernel.mix_order_finish_config()
+        for idx, buffer_name, reduction_type in kernel.mix_order_partials(rename):
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))
@@ -4118,6 +4133,22 @@ class SIMDScheduling(BaseScheduling):
                 raise AssertionError(
                     f"unsupported mix-order reduction output spec "
                     f"{type(spec).__name__} for {buffer_name}"
+                )
+            if finish_config is None:
+                reduced = kernel.mix_order_aten_finish(
+                    ws_name, nsplit, str(row_groups * rnumel), idx, reduction_type
+                )
+                finish_buf, reduced_dtype = None, torch.float
+            else:
+                reduced_dtype = V.graph.get_dtype(buffer_name)
+                reduced = finish_buf = self.codegen_mix_order_finish(
+                    kernel,
+                    node_schedule,
+                    finish_config,
+                    ws_name,
+                    idx,
+                    reduction_type,
+                    reduced_dtype,
                 )
 
             # The partials are dense in the loop order of the outer reduction,
@@ -4137,9 +4168,13 @@ class SIMDScheduling(BaseScheduling):
                 if owning:
                     # The workspace tensor is in torch.float, need a cast if
                     # the buffer is not.
-                    if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
+                    if (
+                        buffer_dtype := V.graph.get_dtype(buffer_name)
+                    ) != reduced_dtype:
                         reduced += f".to({buffer_dtype})"
                     wrapper.writeline(f"{buffer_name} = {reduced}")
+                    if finish_buf is not None:
+                        wrapper.writeline(f"del {finish_buf}")
                     # mark the buffer as allocated, so we don't try to allocate
                     # it again when it's later used
                     wrapper.allocated.add(buffer_name)
@@ -4157,6 +4192,8 @@ class SIMDScheduling(BaseScheduling):
                     buffer, list(sizes), list(strides), offset, wrapper.writeline
                 )
             wrapper.writeline(f"{target}.copy_({reduced})")
+            if finish_buf is not None:
+                wrapper.writeline(f"del {finish_buf}")
 
         kernel.deallocate_workspaces()
 
