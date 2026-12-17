@@ -99,10 +99,8 @@ class TestTokenSwitchAutograd(TestCase):
             else:
                 switch = Mock(spec=token_switch.TokenSwitch)
                 switch.max_recv_tokens_per_rank = 2
-                switch._combine.side_effect = (
-                    lambda routing, expert_tokens, output: output.copy_(
-                        expert_tokens[:2]
-                    )
+                switch._combine.side_effect = lambda routing, expert_tokens, output: (
+                    output.copy_(expert_tokens[:2])
                 )
                 switch._combine_backward.side_effect = (
                     lambda routing, grad_tokens, output: output[:2].copy_(grad_tokens)

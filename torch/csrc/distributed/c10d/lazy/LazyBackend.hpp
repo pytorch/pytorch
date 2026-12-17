@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <torch/csrc/distributed/c10d/Backend.hpp>
@@ -273,12 +274,12 @@ class LazyBackend : public Backend {
     }
     primary_->shutdown();
   }
-  // abort() may fire from a background thread. Hold pair_mu_ only long enough
-  // to walk the map; each child's abort is itself non-blocking.
+  // abort() may fire from a background thread and invoke abort hooks that
+  // re-enter LazyBackend (for example unregisterAbortHook). Snapshot the
+  // channels so pair_mu_ is never held across channel->abort().
   void abort() override {
     primary_->abort();
-    std::lock_guard<std::mutex> lk(pair_mu_);
-    for (auto& [_, channel] : pair_comms_) {
+    for (const auto& channel : snapshotPairComms()) {
       channel->abort();
     }
   }
@@ -320,19 +321,30 @@ class LazyBackend : public Backend {
     return primary_->supportsAbortHooks();
   }
   void registerAbortHook(int64_t hook_id, AbortHook hook) override {
+    std::lock_guard<std::mutex> hook_lk(abort_hooks_mutex_);
     abort_hooks_.emplace(hook_id, hook);
     primary_->registerAbortHook(hook_id, hook);
-    std::lock_guard<std::mutex> lk(pair_mu_);
+    std::lock_guard<std::mutex> pair_lk(pair_mu_);
     for (auto& [_, channel] : pair_comms_) {
       channel->registerAbortHook(hook_id, hook);
     }
   }
   void unregisterAbortHook(int64_t hook_id) override {
-    abort_hooks_.erase(hook_id);
-    primary_->unregisterAbortHook(hook_id);
-    std::lock_guard<std::mutex> lk(pair_mu_);
-    for (auto& [_, channel] : pair_comms_) {
-      channel->unregisterAbortHook(hook_id);
+    // Keep the erased hook alive until locks are released so its destructor
+    // (which may acquire the Python GIL for Python callbacks) never runs
+    // under abort_hooks_mutex_ or pair_mu_.
+    AbortHook removed;
+    {
+      std::lock_guard<std::mutex> hook_lk(abort_hooks_mutex_);
+      if (auto it = abort_hooks_.find(hook_id); it != abort_hooks_.end()) {
+        removed = std::move(it->second);
+        abort_hooks_.erase(it);
+      }
+      primary_->unregisterAbortHook(hook_id);
+      std::lock_guard<std::mutex> pair_lk(pair_mu_);
+      for (auto& [_, channel] : pair_comms_) {
+        channel->unregisterAbortHook(hook_id);
+      }
     }
   }
 
@@ -425,14 +437,17 @@ class LazyBackend : public Backend {
       sub->setBoundDeviceId(getBoundDeviceId());
     }
 
-    // Fan registered hooks out to the new channel so user-registered abort
-    // hooks observe events from every comm we own.
-    for (const auto& [hook_id, hook] : abort_hooks_) {
-      sub->registerAbortHook(hook_id, hook);
-    }
-
-    std::lock_guard<std::mutex> lk(pair_mu_);
+    // Fan registered hooks out to the new channel and publish it atomically
+    // with respect to registerAbortHook/unregisterAbortHook (lock order:
+    // abort_hooks_mutex_ -> pair_mu_).
+    std::lock_guard<std::mutex> hook_lk(abort_hooks_mutex_);
+    std::lock_guard<std::mutex> pair_lk(pair_mu_);
     auto [it, inserted] = pair_comms_.emplace(peer, std::move(sub));
+    if (inserted) {
+      for (const auto& [hook_id, hook] : abort_hooks_) {
+        it->second->registerAbortHook(hook_id, hook);
+      }
+    }
     return it->second;
   }
 
@@ -485,6 +500,7 @@ class LazyBackend : public Backend {
   std::unordered_map<int, c10::intrusive_ptr<T>> pair_comms_;
 
   bool coalescing_active_{false};
+  mutable std::mutex abort_hooks_mutex_;
   std::unordered_map<int64_t, AbortHook> abort_hooks_;
 };
 
