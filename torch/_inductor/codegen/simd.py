@@ -143,7 +143,9 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # - an index is used both as an index and as an explicit int32 value
 #   (TritonKernelOverrides.index_expr): the flag-off kernel writes them as one
 #   variable, a shared body as two. The int32 version is then generated again,
-#   without placeholders, so that it stays the flag-off kernel.
+#   without placeholders, so that it stays the flag-off kernel;
+# - CSE.generate returns, for a flagged value, a variable generated earlier from the
+#   same code that is not flagged: the earlier uses of that variable were not checked.
 # Every other value's dtype comes from loads, constants, explicit casts and ops on such
 # values, so it is the same in both versions. A case these checks miss costs the
 # compile time of a second body, never a wrong kernel.
