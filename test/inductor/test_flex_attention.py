@@ -2443,10 +2443,10 @@ class TestFlexAttention(InductorTestCase):
         ],
     )
     def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
-        offsets = torch.arange(B, device=device) * 100
-
+        # No captured tensors: on MPS run_test evaluates this mask_mod on CPU.
         def mask_mod(b, h, q_idx, kv_idx):
-            return (q_idx >= offsets[b]) == (kv_idx >= offsets[b])
+            offset = b * 100
+            return (q_idx >= offset) == (kv_idx >= offset)
 
         def pad(t, dim):
             # Interleave 999999 sentinels along dim to catch bad offset math.
