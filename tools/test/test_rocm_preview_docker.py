@@ -185,10 +185,14 @@ class TestRocmPreviewWheels(unittest.TestCase):
         self.assertEqual(
             lt_preview["source_wheel_build_name"], "manywheel-py3_12-rocmpreview"
         )
-        (lt_stable,) = [c for c in libtorch if c["gpu_arch_version"] == "10.1"]
-        self.assertEqual(
-            lt_stable["source_wheel_build_name"], "manywheel-py3_11-rocm10_1"
-        )
+        oldest_python = matrix.FULL_PYTHON_VERSIONS[0].replace(".", "_")
+        for arch in matrix.ROCM_ARCHES:
+            with self.subTest(arch=arch):
+                (lt_stable,) = [c for c in libtorch if c["gpu_arch_version"] == arch]
+                self.assertEqual(
+                    lt_stable["source_wheel_build_name"],
+                    f"manywheel-py{oldest_python}-rocm{arch.replace('.', '_')}",
+                )
 
     def populate_env(
         self, tmp: str, desired_cuda: str, requirement: str
@@ -228,7 +232,10 @@ class TestRocmPreviewWheels(unittest.TestCase):
                 preview_req,
                 f"{preview_req}=={PREVIEW_PIN}",
             ),
-            ("rocm10.1", "rocm10.1", requirements["10.1"], requirements["10.1"]),
+            *(
+                (f"rocm{arch}", f"rocm{arch}", requirements[arch], requirements[arch])
+                for arch in matrix.ROCM_ARCHES
+            ),
         ):
             with (
                 self.subTest(desired_cuda=desired_cuda),
