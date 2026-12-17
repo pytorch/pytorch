@@ -311,15 +311,36 @@ class TORCH_API QueuePair : public c10::intrusive_ptr_target {
   // that writes work requests and polls completions itself (for example a
   // provider module such as mlx5 for a GPU kernel). It calls init with the
   // queue pair and its completion queues locked. After init returns, host
-  // post and poll calls on them fail, no other queue pair can use the
-  // completion queues, and close() fails until releaseDataPath(). The data
-  // path can be taken once. It cannot be taken if the host posted work
-  // requests that complete on the completion queues, or if another queue
-  // pair uses them.
+  // post and poll calls on them fail and no other queue pair can use the
+  // completion queues (permanently, even after release); close() fails until
+  // the returned DataPathGuard is released or destroyed. The data path can be
+  // taken once. It cannot be taken if the host posted work requests that
+  // complete on the completion queues, or if another queue pair uses them.
+  class TORCH_API DataPathGuard {
+   public:
+    DataPathGuard() = default;
+    ~DataPathGuard();
+    DataPathGuard(const DataPathGuard&) = delete;
+    DataPathGuard& operator=(const DataPathGuard&) = delete;
+    DataPathGuard(DataPathGuard&& other) noexcept;
+    DataPathGuard& operator=(DataPathGuard&& other) noexcept;
+
+    void release();
+    explicit operator bool() const noexcept {
+      return qp_ != nullptr;
+    }
+
+   private:
+    friend class QueuePair;
+    explicit DataPathGuard(c10::intrusive_ptr<QueuePair> qp) noexcept
+        : qp_(std::move(qp)) {}
+
+    c10::intrusive_ptr<QueuePair> qp_;
+  };
+
   using DataPathInit = std::function<
       void(abi::ibv_qp* qp, abi::ibv_cq* sendCq, abi::ibv_cq* recvCq)>;
-  void takeDataPath(const DataPathInit& init);
-  void releaseDataPath();
+  [[nodiscard]] DataPathGuard takeDataPath(const DataPathInit& init);
   const std::string& deviceName() const;
 
  private:
@@ -332,6 +353,7 @@ class TORCH_API QueuePair : public c10::intrusive_ptr_target {
   abi::ibv_qp* checked();
   void modifyLocked(abi::ibv_qp_attr& attr, int mask, const char* step);
   void postSend(abi::ibv_send_wr& wr);
+  void releaseDataPath();
 
   const c10::intrusive_ptr<ProtectionDomain> pd_;
   const c10::intrusive_ptr<CompletionQueue> sendCq_;
