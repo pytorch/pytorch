@@ -1718,6 +1718,16 @@ def forward(self, arg0_1: "f32[10, 10][10, 1]cpu"):
         self.assertEqual(try_use_slice(t, t[0]), None)
         self.assertEqual(try_use_slice(t, t[1]), None)
 
+        # base with a storage offset
+        t = torch.arange(20)[4:16].view(3, 4)
+        test_round_trip(t, t[1:])
+        test_round_trip(t, t[2:3])
+
+        # not within base
+        t = torch.arange(20)
+        self.assertEqual(try_use_slice(t[4:8], t[2:4]), None)
+        self.assertEqual(try_use_slice(t[4:8], t[6:10]), None)
+
         t = torch.tensor(
             [
                 [[1, 2, 3, 4, 5, 6, 7, 8], [10, 11, 12, 13, 14, 15, 16, 17]],
@@ -2324,6 +2334,74 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             expected = f(dout, weight, 8)
             got = torch.compile(f, fullgraph=True, dynamic=True)(dout, weight, 8)
             self.assertEqual(got, expected)
+
+    def test_mutate_same_size_dtype_view_of_diagonal_of_input(self):
+        # same-size view.dtype over a diagonal of a view.dtype of an input: the extern arg
+        # used to nest a ReinterpretView over a ReinterpretView and value-convert the input
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor(a!) x) -> ()")
+
+            def bump_impl(x):
+                x.add_(1)
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+
+            def f(b):
+                before = b * 1
+                torch.ops.mylib.bump(b.view(torch.int32).diagonal().view(torch.int32))
+                return before, b * 1
+
+            for dynamic in (False, True):
+                torch._dynamo.reset()
+                base = torch.randn(16)
+                b_eager = base.clone()[3:12].view(3, 3)
+                b_compiled = base.clone()[3:12].view(3, 3)
+                expected = f(b_eager)
+                got = torch.compile(f, fullgraph=True, dynamic=dynamic)(b_compiled)
+                self.assertEqual(got, expected)
+                self.assertEqual(b_compiled, b_eager)
+
+    @parametrize("dynamic", [False, True])
+    def test_mutate_slice_of_input_with_storage_offset(self, dynamic):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) state) -> Tensor")
+
+            def bump_impl(x, state):
+                state.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, state: torch.empty_like(x), "Meta")
+
+            def f(x, buf):
+                torch.ops.mylib.bump(x, buf[x.shape[0] :])
+                return x + 1
+
+            x = torch.randn(6)
+            base = torch.zeros(35)
+            buf_eager, buf_compiled = base.clone(), base.clone()
+            f(x, buf_eager[3:])
+            torch.compile(f, fullgraph=True, dynamic=dynamic)(x, buf_compiled[3:])
+            self.assertEqual(buf_compiled, buf_eager)
+
+    def test_mutate_select_with_symbolic_offset(self):
+        # the view isn't a slice of its base, so it is regenerated with
+        # as_strided(base, ..., sym_storage_offset(view))
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor(a!) x) -> ()")
+
+            def bump_impl(x):
+                x.add_(1)
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+
+            def f(b):
+                y = b * 2
+                torch.ops.mylib.bump(y[y.shape[0] // 2])
+                return y + 0
+
+            b = torch.randn(8, 4)
+            self.assertEqual(torch.compile(f, fullgraph=True, dynamic=True)(b), f(b))
 
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
