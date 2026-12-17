@@ -1083,6 +1083,7 @@ Args:
           py::arg("lkey"),
           py::arg("remote_addr"),
           py::arg("rkey"),
+          py::kw_only(),
           py::arg("imm") = std::nullopt,
           py::arg("signaled") = true,
           NoGil(),
@@ -1109,6 +1110,7 @@ Args:
           py::arg("lkey"),
           py::arg("remote_addr"),
           py::arg("rkey"),
+          py::kw_only(),
           py::arg("signaled") = true,
           NoGil(),
           R"(
@@ -1132,6 +1134,7 @@ Args:
           py::arg("remote_addr"),
           py::arg("rkey"),
           py::arg("add"),
+          py::kw_only(),
           py::arg("signaled") = true,
           NoGil(),
           R"(

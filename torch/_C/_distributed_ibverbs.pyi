@@ -228,6 +228,7 @@ class QueuePair:
         lkey: int,
         remote_addr: int,
         rkey: int,
+        *,
         imm: int | None = None,
         signaled: bool = True,
     ) -> None: ...
@@ -239,6 +240,7 @@ class QueuePair:
         lkey: int,
         remote_addr: int,
         rkey: int,
+        *,
         signaled: bool = True,
     ) -> None: ...
     def post_fetch_add(
@@ -249,6 +251,7 @@ class QueuePair:
         remote_addr: int,
         rkey: int,
         add: int,
+        *,
         signaled: bool = True,
     ) -> None: ...
     def post_recv(
