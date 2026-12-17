@@ -998,6 +998,12 @@ void QueuePair::toRtr(
     std::optional<uint8_t> maxDestRdAtomic,
     uint8_t minRnrTimer,
     uint8_t sl) {
+  if (mtu) {
+    TORCH_CHECK_VALUE(
+        *mtu >= 1 && *mtu <= 5,
+        "mtu must be an ibv_mtu value from 1 to 5, but it is ",
+        *mtu);
+  }
   TORCH_CHECK_VALUE(
       minRnrTimer <= 31,
       "min_rnr_timer must be a 5-bit value (0 to 31), but it is ",
