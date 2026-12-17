@@ -845,6 +845,10 @@ class LSTM(RNNBase):
             h_t = o_t \odot \tanh(c_t) \\
         \end{array}
 
+    The equations describe one sequence at a time, with input and state vectors
+    written as column vectors. The weight matrix for each gate is one block of
+    the corresponding concatenated weight tensor listed under Attributes.
+
     where :math:`h_t` is the hidden state at time `t`, :math:`c_t` is the cell
     state at time `t`, :math:`x_t` is the input at time `t`, :math:`h_{t-1}`
     is the hidden state of the layer at time `t-1` or the initial hidden
