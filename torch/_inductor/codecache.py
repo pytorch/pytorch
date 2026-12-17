@@ -3985,7 +3985,9 @@ end
 _libgomp: CDLL | None = None
 
 
-def custom_op_wrapper(op: str, *args: Any) -> list[c_void_p] | c_void_p | None:
+def custom_op_wrapper(
+    op: str, *args: Any, discard_result: bool = False
+) -> list[c_void_p] | c_void_p | None:
     # This function will be called from generated cpp wrapper code in the JIT mode.
     # Because tensors will be passed in as AtenTensorHandle, we need to explicitly convert them.
     def convert_arg(arg: Any) -> Any:
@@ -4020,7 +4022,7 @@ def custom_op_wrapper(op: str, *args: Any) -> list[c_void_p] | c_void_p | None:
         del converted_args[-len(kwargs) :]
 
     result = func(*converted_args, **kwargs)
-    if result is None:
+    if discard_result or result is None:
         return None
 
     if isinstance(result, (list, tuple)):

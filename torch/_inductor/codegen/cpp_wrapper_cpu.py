@@ -4416,17 +4416,6 @@ if (!custom_op_wrapper) {
                 py_args_var, idx + 1, raw_arg, schema_arg.real_type
             )
 
-        lines += textwrap.dedent(f"""
-            // Call the custom op in Python
-            RAIIPyObject py_{buf_name}(PyObject_CallObject(custom_op_wrapper, {py_args_var}));
-            if (!py_{buf_name}) {{
-                if (PyErr_Occurred()) {{
-                    return;
-                }}
-                throw std::runtime_error("PyObject_CallObject {python_kernel_name} failed");
-            }}
-            """)
-
         if raw_outputs:
             num_returned_outputs = 0
             returned_output_slots = []
@@ -4443,6 +4432,30 @@ if (!custom_op_wrapper) {
                 for idx, output_arg in enumerate(output_args)
                 if output_arg is not None
             ]
+
+        # In-place collectives can return aliases of their inputs while the IR
+        # only tracks mutations. No RAII handle would own the returned capsules.
+        if not returned_output_slots and op_overload._schema.returns:
+            lines += textwrap.dedent(f"""
+                RAIIPyObject kwargs(Py_BuildValue("{{s:O}}", "discard_result", Py_True));
+                if (!kwargs) {{
+                    return;
+                }}
+                """)
+            call = f"PyObject_Call(custom_op_wrapper, {py_args_var}, kwargs)"
+        else:
+            call = f"PyObject_CallObject(custom_op_wrapper, {py_args_var})"
+
+        lines += textwrap.dedent(f"""
+            // Call the custom op in Python
+            RAIIPyObject py_{buf_name}({call});
+            if (!py_{buf_name}) {{
+                if (PyErr_Occurred()) {{
+                    return;
+                }}
+                throw std::runtime_error("PyObject_CallObject {python_kernel_name} failed");
+            }}
+            """)
 
         # custom_op_wrapper returns a bare capsule only for a single, non-list
         # Tensor return. A Tensor[] return (even of length 1) or multiple returns
