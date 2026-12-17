@@ -183,7 +183,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @onlyAccelerator
-    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @skipIf(not has_triton(), "requires triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_kernel_grid(self, device):
         from torch.testing._internal.triton_utils import add_kernel
