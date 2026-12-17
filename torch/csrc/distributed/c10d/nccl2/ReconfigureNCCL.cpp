@@ -521,6 +521,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
 
   rank_ = newRank;
   size_ = newSize;
+  {
+    std::lock_guard<std::mutex> lk(p2p_sequence_mutex_);
+    p2p_sequence_size_ = newSize;
+    p2p_sequence_numbers_.clear();
+  }
   device_ = device;
 
   c10::cuda::CUDAGuard gpuGuard(device_);

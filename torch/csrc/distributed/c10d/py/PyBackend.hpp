@@ -395,6 +395,18 @@ class PyBackend : public Backend {
     return Backend::getSequenceNumberForGroup();
   }
 
+  std::optional<uint64_t> getP2PSequenceNumber(int peer, bool isSend)
+      const override {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "_get_p2p_sequence_number");
+    if (override) {
+      return override(peer, pybind11::arg("is_send") = isSend)
+          .cast<std::optional<uint64_t>>();
+    }
+    return Backend::getP2PSequenceNumber(peer, isSend);
+  }
+
   ErrorType getError() override {
     pybind11::gil_scoped_acquire gil;
     pybind11::function override =

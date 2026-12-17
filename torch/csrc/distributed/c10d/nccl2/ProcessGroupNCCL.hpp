@@ -298,6 +298,15 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   uint64_t getSequenceNumberForGroup() override {
     return sequence_number_;
   }
+  std::optional<uint64_t> getP2PSequenceNumber(int peer, bool isSend)
+      const override {
+    std::lock_guard<std::mutex> lk(p2p_sequence_mutex_);
+    if (peer < 0 || peer >= p2p_sequence_size_) {
+      return std::nullopt;
+    }
+    auto it = p2p_sequence_numbers_.find(p2pPairKey(peer, isSend));
+    return it != p2p_sequence_numbers_.end() ? it->second : 0;
+  }
   void enableCollectivesTiming() override;
   void shutdown() override;
   void abort() override;
@@ -672,6 +681,14 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // initNcclResources() and the comm-teardown paths, respectively.
   void publishComm();
   void retireComm();
+  static uint64_t p2pPairKey(int peer, bool isSend) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(peer)) << 1) |
+        (isSend ? 1u : 0u);
+  }
+  uint64_t advanceP2PSequenceNumber(int peer, bool isSend) {
+    std::lock_guard<std::mutex> lk(p2p_sequence_mutex_);
+    return ++p2p_sequence_numbers_[p2pPairKey(peer, isSend)];
+  }
 
   // Member variables (port of TorchCommNCCL).
   ncclComm_t nccl_comm_{};
@@ -693,6 +710,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   c10::intrusive_ptr<::c10d::Store> store_;
   uint64_t bootstrap_generation_{0};
   uint64_t sequence_number_{0};
+  mutable std::mutex p2p_sequence_mutex_;
+  int p2p_sequence_size_{size_};
+  std::unordered_map<uint64_t, uint64_t> p2p_sequence_numbers_;
 
   std::shared_ptr<NcclApi> nccl_api_;
   std::unique_ptr<at::cuda::MemPool> memPool_;
