@@ -37,7 +37,6 @@ import operator
 import random
 import re
 import sys
-import time
 import types
 import weakref
 from collections.abc import Callable
@@ -82,6 +81,7 @@ from torch._subclasses.fake_tensor import (
     maybe_get_fake_mode,
     maybe_get_item_memo,
     unset_fake_temporarily,
+    UnsupportedFakeTensorException,
 )
 from torch._subclasses.meta_utils import is_sparse_any, safe_grad
 from torch.fx.experimental._backward_state import BackwardState
@@ -114,7 +114,13 @@ from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
-from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
+from ..exc import (
+    InputRealizationFailure,
+    InternalTorchDynamoError,
+    raise_observed_exception,
+    unimplemented,
+    Unsupported,
+)
 from ..guards import GuardBuilder, install_guard, make_dupe_guard
 from ..pgo import (
     auto_dynamic,
@@ -144,6 +150,7 @@ from ..source import (
     is_from_attr_proxy_source,
     is_from_closure_source,
     is_from_global_source,
+    is_from_local_source,
     is_from_nonlocal_source,
     is_from_optimizer_source,
     is_from_unspecialized_nn_module_source,
@@ -170,6 +177,7 @@ from ..utils import (
     _extract_tensor_dict,
     build_checkpoint_variable,
     build_invoke_subgraph_variable,
+    bytecode_tracing_timed,
     clone_input,
     common_constant_types,
     dict_keys,
@@ -361,6 +369,7 @@ from .user_defined import (
     is_generic_ctx_manager_cls,
     is_reconstructable_decorator_ctx_manager_clone,
     KeyedJaggedTensorVariable,
+    ProtobufDescriptorMapVariable,
     SimpleNamespaceVariable,
     SourcelessGraphModuleVariable,
     UserDefinedClassVariable,
@@ -773,6 +782,25 @@ def _build_dict_items(
     return items
 
 
+def _tensor_input_realization_failure(
+    value: object, source: Source, member: str, guard: Callable[..., Any]
+) -> InputRealizationFailure | None:
+    if (
+        type(value) is not torch.Tensor
+        or type(source) not in (LocalSource, GetItemSource)
+        or not is_from_local_source(source, only_allow_input=True)
+    ):
+        return None
+    return InputRealizationFailure(
+        source,
+        value,
+        (
+            source.make_guard(GuardBuilder.TYPE_MATCH),
+            AttrSource(source, member).make_guard(guard),
+        ),
+    )
+
+
 class VariableBuilder:
     """Wrap a python value in a VariableTracker() instance"""
 
@@ -930,16 +958,8 @@ class VariableBuilder:
         # to prevent double-wrapping (LazyVariableTracker containing LazyConstantVariable).
         self.allow_lazy_constant = allow_lazy_constant
 
+    @bytecode_tracing_timed("variable_builder_call")
     def __call__(self, value: object) -> VariableTracker:
-        _t0 = time.time_ns()
-        try:
-            return self._call_impl(value)
-        finally:
-            self.tx.output.bytecode_tracing_timings.variable_builder_call_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _call_impl(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
         if (result := self._reuse_tracked_variable(value)) is not None:
             return result
@@ -1470,7 +1490,7 @@ class VariableBuilder:
             (enum.Enum, torch.DispatchKey, torch._C._functorch.TransformType),
         ) or is_pybind11_enum_member(value):
             self.install_guards(GuardBuilder.ID_MATCH)
-            # _call_impl registers this object with SideEffects after _wrap returns,
+            # __call__ registers this object with SideEffects after _wrap returns,
             # so sourced enum members support attribute mutation.
             return UserDefinedObjectVariable(value, source=self.source)
         elif DebuggingVariable.is_reorderable_logging_function(value):
@@ -1813,6 +1833,9 @@ class VariableBuilder:
             result = KeyedJaggedTensorVariable(value, source=self.source)
             # TODO: this doing it manually is bad
             return self.tx.output.side_effects.track_object_existing(value, result)
+        elif ProtobufDescriptorMapVariable.is_matching_object(value):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
+            return ProtobufDescriptorMapVariable(value, source=self.source)
         elif isinstance(value, torch.optim.Optimizer):
             self.install_guards(GuardBuilder.ID_MATCH)
             self.source = OptimizerSource(self.source)
@@ -2337,6 +2360,29 @@ class VariableBuilder:
                 # AOTAutograd tracing) or the underlying real opaque object.
                 self.install_guards(GuardBuilder.FAKE_SCRIPT_TYPE_MATCH)
                 self.install_guards(GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH)
+                if (
+                    not self.tx.output.compile_on_one_rank
+                    and not is_constant_source(self.source)
+                    and torch.distributed.is_available()
+                    and isinstance(value, torch.distributed.DeviceMesh)
+                    and hasattr(value, "_coordinate_on_dim")
+                ):
+                    # Without compile_on_one_rank, tracing bakes this rank's
+                    # coordinate into the graph (DeviceMesh._sym_get_coordinate),
+                    # but the mesh's guard_fn is the same on every rank, so a
+                    # graph serialized on one rank (e.g. by caching_precompile)
+                    # would be served on another.
+                    install_guard(
+                        AttrSource(self.source, "_coordinate_on_dim").make_guard(
+                            GuardBuilder.EQUALS_MATCH
+                        ),
+                        recompile_hint=(
+                            "Graph was traced without "
+                            "torch.compiler.config.compile_on_one_rank, so it "
+                            "is specific to this rank's DeviceMesh coordinate. "
+                            "Enable compile_on_one_rank to share it across ranks."
+                        ),
+                    )
             elif not hasattr(value, "__obj_flatten__"):
                 # This exists to allow a smoother transition.
                 # The implications are:
@@ -2976,7 +3022,7 @@ class VariableBuilder:
                 # type: ignore[attr-defined]
                 value = value.get_base()
                 self.source = AttrProxySource(self.source)
-                # _call_impl checked the AttrProxy identity, while side effects
+                # __call__ checked the AttrProxy identity, while side effects
                 # track the unwrapped module. Check again after normalization.
                 if (result := self._reuse_tracked_variable(value)) is not None:
                     return result
@@ -3342,6 +3388,9 @@ class VariableBuilder:
                 context="",
                 explanation="torch.compile does not support sparse Tensors",
                 hints=[*graph_break_hints.SPARSE_TENSOR],
+                input_realization_failure=_tensor_input_realization_failure(
+                    value, source, "layout", GuardBuilder.ID_MATCH
+                ),
             )
 
         if (
@@ -3487,12 +3536,12 @@ class VariableBuilder:
                 if not (
                     len(flattening_ctx) == 4
                     and flattening_ctx[0] == value._spec.placements
-                    and flattening_ctx[1] == value._spec.tensor_meta
+                    and flattening_ctx[1] == value.dtype
                     and flattening_ctx[2] == value._spec.shard_order
                     and flattening_ctx[3] == value.requires_grad
                 ):
                     raise RuntimeError(
-                        "Expecting DTensor flattening ctx to be (placements, tensor_meta, shard_order, requires_grad)"
+                        "Expecting DTensor flattening ctx to be (placements, dtype, shard_order, requires_grad)"
                     )
                 # Guard on the dtensor spec
                 install_guard(
@@ -5457,32 +5506,6 @@ def _automatic_dynamic(
     )
 
 
-# See note [Tensor Fakification and Symbol Caching]
-def wrap_to_fake_tensor_and_record(
-    e: Any,
-    tx: "InstructionTranslatorBase",
-    *,
-    source: Source | None,
-    is_tensor: bool,
-    parent_context: Any | None = None,
-    tensor_spec: TensorSpec | None = None,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _wrap_to_fake_tensor_and_record_impl(
-            e,
-            tx,
-            source=source,
-            is_tensor=is_tensor,
-            parent_context=parent_context,
-            tensor_spec=tensor_spec,
-        )
-    finally:
-        tx.output.bytecode_tracing_timings.wrap_to_fake_tensor_and_record_ns += (
-            time.time_ns() - _t0
-        )
-
-
 def _coor_check_tensor_device(
     e: torch.Tensor | TraceableWrapperSubclass, source: Source
 ) -> None:
@@ -5516,7 +5539,9 @@ def _coor_check_tensor_device(
     )
 
 
-def _wrap_to_fake_tensor_and_record_impl(
+# See note [Tensor Fakification and Symbol Caching]
+@bytecode_tracing_timed("wrap_to_fake_tensor_and_record")
+def wrap_to_fake_tensor_and_record(
     e: Any,
     tx: "InstructionTranslatorBase",
     *,
@@ -5574,13 +5599,26 @@ def _wrap_to_fake_tensor_and_record_impl(
         with enable_python_dispatcher():
             if tx.fake_mode is None:
                 raise AssertionError("tx.fake_mode must not be None")
-            fake_e = wrap_fake_exception(
-                lambda: tx.fake_mode.from_tensor(
-                    e,  # type: ignore[arg-type]
-                    source=source,
-                    symbolic_context=symbolic_context,
+            try:
+                fake_e = wrap_fake_exception(
+                    lambda: tx.fake_mode.from_tensor(
+                        e,  # type: ignore[arg-type]
+                        source=source,
+                        symbolic_context=symbolic_context,
+                    )
                 )
-            )
+            except Unsupported as error:
+                cause = error.__cause__
+                if (
+                    isinstance(cause, UnsupportedFakeTensorException)
+                    and cause.quantized_input
+                    and type(e) is torch.Tensor
+                    and e.is_quantized
+                ):
+                    error.input_realization_failure = _tensor_input_realization_failure(
+                        e, source, "is_quantized", GuardBuilder.CONSTANT_MATCH
+                    )
+                raise
         if tensor_spec is not None:
             _wire_tensor_spec_dims(tensor_spec, fake_e)
         if source is not None and (sym_val := maybe_get_item_memo(fake_e)) is not None:
@@ -5960,6 +5998,14 @@ class SourcelessBuilder:
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
         ):
             return SentinelVariable(value)
+        elif (
+            config.enable_trace_load_build_class
+            and SideEffects.cls_supports_mutation_side_effects(value_type)
+        ):
+            # E.g. an object made by a class body that __build_class__ ran
+            # during the trace. With no source, model it as read-only:
+            # mutating or returning it graph breaks.
+            return UserDefinedObjectVariable(value)
         unimplemented(
             gb_type="Unexpected type in sourceless builder",
             context=f"{value_type.__module__}.{value_type.__qualname__}",
