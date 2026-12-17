@@ -103,6 +103,13 @@ struct EighParams {
   bool upper; // UPLO: true read upper triangle, false read lower
 };
 
+// Largest n that fits eigh_jacobi's static threadgroup arrays
+C10_METAL_CONSTEXPR uint32_t kEighMaxStagedN = 96;
+
+// Max SIMD-groups per eigh_jacobi threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroupsStaged = 16;
+C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroupsDevice = 32;
+
 struct EigParams {
   int64_t n;
   bool compute_eigenvectors;
