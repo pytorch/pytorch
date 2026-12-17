@@ -466,6 +466,39 @@ class TestReductionAOTCUDA(TestCase):
         self.assertEqual(out, want, atol=2e-2, rtol=1e-4)
 
     @skipIfNoCuteDSL
+    @mock.patch.dict(
+        os.environ, {"PYTORCH_NATIVE_INNER_TREE": "0", "PYTORCH_SUM_INNER_TREE": "0"}
+    )
+    def test_copy_on_write_out_declines_without_materializing(self, device):
+        from torch._native import aot_manifest
+        from torch.profiler import profile, ProfilerActivity
+
+        cpp = aot_manifest.get_coverage("sum.dim_IntList", "CUDA")
+        if cpp is None or not cpp.is_available(torch.device(device)):
+            self.skipTest(f"no native-AOT kernels for sum on {device}")
+        x = torch.randn(8, 1024, device=device)
+        out = torch._lazy_clone(torch.empty(8, device=device))
+        if not torch._C._is_cow_tensor(out):
+            self.skipTest("allocator does not support COW sharing")
+        self.assertTrue(cpp.covers((x, [-1], False), {"out": torch.empty_like(out)}))
+        self.assertFalse(cpp.covers((x, [-1], False), {"out": out}))
+        self.assertTrue(torch._C._is_cow_tensor(out))
+        # The dispatch prelude declines it too: ATen, not a native-AOT kernel, writes it.
+        cutedsl = torch.backends.python_native.cutedsl
+        was_enabled = cutedsl.enabled
+        cutedsl.disable()
+        try:
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                torch.sum(x, -1, out=out)
+                torch.cuda.synchronize()
+        finally:
+            if was_enabled:
+                cutedsl.enable()
+        names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+        self.assertFalse(any("torch_nativeopsreductions" in n for n in names), names)
+        self.assertEqual(out, x.sum(-1))
+
+    @skipIfNoCuteDSL
     def test_trailing_dims_and_ordered_coverage(self, device):
         declarations = {
             declaration.ATEN_OP: declaration
