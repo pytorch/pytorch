@@ -27,6 +27,7 @@ if not c10d.is_available() or not (
 import torch.distributed as dist
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_distributed import (
+    at_least_x_gpu_in_world,
     MultiProcContinuousTest,
     requires_accelerator_dist_backend,
     requires_nccl_version,
@@ -36,7 +37,6 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skip_but_pass_in_sandcastle_if,
     skipIfXpu,
-    TEST_MULTIACCELERATOR,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
@@ -88,7 +88,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_empty_tensors(self):
         pg = self.pg
@@ -126,7 +126,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_broadcast_ops(self):
         pg = self.pg
@@ -169,7 +169,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skipIfXpu(  # https://github.com/intel/torch-xpu-ops/issues/5385
         msg="c10d::allreduce_ has no SparseXPU dispatch"
@@ -201,7 +201,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_allreduce_ops(self):
         pg = self.pg
@@ -285,7 +285,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/157879")
     @requires_nccl_version((2, 24), "Need NCCL 2.24+ for Float8")
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skip_but_pass_in_sandcastle_if(
         not PLATFORM_SUPPORTS_FP8, "Float8 requires sm >= 90"
@@ -306,7 +306,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_alltoall_ops_with_cudafree_race(self):
         pg = self.pg
@@ -333,7 +333,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skipIfXpu(  # https://github.com/intel/torch-xpu-ops/issues/3570
         msg="XCCL collectives captured in an XPU graph are not replayed"
@@ -368,7 +368,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skipIfXpu(  # https://github.com/intel/torch-xpu-ops/issues/3570
         msg="XCCL collectives captured in an XPU graph are not replayed"
@@ -399,7 +399,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         (2, 29), "Need NCCL 2.29+ for multisegment memory in CUDA graph"
     )
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skipIfXpu(
         msg="XCCL collectives on expandable_segments memory crash: https://github.com/intel/torch-xpu-ops/issues/4427"
@@ -436,7 +436,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_ops(self):
         pg = self.pg
@@ -500,7 +500,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_allgather_ops(self):
         pg = self.pg
@@ -539,7 +539,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_allgather_base_ops(self):
         pg = self.pg
@@ -561,7 +561,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_allgather_base_basics(self):
         pg = self.pg
@@ -592,7 +592,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_gather_ops(self):
         pg = self.pg
@@ -633,7 +633,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_gather_stress(self):
         pg = self.pg
@@ -679,7 +679,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_gather_checks(self):
         pg = self.pg
@@ -719,7 +719,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_scatter_ops(self):
         pg = self.pg
@@ -758,7 +758,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_scatter_stress(self):
         pg = self.pg
@@ -806,7 +806,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_scatter_checks(self):
         pg = self.pg
@@ -852,7 +852,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_scatter_base_basics(self):
         pg = self.pg
@@ -885,7 +885,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_scatter_v(self):
         device = torch.device(device_type, self.local_rank)
@@ -900,7 +900,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_all_gather_v(self):
         device = torch.device(device_type, self.local_rank)
@@ -915,7 +915,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_scatter_ops(self):
         pg = self.pg
@@ -1037,7 +1037,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_scatter_base_ops(self):
         pg = self.pg
@@ -1060,7 +1060,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/157897")
     @requires_nccl_version((2, 24), "Need NCCL 2.24+ for Float8")
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     @skip_but_pass_in_sandcastle_if(
         not PLATFORM_SUPPORTS_FP8, "Float8 requires sm >= 90"
@@ -1083,7 +1083,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         torch.testing.assert_close(output_tensor, expected)
 
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_scatter_bfloat16(self):
         device = torch.device(device_type, self.local_rank)
@@ -1105,7 +1105,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_barrier(self):
         pg = self.pg
@@ -1144,7 +1144,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_send_recv(self):
         device = self.local_rank
@@ -1161,7 +1161,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_send_recv_complex(self):
         device = self.local_rank
@@ -1178,7 +1178,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_send_recv_object_list(self):
         device = self.local_rank
@@ -1193,7 +1193,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_tensor_register_hook(self):
         os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"] = "1"
@@ -1220,7 +1220,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
+        not at_least_x_gpu_in_world(2), "Need 2+ accelerators"
     )
     def test_reduce_op_premul_sum(self):
         if not _nccl_version_at_least((2, 11, 1)):
