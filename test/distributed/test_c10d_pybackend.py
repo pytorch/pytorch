@@ -795,6 +795,10 @@ class TestPyBackend(TestCase):
             self.assertTrue(backend.time_estimate_started)
         self.assertFalse(backend.time_estimate_started)
         self.assertEqual(estimator.estimated_time, 1.25)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with dist._time_estimator(group, torch.device("cpu")):
+                raise ValueError("body failed")
+        self.assertFalse(backend.time_estimate_started)
 
         backend._set_sequence_number_for_group()
         self.assertEqual(backend._get_sequence_number_for_group(), 123)
