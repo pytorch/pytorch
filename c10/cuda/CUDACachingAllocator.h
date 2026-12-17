@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/ArrayRef.h>
+#include <c10/util/Deprecated.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Registry.h>
 
@@ -280,6 +281,22 @@ class CUDAAllocator : public DeviceAllocator {
         name(),
         " does not yet support checkPoolLiveAllocations. "
         "If you need it, please file an issue describing your use case.");
+  }
+  // Deprecated in 2.17, removal target 2.19; override getShareIpcHandle.
+  virtual ShareableHandle shareIpcHandle(void* /*ptr*/) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, name(), " does not support getShareIpcHandle.");
+  }
+  ShareableHandle getShareIpcHandle(void* ptr) override {
+    // Only reached when a subclass overrides the deprecated shareIpcHandle.
+    auto handle = shareIpcHandle(ptr);
+    TORCH_WARN_ONCE(
+        "CUDAAllocator::shareIpcHandle is deprecated since 2.17 and will be "
+        "removed in 2.19. ",
+        name(),
+        " should override getShareIpcHandle instead. See "
+        "https://github.com/pytorch/pytorch/issues/210008");
+    return handle;
   }
   virtual bool isHistoryEnabled() {
     TORCH_CHECK(
@@ -648,12 +665,20 @@ inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
 }
 
 // Not part of CUDA_ALLOCATOR_BACKEND_INTERFACE
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kCUDA)->getIpcDevPtr(handle) instead. "
+    "See https://github.com/pytorch/pytorch/issues/210008")
 inline std::shared_ptr<void> getIpcDevPtr(std::string handle) {
-  return get()->getIpcDevPtr(std::move(handle));
+  return c10::getDeviceAllocator(c10::kCUDA)->getIpcDevPtr(std::move(handle));
 }
 
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kCUDA)->getShareIpcHandle(ptr) instead. "
+    "See https://github.com/pytorch/pytorch/issues/210008")
 inline ShareableHandle shareIpcHandle(void* ptr) {
-  return get()->shareIpcHandle(ptr);
+  return c10::getDeviceAllocator(c10::kCUDA)->getShareIpcHandle(ptr);
 }
 
 inline std::string name() {
