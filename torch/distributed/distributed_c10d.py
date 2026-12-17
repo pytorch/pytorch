@@ -3534,7 +3534,9 @@ def _coalescing_manager(
     one of their works raises and a wait on its future hangs. Collectives
     that cannot be coalesced are not issued: the window is ended and the
     error raised. If the body raises, the window is cancelled, and a backend
-    that implements cancellation launches none of it.
+    that implements cancellation launches none of it. A backend that doesn't
+    warns and keeps the window open, because ending it would launch whatever
+    part this rank reached.
 
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
