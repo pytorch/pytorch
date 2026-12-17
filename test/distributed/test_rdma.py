@@ -1,0 +1,77 @@
+# Owner(s): ["oncall: distributed"]
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import torch
+
+
+if not torch.distributed.is_available():
+    print("torch.distributed is not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+from torch.distributed import _rdma as rdma
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
+
+
+@unittest.skipIf(not hasattr(torch._C, "_rdma_init"), "needs the RDMA bindings")
+class TestRdmaLoader(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_is_available(self):
+        self.assertTrue(issubclass(rdma.RdmaError, OSError))
+        self.assertTrue(issubclass(rdma.RdmaError, torch.distributed.DistNetworkError))
+        self.assertEqual(rdma.is_available(), rdma.unavailable_reason() == "")
+        if not rdma.is_available():
+            self.assertFalse(rdma.has_dmabuf())
+
+    def test_library_without_verbs_symbols(self):
+        try:
+            with open("/proc/self/maps") as f:
+                paths = {line.split()[-1] for line in f}
+        except OSError:
+            paths = set()
+        libc = [p for p in paths if p.endswith("/libc.so.6")]
+        if not libc:
+            self.skipTest("needs /proc/self/maps and glibc")
+        code = (
+            "from torch.distributed import _rdma as rdma\n"
+            "print(rdma.is_available(), rdma.has_dmabuf())\n"
+            "print(rdma.unavailable_reason())\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            # libc has no verbs symbols, so it stands in for a wrong libibverbs.
+            os.symlink(libc[0], os.path.join(tmp, "libibverbs.so.1"))
+            old = os.environ.get("LD_LIBRARY_PATH")
+            env = {**os.environ, "LD_LIBRARY_PATH": f"{tmp}:{old}" if old else tmp}
+            cmd = [sys.executable, "-c", code]
+            out = subprocess.check_output(cmd, env=env, text=True)
+        flags, reason = out.splitlines()[-2:]
+        self.assertEqual(flags, "False False")
+        self.assertIn("does not have these IBVERBS_1.1 symbols", reason)
+
+    def test_build_without_bindings(self):
+        code = (
+            "import torch\n"
+            "del torch._C._rdma_init\n"
+            "from torch.distributed._rdma import *\n"
+            "from torch.distributed import _rdma as rdma\n"
+            "print(rdma.is_available(), rdma.has_dmabuf())\n"
+            "print(issubclass(rdma.RdmaError, torch.distributed.DistNetworkError))\n"
+            "print(rdma.unavailable_reason())\n"
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], text=True)
+        flags, subclass, reason = out.splitlines()[-3:]
+        self.assertEqual((flags, subclass), ("False False", "True"))
+        self.assertIn("no RDMA bindings", reason)
+
+
+if __name__ == "__main__":
+    run_tests()
