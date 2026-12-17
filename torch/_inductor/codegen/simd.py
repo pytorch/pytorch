@@ -6992,6 +6992,13 @@ class SIMDScheduling(BaseScheduling):
     ):
         if not isinstance(tiling, dict):
             raise AssertionError(f"expected tiling to be a dict, got {type(tiling)}")
+        # is_compatible lets a node's reduction ranges spill into pointwise tiles, so a
+        # tiling like {x: numel * reduction_numel, r0_: 1} passes it.
+        if not V.graph.sizevars.statically_known_equals(
+            sympy_product(v for k, v in tiling.items() if prefix_is_reduction(k)),
+            reduction_numel,
+        ):
+            return False
         return all(
             SIMDKernel.is_compatible(
                 tiling.values(), node.get_ranges(), reduction_numel=reduction_numel
