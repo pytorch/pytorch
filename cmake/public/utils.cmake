@@ -516,6 +516,7 @@ endfunction()
 
 include(CheckCXXCompilerFlag)
 include(CheckCCompilerFlag)
+include(CheckCompilerFlag)
 include(CheckLinkerFlag)
 
 ##############################################################################
@@ -552,6 +553,15 @@ function(append_c_flag_if_supported flag outputvar)
 
     check_c_compiler_flag("${new_flag}" ${_FLAG_NAME})
     if(${_FLAG_NAME})
+        string(APPEND ${outputvar} " ${flag}")
+        set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+function(append_cuda_flag_if_supported flag outputvar)
+    string(MAKE_C_IDENTIFIER "HAS_CUDA${flag}" _has_flag)
+    check_compiler_flag(CUDA "${flag}" ${_has_flag})
+    if(${_has_flag})
         string(APPEND ${outputvar} " ${flag}")
         set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
     endif()
@@ -629,7 +639,16 @@ function(torch_optimize_layout_if_enabled tgt)
       if(NOT "${_cxx_flag}" STREQUAL "")
         target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_flag}>")
       endif()
+
+      if(USE_CUDA)
+        set(_cuda_flag "")
+        append_cuda_flag_if_supported("-Xcompiler=${_flag}" _cuda_flag)
+        if(NOT "${_cuda_flag}" STREQUAL "")
+          target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_flag}>")
+        endif()
+      endif()
     endforeach()
+
     target_link_options_if_supported(${tgt} "--emit-relocs")
 
     find_file(
