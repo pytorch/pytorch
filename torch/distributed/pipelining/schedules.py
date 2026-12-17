@@ -913,11 +913,14 @@ class _PipelineSchedule(ABC):
 
 
 def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.Work]:
-    """Batch directed edges and mixed operations.
+    """Wrapper over batch_isend_irecv that avoids coalescing homogeneous
+    batches (all-send or all-recv) on shared process groups. Coalescing can
+    cause head-of-line blocking when independent P2P ops could otherwise
+    overlap.
 
-    On a shared group, keep all-send and all-recv lists unbatched so lazy
-    backends use the same peer channels regardless of each rank's list.
-    Mixed lists must be batched to avoid deadlock.
+    On a directed pipeline edge, batch transfers already assigned to the
+    same communicator to reduce kernel launches. Mixed batches still use
+    batch_isend_irecv for deadlock avoidance.
     """
     if len(p2p_ops) == 0:
         return []
