@@ -46,7 +46,7 @@ class IssueAPI:
             if method == "POST" and endpoint == f"{source}/comments":
                 self.comments.append(
                     {
-                        "user": {"login": apply_plan.TRIAGE_BOT},
+                        "user": {"login": "github-actions[bot]"},
                         "body": args[4].removeprefix("body="),
                     }
                 )
@@ -156,9 +156,10 @@ class PossibleDuplicateTest(unittest.TestCase):
 
     def test_only_matching_bot_marker_suppresses_suggestion(self):
         for author, target, expected in (
-            (apply_plan.TRIAGE_BOT, TARGET, 1),
+            ("github-actions[bot]", TARGET, 1),
+            ("pytorch-triage-apply[bot]", TARGET, 1),
             ("reporter", TARGET, 2),
-            (apply_plan.TRIAGE_BOT, TARGET + 1, 2),
+            ("github-actions[bot]", TARGET + 1, 2),
         ):
             with self.subTest(author=author, target=target):
                 api = IssueAPI()
