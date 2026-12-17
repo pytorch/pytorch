@@ -11,7 +11,6 @@ static methods.
 import collections
 import contextlib
 import copy
-import functools
 import re
 from collections.abc import Callable
 
@@ -271,9 +270,13 @@ def collate_tensor_fn(
         # If we're in a background process, concatenate directly into a
         # shared memory tensor to avoid an extra copy. Allocate it with the
         # dtype that stack promotes the batch to, not elem.dtype.
-        dtype = functools.reduce(torch.promote_types, (x.dtype for x in batch))
+        dtype = elem.dtype
+        numel = 0
+        for tensor in batch:
+            if tensor.dtype != dtype:
+                dtype = torch.promote_types(dtype, tensor.dtype)
+            numel += tensor.numel()
         like = elem if elem.dtype == dtype else elem.new_empty(0, dtype=dtype)
-        numel = sum(x.numel() for x in batch)
         storage = like._typed_storage()._new_shared(numel, device=elem.device)
         out = like.new(storage).resize_(len(batch), *list(elem.size()))
     return torch.stack(batch, 0, out=out)

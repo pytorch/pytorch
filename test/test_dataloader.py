@@ -3595,7 +3595,7 @@ class TestDataLoaderMultiProcessing(TestCase):
     def test_default_collate_mixed_tensor_dtypes_requires_grad(self):
         # A worker cannot send a non-leaf tensor that requires grad, so the
         # error must come from collation instead of the loader waiting forever.
-        grad = torch.tensor([1.0], requires_grad=True)
+        grad = torch.tensor([1.0], dtype=torch.float32, requires_grad=True)
         batch = [grad, torch.tensor([2.0], dtype=torch.float64)]
         loader = DataLoader(batch, batch_size=2, num_workers=1, timeout=JOIN_TIMEOUT)
         with self.assertRaisesRegex(RuntimeError, "automatic differentiation"):
