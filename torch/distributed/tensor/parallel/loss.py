@@ -53,9 +53,8 @@ def loss_parallel():
             one mesh dim.
         target (Union[:class:`torch.Tensor`, :class:`DTensor`]):
             Ground truth class indices, or class probabilities as a :class:`DTensor`
-            with the same placements as ``input`` (then ``weight``, if given, must be
-            a :class:`DTensor` too). The placements of class indices are derived from
-            ``input``'s placements by
+            (then ``weight``, if given, must be a :class:`DTensor` too). The
+            placements of class indices are derived from ``input``'s placements by
             (1) replacing the TP dim's ``Shard(class_dim)`` with ``Replicate`` and
             (2) shifting any other ``Shard(d)`` with ``d > class_dim`` down by one
             (since the class tensor dim is removed from the output)::
@@ -91,6 +90,9 @@ def loss_parallel():
 
         On a one-dimensional mesh all three cases simplify to a fully replicated
         :class:`DTensor` (the original behavior).
+
+        With class probabilities as ``target``, the loss is ``Partial("sum")`` on
+        the TP dim for every ``reduction``.
 
     .. note::
         ``reduction="mean"`` is only supported on a one-dimensional ``DeviceMesh``.
@@ -275,7 +277,9 @@ def _log_softmax_handler(
 # if dim is the class dim and the gradient was not modified in place since. An
 # in-place op on the DTensor bumps only its _version, and one on its local tensor
 # (e.g. through to_local() in a hook) bumps only the local tensor's _version, so
-# both are compared. Records go away with their gradient or when loss_parallel() exits.
+# both are compared. A write through another alias of the local tensor, e.g. the
+# local tensor of a view or of detach(), bumps neither and is not detected.
+# Records go away with their gradient or when loss_parallel() exits.
 class _GradSum(NamedTuple):
     value: Tensor
     dim: int
@@ -315,8 +319,9 @@ def _log_softmax_backward_data(
             group=(mesh, mesh_dim),
         )
     # grad_output - exp(output) * grad_sum, with one temporary the size of output
-    grad_input = output.to(computation_dtype, copy=True).exp_().mul_(-grad_sum)
-    return grad_input.add_(grad_output).to(input_dtype)
+    grad_input = output.to(computation_dtype, copy=True).exp_()
+    torch.addcmul(grad_output, grad_input, grad_sum, value=-1, out=grad_input)
+    return grad_input.to(input_dtype)
 
 
 def _log_softmax_backward_handler(

@@ -1127,6 +1127,32 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             res = opt_fn(x)
         self.assertEqual(res, ref)
 
+    @skipIfHpu
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1981")
+    def test_dtensor_loss_parallel_cross_entropy_backward(self):
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        x = torch.rand(4, 4, device=self.device_type)
+        x = DTensor.from_local(x, mesh, [Shard(1)], run_check=False).requires_grad_()
+        target = torch.randint(8, (4,), device=self.device_type)
+        fn = torch.nn.functional.cross_entropy
+        backend = AotEagerAndRecordGraphs()
+
+        with loss_parallel():
+            ref = fn(x, target)
+            ref.backward()
+            ref_grad, x.grad = x.grad, None
+            res = torch.compile(fn, backend=backend, fullgraph=True)(x, target)
+            res.backward()
+        self.assertEqual(res, ref)
+        self.assertEqual(x.grad, ref_grad)
+        # log_softmax backward reuses the gradient sum recorded by nll_loss backward.
+        all_reduce = torch.ops._c10d_functional.all_reduce.default
+        num_all_reduces = [
+            len(gm.graph.find_nodes(op="call_function", target=all_reduce))
+            for gm in (backend.fw_graphs[0], backend.bw_graphs[0])
+        ]
+        self.assertEqual(num_all_reduces, [3, 0])
+
     def test_dtensor_dynamic_cat(self):
         mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
 

@@ -641,6 +641,8 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                 dist_loss.backward()
         self.assertEqual(comm_mode.get_total_counts(), expected_all_reduces)
         self.assertEqual(comm_mode.get_comm_counts()[all_reduce], expected_all_reduces)
+        if consumer == "cross_entropy_prob_target":
+            self.assertEqual(dist_loss.placements, (Partial(),))
         # The bf16 log-probs are rounded from a differently ordered computation
         # than the single-device kernel's.
         atol, rtol = (2e-3, 1.6e-2) if dtype == torch.bfloat16 else (None, None)
