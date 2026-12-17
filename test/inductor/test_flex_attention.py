@@ -2430,22 +2430,15 @@ class TestFlexAttention(InductorTestCase):
                 rtol=tolerance.rtol,
             )
 
-    @supported_platform
-    @common_utils.parametrize("mask_H", [1, H])
-    @common_utils.parametrize(
-        "layout",
-        [
-            "head_stride_one",
-            "transposed_bh",
-            "padded_outer",
-            "strided_last",
-            "mismatched_full",
-        ],
-    )
-    def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
+    @staticmethod
+    def _restrided_block_mask(device, mask_H, layout):
         # No captured tensors: on MPS run_test evaluates this mask_mod on CPU.
+        # With per-head masks, depend on h so that reading another head's mask
+        # data is observable. A broadcast (mask_H=1) mask must not depend on h.
+        head_offset = 32 if mask_H > 1 else 0
+
         def mask_mod(b, h, q_idx, kv_idx):
-            offset = b * 100
+            offset = b * 100 + h * head_offset
             return (q_idx >= offset) == (kv_idx >= offset)
 
         def pad(t, dim):
@@ -2458,21 +2451,38 @@ class TestFlexAttention(InductorTestCase):
             buf[tuple(idx)] = t
             return buf[tuple(idx)]
 
+        def head_stride_one_strided_last(t):
+            # Head stride 1 and last stride 2 * heads, e.g. (2M, 1, 2) for
+            # size (B, 1, M): require_stride1 and stride-order checks accept it.
+            buf = torch.full(
+                (*t.shape[:1], *t.shape[2:], 2, t.shape[1]),
+                999999,
+                dtype=t.dtype,
+                device=t.device,
+            )
+            out = buf.select(-2, 0).movedim(-1, 1)
+            out.copy_(t)
+            return out
+
         def restride(t, kind):
             if kind == "head_stride_one":
                 return t.movedim(1, -1).contiguous().movedim(-1, 1)
             if kind == "transposed_bh":
                 return t.transpose(0, 1).contiguous().transpose(0, 1)
+            if kind == "head_sliced":
+                return pad(t, 1)
             if kind == "padded_outer":
                 return pad(t, -2)
             if kind == "strided_last":
                 return pad(t, -1)
+            if kind == "head_stride_one_strided_last":
+                return head_stride_one_strided_last(t)
             return t
 
         bm = create_block_mask(mask_mod, B, mask_H, S, S, device=device)
         kv_kind = "padded_outer" if layout == "mismatched_full" else layout
         full_kind = "transposed_bh" if layout == "mismatched_full" else layout
-        bm = BlockMask(
+        return BlockMask(
             bm.seq_lengths,
             restride(bm.kv_num_blocks, kv_kind),
             restride(bm.kv_indices, kv_kind),
@@ -2485,7 +2495,55 @@ class TestFlexAttention(InductorTestCase):
             bm.BLOCK_SIZE,
             mask_mod,
         )
+
+    @supported_platform
+    @common_utils.parametrize("mask_H", [1, H])
+    @common_utils.parametrize(
+        "layout",
+        [
+            "head_stride_one",
+            "transposed_bh",
+            "head_sliced",
+            "padded_outer",
+            "strided_last",
+            "head_stride_one_strided_last",
+            "mismatched_full",
+        ],
+    )
+    def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
+        bm = self._restrided_block_mask(device, mask_H, layout)
         self.run_test(_identity, torch.float16, device, block_mask=bm)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # uses Triton max_autotune
+    @patch.object(torch._inductor.config, "max_autotune", True)
+    @common_utils.parametrize("layout", ["head_sliced", "padded_outer"])
+    def test_block_mask_non_contiguous_strides_max_autotune(self, device, layout):
+        # Autotuning benchmarks the templates, which compile in the block mask's
+        # real strides, on fake block mask tensors. Out-of-bounds reads of a
+        # dense fake need not fault, so check the fakes' layout directly.
+        from torch._inductor.kernel.flex import common, flex_attention as flex_mod
+
+        bm = self._restrided_block_mask(device, H, layout)
+        fakes = []
+
+        def record_indices_fake(x):
+            fakes.append(common.create_indices_fake(x))
+            return fakes[-1]
+
+        with mock.patch.object(
+            flex_mod, "create_indices_fake", side_effect=record_indices_fake
+        ):
+            self.run_test(_identity, torch.float16, device, block_mask=bm)
+
+        # Forward: kv and full_kv indices; backward adds q and full_q indices.
+        real = [bm.kv_indices, bm.full_kv_indices, bm.q_indices, bm.full_q_indices]
+        self.assertGreaterEqual(len(fakes), len(real))
+        for fake in fakes:
+            self.assertIn(fake.stride(), [t.stride() for t in real])
+            expected = torch.arange(fake.size(-1), device=device, dtype=fake.dtype)
+            self.assertEqual(fake, expected.expand(fake.shape))
 
     @supported_platform
     @skip_on_cpu
