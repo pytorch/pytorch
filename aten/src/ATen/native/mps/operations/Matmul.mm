@@ -98,12 +98,12 @@ struct GemvLaunch {
   MTLComputePipelineState_t pso;
   NSUInteger threads_per_tg;
   int64_t num_groups;
-};
 
-// Metal wraps a dispatch's thread count along x at 32 bits and silently drops the rest.
-bool fits_grid(uint64_t num_groups, uint64_t threads_per_tg) {
-  return num_groups * threads_per_tg <= std::numeric_limits<uint32_t>::max();
-}
+  // Metal wraps a dispatch's thread count at 32 bits and silently drops the rest.
+  bool fits_grid() const {
+    return static_cast<uint64_t>(num_groups) * threads_per_tg <= std::numeric_limits<uint32_t>::max();
+  }
+};
 
 bool wide_load_aligned(c10::ScalarType dt, int64_t align) {
   return align % static_cast<int64_t>(kGemvWideLoadBytes / c10::elementSize(dt)) == 0;
@@ -265,7 +265,7 @@ bool dispatch_gemv(const Tensor& A,
 
   const auto launch =
       prepare_gemv_launch(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset);
-  if (!fits_grid(launch.num_groups, launch.threads_per_tg)) {
+  if (!launch.fits_grid()) {
     return false;
   }
   encode_gemv_launch(launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha, beta);
@@ -296,7 +296,7 @@ bool dispatch_gemv_rows(const Tensor& A,
                           pso,
                           static_cast<NSUInteger>(nsimd * c10::metal::simdgroup_size),
                           at::ceil_div(N, int64_t{kGemvRowsCols})};
-  if (!fits_grid(launch.num_groups, launch.threads_per_tg)) {
+  if (!launch.fits_grid()) {
     return false;
   }
   const auto expanded_bias = has_bias ? bias->expand_as(out) : matrix.tensor;
@@ -974,7 +974,8 @@ bool try_mpp_gemm(const Tensor& A,
       N >= plan.tn && K >= plan.kc && wide_load_aligned(dt, K)) {
     return try_mpp_gemm(A.clone(MemoryFormat::Contiguous), B, out, expanded_bias, alpha, beta_value);
   }
-  if (!fits_grid(plan.grid[0], plan.threads)) {
+  // Metal wraps the thread count along x at 32 bits.
+  if (static_cast<uint64_t>(plan.grid[0]) * plan.threads > std::numeric_limits<uint32_t>::max()) {
     return split_gemm(batch > 1 ? GemmSplit::Batch : M > N ? GemmSplit::M : GemmSplit::N);
   }
   auto p = with_output(plan.params);
