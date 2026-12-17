@@ -3531,11 +3531,12 @@ def _coalescing_manager(
     a later operation can't read what an earlier one in the window wrote.
     Wait on the work the window returns rather than on theirs, and on their
     futures only after the window has closed: inside the window a wait on
-    one of their works raises and a wait on its future hangs. If the body
-    raises or the collectives cannot be coalesced, the window is cancelled,
-    and a backend that implements cancellation launches none of it. A backend
-    that doesn't warns and keeps the window open, because ending it would
-    launch whatever part this rank reached.
+    one of their works raises and a wait on its future hangs. Collectives
+    that cannot be coalesced are not issued: the window is ended and the
+    error raised. If the body raises, the window is cancelled, and a backend
+    that implements cancellation launches none of it. A backend that doesn't
+    warns and keeps the window open, because ending it would launch whatever
+    part this rank reached.
 
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
@@ -3581,12 +3582,19 @@ def _finish_coalescing(
         # - coalesced `reduce_scatter_single`
         op0 = op_list[0].op
         if any(op.op is not op0 for op in op_list):
+            # None of the collectives was issued, so ending the window launches
+            # none of them. Cancelling it would leave it open on a backend that
+            # can't cancel.
+            if device:
+                group._end_coalescing(device)
             raise RuntimeError(
                 "Coalescing manager requires all collectives to be the same type, "
                 f"but got mixed types: {set(op.op.__name__ for op in op_list)}"  # noqa: C401
             )
         config = op_list[0].config
         if any(op.config != config for op in op_list):
+            if device:
+                group._end_coalescing(device)
             raise RuntimeError(
                 "Coalescing manager requires all collectives to use the same config"
             )

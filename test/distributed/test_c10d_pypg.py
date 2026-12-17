@@ -448,14 +448,16 @@ class TestPyProcessGroup(TestCase):
                 raise ValueError("body failed")
         self.assertEqual(pg.cancel_coalescing_count, 1)
         self.assertEqual(pg.end_coalescing_count, 0)
+        # A mismatch ends the window, which leaves nothing to cancel.
         with self.assertRaisesRegex(RuntimeError, "same config"):
             with _coalescing_manager(pg, torch.device("cpu")):
                 dist.all_reduce(torch.ones(2), group=pg)
                 dist.all_reduce(torch.ones(2), group=pg, config={"value": 1})
-        self.assertEqual(pg.cancel_coalescing_count, 2)
+        self.assertEqual(pg.end_coalescing_count, 1)
+        self.assertEqual(pg.cancel_coalescing_count, 1)
         # No window is open, so there is nothing to cancel.
         pg._cancel_coalescing(torch.device("cpu"))
-        self.assertEqual(pg.cancel_coalescing_count, 2)
+        self.assertEqual(pg.cancel_coalescing_count, 1)
 
     def test_coalescing_manager_start_error(self):
         class PG(CoalescingProcessGroup):
@@ -468,6 +470,22 @@ class TestPyProcessGroup(TestCase):
                 pass
         # No op list is left behind to swallow later collectives.
         self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+
+    def test_coalescing_manager_mismatch(self):
+        # Rejected collectives are not issued, and the window doesn't stay open.
+        pg = CoalescingProcessGroup(0, 1)
+        device = torch.device("cpu")
+        t = torch.ones(2)
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with _coalescing_manager(pg, device):
+                dist.all_reduce(t, group=pg)
+                dist.all_reduce(t, group=pg, config={"value": 1})
+        self.assertEqual(pg.end_coalescing_count, 1)
+        with self.assertRaisesRegex(RuntimeError, "same type"):
+            with _coalescing_manager(pg, device):
+                dist.all_reduce(t, group=pg)
+                dist.all_gather_single(torch.ones(2), t, group=pg)
+        self.assertEqual(pg.end_coalescing_count, 2)
 
     def test_abort_shutdown(self) -> None:
         # verify this are noops
