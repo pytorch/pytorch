@@ -2309,6 +2309,12 @@ def _validate_no_nested_tensors(query: Tensor, key: Tensor, value: Tensor) -> No
         )
 
 
+def _check_batch(cond: bool | torch.SymBool, msg: str) -> None:
+    # Skip a provably true check, so backed and static calls trace no assert.
+    if not statically_known_true(cond):
+        torch._check_value(cond, msg)
+
+
 def _enforce_mem_layouts(
     query: Tensor, key: Tensor, value: Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2568,25 +2574,25 @@ def flex_attention(
             statically_known_true(bk == 1) if has_free_unbacked_symbols(bk) else bk == 1
         )
     ):
-        torch._check_value(bq > 0, "Cannot broadcast KV to an empty query batch.")
-        torch._check_value(
+        _check_batch(bq > 0, "Cannot broadcast KV to an empty query batch.")
+        _check_batch(
             bm_b == bq,
             "Expect query and key/value to have the same batch size, "
             "or block_mask and query to have the same batch size.",
         )
     else:
-        torch._check_value(
+        _check_batch(
             bq == bk,
             "Expect query and key/value to have the same batch size, "
             "or key/value batch size 1 and a block_mask with query's batch size.",
         )
         if bm_b is not None:
-            torch._check_value(
+            _check_batch(
                 (bm_b == bq) | (bm_b == 1),
                 "Expect block_mask to have the same batch size as query, or 1.",
             )
 
-    torch._check_value(bk == bv, "Expect key and value to have the same batch size.")
+    _check_batch(bk == bv, "Expect key and value to have the same batch size.")
 
     if score_mod is None:
         score_mod = _identity

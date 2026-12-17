@@ -83,11 +83,16 @@ def _validate_and_get_batch_size(
         return batch_sizes[0]
 
     # Sizes that decide the comparison raise the full message; unbacked ones defer.
-    from torch.fx.experimental.symbolic_shapes import guard_or_false
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        statically_known_true,
+    )
 
     for size in batch_sizes[1:]:
         if guard_or_false(size != batch_sizes[0]):
             raise ValueError(mismatch_msg())
+        if statically_known_true(size == batch_sizes[0]):
+            continue
         # Dynamo needs a message closure over constants only.
         torch._check_value(
             size == batch_sizes[0],
