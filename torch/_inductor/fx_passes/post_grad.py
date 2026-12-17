@@ -782,7 +782,9 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     if auto_functionalized_decomposition_enabled:
         GraphTransformObserver(
             gm, "decompose_auto_functionalized", subsystem=None
-        ).apply_graph_pass(decompose_auto_functionalized)
+        ).apply_graph_pass(
+            functools.partial(decompose_auto_functionalized, relative_views=True)
+        )
     GraphTransformObserver(gm, "decompose_scan_to_while_loop").apply_gm_pass(
         decompose_scan_to_while_loop
     )
@@ -2487,15 +2489,21 @@ def fix_auto_functionalized_dtype_views(graph: torch.fx.Graph) -> None:
             node.meta["only_clone_these_tensors"] = keep
 
 
-def decompose_auto_functionalized(graph):
+def decompose_auto_functionalized(graph, relative_views=False):
     """Decomposes auto_functionalized nodes into clones and the underlying
     mutation node.
 
     We assume that the reinplacing pass runs before this; the reinplacing pass
     tells us (via rewriting the arguments or .meta to those nodes) which
     Tensors we should clone and which Tensors are safe to reinplace.
+
+    relative_views: regenerate auto_functionalized_v2's as_strided views with
+    inductor_prims.as_strided_rel (Inductor only; the graph is not exportable).
     """
-    apply_pass_to_control_deps_subgraphs(decompose_auto_functionalized, graph)
+    apply_pass_to_control_deps_subgraphs(
+        functools.partial(decompose_auto_functionalized, relative_views=relative_views),
+        graph,
+    )
 
     graph_pass = PatternMatcherPass()
 
@@ -2535,6 +2543,7 @@ def decompose_auto_functionalized(graph):
         from torch._higher_order_ops.auto_functionalize import (
             auto_functionalized_v2_dense,
         )
+        from torch._inductor import inductor_prims
 
         only_clone_these_bases = match.nodes[0].meta.get("only_clone_these_tensors")
         if only_clone_these_bases is not None:
@@ -2566,7 +2575,10 @@ def decompose_auto_functionalized(graph):
                 raise AssertionError(f"expected 1 arg, got {len(args)}")
             mutable_op = args[0]
             return auto_functionalized_v2_dense(
-                mutable_op, only_clone_these_bases, **kwargs
+                mutable_op,
+                only_clone_these_bases,
+                inductor_prims.as_strided_rel if relative_views else None,
+                **kwargs,
             )
 
         # pyrefly: ignore [bad-argument-type]
