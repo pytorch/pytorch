@@ -3594,6 +3594,15 @@ class TestDataLoaderMultiProcessing(TestCase):
         (actual,) = DataLoader(batch, batch_size=len(batch), num_workers=1)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
+    def test_default_collate_mixed_tensor_dtypes_requires_grad(self):
+        # A worker cannot send a non-leaf tensor that requires grad, so the
+        # error must come from collation instead of the loader waiting forever.
+        grad = torch.tensor([1.0], requires_grad=True)
+        batch = [grad, torch.tensor([2.0], dtype=torch.float64)]
+        loader = DataLoader(batch, batch_size=2, num_workers=1, timeout=JOIN_TIMEOUT)
+        with self.assertRaisesRegex(RuntimeError, "automatic differentiation"):
+            next(iter(loader))
+
     @parametrize("persistent_workers", [False, True])
     @unittest.skipIf(IS_JETSON, "Not working on Jetson")
     def test_multiple_dataloaders(self, persistent_workers):
