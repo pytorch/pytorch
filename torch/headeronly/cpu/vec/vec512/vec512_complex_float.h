@@ -29,7 +29,6 @@ class Vectorized<torch::headeronly::complex<float>> {
   static constexpr __m512i zero_vector{0, 0, 0, 0, 0, 0, 0, 0};
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = torch::headeronly::complex<float>;
   using size_type = int;
   static constexpr size_type size() {

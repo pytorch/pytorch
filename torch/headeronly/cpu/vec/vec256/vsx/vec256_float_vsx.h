@@ -29,7 +29,6 @@ class Vectorized<float> {
   } __attribute__((__may_alias__));
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = float;
   using vec_internal_type = vfloat32;
   using vec_internal_mask_type = vbool32;

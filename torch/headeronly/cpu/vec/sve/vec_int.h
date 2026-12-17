@@ -32,7 +32,6 @@ inline namespace CPU_CAPABILITY {
     vls_int##bit##_t values;                                                  \
                                                                               \
    public:                                                                    \
-    using headeronly_vector_tag = std::true_type;                             \
     using value_type = int##bit##_t;                                          \
     using size_type = int;                                                    \
     static constexpr size_type size() {                                       \

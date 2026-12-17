@@ -43,7 +43,6 @@ class Vectorized<torch::headeronly::BFloat16> {
   vls_bfloat16_t values;
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = torch::headeronly::BFloat16;
   using size_type = int;
 

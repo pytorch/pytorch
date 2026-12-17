@@ -50,7 +50,6 @@ struct Vectorized<torch::headeronly::qint32> {
   } __attribute__((__may_alias__));
 
  public:
-  using headeronly_vector_tag = std::true_type;
   Vectorized() = default;
 
   using size_type = int;

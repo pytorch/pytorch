@@ -327,7 +327,6 @@ struct is_vec_specialized_for<T, std::enable_if_t<is_zarch_implemented<T>()>>
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = T;
   using vtype = ZSimdVect<T>;
   using vmaskType = ZSimdVectBinary<T>;
@@ -1483,7 +1482,6 @@ struct is_vec_specialized_for<
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = typename T::underlying;
   using vtype = ZSimdVect<value_type>;
   using vmaskType = ZSimdVectBinary<value_type>;
@@ -1960,7 +1958,6 @@ struct is_vec_specialized_for<
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using underline_type = decltype(std::declval<T>().imag());
   using value_type = T;
   using vtype = ZSimdVect<underline_type>;

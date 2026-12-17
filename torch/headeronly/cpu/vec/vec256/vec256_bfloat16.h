@@ -20,7 +20,6 @@ template <>
 class Vectorized<torch::headeronly::BFloat16>
     : public Vectorized16<torch::headeronly::BFloat16> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
   using value_type = torch::headeronly::BFloat16;

@@ -323,62 +323,7 @@ VEC_MASK_DEFINE_BINARY_OP_WITH_EXPR_GLOBAL(operator!=, (a ^ b))
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
-template <detail::HeaderOnlyVectorScalar T, int N>
-class VecMask {
- public:
-  template <detail::HeaderOnlyVectorScalar U>
-  static VecMask from(U value) {
-    return VecMask(Impl::from(value));
-  }
-
-  template <detail::HeaderOnlyVectorScalar U>
-  static VecMask from(const U* data) {
-    return VecMask(Impl::from(data));
-  }
-
-  template <detail::HeaderOnlyVectorScalar U, int L>
-  static VecMask from(const VectorizedN<U, L>& data) {
-    return VecMask(Impl::template from<U, L>(data));
-  }
-
-  template <detail::HeaderOnlyVectorScalar U, int L>
-  auto to() const {
-    return mask_.template to<U, L>();
-  }
-
-  template <detail::HeaderOnlyVectorScalar U, int L>
-  VecMask<U, L> cast() const {
-    return VecMask<U, L>(mask_.template cast<U, L>());
-  }
-
-  template <detail::HeaderOnlyVectorScalar U, int L>
-  auto loadu(const U* data) const {
-    return mask_.template loadu<U, L>(data);
-  }
-
-  bool all_zero() const {
-    return mask_.all_zero();
-  }
-
-  bool all_masked() const {
-    return mask_.all_masked();
-  }
-
-  bool is_masked(int i) const {
-    return mask_.is_masked(i);
-  }
-
- private:
-  // Keep cross-type operations behind the same scalar constraint.
-  template <detail::HeaderOnlyVectorScalar, int>
-  friend class VecMask;
-
-  using Impl = at::vec::VecMask<T, N>;
-
-  explicit VecMask(Impl mask) : mask_(mask) {}
-
-  Impl mask_;
-};
+using at::vec::VecMask;
 
 } // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)

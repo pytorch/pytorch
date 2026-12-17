@@ -29,7 +29,6 @@ class Vectorized<torch::headeronly::complex<double>> {
   __m256d values;
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = torch::headeronly::complex<double>;
   using size_type = int;
   static constexpr size_type size() {
