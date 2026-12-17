@@ -1785,17 +1785,25 @@ else:
                     self.assertEqual(compiled(y), fn(y))
                 if y.numel() > _INT32_TEST_LIMIT:
                     self.assertIn("i64", {dtype for dtype, _ in launched})
+        # bodies: one entry for each kernel body generated from the nodes, the step
+        # that sharing saves. defs: every kernel in the output code, the int32 and
+        # int64 versions together. others: the kernels in defs that are not int64
+        # versions, that is each dual kernel's int32 version and every kernel that
+        # has only one version.
         normalized, defs = kernels(code)
         int64 = [n for n, d in zip(normalized, defs) if "_i64_" in d]
         others = [n for n, d in zip(normalized, defs) if "_i64_" not in d]
         self.assertTrue(int64)
         if op != "argmax":
-            # The int64 versions' bodies are not generated from the nodes, and the
-            # other kernels are the flag-off ones. (arange's values are computed in
-            # int64 explicitly, not in the index dtype, so index_sum shares too.)
+            # One body for each kernel in others and none for the int64 versions, so
+            # every int64 version reused its int32 version's body; and the kernels in
+            # others are the flag-off kernels. index_sum shares too: arange writes
+            # int64 explicitly rather than the index dtype.
             self.assertEqual(len(bodies), len(others))
             self.assertEqual(sorted(others), sorted(kernels(flag_off)[0]))
         else:
+            # argmax reads the index dtype, so every kernel, each int64 version
+            # included, generates its own body.
             self.assertEqual(len(bodies), len(defs))
 
     @onlyAccelerator
