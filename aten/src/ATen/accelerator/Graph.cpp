@@ -3,9 +3,10 @@
 
 namespace at::accelerator {
 
-Graph::Graph(bool keep_graph) : Graph(keep_graph, std::nullopt) {}
+Graph::Graph(bool keep_graph)
+  : Graph(keep_graph, GraphImplArgs{}.num_rng_states) {}
 
-Graph::Graph(bool keep_graph, std::optional<int64_t> num_rng_states) {
+Graph::Graph(bool keep_graph, int64_t num_rng_states) {
   c10::DeviceType device_type = at::accelerator::getAccelerator(true).value();
   TORCH_CHECK(
       has_graph_impl(device_type),

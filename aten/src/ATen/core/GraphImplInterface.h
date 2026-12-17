@@ -1,7 +1,6 @@
 #pragma once
 #include <c10/core/Allocator.h>
 #include <c10/util/Registry.h>
-#include <optional>
 
 namespace at {
 
@@ -27,7 +26,7 @@ enum class GraphCaptureMode : int8_t {
 struct TORCH_API GraphImplArgs {
   // Whether to keep the underlying raw graph after capture is complete.
   bool keep_graph = false;
-  std::optional<int64_t> num_rng_states = std::nullopt;
+  int64_t num_rng_states = 8;
 };
 
 // A lightweight, backend-agnostic interface that provides a unified API for
