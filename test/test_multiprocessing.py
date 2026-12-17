@@ -1159,16 +1159,21 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event, p2c, c2p),
         )
         p.start()
+        try:
+            c2p.get()  # wait for until child process is ready
+            torch.cuda._sleep(50000000)  # spin for about 50 ms
+            event.record()
+            p2c.put(0)  # notify child event is recorded
 
-        c2p.get()  # wait for until child process is ready
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
-        event.record()
-        p2c.put(0)  # notify child event is recorded
-
-        self.assertFalse(event.query())
-        c2p.get()  # wait for synchronization in child
-        self.assertTrue(event.query())
-        p.join(30)
+            self.assertFalse(event.query())
+            c2p.get()  # wait for synchronization in child
+            self.assertTrue(event.query())
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     @unittest.skipIf(not TEST_MULTIGPU, "found only 1 GPU")
     def test_event_handle_multi_gpu(self):
@@ -1242,14 +1247,20 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event_cls, e0.ipc_handle(), p2c, c2p),
         )
         p.start()
-        # wait for event in child process is recorded
-        c2p.get()
+        try:
+            # wait for event in child process is recorded
+            c2p.get()
 
-        self.assertFalse(e0.query())
-        e0.synchronize()
-        self.assertTrue(e0.query())
-        p2c.put(0)
-        p.join(30)
+            self.assertFalse(e0.query())
+            e0.synchronize()
+            self.assertTrue(e0.query())
+        finally:
+            p2c.put(0)
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     # Check sharing a cudaMalloc allocation with different types of storage.
     # (Issue #11422)
