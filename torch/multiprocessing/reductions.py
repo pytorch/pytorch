@@ -222,8 +222,9 @@ def _rebuild_device_tensor(
     return t
 
 
-# Kept for BC only.
-rebuild_cuda_tensor = _rebuild_device_tensor
+# Pickled by name and monkey-patched by downstream libraries (e.g. SGLang); keep it.
+def rebuild_cuda_tensor(*args, **kwargs):
+    return _rebuild_device_tensor(*args, **kwargs)
 
 
 def reduce_tensor(tensor):
@@ -376,7 +377,7 @@ def reduce_tensor(tensor):
         # _backward_hooks purposely omitted here, see
         # Note [Don't serialize hooks]
         return (
-            _rebuild_device_tensor,
+            rebuild_cuda_tensor,
             (
                 type(tensor),
                 tensor.size(),
