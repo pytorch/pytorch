@@ -5550,10 +5550,14 @@ torch.cuda.synchronize()
         from torch.cuda._utils import _check_cuda_bindings
 
         drv_ver = _check_cuda_bindings(drv.cuDriverGetVersion())
-        if drv_ver < 13050 or not hasattr(drv, "cuMemcpyBatchAsync"):
-            self.skipTest("MEMCPY_BATCH graph capture requires CUDA 13.5+ driver")
+        if drv_ver < 13050 or not hasattr(
+            drv.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
+        ):
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
 
-        batch_type = getattr(drv.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", 14)
+        batch_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
         kern_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
         overlap_flag = int(drv.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE)
 
@@ -5687,7 +5691,7 @@ torch.cuda.synchronize()
                 nxt_id, nxt_edge = nxt_pairs[0]
                 self.assertEqual(
                     int(nxt_edge.from_port),
-                    torch.cuda.graphs._CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
                 )
                 self.assertEqual(
                     nxt_edge.type,
@@ -5750,7 +5754,7 @@ torch.cuda.synchronize()
             if use_lo:
                 self.assertEqual(
                     int(c_edges[0].from_port),
-                    torch.cuda.graphs._CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
                 )
                 self.assertEqual(
                     c_edges[0].type,
@@ -5818,10 +5822,11 @@ torch.cuda.synchronize()
         self.assertEqual(sum(_get_node_type(nd) == kern_type for nd in mix_nodes), 2)
         shrunk_bnodes = [nd for nd in mix_nodes if _get_node_type(nd) == batch_type]
         self.assertEqual(len(shrunk_bnodes), 1)
-        get_fn, _ = torch.cuda.graphs._get_raw_graph_batch_fns()
-        p_chk = torch.cuda.graphs._CUgraphNodeParams()
-        self.assertEqual(get_fn(int(shrunk_bnodes[0]), ctypes.byref(p_chk)), 0)
-        self.assertEqual(int(p_chk.u.memcpyBatch.count), 2)
+        p_chk = _check_cuda_bindings(drv.cuGraphNodeGetParams(shrunk_bnodes[0]))
+        mb_chk = p_chk.memcpyBatch
+        self.assertEqual(int(mb_chk.count), 2)
+        self.assertEqual(int(mb_chk.numAttrs), 2)
+        self.assertEqual([int(a.flags) for a in mb_chk.attrs], [overlap_flag, 0])
         for t in m_dsts:
             t.zero_()
         g_mix.replay()

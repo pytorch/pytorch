@@ -329,13 +329,13 @@ class TestMarkKernels(TestCase):
         from torch.cuda._graph_annotations import _get_graph_nodes
 
         if _check_cuda_bindings(driver.cuDriverGetVersion()) < 13050 or not hasattr(
-            driver, "cuMemcpyBatchAsync"
+            driver.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
         ):
-            self.skipTest("MEMCPY_BATCH graph capture requires CUDA 13.5+ driver")
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
 
-        batch_type = getattr(
-            driver.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", 14
-        )
+        batch_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
         overlap_flag = int(
             driver.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE
         )
