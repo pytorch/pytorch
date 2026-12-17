@@ -2597,11 +2597,14 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         see, so compiling it up front would only add compile time.
 
         Not when the output is meant to need no compilation when it runs:
-        - A compile saved into a precompile artifact, which torch._functorch.config.
-          bundled_autograd_cache marks: precompile capture, torch.compile's AOT
-          compile, standalone_compile with aot. The artifact ships the kernels its
-          compile compiled, and a kernel compiled on its first launch, even during
-          the capture, is not one of them. Such a compile does not use the FX graph
+        - A compile with torch._functorch.config.bundled_autograd_cache, which marks
+          a compile saved into an artifact: for example precompile capture,
+          torch.compile's AOT compile, standalone_compile with aot, regional
+          inductor, and aot_compile_joint_with_descriptors with serializable=True.
+          The artifact ships the kernels its compile compiled, and a kernel compiled
+          on its first launch, even during the capture, is not one of them. Such
+          compiles build the int64 version with the graph, so they do not save its
+          compile time. Such a compile does not use the FX graph
           cache, and its AOTAutograd cache key includes that config, so a cached
           compile whose int64 version was left for its first launch is not reused
           for an artifact. torch._dynamo.config.caching_precompile also bundles
