@@ -195,8 +195,69 @@ struct ibv_qp_attr {
   uint32_t rate_limit;
 };
 
-struct ibv_send_wr;
-struct ibv_recv_wr;
+struct ibv_sge {
+  uint64_t addr;
+  uint32_t length;
+  uint32_t lkey;
+};
+
+struct ibv_mw_bind_info {
+  ibv_mr* mr;
+  uint64_t addr;
+  uint64_t length;
+  unsigned int mw_access_flags;
+};
+
+struct ibv_send_wr {
+  uint64_t wr_id;
+  ibv_send_wr* next;
+  ibv_sge* sg_list;
+  int num_sge;
+  int opcode;
+  unsigned int send_flags;
+  uint32_t imm_data; // network byte order
+  union {
+    struct {
+      uint64_t remote_addr;
+      uint32_t rkey;
+    } rdma;
+    struct {
+      uint64_t remote_addr;
+      uint64_t compare_add;
+      uint64_t swap;
+      uint32_t rkey;
+    } atomic;
+    struct {
+      ibv_ah* ah;
+      uint32_t remote_qpn;
+      uint32_t remote_qkey;
+    } ud;
+  } wr;
+  union {
+    struct {
+      uint32_t remote_srqn;
+    } xrc;
+  } qp_type;
+  union {
+    struct {
+      ibv_mw* mw;
+      uint32_t rkey;
+      ibv_mw_bind_info bind_info;
+    } bind_mw;
+    struct {
+      void* hdr;
+      uint16_t hdr_sz;
+      uint16_t mss;
+    } tso;
+  } ext;
+};
+
+struct ibv_recv_wr {
+  uint64_t wr_id;
+  ibv_recv_wr* next;
+  ibv_sge* sg_list;
+  int num_sge;
+};
 
 struct ibv_qp {
   ibv_context* context;
@@ -240,7 +301,33 @@ struct ibv_context {
 
 constexpr int IBV_QPT_RC = 2;
 
+constexpr int IBV_QPS_RESET = 0;
+constexpr int IBV_QPS_INIT = 1;
+constexpr int IBV_QPS_RTR = 2;
+constexpr int IBV_QPS_RTS = 3;
+
 constexpr int IBV_QP_STATE = 1 << 0;
+constexpr int IBV_QP_ACCESS_FLAGS = 1 << 3;
+constexpr int IBV_QP_PKEY_INDEX = 1 << 4;
+constexpr int IBV_QP_PORT = 1 << 5;
+constexpr int IBV_QP_AV = 1 << 7;
+constexpr int IBV_QP_PATH_MTU = 1 << 8;
+constexpr int IBV_QP_TIMEOUT = 1 << 9;
+constexpr int IBV_QP_RETRY_CNT = 1 << 10;
+constexpr int IBV_QP_RNR_RETRY = 1 << 11;
+constexpr int IBV_QP_RQ_PSN = 1 << 12;
+constexpr int IBV_QP_MAX_QP_RD_ATOMIC = 1 << 13;
+constexpr int IBV_QP_MIN_RNR_TIMER = 1 << 15;
+constexpr int IBV_QP_SQ_PSN = 1 << 16;
+constexpr int IBV_QP_MAX_DEST_RD_ATOMIC = 1 << 17;
+constexpr int IBV_QP_DEST_QPN = 1 << 20;
+
+constexpr int IBV_WR_RDMA_WRITE = 0;
+constexpr int IBV_WR_RDMA_WRITE_WITH_IMM = 1;
+constexpr int IBV_WR_RDMA_READ = 4;
+constexpr int IBV_WR_ATOMIC_FETCH_AND_ADD = 6;
+
+constexpr unsigned int IBV_SEND_SIGNALED = 1 << 1;
 
 constexpr unsigned int IBV_ACCESS_RELAXED_ORDERING = 1 << 20;
 
