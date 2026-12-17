@@ -380,6 +380,10 @@ def nearest_devices(
         rate = _parse_rate_gbps(_read(os.path.join(ports, "rate")))
         numa = _read(os.path.join(root, "device", "numa_node"))
         nics.append((dev.name, numa, rate))
-    local = [nic for nic in nics if nic[1] == node] or nics
+    local = (
+        [nic for nic in nics if nic[1] == node]
+        if node and not node.startswith("-")
+        else []
+    ) or nics
     fastest = max((nic[2] for nic in local), default=0.0)
     return sorted(name for name, _, rate in local if rate == fastest)
