@@ -57,6 +57,7 @@ For more information on the stable ABI, see the
 - `torch/csrc/stable/symint.h` - Stable symbolic integers
 - `torch/csrc/stable/inference_mode.h` - Thread-local inference mode guard
 - `torch/csrc/stable/accelerator.h` - Accelerator support
+- `torch/csrc/stable/c10d.h` - In-place all-reduce on named process groups
 - `torch/csrc/stable/cpu.h` - Typed CPU capability queries
 - `torch/csrc/stable/macros.h` - Stable API macros
 
