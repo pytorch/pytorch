@@ -493,7 +493,7 @@ for _op in (
     _op.register_effect(torch.library.EffectType.ORDERED)
 
 
-def _validate_quantized_scales(tokens, scales):
+def _validate_quantized_scales(tokens, scales, max_token_bytes=None):
     if scales.ndim != 2 or tokens.ndim != 2 or scales.shape[0] != tokens.shape[0]:
         raise ValueError("scales must be 2D with one row per token row")
     if scales.dtype not in (
@@ -505,12 +505,16 @@ def _validate_quantized_scales(tokens, scales):
         torch.float8_e5m2,
     ):
         raise ValueError("unsupported scale dtype")
-    if (
-        not scales.is_contiguous()
-        or scales.shape[1] == 0
-        or (scales.shape[1] * scales.element_size()) % 16
-    ):
+    scale_row_bytes = scales.shape[1] * scales.element_size()
+    if not scales.is_contiguous() or scale_row_bytes == 0 or scale_row_bytes % 16:
         raise ValueError("contiguous scale rows must be nonempty and 16-byte aligned")
+    if max_token_bytes is not None:
+        token_row_bytes = tokens.shape[1] * tokens.element_size()
+        if token_row_bytes + scale_row_bytes > max_token_bytes:
+            raise ValueError(
+                f"quantized dispatch rows are {token_row_bytes} + {scale_row_bytes} "
+                f"bytes, above max_token_bytes ({max_token_bytes})"
+            )
 
 
 @torch.library.custom_op(
@@ -934,19 +938,21 @@ class TokenSwitchNCCL(TokenSwitch):
     and graph replays must also be ordered with all other group work. Reading
     a receive count waits for its device result.
 
-    When tensors or routing state cross streams, establish producer/consumer
-    dependencies and keep their storage alive until all uses finish. Before
-    replacing or releasing storage, synchronize back to its allocation stream
-    or use :meth:`~torch.Tensor.record_stream` to protect its lifetime.
+    When tensors cross streams, establish explicit producer/consumer stream
+    dependencies and keep their storage alive until all uses finish; before
+    replacing or releasing storage, synchronize back to its allocation stream.
 
     Keep this switch and its routing handles alive until every CUDA Graph
     that uses them has been destroyed. When they are dropped, NCCL EP
-    resources are reclaimed on later creation calls or process group shutdown.
-    If the process group is aborted, its remaining NCCL EP resources and
-    the tensor storage they reference remain allocated until process exit.
-    Run group and routing creation, explicit close, and process group shutdown
-    outside CUDA Graph capture. Serialize process group shutdown or abort with
-    group and routing creation and with explicit close.
+    resources are reclaimed on later creation calls or
+    :func:`~torch.distributed.destroy_process_group`. If the process group is
+    aborted (for example via ``_abort_process_group()`` or backend abort), its
+    remaining NCCL EP resources and the tensor storage they reference remain
+    allocated until process exit. Run group and routing creation, explicit
+    close, and :func:`~torch.distributed.destroy_process_group` outside CUDA
+    Graph capture. Serialize :func:`~torch.distributed.destroy_process_group`
+    and ``_abort_process_group()`` with group and routing creation and with
+    explicit close.
     """
 
     def __init__(
@@ -977,6 +983,7 @@ class TokenSwitchNCCL(TokenSwitch):
         }
 
         self._max_recv_tokens_per_rank = max_recv_tokens_per_rank
+        self._max_token_bytes = max_token_bytes
         self._group = ep._NcclEpGroup.create(
             process_group,
             num_experts,
@@ -1216,6 +1223,7 @@ class TokenSwitchNCCL(TokenSwitch):
                 f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
                 f"got {max_recv_tokens}"
             )
+        _validate_quantized_scales(tokens, scales, self._max_token_bytes)
         return _dispatch_quantized_sync_op(
             routing._opaque_handle,
             tokens,
@@ -1255,6 +1263,7 @@ class TokenSwitchNCCL(TokenSwitch):
                 f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
                 f"got {max_recv_tokens}"
             )
+        _validate_quantized_scales(grad_tokens, scales, self._max_token_bytes)
         return _dispatch_backward_quantized_sync_op(
             routing._opaque_handle, grad_tokens, scales, max_recv_tokens
         )

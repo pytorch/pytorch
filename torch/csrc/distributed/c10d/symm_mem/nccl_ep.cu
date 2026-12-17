@@ -94,6 +94,30 @@ static auto& retired_pg_states() {
     return *retired;
 }
 
+static std::mutex abandoned_handles_mutex;
+
+static auto& abandoned_handles() {
+    // Keep un-destroyed handle tensors pinned until process exit when the
+    // native comm was retired before handles could be destroyed, even if the
+    // PG itself was not marked Aborted (e.g. reconfigure or direct shutdown).
+    static auto* abandoned =
+        new std::vector<std::shared_ptr<NcclEpHandleState>>;
+    return *abandoned;
+}
+
+static void pin_abandoned_handles(
+    std::vector<std::shared_ptr<NcclEpHandleState>> handles) {
+    if (handles.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(abandoned_handles_mutex);
+    auto& pinned = abandoned_handles();
+    pinned.reserve(pinned.size() + handles.size());
+    for (auto& handle : handles) {
+        pinned.push_back(std::move(handle));
+    }
+}
+
 static void prune_expired_pg_states_locked(
     std::unordered_map<
         const ::c10d::ProcessGroup*,
@@ -300,16 +324,17 @@ static void close_group(NcclEpCommState& state, bool drain_peers = false) {
                            .try_borrow_comm(state.group_name, state.native_comm);
     if (!comm_borrow) {
         // The underlying communicator was already retired/aborted. Skip native
-        // destroy calls to avoid use-after-free while keeping handle tensors
-        // alive until process exit.
+        // destroy calls to avoid use-after-free while pinning handle tensors
+        // until process exit.
         state.native_group = nullptr;
+        pin_abandoned_handles(std::exchange(state.handles, {}));
         return;
     }
-    auto native_group = std::exchange(state.native_group, nullptr);
-    const auto handles = std::exchange(state.handles, {});
-    for (const auto& handle : handles) {
-        destroy_handle(*handle);
+    while (!state.handles.empty()) {
+        destroy_handle(*state.handles.back());
+        state.handles.pop_back();
     }
+    auto native_group = std::exchange(state.native_group, nullptr);
     NCCL_EP_CHECK(ncclEpGroupDestroy(native_group));
 }
 
@@ -615,16 +640,14 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     operation.check_device(topk_idx);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto& state = *group->comm_state;
-    std::vector<std::shared_ptr<NcclEpHandleState>> retired_handles;
-    std::erase_if(state.handles, [&retired_handles](const auto& entry) {
-        if (!entry->retired.load()) {
-            return false;
+    for (size_t i = 0; i < state.handles.size();) {
+        if (!state.handles[i]->retired.load()) {
+            ++i;
+            continue;
         }
-        retired_handles.push_back(entry);
-        return true;
-    });
-    for (const auto& retired : retired_handles) {
-        destroy_handle(*retired);
+        destroy_handle(*state.handles[i]);
+        state.handles[i] = std::move(state.handles.back());
+        state.handles.pop_back();
     }
     state.handles.reserve(state.handles.size() + 1);
 
@@ -742,11 +765,15 @@ void nccl_ep_update_handle(
 
 int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle) {
-    NcclEpOperation operation(handle->group);
-    TORCH_CHECK(
-        handle->state->recv_total_counter.defined(),
-        "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
-    return handle->state->recv_total_counter.item<int32_t>();
+    at::Tensor recv_total_counter;
+    {
+        NcclEpOperation operation(handle->group);
+        TORCH_CHECK(
+            handle->state->recv_total_counter.defined(),
+            "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
+        recv_total_counter = handle->state->recv_total_counter;
+    }
+    return recv_total_counter.item<int32_t>();
 }
 
 // libnccl_ep checks these shapes only with assert(), which Release builds
@@ -770,12 +797,25 @@ static int64_t check_rows(
             hidden_size);
     }
     // MXFP8 stores one payload byte per element and one scale byte per block of 32.
-    const int64_t row_bytes =
-        mxfp8 ? hidden_size + hidden_size / 32 : hidden_size * tokens.element_size();
+    const int64_t max_bytes = handle.group->max_token_bytes;
+    int64_t row_bytes = 0;
+    if (mxfp8) {
+        const int64_t scale_bytes = hidden_size / 32;
+        TORCH_CHECK_VALUE(
+            hidden_size <= std::numeric_limits<int64_t>::max() - scale_bytes,
+            name, " rows exceed max_token_bytes (", max_bytes, ")");
+        row_bytes = hidden_size + scale_bytes;
+    } else {
+        const int64_t elem_size = static_cast<int64_t>(tokens.element_size());
+        TORCH_CHECK_VALUE(
+            hidden_size <= std::numeric_limits<int64_t>::max() / elem_size,
+            name, " rows exceed max_token_bytes (", max_bytes, ")");
+        row_bytes = hidden_size * elem_size;
+    }
     TORCH_CHECK_VALUE(
-        row_bytes <= handle.group->max_token_bytes,
+        row_bytes <= max_bytes,
         name, " rows are ", row_bytes, " bytes, above max_token_bytes (",
-        handle.group->max_token_bytes, ")");
+        max_bytes, ")");
     return row_bytes;
 }
 
@@ -789,7 +829,7 @@ static void check_weights(
         " with top_k=", top_k, ", got ", weights.scalar_type(), " ", weights.sizes());
 }
 
-static void check_dispatch_shapes(
+static int64_t check_dispatch_shapes(
     const NcclEpHandle& handle,
     const at::Tensor& tokens,
     const std::optional<at::Tensor>& topk_weights,
@@ -836,6 +876,7 @@ static void check_dispatch_shapes(
             "out_topk_idx must be [>= ", capacity, ", ", topk.size(1), "], got ",
             out_topk_idx->sizes());
     }
+    return row_bytes;
 }
 
 static void check_combine_shapes(
@@ -884,7 +925,7 @@ static void nccl_ep_dispatch_impl(
         scales.has_value() == (quant_recipe == NCCL_EP_DISP_QUANT_FWD) &&
         out_scales.has_value() == scales.has_value());
     NcclEpOperation operation(handle->group);
-    check_dispatch_shapes(
+    const int64_t token_row_bytes = check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
     if (scales) {
         TORCH_CHECK_VALUE(
@@ -896,6 +937,22 @@ static void nccl_ep_dispatch_impl(
             "scales must be [num_tokens, n] and out_scales [>= out_tokens rows, n] "
             "with the same element size, got ", scales->sizes(), " and ",
             out_scales->sizes());
+        const int64_t scale_elem_size = static_cast<int64_t>(scales->element_size());
+        const int64_t max_bytes = handle->group->max_token_bytes;
+        TORCH_CHECK_VALUE(
+            scales->size(1) <= std::numeric_limits<int64_t>::max() / scale_elem_size,
+            "scale rows exceed max_token_bytes (", max_bytes, ")");
+        const int64_t scale_row_bytes = scales->size(1) * scale_elem_size;
+        TORCH_CHECK_VALUE(
+            scale_row_bytes > 0 && scale_row_bytes % 16 == 0,
+            "NCCL EP dispatch scale rows must be a positive multiple of 16 bytes, got ",
+            scale_row_bytes);
+        TORCH_CHECK_VALUE(
+            token_row_bytes <= max_bytes &&
+                scale_row_bytes <= max_bytes - token_row_bytes,
+            "quantized dispatch rows are ",
+            token_row_bytes, " + ", scale_row_bytes,
+            " bytes, above max_token_bytes (", max_bytes, ")");
         for (const at::Tensor* value : {&*scales, &*out_scales}) {
             TORCH_CHECK_VALUE(
                 reinterpret_cast<uintptr_t>(value->data_ptr()) % 16 == 0,

@@ -416,7 +416,7 @@ class TORCH_API NCCLDevCommManager {
   // Drop the entry only if the currently registered comm is still `comm`.
   // Delayed cleanup for an old process group is therefore a no-op after a
   // same-name successor has registered. Marks `comm` as retiring and waits up
-  // to TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MS (default 5000ms) for active
+  // to TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC (default 5000ms) for active
   // borrows to release. Returns true if drained, false if timed out.
   bool unregister_comm(const std::string& group_name, ncclComm_t comm) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -576,18 +576,21 @@ class TORCH_API NCCLDevCommManager {
 
   static std::chrono::milliseconds comm_borrow_drain_timeout() {
     constexpr int64_t kDefaultTimeoutMs = 5000;
-    auto env = c10::utils::get_env("TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MS");
+    constexpr int64_t kMaxTimeoutMs = 24LL * 60 * 60 * 1000;
+    auto env =
+        c10::utils::get_env("TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC");
     if (env.has_value() && !env->empty()) {
       try {
-        int64_t parsed = std::stoll(*env);
-        if (parsed >= 0) {
+        size_t pos = 0;
+        int64_t parsed = std::stoll(*env, &pos);
+        if (pos == env->size() && parsed >= 0 && parsed <= kMaxTimeoutMs) {
           return std::chrono::milliseconds(parsed);
         }
       } catch (...) {
-        LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MS='"
-                     << *env << "', falling back to " << kDefaultTimeoutMs
-                     << "ms";
       }
+      LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
+                   << *env << "' (expected 0.." << kMaxTimeoutMs
+                   << "), falling back to " << kDefaultTimeoutMs << "ms";
     }
     return std::chrono::milliseconds(kDefaultTimeoutMs);
   }
