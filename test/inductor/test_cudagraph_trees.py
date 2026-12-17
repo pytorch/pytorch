@@ -8701,6 +8701,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         def test_cudagraphs_aot_eager_compat_equal(self, device):
+            if self.device_type == "xpu":
+                self.skipTest("XPUGraph needs an updated RNG implementation")
             self._test_cudagraphs_aot_eager_compat_equal(
                 torch.device(f"{torch.device(device).type}:0")
             )
