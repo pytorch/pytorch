@@ -435,7 +435,11 @@ static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> dev
     return convert(self);
   }
   static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("aten::_to_dtype_rounded", "out");
-  const auto has_kernel = [](Device d) {
+  const auto has_kernel = [&](Device d) {
+    // XPU devices need not support float64 storage or computation.
+    if (d.is_xpu() && self.is_cpu() && self.scalar_type() == at::kDouble) {
+      return false;
+    }
     return op.hasKernelForDispatchKey(c10::computeDispatchKey(std::nullopt, std::nullopt, d));
   };
   const auto target = *device;
