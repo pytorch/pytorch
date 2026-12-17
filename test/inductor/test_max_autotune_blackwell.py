@@ -1358,6 +1358,14 @@ class TestBlackwellTMALoadFusion(TestCase):
                         "triton.enable_persistent_tma_matmul": True,
                         "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
                         "benchmark_template_fusion": True,
+                        # TODO(T305160831): remove this pin once TorchTLX falls
+                        # back to classic codegen for callers without
+                        # row-partials support. Without it, TLX's
+                        # reduction-epilogue plan vetoes fusion of these pinned
+                        # native-template choices (RowPartialsUnsupported, a
+                        # CantSplit) and this test fails in fbcode while passing
+                        # in OSS, where upstream Triton ships no TorchTLX.
+                        "triton.tlx_mode": None,
                         **patches,
                     }
                 ),
