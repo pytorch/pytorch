@@ -102,6 +102,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     random_matrix_with_scaled_reduction_dim,
     recover_orig_fp32_precision,
+    requires_xpu,
     skipIfRocm,
     skipIfTorchInductor,
     TEST_WITH_ROCM,
@@ -588,7 +589,7 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(companion_configs < triton_mm_configs[False])
 
     @fresh_cache()
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU grouped_mm template")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("b_k_major", (False, True))
     @parametrize("relu", (False, True))
@@ -634,15 +635,22 @@ class TestMaxAutotune(TestCase):
         self.assertEqual(out, grouped_mm(a, b, offs), atol=2e-1, rtol=2e-2)
 
     @fresh_cache()
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU grouped_mm template")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    def test_max_autotune_xpu_grouped_mm_misaligned_output(self):
+    @parametrize("single_row", (False, True))
+    def test_max_autotune_xpu_grouped_mm_no_descriptor_store(self, single_row: bool):
         from torch.xpu._utils import XPUArch
 
-        # The output row pitch of 14 bytes rules out the descriptor store.
-        offs = torch.tensor([100, 100, 357], dtype=torch.int32, device=GPU_TYPE)
-        a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
-        b = torch.randn(3, 64, 8, dtype=torch.bfloat16, device=GPU_TYPE)[..., :7]
+        if single_row:
+            # A single output row drops out of the store index.
+            offs = torch.tensor([1, 1], dtype=torch.int32, device=GPU_TYPE)
+            a = torch.randn(1, 64, dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn(2, 64, 256, dtype=torch.bfloat16, device=GPU_TYPE)
+        else:
+            # The output row pitch of 14 bytes rules out the descriptor store.
+            offs = torch.tensor([100, 100, 357], dtype=torch.int32, device=GPU_TYPE)
+            a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn(3, 64, 8, dtype=torch.bfloat16, device=GPU_TYPE)[..., :7]
         descriptions: list[str] = []
 
         def record_choices(choices):

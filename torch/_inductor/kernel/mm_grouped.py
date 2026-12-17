@@ -14,7 +14,14 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..ir import (
+    ChoiceCaller,
+    FixedLayout,
+    FlexibleLayout,
+    is_unaligned,
+    Layout,
+    TensorBox,
+)
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
@@ -28,6 +35,7 @@ from ..utils import (
     _descriptor_shape_fits_in_int32,
     _descriptor_shapes_fit_in_int32,
     _tma_descriptor_max_offset_fits_in_int32,
+    _use_xpu_descriptor_template_for_layout,
     flydsl_device_properties,
     flydsl_xcc_count,
     get_gpu_shared_memory,
@@ -40,7 +48,7 @@ from ..utils import (
     use_flydsl_gemm_template,
     use_nv_universal_gemm_template,
     use_triton_template,
-    xpu_mm_templates_enabled,
+    xpu_descriptor_store_compatible,
 )
 from .mm_common import (
     _fits_int32_buffer_span,
@@ -100,7 +108,7 @@ def _xpu_configs(tiles) -> list[Config]:
 # Configs of the XPU template, tuned on Xe2 (BMG). The A/B tensor descriptors lower
 # to 2D block loads, so num_stages is the 2D block prefetch distance rather than a
 # shared memory pipeline depth. USE_DESC_STORE stores a ragged-M output tile through
-# a per-group descriptor, see _use_xpu_descriptor_store.
+# a per-group descriptor, see _use_xpu_grouped_mm_descriptor_store.
 _XPU_CONFIGS = _xpu_configs(
     (
         (256, 256, 32, 2, 32),
@@ -325,24 +333,23 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def _use_xpu_descriptor_store(layout: Layout, a_is_2d: bool, b_is_2d: bool) -> bool:
+def _use_xpu_grouped_mm_descriptor_store(
+    layout: Layout, a_is_2d: bool, b_is_2d: bool
+) -> bool:
     """Whether a ragged-M grouped GEMM can store its output tiles through a
     descriptor ending at each group's last row: XPU masked pointer stores bound
     by a runtime group size cannot lower to 2D block stores, but a descriptor
-    store can, letting the hardware drop rows past the group. That needs a unit
-    last stride, a 16-byte aligned row pitch, a zero offset since the descriptor
-    starts at the output pointer, and int32 sizes and offsets."""
-    if not (a_is_2d and not b_is_2d):
-        return False
-    sizevars = V.graph.sizevars
-    itemsize = layout.dtype.itemsize
+    store can, letting the hardware drop rows past the group. Beyond
+    xpu_descriptor_store_compatible, that needs more than one output row, since a
+    single row drops out of the store index and leaves a 1D descriptor for the 2D
+    tile, and an int32 max offset."""
     return (
-        sizevars.statically_known_equals(layout.stride[-1], 1)
-        and sizevars.statically_known_multiple_of(layout.stride[-2] * itemsize, 16)
-        and sizevars.statically_known_equals(layout.offset, 0)
+        a_is_2d
+        and not b_is_2d
+        and xpu_descriptor_store_compatible(layout)
+        and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
         and _descriptor_shapes_fit_in_int32(
-            [[*layout.size, _descriptor_max_offset(layout.size, layout.stride)]],
-            add_guards=True,
+            [[_descriptor_max_offset(layout.size, layout.stride)]], add_guards=True
         )
     )
 
@@ -392,7 +399,7 @@ def _append_xpu_grouped_mm_choices(
         "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
         "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
     }
-    use_desc_store = _use_xpu_descriptor_store(layout, a_is_2d, b_is_2d)
+    use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
     for config in _xpu_grouped_mm_configs(g, m, n, a_is_2d, b_is_2d):
         if config.kwargs["USE_DESC_STORE"] and not use_desc_store:
             continue
@@ -409,9 +416,12 @@ def _append_xpu_grouped_mm_choices(
         )
 
 
-def has_grouped_mm_triton_support(device: torch.device | None = None) -> bool:
+def has_grouped_mm_triton_support(
+    device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
+) -> bool:
     if device is not None and device.type == "xpu":
-        return xpu_mm_templates_enabled(device)
+        # The XPU gate takes a layout but reads only its device and dtype.
+        return _use_xpu_descriptor_template_for_layout(FixedLayout(device, dtype, [1]))
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -552,10 +562,8 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     device = mat_a.get_device_or_error()
-    if device.type == "xpu":
-        if not xpu_mm_templates_enabled(device, mat_a.get_dtype()):
-            return False
-    elif not has_grouped_mm_triton_support(device):
+    # Grouped mm outputs mat_a's dtype.
+    if not has_grouped_mm_triton_support(device, mat_a.get_dtype()):
         return False
     if not has_triton():
         return False
