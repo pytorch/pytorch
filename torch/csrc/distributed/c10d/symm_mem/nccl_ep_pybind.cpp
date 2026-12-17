@@ -117,4 +117,37 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("out_tokens"),
       py::arg("out_topk_weights"),
       ReleaseGil());
+
+  py::class_<
+      NcclEpCommBorrowForTesting,
+      std::shared_ptr<NcclEpCommBorrowForTesting>>(
+      m, "_NcclEpCommBorrowForTesting")
+      .def("release", &NcclEpCommBorrowForTesting::release, ReleaseGil());
+
+  m.def(
+      "_borrow_comm_for_testing",
+      &nccl_ep_borrow_comm_for_testing,
+      py::arg("pg"),
+      ReleaseGil());
+
+  m.def(
+      "_set_pre_destroy_hook_for_testing",
+      [](std::optional<py::function> fn) {
+        if (!fn.has_value()) {
+          nccl_ep_set_pre_destroy_hook_for_testing(nullptr);
+          return;
+        }
+        auto py_fn = std::shared_ptr<py::function>(
+            new py::function(std::move(*fn)), [](py::function* p) {
+              if (Py_IsInitialized()) {
+                py::gil_scoped_acquire gil;
+                delete p;
+              }
+            });
+        nccl_ep_set_pre_destroy_hook_for_testing([py_fn = std::move(py_fn)]() {
+          py::gil_scoped_acquire gil;
+          (*py_fn)();
+        });
+      },
+      py::arg("hook") = py::none());
 }

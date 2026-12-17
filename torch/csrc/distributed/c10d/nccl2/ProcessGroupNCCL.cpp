@@ -231,10 +231,15 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
     if (nccl_comm_) {
       // Drop our symmetric-memory registration while nccl_comm_ is still valid
       // (it is nulled below, before detachMemoryHook runs).
-      retireComm();
-      // Best effort to abort the communicator - ignore errors since we're
-      // in the destructor
-      if (nccl_api_) {
+      const bool drained = retireComm();
+      if (!drained) {
+        TC_LOG(ERROR, this)
+            << "Skipping ncclCommAbort during destruction because a "
+               "communicator borrow did not drain before timeout; abandoning "
+               "communicator to avoid use-after-free";
+      } else if (nccl_api_) {
+        // Best effort to abort the communicator - ignore errors since we're
+        // in the destructor
         try {
           waitForNcclCompletion(
               *nccl_api_,
@@ -543,6 +548,7 @@ void ProcessGroupNCCL::abort() {
     // teardown, so work in flight reports it instead of completing.
     stopWatchdog();
     comm_state_ = CommState::ERROR;
+    runAbortHooks();
     abortNcclComm();
   }
 }
@@ -667,28 +673,42 @@ void ProcessGroupNCCL::finalize() {
   // is skipped. We must not call commDestroy after commAbort per NCCL docs.
   if (nccl_comm_) {
     detachMemoryHook();
-    retireComm();
-    // Deregister comm from the CachingAllocator
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commDestroy(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Destroy failed");
+    const bool drained = retireComm();
+    if (!drained) {
+      TC_LOG(ERROR, this)
+          << "Skipping ncclCommDestroy because a communicator borrow did not "
+             "drain before timeout; abandoning communicator to avoid "
+             "use-after-free";
+    } else {
+      // Deregister comm from the CachingAllocator
+      waitForNcclCompletion(
+          *nccl_api_,
+          nccl_comm_,
+          nccl_api_->commDestroy(nccl_comm_),
+          options_c10d_->timeout,
+          "NCCL Destroy failed");
+    }
     nccl_comm_ = nullptr;
   }
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
   detachMemoryHook();
-  retireComm();
+  const bool drained = retireComm();
   if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
+    if (!drained) {
+      TC_LOG(ERROR, this)
+          << "Skipping ncclCommAbort because a communicator borrow did not "
+             "drain before timeout; abandoning communicator to avoid "
+             "use-after-free";
+    } else {
+      waitForNcclCompletion(
+          *nccl_api_,
+          nccl_comm_,
+          nccl_api_->commAbort(nccl_comm_),
+          options_c10d_->timeout,
+          "NCCL Abort failed");
+    }
     nccl_comm_ = nullptr;
   }
 }
@@ -785,20 +805,28 @@ void ProcessGroupNCCL::revokeNcclComm() {
   TC_LOG(INFO, this) << "Calling abort hooks before commRevoke.";
   runAbortHooks();
   detachMemoryHook();
-  retireComm();
+  const bool drained = retireComm();
   if (nccl_comm_) {
-    try {
-      waitForNcclCompletion(
-          *nccl_api_,
-          nccl_comm_,
-          nccl_api_->commRevoke(nccl_comm_),
-          options_c10d_->timeout,
-          "NCCL Revoke failed");
-    } catch (const std::exception& e) {
-      TC_LOG(ERROR, this) << "commRevoke failed or did not complete within "
-                          << options_c10d_->timeout.count() << "ms on rank "
-                          << rank_ << "; continuing teardown (best-effort): "
-                          << e.what();
+    if (!drained) {
+      TC_LOG(ERROR, this)
+          << "Skipping ncclCommRevoke because a communicator borrow did not "
+             "drain before timeout; abandoning communicator to avoid "
+             "use-after-free";
+      nccl_comm_ = nullptr;
+    } else {
+      try {
+        waitForNcclCompletion(
+            *nccl_api_,
+            nccl_comm_,
+            nccl_api_->commRevoke(nccl_comm_),
+            options_c10d_->timeout,
+            "NCCL Revoke failed");
+      } catch (const std::exception& e) {
+        TC_LOG(ERROR, this)
+            << "commRevoke failed or did not complete within "
+            << options_c10d_->timeout.count() << "ms on rank " << rank_
+            << "; continuing teardown (best-effort): " << e.what();
+      }
     }
   }
 }
@@ -812,9 +840,13 @@ void ProcessGroupNCCL::publishComm() {
       getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
 }
 
-void ProcessGroupNCCL::retireComm() {
-  ::c10d::retireNCCLComm(
-      getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
+bool ProcessGroupNCCL::retireComm() {
+  return retireComm(nccl_comm_);
+}
+
+bool ProcessGroupNCCL::retireComm(ncclComm_t comm) {
+  return ::c10d::retireNCCLComm(
+      getGroupUid(), reinterpret_cast<void*>(comm), device_);
 }
 
 // Point-to-Point Operations
