@@ -38,7 +38,6 @@ class Vectorized<double> {
   vls_float64_t values;
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = double;
   using size_type = int;
   static constexpr size_type size() {

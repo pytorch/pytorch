@@ -654,91 +654,15 @@ inline void map4(
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
-template <detail::HeaderOnlyVectorScalar T, typename Op>
-inline auto reduce_all(const Op& reduce_fun, const T* data, int64_t size) {
-  return at::vec::reduce_all<T>(reduce_fun, data, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename Op1, typename Op2>
-inline auto reduce2_all(
-    const Op1& reduce1_fun,
-    const Op2& reduce2_fun,
-    const T* data,
-    int64_t size) {
-  return at::vec::reduce2_all<T>(reduce1_fun, reduce2_fun, data, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
-inline auto map_reduce_all(
-    const MapOp& map_fun,
-    const ReduceOp& reduce_fun,
-    const T* data,
-    int64_t size) {
-  return at::vec::map_reduce_all<T>(map_fun, reduce_fun, data, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
-inline auto map2_reduce_all(
-    const MapOp& map_fun,
-    const ReduceOp& reduce_fun,
-    const T* data,
-    const T* data2,
-    int64_t size) {
-  return at::vec::map2_reduce_all<T>(map_fun, reduce_fun, data, data2, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename MapOp, typename ReduceOp>
-inline auto map3_reduce_all(
-    const MapOp& map_fun,
-    const ReduceOp& reduce_fun,
-    const T* data,
-    const T* data2,
-    const T* data3,
-    int64_t size) {
-  return at::vec::map3_reduce_all<T>(
-      map_fun, reduce_fun, data, data2, data3, size);
-}
-
-template <
-    detail::HeaderOnlyVectorScalar T,
-    typename Op,
-    detail::HeaderOnlyVectorScalar Src>
-inline void map(const Op& vec_fun, T* output, const Src* input, int64_t size) {
-  at::vec::map<T>(vec_fun, output, input, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename Op>
-inline void map2(
-    const Op& vec_fun,
-    T* output,
-    const T* input,
-    const T* input2,
-    int64_t size) {
-  at::vec::map2<T>(vec_fun, output, input, input2, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename Op>
-inline void map3(
-    const Op& vec_fun,
-    T* output,
-    const T* input,
-    const T* input2,
-    const T* input3,
-    int64_t size) {
-  at::vec::map3<T>(vec_fun, output, input, input2, input3, size);
-}
-
-template <detail::HeaderOnlyVectorScalar T, typename Op>
-inline void map4(
-    const Op& vec_fun,
-    T* output,
-    const T* input,
-    const T* input2,
-    const T* input3,
-    const T* input4,
-    int64_t size) {
-  at::vec::map4<T>(vec_fun, output, input, input2, input3, input4, size);
-}
+using at::vec::map;
+using at::vec::map2;
+using at::vec::map2_reduce_all;
+using at::vec::map3;
+using at::vec::map3_reduce_all;
+using at::vec::map4;
+using at::vec::map_reduce_all;
+using at::vec::reduce2_all;
+using at::vec::reduce_all;
 
 } // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)

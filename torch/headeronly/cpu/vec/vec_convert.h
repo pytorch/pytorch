@@ -165,21 +165,7 @@ inline Vectorized<scalar_t> convert_from_float(
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
-template <
-    detail::HeaderOnlyVectorScalar To,
-    detail::HeaderOnlyVectorScalar From>
-inline Vectorized<To> convert(const Vectorized<From>& src) {
-  return at::vec::convert<To>(src);
-}
-
-template <
-    detail::HeaderOnlyVectorScalar To,
-    int DstN,
-    detail::HeaderOnlyVectorScalar From,
-    int SrcN>
-inline auto convert(const VectorizedN<From, SrcN>& src) {
-  return at::vec::convert<To, DstN, From, SrcN>(src);
-}
+using at::vec::convert;
 
 } // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)

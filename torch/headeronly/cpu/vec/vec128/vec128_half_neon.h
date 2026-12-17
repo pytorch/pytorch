@@ -134,7 +134,6 @@ class Vectorized<torch::headeronly::Half>
   }
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
   Vectorized() = default;

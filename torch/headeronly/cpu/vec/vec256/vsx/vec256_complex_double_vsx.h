@@ -29,7 +29,6 @@ class Vectorized<ComplexDbl> {
   } __attribute__((__may_alias__));
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = ComplexDbl;
   using vec_internal_type = vfloat64;
   using vec_internal_mask_type = vbool64;

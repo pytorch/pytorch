@@ -28,7 +28,6 @@ class Vectorized<double> {
   static constexpr __m512i zero_vector{0, 0, 0, 0, 0, 0, 0, 0};
 
  public:
-  using headeronly_vector_tag = std::true_type;
   // values needs to be public for compilation with clang
   // as vec512.h uses it
   __m512d values;

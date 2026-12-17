@@ -28,7 +28,6 @@ class Vectorized<float> {
   static constexpr __m512i zero_vec{0, 0, 0, 0, 0, 0, 0, 0};
 
  public:
-  using headeronly_vector_tag = std::true_type;
   __m512 values;
   using value_type = float;
   using size_type = int;

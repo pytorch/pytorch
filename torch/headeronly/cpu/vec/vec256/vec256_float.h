@@ -27,7 +27,6 @@ class Vectorized<float> {
   __m256 values;
 
  public:
-  using headeronly_vector_tag = std::true_type;
   using value_type = float;
   using size_type = int;
   static constexpr size_type size() {
