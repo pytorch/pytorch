@@ -2401,7 +2401,7 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
         torch._check_not_implemented(
             has_kernel(device),
             lambda: "Tensor.to(..., round=...) converts on a device with a kernel "
-            f"for it (e.g. CPU or CUDA), but got a conversion from {a.device} to "
+            f"for it (e.g. CPU, CUDA or MPS), but got a conversion from {a.device} to "
             f"{device}",
         )
         return convert(to(a, **kwargs))

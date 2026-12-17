@@ -2185,6 +2185,7 @@ def get_selected_tests(options) -> list[str]:
             "test_mps",
             "test_modules",
             "test_linalg",
+            "test_rounded_conversion",
             "test_scaled_matmul_cuda",
             "test_stream",
             "quantization/core/experimental/test_floatx",

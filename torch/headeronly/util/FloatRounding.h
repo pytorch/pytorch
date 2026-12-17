@@ -176,6 +176,9 @@ struct FloatFormat {
   uint32_t nan;
   uint32_t overflow;
 };
+static_assert(
+    sizeof(FloatFormat) == 28,
+    "FloatFormat layout crosses the host/Metal boundary");
 
 #ifndef __METAL__
 // T's format: T is described by its std::numeric_limits and Saturates. T's
