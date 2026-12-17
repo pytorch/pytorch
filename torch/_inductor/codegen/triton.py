@@ -1077,7 +1077,8 @@ class TritonPrinter(PythonPrinter):  # noqa: docstring_linter
             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         # pyrefly: ignore [missing-attribute]
         value = self._print(expr.args[0])
-        return f"triton_helpers.rounding_to_int({value}, {V.kernel.index_dtype}, '{rounding}')"
+        index_dtype = V.kernel.index_dtype_or_placeholder
+        return f"triton_helpers.rounding_to_int({value}, {index_dtype}, '{rounding}')"
 
     def _print_TruncToInt(self, expr: sympy.Expr) -> str:
         return self._print_rounding_to_int(expr, "trunc")
@@ -1307,7 +1308,7 @@ class TritonPrinter(PythonPrinter):  # noqa: docstring_linter
             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         return (
             # pyrefly: ignore [missing-attribute]
-            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype})"
+            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype_or_placeholder})"
         )
 
     def _print_RoundDecimal(self, expr: sympy.Expr) -> str:
@@ -2745,7 +2746,7 @@ class TritonKernelOverrides(TritonOverrides):
             written = f".to({triton_type(cast_dtype)})"
             if not cast.endswith(written):
                 raise AssertionError(f"unexpected index_expr cast {cast}")
-            cast = cast[: -len(written)] + f".to({V.kernel.index_dtype})"
+            cast = cast[: -len(written)] + f".to({V.kernel.index_dtype_or_placeholder})"
         if dtype in (torch.int32, torch.int64) and (
             derived or cast_dtype == torch.int32
         ):
@@ -9360,7 +9361,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def iteration_ranges_scalar_code(
         self, entry: IterationRangesRoot, value: str
     ) -> str:
-        index_dtype = self.index_dtype
+        index_dtype = self.index_dtype_or_placeholder
         ndim = self.triton_tensor_ndim()
         size = [1] * ndim
         return f"tl.full({size}, {value}, {index_dtype})"
@@ -9372,9 +9373,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             for prefix in z_prefixes[:-1]:
                 blocks = f"tl.cdiv({prefix}numel, {prefix.upper()}BLOCK)"
                 if prefix == entry.prefix:
-                    return f"({pid} % {blocks}).to({self.index_dtype})"
+                    return f"({pid} % {blocks}).to({self.index_dtype_or_placeholder})"
                 pid = f"({pid} // {blocks})"
-            return f"{pid}.to({self.index_dtype})"
+            return f"{pid}.to({self.index_dtype_or_placeholder})"
         if entry.grid_dim is None:
             raise AssertionError("entry.grid_dim must not be None")
         key = f"tl.program_id({entry.grid_dim})"
