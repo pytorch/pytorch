@@ -257,7 +257,7 @@ class TestValidate(unittest.TestCase):
             json.dumps(
                 {
                     **VERDICT,
-                    "summary": "Ask @albanD, see [here](https://evil.example) <img src=x>",
+                    "summary": "Ask @albanD, see [here](http://localhost/phish) <img src=x>",
                     "questions_for_author": ["Ping @huydhn?"] * 5,
                 }
             )
@@ -265,14 +265,14 @@ class TestValidate(unittest.TestCase):
         text = verdict["summary"] + " ".join(verdict["questions_for_author"])
         self.assertNotIn("@albanD", text)
         self.assertNotIn("@huydhn", text)
-        self.assertNotIn("](https://", text)
+        self.assertNotIn("](http://", text)
         self.assertNotIn("<img", text)
         self.assertEqual(len(verdict["questions_for_author"]), 3)
 
 
 class TestRender(unittest.TestCase):
     def test_block_carries_markers_checks_and_disclaimer(self) -> None:
-        block = render(validate(json.dumps(VERDICT)), FACTS, "https://run")
+        block = render(validate(json.dumps(VERDICT)), FACTS, "RUN_URL")
         self.assertTrue(block.startswith(START))
         self.assertTrue(block.endswith(END))
         self.assertIn(
