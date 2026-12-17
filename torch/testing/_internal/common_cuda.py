@@ -17,11 +17,11 @@ from torch.testing._internal.common_utils import (
     TEST_NUMBA,
     TEST_WITH_ROCM,
     TEST_XPU,
-    tf32_enabled as tf32_enabled,
-    tf32_off as tf32_off,
-    tf32_on as tf32_on,
-    tf32_on_and_off as tf32_on_and_off,
-    with_tf32_off as with_tf32_off,
+    tf32_enabled,  # noqa: F401
+    tf32_off,  # noqa: F401
+    tf32_on,  # noqa: F401
+    tf32_on_and_off,  # noqa: F401
+    with_tf32_off,  # noqa: F401
 )
 from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.utils._import_utils import _check_module_exists

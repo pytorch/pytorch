@@ -7277,10 +7277,10 @@ def tf32_enabled():
 #        a = ...; b = ...;
 #        c = torch.matmul(a, b)
 #        self.assertEqual(c, expected)
-# In the above example, when testing torch.float32 and torch.complex64 on CUDA
-# on a CUDA >= 11 build on an >=Ampere architecture, the matmul will be running at
-# TF32 mode and TF32 mode off, and on TF32 mode, the assertEqual will use reduced
-# precision to check values.
+# In the above example, when testing torch.float32 and torch.complex64 on a
+# TF32-capable CUDA (>=Ampere, CUDA >= 11) or XPU device, the matmul will be
+# running in TF32 mode and TF32 mode off, and in TF32 mode, assertEqual will
+# use reduced precision to check values.
 #
 # This decorator can be used for function with or without device/dtype, such as
 # @tf32_on_and_off(0.005)

@@ -792,7 +792,10 @@ class TestTransformersAccelerator(NNTestCase):
     # scales ~sqrt(256/12) ≈ 4.6x and compounds through 2 encoder layers;
     # use a looser tolerance on ROCm to cover that worst case while keeping
     # CUDA strict. See https://github.com/jeffdaily/tf32_analysis.
-    @tf32_on_and_off(0.02 if TEST_WITH_ROCM else 0.002)
+    # On XPU, the fastpath ATen bmm runs with oneDNN TF32 while the slowpath
+    # oneDNN Graph SDPA runs in strict FP32, pushing fastpath-vs-slowpath
+    # max abs diff to ~0.00235 (d_model=12) and ~0.00208 (d_model=256).
+    @tf32_on_and_off(0.02 if TEST_WITH_ROCM or TEST_XPU else 0.002)
     @parametrize("enable_nested_tensor", [True, False])
     @parametrize("use_autocast", [True, False])
     @parametrize("d_model", [12, 256])
