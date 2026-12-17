@@ -15034,6 +15034,47 @@ class TestCudaOptims(TestCase):
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
+    @parametrize("foreach", [False, True])
+    def test_graph_sgd_tensor_lr(self, device, foreach):
+        # test_graph_optims uses a float lr, so this checks that a captured
+        # SGD step reads a device Tensor lr that changes between replays.
+        params = [
+            torch.randn(5, 5, device=device, requires_grad=True) for _ in range(2)
+        ]
+        params_ref = [p.detach().clone().requires_grad_() for p in params]
+        lr = torch.tensor(0.1, device=device)
+        opt = torch.optim.SGD(
+            params, lr=lr, momentum=0.9, foreach=foreach, capturable=True
+        )
+        opt_ref = torch.optim.SGD(params_ref, lr=0.1, momentum=0.9, foreach=foreach)
+        grads = [[torch.randn_like(p) for p in params] for _ in range(5)]
+
+        # Warmup steps create the momentum buffers before capture.
+        for i in range(3):
+            for p, p_ref, grad in zip(params, params_ref, grads[i], strict=True):
+                p.grad, p_ref.grad = grad.clone(), grad.clone()
+            opt.step()
+            opt_ref.step()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            opt.step()
+
+        for i in range(3, 5):
+            lr.fill_(0.1 / i)
+            opt_ref.param_groups[0]["lr"] = 0.1 / i
+            for p, p_ref, grad in zip(params, params_ref, grads[i], strict=True):
+                p.grad.copy_(grad)
+                p_ref.grad = grad.clone()
+            g.replay()
+            opt_ref.step()
+
+        self.assertEqual(params, params_ref)
+
+    @onlyCUDA
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
     @optims(
         [
             optim
