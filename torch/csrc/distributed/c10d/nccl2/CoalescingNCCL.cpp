@@ -419,6 +419,12 @@ class CoalescedOpWork final : public WorkNCCL {
     if (batch_->queued) {
       return;
     }
+    {
+      // getFuture() can get here once the window has launched and before
+      // publishFuture() has reached this handle, which must then skip it.
+      std::lock_guard<std::recursive_mutex> lock(futureMutex_);
+      futureClaimed_ = true;
+    }
     if (copyError_) {
       future_->setError(copyError_);
       return;

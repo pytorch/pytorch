@@ -515,6 +515,22 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
+    def test_coalescing_window_future_callback(self) -> None:
+        pg = dist.distributed_c10d._get_default_group()
+        tensors = [torch.ones(4, device=self.device) for _ in range(2)]
+        pg._start_coalescing(self.device)
+        try:
+            works = [dist.all_reduce(t, async_op=True) for t in tensors]
+            # Runs as the window completes the first future, and asks for the
+            # second one before the window has reached it.
+            second = works[0].get_future().then(lambda _: works[1].get_future().wait())
+        finally:
+            window = pg._end_coalescing(self.device)
+        window.wait()
+        self.assertEqual(second.wait(), [torch.full_like(tensors[1], self.world_size)])
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
     def test_result_callback_issues_collective(self) -> None:
         # Results are published with no queue lock held, so a result callback
         # may issue an op on the same group.
