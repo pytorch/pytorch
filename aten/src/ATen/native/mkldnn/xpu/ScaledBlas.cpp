@@ -508,7 +508,10 @@ Tensor& _scaled_mm_out_xpu(
         ScalingType::BlockWise128x128,
         bias_t,
         false /* use_fast_accum */,
-        out_t);
+        out_t,
+        /*alpha=*/std::nullopt,
+        /*epilogue=*/{},
+        scale_result);
     return out;
   }
 
@@ -853,6 +856,11 @@ Tensor& _scaled_block128x128_block1x128(
     bias_t = (bias->dim() == 1 ? bias->unsqueeze(0) : *bias).t();
   }
 
+  ScaledGemmEpilogue epilogue_t = epilogue;
+  if (epilogue_t.accumulator.has_value()) {
+    epilogue_t.accumulator = epilogue_t.accumulator->t();
+  }
+
   _scaled_gemm(
       mat_b.t(),
       mat_a.t(),
@@ -864,7 +872,7 @@ Tensor& _scaled_block128x128_block1x128(
       use_fast_accum,
       out_t,
       std::nullopt,
-      epilogue);
+      epilogue_t);
 
   return out;
 }
