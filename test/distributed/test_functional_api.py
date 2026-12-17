@@ -566,7 +566,7 @@ def exit_if_lt_x_accelerators(x):
 class TestCollectivesWithDistributedBackend(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_all_gather_into_tensor_coalesced(self, device):
         exit_if_lt_x_accelerators(self.world_size)
         tensors = [
@@ -580,7 +580,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         self.assertEqual(torch.ones([4 * dist.get_world_size()]), res[0])
         self.assertEqual(torch.ones([4 * dist.get_world_size()]) + 1, res[1])
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_all_to_all_single(self, device):
         mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
         rank = dist.get_rank()
@@ -597,7 +597,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         expected = torch.cat(expected)
         self.assertEqual(y, expected)
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_all_to_all_single_1d_input(self, device):
         mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
         rank = dist.get_rank()
@@ -614,7 +614,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         expected = torch.cat(expected)
         self.assertEqual(y, expected)
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_all_to_all_single_split_sizes_none(self, device):
         mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
         rank = dist.get_rank()
@@ -634,7 +634,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         "Inductor+gpu needs triton and recent GPU arch",
         device_type=("cuda", "xpu"),
     )
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_tracing(self, device):
         def allreduce(t, pg):
             return ft_c.all_reduce(t, "sum", pg)
@@ -667,7 +667,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         "Inductor+gpu needs triton and recent GPU arch",
         device_type=("cuda", "xpu"),
     )
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_tracing_with_dce_code(self, device):
         if self.world_size > 2:
             return
@@ -695,7 +695,7 @@ class TestDistributedBackendCollectivesWithWorldSize4(
     def world_size(self):
         return 4
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_permute_tensor_with_sub_group(self, device):
         exit_if_lt_x_accelerators(self.world_size)
         mesh_dim_names = ["dp", "tp"]
@@ -824,7 +824,7 @@ class TestFunctionalAutograd(TestCase):
 class TestFunctionalAutogradWithDistributedBackend(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms(skip_gloo_device_count=True)
+    @with_comms
     def test_all_to_all_single(self, device) -> None:
         group = self.pg
         t = torch.ones((self.world_size, 2), requires_grad=True, device=device)
