@@ -53,6 +53,7 @@ SKIPS = {
     Descriptor(op=aten.randn_like, variant=None): "Non-deterministic output",
     Descriptor(op=aten.empty_strided, variant=None): "Non-deterministic output",
     Descriptor(op=aten.new_empty, variant=None): "Non-deterministic output",
+    Descriptor(op=aten.new_empty_strided, variant=None): "Non-deterministic output",
     Descriptor(
         op=aten.any, variant=Variant.Distributed
     ): "does not have a sharding strategy registered",
@@ -479,7 +480,7 @@ class TestComplexTensorGeneric(TestCase):
     # Their backward formulas need `lu_unpack`.
     @parametrize("op", ["lu_factor_ex", "lu_solve"])
     def test_linalg_backward_matches_native(self, op: str):
-        from torch._subclasses.complex_tensor import ComplexTensor
+        from torch._subclasses.complex_tensor import InterleavedComplexTensor
 
         def lu_factor_ex(a: torch.Tensor) -> tuple[torch.Tensor, ...]:
             return (torch.linalg.lu_factor_ex(a).LU,)
@@ -499,16 +500,12 @@ class TestComplexTensorGeneric(TestCase):
             return torch.autograd.grad(sum((o.abs() ** 2).sum() for o in outs), args)
 
         expected = grads(*(t.clone().requires_grad_() for t in inputs))
-        actual = grads(
-            *(ComplexTensor.from_interleaved(t).requires_grad_() for t in inputs)
-        )
+        actual = grads(*(InterleavedComplexTensor(t).requires_grad_() for t in inputs))
         for a, e in zip(actual, expected, strict=True):
-            self.assertEqual(a, e)
+            self.assertEqual(a.as_interleaved(), e)
 
-    # Their backward formulas write in-place through views, which don't alias for
-    # `ComplexTensor`, so only the forward is supported.
     @parametrize("op", ["eig", "eigh", "householder_product"])
-    def test_linalg_backward_raises(self, op: str):
+    def test_linalg_complex_tensor_grad_raises(self, op: str):
         from torch._subclasses.complex_tensor import ComplexTensor
 
         fn, shapes = {
@@ -529,8 +526,109 @@ class TestComplexTensorGeneric(TestCase):
             self.assertEqual(actual[0], expected[0])
             self.assertEqual(actual[1].abs(), expected[1].abs())
 
-        with self.assertRaisesRegex(NotImplementedError, "don't alias"):
+        with self.assertRaisesRegex(NotImplementedError, "only supports"):
             fn(*(ComplexTensor.from_interleaved(t).requires_grad_() for t in inputs))
+
+    @parametrize("a_interleaved", [False, True])
+    def test_interleaved_householder_product_backward(self, a_interleaved: bool):
+        from torch._subclasses.complex_tensor import (
+            ComplexTensor,
+            InterleavedComplexTensor,
+        )
+
+        a = torch.randn(4, 3, dtype=torch.complex128)
+        tau = torch.randn(2, dtype=torch.complex128)
+        grad = torch.randn(4, 3, dtype=torch.complex128)
+        ar, taur = a.clone().requires_grad_(), tau.clone().requires_grad_()
+        expected = torch.autograd.grad(
+            torch.linalg.householder_product(ar, taur), (ar, taur), grad
+        )
+
+        xa = (
+            InterleavedComplexTensor(a)
+            if a_interleaved
+            else ComplexTensor.from_interleaved(a)
+        ).requires_grad_()
+        xtau = InterleavedComplexTensor(tau).requires_grad_()
+        if not a_interleaved:
+            with self.assertRaisesRegex(NotImplementedError, "only supports"):
+                torch.linalg.householder_product(xa, xtau)
+            return
+
+        out = torch.linalg.householder_product(xa, xtau)
+        actual = torch.autograd.grad(out, (xa, xtau), InterleavedComplexTensor(grad))
+
+        self.assertIsInstance(actual[1], InterleavedComplexTensor)
+        for x, e in zip(actual, expected, strict=True):
+            self.assertEqual(x.as_interleaved(), e)
+
+    @parametrize("op", ["eig", "eigh"])
+    @parametrize("eigenvalues_in_loss", [False, True])
+    def test_interleaved_eig_backward(self, op: str, eigenvalues_in_loss: bool):
+        from torch._subclasses.complex_tensor import InterleavedComplexTensor
+
+        fn = {"eig": torch.linalg.eig, "eigh": torch.linalg.eigh}[op]
+        a = torch.randn(3, 3, dtype=torch.complex128)
+        if op == "eigh":
+            a = a + a.mH
+
+        def grad(x: torch.Tensor) -> torch.Tensor:
+            eigenvalues, eigenvectors = fn(x)
+            # Eigenvectors are only defined up to a phase.
+            loss = eigenvectors.abs().sum(-2).sum()
+            if eigenvalues_in_loss:
+                loss = loss + eigenvalues.abs().sum()
+            return torch.autograd.grad(loss, x)[0]
+
+        expected = grad(a.clone().requires_grad_())
+        actual = grad(InterleavedComplexTensor(a).requires_grad_())
+        self.assertEqual(actual.as_interleaved(), expected)
+
+    @parametrize(
+        "case", ["diagonal_div", "diagonal_mul", "diagonal_copy", "slice_tril"]
+    )
+    def test_inplace_on_view_writes_through(self, case: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        fn = {
+            "diagonal_div": lambda t: t.diagonal().div_(2),
+            "diagonal_mul": lambda t: t.diagonal().mul_(2j),
+            "diagonal_copy": lambda t: t.diagonal().copy_(torch.ones(4) * 1j),
+            "slice_tril": lambda t: t[..., 1:].tril_(),
+        }[case]
+        expected = torch.randn(4, 4, dtype=torch.complex64)
+        actual = ComplexTensor.from_interleaved(expected.clone())
+        fn(actual)
+        fn(expected)
+        self.assertEqual(actual.as_interleaved(), expected)
+
+    def test_from_interleaved_strides_match_parts(self):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        x = ComplexTensor.from_interleaved(torch.randn(3, 4, dtype=torch.complex64))
+        self.assertEqual(x.stride(), x.re.stride())
+        self.assertEqual(x.stride(), x.im.stride())
+
+    @parametrize("op", ["householder_product", "eig"])
+    def test_complex_tensor_cotangent(self, op: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a, ct = torch.randn(2, 4, 4, dtype=torch.complex128)
+        tau = torch.randn(3, dtype=torch.complex128)
+
+        def grad(ct):
+            x = a.clone().requires_grad_()
+            if op == "eig":
+                eigenvalues, out = torch.linalg.eig(x)
+                loss = eigenvalues.abs().sum()
+            else:
+                out = torch.linalg.householder_product(x, tau)
+                loss = 0
+            (loss + (out * ct).abs().sum()).backward()
+            return x.grad
+
+        actual = grad(ComplexTensor.from_interleaved(ct))
+        self.assertEqual(actual.as_interleaved(), grad(ct))
 
     def test_interleaved_views_input(self):
         from torch._subclasses.complex_tensor import InterleavedComplexTensor
@@ -595,6 +693,75 @@ class TestComplexTensorGeneric(TestCase):
 
         with self.assertRaises(TypeError):
             InterleavedComplexTensor(torch.randn(3))
+
+    @parametrize(
+        "divisor",
+        [
+            "complex_tensor",
+            "complex_tensor_broadcast",
+            "real_tensor",
+            "real_tensor_broadcast",
+            "real_scalar",
+            "complex_scalar",
+        ],
+    )
+    def test_div_inplace(self, divisor: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        divisors = {
+            "complex_tensor": torch.randn(2, 3, dtype=torch.complex128),
+            "complex_tensor_broadcast": torch.randn(1, dtype=torch.complex128),
+            "real_tensor": torch.randn(2, 3, dtype=torch.float64),
+            "real_tensor_broadcast": torch.randn(1, dtype=torch.float64),
+            "real_scalar": 2.0,
+            "complex_scalar": 2.0 - 1.0j,
+        }
+        rhs = divisors[divisor]
+        xrhs = (
+            ComplexTensor.from_interleaved(rhs)
+            if isinstance(rhs, torch.Tensor) and rhs.dtype.is_complex
+            else rhs
+        )
+        a = torch.randn(2, 3, dtype=torch.complex128)
+        xa = ComplexTensor.from_interleaved(a)
+        result = xa.div_(xrhs)
+
+        self.assertIs(result, xa)
+        self.assertEqual(xa.as_interleaved(), a / rhs)
+
+    @parametrize("op", ["add_", "sub_", "mul_", "div_"])
+    def test_binary_inplace_real_self_raises(self, op: str):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a = torch.randn(3, dtype=torch.float64)
+        b = torch.randn(3, dtype=torch.complex128)
+        with self.assertRaisesRegex(RuntimeError, "can't be cast"):
+            getattr(a.clone(), op)(b)
+        with self.assertRaisesRegex(RuntimeError, "can't be cast"):
+            getattr(a.clone(), op)(ComplexTensor.from_interleaved(b))
+
+    def test_fill_inplace_real_self(self):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a = torch.zeros(3, dtype=torch.float64)
+        value = ComplexTensor.from_interleaved(torch.tensor(1 + 2j))
+        with self.assertWarnsRegex(UserWarning, "discards the imaginary part"):
+            result = a.fill_(value)
+
+        self.assertIs(result, a)
+        self.assertEqual(a, torch.ones(3, dtype=torch.float64))
+
+    @parametrize("shape", [(3, 3), (3, 5), (2, 4, 3)])
+    @parametrize("diagonal", [-1, 0, 1])
+    def test_tril_inplace(self, shape: tuple[int, ...], diagonal: int):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        a = torch.randn(shape, dtype=torch.complex128)
+        xa = ComplexTensor.from_interleaved(a)
+        result = xa.tril_(diagonal)
+
+        self.assertIs(result, xa)
+        self.assertEqual(xa.as_interleaved(), a.tril(diagonal))
 
 
 @unMarkDynamoStrictTest

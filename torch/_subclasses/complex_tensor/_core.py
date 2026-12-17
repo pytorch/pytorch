@@ -28,10 +28,10 @@ class ComplexTensor(Tensor):
         """Initialize a ComplexTensor from its real and imaginary parts."""
         from ._ops.common import REAL_TO_COMPLEX
 
-        # TODO (hameerabbasi): `torch.compile` sometimes fails here without making these
-        # contiguous. Why?
-        real = real.contiguous()
-        imag = imag.contiguous()
+        # Only copy if needed, so in-place ops on views of a `ComplexTensor` write through.
+        if real.stride() != imag.stride():
+            real = real.contiguous()
+            imag = imag.contiguous()
 
         # TODO (hameerabbasi):
         # What should we do with dtype?
@@ -75,6 +75,7 @@ class ComplexTensor(Tensor):
             real = real.clone()
             imag = imag.clone()
             storage_offset = real.storage_offset()
+            strides = real.stride()
 
         res = Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
             cls,
