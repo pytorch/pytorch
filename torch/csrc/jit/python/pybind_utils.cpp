@@ -33,6 +33,12 @@ ToIValueAllowNumbersAsTensors::~ToIValueAllowNumbersAsTensors() {
   allow_numbers_as_tensors = old_;
 }
 
+bool opAllowsNumbersAsTensors(c10::Symbol symbol) {
+  return symbol.is_prims() || symbol.is_nvprims() ||
+      (symbol.is_aten() &&
+       at::should_allow_numbers_as_tensors(symbol.toUnqualString()));
+}
+
 // This is a hack to remove instances deleted in C++ from the PyBind cache
 // C++->Python. We need this because otherwise we may get the old Python object
 // if C++ creates a new object at the memory location of the deleted object.

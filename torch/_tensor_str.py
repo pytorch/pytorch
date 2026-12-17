@@ -458,7 +458,11 @@ def _str_intern(inp, *, tensor_contents=None):
     # Tensor printing performs tensor operations like slice, indexing, etc to make it in a
     # representable format. These operations on ipu/xla/lazy/mtia tensor results in compilations. Hence,
     # to avoid compilations, copying the tensor to cpu before printing.
-    if self.device.type in ["xla", "lazy", "ipu", "mtia"]:
+    from torch._subclasses.fake_tensor import is_fake_tensor
+
+    if self.device.type in ["xla", "lazy", "ipu", "mtia"] and not (
+        self.is_meta or is_fake_tensor(self) or torch._is_functional_tensor(self)
+    ):
         self = self.to("cpu")
 
     # TODO: add an API to map real -> complex dtypes
