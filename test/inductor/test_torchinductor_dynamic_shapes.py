@@ -1425,9 +1425,7 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertFalse(rebuilt)
         call = code[code.index("def call(") :]
         before_if = call[: call.index(" <= ")]
-        y_before_if = (
-            f"buf0 = empty_strided_{self.device_type}((s77, 512)" in before_if
-        )
+        y_before_if = f"buf0 = empty_strided_{self.device_type}((s77, 512)" in before_if
         self.assertEqual(y_before_if, persistent_version == "int64", before_if)
         if persistent_version == "int32":
             self.assertExpectedInline(
