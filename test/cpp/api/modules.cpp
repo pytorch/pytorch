@@ -4368,8 +4368,9 @@ TEST_F(ModulesTest, CrossMapLRN2d) {
   ASSERT_TRUE(output.allclose(expected));
 
   /// multi-channel recurrence, odd size (window [c - 1, c + 1])
-  auto multichannel_input =
-      torch::arange(16, torch::kFloat32).view({1, 4, 2, 2}).requires_grad_(true);
+  auto multichannel_input = torch::arange(16, torch::kFloat32)
+                                .view({1, 4, 2, 2})
+                                .requires_grad_(true);
   auto multichannel_expected = torch::tensor(
       {{{{0.00000000, 0.99935049}, {1.99800233, 2.99565735}},
         {{3.99201862, 4.98666661}, {5.97908538, 6.96883765}},
@@ -4389,8 +4390,9 @@ TEST_F(ModulesTest, CrossMapLRN2d) {
   ASSERT_TRUE(multichannel_output.allclose(multichannel_expected));
 
   /// multi-channel recurrence, even size (window [c - 2, c + 1])
-  auto even_input =
-      torch::arange(16, torch::kFloat32).view({1, 4, 2, 2}).requires_grad_(true);
+  auto even_input = torch::arange(16, torch::kFloat32)
+                        .view({1, 4, 2, 2})
+                        .requires_grad_(true);
   auto even_expected = torch::tensor(
       {{{{0.00000000, 0.99951278}, {1.99850131, 2.99674163}},
         {{3.99401048, 4.98999217}, {5.98429808, 6.97659787}},
