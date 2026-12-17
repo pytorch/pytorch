@@ -1026,6 +1026,8 @@ def _arange_count(start: Number, end: Number, step: Number, dtype: torch.dtype) 
         if not math.isfinite(ratio):
             raise OverflowError("arange size is not finite")
         count = math.ceil(ratio)
+    if not 0 <= count < 2**63:
+        raise OverflowError("invalid size, possible overflow?")
     return count
 
 
