@@ -509,6 +509,13 @@ class LabelsBeforeTriageTest(unittest.TestCase):
         ]
         self.assertEqual(labels_before_triage(events), {"oncall: pt2"})
 
+    def test_stops_at_the_triage_app(self):
+        events = [
+            self.event("labeled", "oncall: pt2"),
+            self.event("labeled", "module: inductor", "pytorch-triage-apply[bot]"),
+        ]
+        self.assertEqual(labels_before_triage(events), {"oncall: pt2"})
+
 
 if __name__ == "__main__":
     unittest.main()

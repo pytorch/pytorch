@@ -1181,21 +1181,16 @@ def sample_inputs_linalg_solve_triangular(
     # product order so that empty and non-empty ones interleave within the first samples,
     # and the non-empty shapes run with the remaining flags after the others.
     cases = []
-    extra_cases = []
-    num_nonempty = 0
+    extra = []
+    nonempty = 0
     for shape in product(bs, ns, ks):
         if 0 in shape:
             cases.append((shape, flags[len(cases) % len(flags)]))
         else:
-            cases += [
-                (shape, flags[(num_nonempty + 4 * j) % len(flags)]) for j in range(2)
-            ]
-            extra_cases += [
-                (shape, flags[(num_nonempty + 4 * j + 2) % len(flags)])
-                for j in range(2)
-            ]
-            num_nonempty += 1
-    cases += extra_cases
+            cases += [(shape, flags[(nonempty + j) % len(flags)]) for j in (0, 4)]
+            extra += [(shape, flags[(nonempty + j) % len(flags)]) for j in (2, 6)]
+            nonempty += 1
+    cases += extra
     grad_flags = ((True, True), (True, False), (False, True))
 
     for i, ((b, n, k), (left, upper, uni)) in enumerate(cases):
