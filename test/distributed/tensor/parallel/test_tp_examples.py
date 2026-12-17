@@ -556,7 +556,11 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                             else:
                                 y.backward()
                                 dist_y.backward()
-                            self.assertEqual(comm_mode.get_total_counts(), 0)
+                            # aten.nll_loss_nd views 3-D input as 4-D for nll_loss2d, so
+                            # log_softmax backward gets a reshaped nll_loss gradient and
+                            # all-reduces its sum over the class dim.
+                            bwd_comms = 1 if input_ndim == 3 else 0
+                            self.assertEqual(comm_mode.get_total_counts(), bwd_comms)
                             self.assertTrue(
                                 dist_x.grad.placements[0].is_shard(shard_dim)
                             )
@@ -570,6 +574,70 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
                             dist_y = F.cross_entropy(
                                 dist_x, target, reduction=reduction
                             )
+
+    @with_comms
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize(
+        "consumer",
+        [
+            "nll_loss_without_log_softmax",
+            "cross_entropy_prob_target",
+            "gather",
+            "soft_target",
+            "kl_div",
+            "scaled_nll_loss",
+            "in_place_grad_hook",
+            "nll_loss_and_entropy",
+        ],
+    )
+    def test_loss_parallel_log_softmax_consumers(self, consumer, dtype):
+        def loss_fn(x, target, probs):
+            if consumer == "nll_loss_without_log_softmax":
+                return F.nll_loss(x, target)
+            if consumer == "cross_entropy_prob_target":
+                return F.cross_entropy(x, probs)
+            log_probs = F.log_softmax(x, -1)
+            if consumer == "gather":
+                return -log_probs.gather(1, target.unsqueeze(1)).mean()
+            if consumer == "soft_target":
+                return -(log_probs * probs).sum(1).mean()
+            if consumer == "kl_div":
+                return F.kl_div(log_probs, probs, reduction="batchmean")
+            if consumer == "scaled_nll_loss":
+                return F.nll_loss(2 * log_probs, target)
+            if consumer == "in_place_grad_hook":
+                log_probs.register_hook(lambda grad: grad.mul_(2))
+                return F.nll_loss(log_probs, target)
+            entropy = -(log_probs.exp() * log_probs).sum(1).mean()
+            return F.nll_loss(log_probs, target) - 0.1 * entropy
+
+        # None of these log_softmax gradients come unmodified from nll_loss, so
+        # log_softmax backward all-reduces their sum over the class dim.
+        expected_all_reduces = 0 if consumer == "nll_loss_without_log_softmax" else 1
+
+        device = self.device_type
+        device_mesh = self.build_device_mesh()
+        comm_mode = CommDebugMode()
+        x = torch.randn(8, 16, device=device, dtype=dtype, requires_grad=True)
+        target = torch.randint(16, (8,), device=device)
+        probs = torch.rand(8, 16, device=device, dtype=dtype).softmax(1)
+        loss = loss_fn(x, target, probs)
+        loss.backward()
+
+        dist_x = distribute_tensor(x, device_mesh, [Shard(1)])
+        dist_target = distribute_tensor(target, device_mesh, [Replicate()])
+        dist_probs = distribute_tensor(probs, device_mesh, [Shard(1)])
+        with loss_parallel():
+            dist_loss = loss_fn(dist_x, dist_target, dist_probs)
+            with comm_mode:
+                dist_loss.backward()
+        self.assertEqual(comm_mode.get_total_counts(), expected_all_reduces)
+        self.assertEqual(comm_mode.get_comm_counts()[all_reduce], expected_all_reduces)
+        # The bf16 log-probs are rounded from a differently ordered computation
+        # than the single-device kernel's.
+        atol, rtol = (2e-3, 1.6e-2) if dtype == torch.bfloat16 else (None, None)
+        self.assertEqual(dist_loss.full_tensor(), loss, atol=atol, rtol=rtol)
+        self.assertEqual(dist_x.grad.full_tensor(), x.grad, atol=atol, rtol=rtol)
 
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -678,6 +746,60 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
         with loss_parallel():
             with self.assertRaisesRegex(NotImplementedError, "one-dimensional"):
                 F.cross_entropy(dist_x, dist_target, reduction="mean")
+
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_loss_parallel_log_softmax_consumers_multi_dim_mesh(self):
+        mesh_2d = DeviceMesh(
+            self.device_type,
+            torch.arange(self.world_size).reshape(2, 2),
+            mesh_dim_names=("dp", "tp"),
+        )
+        comm_mode = CommDebugMode()
+        x = torch.randn(8, 16, device=self.device_type, requires_grad=True)
+        target = torch.randint(16, (8,), device=self.device_type)
+        probs = torch.rand(8, 16, device=self.device_type).softmax(1)
+        placements = [Shard(0), Shard(1)]
+        dist_target = distribute_tensor(target, mesh_2d, [Shard(0), Replicate()])
+        dist_probs = distribute_tensor(probs, mesh_2d, placements)
+
+        # The sum over the class dim is all-reduced over the tp mesh dim only.
+        loss = -(F.log_softmax(x, 1) * probs).sum()
+        loss.backward()
+        dist_x = distribute_tensor(x, mesh_2d, placements)
+        with loss_parallel():
+            dist_loss = -(F.log_softmax(dist_x, 1) * dist_probs).sum()
+            with comm_mode:
+                dist_loss.backward()
+        self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
+        self.assertEqual(dist_x.grad.full_tensor(), x.grad)
+        x.grad = None
+
+        # log_softmax over the batch dim feeding nll_loss over the class dim: the
+        # sum over the class dim from nll_loss backward must not be reused.
+        loss = F.nll_loss(F.log_softmax(x, 0), target, reduction="sum")
+        loss.backward()
+        dist_x = distribute_tensor(x, mesh_2d, placements)
+        with loss_parallel():
+            dist_loss = F.nll_loss(
+                F.log_softmax(dist_x, 0), dist_target, reduction="sum"
+            )
+            with comm_mode:
+                dist_loss.sum().backward()
+        self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
+        self.assertEqual(dist_x.grad.full_tensor(), x.grad)
+
+        # grad_output placements differ from those of the log_softmax output.
+        grad = torch.randn(8, 16, device=self.device_type)
+        (x_grad,) = torch.autograd.grad(F.log_softmax(x, 1), x, grad)
+        dist_x = distribute_tensor(x, mesh_2d, placements)
+        dist_grad = distribute_tensor(grad, mesh_2d, [Replicate(), Replicate()])
+        with loss_parallel():
+            (dist_x_grad,) = torch.autograd.grad(
+                F.log_softmax(dist_x, 1), dist_x, dist_grad
+            )
+        self.assertEqual(dist_x_grad.placements, tuple(placements))
+        self.assertEqual(dist_x_grad.full_tensor(), x_grad)
 
     @with_comms
     @skip_if_lt_x_gpu(4)
