@@ -1303,6 +1303,9 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
 
   convolution_shape_check(c, input, grad_weight, grad_output, padding, stride, dilation, groups);
 
+  const bool isDepthwiseConv =
+      groups > 1 && weight_size.size() >= 4 && weight_size[1] == 1 && input_t.dim() >= 4 && !use_hwio;
+
   // Derive from MPSCachedGraph
   struct CachedGraph : public MPSCachedGraph {
     CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
@@ -1340,10 +1343,6 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
       MPSShape* inputShape = getMPSShape(input_t, desc_layout);
       MPSShape* gradOutputShape = getMPSShape(grad_output_t, desc_layout);
-      // For the non-CL path the depthwise heuristic inspects the OIHW weight shape.
-      MPSShape* weight_shape_OIDHW = getMPSShape(weight_size);
-      bool isDepthwiseConv = ((groups > 1 && (weight_shape_OIDHW[1].intValue == 1)) && inputShape.count >= 4 &&
-                              weight_shape_OIDHW.count >= 4 && !use_hwio);
 
       MPSGraphTensor* gradOutputTensor =
           mpsGraphRankedPlaceHolder(mpsGraph, getMPSScalarType(grad_output_t), gradOutputShape);
@@ -1415,7 +1414,9 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
       newCachedGraph->gradWeightTensor_ = gradWeightTensor;
     });
 
-    const bool contig_feeds = desc_layout == kContiguous;
+    // Strided feeds are slow for the regular 2D weight gradient, but the depthwise op handles them directly.
+    const bool contig_feeds =
+        desc_layout == kContiguous && (grad_weight_c.has_value() || (!is3DConv && !isDepthwiseConv));
     const auto grad_out_for_graph =
         contig_feeds ? grad_output_t.contiguous() : materialize_for_conv(grad_output_t, desc_layout);
     const auto input_for_graph = contig_feeds ? input_t.contiguous() : materialize_for_conv(input_t, desc_layout);
