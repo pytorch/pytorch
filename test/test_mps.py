@@ -11588,102 +11588,97 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
-    def _run_mpp_gemm(self, script):
-        if not torch.backends.mps.is_mpp_available():
-            self.skipTest("Requires MPP GEMM")
-        # The dispatcher caches the environment variable on first use.
-        env = {**os.environ, "PYTORCH_MPS_PREFER_METAL": "1"}
-        return subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
+    _has_mpp = torch.backends.mps.is_available() and torch.backends.mps.is_mpp_available()
+    if _has_mpp and os.getenv("PYTORCH_MPS_PREFER_METAL") != "1":
+        @serialTest()
+        def test_mpp_gemm(self):
+            # The dispatcher caches the flag on first use. Run the MPP tests in a fresh process.
+            env = {**os.environ, "PYTORCH_MPS_PREFER_METAL": "1"}
+            subprocess.check_call([sys.executable, __file__, type(self).__name__, "-k", "test_mpp_"], env=env)
+    elif _has_mpp:
+        # The 17xN and Mx17 cases target 16x32 and 32x16 tiles across GPU core counts.
+        # K >= 2*N keeps addbmm on the partial reduction path.
+        @dtypes(torch.float32, torch.float16, torch.bfloat16)
+        @parametrize("k", [32, 65])
+        @parametrize("layout", ["nn", "nt", "tn", "tt"])
+        @parametrize("op,m,n", [
+            (torch.addbmm, 8, 15), (torch.mm, 15, 8), (torch.bmm, 17, 19), (torch.baddbmm, 17, 256),
+            (torch.baddbmm, 17, 1280), (torch.addmm, 256, 17), (torch.addmm, 1280, 17),
+            (torch.bmm, 32768, 8), (torch.bmm, 32768, 16), (torch.bmm, 2048, 512),
+        ])
+        def test_mpp_gemm_layouts(self, device, dtype, op, m, k, n, layout):
+            batch = () if op in (torch.mm, torch.addmm) else (4,)
 
-    @serialTest()
-    @largeTensorTest("1GB")
-    def test_mpp_bmm_dispatch_grid_overflow(self, device):
-        # Two simdgroups per 1x1 product make 2**32 threads along x, which Metal wraps to zero.
-        script = f"""
-import torch
-x = torch.ones((2**26, 1, 1), device={device!r}, dtype=torch.float16)
-out = torch.zeros_like(x)
-torch.bmm(x, x, out=out)
-print((out != 1).sum().item())
-"""
-        self.assertEqual(int(self._run_mpp_gemm(script)), 0)
+            def matrix(rows, cols, transpose):
+                if transpose:
+                    return torch.randint(-2, 3, (*batch, cols, rows), dtype=torch.float32).mT
+                return torch.randint(-2, 3, (*batch, rows, cols), dtype=torch.float32)
 
-    def test_mpp_gemm_broadcast_batch(self, device):
-        # Neither a shared A nor a single output column needs a full batch copy.
-        script = f"""
-import torch
-batch, k = 4, 64
-unaligned = torch.ones(batch * k + 1, device={device!r}, dtype=torch.half)[1:].view(batch, 1, k)
-a = unaligned[:1].expand_as(unaligned)
-b = torch.ones(k, k, device={device!r}, dtype=torch.half).expand(batch, -1, -1)
-weights = b.contiguous()
-# All batches contribute to the same output tile. Apply the bias only once.
-rows = torch.ones(batch, 16384, k, device={device!r}, dtype=torch.half)
-bias = torch.ones_like(a[0])
-with torch.autograd.profiler.profile(record_shapes=True) as prof:
-    col = torch.bmm(unaligned, weights[:, :, :1])
-    x = torch.bmm(a, weights)
-    y = torch.addbmm(bias, rows, b, alpha=0.5, beta=3)
-    z = torch.addbmm(bias[:, :1], a, b[:, :, :1], alpha=0.5, beta=3)
-torch.testing.assert_close(col, torch.full_like(col, k))
-torch.testing.assert_close(x, torch.full_like(x, k))
-torch.testing.assert_close(y, torch.full_like(y, batch * k * 0.5 + 3))
-torch.testing.assert_close(z, torch.full_like(z, batch * k * 0.5 + 3))
-clones = [e.input_shapes[0] for e in prof.function_events if e.name == "aten::clone"]
-print([shape for shape in clones if batch in shape])
-"""
-        self.assertEqual(self._run_mpp_gemm(script), "[]")
+            args = (matrix(m, k, layout[0] == "t"), matrix(k, n, layout[1] == "t"))
+            if op not in (torch.mm, torch.bmm):
+                args = (torch.randint(-2, 3, (n,), dtype=torch.float32), *args)
+            actual = op(*(x.to(device, dtype) for x in args))
+            self.assertEqual(actual.cpu(), op(*args).to(dtype), atol=0, rtol=0)
 
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_mpp_addbmm_out_overlaps_bias(self, device, dtype):
-        # Both output halves read the same column from the first half.
-        script = f"""
-import torch
-out = torch.ones(8, 8, device={device!r}, dtype={dtype})
-a, b = out.new_ones((2, 8, 32)), out.new_ones((2, 32, 8))
-torch.addbmm(out[:, 3:4], a, b, out=out)
-torch.testing.assert_close(out, torch.full_like(out, 2 * 32 + 1))
-"""
-        self._run_mpp_gemm(script)
+        @serialTest()
+        @largeTensorTest("1GB")
+        def test_mpp_bmm_dispatch_grid_overflow(self, device):
+            # Two simdgroups per 1x1 product make 2**32 threads along x.
+            x = torch.ones(2**26, 1, 1, device=device, dtype=torch.half)
+            out = torch.zeros_like(x)
+            torch.bmm(x, x, out=out)
+            self.assertEqual(out, x)
 
-    @parametrize("batch,size", [(2, 2048), (5, 255)])
-    def test_mpp_addbmm_broadcast_workspace(self, device, batch, size):
-        # Exercise a direct store for a large output and an uneven batch split for a small one.
-        script = f"""
-import torch
-from torch.accelerator import memory
-batch, size = {batch}, {size}
-values = torch.arange(1, batch + 1, device={device!r}, dtype=torch.half)
-a = values.view(batch, 1, 1).expand(batch, size, 1).contiguous()
-bias = values.new_ones((size,))
-b = bias.expand(batch, 1, size)
-out = values.new_empty((size, size))
-memory.reset_peak_memory_stats()
-before = memory.memory_allocated()
-torch.addbmm(bias, a, b, out=out, alpha=0.5, beta=3)
-print(memory.max_memory_allocated() - before)
-torch.testing.assert_close(out, torch.full_like(out, batch * (batch + 1) / 4 + 3))
-"""
-        # MPSGraph stores one input-precision product per batch.
-        self.assertLessEqual(int(self._run_mpp_gemm(script)), batch * size * size * torch.half.itemsize)
+        def test_mpp_gemm_broadcast_batch(self, device):
+            # Neither a shared A nor a single output column needs a full batch copy.
+            batch, k = 4, 64
+            unaligned = torch.ones(batch * k + 1, device=device, dtype=torch.half)[1:].view(batch, 1, k)
+            a = unaligned[:1].expand_as(unaligned)
+            b = a.new_ones((k, k)).expand(batch, -1, -1)
+            weights = b.contiguous()
+            rows = a.new_ones((batch, 16384, k))
+            bias = torch.ones_like(a[0])
+            with torch.autograd.profiler.profile(record_shapes=True) as prof:
+                col = torch.bmm(unaligned, weights[:, :, :1])
+                shared = torch.bmm(a, weights)
+                total = torch.addbmm(bias, rows, b, alpha=0.5, beta=3)
+                scalar = torch.addbmm(bias[:, :1], a, b[:, :, :1], alpha=0.5, beta=3)
+            self.assertEqual(col, torch.full_like(col, k))
+            self.assertEqual(shared, torch.full_like(shared, k))
+            self.assertEqual(total, torch.full_like(total, batch * k * 0.5 + 3))
+            self.assertEqual(scalar.item(), batch * k * 0.5 + 3)
+            self.assertFalse(any(e.name == "aten::clone" and batch in e.input_shapes[0] for e in prof.function_events))
 
-    def test_mpp_baddbmm_shared_matrix(self, device):
-        script = f"""
-import torch
-batch, m, k, n = 3, 2, 7, 5
-values = torch.arange(1, batch + 1, device={device!r}, dtype=torch.float32).view(batch, 1, 1)
-a = values.expand(batch, m, k).contiguous()
-b = torch.ones(k, n, device={device!r}).expand(batch, -1, -1)
-shared = a[:1].expand_as(a)
-row = torch.arange(n, device={device!r}, dtype=torch.float32)
-# Shared products can only reuse the final result if the bias is also shared.
-torch.testing.assert_close(torch.baddbmm(values, shared, b), (values + k).expand(batch, m, n))
-torch.testing.assert_close(torch.baddbmm(row, shared, b), (row + k).expand(batch, m, n))
-# A per-batch bias repeated across rows cannot be flattened as a view.
-torch.testing.assert_close(torch.baddbmm(row, a, b), (values * k + row).expand(batch, m, n))
-torch.testing.assert_close(torch.baddbmm(values, a, b), (values * (k + 1)).expand(batch, m, n))
-"""
-        self._run_mpp_gemm(script)
+        @dtypes(torch.float16, torch.bfloat16)
+        def test_mpp_addbmm_out_overlaps_bias(self, device, dtype):
+            out = torch.ones(8, 8, device=device, dtype=dtype)
+            a, b = out.new_ones((2, 8, 32)), out.new_ones((2, 32, 8))
+            torch.addbmm(out[:, 3:4], a, b, out=out)
+            self.assertEqual(out, torch.full_like(out, 2 * 32 + 1))
+
+        @parametrize("batch,size", [(2, 2048), (5, 255)])
+        def test_mpp_addbmm_broadcast_workspace(self, device, batch, size):
+            # Direct store for the large output, uneven batch split for the small one.
+            values = torch.arange(1, batch + 1, device=device, dtype=torch.half)
+            a = values.view(batch, 1, 1).expand(batch, size, 1).contiguous()
+            bias = values.new_ones((size,))
+            b = bias.expand(batch, 1, size)
+            out = values.new_empty((size, size))
+            torch.accelerator.reset_peak_memory_stats()
+            before = torch.accelerator.memory_allocated()
+            torch.addbmm(bias, a, b, out=out, alpha=0.5, beta=3)
+            # MPSGraph stores one input-precision product per batch.
+            self.assertLessEqual(torch.accelerator.max_memory_allocated() - before, batch * out.nbytes)
+            self.assertEqual(out, torch.full_like(out, batch * (batch + 1) / 4 + 3))
+
+        @parametrize("shared_a", [False, True])
+        @parametrize("shared_bias", [False, True])
+        def test_mpp_baddbmm_shared_matrix(self, device, shared_a, shared_bias):
+            batch, m, k, n = 3, 2, 7, 5
+            a = torch.rand(1 if shared_a else batch, m, k, device=device).expand(batch, -1, -1)
+            b = torch.rand(k, n, device=device).expand(batch, -1, -1)
+            bias = torch.rand((n,) if shared_bias else (batch, 1, 1), device=device)
+            self.assertEqual(torch.baddbmm(bias, a, b).cpu(), torch.baddbmm(bias.cpu(), a.cpu(), b.cpu()))
 
     def test__int_mm(self):
         torch.manual_seed(0)
