@@ -2528,11 +2528,11 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
     @parametrize(
         "kind, expected",
         [
-            ("class_override", "from the module's class because this instance"),
+            ("class_override", "found 'forward' on the class"),
             ("bound_method", "guarded the method's function code"),
             ("code_edit", "Editing the function's __code__"),
             ("function", "from the module instance rather than its class"),
-            ("lookup_only", "Even reading forward without calling it"),
+            ("lookup_only", "found 'forward' on the class"),
         ],
     )
     def test_forward_install_hint(self, kind, expected):

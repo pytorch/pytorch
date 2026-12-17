@@ -4027,10 +4027,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return key in self.value.__dict__
 
     def get_source_by_walking_mro(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        recompile_hint: str | None = None,
+        self, tx: "InstructionTranslatorBase", name: str
     ) -> DictGetItemSource:
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
@@ -4055,7 +4052,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                             GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr=name
                         )
                     ),
-                    recompile_hint=recompile_hint,
+                    recompile_hint=(
+                        f"Dynamo found {name!r} on the class of "
+                        f"{strip_local_scope(self.source.name)!r} while tracing "
+                        "because the instance lacked that attribute. It guarded "
+                        "this lookup because adding an instance attribute could "
+                        "shadow the class attribute and change what the compiled "
+                        "code uses."
+                    ),
                 )
 
             out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)
