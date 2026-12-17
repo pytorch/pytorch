@@ -203,6 +203,10 @@ class NullKernelHandler(NullHandler):
         self.inplaced_to_remove = OrderedSet[Any]()
         self.index_dtype = "tl.int64"
 
+    @property
+    def index_dtype_or_placeholder(self) -> str:
+        return self.index_dtype
+
     def index_expr_dtype(self):
         return self.get_index_dtype_as_torch_dtype()
 

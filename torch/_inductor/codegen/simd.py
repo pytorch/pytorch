@@ -119,8 +119,8 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # Note [Shared body for the int64 version]
 # With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
 # the body generated for the int32 version instead of generating its own from the
-# nodes. Code that writes the index dtype into the body (SIMDKernel.index_dtype and
-# index_dtype_cast, TritonKernelOverrides.index_expr) writes a placeholder, and each
+# nodes. Code that writes the index dtype into the body (SIMDKernel.index_dtype_or_placeholder
+# and index_dtype_cast, TritonKernelOverrides.index_expr) writes a placeholder, and each
 # version's source replaces it with its own dtype (SIMDKernel.render_index_dtype).
 #
 # The body is generated once, as the int32 version, so a value computed from the index
@@ -862,8 +862,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """index_expr_dtype, for code that decides something from it. While
         write_index_dtype_as_placeholder is set, that decision would only hold for the
         int32 version, so this also marks the body not reusable for the int64 version.
-        Code that writes the index dtype uses index_dtype or index_dtype_cast
-        instead."""
+        Code that writes the index dtype uses index_dtype_or_placeholder or
+        index_dtype_cast instead."""
         if self.write_index_dtype_as_placeholder:
             self.mark_body_not_reusable_for_int64(
                 "the index dtype is read outside the placeholders"
@@ -872,16 +872,29 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     @property
     def index_dtype(self) -> str:
-        """The index dtype as written in code: "tl.int32" or "tl.int64". When
-        write_index_dtype_as_placeholder is set, a placeholder instead, which
+        """The index dtype as text: "tl.int32" or "tl.int64". While
+        write_index_dtype_as_placeholder is set, code that writes the index dtype into
+        the body uses index_dtype_or_placeholder instead, so a read here may decide
+        something for the int32 version only, and it marks the body not reusable for
+        the int64 version."""
+        if self.write_index_dtype_as_placeholder:
+            self.mark_body_not_reusable_for_int64(
+                "the index dtype is read outside the placeholders"
+            )
+        return self.dtype_to_str(self._index_dtype)
+
+    @property
+    def index_dtype_or_placeholder(self) -> str:
+        """The index dtype as written into the kernel's code: index_dtype, or while
+        write_index_dtype_as_placeholder is set, a placeholder, which
         render_index_dtype fills in for each version."""
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE
-        return self.dtype_to_str(self._index_dtype)
+        return self.index_dtype
 
     def index_dtype_cast(self) -> str:
         """The cast of an int32 value such as tl.program_id to the index dtype: "" for
-        int32, ".to(tl.int64)" for int64. When write_index_dtype_as_placeholder is
+        int32, ".to(tl.int64)" for int64. While write_index_dtype_as_placeholder is
         set, a placeholder instead, which render_index_dtype fills in for each
         version."""
         if self.write_index_dtype_as_placeholder:
@@ -891,8 +904,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return f".to({self.index_dtype})"
 
     def render_index_dtype(self, code: str) -> str:
-        """Fill in the placeholders that index_dtype and index_dtype_cast wrote with
-        this kernel's index dtype. Called once per version, on its finished source, at
+        """Fill in the placeholders that index_dtype_or_placeholder and
+        index_dtype_cast wrote with this kernel's index dtype. Called once per version, on its finished source, at
         the end of codegen_kernel."""
         if not self.write_index_dtype_as_placeholder:
             return code
