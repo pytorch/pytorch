@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import importlib
 import inspect
+import operator
 import sys
 import types
 import weakref
@@ -898,6 +899,23 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
 
 
+class _OpOverloadCall(property):
+    # Preserve unbound calls like OpOverload.__call__(op, self=x).
+    def __call__(self, op, /, *args, **kwargs):
+        return op._op(*args, **kwargs)
+
+
+_OP_OVERLOAD_SIGNATURE = inspect.Signature(
+    [
+        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL, annotation=_P.args),
+        inspect.Parameter(
+            "kwargs", inspect.Parameter.VAR_KEYWORD, annotation=_P.kwargs
+        ),
+    ],
+    return_annotation=_T,
+)
+
+
 # Each OpOverload object contains pointer to a specific operator overload, a pointer to the parent `OpOverloadPacket` object.
 # You can obtain an OpOverload object through attribute query on OpOverloadPacket.
 class OpOverload(OperatorBase, Generic[_P, _T]):
@@ -946,6 +964,9 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
         op.__module__ = overloadpacket.__module__
         self.__qualname__ = self._name
         self.__annotations__ = {}
+        # The native target may not have a signature. Keep the instance signature
+        # separate from the constructor signature on the class.
+        self.__signature__ = _OP_OVERLOAD_SIGNATURE
 
         # If the OpOverload was constructed from a Library.def in Python.
         self._defined_in_python = self.__qualname__ in torch.library._defs
@@ -988,18 +1009,13 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def __repr__(self):
         return f"<OpOverload(op='{self._namespace}.{self._opname}', overload='{self._overloadname}')>"
 
-    # Use positional-only argument to avoid naming collision with aten ops arguments
-    # that are named "self". This way, all the aten ops can be called by kwargs.
-    def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
-        if (
-            self._pyobj_dispatcher is not None
-            and torch._C._peek_should_skip_torch_function()
-        ):
-            return self._cpp_dispatch_handle(*args, **kwargs)
-        if not kwargs:
-            # Avoid forwarding an empty dict. ParamSpec cannot express that kwargs is empty.
-            return self._op(*args)  # pyrefly: ignore [invalid-param-spec]
-        return self._op(*args, **kwargs)
+    if TYPE_CHECKING:
+
+        def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T: ...
+    else:
+        # Resolve the current dispatch target without a Python forwarding frame.
+        # PyObject dispatch handles the one-shot __torch_function__ skip in C++.
+        __call__ = _OpOverloadCall(operator.attrgetter("_op"))
 
     # Use positional-only argument to avoid naming collision with aten ops arguments
     # that are named "self". This way, all the aten ops can be called by kwargs.

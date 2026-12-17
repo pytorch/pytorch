@@ -1,5 +1,6 @@
 """Measure OpOverload forwarding separately from the underlying callable."""
 
+import timeit
 from unittest.mock import patch
 
 import torch
@@ -7,8 +8,14 @@ from torch.utils.benchmark import Timer
 
 
 def report(label, statement, namespace):
-    sample = Timer(stmt=statement, globals=namespace).blocked_autorange(min_run_time=1)
-    print(f"{label}: {sample.median * 1e9:.1f} ns/call")
+    timer = Timer(stmt=statement, globals=namespace, timer=timeit.default_timer)
+    # Exclude lazy imports in the first custom-op call from block size estimation.
+    timer.timeit(1)
+    sample = timer.blocked_autorange(min_run_time=1)
+    print(
+        f"{label}: {sample.median * 1e9:.1f} ns/call "
+        f"(IQR {sample.iqr * 1e9:.1f} ns, {len(sample.times)} replicates)"
+    )
 
 
 def select_args(a, b, c, d, e, f, g, h, i, j):
@@ -20,8 +27,19 @@ def main():
     op = torch.ops.aten._assert_scalar.default
     # A cheap Python target isolates forwarding without timing an ATen kernel.
     with patch.object(op, "_op", select_args):
-        report("direct Python callable", "f(*args)", {"f": select_args, "args": args})
-        report("wrapped Python callable", "op(*args)", {"op": op, "args": args})
+        for label, target in (("direct", select_args), ("wrapped", op)):
+            namespace = {"fn": target, "args": args, "x": args[0]}
+            report(f"{label} Python, unpacked", "fn(*args)", namespace)
+            report(
+                f"{label} Python, positional",
+                "fn(x, x, x, x, x, x, x, x, x, x)",
+                namespace,
+            )
+            report(
+                f"{label} Python, keyword",
+                "fn(x, x, x, x, x, x, x, x, x, j=x)",
+                namespace,
+            )
 
     alias = torch.ops.aten.alias.default
     namespace = {"op": alias, "x": args[0]}

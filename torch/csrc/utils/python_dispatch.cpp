@@ -363,11 +363,6 @@ static bool pyobject_dispatch_has_torch_function(
   if (!torch::torch_function_enabled()) {
     return false;
   }
-  // Keep this a peek: callers consume the one-hop skip flag after deciding not
-  // to hand off to the regular C++ Python op entry.
-  if (torch::peek_should_skip_torch_function()) {
-    return false;
-  }
   if (at::impl::torch_function_mode_enabled()) {
     return true;
   }
@@ -501,8 +496,9 @@ static PyObject* pyobject_dispatch_vectorcall(
   auto* self = reinterpret_cast<PyObjectDispatchFunc*>(callable);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (!skip_torch_function &&
+  // Let the C++ dispatcher consume the one-shot skip, just as it does for
+  // operators that don't use PyObject dispatch.
+  if (torch::peek_should_skip_torch_function() ||
       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
       [[unlikely]] {
     return PyObject_Vectorcall(
@@ -534,11 +530,8 @@ static PyObject* pyobject_dispatch_vectorcall(
       normalized_args.empty() ? args : normalized_args.data();
   auto key_set = pyobject_dispatch_compute_keyset(
       self->handle->dispatchKeyExtractor(), op_args, nargs);
-  if (skip_torch_function) [[unlikely]] {
-    key_set = key_set.remove(c10::DispatchKey::Python);
-  }
   return pyobject_dispatch_with_keyset(
-      self, key_set, skip_torch_function, op_args, nargs, kwnames, 0);
+      self, key_set, /*skip_torch_function=*/false, op_args, nargs, kwnames, 0);
   END_HANDLE_TH_ERRORS
 }
 

@@ -1,8 +1,19 @@
-# `__torch_function__` micro-benchmarks
+# Operator dispatch micro-benchmarks
 
-This benchmark suite provides a systemic way to measure the performance of `__torch_function__` overhead.
+## `OpOverload` forwarding
 
-## Getting started
+Run `python op_overload.py` from this directory with the same Python version and
+CPU settings on the base and feature builds. Use the same script for both builds.
+No `py-spy` installation is needed. The script warms up each case and uses a CPU
+clock without accelerator synchronization.
+
+Report the median and interquartile range (ns/call) and replicate count for every
+row across multiple fresh processes. Compare wrapped and direct Python calls
+with the same argument style to isolate forwarding overhead. Report ATen and
+custom-op timings separately: these include the cost of the operator itself.
+
+## `__torch_function__` overhead
+
 ### Initial Setup
 Install `py-spy` by doing:
 
@@ -19,9 +30,6 @@ Run one of the following commands in the terminal, with the working directory be
 # Benchmark all the cases
 python bench.py
 
-# Measure OpOverload forwarding for Python, ATen, and custom-op targets
-python op_overload.py
-
 # Flame graph pertaining to each case.
 py-spy record -o tensor.svg --native -- python pyspybench.py Tensor
 py-spy record -o subtensor.svg --native -- python pyspybench.py SubTensor
@@ -35,7 +43,7 @@ Here is a brief overview of what the results should look like, if run correctly:
 * `__torch_function__` should add zero overhead for `torch.Tensor` inputs, a small overhead for subclasses of `torch.Tensor`, and a couple of microseconds for `Tensor`-likes with `__torch_function__`.
 * Changing the dispatching mechanism may result in changes that are on the order of 100 ns, which are hard to detect due to noise, but important.
 
-## Reporting benchmark results
+### Reporting benchmark results
 When modifying any of the machinery around `__torch_function__`, run the benchmark for both the feature branch and the point it diverges from `master`. For each of these:
 
 * Run `bench.py`, and include the output in your result.
