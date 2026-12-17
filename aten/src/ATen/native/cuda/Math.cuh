@@ -453,10 +453,15 @@ const auto erfc_string = jiterator_stringify(
   }
 ); // erfc_string
 
+// HIP declares no float overload of erfinv, so erfinv(float) promotes to double.
 const auto erfinv_string = jiterator_stringify(
   template <typename T>
   T erfinv_kernel(T a) {
-    return erfinv(a);
+    if constexpr (sizeof(T) == sizeof(double)) {
+      return erfinv(a);
+    } else {
+      return erfinvf(a);
+    }
   }
 ); // erfinv_string
 
