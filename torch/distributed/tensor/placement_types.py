@@ -1860,6 +1860,12 @@ class Partial(torch._C._distributed.Partial):
         * "sum": partition(v) = v / n, then sum([v/n] * n) = v
           Introduces floating-point error from the division and summation.
           Error grows with n (the number of ranks).
+          For integer and bool tensors, true division would promote to float
+          (changing the dtype and losing precision for large values), so the
+          first rank on the mesh dim keeps v and the others hold zeros,
+          which sums back exactly. Note that dividing such a partial by a
+          scalar 0 (which keeps Partial("sum")) then gives 0 / 0 = nan on the
+          zero ranks, so the sum is nan instead of inf.
 
         * "avg": partition(v) = v, then avg([v] * n) = v
           Numerically exact (averaging identical values).
@@ -1880,7 +1886,20 @@ class Partial(torch._C._distributed.Partial):
         """
         num_chunks = mesh.size(mesh_dim=mesh_dim)
         if self.reduce_op == "sum":
-            return tensor / num_chunks
+            if tensor.is_floating_point() or tensor.is_complex():
+                return tensor / num_chunks
+            if not mesh._is_current_rank_part_of_mesh():
+                # Ranks outside the mesh hold an empty local tensor (see
+                # Replicate._make_replicate_tensor) and have no coordinate.
+                return tensor
+            # Branch-free on the coordinate: it is symbolic (unbacked) when
+            # compiling on one rank, so a Python `if` on it cannot trace.
+            coordinate = torch.scalar_tensor(
+                mesh._sym_get_coordinate(mesh_dim),
+                dtype=torch.int64,
+                device=tensor.device,
+            )
+            return torch.where(coordinate == 0, tensor, torch.zeros_like(tensor))
         elif self.reduce_op in ("avg", "min", "max"):
             return tensor
         else:
