@@ -165,21 +165,73 @@ class TestQuantizedTensor(TestCase):
         x = torch.randn(2, 2)
         real_scale = torch.tensor([0.5, 0.25])
         real_zero_point = torch.tensor([0, 1], dtype=torch.int)
-        complex_scale = torch.tensor([1 + 2j, 1 + 2j])
-        complex_zero_point = torch.tensor([1 + 2j, 1 + 2j])
-        for scale, zero_point, name in (
-            (complex_scale, real_zero_point, "scale"),
-            (real_scale, complex_zero_point, "zero_point"),
-        ):
-            msg = f"{name} must be a real tensor"
-            with self.assertRaisesRegex(ValueError, msg):
-                torch.quantize_per_tensor(x, scale[:1], zero_point[:1], torch.qint8)
-            with self.assertRaisesRegex(ValueError, msg):
-                torch.quantize_per_tensor([x, x], scale, zero_point, torch.qint8)
-        with self.assertRaisesRegex(ValueError, "scale must be a real tensor"):
-            torch.quantize_per_tensor(x, torch.tensor([1 + 0j]), real_zero_point[:1], torch.qint8)
-        torch.quantize_per_tensor(x, real_scale[:1], real_zero_point[:1], torch.qint8)
-        torch.quantize_per_tensor([x, x], real_scale, real_zero_point, torch.qint8)
+        for val in (1 + 2j, 1 + 0j):
+            complex_qparam = torch.tensor([val, val])
+            for scale, zero_point, single_name, list_name in (
+                (complex_qparam, real_zero_point, "scale", "scales"),
+                (real_scale, complex_qparam, "zero_point", "zero_points"),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"quantize_per_tensor: {single_name} must be a real tensor",
+                ):
+                    torch.quantize_per_tensor(
+                        x, scale[:1], zero_point[:1], torch.qint8
+                    )
+                for inputs in ([x, x], []):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"quantize_per_tensor: {list_name} must be a real tensor",
+                    ):
+                        torch.quantize_per_tensor(
+                            inputs, scale, zero_point, torch.qint8
+                        )
+        q = torch.quantize_per_tensor(
+            x, real_scale[:1], real_zero_point[:1], torch.qint8
+        )
+        self.assertEqual(q.q_scale(), 0.5)
+        self.assertEqual(q.q_zero_point(), 0)
+        q_list = torch.quantize_per_tensor(
+            [x, x], real_scale, real_zero_point, torch.qint8
+        )
+        self.assertEqual(len(q_list), 2)
+        self.assertEqual(q_list[0].q_scale(), 0.5)
+        self.assertEqual(q_list[0].q_zero_point(), 0)
+        self.assertEqual(q_list[1].q_scale(), 0.25)
+        self.assertEqual(q_list[1].q_zero_point(), 1)
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            fx = torch.empty(2, 2)
+            f_real_scale = torch.empty(2)
+            f_real_zp = torch.empty(2, dtype=torch.int)
+            f_complex = torch.empty(2, dtype=torch.complex64)
+            for scale, zp, single_name, list_name in (
+                (f_complex, f_real_zp, "scale", "scales"),
+                (f_real_scale, f_complex, "zero_point", "zero_points"),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"quantize_per_tensor: {single_name} must be a real tensor",
+                ):
+                    torch.quantize_per_tensor(fx, scale[:1], zp[:1], torch.qint8)
+                for inputs in ([fx, fx], []):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"quantize_per_tensor: {list_name} must be a real tensor",
+                    ):
+                        torch.quantize_per_tensor(inputs, scale, zp, torch.qint8)
+            fq = torch.quantize_per_tensor(
+                fx, f_real_scale[:1], f_real_zp[:1], torch.qint8
+            )
+            self.assertEqual(fq.shape, fx.shape)
+            fq_list = torch.quantize_per_tensor(
+                [fx, fx], f_real_scale, f_real_zp, torch.qint8
+            )
+            self.assertEqual(len(fq_list), 2)
+            self.assertEqual(fq_list[0].shape, fx.shape)
+            self.assertEqual(fq_list[1].shape, fx.shape)
 
     def test_per_tensor_qtensor_to_memory_format(self):
         n = np.random.randint(1, 10)

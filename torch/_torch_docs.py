@@ -13824,8 +13824,10 @@ Converts a float tensor to a quantized tensor with given scale and zero point.
 
 Arguments:
     input (Tensor): float tensor or list of tensors to quantize
-    scale (float or Tensor): scale to apply in quantization formula
-    zero_point (int or Tensor): offset in integer value that maps to float zero
+    scale (float or Tensor): scale to apply in quantization formula.
+        Tensor inputs must be real (non-complex).
+    zero_point (int or Tensor): offset in integer value that maps to float zero.
+        Tensor inputs must be real (non-complex).
     dtype (:class:`torch.dtype`): the desired data type of returned tensor.
         Has to be one of the quantized dtypes: ``torch.quint8``, ``torch.qint8``, ``torch.qint32``
 

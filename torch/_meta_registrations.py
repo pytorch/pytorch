@@ -3389,8 +3389,31 @@ def check_dim_size(tensor, dim, dim_size, size):
 
 @register_meta(aten.quantize_per_tensor)
 def meta_quantize_per_tensor(
-    input: torch.Tensor, scale: float, zero_point: int, dtype: torch.dtype
-) -> torch.Tensor:
+    input: Tensor | Sequence[Tensor],
+    scale: float | Tensor,
+    zero_point: int | Tensor,
+    dtype: torch.dtype,
+) -> Tensor | list[Tensor]:
+    scale_name = "scales" if isinstance(input, Sequence) else "scale"
+    zero_point_name = "zero_points" if isinstance(input, Sequence) else "zero_point"
+    if isinstance(scale, Tensor):
+        torch._check_value(
+            not scale.is_complex(),
+            lambda: (
+                f"quantize_per_tensor: {scale_name} must be a real tensor, "
+                f"but got {scale.dtype}"
+            ),
+        )
+    if isinstance(zero_point, Tensor):
+        torch._check_value(
+            not zero_point.is_complex(),
+            lambda: (
+                f"quantize_per_tensor: {zero_point_name} must be a real tensor, "
+                f"but got {zero_point.dtype}"
+            ),
+        )
+    if isinstance(input, Sequence):
+        return [torch.empty_like(t) for t in input]
     return torch.empty_like(input)
 
 
