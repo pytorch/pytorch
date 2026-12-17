@@ -20,6 +20,8 @@ from typing_extensions import TypedDict
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from torch.autograd.profiler_util import FunctionEvent
+
 
 # What ``load_chrome_trace`` makes of JSON text. A number with a fraction or
 # an exponent is a ``Decimal``, so that it stays the number the file has.
@@ -398,3 +400,147 @@ def assert_chrome_traces_equal(
             f"old: {old_event}\nnew: {new_event}\n"
             + _describe_how_events_differ(old_event or "{}", new_event or "{}")
         )
+
+
+# A ``FunctionEvent`` or ``FunctionEventAvg`` as what is compared of it, by
+# name.
+FunctionEventRecord: TypeAlias = dict[str, object]
+
+# The attributes of a ``FunctionEvent`` that are compared as they are.
+_COMPARED_FUNCTION_EVENT_ATTRIBUTES = (
+    "name",
+    "overload_name",
+    "trace_name",
+    "device_type",
+    "device_index",
+    "device_resource_id",
+    "use_device",
+    "thread",
+    "fwd_thread",
+    "id",
+    "node_id",
+    "external_id",
+    "linked_correlation_id",
+    "sequence_nr",
+    "scope",
+    "is_async",
+    "is_remote",
+    "is_legacy",
+    "is_user_annotation",
+    "is_python_function",
+    "activity_type",
+    "flow_id",
+    "flow_type",
+    "flow_start",
+    "input_shapes",
+    "structured_input_shapes",
+    "structured_input_strides",
+    "input_dtypes",
+    "concrete_inputs",
+    "kwinputs",
+    "stack",
+    "flops",
+    "count",
+    "cpu_memory_usage",
+    "device_memory_usage",
+    "self_cpu_memory_usage",
+    "self_device_memory_usage",
+    "metadata",
+    "python_id",
+    "python_parent_id",
+    "python_module_id",
+)
+
+# The attributes of both that are times in microseconds: sums of floats,
+# compared rounded to whole nanoseconds.
+_COMPARED_TIME_ATTRIBUTES = (
+    "cpu_time_total",
+    "self_cpu_time_total",
+    "device_time_total",
+    "self_device_time_total",
+)
+
+
+def _build_record_from_function_event(event: FunctionEvent) -> FunctionEventRecord:
+    """Builds the record of one event of ``events()``.
+
+    Its attributes by name, its times, start and end in whole nanoseconds,
+    its kernels, and its parent and its children as (name, start) pairs. An
+    attribute that the event lacks is None.
+    """
+    record: FunctionEventRecord = {
+        name: getattr(event, name, None) for name in _COMPARED_FUNCTION_EVENT_ATTRIBUTES
+    }
+
+    for name in _COMPARED_TIME_ATTRIBUTES:
+        record[f"{name}_ns"] = round(getattr(event, name) * 1000)
+
+    record["start_ns"] = round(event.time_range.start * 1000)
+    record["end_ns"] = round(event.time_range.end * 1000)
+
+    record["kernels"] = [
+        (kernel.name, kernel.device, round(kernel.duration * 1000))
+        for kernel in event.kernels
+    ]
+
+    parent = event.cpu_parent
+    record["cpu_parent"] = (
+        (parent.name, round(parent.time_range.start * 1000)) if parent else None
+    )
+
+    record["cpu_children"] = [
+        (child.name, round(child.time_range.start * 1000))
+        for child in event.cpu_children
+    ]
+
+    return record
+
+
+def _assert_records_equal(
+    old: Sequence[FunctionEventRecord], new: Sequence[FunctionEventRecord], what: str
+) -> None:
+    """Raises ``AssertionError`` unless the two lists hold equal records in the
+    same order.
+
+    ``what`` names the records in the error. The error shows the first pair
+    that differs, by the keys whose values differ, and says how many pairs do.
+    """
+    differing = [
+        (old_record, new_record)
+        for old_record, new_record in itertools.zip_longest(old, new, fillvalue={})
+        if old_record != new_record
+    ]
+
+    if differing:
+        old_record, new_record = differing[0]
+        keys = sorted(
+            key
+            for key in old_record.keys() | new_record.keys()
+            if key not in old_record
+            or key not in new_record
+            or old_record[key] != new_record[key]
+        )
+        old_shown = {key: old_record.get(key) for key in keys}
+        new_shown = {key: new_record.get(key) for key in keys}
+
+        raise AssertionError(
+            f"{len(differing)} {what} differ; there are {len(old)} old ones and "
+            f"{len(new)} new ones. The first:\nold: {old_shown}\nnew: {new_shown}"
+        )
+
+
+def assert_function_events_equal(
+    old: Sequence[FunctionEvent], new: Sequence[FunctionEvent]
+) -> None:
+    """Raises ``AssertionError`` unless ``new`` holds the events of ``old``, in
+    the same order.
+
+    ``old`` and ``new`` are two ``events()`` results of one profile. An event
+    is compared by its attributes, its times in whole nanoseconds, its
+    kernels, its parent and its children.
+    """
+    _assert_records_equal(
+        [_build_record_from_function_event(event) for event in old],
+        [_build_record_from_function_event(event) for event in new],
+        "events",
+    )
