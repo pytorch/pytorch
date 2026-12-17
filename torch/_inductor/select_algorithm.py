@@ -137,6 +137,15 @@ extern_kernels = KernelNamespace()
 WORKSPACE_ARG_PLACEHOLDER = "ws_placeholder"
 
 
+def _normalize_workspace_args(
+    workspace_arg: WorkspaceArg | None = None,
+    workspace_args: Sequence[WorkspaceArg] = (),
+) -> tuple[WorkspaceArg, ...]:
+    if workspace_arg is None:
+        return tuple(workspace_args)
+    return (workspace_arg, *workspace_args)
+
+
 @dataclasses.dataclass
 class BenchmarkTensors:
     """Represents a set of inputs and outputs for autotuning with a template"""
@@ -609,6 +618,7 @@ class TritonTemplateKernel(TritonKernel):
         epilogue_fn=identity,
         subgraphs: list[ir.ComputedBuffer] | None = None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         prologue_loads_all_named_inputs=False,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
@@ -701,10 +711,12 @@ class TritonTemplateKernel(TritonKernel):
         # For Templated Attention this can be a list of ir.Subgraph
         self.subgraphs: list[ir.ComputedBuffer] | None = subgraphs
 
-        # Some templates use extra global memory as a workspace
-        self.workspace_arg = workspace_arg
-        if workspace_arg is not None:
-            self.args.workspace_args.append(workspace_arg)
+        # Some templates use extra global memory as workspaces
+        self.workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+        self.workspace_arg = (
+            self.workspace_args[0] if len(self.workspace_args) == 1 else workspace_arg
+        )
+        self.args.workspace_args.extend(self.workspace_args)
 
         # The following attributes (body, template_mask, output_val) are all
         # used for triton kernel codegen.
@@ -2286,8 +2298,8 @@ class TritonTemplateKernel(TritonKernel):
         call_args.extend(additional_call_args)
         arg_types.extend(additional_arg_types)
 
-        if self.workspace_arg is not None:
-            wrapper.generate_workspace_allocation(self.workspace_arg)
+        for ws in self.workspace_args:
+            wrapper.generate_workspace_allocation(ws)
 
         # Use FixedGrid which properly handles grid values passed as arguments
         inductor_meta = FixedGrid.setup_grid_as_args() if additional_call_args else None
@@ -2302,8 +2314,8 @@ class TritonTemplateKernel(TritonKernel):
             triton=True,
         )
         self._emit_post_kernel_code(wrapper, name)
-        if self.workspace_arg is not None:
-            wrapper.generate_workspace_deallocation(self.workspace_arg)
+        for ws in reversed(self.workspace_args):
+            wrapper.generate_workspace_deallocation(ws)
 
     def _emit_post_kernel_code(self, wrapper, kernel_name: str) -> None:
         """Hook for subclasses to emit code after kernel call, before workspace dealloc."""
@@ -3122,7 +3134,9 @@ class GeneratedCodeCache:
         tma_load_for_template_epilogue: bool,
         transpose_discontiguous_tensor_descriptors_override: bool | None,
         subgraphs: list[ir.Buffer] | None,  # has to be none to cache
-        workspace_arg: WorkspaceArg | None,  # has to be none to cache
+        workspace_args: WorkspaceArg
+        | Sequence[WorkspaceArg]
+        | None,  # has to be none/empty to cache
         layout: ir.Layout,
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
@@ -3162,7 +3176,7 @@ class GeneratedCodeCache:
         if (
             has_flexible_layout()
             or subgraphs is not None
-            or workspace_arg is not None
+            or bool(workspace_args)
             or epilogue_fn_hash is None
         ):
             return None
@@ -3327,7 +3341,7 @@ class TritonTemplate(KernelTemplate):
         epilogue_fn: Callable[..., Any] | None,
         epilogue_fn_hash: str | None,
         subgraphs: list[ir.Buffer] | None,
-        workspace_arg: WorkspaceArg | None,
+        workspace_args: Sequence[WorkspaceArg],
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         layout: ir.Layout,
@@ -3375,7 +3389,7 @@ class TritonTemplate(KernelTemplate):
                 tma_load_for_template_epilogue,
                 transpose_discontiguous_tensor_descriptors_override,
                 subgraphs,
-                workspace_arg,
+                workspace_args,
                 layout,
                 num_consumer_groups,
                 num_buffers_warp_spec,
@@ -3426,7 +3440,7 @@ class TritonTemplate(KernelTemplate):
             return self.kernel_type(
                 kernel_name=kernel_name,
                 output_node=fake_out,
-                workspace_arg=workspace_arg,
+                workspace_args=workspace_args,
                 use_jit=False,
                 hint_override=hint_override,
                 tma_store=tma_store,
@@ -3571,6 +3585,7 @@ class TritonTemplate(KernelTemplate):
         mutated_inputs: list[ir.IRNode] | None = None,
         call_sizes: Sequence[sympy.core.symbol.Symbol] | None = None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         generate_with_caching=False,
         hint_override: int | None = None,
         tma_store: bool = False,
@@ -3614,6 +3629,8 @@ class TritonTemplate(KernelTemplate):
         if call_sizes is None:
             call_sizes = layout.size
 
+        all_workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+
         result = self.generate_and_load(
             input_nodes,
             num_stages,
@@ -3625,7 +3642,7 @@ class TritonTemplate(KernelTemplate):
             epilogue_fn,
             epilogue_fn_hash,
             subgraphs,
-            workspace_arg,
+            all_workspace_args,
             num_consumer_groups,
             num_buffers_warp_spec,
             layout,
@@ -3677,39 +3694,45 @@ class TritonTemplate(KernelTemplate):
 
         # Extract workspace metadata for async autotuning (don't create tensor here
         # as it can't be pickled for subprocess communication)
-        workspace_size_bytes: int | None = None
-        workspace_zero_fill = False
-        workspace_args = []
-        if workspace_arg is not None:
-            ws_count = V.graph.sizevars.optimization_hint(workspace_arg.count)
-            workspace_size_bytes = ws_count * get_dtype_size(workspace_arg.dtype)
-            workspace_zero_fill = (
-                workspace_arg.zero_mode != WorkspaceZeroMode.UNINITIALIZED
+        workspace_specs: tuple[tuple[int, bool], ...] = tuple(
+            (
+                V.graph.sizevars.optimization_hint(ws.count) * get_dtype_size(ws.dtype),
+                ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED,
             )
-
-            workspace_args.append(WORKSPACE_ARG_PLACEHOLDER)
+            for ws in all_workspace_args
+        )
+        workspace_placeholders = [WORKSPACE_ARG_PLACEHOLDER] * len(all_workspace_args)
 
         options = result.kernel_options
 
         def make_kernel_render(out_node, hint_override: int | None = None):
             if result is None:
                 raise AssertionError("result must not be None")
-            # Create a new unique name for the workspace arg buffer for each render
-            # to prevent buffer reuse of the same workspace arg
-            kernel_workspace_arg = workspace_arg
-            if workspace_arg is not None:
-                kernel_workspace_arg = WorkspaceArg(
-                    count=workspace_arg.count,
-                    zero_mode=workspace_arg.zero_mode,
-                    device=workspace_arg.device,
-                    outer_name=WorkspaceArg.unique_name(),
-                    inner_name=workspace_arg.inner_name,
-                    dtype=workspace_arg.dtype,
+            # ZERO_PER_GRAPH workspaces are re-zeroed by the kernel on exit, so
+            # they are shareable and keep the stable name from the heuristic:
+            # the wrapper then folds every call site into one allocation plus
+            # one zero-fill per graph (see WorkspaceArg.shared_name).  Every
+            # other mode needs a fresh name per render to prevent buffer reuse
+            # of a workspace a kernel may have left dirty.
+            kernel_workspace_args = tuple(
+                WorkspaceArg(
+                    count=ws.count,
+                    zero_mode=ws.zero_mode,
+                    device=ws.device,
+                    outer_name=(
+                        ws.outer_name
+                        if ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH
+                        else WorkspaceArg.unique_name()
+                    ),
+                    inner_name=ws.inner_name,
+                    dtype=ws.dtype,
                 )
+                for ws in all_workspace_args
+            )
             kernel = self.kernel_type(
                 kernel_name=str(Placeholder.KERNEL_NAME),
                 output_node=out_node,
-                workspace_arg=kernel_workspace_arg,
+                workspace_args=kernel_workspace_args,
                 use_jit=False,
                 hint_override=hint_override,
                 tma_store=tma_store,
@@ -3751,7 +3774,7 @@ class TritonTemplate(KernelTemplate):
             module_path=result.mod.__file__,
             module_cache_key=result.mod.key,
             kernel_name=f"triton_{self.name}",
-            extra_args=[*extra_args, *workspace_args, *grid],
+            extra_args=[*extra_args, *workspace_placeholders, *grid],
             num_stages=num_stages,
             num_warps=num_warps,
             num_consumer_groups=num_consumer_groups,
@@ -3759,8 +3782,7 @@ class TritonTemplate(KernelTemplate):
             matrix_instr_nonkdim=kwargs.get("matrix_instr_nonkdim", 0),
             waves_per_eu=kwargs.get("waves_per_eu", 0),
             kpack=kwargs.get("kpack", 2),
-            workspace_size=workspace_size_bytes,
-            workspace_zero_fill=workspace_zero_fill,
+            workspace_specs=workspace_specs,
             input_tensor_meta=TensorMeta.from_irnodes(kernel_input_nodes),  # type: ignore[arg-type]
             output_tensor_meta=TensorMeta.from_irnodes(layout),
         )
@@ -3812,7 +3834,7 @@ class TritonTemplate(KernelTemplate):
                 **{k: kwargs[k] for k in CONV_TUNABLE_KEYS if k in kwargs},
             },
             mutated_inputs=mutated_inputs,
-            workspace_arg=workspace_arg,
+            workspace_args=all_workspace_args,
             load_input_fusion_allowed_inputs=result.load_input_fusion_allowed_inputs,
             store_output_fusion_allowed_inputs=(
                 result.store_output_fusion_allowed_inputs
@@ -3961,6 +3983,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         log_info: dict[str, PrimitiveInfoType | list[PrimitiveInfoType]] | None = None,
         mutated_inputs=None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
@@ -3980,7 +4003,10 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             }
         )
         self.mutated_inputs = mutated_inputs
-        self.workspace_arg = workspace_arg
+        self.workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+        self.workspace_arg = (
+            self.workspace_args[0] if len(self.workspace_args) == 1 else workspace_arg
+        )
         self.load_input_fusion_allowed_inputs = (
             load_input_fusion_allowed_inputs
             if load_input_fusion_allowed_inputs is not None
@@ -4146,10 +4172,101 @@ class ExternKernelCaller(ChoiceCaller):
         return f"ExternKernelCaller({self.choice.call_name()})"
 
     def benchmark(self, *args, out):
+        """Time this extern candidate, in the TunableOp worker where possible.
+
+        Routed GEMMs are timed in the worker so hipBLASLt tuning cannot abort
+        or hang this process; every other path times inline with tuning off.
+        """
         if self.bmreq is None:
             raise AssertionError("self.bmreq must not be None")
+
+        from . import tunableop
+
+        # is_enabled() reports only that the process has CUDA and a mode set;
+        # submit() pins the worker to the current CUDA device, so a CPU extern
+        # candidate must not be routed there. Route only GEMMs TunableOp tunes
+        # (_TUNABLEOP_ROUTING_CHOICES -- the ladder's set plus bias_addmm):
+        # other extern kernels -- convolutions,
+        # grouped/sparse GEMMs, custom-op fallbacks -- would tune GEMMs they
+        # call internally into the results file, and their bmreqs build inputs
+        # (rand_strided, zero-filled integer tensors) that mis-time them.
+        if not (
+            tunableop.is_enabled()
+            and out.is_cuda
+            and tunableop.is_tunableop_gemm(self.choice.name)
+        ):
+            return self._benchmark_inline(args, out)
+
+        # These gates are about not spending the worker on a candidate it
+        # cannot benchmark; any that says no falls through to the guarded
+        # inline timing below. routing_is_open(): a worker that has just died
+        # three times running is containing nothing, and each fault costs a
+        # kill and a cold restart. output_tensor_meta: __init__ leaves the
+        # metas [] when TensorMeta.from_irnodes raises, which fails the
+        # worker's own assertion for an arg-less benchmark -- a guaranteed
+        # kill where inline would have worked. VERIFY: the routed path never
+        # writes `out`, so the caller's expected would be an unwritten buffer.
+        if (
+            tunableop.routing_is_open()
+            and isinstance(self.bmreq.output_tensor_meta, TensorMeta)
+            and not VERIFY
+        ):
+            # Extern kernels are otherwise benchmarked inline, assuming they do not
+            # crash (see benchmark_in_sub_process); hipBLASLt tuning can abort the
+            # process or hang, so run this candidate in the TunableOp worker. In
+            # reuse mode that is also where a borrow is validated and recorded, so
+            # the time returned already reflects whichever won.
+            outcome = tunableop.submit(
+                tunableop.BenchmarkJob(
+                    self.bmreq,
+                    tuning=tunableop.is_tune_mode(),
+                    nearest_match=tunableop.is_reuse_mode(),
+                    record_borrowed=tunableop.is_reuse_mode(),
+                    # The worker is a separate process, so the mask has to travel
+                    # with the job; the context manager below only covers the
+                    # inline fallback path.
+                    dyn_dims_mask=self.tunable_dyn_dims_mask,
+                )
+            )
+            tunableop.note_routing_outcome(outcome.status)
+            if outcome.status == "ok":
+                return outcome.time
+            # Debug, not warning: submit() has already reported the fault
+            # itself, once per kind. This fires per candidate and only says
+            # what was done about it.
+            log.debug(
+                "TunableOp benchmark of %s hit %s; timing it inline instead.",
+                self.name,
+                outcome.status,
+            )
+
+        # Time the untuned kernel inline rather than dropping the candidate.
+        # Tuning must be off while doing so, or a user enable(True) lets
+        # hipBLASLt tune inline in the parent -- exactly the abort or hang
+        # the worker contains. enable(False) alone does not get there:
+        # IsTunableOpEnabled honours PYTORCH_TUNABLEOP_ENABLED=1 over the
+        # setting, so an existing exact or wildcard hit is still served and
+        # only tuning_enable(False) stops new tuning. Both are restored so
+        # later compiles see the caller's setting.
+        tunable = torch.cuda.tunable
+        was_enabled = tunable.is_enabled()
+        was_tuning = tunable.tuning_is_enabled()
+        try:
+            tunable.enable(False)
+            tunable.tuning_enable(False)
+            return self._benchmark_inline(args, out)
+        finally:
+            tunable.enable(was_enabled)
+            tunable.tuning_enable(was_tuning)
+
+    def _benchmark_inline(self, args, out):
+        # Bind to a local: entering the dynamic_dims_mask context below drops
+        # the narrowing on self.bmreq, since a context manager could reassign it.
+        bmreq = self.bmreq
+        if bmreq is None:
+            raise AssertionError("self.bmreq must not be None")
         # pyrefly: ignore[missing-attribute]
-        self.bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
+        bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
         mask = self.tunable_dyn_dims_mask
         # TunableOp only exists in CUDA/ROCm builds; gate on the output device
         # so a non-empty mask on a CPU op does not hit a missing _C binding.
@@ -4157,8 +4274,8 @@ class ExternKernelCaller(ChoiceCaller):
             with torch.cuda.tunable.dynamic_dims_mask(
                 M=mask[0], N=mask[1], K=mask[2], BATCH=mask[3]
             ):
-                return self.bmreq.benchmark(*args, out=out)
-        return self.bmreq.benchmark(*args, out=out)
+                return bmreq.benchmark(*args, out=out)
+        return bmreq.benchmark(*args, out=out)
 
     def benchmark_collective(self, *args, out):
         """
@@ -4556,17 +4673,17 @@ def _maybe_pretune_tunableop(choice: ChoiceCaller) -> None:
     Fires on every concrete extern-winner path (single-choice, deterministic,
     empty-timings fallback, best-choice) so all of them are covered, not just
     the deferred multi-template path handled by
-    Scheduler.finalize_multi_template_buffers. These paths fire while lowering,
-    before finalize() decides layouts, so a GEMM whose operand is still
-    flexible is skipped here; #201769 defers the ladder past that instead.
-    Function-local tunableop import: select_algorithm is imported widely and
-    must not gain a module-level edge.
+    Scheduler.finalize_multi_template_buffers. Queued rather than run: these
+    paths fire while lowering, before finalize() decides layouts, so reading
+    operand strides here would record placeholders. Function-local tunableop
+    import: select_algorithm is imported widely and must not gain a
+    module-level edge.
     """
     if not isinstance(choice, ExternKernelCaller):
         return
     from . import tunableop
 
-    tunableop.maybe_range_pretune(choice)
+    tunableop.queue_range_pretune(choice)
 
 
 def _classify_kernel_operation(
@@ -6158,10 +6275,20 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
             except Exception as e:
                 try:
+                    from triton.compiler.errors import CompilationError
                     from triton.runtime.autotuner import OutOfResources
 
                     if isinstance(e, OutOfResources):
                         log.warning(e)
+                        timing = float("inf")
+                    elif isinstance(e, CompilationError):
+                        # Precompile drops choices that fail to compile, but a
+                        # choice it skipped is compiled here, at benchmark time.
+                        log.exception(
+                            "Triton compilation error during autotuning for %s. "
+                            "Ignoring this choice.",
+                            choice,
+                        )
                         timing = float("inf")
                     else:
                         raise pool_exc or e
