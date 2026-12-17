@@ -62,7 +62,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, tol, toleranceOverride)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -1431,7 +1431,56 @@ class TestTorchDeviceType(TestCase):
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'avg_pool3d_backward_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
+
+    @onlyCUDA
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    @toleranceOverride({
+        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
+        torch.float16: tol(atol=1e-2, rtol=1e-2),
+        torch.float32: tol(atol=1e-5, rtol=1e-5),
+        torch.float64: tol(atol=1e-10, rtol=1e-10),
+    })
+    def test_deterministic_AvgPool3d(self, device, dtype):
+        # Overlapping windows (the former atomicAdd path) with padding, ceil_mode,
+        # count_include_pad=False, divisor_override, unequal per-dim params,
+        # unbatched input and channels_last_3d, a window wider than the
+        # column-sum fast path, a width below the 4 elements per thread, plus
+        # the stride-1 and non-overlapping paths.
+        for shape, kernel, stride, padding, ceil_mode, count_include_pad, divisor, channels_last in (
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), False, True, None, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), True, False, None, False),
+            ((2, 3, 9, 11, 13), (3, 2, 4), (1, 2, 3), (1, 1, 2), True, False, None, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (1, 1, 1), (1, 1, 1), False, False, None, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), False, True, 7, False),
+            ((1, 2, 17, 5, 31), (5, 1, 7), (3, 1, 2), (2, 0, 3), True, True, 3, False),
+            ((1, 2, 4, 4, 4), (4, 4, 4), (3, 3, 3), (2, 2, 2), True, False, None, False),
+            ((3, 5, 7, 6), (2, 3, 2), (1, 2, 1), (1, 1, 0), True, False, None, False),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (2, 2, 2), (1, 1, 1), True, False, None, True),
+            ((2, 3, 9, 11, 13), (3, 3, 3), (1, 1, 1), (0, 0, 0), False, True, None, False),
+            ((2, 3, 9, 11, 13), (2, 2, 2), (2, 2, 2), (0, 0, 0), False, True, None, False),
+            ((1, 2, 5, 6, 20), (3, 2, 9), (1, 1, 1), (1, 1, 4), False, False, None, False),
+            ((2, 3, 6, 5, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1), True, True, None, False),
+        ):
+            input_tensor = make_tensor(shape, device=device, dtype=dtype, low=-1, high=1)
+            if channels_last:
+                input_tensor = input_tensor.contiguous(memory_format=torch.channels_last_3d)
+            out = torch.nn.functional.avg_pool3d(
+                input_tensor, kernel, stride, padding, ceil_mode, count_include_pad, divisor
+            )
+            grad_out = make_tensor(out.shape, device=device, dtype=dtype, low=-1, high=1)
+            args = (kernel, stride, padding, ceil_mode, count_include_pad, divisor)
+
+            # The default path is the deterministic one.
+            grad_in_1 = torch.ops.aten.avg_pool3d_backward(grad_out, input_tensor, *args)
+            with DeterministicGuard(True):
+                grad_in_2 = torch.ops.aten.avg_pool3d_backward(grad_out, input_tensor, *args)
+            self.assertEqual(grad_in_1, grad_in_2, atol=0, rtol=0)
+
+            ref = torch.ops.aten.avg_pool3d_backward(
+                grad_out.cpu().double(), input_tensor.cpu().double(), *args
+            ).to(dtype)
+            self.assertEqual(grad_in_1.cpu(), ref)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_AdaptiveAvgPool2d(self, device):
