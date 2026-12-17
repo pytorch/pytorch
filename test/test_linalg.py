@@ -9719,6 +9719,14 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         fn(x, k, out=out)
         self.assertEqual(out, fn(x, k))
 
+    @onlyCPU
+    @parametrize("fn", [subtest(torch.triu, name="triu"), subtest(torch.tril, name="tril")])
+    def test_triu_tril_out_expanded_batch(self, device, fn):
+        x = make_tensor((3, 4, 4), dtype=torch.float32, device=device)
+        out = torch.zeros(1, 4, 4, device=device).expand(3, 4, 4)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            fn(x, out=out)
+
     @dtypes(*all_types_and_complex_and(torch.bool, torch.half, torch.bfloat16))
     def test_triu_tril_extreme_k_values(self, device, dtype):
         """

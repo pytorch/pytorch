@@ -155,8 +155,10 @@ void compute_triu_tril(const Tensor& self, int64_t k, const Tensor &result) {
     result_c = at::empty_like(result, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   } else if (inplace_op) {
     result_c = result;
-  } else {
+  } else if (result.is_contiguous() || isTrilTriuBatchContiguous(result, /*allow_zero_stride=*/false)) {
     result_c = std::get<1>(checkTrilTriuBatchContiguous(result, /*allow_zero_stride=*/false));
+  } else {
+    result_c = at::empty_like(result, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   }
 
   AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND4(

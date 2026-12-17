@@ -21,6 +21,28 @@ static inline int64_t batchCountTrilTriu(const Tensor& batched_matrices) {
  * Here batch contiguity is checked for tensors with greater than 4 dimensions.
  * Contiguous tensors and tensors with less than 3 dimensions pass this check
  */
+static inline bool isTrilTriuBatchContiguous(const Tensor& tensor, bool allow_zero_stride) {
+  int64_t dims = tensor.dim();
+
+  // Tensors with dimension less than 4 are handled by default
+  if (allow_zero_stride && dims <= 3) {
+    return true;
+  }
+
+  int64_t expected_stride = tensor.size(-1) * tensor.size(-2);
+  for (int64_t i = dims - 3; i >= 0; i--) {
+    // Skip trivial dimension;
+    if (allow_zero_stride && i == 0 && (tensor.stride(i) == 0 || tensor.size(i) == 1)) {
+      continue;
+    }
+    if (expected_stride != tensor.stride(i)) {
+      return false;
+    }
+    expected_stride *= tensor.size(i);
+  }
+  return true;
+}
+
 static inline std::tuple<bool, Tensor> checkTrilTriuBatchContiguous(const Tensor& tensor, bool allow_zero_stride) {
   // Complete contiguity is the most desired property, which is why
   // we return true if the tensor is contiguous
@@ -32,26 +54,10 @@ static inline std::tuple<bool, Tensor> checkTrilTriuBatchContiguous(const Tensor
       return std::make_tuple(false, tensor.as_strided(tensor.sizes(), default_strides_for_size));
     }
   }
-
-  int64_t dims = tensor.dim();
-
-  // Tensors with dimension less than 4 are handled by default
-  if (allow_zero_stride && dims <= 3) {
+  if (isTrilTriuBatchContiguous(tensor, allow_zero_stride)) {
     return std::make_tuple(true, tensor);
   }
-
-  int64_t expected_stride = tensor.size(-1) * tensor.size(-2);
-  for (int64_t i = dims - 3; i >= 0; i--) {
-    // Skip trivial dimension;
-    if (allow_zero_stride && i == 0 && (tensor.stride(i) == 0 || tensor.size(i) == 1)) {
-      continue;
-    }
-    if (expected_stride != tensor.stride(i)) {
-      return std::make_tuple(false, tensor.contiguous());
-    }
-    expected_stride *= tensor.size(i);
-  }
-  return std::make_tuple(true, tensor);
+  return std::make_tuple(false, tensor.contiguous());
 }
 
 }  // namespace at::native
