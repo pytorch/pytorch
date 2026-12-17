@@ -1983,10 +1983,8 @@ class _NoopEliminator:
         node_is_view = node_storage == src_storage
         if node_is_view:
             # Even when aliasing is expected, don't make "node is src" true.
-            output = self.graph.output_node()
-            if output in node.users and (
-                src.op == "placeholder" or output in src.users
-            ):
+            outputs = self.graph.output_node().args
+            if node in outputs and (src.op == "placeholder" or src in outputs):
                 return
         else:
             # A caller can mutate an input or another output after we return.
