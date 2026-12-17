@@ -7795,6 +7795,32 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(x[0], -1)
 
         @torch._inductor.config.patch("graph_partition", True)
+        def test_graph_partition_symint_in_scatter_index(self, device):
+            # index_copy_ lowers to a Scatter that computes the write position
+            # (`% size`) in its output_indexer. Once size is a dynamic int, the
+            # cudagraph partition launching the scatter kernel must receive it
+            # as an input.
+            def fn(keys, new, offset, size):
+                # clone so there is no input mutation, which would skip cudagraphs
+                keys = keys.clone()
+                slots = (torch.arange(new.shape[-2], device=device) + offset) % size
+                keys.index_copy_(2, slots, new)
+                return keys
+
+            opt_fn = torch.compile(fn)
+            offset = torch.tensor(3, device=device)
+            # The second size recompiles with size as a dynamic int input; later
+            # sizes reuse that graph and revisit a previously recorded size.
+            for size in (8, 12, 16, 12):
+                keys = torch.zeros(1, 2, size, 4, device=device)
+                new = torch.randn(1, 2, 1, 4, device=device)
+                expect = fn(keys, new, offset, size)
+                for _ in range(3):
+                    actual = opt_fn(keys, new, offset, size)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_unbacked_symint(self, device):
             def f(x, y):
                 x1 = x + 1
