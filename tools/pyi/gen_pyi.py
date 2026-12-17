@@ -137,8 +137,10 @@ _index_types = f"SupportsIndex | {_leaf_types} | _NestedSequence[{_leaf_types}]"
 _index_type_def = f"_Index: TypeAlias = {_index_types}  # fmt: skip"
 INDICES = "indices: _Index | tuple[_Index, ...]"
 
-# Tensor methods whose result keeps the type of `self` through
-# `__torch_function__`, so a Tensor subclass gets its own type back.
+# Initial set of Tensor methods from #87371 annotated to return Self (not an
+# exhaustive list of subclass-preserving methods). Subclasses that disable
+# __torch_function__ (nn.Parameter, nn.Buffer) still return plain Tensor at
+# runtime.
 SELF_RETURNING_TENSOR_METHODS = frozenset(
     {
         "clone",

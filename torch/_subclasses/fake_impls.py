@@ -1416,7 +1416,7 @@ def repeat_interleave_tensor(
 
         _constrain_range_for_size(output_size)
         # TODO: consider a memo
-    return repeats.new_empty(output_size)  # type: ignore[return-value]
+    return repeats.new_empty(output_size)
 
 
 @register_op_impl(torch.ops.aten.item.default)
@@ -1544,7 +1544,7 @@ def _padded_dense_to_jagged_forward(
         _constrain_range_for_size(total_L, min=0, max=maxval)
 
     output_shape = (total_L, *padded.shape[2:])
-    return padded.new_empty(output_shape)  # type: ignore[return]
+    return padded.new_empty(output_shape)
 
 
 def _compute_slice_index(size: IntLikeType, index: IntLikeType) -> IntLikeType | None:
@@ -1685,7 +1685,7 @@ def masked_select(
 
     _constrain_range_for_size(nnz, max=maxval)
 
-    return self.new_empty((nnz,))  # type: ignore[return]
+    return self.new_empty((nnz,))
 
 
 @register_op_impl(torch.ops.aten._assert_tensor_metadata.default)
@@ -2393,20 +2393,20 @@ def bincount(
     )
 
     if not has_free_symbols(inputs.numel()) and inputs.numel() == 0:
-        return inputs.new_empty(minlength, dtype=torch.int64)  # type: ignore[return]
+        return inputs.new_empty(minlength, dtype=torch.int64)
 
     new_size = fake_mode.shape_env.create_unbacked_symint()
 
     _constrain_range_for_size(new_size)
     torch._check(new_size >= minlength)
     if weights is None:
-        return inputs.new_empty(new_size, dtype=torch.int64)  # type: ignore[return]
+        return inputs.new_empty(new_size, dtype=torch.int64)
 
     if weights.device.type == "mps":
         dtype = torch.float32
     else:
         dtype = weights.dtype if weights.dtype == torch.float32 else torch.float64
-    return weights.new_empty(new_size, dtype=dtype)  # type: ignore[return]
+    return weights.new_empty(new_size, dtype=dtype)
 
 
 @register_op_impl(torch.ops.aten._pack_padded_sequence.default)
@@ -2437,7 +2437,7 @@ def _pack_padded_sequence(
     res_size = inputs.shape[1:]
     packed_data = inputs.new_empty(res_size)
     batch_size = inputs.new_empty((new_batch_size,))
-    return (packed_data, batch_size)  # type: ignore[return]
+    return (packed_data, batch_size)
 
 
 def _fake_alias(fake_mode: FakeTensorMode, x: FakeTensor) -> FakeTensor:
