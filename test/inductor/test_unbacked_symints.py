@@ -2071,6 +2071,60 @@ class TestUnbackedSymints(InductorTestCase):
                 self.assertEqual(t.grad, r.grad, atol=2e-3, rtol=2e-3)
         self.assertEqual(cnt.frame_count, 1)
 
+    @skipCPUIf(True, "flex_attention backward needs an accelerator")
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_backed_flex_attention_kv_broadcast_backward(self, device, backend):
+        from functorch.compile import make_boxed_func
+        from torch._dynamo.backends.common import aot_autograd
+        from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+        # A backed query batch broadcasting a batch-1 key and value keeps the
+        # backward's existing branch, which sums the key/value grads to batch 1,
+        # and traces no runtime asserts. Main behaves the same, so this guards
+        # against regressions.
+        def fn(q, k, v):
+            block_mask = BlockMask.from_kv_blocks(
+                torch.ones(q.size(0), 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(q.size(0), 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        bw_graphs = []
+
+        def boxed(gm, _):
+            return make_boxed_func(gm.forward)
+
+        def capture_bw(gm, example_inputs):
+            bw_graphs.append(gm)
+            return boxed(gm, example_inputs)
+
+        backend_name = backend
+        if backend == "aot_eager":
+            backend = aot_autograd(fw_compiler=boxed, bw_compiler=capture_bw)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for batch in (4, 3):
+            q = torch.randn(batch, 2, 128, 16, device=device, requires_grad=True)
+            k, v = (
+                torch.randn(1, 2, 128, 16, device=device, requires_grad=True)
+                for _ in range(2)
+            )
+            torch._dynamo.mark_dynamic(q, 0)
+            ref = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            compiled(q, k, v).sum().backward()
+            fn(*ref).sum().backward()
+            for t, r in zip((q, k, v), ref):
+                self.assertEqual(t.grad, r.grad, atol=2e-3, rtol=2e-3)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(len(bw_graphs), int(backend_name == "aot_eager"))
+        hop = torch.ops.higher_order.flex_attention_backward
+        for gm in bw_graphs:
+            self.assertNotIn("_assert_scalar", gm.code)
+            grad_k = [n.meta["val"][1] for n in gm.graph.nodes if n.target is hop]
+            self.assertEqual([g.shape[0] for g in grad_k], [1])
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):
