@@ -104,8 +104,9 @@ For PT2-D issues, choose a distributed sub-queue using SKILL.md Step 3.1 and kee
 | Situation | Why redirect |
 |-----------|--------------|
 | MKLDNN-specific codegen bug | `oncall: cpu inductor` owns MKLDNN |
-| Export-only issue with no compile involvement | `oncall: export` owns it |
 | Bug in DTensor's tensor subclass implementation | Choose the distributed sub-queue using SKILL.md Step 3.1 |
+
+**Export issues (`oncall: export`):** Export oncall is merged into PT2 oncall, so `oncall: export` is **not** a redirect. Apply `oncall: export` (plus specific modules such as `module: aotinductor`, `module: nativert`, `module: dynamic shapes`, or `module: dynamo` when applicable) and continue through full triage.
 
 **The test:** Ask "where would the fix need to be made?" If the fix is in PT2 code, PT2 owns it.
 
@@ -218,6 +219,7 @@ For `topic: fuzzer` issues:
 - `module: cuda graphs` - CUDA graph capture/replay
 - `module: flex attention` - Flex attention API
 - `module: helion` - Helion DSL kernel authoring, compilation, and inductor fusion
+- `oncall: export` - `torch.export` and AOTInductor issues (not a redirect; part of PT2 triage — add `module: aotinductor` / `module: nativert` / other modules when applicable)
 
 ### Holistic Areas
 - `module: compile ux` - Error messages, APIs, programming model
@@ -233,7 +235,6 @@ For `topic: fuzzer` issues:
 
 ### Redirects
 - `oncall: cpu inductor` - CPU/MKLDNN issues
-- `oncall: export` - Export-specific issues
 - Distributed training issues - choose the sub-queue using SKILL.md Step 3.1
 
 ### CPU Inductor Routing
