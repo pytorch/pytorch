@@ -934,7 +934,10 @@ int QueuePair::state() {
 
 QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
   TORCH_CHECK_VALUE(port >= 1, "port must be 1 or more");
+  TORCH_CHECK_VALUE(gidIndex >= 0, "gid index must not be negative");
   TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint32_t qpNum = checked()->qp_num;
   auto& context = pd_->context();
   PortAttr attr = context->queryPort(port);
   TORCH_CHECK(
@@ -945,7 +948,7 @@ QPInfo QueuePair::localInfo(uint8_t port, int gidIndex, uint32_t psn) {
       " has invalid active_mtu ",
       attr.activeMtu);
   QPInfo info{};
-  info.qpNum = qpNum();
+  info.qpNum = qpNum;
   info.psn = psn;
   info.lid = attr.lid;
   info.gid = context->queryGid(port, gidIndex);

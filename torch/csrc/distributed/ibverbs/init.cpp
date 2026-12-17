@@ -658,6 +658,7 @@ Returns:
           },
           py::arg("send_cq"),
           py::arg("recv_cq"),
+          py::kw_only(),
           py::arg("max_send_wr") = 256,
           py::arg("max_recv_wr") = 256,
           py::arg("max_send_sge") = 1,
