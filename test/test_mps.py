@@ -11609,20 +11609,23 @@ print((out != 1).sum().item())
         self.assertEqual(int(self._run_mpp_gemm(script)), 0)
 
     def test_mpp_gemm_broadcast_batch(self, device):
-        # An unaligned A can be packed once. Folding the batch into K would also copy every plane of B.
+        # Neither a shared A nor a single output column needs a full batch copy.
         script = f"""
 import torch
 batch, k = 4, 64
-a = torch.ones(k + 1, device={device!r}, dtype=torch.half)[1:].expand(batch, 1, k)
+unaligned = torch.ones(batch * k + 1, device={device!r}, dtype=torch.half)[1:].view(batch, 1, k)
+a = unaligned[:1].expand_as(unaligned)
 b = torch.ones(k, k, device={device!r}, dtype=torch.half).expand(batch, -1, -1)
 weights = b.contiguous()
 # All batches contribute to the same output tile. Apply the bias only once.
 rows = torch.ones(batch, 16384, k, device={device!r}, dtype=torch.half)
 bias = torch.ones_like(a[0])
 with torch.autograd.profiler.profile(record_shapes=True) as prof:
+    col = torch.bmm(unaligned, weights[:, :, :1])
     x = torch.bmm(a, weights)
     y = torch.addbmm(bias, rows, b, alpha=0.5, beta=3)
     z = torch.addbmm(bias[:, :1], a, b[:, :, :1], alpha=0.5, beta=3)
+torch.testing.assert_close(col, torch.full_like(col, k))
 torch.testing.assert_close(x, torch.full_like(x, k))
 torch.testing.assert_close(y, torch.full_like(y, batch * k * 0.5 + 3))
 torch.testing.assert_close(z, torch.full_like(z, batch * k * 0.5 + 3))
@@ -11630,6 +11633,18 @@ clones = [e.input_shapes[0] for e in prof.function_events if e.name == "aten::cl
 print([shape for shape in clones if batch in shape])
 """
         self.assertEqual(self._run_mpp_gemm(script), "[]")
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_mpp_addbmm_out_overlaps_bias(self, device, dtype):
+        # Both output halves read the same column from the first half.
+        script = f"""
+import torch
+out = torch.ones(8, 8, device={device!r}, dtype={dtype})
+a, b = out.new_ones((2, 8, 32)), out.new_ones((2, 32, 8))
+torch.addbmm(out[:, 3:4], a, b, out=out)
+torch.testing.assert_close(out, torch.full_like(out, 2 * 32 + 1))
+"""
+        self._run_mpp_gemm(script)
 
     @parametrize("batch,size", [(2, 2048), (5, 255)])
     def test_mpp_addbmm_broadcast_workspace(self, device, batch, size):

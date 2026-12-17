@@ -660,7 +660,7 @@ std::tuple<MPSGraphTensor*, MPSGraphTensor*, MPSGraphTensor*> do_mm(MPSGraph* gr
 
 // Also opts mm, addmm, bmm, baddbmm and addbmm into the MPP GEMM kernels.
 bool always_use_metal() {
-  static const bool value = c10::utils::has_env("PYTORCH_MPS_PREFER_METAL");
+  static const bool value = c10::utils::check_env("PYTORCH_MPS_PREFER_METAL").value_or(false);
   return value;
 }
 
@@ -781,6 +781,23 @@ bool try_mpp_gemm(const Tensor& A,
   // Bind out as a placeholder when the kernel skips the bias read.
   const bool add = bias.defined() && beta.toDouble() != 0;
   const auto expanded_bias = add ? bias.expand_as(out) : out;
+  const bool bias_is_c = add && expanded_bias.is_alias_of(out);
+  // Snapshot only distinct bias values before any tile can overwrite them.
+  if (bias_is_c && !expanded_bias.is_set_to(out)) {
+    auto src = bias;
+    for (const auto d : c10::irange(bias.dim())) {
+      if (bias.stride(d) == 0) {
+        src = src.narrow(d, 0, 1);
+      }
+    }
+    src = src.clone();
+    // Release the snapshot before allocating addbmm's partials.
+    if (sum_batches && !out.is_alias_of(A) && !out.is_alias_of(B)) {
+      out.copy_(src);
+      src = out;
+    }
+    return try_mpp_gemm(A, B, out, src, alpha, beta);
+  }
   const float alpha_value = alpha.toFloat(), beta_value = add ? beta.toFloat() : 0.0f;
 
   // With both inputs broadcast, every product is A[0] @ B[0].
@@ -826,17 +843,14 @@ bool try_mpp_gemm(const Tensor& A,
     return true;
   }
   const auto a = resolve_gemm_operand(A), b = resolve_gemm_operand(B);
-  const auto& tuning = gemm_tuning(dt);
-  // A contiguous view can still start at an unaligned offset. Clone thin A to allow staged loads.
-  const bool copy_a = !a || (M <= tuning.thin_a_copy_rows && wide_load_aligned(dt, K) && (a->trans || !a->aligned));
-  if (copy_a || !b) {
+  if (!a || !b) {
     const auto pack = [](const Tensor& t) {
       if (t.dim() == 3 && t.stride(0) == 0) {
         return t.select(0, 0).clone(MemoryFormat::Contiguous).expand_as(t);
       }
       return t.clone(MemoryFormat::Contiguous);
     };
-    return try_mpp_gemm(copy_a ? pack(A) : A, b ? B : pack(B), out, expanded_bias, alpha, beta_value, workspace);
+    return try_mpp_gemm(a ? A : pack(A), b ? B : pack(B), out, expanded_bias, alpha, beta_value, workspace);
   }
 
   const auto i32 = [](int64_t value) { return c10::safe_conv<int32_t>(value); };
@@ -850,7 +864,7 @@ bool try_mpp_gemm(const Tensor& A,
     p.bias_cs = N > 1 ? i32(expanded_bias.stride(-1)) : 0;
     p.alpha = alpha_value;
     p.beta = beta_value;
-    p.bias_is_c = beta_value != 0.0f && expanded_bias.is_alias_of(out);
+    p.bias_is_c = bias_is_c;
     p.c_aligned = wide_load_aligned(out_dt, (M > 1 ? p.ldc : 0) | p.c_plane | out.storage_offset());
     return p;
   };
@@ -939,6 +953,7 @@ bool try_mpp_gemm(const Tensor& A,
                            .dtype = dt};
 
   // Accumulate into fp32 C across passes. Apply the bias only on the first pass.
+  const auto& tuning = gemm_tuning(dt);
   const auto pass_k = shape.serial_k(tuning);
   if (pass_k < K && alpha_value == 1.0f && !out.is_alias_of(A) && !out.is_alias_of(B)) {
     for (int64_t k = 0; k < K; k += pass_k) {
@@ -954,6 +969,11 @@ bool try_mpp_gemm(const Tensor& A,
   }
 
   const auto plan = mpp_gemm_plan(shape, tuning);
+  // Only full blocks stage loads. Avoid copying an entire batch to align A.
+  if (batch == 1 && M <= tuning.thin_a_copy_rows && (a->trans || !a->aligned) && b->aligned && M >= plan.tm &&
+      N >= plan.tn && K >= plan.kc && wide_load_aligned(dt, K)) {
+    return try_mpp_gemm(A.clone(MemoryFormat::Contiguous), B, out, expanded_bias, alpha, beta_value);
+  }
   if (!fits_grid(plan.grid[0], plan.threads)) {
     return split_gemm(batch > 1 ? GemmSplit::Batch : M > N ? GemmSplit::M : GemmSplit::N);
   }
