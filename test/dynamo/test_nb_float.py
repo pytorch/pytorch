@@ -183,7 +183,7 @@ class NbFloatTests(TestCase):
                 return str(e)
 
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-        self.assertIn("__float__ returned non-float", result)
+        self.assertEqual(result, fn(torch.tensor(0)))
 
     def test_float_returning_int_raises(self):
         # A numeric-but-wrong-type return (int is not float) must still raise.
@@ -200,7 +200,7 @@ class NbFloatTests(TestCase):
                 return str(e)
 
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-        self.assertIn("__float__ returned non-float (type int)", result)
+        self.assertEqual(result, fn(torch.tensor(0)))
 
     def test_float_raising_exception_propagates(self):
         class RaisingFloat:
