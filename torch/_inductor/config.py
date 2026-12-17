@@ -2095,8 +2095,9 @@ avoid_32bit_indexing_guards: bool = False
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
 # size fits, instead of guarding on the sizes. Costs a second codegen of each covered
 # kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
-# only on its first launch, when a size first passes int32, or with the graph when the
-# compile is saved into an artifact; see Kernel.compile_on_first_launch. The 64-bit
+# only on its first launch, when a size first passes int32, or with the graph in a
+# compile with torch._functorch.config.bundled_autograd_cache, which saves it into an
+# artifact; see Kernel.compile_on_first_launch. The 64-bit
 # kernel is generated with hints past int32, see codegen/simd.py
 # _int64_kernel_hint_overrides: its size_hints, from which its autotuning configs are
 # generated, and the other hint-based choices made while generating it. Choices made
