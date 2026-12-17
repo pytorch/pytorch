@@ -28,7 +28,6 @@ inline namespace CPU_CAPABILITY {
     neon_type values;                                                         \
                                                                               \
    public:                                                                    \
-    using headeronly_vector_tag = std::true_type;                             \
     using value_type = uint##bit##_t;                                         \
     using size_type = int;                                                    \
     static constexpr size_type size() {                                       \

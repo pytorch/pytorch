@@ -459,7 +459,6 @@ template <>
 class Vectorized<torch::headeronly::Float8_e4m3fn>
     : public Vectorizedf8<torch::headeronly::Float8_e4m3fn> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
   using value_type = torch::headeronly::Float8_e4m3fn;
@@ -620,7 +619,6 @@ template <>
 class Vectorized<torch::headeronly::Float8_e5m2>
     : public Vectorizedf8<torch::headeronly::Float8_e5m2> {
  public:
-  using headeronly_vector_tag = std::true_type;
   using Vectorizedf8::Vectorizedf8;
 
   using value_type = torch::headeronly::Float8_e5m2;
