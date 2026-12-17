@@ -1763,34 +1763,56 @@ class FlightRecorderHookDumpSignalSingleProcessTest(
         dump = torch._C._distributed_c10d._dump_fr_trace_file
 
         # Transient store failure after add() on attempt 0 must not re-run add().
+        # Use pg_size=1 so no background poller races on store.faults.
         store.fail_job_check = True
         with mock.patch.dict(
             os.environ,
             {"TORCHELASTIC_RUN_ID": run_id, "TORCHELASTIC_RESTART_COUNT": "0"},
         ):
-            _, h0 = self._attach(store, "g0")
+            _, h0 = self._attach(store, "g0", pg_size=1)
             self.assertEqual(store.faults, 1)
             store.fail_job_check = False
-            _, h1 = self._attach(store, "g1")
+            _, h1 = self._attach(store, "g1", pg_size=1)
             self.assertEqual(inner.get(f"fr_hook_rank_attempt/{run_id}/0"), b"1")
             dump(0, backend="fr_signal")
             self.assertTrue(os.path.exists(self._dump_file_name()))
             h1.remove()
             h0.remove()
 
-        # Simulated restart on another rank bumps the job attempt to 1; a fresh
-        # run_id with job_attempt=1 already in store writes restart1.<prefix>0.
+        # Late peer restart publication: if a peer bumps job_attempt after g2
+        # attached, a later attach picks up restart1.<prefix>0 without re-running
+        # add() on rank_attempt.
         run_id_2 = "run_sync_restart"
-        inner.set(f"fr_hook_job_attempt/{run_id_2}", "1")
         with mock.patch.dict(
             os.environ,
             {"TORCHELASTIC_RUN_ID": run_id_2, "TORCHELASTIC_RESTART_COUNT": "0"},
         ):
-            _, h2 = self._attach(store, "g2")
+            _, h2 = self._attach(store, "g2", pg_size=1)
+            inner.set(f"fr_hook_job_attempt/{run_id_2}", "1")
+            _, h3 = self._attach(store, "g3", pg_size=1)
+            self.assertEqual(inner.get(f"fr_hook_rank_attempt/{run_id_2}/0"), b"1")
             dump(0, backend="fr_signal")
             expected = os.path.join(dump_dir, "restart1.trace_0")
             self.assertTrue(os.path.exists(expected))
+            h3.remove()
             h2.remove()
+
+        # Single-PG late peer publication: the background poller picks up the
+        # job attempt before a peer-signaled dump without a second attach.
+        run_id_3 = "run_sync_poller"
+        with mock.patch.dict(
+            os.environ,
+            {"TORCHELASTIC_RUN_ID": run_id_3, "TORCHELASTIC_RESTART_COUNT": "0"},
+        ):
+            _, h4 = self._attach(store, "g4", pg_size=2)
+            inner.set(f"fr_hook_job_attempt/{run_id_3}", "2")
+            inner.add(_DUMP_SIGNAL_KEY, 1)
+            expected_poller = os.path.join(dump_dir, "restart2.trace_0")
+            deadline = time.monotonic() + 20
+            while not os.path.exists(expected_poller) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(os.path.exists(expected_poller))
+            h4.remove()
 
 
 class FlightRecorderHookDumpSignalTest(_DumpSignalTestMixin, MultiProcessTestCase):

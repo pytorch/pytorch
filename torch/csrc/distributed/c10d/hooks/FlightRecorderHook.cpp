@@ -8,7 +8,6 @@
 #include <c10/util/Exception.h>
 #include <c10/util/ScopeExit.h>
 #include <c10/util/env.h>
-#include <c10/util/error.h>
 #include <c10/util/thread_name.h>
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
@@ -24,6 +23,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <c10/util/error.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <array>
@@ -263,8 +263,11 @@ std::atomic<bool> hook_attached{false};
 
 // Detached on stop: remove() holds the GIL, which a dumping poller may need.
 struct DumpSignalPoller {
-  DumpSignalPoller(c10::intrusive_ptr<Store> s, std::chrono::milliseconds iv)
-      : store(std::move(s)), interval(iv) {}
+  DumpSignalPoller(
+      c10::intrusive_ptr<Store> s,
+      std::chrono::milliseconds iv,
+      std::string rid)
+      : store(std::move(s)), interval(iv), run_id(std::move(rid)) {}
 
   bool stoppedLocked() const {
     return stop || process_exiting.load() || interpreter_exiting.load();
@@ -280,6 +283,7 @@ struct DumpSignalPoller {
 
   c10::intrusive_ptr<Store> store;
   std::chrono::milliseconds interval;
+  std::string run_id;
   std::mutex mutex;
   std::condition_variable cv;
   bool stop = false;
@@ -317,7 +321,6 @@ struct HookState {
   std::string recorded_run_id;
   int recorded_attempt_rank = -1;
   std::optional<int64_t> recorded_rank_attempt;
-  bool job_attempt_synced = false;
 
   std::mutex poller_mutex;
   std::shared_ptr<DumpSignalPoller> poller;
@@ -503,6 +506,9 @@ int64_t readSignals(Store& store) {
 
 // Sync restart attempt across nodes via the root store on attach so healthy
 // nodes whose TORCHELASTIC_RESTART_COUNT stayed at 0 still use restart<n>.
+// The per-rank add() runs at most once per (run_id, global_rank), while the
+// job-level key is re-checked on subsequent attaches so a healthy node that
+// attached first still observes a peer's higher restart count.
 void syncRestartAttempt(
     const c10::intrusive_ptr<Store>& store,
     int global_rank) {
@@ -515,41 +521,34 @@ void syncRestartAttempt(
   }
   auto& hs = hookState();
   std::lock_guard<std::mutex> sync_lock(hs.attempt_sync_mutex);
-  const bool same_target =
-      hs.recorded_run_id == *run_id && hs.recorded_attempt_rank == global_rank;
-  if (same_target && hs.job_attempt_synced) {
-    return;
-  }
-  if (!same_target) {
+  if (hs.recorded_run_id != *run_id ||
+      hs.recorded_attempt_rank != global_rank) {
     hs.recorded_run_id = *run_id;
     hs.recorded_attempt_rank = global_rank;
     hs.recorded_rank_attempt.reset();
-    hs.job_attempt_synced = false;
   }
   int64_t attempt = detail::getRestartAttempt();
-  bool synced = false;
   try {
-    auto io = dedicatedStore(*store, std::chrono::milliseconds(5000));
-    if (!io) {
-      detail::setRestartAttempt(*run_id, attempt);
-      return;
-    }
     if (!hs.recorded_rank_attempt) {
       hs.recorded_rank_attempt =
-          io.store->add(rankAttemptKey(*run_id, global_rank), 1) - 1;
+          store->add(rankAttemptKey(*run_id, global_rank), 1) - 1;
     }
     attempt = std::max(attempt, *hs.recorded_rank_attempt);
     const auto job_key = jobAttemptKey(*run_id);
     std::string expected;
-    if (io.store->check({job_key})) {
-      const auto value = io.store->get(job_key);
+    if (store->check({job_key})) {
+      const auto value = store->get(job_key);
       expected.assign(value.begin(), value.end());
     }
     for (int iter = 0; iter < 16; ++iter) {
       int64_t job_attempt = 0;
       if (!expected.empty()) {
         try {
-          job_attempt = std::stoll(expected);
+          size_t end = 0;
+          const auto parsed = std::stoll(expected, &end);
+          if (end == expected.size()) {
+            job_attempt = parsed;
+          }
         } catch (const std::exception& e) {
           VLOG(1) << "FlightRecorderHook: ignoring invalid job attempt value '"
                   << expected << "': " << e.what();
@@ -557,27 +556,38 @@ void syncRestartAttempt(
       }
       if (attempt <= job_attempt) {
         attempt = job_attempt;
-        synced = true;
         break;
       }
       const auto desired = std::to_string(attempt);
-      expected = io.store->compareSet(job_key, expected, desired);
+      expected = store->compareSet(job_key, expected, desired);
       if (expected == desired) {
-        synced = true;
         break;
       }
     }
   } catch (const c10::NotImplementedError&) {
-    synced = true;
   } catch (const std::exception& e) {
     LOG(WARNING) << "FlightRecorderHook: cannot sync restart attempt: "
                  << e.what();
   }
-  hs.job_attempt_synced = synced;
   detail::setRestartAttempt(*run_id, attempt);
 }
 
-void onSignalCount(DumpSignalPoller& state, int64_t signals) {
+void refreshJobAttemptFromStore(Store& store, const std::string& run_id) {
+  if (run_id.empty()) {
+    return;
+  }
+  try {
+    const auto job_attempt = readCounter(store, jobAttemptKey(run_id));
+    if (job_attempt > 0) {
+      detail::setRestartAttempt(run_id, job_attempt);
+    }
+  } catch (const std::exception& e) {
+    VLOG(1) << "FlightRecorderHook: cannot refresh job restart attempt: "
+            << e.what();
+  }
+}
+
+void onSignalCount(DumpSignalPoller& state, Store& store, int64_t signals) {
   bool signaled = false;
   uint64_t generation = 0;
   std::string backend;
@@ -593,6 +603,7 @@ void onSignalCount(DumpSignalPoller& state, int64_t signals) {
     }
   }
   if (signaled && !backend.empty()) {
+    refreshJobAttemptFromStore(store, state.run_id);
     dumpTraceOnce(
         backend,
         "dump signal from another rank",
@@ -607,6 +618,7 @@ bool waitForDumpSignals(DumpSignalPoller& state, Store& store) {
   const auto timeout = store_timeout == Store::kNoTimeout
       ? max_slice
       : std::min(store_timeout, max_slice);
+  bool job_attempt_refreshed = false;
   while (!state.stopped()) {
     try {
       std::optional<int64_t> next;
@@ -633,7 +645,11 @@ bool waitForDumpSignals(DumpSignalPoller& state, Store& store) {
           break;
         }
       }
-      onSignalCount(state, readSignals(store));
+      if (!job_attempt_refreshed) {
+        refreshJobAttemptFromStore(store, state.run_id);
+        job_attempt_refreshed = true;
+      }
+      onSignalCount(state, store, readSignals(store));
     } catch (const std::exception& e) {
       if (state.stopped()) {
         break;
@@ -665,6 +681,7 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
     return;
   }
   bool failing = false;
+  bool job_attempt_refreshed = false;
   while (!state->stopped()) {
     auto store = cloned ? cloned : state->getStore();
     if (!store) {
@@ -672,11 +689,15 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
     }
     try {
       const auto signals = readSignals(*store);
+      if (!job_attempt_refreshed) {
+        refreshJobAttemptFromStore(*store, state->run_id);
+        job_attempt_refreshed = true;
+      }
       if (failing) {
         LOG(INFO) << "FlightRecorderHook: polling for dump signals again.";
         failing = false;
       }
-      onSignalCount(*state, signals);
+      onSignalCount(*state, *store, signals);
     } catch (const std::exception& e) {
       if (!failing) {
         LOG(WARNING) << "FlightRecorderHook: cannot poll for dump signals: "
@@ -709,7 +730,9 @@ void startDumpSignalPoller(
       return;
     }
   }
-  auto state = std::make_shared<DumpSignalPoller>(std::move(store), interval);
+  auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID").value_or("");
+  auto state = std::make_shared<DumpSignalPoller>(
+      std::move(store), interval, std::move(run_id));
   while (true) {
     const uint64_t base_gen = hs.arm_generation.load();
     try {
@@ -883,8 +906,7 @@ void installSigtermDump() {
     sd->wake_fd.store(fds[1], std::memory_order_relaxed);
     sd->owner = ::getpid();
     sigterm_dump.store(sd, std::memory_order_release);
-    auto rollback = [&](bool close_read_fd,
-                        const struct sigaction* restore_prev) {
+    auto rollback = [&](const struct sigaction* restore_prev) {
       if (restore_prev != nullptr) {
         ::sigaction(SIGTERM, restore_prev, nullptr);
       }
@@ -895,21 +917,12 @@ void installSigtermDump() {
         std::this_thread::yield();
       }
       sd->wake_fd.store(-1, std::memory_order_relaxed);
-      if (close_read_fd) {
-        ::close(fds[0]);
-      }
+      ::close(fds[0]);
       ::close(fds[1]);
       if (prev == SigtermDump::kReceived) {
         ::raise(SIGTERM);
       }
     };
-    try {
-      std::thread(sigtermDumpThread, sd, fds[0]).detach();
-    } catch (const std::exception& e) {
-      LOG(WARNING) << "FlightRecorderHook: no dump on SIGTERM: " << e.what();
-      rollback(/*close_read_fd=*/true, nullptr);
-      return;
-    }
     struct sigaction action{};
     action.sa_handler = onSigterm;
     sigemptyset(&action.sa_mask);
@@ -919,12 +932,19 @@ void installSigtermDump() {
       LOG(WARNING)
           << "FlightRecorderHook: no dump on SIGTERM: sigaction failed: "
           << c10::utils::str_error(errno);
-      rollback(/*close_read_fd=*/false, nullptr);
+      rollback(nullptr);
       return;
     }
     if ((actual_previous.sa_flags & SA_SIGINFO) ||
         actual_previous.sa_handler != SIG_DFL) {
-      rollback(/*close_read_fd=*/false, &actual_previous);
+      rollback(&actual_previous);
+      return;
+    }
+    try {
+      std::thread(sigtermDumpThread, sd, fds[0]).detach();
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "FlightRecorderHook: no dump on SIGTERM: " << e.what();
+      rollback(&actual_previous);
       return;
     }
   });

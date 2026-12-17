@@ -58,6 +58,17 @@ DEFINE_CONSTANT(thread_id_key, "thread_id")
 DEFINE_CONSTANT(thread_name_key, "thread_name")
 #undef DEFINE_CONSTANT
 
+namespace detail {
+struct FrDumpOptions;
+bool dump_fr_trace_file(
+    int rank,
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options);
+} // namespace detail
+
 // Write NCCL debug info to local disk or any storage users define.
 // There are some constraints we set for the debug info writer:
 // 1. The writer should only be registered once.
@@ -70,10 +81,6 @@ class TORCH_API DebugInfoWriter {
  public:
   virtual ~DebugInfoWriter() = default;
   virtual void write(const std::string& trace);
-  // Non-virtual helper used by detail::dump_fr_trace_file for the built-in
-  // writer so callers know whether the file write succeeded; custom subclasses
-  // still dispatch virtually through write().
-  bool writeChecked(const std::string& trace);
   static DebugInfoWriter& getWriter(int rank);
   // Registered writers are retained for process lifetime (background dumps may
   // run during static teardown) and must not rely on destructors for flushing.
@@ -96,6 +103,17 @@ class TORCH_API DebugInfoWriter {
   bool enable_dynamic_filename_;
 
  private:
+  friend bool detail::dump_fr_trace_file(
+      int rank,
+      bool includeCollectives,
+      bool includeStackTraces,
+      bool onlyActive,
+      const std::string& backend,
+      const detail::FrDumpOptions& options);
+  // Non-virtual helper used by detail::dump_fr_trace_file for the built-in
+  // writer so callers know whether the file write succeeded; custom subclasses
+  // still dispatch virtually through write().
+  bool writeChecked(const std::string& trace);
   static std::atomic<bool> hasWriterRegistered_;
 };
 

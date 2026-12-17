@@ -404,7 +404,8 @@ void markHookDumpKept(uint64_t generation) {
 }
 
 bool flightRecorderHookDumped() {
-  return hook_dump_kept_generation.load() > hook_arm_generation.load();
+  const auto kept = hook_dump_kept_generation.load();
+  return kept > hook_arm_generation.load();
 }
 
 bool dump_fr_trace_file(
