@@ -238,9 +238,11 @@ class LRScheduler:
     def step(self, epoch: int | None = None) -> None:
         """Advance the schedule and update each optimizer parameter group's learning rate.
 
-        With no arguments, each call increments :attr:`last_epoch` by one.
-        For example, if you call ``StepLR.step()`` after each optimizer step,
-        ``step_size=10`` means 10 optimizer steps, even within a single epoch.
+        Despite its name, :attr:`last_epoch` counts calls to this method, so
+        schedule parameters given in epochs count calls instead. For example,
+        with :class:`StepLR` and ``step_size=10``, calling this method after each
+        optimizer step decays the learning rate every 10 optimizer steps, even
+        within a single epoch.
         The optimizer uses the updated learning rates on its next step.
         Use :meth:`get_last_lr` to inspect them.
 
