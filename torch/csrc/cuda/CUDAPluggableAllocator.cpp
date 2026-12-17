@@ -236,10 +236,10 @@ c10::cuda::CUDACachingAllocator::SnapshotInfo CUDAPluggableAllocator::snapshot(
 }
 
 c10::cuda::CUDACachingAllocator::ShareableHandle CUDAPluggableAllocator::
-    shareIpcHandle(void* ptr) {
+    getShareIpcHandle(void* ptr) {
   TORCH_CHECK(
       false,
-      "CUDAPluggableAllocator does not yet support shareIPcHandle. "
+      "CUDAPluggableAllocator does not yet support getShareIpcHandle. "
       "If you need it, please file an issue describing your use case.");
 }
 
