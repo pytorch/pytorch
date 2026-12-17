@@ -2547,6 +2547,66 @@ class TestFlexAttention(InductorTestCase):
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_mps  # uses Triton max_autotune
+    @patch.object(torch._inductor.config, "max_autotune", True)
+    def test_block_mask_sliced_in_graph_max_autotune(self, device):
+        # Slicing the block mask inside the compiled region gives the kernels
+        # views with a storage offset, which Triton templates add to the base
+        # pointer themselves; the autotune fakes must hold their values there.
+        from torch._inductor.kernel.flex import common, flex_attention as flex_mod
+        from torch._inductor.virtualized import V
+
+        bm = create_block_mask(_causal_mask, B + 1, 1, S, S, device=device)
+        views = []
+
+        def record_indices_fake(x):
+            fake = common.create_indices_fake(x)
+            hints = V.graph.sizevars.optimization_hints
+            offset = V.graph.sizevars.optimization_hint(x.get_layout().offset)
+            views.append(
+                (
+                    offset,
+                    fake.as_strided(
+                        hints(x.get_size()),
+                        hints(x.get_stride()),
+                        fake.storage_offset() + offset,
+                    ),
+                )
+            )
+            return fake
+
+        def f(q, k, v, bm):
+            sliced = bm[1:]
+            sliced.mask_mod = bm.mask_mod  # batch-invariant mask_mod
+            return flex_attention(q, k, v, block_mask=sliced)
+
+        q, k, v = (
+            torch.randn(
+                B, H, S, D, device=device, dtype=torch.float16, requires_grad=True
+            )
+            for _ in range(3)
+        )
+        ref = f(q, k, v, bm)
+        ref.sum().backward()
+        ref_grads = [t.grad for t in (q, k, v)]
+        q.grad = k.grad = v.grad = None
+        with mock.patch.object(
+            flex_mod, "create_indices_fake", side_effect=record_indices_fake
+        ):
+            out = torch.compile(f)(q, k, v, bm)
+            # Backward is lowered lazily, so run it under the patch too.
+            out.sum().backward()
+        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2)
+        for grad, ref_grad in zip((q.grad, k.grad, v.grad), ref_grads):
+            self.assertEqual(grad, ref_grad, atol=2e-2, rtol=2e-2)
+
+        self.assertTrue(any(offset > 0 for offset, _ in views))
+        for _, view in views:
+            expected = torch.arange(view.size(-1), device=device, dtype=view.dtype)
+            self.assertEqual(view, expected.expand(view.shape))
+
+    @supported_platform
+    @skip_on_cpu
     @common_utils.parametrize("mask_H", [None, 4])
     @expected_not_implemented_on_mps  # checks gradients; backward NIE on MPS
     def test_block_mask_from_conv_input(self, device, mask_H):

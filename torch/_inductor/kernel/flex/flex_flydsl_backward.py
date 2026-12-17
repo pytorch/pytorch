@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 
+import functools
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -457,10 +458,10 @@ def create_flydsl_flex_attention_backward_kernel(
         input_nodes,
         output_layout,
         input_gen_fns={
-            8: create_num_blocks_fake_generator(kv_indices),
-            9: create_indices_fake,
-            10: create_num_blocks_fake_generator(full_kv_indices),
-            11: create_indices_fake,
+            8: create_num_blocks_fake_generator(kv_indices, logical_view=True),
+            9: functools.partial(create_indices_fake, logical_view=True),
+            10: create_num_blocks_fake_generator(full_kv_indices, logical_view=True),
+            11: functools.partial(create_indices_fake, logical_view=True),
         },
         return_multi_template=False,
     )

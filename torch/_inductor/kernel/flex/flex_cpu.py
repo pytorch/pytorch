@@ -20,6 +20,7 @@ from ...select_algorithm import autotune_select_algorithm
 from .common import (
     build_subgraph_buffer,
     build_subgraph_module_buffer,
+    contiguous_last_dim,
     contiguous_last_dims,
     create_placeholder,
     get_fwd_subgraph_outputs,
@@ -260,24 +261,11 @@ def lower_cpu(
     )
 
     # CPU kernel requires last dim to be contiguous
-    (
-        query,
-        key,
-        value,
-        kv_num_blocks,
-        kv_indices,
-        full_kv_num_blocks,
-        full_kv_indices,
-    ) = contiguous_last_dims(
-        [
-            query,
-            key,
-            value,
-            kv_num_blocks,
-            kv_indices,
-            full_kv_num_blocks,
-            full_kv_indices,
-        ]
+    query, key, value, kv_num_blocks, kv_indices = (
+        contiguous_last_dim(x) for x in (query, key, value, kv_num_blocks, kv_indices)
+    )
+    full_kv_num_blocks, full_kv_indices = contiguous_last_dims(
+        [full_kv_num_blocks, full_kv_indices]
     )
 
     query, key, value = _realize_duplicate_buffer_inputs([query, key, value])
