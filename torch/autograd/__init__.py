@@ -308,7 +308,9 @@ def backward(
             ones that don't require grad. If a None value would be acceptable for all
             grad_tensors, then this argument is optional.
         retain_graph (bool, optional): If ``False``, the graph used to compute the grad
-            will be freed. Note that in nearly all cases setting this option to ``True``
+            will be freed. When a non-leaf input's ``grad_fn`` is skipped,
+            ``retain_graph=False`` does not free its saved tensors until the graph is
+            released. Note that in nearly all cases setting this option to ``True``
             is not needed and often can be worked around in a much more efficient
             way. Defaults to the value of ``create_graph``.
         create_graph (bool, optional): If ``True``, graph of the derivative will

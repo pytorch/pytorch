@@ -1014,8 +1014,8 @@ pre-hooks registered to Node via {meth}`torch.autograd.graph.Node.register_preho
 Hooks registered to a Tensor via {meth}`torch.Tensor.register_hook`
 are executed when gradients are being computed for that Tensor. (Note that this does not require
 the Tensor's grad_fn to be executed. For example, if the Tensor is passed
-as part of the ``inputs`` argument to {func}`torch.autograd.grad`,
-the Tensor's grad_fn may not be executed, but the hook register to that Tensor will always be executed.)
+as part of the ``inputs`` argument to {func}`torch.autograd.backward` or {func}`torch.autograd.grad`,
+the Tensor's grad_fn may not be executed, but the hook registered to that Tensor will always be executed.)
 
 Hooks registered to a Tensor via {meth}`torch.Tensor.register_post_accumulate_grad_hook`
 are executed after the gradients have been accumulated for that Tensor, meaning the
@@ -1069,9 +1069,11 @@ before forward and the outputs of the module before the output of forward is ret
 that those Tensors share a single grad_fn, which we can then attach our hooks to.
 
 Because these module backward hooks run as Node hooks on
-`BackwardHookFunctionBackward`, passing a module output in ``inputs`` to
-{func}`torch.autograd.backward` or {func}`torch.autograd.grad` skips that Node
-and its module hooks unless another input traverses the module.
+`BackwardHookFunctionBackward` (pre-hooks use the output-side node, while full
+hooks use the input-side node when a module input requires grad), passing a
+module output in ``inputs`` to {func}`torch.autograd.backward` or
+{func}`torch.autograd.grad` skips that Node and its module hooks unless another
+requested gradient flows through that `BackwardHookFunctionBackward` node.
 
 ### Behavior of Tensor hooks when Tensor is modified in-place
 
