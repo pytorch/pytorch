@@ -16,8 +16,6 @@ from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
 from torch._inductor.fx_utils import (
-    get_mutated_input_nodes,
-    get_mutated_storages,
     get_node_storage,
     rank_agnostic_device,
     rank_agnostic_passes,
@@ -49,6 +47,10 @@ from ..pattern_matcher import (
 )
 from .decompose_mem_bound_mm import check_device
 from .replace_random import replace_random_passes
+
+
+if typing.TYPE_CHECKING:
+    from .post_grad import _NoopEliminator
 
 
 PatternMatcherPass = functools.partial(
@@ -111,38 +113,17 @@ def remove_no_ops(
     gm: torch.fx.GraphModule,
     zeros: OrderedSet[torch.fx.Node],
     ones: OrderedSet[torch.fx.Node],
+    eliminator: "_NoopEliminator | None" = None,
 ):
     """
     Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
     """
-    from .post_grad import _aliased_by_writing_op
+    from .post_grad import _NoopEliminator
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
-        mutated_storages = get_mutated_storages(gm)
-
-        def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
-            if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
-                return False
-            for field in fields:
-                v1 = getattr(t1, field)
-                v2 = getattr(t2, field)
-                if field == "shape":
-                    # Shapes may contain unbacked SymInts; tuple `!=` would
-                    # force a guard. Conservatively treat unknown as "not equal".
-                    if not guard_or_false(sym_eq(v1, v2)):
-                        return False
-                elif v1 != v2:
-                    return False
-            return True
-
-        def is_mutated(n):
-            """Check if an in-place op writes n, directly or through an alias of
-            its storage (e.g. a write to the base of a view)."""
-            storage = get_node_storage(n)
-            if storage is None:
-                return any(n in get_mutated_input_nodes(user) for user in n.users)
-            return storage in mutated_storages
+        if eliminator is None:
+            eliminator = _NoopEliminator(graph)
 
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
@@ -150,43 +131,31 @@ def remove_no_ops(
         def replace_no_op(node, replace_input_index):
             replacement = node.args[replace_input_index]
 
-            # https://github.com/pytorch/pytorch/issues/86128 causes
-            # non-Tensor inputs even for ops with only Tensor inputs.
-            # TODO - decompose/type promote to avoid this
-            if not all(isinstance(arg, torch.fx.Node) for arg in node.args):
-                if all(isScalarValue(arg) for arg in node.args) or not isinstance(
-                    replacement, torch.fx.Node
-                ):
-                    return
-
-            # https://github.com/pytorch/pytorch/issues/174187
-            # Don't replace if the replacement value is mutated in-place, even
-            # through another view of its storage, like the input-mutation
-            # copy_ that AOT emits for `y = buf.view(-1) * 1; buf.copy_(z)`.
-            # The original node acts as an implicit copy; removing it would
-            # cause users to observe the post-mutation value instead.
-            if is_mutated(replacement):
+            # Scalar operands can occur even for Tensor overloads (#86128).
+            if not isinstance(replacement, torch.fx.Node):
+                return
+            result = node.meta.get("val")
+            src = replacement.meta.get("val")
+            if not isinstance(result, torch.Tensor) or not isinstance(
+                src, torch.Tensor
+            ):
+                return
+            if result.dtype == src.dtype:
+                eliminator.try_replace(node, replacement)
                 return
 
-            if not fake_tensors_eq(node.meta["val"], replacement.meta["val"]):
-                if fake_tensors_eq(
-                    node.meta["val"],
-                    replacement.meta["val"],
-                    ("shape", "device"),
-                ):
-                    with graph.inserting_after(node):
-                        replacement = graph.call_function(
-                            torch.ops.prims.convert_element_type.default,
-                            args=(replacement, node.meta["val"].dtype),
-                        )
-                else:
-                    return
-
-            if _aliased_by_writing_op(node, [replacement]):
+            # Type promotion still needs a fresh result. Only the new cast
+            # inherits the eliminated op's metadata, never the existing operand.
+            if result.device != src.device or not statically_known_true(
+                sym_eq(result.shape, src.shape)
+            ):
                 return
-
-            node.replace_all_uses_with(replacement)
-            replacement.meta.update(node.meta)
+            with graph.inserting_after(node):
+                cast = graph.call_function(
+                    prims.convert_element_type.default, args=(replacement, result.dtype)
+                )
+            cast.meta.update(node.meta)
+            node.replace_all_uses_with(cast)
             graph.erase_node(node)
 
         for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
@@ -616,7 +585,9 @@ def _remove_zero_bias_from_efficient_attention(
             node.args = tuple(args)
 
 
-def constant_fold_uniform_value(gm: torch.fx.GraphModule):
+def constant_fold_uniform_value(
+    gm: torch.fx.GraphModule, eliminator: "_NoopEliminator | None" = None
+):
     """Fold uniform constants and algebraic no-ops.
 
     This includes replacing an all-zero additive efficient-attention bias with no bias.
@@ -731,7 +702,7 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
                 elif value == 1:
                     ones.add(new_node)
 
-        remove_no_ops(gm, zeros, ones)
+        remove_no_ops(gm, zeros, ones, eliminator)
         remove_redundant_views(gm)
 
 
@@ -845,11 +816,13 @@ def joint_graph_passes(
 
     from .post_grad import remove_noop_ops
 
-    GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(remove_noop_ops)
+    eliminator = GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(
+        remove_noop_ops
+    )
 
     if config.joint_graph_constant_folding:
         GraphTransformObserver(graph, "constant_fold_uniform_value").apply_gm_pass(
-            constant_fold_uniform_value
+            functools.partial(constant_fold_uniform_value, eliminator=eliminator)
         )
 
     if config.pattern_matcher:

@@ -54,6 +54,7 @@ from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
+    get_mutated_storages,
     get_node_storage,
     same_tensor_meta,
 )
@@ -1939,53 +1940,99 @@ def _aliased_by_writing_op(node: torch.fx.Node, srcs: Sequence[torch.fx.Node]) -
     return False
 
 
-def remove_noop_ops(graph: torch.fx.Graph):
-    """
-    Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
-    """
-    inputs = OrderedSet[torch.fx.Node]()
-    input_storages = OrderedSet[int | None]()
-    output_storages = OrderedSet[int | None]()
+class _NoopEliminator:
+    """Share storage and layout checks across registered and arithmetic no-ops."""
+
+    def __init__(self, graph: fx.Graph) -> None:
+        self.graph = graph
+        self.input_storages = OrderedSet(
+            get_node_storage(n) for n in graph.find_nodes(op="placeholder")
+        )
+        self.output_storages = _collect_output_storage(graph)
+        # replace_all_uses_with does not update downstream views' meta["val"].
+        # Keep the mapping across both passes, e.g. for x.clone().view(-1) * 1.
+        self.replaced_storages: dict[int, int] = {}
+
+    @functools.cached_property
+    def mutated_storages(self) -> OrderedSet[int]:
+        storages = get_mutated_storages(self.graph)
+        # FSDP storage resizes are not marked as writes in the schema.
+        for node in self.graph.find_nodes(
+            op="call_function", target=torch.ops.inductor.resize_storage_bytes_.default
+        ):
+            storage = get_node_storage(get_arg_value(node, 0, "variable"))
+            if storage is not None:
+                storages.add(storage)
+        return storages
+
+    def _resolve(self, storage: int) -> int:
+        while storage in self.replaced_storages:
+            storage = self.replaced_storages[storage]
+        return storage
+
+    def try_replace(
+        self, node: fx.Node, src: fx.Node, cond: Callable[..., bool] | None = None
+    ) -> None:
+        node_storage = get_node_storage(node)
+        src_storage = get_node_storage(src)
+        if node_storage is None or src_storage is None:
+            return
+        node_storage = self._resolve(node_storage)
+        src_was_remapped = src_storage in self.replaced_storages
+        src_storage = self._resolve(src_storage)
+        node_is_view = node_storage == src_storage
+        if node_is_view:
+            # Even when aliasing is expected, don't make "node is src" true.
+            output = self.graph.output_node()
+            if output in node.users and (
+                src.op == "placeholder" or output in src.users
+            ):
+                return
+        else:
+            # A caller can mutate an input or another output after we return.
+            if node_storage in self.output_storages and (
+                src_storage in self.input_storages
+                or src_storage in self.output_storages
+            ):
+                return
+
+        # A view of an erased copy may still report the old offset. Do not
+        # rely on it for storage-relative users such as as_strided.
+        check_offset = not node_is_view and _depends_on_storage_offset(node)
+        if check_offset and src_was_remapped:
+            return
+        if not same_tensor_meta(node, src, skip_storage_offset=not check_offset):
+            return
+        # Check metadata first: predicates like repeat_noop can otherwise
+        # guard on an unbacked size even when the shapes don't match.
+        if cond is not None:
+            is_valid, args, kwargs = get_fake_args_kwargs(node)
+            if not is_valid or not cond(*args, **kwargs):
+                return
+        # A copy snapshots its source before e.g. an input-mutation copy_
+        # writes the base of a view. Do not rely on joint graph node order.
+        if not node_is_view and (
+            src_storage in self.mutated_storages
+            or node_storage in self.mutated_storages
+            or _aliased_by_writing_op(node, [src])
+        ):
+            return
+
+        node.replace_all_uses_with(src)
+        self.graph.erase_node(node)
+        if not node_is_view:
+            self.replaced_storages[node_storage] = src_storage
+            if node_storage in self.output_storages:
+                self.output_storages.add(src_storage)
+
+
+def remove_noop_ops(graph: torch.fx.Graph) -> _NoopEliminator:
+    """Remove clone-like and alias-like no-ops and retain their storage remappings."""
+    eliminator = _NoopEliminator(graph)
     partitioner_tags = [node.meta.get("partitioner_tag") for node in graph.nodes]
     is_joint_graph = "is_forward" in partitioner_tags and (
         "is_backward" in partitioner_tags or "must_be_in_backward" in partitioner_tags
     )
-
-    for node in graph.find_nodes(op="placeholder"):
-        inputs.add(node)
-        input_storages.add(get_node_storage(node))
-
-    output_node = graph.output_node()
-    output_storages = _collect_output_storage(graph)
-
-    # Storages mutated in this graph. At this point the graph is functional except for
-    # the input mutations AOT emits (copy_, plus set_ / resize_storage_bytes_ for FSDP).
-    # A non-view noop (aten.copy / aten.clone) of a mutated storage must stay a real copy,
-    # otherwise its users can observe the mutated value instead of the snapshot, e.g.
-    #   dst[0:, :] = src[0:, :]; src.add_(1)
-    # became `copy_(src, add); copy_(dst, src)` and copied the *updated* src into dst.
-    # Views and chained noops resolve to the same storage, and this does not depend on
-    # node order, so it also holds for the joint graph.
-    mutation_targets = (
-        aten.copy_.default,
-        aten.set_.source_Tensor,
-        torch.ops.inductor.resize_storage_bytes_.default,
-    )
-    mutated_storages = OrderedSet(
-        get_node_storage(n.args[0])
-        for target in mutation_targets
-        for n in graph.find_nodes(op="call_function", target=target)
-    )
-
-    # replace_all_uses_with does not update users' meta["val"], so a view of an
-    # erased copy still reports the copy's storage. Map each erased copy's
-    # storage to the storage that replaced it and compare resolved storages.
-    replaced_storages: dict[int | None, int | None] = {}
-
-    def resolve(storage: int | None) -> int | None:
-        while storage in replaced_storages:
-            storage = replaced_storages[storage]
-        return storage
 
     for node in graph.nodes:
         if node.target in noop_registry:
@@ -2015,59 +2062,9 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 ):
                     continue
 
-            # Don't introduce new aliasing between inputs and outputs.
-            # See fx_passes/README.md for a discussion of why this is
-            # necessary.
-            node_storage = resolve(get_node_storage(node))
-            src_storage = resolve(get_node_storage(src))
-            node_is_view = node_storage == src_storage
-            if (
-                not node_is_view
-                and node_storage in output_storages
-                and (src_storage in input_storages or src_storage in output_storages)
-            ):
-                continue
+            eliminator.try_replace(node, src, cond)
 
-            # Even if input and outputs are expected to alias,
-            # don't make "node is src" True
-            if (
-                node_is_view
-                and node in output_node.args
-                and (src in inputs or src in output_node.args)
-            ):
-                continue
-
-            # Keep a real copy of a storage that is mutated in this graph.
-            if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
-            ):
-                continue
-
-            is_valid, args, kwargs = get_fake_args_kwargs(node)
-            if not is_valid:
-                continue
-            # A non-view noop such as clone has fresh storage at offset 0. Replacing it
-            # with a source at another offset changes what storage-relative users read,
-            # so compare offsets only when such a user exists.
-            if (
-                same_tensor_meta(
-                    node,
-                    src,
-                    skip_storage_offset=node_is_view
-                    or not _depends_on_storage_offset(node),
-                )
-                and cond(*args, **kwargs)
-                # Keep a real copy when an op writes it or its source and uses both.
-                and (node_is_view or not _aliased_by_writing_op(node, [src]))
-            ):
-                node.replace_all_uses_with(src)
-                graph.erase_node(node)
-                if not node_is_view and node_storage is not None:
-                    replaced_storages[node_storage] = src_storage
-                # src now backs an output, so a later copy of src into another
-                # output must stay a copy or both outputs become one tensor.
-                if node_storage in output_storages:
-                    output_storages.add(src_storage)
+    return eliminator
 
 
 # We can potentially generalize to arbitrary view ops by validating

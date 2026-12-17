@@ -1277,16 +1277,20 @@ def get_mutated_input_nodes(node: torch.fx.Node) -> list[torch.fx.Node]:
     return [x for x in pytree.tree_leaves(written) if isinstance(x, torch.fx.Node)]
 
 
-def get_mutated_storages(gm: torch.fx.GraphModule) -> OrderedSet[int]:
+def get_mutated_storages(gm: torch.fx.GraphModule | torch.fx.Graph) -> OrderedSet[int]:
     """
-    Fake storages written in place by any node of gm. control_deps subgraphs
+    Fake storages written in place by any node of the graph. control_deps subgraphs
     are included since their placeholders carry the outer nodes' fake values.
     """
+    if isinstance(gm, torch.fx.Graph):
+        graph, owner = gm, gm.owning_module
+    else:
+        graph, owner = gm.graph, gm
     storages: OrderedSet[int] = OrderedSet()
-    for node in gm.graph.nodes:
+    for node in graph.nodes:
         subgraph_attr = node.args[1] if node.target is control_deps else None
         if isinstance(subgraph_attr, torch.fx.Node) and subgraph_attr.op == "get_attr":
-            subgraph = getattr(gm, cast(str, subgraph_attr.target))
+            subgraph = getattr(owner, cast(str, subgraph_attr.target))
             storages |= get_mutated_storages(subgraph)
         for written in get_mutated_input_nodes(node):
             storage = get_node_storage(written)
