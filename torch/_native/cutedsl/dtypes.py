@@ -1,11 +1,15 @@
 # Import dtype mappings lazily: this module imports cutlass.
 
 import cutlass
+import cutlass.cute as cute
 from cutlass import Float32, Float64, Int32, Int64
+from cutlass._mlir.dialects import arith
+from cutlass._mlir.extras import types as T
 
 import torch
 
 from ..utils.scalar import f32, round_float
+from .math import storage_cast
 from .types import NumericType, Scalar
 
 
@@ -32,12 +36,29 @@ cute2torch: dict[NumericType, torch.dtype] = {v: k for k, v in torch2cute.items(
 
 def scalar_arg(value: bool | int | float | complex, dtype: torch.dtype) -> Scalar:
     r"""Box scalars with native rounding before narrow floating conversions."""
-    if isinstance(value, int) and dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
+    if (isinstance(value, float) and dtype is torch.float32) or (
+        isinstance(value, int)
+        and dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         value = f32(value)
     if isinstance(value, (int, float)) and dtype in (torch.float16, torch.bfloat16):
         value = round_float(value, dtype)
     return torch2cute[dtype](value)
+
+
+def cpu_scalar_arg(tensor: torch.Tensor, dtype: torch.dtype) -> Scalar:
+    """Use native tensor casts before boxing CPU scalar operands."""
+    return scalar_arg(tensor.to(dtype).item(), dtype)
+
+
+@cute.jit
+def cpu_scalar_value(bits: Int64, kind: Int32, dtype: cutlass.Constexpr) -> Scalar:
+    """Convert an FP64, Int64 or UInt64 CPU scalar payload using its functor type."""
+    value = dtype(0)
+    if kind == 0:
+        value = storage_cast(Float64(arith.bitcast(T.f64(), bits.ir_value())), dtype)
+    elif kind == 2:
+        value = storage_cast(cutlass.Uint64(bits), dtype)
+    else:
+        value = storage_cast(bits, dtype)
+    return value

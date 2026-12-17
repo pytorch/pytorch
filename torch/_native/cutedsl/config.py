@@ -1,5 +1,17 @@
 # Shared with declarations loaded before torch is built.
+# Kernel support is broader than override admission.
+import os
+
+
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
+_POINTWISE_PRODUCTION_CAPABILITIES = ((10, 7),)
+_POINTWISE_TEST_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = (
+    _POINTWISE_TEST_CAPABILITIES
+    if os.getenv("TORCH_NATIVE_POINTWISE_TESTING") == "1"
+    else _POINTWISE_PRODUCTION_CAPABILITIES
+)
+POINTWISE_AOT_DTYPES = {"float32": ("at::kFloat", 4), "bfloat16": ("at::kBFloat16", 2)}
 POINTWISE_HOST_CACHE_LIMIT = 256
 POINTWISE_REFERENCE_LANES = 148 * 2048
 POINTWISE_DENSE_MIN = 8 * 1024 * 1024
@@ -10,6 +22,7 @@ TMA_STAGES = 6
 TMA_THREADS = 128
 TMA_SMEM_ALIGNMENT = 1024
 RNG_BLOCK = 256
+ITERATION_DIMS = 32
 TRANSPOSE_VECTOR_MIN_BYTES = {1: 256 * 1024, 2: 256 * 1024, 4: 4 * 1024 * 1024}
 TRANSPOSE_TMA_MIN_ELEMS = {1: 4 * 1024 * 1024, 2: 4 * 1024 * 1024, 4: 32 * 1024 * 1024}
 
@@ -56,12 +69,18 @@ _FP64_PRESETS: dict[str, PointwisePresets] = {
     for name in names.split()
 }
 _OP_ALIASES = {
+    "sgn": "sign",
     "roundeven": "round",
     "special_entr": "entr",
     "special_xlog1py": "xlog1py",
     "clamp_min": "maximum",
     "clamp_max": "minimum",
 }
+
+
+def pointwise_preset_name(op: str) -> str:
+    name = op.removeprefix("_").split(".")[0]
+    return _OP_ALIASES.get(name, name)
 
 
 def pointwise_presets(
@@ -74,8 +93,7 @@ def pointwise_presets(
     rowgap: bool = False,
 ) -> PointwisePresets:
     """Return ascending (minimum elements, work per thread, vector bits) presets."""
-    name = op.removeprefix("_").split(".")[0]
-    name = _OP_ALIASES.get(name, name)
+    name = pointwise_preset_name(op)
     if rowgap:
         if (
             name == "add"
@@ -95,6 +113,8 @@ def pointwise_presets(
             (8 * 1024**2, 4, 256),
         )
     if compute_bits == 32:
+        if name == "pow" and dtype == "bfloat16" and storage_bits == 16 and nin == 2:
+            return ((0, 1, 32), (POINTWISE_DENSE_MIN, 1, 128))
         if name == "sin" and storage_bits >= 32:
             return ((0, 1, 128),)
         if name == "sin" and dtype == "float16":
