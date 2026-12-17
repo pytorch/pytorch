@@ -61,8 +61,10 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
-    skipCUDAIf,
+    requires_capabilities,
+    skipIf,
     skipXPUIf,
 )
 from torch.testing._internal.common_distributed import (
@@ -83,6 +85,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import requires_triton
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._triton import has_triton
 
 
 # Opaque custom op so torch.compile traces the coalescing manager into the graph
@@ -568,7 +571,7 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
 class TestBucketingTraceAccelerator(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_fused_all_gather_unpack_handles_mixed_dtypes(self, device):
         group_size = 2
         expected_bfloat16 = torch.arange(
@@ -819,7 +822,7 @@ class TestCollectivesMultiProcGeneric(torch._dynamo.test_case.TestCase):
 class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_broadcast_inductor(self, device):
         """
@@ -857,7 +860,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             compiled_out = compiled_func(*inputs)
             self.assertTrue(same(eager_out, compiled_out))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @parametrize("source", ["mm", "shared"])
     @parametrize("p2p", ["irecv", "batch_p2p_ops"])
@@ -909,7 +912,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             expected = f(x, y)
             self.assertEqual(torch.compile(f, fullgraph=True)(x, y), expected)
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_allreduce_inductor(self, device):
         """
@@ -945,7 +948,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             inductor_out = compiled_matmul_cat_col(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_eager_allreduce_inductor_wait(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -988,7 +991,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             print(f"inductor_out, {inductor_out}")
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_inductor_allreduce_eager_wait(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1027,7 +1030,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             )
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/1728
     def test_eager_async_allreduce_inductor_wait(self, device):
@@ -1117,7 +1120,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             # to invoke the wait, thus the result will not match eager.
             self.assertNotEqual(out_ref, out_compiled)
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     def test_allreduce_input_buffer_reuse(self, device):
@@ -1139,7 +1142,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_permute_tensor(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1169,7 +1172,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             self.assertEqual(out, expected)
             self.assertEqual(correct, expected)
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._inductor.config, "allow_buffer_reuse", True)
     def test_allgather_output_buffer_reuse(self, device):
@@ -1197,7 +1200,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             correct = model(inp, self.world_size, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_allgather_scalar_tensor_input(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1216,7 +1219,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             correct = func(inp, self.world_size)
             self.assertTrue(same(out, correct))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_list_input(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1239,7 +1242,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             func(correct, inputs)
             self.assertTrue(same(output, correct))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_allgather_contiguous_input(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1267,7 +1270,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             correct = model(inp, self.world_size, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_allgather_into_tensor_inductor(self, device):
         """
@@ -1301,7 +1304,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             inductor_out = compiled_matmul_cat_col(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_tensor_inductor(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1332,7 +1335,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             inductor_out = compiled_fn(*inputs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._dynamo.config, "capture_scalar_outputs", True)
     def test_all_to_all_single_inductor(self, device):
@@ -1410,7 +1413,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
     # unless there is a manual user checkpoint() region (which we know makes it safe
     # to recompute the collective, since we assume that the user applied the AC
     # region consistently across all ranks)
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     @patch.object(torch._dynamo.config, "capture_scalar_outputs", True)
     @patch.object(torch._functorch.config, "activation_memory_budget", 0.01)
@@ -1597,7 +1600,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
                     1,
                 )
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_all_to_all_single_inductor_split_sizes_none(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1641,7 +1644,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             inductor_out = compiled_fn(*inputs, **trs)
             self.assertTrue(same(eager_out, inductor_out, tol=0.001))
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_async_collective_tensor_input_polymorphism(self, device):
         # A compiled region whose input alternates between an AsyncCollectiveTensor
@@ -1683,7 +1686,7 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
             # ACT and Tensor share one compiled graph -- no class-guard recompile.
             self.assertEqual(cnt.frame_count, 1)
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @skip_if_lt_x_gpu(2)
     def test_async_collective_tensor_input_polymorphism_backward(self, device):
         # Backward through an ACT input (a real all-gather output) must match eager
@@ -2738,8 +2741,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
             self.assertEqual(stats.limiting_factor, "None")
             self.assertEqual(stats.moves, 0)
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_all_gather_bucket(self, device, bucket_mode):
         def func(x, w, ag_0, ag_1, ag_2, ag_3, *, tag, ranks, group_size):
@@ -2859,8 +2862,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
             lambda msg: f"{msg}\nExpected 1 Triton kernel for fused copy_(cat(...)), got {num_triton_kernels}",
         )
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     def test_all_gather_bucket_path(self, device):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
             # do some unrelated matmuls
@@ -2912,8 +2915,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
         # shouldn't have bucketed
         FileCheck().check_count("wait_tensor.default(", 2, exactly=True).run(code)
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reduce_scatter_bucket(self, device, bucket_mode):
         def func(x, w, rs_0, rs_1, tag, ranks, group_size):
@@ -2984,7 +2987,7 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
                     f"Expected out to match correct: {out} vs {correct}"
                 )
 
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_dedup_reduce_scatter(self, device):
         def func(rs_0, rs_1, tag, ranks, group_size):
             group_name = (
@@ -3023,8 +3026,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
         correct = func(*inputs, **self.get_world_trs())
         self.assertTrue(same(out, correct))
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize(
         "bucket_mode", ["all"]
     )  # "all" is just a placeholder, there is only one bucketmode
@@ -3081,8 +3084,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize("bucket_mode", ["custom_ops_multidtype"])
     def test_all_gather_bucket_multidtype(self, device, bucket_mode):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
@@ -3146,8 +3149,8 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
         if not same(out, correct):
             raise AssertionError(f"Expected out to match correct: {out} vs {correct}")
 
-    @requires_triton()
-    @skipCUDAIf(not SM80OrLater, "bfloat16")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.dtype.bf16)
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reorder_peak_memory_bucketed(self, device, bucket_mode):
         """
@@ -3345,7 +3348,7 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
     @skipXPUIf(
         True, "test doesn't currently work on the XPU stack"
     )  # https://github.com/intel/torch-xpu-ops/issues/1581
-    @requires_triton()
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_reorder_respects_wait_dep(self, device):
         """
         Covers the case where the output of one collective feeds the input of another collective.
