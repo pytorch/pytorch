@@ -160,8 +160,8 @@ FLEX_GEMM_FAST_MATH_DECOMPOSITIONS: dict[torch._ops.OpOverload, Callable[..., An
 
 def flex_gemm_body_decomposition_table(
     kernel_options: dict[str, Any],
-    decomposition_table: Mapping[torch._ops.OperatorBase, Callable[..., Any]],
-) -> dict[torch._ops.OperatorBase, Callable[..., Any]] | None:
+    decomposition_table: Mapping[torch._ops.OpOverload, Callable[..., Any]],
+) -> dict[torch._ops.OpOverload, Callable[..., Any]] | None:
     """Override composite body decompositions enabled by QUACK fast math."""
     if (
         kernel_options.get("backend") != "QUACK"
@@ -169,7 +169,7 @@ def flex_gemm_body_decomposition_table(
     ):
         return None
     merged_decompositions = dict(decomposition_table)
-    merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS.items())
+    merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
     gelu = torch.ops.aten.gelu.default
     if gelu in merged_decompositions:
         merged_decompositions[gelu] = partial(
