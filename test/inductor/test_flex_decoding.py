@@ -1206,11 +1206,16 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         )
         # run_test's float32 tolerance (atol=rtol=0.2) is too loose to catch the
         # misread block counts on CPU, so compare against eager directly.
+        # No GQA: with GQA a per-head mask falls back to the main kernel, and the
+        # decode kernel's FULL_KV_* offsets would go untested on GPU.
         q = torch.randn(B, Hq, 1, D, device=device)
-        k, v = (torch.randn(B, Hkv, S, D, device=device) for _ in range(2))
-        kwargs = {"block_mask": bm, "enable_gqa": True}
-        ref = flex_attention(q, k, v, **kwargs)
-        out = torch.compile(flex_attention)(q, k, v, **kwargs)
+        k, v = (torch.randn(B, Hq, S, D, device=device) for _ in range(2))
+        ref = flex_attention(q, k, v, block_mask=bm)
+        # On GPU, raise if this stops routing to the decode kernel.
+        kernel_options = {} if device == "cpu" else {"BACKEND": "TRITON_DECODE"}
+        out = torch.compile(flex_attention)(
+            q, k, v, block_mask=bm, kernel_options=kernel_options
+        )
         self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
 
     @supported_platform
