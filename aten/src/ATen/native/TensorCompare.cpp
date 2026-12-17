@@ -181,9 +181,10 @@ TORCH_META_FUNC2(clamp, Tensor)
 // rule is written in the CPU and CUDA kernels, the fallback below and the
 // decomposition in torch/_decomp/decompositions.py; keep them in sync.
 // Under vmap, the clamp.Tensor batch rule promotes physical tensors, so a
-// batched 0-dim bound can promote a dimensioned half self where eager does
-// not. The forward and the self gradient then compare in the wider dtype, while
-// the min/max gradients and the JVP follow the rule above.
+// batched 0-dim bound can promote a dimensioned self to a wider dtype of the
+// same category where eager does not. The forward and the self gradient then
+// compare in the wider dtype, while the min/max gradients and the JVP follow
+// the rule above.
 TORCH_META_FUNC(_clamp_tensor_backward)
 (const Tensor& grad_output,
  const Tensor& self,

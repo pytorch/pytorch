@@ -2931,6 +2931,7 @@ class TestBinaryUfuncsDevice(TestCase):
                 0.5 + torch.finfo(dtype).eps / 8, device=device, dtype=torch.float64
             )
             hi_tie = torch.ones(6, device=device, dtype=dtype)
+            out = torch.empty(0, device=device, dtype=torch.float64)
             op.grad_input(g[0], x_tie, lo_tie, hi_tie, grad_input=out)
             self.assertEqual(out, (g[0] / 2).double(), atol=0, rtol=0)
 
@@ -2941,12 +2942,12 @@ class TestBinaryUfuncsDevice(TestCase):
         for dev in (device, "meta"):
             args = [torch.tensor([1, 2, 3], device=dev) for _ in range(4)]
             for fn in (op, decomposition_table[op.default]):
-                with self.assertRaisesRegex(RuntimeError, "floating point"):
+                with self.assertRaisesRegex(NotImplementedError, "floating point"):
                     fn(*args)
             # Float8 is floating but has no kernel: rejected the same way
             f8 = [torch.zeros(3, device=dev).to(torch.float8_e4m3fn) for _ in range(4)]
             for fn in (op, decomposition_table[op.default]):
-                with self.assertRaisesRegex(RuntimeError, "floating point"):
+                with self.assertRaisesRegex(NotImplementedError, "floating point"):
                     fn(*f8)
         if torch.device(device).type != "cpu":
             args = [torch.randn(3, device=device) for _ in range(4)]
