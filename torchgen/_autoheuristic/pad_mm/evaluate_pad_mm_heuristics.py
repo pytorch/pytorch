@@ -6,7 +6,11 @@ import functools
 
 import torch
 from torch._inductor.autoheuristic.autoheuristic_utils import AHContext, AHMetadata
-from torch._inductor.fx_passes.pad_mm import get_alignment_size_dtype
+from torch._inductor.fx_passes.pad_mm import (
+    get_alignment_size_dtype,
+    is_mm_compute_bound,
+)
+from torch._inductor.kernel.mm_common import _use_small_mm_pointwise
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.utils import get_gpu_shared_memory
 
@@ -173,11 +177,12 @@ def check_shape_passes_precondition(m: int, k: int, n: int, dtype: torch.dtype) 
     return pad_mm_precondition(metadata, context)
 
 
-def filter_shapes(shapes: list) -> list:
+def filter_shapes(shapes: list, float32_precision: str = "highest") -> list:
     filtered = []
     aligned_count = 0
     precondition_failed_count = 0
     memory_count = 0
+    not_consulted_count = 0
 
     for m, k, n, dtype in shapes:
         # Check if already aligned
@@ -193,6 +198,16 @@ def filter_shapes(shapes: list) -> list:
             precondition_failed_count += 1
             continue
 
+        # pad_mm only consults the AutoHeuristic for shapes that pass these checks
+        set_precision(dtype, float32_precision)
+        if _use_small_mm_pointwise(
+            m, k, n, "cuda", statically_known_true=bool
+        ) or not is_mm_compute_bound(
+            m, k, n, dtype, torch.device("cuda", torch.cuda.current_device())
+        ):
+            not_consulted_count += 1
+            continue
+
         # Check if fits in memory
         if not fits_in_memory(dtype, m, k, n):
             memory_count += 1
@@ -204,6 +219,7 @@ def filter_shapes(shapes: list) -> list:
     print("Filtering results:")
     print(f"  Already aligned (skipped): {aligned_count}")
     print(f"  Failed pad_mm_precondition (skipped): {precondition_failed_count}")
+    print(f"  Not compute bound or small-mm pointwise (skipped): {not_consulted_count}")
     print(f"  Too large for memory (skipped): {memory_count}")
     print(f"  Suitable for evaluation: {len(filtered)}")
 
@@ -249,7 +265,7 @@ def main():
         print("No shapes found!")
         return
 
-    shapes = filter_shapes(shapes)
+    shapes = filter_shapes(shapes, args.float32_matmul_precision)
     if not shapes:
         print("No suitable shapes found!")
         return
@@ -279,6 +295,8 @@ def main():
     for i, (m, k, n, dtype) in enumerate(shapes, 1):
         print(f"Shape {i}/{len(shapes)}: M={m}, K={k}, N={n}, dtype={dtype}")
 
+        # using_tf32 is a heuristic feature, so set precision before deciding
+        set_precision(dtype, args.float32_matmul_precision)
         heuristic_choice = get_heuristic_decision(m, k, n, dtype)
         print(f"  Heuristic: {heuristic_choice}")
 
