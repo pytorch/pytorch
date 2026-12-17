@@ -159,8 +159,7 @@ TEST_F(XpuptiActivityHandlersTest, OverheadLaneNameMatchesTracedTypes) {
   for (const auto& [activity_types, expected] : cases) {
     KN::XpuptiActivityProfilerSession session(
         mockApi_, "__test_profiler__", config, activity_types);
-    EXPECT_EQ(session.getOverheadLaneName(), expected)
-        << expected.value_or("<none>");
+    EXPECT_EQ(session.getOverheadLaneName(), expected);
   }
 }
 

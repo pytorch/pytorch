@@ -134,8 +134,8 @@ class IActivityProfilerSession {
   }
 
   // name of the pid -1 lane holding this session's overhead and, for some
-  // backends, sync activities, if any. If several sessions name it, the
-  // last name wins.
+  // backends, sync activities, if any. In Chrome traces the last name logged
+  // for pid -1 wins.
   virtual std::optional<std::string> getOverheadLaneName() {
     return std::nullopt;
   }
