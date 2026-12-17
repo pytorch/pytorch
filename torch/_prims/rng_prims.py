@@ -145,6 +145,39 @@ def get_device(args, kwargs):
     return None
 
 
+def _get_privateuse1_device_module(device: str | None):
+    """Return the registered PrivateUse1 device module if it supports RNG state APIs.
+
+    PrivateUse1 backends opt into `run_and_save_rng_state` and
+    `run_with_rng_state` by implementing `get_rng_state()` and
+    `set_rng_state(new_state)` on their registered device module
+    (`torch.<backend_name>`), matching the in-tree `cuda`/`hpu`/`xpu` backends.
+    This is separate from `register_graphsafe_rng_device_type`, which opts into
+    the generator-based `graphsafe_run_with_rng_state` HOP.
+    """
+    if device is None or device != torch._C._get_privateuse1_backend_name():
+        return None
+    device_mod = getattr(torch, device, None)
+    if (
+        device_mod is None
+        or not hasattr(device_mod, "get_rng_state")
+        or not hasattr(device_mod, "set_rng_state")
+    ):
+        return None
+    return device_mod
+
+
+def _run_with_rng_state_impl(
+    get_rng_state, set_rng_state, rng_state, op, *args, **kwargs
+):
+    current_state = get_rng_state()
+    set_rng_state(rng_state)
+    try:
+        return op(*args, **kwargs)
+    finally:
+        set_rng_state(current_state)
+
+
 def register_run_and_save_rng_state_op():
     class RunAndSaveRngState(HigherOrderOperator):
         def __init__(self):
@@ -178,6 +211,14 @@ def register_run_and_save_rng_state_op():
     def impl_xpu(op, *args, **kwargs):
         return torch.xpu.get_rng_state(), op(*args, **kwargs)
 
+    @run_and_save_rng_state.py_impl(DispatchKey.PrivateUse1)
+    def impl_privateuse1(op, *args, **kwargs):
+        device = get_device(args, kwargs)
+        device_mod = _get_privateuse1_device_module(device)
+        if device_mod is None:
+            raise AssertionError(f"Backend not supported for {device}")
+        return device_mod.get_rng_state(), op(*args, **kwargs)
+
     @run_and_save_rng_state.py_impl(DispatchKey.BackendSelect)
     def impl_backend_select(op, *args, **kwargs):
         impl_map = {
@@ -187,10 +228,11 @@ def register_run_and_save_rng_state_op():
             "xpu": impl_xpu,
         }
         device = get_device(args, kwargs)
-        if device not in impl_map:
-            raise AssertionError(f"Backend not supported for {device}")
-        impl = impl_map[device]
-        return impl(op, *args, **kwargs)
+        if device in impl_map:
+            return impl_map[device](op, *args, **kwargs)
+        if _get_privateuse1_device_module(device) is not None:
+            return impl_privateuse1(op, *args, **kwargs)
+        raise AssertionError(f"Backend not supported for {device}")
 
     @register_fake(run_and_save_rng_state, skip_cache=True)
     def impl_fake_tensor_mode(op, *args, **kwargs):
@@ -228,37 +270,64 @@ def register_run_with_rng_state_op():
 
     @run_with_rng_state.py_impl(DispatchKey.CUDA)
     def impl_cuda(rng_state, op, *args, **kwargs):
-        current_state = torch.cuda.get_rng_state()
-        torch.cuda.set_rng_state(rng_state.cpu())
-        out = op(*args, **kwargs)
-        torch.cuda.set_rng_state(current_state)
-        return out
+        return _run_with_rng_state_impl(
+            torch.cuda.get_rng_state,
+            torch.cuda.set_rng_state,
+            rng_state.cpu(),
+            op,
+            *args,
+            **kwargs,
+        )
 
     @run_with_rng_state.py_impl(DispatchKey.CPU)
     def impl_cpu(rng_state, op, *args, **kwargs):
-        current_state = torch.get_rng_state()
-        torch.set_rng_state(rng_state)
-        out = op(*args, **kwargs)
-        torch.set_rng_state(current_state)
-        return out
+        return _run_with_rng_state_impl(
+            torch.get_rng_state,
+            torch.set_rng_state,
+            rng_state,
+            op,
+            *args,
+            **kwargs,
+        )
 
     @run_with_rng_state.py_impl(DispatchKey.HPU)
     def impl_hpu(rng_state, op, *args, **kwargs):
         if hasattr(torch, "hpu"):
-            current_state = torch.hpu.get_rng_state()
-            torch.hpu.set_rng_state(rng_state)
-            out = op(*args, **kwargs)
-            torch.hpu.set_rng_state(current_state)
-            return out
+            return _run_with_rng_state_impl(
+                torch.hpu.get_rng_state,
+                torch.hpu.set_rng_state,
+                rng_state,
+                op,
+                *args,
+                **kwargs,
+            )
         raise RuntimeError("functionalize a hpu RNG operator is not supported.")
 
     @run_with_rng_state.py_impl(DispatchKey.XPU)
     def impl_xpu(rng_state, op, *args, **kwargs):
-        current_state = torch.xpu.get_rng_state()
-        torch.xpu.set_rng_state(rng_state)
-        out = op(*args, **kwargs)
-        torch.xpu.set_rng_state(current_state)
-        return out
+        return _run_with_rng_state_impl(
+            torch.xpu.get_rng_state,
+            torch.xpu.set_rng_state,
+            rng_state,
+            op,
+            *args,
+            **kwargs,
+        )
+
+    @run_with_rng_state.py_impl(DispatchKey.PrivateUse1)
+    def impl_privateuse1(rng_state, op, *args, **kwargs):
+        device = get_device(args, kwargs)
+        device_mod = _get_privateuse1_device_module(device)
+        if device_mod is None:
+            raise AssertionError(f"Backend not supported for {device}")
+        return _run_with_rng_state_impl(
+            device_mod.get_rng_state,
+            device_mod.set_rng_state,
+            rng_state.cpu(),
+            op,
+            *args,
+            **kwargs,
+        )
 
     @run_with_rng_state.py_impl(ProxyTorchDispatchMode)
     def impl_proxy_dispatch_mode(mode, rng_state, op, *args, **kwargs):
@@ -282,10 +351,11 @@ def register_run_with_rng_state_op():
             "xpu": impl_xpu,
         }
         device = get_device(args, kwargs)
-        if device not in impl_map:
-            raise AssertionError(f"Backend not supported for {device}")
-        impl = impl_map[device]
-        return impl(rng_state, op, *args, **kwargs)
+        if device in impl_map:
+            return impl_map[device](rng_state, op, *args, **kwargs)
+        if _get_privateuse1_device_module(device) is not None:
+            return impl_privateuse1(rng_state, op, *args, **kwargs)
+        raise AssertionError(f"Backend not supported for {device}")
 
     @register_fake(run_with_rng_state, skip_cache=True)
     def impl_fake_tensor_mode(rng_state, op, *args, **kwargs):

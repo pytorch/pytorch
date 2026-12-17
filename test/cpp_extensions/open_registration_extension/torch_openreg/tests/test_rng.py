@@ -91,6 +91,59 @@ class TestRNG(TestCase):
         # Should produce same sequence with same seed
         self.assertEqual(x0.cpu(), x1.cpu())
 
+    def test_run_and_save_rng_state_dispatch(self):
+        from torch._prims.rng_prims import run_and_save_rng_state
+
+        x = torch.tensor(3.0, device="openreg:0")
+        state, result = run_and_save_rng_state(lambda t: t * 2, x)
+        self.assertEqual(result.item(), 6.0)
+        self.assertIsInstance(state, torch.Tensor)
+
+    def test_run_with_rng_state_dispatch(self):
+        from torch._prims.rng_prims import run_with_rng_state
+
+        x = torch.tensor(2.0, device="openreg:0")
+        torch.openreg.manual_seed(1234)
+        original_state = torch.openreg.get_rng_state(0)
+        torch.openreg.manual_seed(5678)
+        other_state = torch.openreg.get_rng_state(0)
+        torch.openreg.set_rng_state(original_state, 0)
+
+        result = run_with_rng_state(other_state, lambda t: t + 1, x)
+        self.assertEqual(result.item(), 3.0)
+        self.assertEqual(torch.openreg.get_rng_state(0), original_state)
+
+    def test_run_with_rng_state_restores_on_error(self):
+        from torch._prims.rng_prims import run_with_rng_state
+
+        def failing_op(t):
+            raise RuntimeError("intentional error")
+
+        x = torch.tensor(2.0, device="openreg:0")
+        torch.openreg.manual_seed(1234)
+        original_state = torch.openreg.get_rng_state(0)
+        torch.openreg.manual_seed(5678)
+        other_state = torch.openreg.get_rng_state(0)
+        torch.openreg.set_rng_state(original_state, 0)
+
+        with self.assertRaisesRegex(RuntimeError, "intentional error"):
+            run_with_rng_state(other_state, failing_op, x)
+
+        self.assertEqual(torch.openreg.get_rng_state(0), original_state)
+
+    def test_compile_functionalize_rng_ops_privateuse1(self):
+        @torch.compile(backend="aot_eager", fullgraph=True)
+        def fn(x):
+            return x * torch.rand_like(x)
+
+        x = torch.randn(4, device="openreg:0", requires_grad=True)
+        with torch._functorch.config.patch(functionalize_rng_ops=True):
+            out = fn(x)
+            out.sum().backward()
+        self.assertEqual(out.shape, x.shape)
+        self.assertEqual(out.device, x.device)
+        self.assertIsNotNone(x.grad)
+
 
 if __name__ == "__main__":
     run_tests()
