@@ -346,6 +346,7 @@ class InductorMeta(typing.TypedDict, total=False):
     max_autotune: bool
     max_autotune_pointwise: bool
     max_autotune_reduction: bool
+    max_autotune_foreach: bool
     min_split_scan_rblock: int
     spill_threshold: int
     store_cubin: bool
