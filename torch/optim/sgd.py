@@ -199,7 +199,9 @@ SGD.__doc__ = (
     + rf"""
     Args:
         {_params_doc}
-        lr (float, Tensor, optional): learning rate (default: 1e-3)
+        lr (float, Tensor, optional): learning rate (default: 1e-3). To capture
+            step() in a CUDA graph with a Tensor lr, keep lr on the params' device
+            and set capturable=True.
         momentum (float, optional): momentum factor (default: 0)
         dampening (float, optional): dampening for momentum (default: 0)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
@@ -381,7 +383,7 @@ def _single_tensor_sgd(
 
         # Nested if is necessary to bypass jitscript rules
         if isinstance(lr, Tensor):
-            if lr.requires_grad or capturable:
+            if lr.requires_grad or (capturable and not grad.is_sparse):
                 param.addcmul_(grad, lr, value=-1)
             else:
                 # pyrefly: ignore [bad-argument-type]
