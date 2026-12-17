@@ -376,6 +376,17 @@ class DeviceOpOverrides:
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
 
+    def device_exchange_functions(self) -> tuple[str, str] | None:
+        """Return the qualified names of an (exchange, restore) function pair, or
+        None.
+
+        exchange(idx) makes idx the current device and returns the previous one;
+        restore(prev_idx) switches back. The wrapper calls them in a try/finally
+        instead of entering device_guard(), which avoids a Python context
+        manager on every call. None keeps device_guard().
+        """
+        return None
+
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
         # compile-on-one-rank so the wrapper resolves its device at run time
@@ -589,7 +600,11 @@ def get_backend_features(
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
     if not scheduling_ctor:
-        raise AssertionError(f"no scheduling registered for device {device_type}")
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
     features = OrderedSet(scheduling.get_backend_features(device))
     if device_type == "cuda":
@@ -985,6 +1000,8 @@ def deduce_output_dtype_by_name(
         return V.graph.get_dtype(buf_name)  # type: ignore[arg-type]
     elif op_name == "to_dtype_bitcast":
         return kwargs["dtype"] if "dtype" in kwargs else args[-2]
+    elif op_name == "to_dtype_rounded":
+        return kwargs["dtype"] if "dtype" in kwargs else args[-3]
     return None
 
 
@@ -1294,6 +1311,8 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
+    """Defaults shared by the code-generating backends' op overrides."""
+
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1452,6 +1471,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
     def dot(self, x: OpVarT, y: OpVarT) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: dot only implemented for Triton backend"
+        )
+
+    def to_dtype_rounded(
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> OpVarT:
+        raise NotImplementedError(
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
         )
 
     def inline_asm_elementwise(
@@ -2530,6 +2556,11 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
         self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:

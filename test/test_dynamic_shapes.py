@@ -1683,6 +1683,33 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
 
+    def test_build_proxy_untracked_symint_rounding(self):
+        """
+        A size computed with proxy tracing disabled (as DTensor sharding
+        propagation does) from int / int and a rounding function, e.g. the
+        efficient-attention meta padding the logsumexp to
+        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
+        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        """
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("ceil", lambda n: math.ceil(n / 32) * 32),
+            ("floor", lambda n: math.floor(n / 32) * 32 + 32),
+            ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
+            ("round", lambda n: round(n / 32) * 32 + 32),
+        ]:
+            with self.subTest(name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(40))
+                for n in (40, 64, 65, 100):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
+
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
         p == s1 is computed from an untracked a == s0 and q == s0 from an
@@ -4570,6 +4597,19 @@ class TestUnbacked(TestCase):
 
         self.assertEqual(shape_env.replacements[old_expr], result_expr)
 
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
+    )
+    def test_unbacked_eq_multiple_of_backed_near_int_max(self):
+        @torch.compile(fullgraph=True, dynamic=True, backend="eager")
+        def f(x, ids):
+            mask = (ids == 7).unsqueeze(-1).expand_as(x)
+            torch._check(x[mask].numel() == x.shape[0] * 32)
+            return x.sum()
+
+        x = torch.randn(2, 4, 8)
+        self.assertEqual(f(x, torch.full((2, 4), 7)), x.sum())
+
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     @parametrize("backend", ["inductor", "eager"])
@@ -7353,7 +7393,7 @@ class TestUnbackedOpsDevice(TestCase):
         self.assertEqual(res.shape, torch.Size([0]))
 
 
-instantiate_device_type_tests(TestUnbackedOpsDevice, globals())
+instantiate_device_type_tests(TestUnbackedOpsDevice, globals(), allow_xpu=True)
 
 
 instantiate_parametrized_tests(TestUnbacked)

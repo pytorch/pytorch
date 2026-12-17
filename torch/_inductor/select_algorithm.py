@@ -3127,6 +3127,7 @@ class GeneratedCodeCache:
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         kwargs: dict[str, Any],
+        index_dtype: str,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
     ) -> str | None:
@@ -3203,6 +3204,8 @@ class GeneratedCodeCache:
                 "tma_load_for_template_epilogue": tma_load_for_template_epilogue,
                 "transpose_discontiguous_tensor_descriptors_override": transpose_discontiguous_tensor_descriptors_override,
                 "kwargs": kwargs,
+                # Chosen from size hints, which the symbolic layouts above do not capture.
+                "index_dtype": index_dtype,
                 "hint_override": hint_override,
                 "emulate_precision_casts": config.emulate_precision_casts,
                 "triton_meta": triton_meta,
@@ -3342,6 +3345,21 @@ class TritonTemplate(KernelTemplate):
             and torch._inductor.config.enable_caching_generated_triton_templates
         )
 
+        fake_out = ir.Buffer(name="buf_out", layout=layout)
+        kernel_name = f"triton_{self.name}"
+
+        numel = sympy_product(layout.size)
+        buffers = itertools.chain(
+            input_nodes,
+            template_subgraph_index_dtype_nodes(subgraphs),
+            (fake_out,),
+        )
+
+        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
+            index_dtype = "tl.int32"
+        else:
+            index_dtype = "tl.int64"
+
         cache_key = None
         if caching_enabled:
             cache_key = self._generated_code_cache.make_key(
@@ -3362,6 +3380,7 @@ class TritonTemplate(KernelTemplate):
                 num_consumer_groups,
                 num_buffers_warp_spec,
                 kwargs,
+                index_dtype,
                 hint_override,
                 triton_meta,
             )
@@ -3372,21 +3391,6 @@ class TritonTemplate(KernelTemplate):
 
         for name, val in kwargs.items():
             defines.write(f"{name} : tl.constexpr = {val}\n")
-
-        fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
-
-        numel = sympy_product(layout.size)
-        buffers = itertools.chain(
-            input_nodes,
-            template_subgraph_index_dtype_nodes(subgraphs),
-            (fake_out,),
-        )
-
-        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
-            index_dtype = "tl.int32"
-        else:
-            index_dtype = "tl.int64"
 
         # Add index dtype to defines so it's available in the template
         defines.write(f"INDEX_DTYPE : tl.constexpr = {index_dtype}\n")
@@ -4142,10 +4146,101 @@ class ExternKernelCaller(ChoiceCaller):
         return f"ExternKernelCaller({self.choice.call_name()})"
 
     def benchmark(self, *args, out):
+        """Time this extern candidate, in the TunableOp worker where possible.
+
+        Routed GEMMs are timed in the worker so hipBLASLt tuning cannot abort
+        or hang this process; every other path times inline with tuning off.
+        """
         if self.bmreq is None:
             raise AssertionError("self.bmreq must not be None")
+
+        from . import tunableop
+
+        # is_enabled() reports only that the process has CUDA and a mode set;
+        # submit() pins the worker to the current CUDA device, so a CPU extern
+        # candidate must not be routed there. Route only GEMMs TunableOp tunes
+        # (_TUNABLEOP_ROUTING_CHOICES -- the ladder's set plus bias_addmm):
+        # other extern kernels -- convolutions,
+        # grouped/sparse GEMMs, custom-op fallbacks -- would tune GEMMs they
+        # call internally into the results file, and their bmreqs build inputs
+        # (rand_strided, zero-filled integer tensors) that mis-time them.
+        if not (
+            tunableop.is_enabled()
+            and out.is_cuda
+            and tunableop.is_tunableop_gemm(self.choice.name)
+        ):
+            return self._benchmark_inline(args, out)
+
+        # These gates are about not spending the worker on a candidate it
+        # cannot benchmark; any that says no falls through to the guarded
+        # inline timing below. routing_is_open(): a worker that has just died
+        # three times running is containing nothing, and each fault costs a
+        # kill and a cold restart. output_tensor_meta: __init__ leaves the
+        # metas [] when TensorMeta.from_irnodes raises, which fails the
+        # worker's own assertion for an arg-less benchmark -- a guaranteed
+        # kill where inline would have worked. VERIFY: the routed path never
+        # writes `out`, so the caller's expected would be an unwritten buffer.
+        if (
+            tunableop.routing_is_open()
+            and isinstance(self.bmreq.output_tensor_meta, TensorMeta)
+            and not VERIFY
+        ):
+            # Extern kernels are otherwise benchmarked inline, assuming they do not
+            # crash (see benchmark_in_sub_process); hipBLASLt tuning can abort the
+            # process or hang, so run this candidate in the TunableOp worker. In
+            # reuse mode that is also where a borrow is validated and recorded, so
+            # the time returned already reflects whichever won.
+            outcome = tunableop.submit(
+                tunableop.BenchmarkJob(
+                    self.bmreq,
+                    tuning=tunableop.is_tune_mode(),
+                    nearest_match=tunableop.is_reuse_mode(),
+                    record_borrowed=tunableop.is_reuse_mode(),
+                    # The worker is a separate process, so the mask has to travel
+                    # with the job; the context manager below only covers the
+                    # inline fallback path.
+                    dyn_dims_mask=self.tunable_dyn_dims_mask,
+                )
+            )
+            tunableop.note_routing_outcome(outcome.status)
+            if outcome.status == "ok":
+                return outcome.time
+            # Debug, not warning: submit() has already reported the fault
+            # itself, once per kind. This fires per candidate and only says
+            # what was done about it.
+            log.debug(
+                "TunableOp benchmark of %s hit %s; timing it inline instead.",
+                self.name,
+                outcome.status,
+            )
+
+        # Time the untuned kernel inline rather than dropping the candidate.
+        # Tuning must be off while doing so, or a user enable(True) lets
+        # hipBLASLt tune inline in the parent -- exactly the abort or hang
+        # the worker contains. enable(False) alone does not get there:
+        # IsTunableOpEnabled honours PYTORCH_TUNABLEOP_ENABLED=1 over the
+        # setting, so an existing exact or wildcard hit is still served and
+        # only tuning_enable(False) stops new tuning. Both are restored so
+        # later compiles see the caller's setting.
+        tunable = torch.cuda.tunable
+        was_enabled = tunable.is_enabled()
+        was_tuning = tunable.tuning_is_enabled()
+        try:
+            tunable.enable(False)
+            tunable.tuning_enable(False)
+            return self._benchmark_inline(args, out)
+        finally:
+            tunable.enable(was_enabled)
+            tunable.tuning_enable(was_tuning)
+
+    def _benchmark_inline(self, args, out):
+        # Bind to a local: entering the dynamic_dims_mask context below drops
+        # the narrowing on self.bmreq, since a context manager could reassign it.
+        bmreq = self.bmreq
+        if bmreq is None:
+            raise AssertionError("self.bmreq must not be None")
         # pyrefly: ignore[missing-attribute]
-        self.bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
+        bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
         mask = self.tunable_dyn_dims_mask
         # TunableOp only exists in CUDA/ROCm builds; gate on the output device
         # so a non-empty mask on a CPU op does not hit a missing _C binding.
@@ -4153,8 +4248,8 @@ class ExternKernelCaller(ChoiceCaller):
             with torch.cuda.tunable.dynamic_dims_mask(
                 M=mask[0], N=mask[1], K=mask[2], BATCH=mask[3]
             ):
-                return self.bmreq.benchmark(*args, out=out)
-        return self.bmreq.benchmark(*args, out=out)
+                return bmreq.benchmark(*args, out=out)
+        return bmreq.benchmark(*args, out=out)
 
     def benchmark_collective(self, *args, out):
         """
@@ -4546,6 +4641,25 @@ def filter_choices_by_desc_regex(choices: list[ChoiceCaller]) -> list[ChoiceCall
     return choices
 
 
+def _maybe_pretune_tunableop(choice: ChoiceCaller) -> None:
+    """Widen TunableOp coverage when an extern (aten) kernel wins autotune.
+
+    Fires on every concrete extern-winner path (single-choice, deterministic,
+    empty-timings fallback, best-choice) so all of them are covered, not just
+    the deferred multi-template path handled by
+    Scheduler.finalize_multi_template_buffers. Queued rather than run: these
+    paths fire while lowering, before finalize() decides layouts, so reading
+    operand strides here would record placeholders. Function-local tunableop
+    import: select_algorithm is imported widely and must not gain a
+    module-level edge.
+    """
+    if not isinstance(choice, ExternKernelCaller):
+        return
+    from . import tunableop
+
+    tunableop.queue_range_pretune(choice)
+
+
 def _classify_kernel_operation(
     name: str, choices: list[ChoiceCaller], input_nodes
 ) -> str:
@@ -4784,11 +4898,13 @@ class AlgorithmSelectorCache(PersistentCache):
             if not isinstance(choices[0], CUTLASSTemplateCaller):
                 # CUTLASSTemplateCaller still needs to go through the autotuning process to retrieve workspace size.
                 node = choices[0].output_node()
+                _maybe_pretune_tunableop(choices[0])
                 return node, choices[0]
 
-        if config.deterministic:
+        if config.deterministic_mode_enabled():
             choice = self.pick_deterministic_choice(choices)
             node = choice.output_node()
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         inputs_key = create_inputs_key(input_nodes)
@@ -4969,6 +5085,7 @@ class AlgorithmSelectorCache(PersistentCache):
                         "Autotuning returned empty timings, falling back to first `ExternKernelCaller`: %s",
                         node,
                     )
+                    _maybe_pretune_tunableop(choice)
                     return node, choice
             node = choices[0].output_node()
             choice = choices[0]
@@ -4976,6 +5093,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 "Autotuning returned empty timings, falling back to first choice: %s",
                 node,
             )
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         # if we got any timings at all, pick the best of those
@@ -5038,6 +5156,7 @@ class AlgorithmSelectorCache(PersistentCache):
 
         choice = best_choice
         node = choice.output_node()
+        _maybe_pretune_tunableop(choice)
 
         log.debug("Autotuning selected choice: %s", node)
         return node, choice
@@ -5784,14 +5903,14 @@ class AlgorithmSelectorCache(PersistentCache):
                 current_size = base.untyped_storage().size() // base.element_size()
                 if needed_size > current_size:
                     # Create a new base tensor with sufficient storage
-                    if base.dtype == torch.float4_e2m1fn_x2:
+                    if base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                         new_base = torch.randint(
                             0,
                             256,
-                            (needed_size,),
+                            (needed_size * base.element_size(),),
                             dtype=torch.uint8,
                             device=base.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        ).view(base.dtype)
                     else:
                         new_base = torch.randn(
                             needed_size,
@@ -5826,14 +5945,14 @@ class AlgorithmSelectorCache(PersistentCache):
 
         if needed_out_size > current_out_size:
             # Create a new base tensor with sufficient storage
-            if out_base.dtype == torch.float4_e2m1fn_x2:
+            if out_base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                 new_out_base = torch.randint(
                     0,
                     256,
-                    (needed_out_size,),
+                    (needed_out_size * out_base.element_size(),),
                     dtype=torch.uint8,
                     device=out_base.device,
-                ).view(torch.float4_e2m1fn_x2)
+                ).view(out_base.dtype)
             else:
                 new_out_base = torch.randn(
                     needed_out_size,
@@ -6130,10 +6249,20 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
             except Exception as e:
                 try:
+                    from triton.compiler.errors import CompilationError
                     from triton.runtime.autotuner import OutOfResources
 
                     if isinstance(e, OutOfResources):
                         log.warning(e)
+                        timing = float("inf")
+                    elif isinstance(e, CompilationError):
+                        # Precompile drops choices that fail to compile, but a
+                        # choice it skipped is compiled here, at benchmark time.
+                        log.exception(
+                            "Triton compilation error during autotuning for %s. "
+                            "Ignoring this choice.",
+                            choice,
+                        )
                         timing = float("inf")
                     else:
                         raise pool_exc or e

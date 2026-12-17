@@ -224,6 +224,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         calls = collections.Counter()
         clock = [0.0]
         result = {}
+        collect_outputs_calls = []
 
         class Model(torch.nn.Module):
             def forward(self, inputs):
@@ -246,7 +247,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             def pick_grad(self, name, is_training):
                 return contextlib.nullcontext()
 
-            def generate(self, model, example_inputs):
+            def generate(self, model, example_inputs, collect_outputs=True):
+                collect_outputs_calls.append(collect_outputs)
                 return model(example_inputs)
 
         def optimize_ctx(fn):
@@ -263,6 +265,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         runner = Runner()
         runner.args = types.SimpleNamespace(
             aot_precompile=False,
+            collect_outputs=False,
             export_aot_inductor=False,
             export_nativert=False,
             only="model",
@@ -303,6 +306,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
             )
 
         self.assertEqual(calls, {"eager": 1, "compiled": 5})
+        self.assertEqual(collect_outputs_calls, [False] * 6)
         self.assertEqual(result["compilation_latency"], 20.0)
         self.assertEqual(result["eager_peak_mem"], 1)
         self.assertEqual(result["dynamo_peak_mem"], 5)
