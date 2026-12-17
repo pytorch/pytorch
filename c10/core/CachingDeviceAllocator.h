@@ -285,9 +285,12 @@ struct C10_API DeviceAllocator : public c10::Allocator {
         false, "getMemoryInfo is not implemented for this allocator yet.");
   }
 
-  virtual CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr) {
+  // Named `getShareIpcHandle` rather than `shareIpcHandle` to avoid
+  // conflicting return types with out-of-tree DeviceAllocator subclasses that
+  // already define `shareIpcHandle(void*)` returning their own ShareableHandle.
+  virtual CachingDeviceAllocator::ShareableHandle getShareIpcHandle(void* ptr) {
     TORCH_CHECK_NOT_IMPLEMENTED(
-        false, "shareIpcHandle is not implemented for this allocator yet.");
+        false, "getShareIpcHandle is not implemented for this allocator yet.");
   }
 
   virtual std::shared_ptr<void> getIpcDevPtr(std::string handle) {
