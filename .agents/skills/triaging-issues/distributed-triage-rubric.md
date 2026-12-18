@@ -10,14 +10,15 @@ Route each issue to exactly ONE sub-oncall. When in doubt, default to `oncall: d
 
 ### `oncall: distributed parallelisms` (default)
 
-Covers the parallel training APIs that users interact with directly:
+Covers the parallel training APIs, compiler passes, and training tools that users interact with directly:
 - **FSDP** (FSDP1 and FSDP2): `FullyShardedDataParallel`, `fully_shard`, sharding strategies, mixed precision
-- **DDP**: `DistributedDataParallel`, gradient synchronization, parameter broadcasting
+- **DDP**: `DistributedDataParallel`, gradient synchronization, parameter broadcasting, Inductor `ddp_fusion`
 - **DTensor**: `distribute_tensor`, placements (`Shard`, `Replicate`), tensor redistribution
-- **Tensor Parallel**: column/row parallel, sequence parallel
+- **Tensor Parallel** (including **Async TP**): column/row parallel, sequence parallel, `torch.distributed.tensor.parallel`, Inductor `micro_pipeline_tp` (`_micro_pipeline_tp`, `micro_pipeline_tp_pass`, `fused_all_gather_matmul`, `fused_matmul_reduce_scatter`)
 - **Context Parallel**: context parallelism for long sequences
 - **Pipeline Parallel**: `PipelineSchedule`, `PipelineStage`, pipeline schedules
 - **Activation Checkpointing** (when used with distributed training)
+- **Distributed memory/runtime tools**: `torch.distributed._tools` (`FSDPMemTracker`, `MemTracker`, `RuntimeEstimator`, `SACEstimator`)
 
 ### `oncall: distributed infra`
 
@@ -27,9 +28,9 @@ Covers the communication infrastructure layer:
 - **Backends**: NCCL, Gloo, MPI, UCC — backend-specific errors, configuration, initialization
 - **Elastic / torchrun**: `torch.distributed.elastic`, `torchrun`, rendezvous, agent, worker management
 - **RPC**: `torch.distributed.rpc`, RRef, distributed autograd
-- **Distributed tools**: debugging utilities, flight recorder, distributed logging
-- **DeviceMesh**: `init_device_mesh`, mesh dimensions, multi-dimensional parallelism
-- **Symmetric Memory**: `SymmetricMemory`, `symm_mem`
+- **Flight recorder / c10d diagnostics**: `torch.distributed.flight_recorder`, collective debugging utilities, distributed logging (NOT `torch.distributed._tools` memory/runtime/FSDP trackers)
+- **DeviceMesh**: `init_device_mesh`, mesh dimensions, multi-dimensional parallelism (when the bug is in `DeviceMesh` itself)
+- **Symmetric Memory**: `SymmetricMemory`, `symm_mem` (when the bug is in `symm_mem` itself)
 
 ### `oncall: distributed checkpointing`
 
@@ -41,17 +42,20 @@ Covers saving/loading distributed model state:
 
 ### Routing Precedence
 
-Match the issue against the three sections above. When an issue could fit more than one bucket, apply in this order:
+Route by where the bug or feature request lives, not by lower-level primitives it calls:
 
-1. `oncall: distributed checkpointing` — if the issue is about saving/loading distributed state.
-2. `oncall: distributed infra` — otherwise, if the issue is about the communication/infra layer.
-3. `oncall: distributed parallelisms` — otherwise (also the default when unsure).
+1. `oncall: distributed checkpointing` — if the issue is about saving/loading distributed state (DCP, checkpointing APIs).
+2. `oncall: distributed parallelisms` — if the issue is in a parallelism API, compiler pass, or training tool (FSDP, DDP, DTensor, TP / Async TP, CP, PP, activation checkpointing, `torch.distributed._tools`), even when it uses or fuses collectives (`all_gather`, `reduce_scatter`, `all_reduce`), `DeviceMesh`, or `symm_mem`.
+3. `oncall: distributed infra` — if the root cause or request is in the communication/infra layer itself (c10d, ProcessGroup, NCCL/Gloo/MPI/XCCL backends, stores, elastic/`torchrun`, RPC, `flight_recorder`, `DeviceMesh` itself, or `symm_mem` itself).
+4. Otherwise (when unsure) — default to `oncall: distributed parallelisms`.
 
 ### Edge Cases
 
 - **NCCL timeout during FSDP training**: Route to `oncall: distributed infra`. The NCCL timeout is the bug, FSDP is just the user context.
 - **FSDP state_dict saving**: Route to `oncall: distributed checkpointing` if about checkpoint save/load. Route to `oncall: distributed parallelisms` if about FSDP's internal state dict handling (e.g., `ShardedStateDictConfig`).
 - **torchrun + DDP**: Route to `oncall: distributed infra` if the issue is about launching/rendezvous. Route to `oncall: distributed parallelisms` if the launch works but DDP training itself fails.
+- **Async TP / Inductor collective fusion for TP or DDP** (`micro_pipeline_tp`, `fused_all_gather_matmul`, `fused_matmul_reduce_scatter`, `ddp_fusion`): Route to `oncall: distributed parallelisms` (with `oncall: pt2`, `module: inductor`, and `inductor: micro pipeline tp` or `module: ddp`), even though the pass lowers to collectives or `symm_mem`. Route to `oncall: distributed infra` only when the bug is inside `symm_mem` or `c10d` itself.
+- **Distributed memory/runtime tools** (`torch.distributed._tools`, e.g., `FSDPMemTracker`, `MemTracker`, `RuntimeEstimator`): Route to `oncall: distributed parallelisms` (with `module: distributed_tool`, plus `module: fsdp` when FSDP-specific). Route `flight_recorder` and c10d diagnostics to `oncall: distributed infra`.
 - **Backend selection errors at init_process_group**: Route to `oncall: distributed infra`.
 
 ---
@@ -67,9 +71,9 @@ For each module label, here are the signals to look for:
 - **Confusions**: Issues mentioning "sharding" could be DTensor sharding, not FSDP. Check for FSDP-specific APIs.
 
 ### `module: ddp`
-- **Keywords**: DDP, DistributedDataParallel, find_unused_parameters, gradient_as_bucket_view, static_graph
-- **Import paths**: `torch.nn.parallel.DistributedDataParallel`
-- **Stack trace patterns**: frames in `torch/nn/parallel/distributed.py`
+- **Keywords**: DDP, DistributedDataParallel, find_unused_parameters, gradient_as_bucket_view, static_graph, ddp_fusion
+- **Import paths**: `torch.nn.parallel.DistributedDataParallel`, `torch._inductor.fx_passes.ddp_fusion`
+- **Stack trace patterns**: frames in `torch/nn/parallel/distributed.py`, `torch/_inductor/fx_passes/ddp_fusion.py`
 - **Confusions**: "data parallel" could mean legacy `DataParallel` (single-machine). Check for `DistributedDataParallel` specifically.
 
 ### `module: dtensor`
@@ -128,6 +132,18 @@ For each module label, here are the signals to look for:
 - **Keywords**: checkpoint, activation checkpointing, gradient checkpointing, recomputation
 - **Import paths**: `torch.utils.checkpoint`, `torch.distributed.algorithms._checkpoint`
 - **Confusions**: Only label this if the issue is about activation checkpointing specifically, not about distributed checkpoints (saving model state). If it's "checkpoint saving", that's `oncall: distributed checkpointing`.
+
+### `module: distributed_tool`
+- **Keywords**: FSDPMemTracker, MemTracker, MemoryTracker, ModTracker, RuntimeEstimator, SACEstimator
+- **Import paths**: `torch.distributed._tools`
+- **Stack trace patterns**: frames in `torch/distributed/_tools/`
+- **Note**: Route to `oncall: distributed parallelisms` (also add `module: fsdp` when FSDP-specific).
+
+### `inductor: micro pipeline tp`
+- **Keywords**: Async TP, micro_pipeline_tp, _micro_pipeline_tp, micro_pipeline_tp_pass, fused_all_gather_matmul, fused_matmul_reduce_scatter
+- **Import paths**: `torch._inductor.fx_passes.micro_pipeline_tp`
+- **Stack trace patterns**: frames in `torch/_inductor/fx_passes/micro_pipeline_tp.py`
+- **Note**: Route to `oncall: distributed parallelisms` alongside `oncall: pt2` and `module: inductor`.
 
 ---
 

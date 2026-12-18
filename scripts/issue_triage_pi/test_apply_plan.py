@@ -280,6 +280,12 @@ class PlanEffectsTest(unittest.TestCase):
             ["oncall: distributed checkpointing"],
             ["oncall: distributed infra"],
             ["oncall: distributed parallelisms", "module: fsdp"],
+            [
+                "oncall: pt2",
+                "module: inductor",
+                "inductor: micro pipeline tp",
+                "oncall: distributed parallelisms",
+            ],
             ["oncall: pt2", "module: inductor", "oncall: distributed infra"],
         ):
             with self.subTest(labels=labels):
