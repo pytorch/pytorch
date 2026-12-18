@@ -44,11 +44,27 @@ _ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
 FROZEN_KERNEL_PINS = {"triton.autotune_at_compile_time": True, "triton.multi_kernel": 0}
 
 
-def _frozen_kernel_config() -> dict[str, object]:
+def _tunes_at_replay(options: Mapping[str, object]) -> bool:
+    """Whether a DynamoTracer capture compiling with ``options`` leaves kernel
+    tuning to the replay.
+
+    Under incremental autotuning the artifact ships every candidate config of
+    a kernel that is not tuned down to one, and the replay times them on its
+    own launches. ``incremental_autotune`` is read as the capture's compiles
+    see it (see _inductor_setting): that is what gives a kernel the plugin.
+    """
+    from torch._inductor.runtime.triton_heuristics import incremental_autotune_plugin
+
+    incremental = _inductor_setting(options, "incremental_autotune")
+    return bool(incremental) and incremental_autotune_plugin() is not None
+
+
+def _frozen_kernel_config(*, tunes_at_replay: bool = False) -> dict[str, object]:
     """The Triton config both precompile tracers lower under.
 
     A frozen DynamoTracer artifact replays each kernel with one recorded
-    config, so every kernel is tuned before replay. A nonzero
+    config, so every kernel is tuned before replay, unless ``tunes_at_replay``
+    (see _tunes_at_replay). A nonzero
     ``triton.multi_kernel`` is turned off: a multi-kernel picks its sub-kernel
     when the loaded module runs, by benchmarking at first launch or from the
     serving process's ``triton.multi_kernel``, which a frozen artifact cannot
@@ -56,13 +72,15 @@ def _frozen_kernel_config() -> dict[str, object]:
     """
     import torch._inductor.config as inductor_config
 
-    if inductor_config.triton.autotune_at_compile_time is False:
-        torch._logging.warning_once(
-            log,
-            "precompile capture overrides triton.autotune_at_compile_time=False: "
-            "every kernel is tuned during capture, before the artifact is written",
-        )
-    frozen: dict[str, object] = {"triton.autotune_at_compile_time": True}
+    frozen: dict[str, object] = {}
+    if not tunes_at_replay:
+        if inductor_config.triton.autotune_at_compile_time is False:
+            torch._logging.warning_once(
+                log,
+                "precompile capture overrides triton.autotune_at_compile_time=False: "
+                "every kernel is tuned during capture, before the artifact is written",
+            )
+        frozen["triton.autotune_at_compile_time"] = True
     if multi_kernel := inductor_config.triton.multi_kernel:
         torch._logging.warning_once(
             log,
@@ -99,7 +117,10 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
             f"a DynamoTracer capture always compiles with {overridden}: an "
             "eager backward lowering fails on a remote autotune cache miss."
         )
-    frozen = {k: v for k, v in FROZEN_KERNEL_PINS.items() if options.get(k, v) != v}
+    pins = dict(FROZEN_KERNEL_PINS)
+    if _tunes_at_replay(options):
+        del pins["triton.autotune_at_compile_time"]
+    frozen = {k: v for k, v in pins.items() if options.get(k, v) != v}
     if frozen:
         raise PackageError(
             f"a DynamoTracer capture always compiles with {frozen}: the artifact "
@@ -126,7 +147,10 @@ def _graph_capture_available() -> bool:
 
 @contextlib.contextmanager
 def _capture_config(
-    *, lowers_kernels: bool, inductor_pins: Mapping[str, bool] | None = None
+    *,
+    lowers_kernels: bool,
+    inductor_pins: Mapping[str, bool] | None = None,
+    tunes_at_replay: bool = False,
 ) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
@@ -147,7 +171,10 @@ def _capture_config(
     frozen configs, so every kernel's config must be chosen before replay
     anyway. Each kernel's synthetic arguments are allocated while the captured
     forward's tensors are still live, so peak device memory during capture
-    grows by roughly the backward's working set.
+    grows by roughly the backward's working set. With ``tunes_at_replay``
+    kernels tune on their launches instead (see _tunes_at_replay), and a
+    kernel incremental autotuning does not cover that no captured call
+    launches keeps its first candidate config.
     ``triton.multi_kernel`` is off (see _frozen_kernel_config). These Triton
     overrides, and their warnings, apply only when ``lowers_kernels``: an
     eager-backend capture lowers no kernels.
@@ -167,7 +194,8 @@ def _capture_config(
     not fire when the caller drops its reference (test/dynamo/test_repros.py
     ReproTests.test_weakref_callback).
     ``inductor_pins`` are the Inductor settings a session reads once, when it
-    is created, and holds every captured call to.
+    is created, and holds every captured call to; ``tunes_at_replay`` is
+    decided then too.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -208,7 +236,11 @@ def _capture_config(
         inductor_config.patch(
             {
                 **CAPTURE_INDUCTOR_PATCH,
-                **(_frozen_kernel_config() if lowers_kernels else {}),
+                **(
+                    _frozen_kernel_config(tunes_at_replay=tunes_at_replay)
+                    if lowers_kernels
+                    else {}
+                ),
                 **(inductor_pins or {}),
             }
         ),
