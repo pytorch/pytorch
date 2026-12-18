@@ -20,8 +20,11 @@ If you see issues downloading models, try running pip uninstall hf_xet.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import importlib.metadata
+import math
+import os
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -30,10 +33,11 @@ from torch.fx.immutable_collections import immutable_dict
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 MODES = ("eager", "full", "regional", "hierarchical")
+OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -317,11 +321,28 @@ def _recipes() -> dict[str, Recipe]:
     return recipes
 
 
+def _dtype_from_name(name: str) -> torch.dtype:
+    return {
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+    }[name]
+
+
 def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     execution, model = scenario.execution, scenario.model
     device = model.default_device if execution.device == "auto" else execution.device
     dtype = model.default_dtype if execution.dtype == "auto" else execution.dtype
     return device, dtype
+
+
+def _resolve_device_and_dtype(scenario: Scenario) -> tuple[str, str, torch.dtype]:
+    device, dtype_name = _device_and_dtype_names(scenario)
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"{scenario.model.name} requires CUDA, but CUDA is unavailable"
+        )
+    return device, dtype_name, _dtype_from_name(dtype_name)
 
 
 def _dependency_versions(names: tuple[str, ...]) -> dict[str, str]:
@@ -515,6 +536,8 @@ def _load_toy(
             return torch.tanh(self.linear(value) + timestep)
 
     class ToyDenoiser(torch.nn.Module):
+        _repeated_blocks = ("ToyBlock",)
+
         def __init__(self) -> None:
             super().__init__()
             self.blocks = torch.nn.ModuleList(ToyBlock(8) for _ in range(2))
@@ -523,6 +546,11 @@ def _load_toy(
             for block in self.blocks:
                 value = block(value, timestep)
             return value
+
+        def compile_repeated_blocks(self, *args: Any, **kwargs: Any) -> None:
+            for module in self.modules():
+                if type(module).__name__ in self._repeated_blocks:
+                    module.compile(*args, **kwargs)
 
     class ToyScheduler:
         config = {"step_scale": 0.01}
@@ -570,6 +598,148 @@ def _load_toy(
 
 
 RECIPES = _recipes()
+
+
+def _matched_region_classes(
+    component: Any, expected: tuple[str, ...]
+) -> tuple[tuple[type, ...], int]:
+    matches = [
+        module for module in component.modules() if type(module).__name__ in expected
+    ]
+    if not matches:
+        raise ValueError(
+            f"no repeated compilation targets matched {expected} in {type(component).__name__}"
+        )
+    classes = {type(module) for module in matches}
+    missing = set(expected) - {cls.__name__ for cls in classes}
+    if missing:
+        raise ValueError(
+            f"missing repeated compilation target classes: {sorted(missing)}"
+        )
+    ordered = tuple(sorted(classes, key=lambda cls: (cls.__module__, cls.__qualname__)))
+    return ordered, len(matches)
+
+
+def _compile_kwargs(backend: str, cudagraphs: bool) -> dict[str, Any]:
+    if cudagraphs and backend != "inductor":
+        raise ValueError("CUDA graphs require the inductor backend")
+    kwargs: dict[str, Any] = {"backend": backend, "fullgraph": True}
+    if backend == "inductor":
+        options = {"triton.cudagraphs": cudagraphs}
+        if cudagraphs:
+            # A captured partition can mask eager fallbacks in the same graph.
+            options.update(
+                {"graph_partition": False, "triton.cudagraph_or_error": True}
+            )
+        kwargs["options"] = options
+    return kwargs
+
+
+@contextlib.contextmanager
+def configure_compilation(
+    component: Any,
+    mode: str,
+    expected_regions: tuple[str, ...],
+    backend: str,
+    cudagraphs: bool,
+) -> Iterator[dict[str, Any]]:
+    """Configure a fresh component. Only hierarchical region markers are restored."""
+    if mode not in MODES:
+        raise ValueError(f"invalid compilation mode: {mode}")
+    if mode == "eager":
+        if cudagraphs:
+            raise ValueError("CUDA graphs cannot be enabled for eager execution")
+        yield {
+            "compiled_targets": [],
+            "matched_module_count": 0,
+            "regional_entry_point": None,
+        }
+        return
+
+    kwargs = _compile_kwargs(backend, cudagraphs)
+    details = {
+        "compiled_targets": [],
+        "matched_module_count": 0,
+        "regional_entry_point": None,
+    }
+    if mode == "full":
+        component.compile(**kwargs)
+        details["compiled_targets"] = [type(component).__name__]
+        details["matched_module_count"] = 1
+        yield details
+        return
+
+    matched_classes, matched_module_count = _matched_region_classes(
+        component, expected_regions
+    )
+    details["compiled_targets"] = [cls.__name__ for cls in matched_classes]
+    details["matched_module_count"] = matched_module_count
+    if mode == "regional":
+        repeated = tuple(getattr(component, "_repeated_blocks", ()))
+        if callable(getattr(component, "compile_repeated_blocks", None)) and repeated:
+            if set(repeated) != set(expected_regions):
+                raise ValueError(
+                    f"model repeated blocks {repeated} do not match recipe {expected_regions}"
+                )
+            component.compile_repeated_blocks(**kwargs)
+            details["regional_entry_point"] = "model.compile_repeated_blocks"
+        else:
+            for module in component.modules():
+                if type(module) in matched_classes:
+                    module.compile(**kwargs)
+            details["regional_entry_point"] = "explicit class selection"
+        yield details
+        return
+
+    originals: dict[type, Any] = {}
+    try:
+        for cls in matched_classes:
+            forward = cls.forward
+            if not hasattr(forward, "__marked_compile_region_fn__"):
+                originals[cls] = forward
+                cls.forward = torch.compiler.nested_compile_region(forward)
+        component.compile(**kwargs)
+        details["regional_entry_point"] = "torch.compiler.nested_compile_region"
+        yield details
+    finally:
+        for cls, forward in originals.items():
+            cls.forward = forward
+
+
+def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
+    if scenario.mode not in MODES:
+        raise ValueError(f"invalid compilation mode: {scenario.mode}")
+    if scenario.model.name not in RECIPES:
+        raise ValueError(
+            f"unknown model {scenario.model.name!r}. Available recipes: {sorted(RECIPES)}"
+        )
+    if scenario.workload.output_boundary not in OUTPUT_BOUNDARIES:
+        raise ValueError(
+            f"invalid output boundary: {scenario.workload.output_boundary}"
+        )
+    if scenario.execution.warmups < 0:
+        raise ValueError("warmups must be non-negative")
+    if scenario.execution.repetitions < 1:
+        raise ValueError("repetitions must be positive")
+    timeout = scenario.execution.timeout_s
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    if (
+        scenario.execution.num_threads is not None
+        and scenario.execution.num_threads < 1
+    ):
+        raise ValueError("num_threads must be positive")
+    if scenario.execution.cudagraphs:
+        if os.environ.get("TORCHINDUCTOR_CUDAGRAPH_OR_ERROR", "1") != "1":
+            raise ValueError("Unset TORCHINDUCTOR_CUDAGRAPH_OR_ERROR or set it to 1")
+        if scenario.mode == "eager":
+            raise ValueError("CUDA graphs cannot be enabled for eager execution")
+        if scenario.execution.backend != "inductor":
+            raise ValueError("CUDA graphs require the inductor backend")
+        if not device.startswith("cuda"):
+            raise ValueError("CUDA graphs require a CUDA device")
+        if scenario.execution.warmups < 1:
+            raise ValueError("CUDA graphs require at least one warmup request")
 
 
 def _scenario_to_dict(scenario: Scenario) -> dict[str, Any]:
