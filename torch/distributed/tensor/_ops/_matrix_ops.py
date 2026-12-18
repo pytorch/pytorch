@@ -164,7 +164,9 @@ def gen_single_dim_einsum_strategies(
                 broadcast_dims_map.append(-1)
             else:
                 bias_dim_idx = i - pad_size
-                if bias_shape[bias_dim_idx] == 1:
+                # Like eager broadcasting, take the non-broadcast path when an
+                # unbacked size may or may not be 1.
+                if guard_or_false(bias_shape[bias_dim_idx] == 1):
                     # Size-1 dimension (broadcasts)
                     broadcast_dims_map.append(-1)
                 else:
@@ -314,6 +316,62 @@ def baddbmm_single_dim_strategy(
     if not isinstance(bias_meta, TensorMeta):
         raise AssertionError
     return gen_single_dim_einsum_strategies("bmk,bkn->bmn", bias_shape=bias_meta.shape)
+
+
+# addmv and addr need their own strategies: with beta=0 their decompositions
+# never read `self`, so the decomposition-derived strategy leaves it
+# unconstrained, but the kernel still requires `self` to broadcast to the local
+# result. Treat `self` like addmm's bias. Cache keys: beta, because it changes
+# the output shape of an empty addmv (addmv(ones(1), empty(0, k), vec) has
+# shape (1,), but (0,) with beta=0); alpha, as the decomposition-derived
+# strategy keyed it; and out, so the .out variants registered from these keep
+# the caller's out placement.
+_ADDMV_ADDR_SCHEMA_INFO = RuntimeSchemaInfo(static_kwargkey=["beta", "alpha", "out"])
+
+
+def _addmv_addr_strategies(
+    equation: str, args_schema: ArgsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    metas = [m for m in args_schema[:3] if isinstance(m, TensorMeta)]
+    if len(metas) != 3:
+        raise AssertionError
+    strategies = gen_single_dim_einsum_strategies(equation, bias_shape=metas[0].shape)
+    # No Partial on integer or bool inputs: Replicate -> Partial(sum) divides
+    # (Partial._partition_value), which turns them into the default float
+    # dtype, and a bool Partial(sum) reduces as logical or. This also covers
+    # boolean addr, logical_or(self, outer(vec1, vec2)), which is not linear.
+    # Strategies don't see input placements, so this also drops strategies
+    # whose Partial inputs would need no division.
+    partial_ok = [m.dtype.is_floating_point or m.dtype.is_complex for m in metas]
+    return [
+        s
+        for s in strategies
+        if not any(
+            isinstance(p, Partial) and not ok for p, ok in zip(s[1:], partial_ok)
+        )
+    ]
+
+
+@register_single_dim_strategy(
+    aten.addmv.default,
+    schema_info=_ADDMV_ADDR_SCHEMA_INFO,
+    allow_unbacked_sharding=True,
+)
+def addmv_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    return _addmv_addr_strategies("mk,k->m", args_schema)
+
+
+@register_single_dim_strategy(
+    aten.addr.default,
+    schema_info=_ADDMV_ADDR_SCHEMA_INFO,
+    allow_unbacked_sharding=True,
+)
+def addr_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    return _addmv_addr_strategies("m,n->mn", args_schema)
 
 
 @register_single_dim_strategy(aten._scaled_mm.default, allow_unbacked_sharding=True)
