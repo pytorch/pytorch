@@ -553,6 +553,20 @@ def annotation_for(tools_id: int) -> dict[str, Any] | None:
         return None if graph is None else graph.annotations.get(tools_id & 0xFFFFFFFF)
 
 
+def remove_node_annotation(tools_id: int) -> None:
+    """Forget a capture-graph node deleted by a capture-end hook."""
+    with _REGISTRY_LOCK:
+        for _annotation, tools_ids in _pending_scopes:
+            tools_ids[:] = [node for node in tools_ids if node != tools_id]
+        graph = _GRAPH_ANNOTATIONS.get(tools_id >> 32)
+        if graph is None:
+            return
+        node_id = tools_id & 0xFFFFFFFF
+        graph.annotations.pop(node_id, None)
+        graph.py_stacks.pop(node_id, None)
+        graph.sourceless_nodes.discard(node_id)
+
+
 def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
     """Move what is recorded for one capture-graph node to another node of the same
     graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` and
