@@ -123,6 +123,7 @@ struct MppGemmShape {
   bool combine_batches; // accumulate multiple addbmm products in each tile
   bool partials; // addbmm's summed batches or an fp32 C of narrower operands
   bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
+  bool direct; // plain contiguous fp32 output
   c10::ScalarType dtype;
 
   // K per launch when accumulating directly into C, or K for a single launch.
@@ -130,7 +131,8 @@ struct MppGemmShape {
 };
 
 struct MppGemmPlan {
-  int64_t tm, tn, kc; // the block of C a simdgroup computes and K per step
+  bool staged = false;
+  int64_t tm, tn, kc; // output block per matmul2d operation and K per step
   std::vector<MetalFunctionConstant> constants; // in MppGemmConstant order
   MppGemmParams params; // the tiling fields; the caller fills the operands'
   std::array<int64_t, 3> grid; // threadgroups
