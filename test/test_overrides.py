@@ -394,6 +394,14 @@ class TensorLike:
         # In this case _torch_function_ should override TensorLike objects
         return HANDLED_FUNCTIONS_TENSOR_LIKE[func](*args, **kwargs)
 
+class DisabledList(list):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
+class DisabledTuple(tuple):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
 @instantiate_parametrized_tests
 class TestTorchFunctionOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -637,7 +645,9 @@ class TestTorchFunctionOverride(TestCase):
         [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
         name_fn=lambda op: op.__name__,
     )
-    @parametrize("sequence", [list, tuple], name_fn=lambda seq: seq.__name__)
+    @parametrize(
+        "sequence", [list, tuple, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__
+    )
     @parametrize("custom_iterator", [False, True])
     def test_torch_function_in_tensor_sequence(self, op, sequence, custom_iterator):
         class Subclass(torch.Tensor):
@@ -660,7 +670,23 @@ class TestTorchFunctionOverride(TestCase):
         self.assertIs(args[0], tensors)
         self.assertEqual(received_kwargs, kwargs)
 
-    def test_meshgrid_sequence_with_mode(self):
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    def test_no_tensor_args_with_mode(self, op):
+        class Mode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func, args
+
+        with Mode():
+            func, args = op()
+        self.assertIs(func, op)
+        self.assertEqual(args, ())
+
+    @parametrize("sequence", [list, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__)
+    def test_meshgrid_sequence_with_mode(self, sequence):
         class Mode(TorchFunctionMode):
             def __torch_function__(self, func, types, args=(), kwargs=None):
                 seen_types.append(types)
@@ -672,7 +698,7 @@ class TestTorchFunctionOverride(TestCase):
                 return func, kwargs
 
         seen_types = []
-        tensors = [torch.ones(2), Subclass([1, 2])]
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
         with Mode():
             func, kwargs = torch.meshgrid(tensors)
         self.assertEqual(seen_types, [(Subclass, torch.Tensor)])

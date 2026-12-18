@@ -489,28 +489,36 @@ else:
         return _meshgrid(*tensors, indexing=indexing)
 
 
-def _tensor_args_for_dispatch(tensors):
+def _tensor_args_for_dispatch(tensors: tuple[Any, ...]) -> Sequence[Any] | None:
     """Return the override arguments, or None to call _VF directly.
 
     During redispatch, leave the skip flag for the native parser to consume.
     """
     if torch._C._peek_should_skip_torch_function():
         return None
-    relevant_args = tensors
+    relevant_args: Sequence[Any] = tensors
     if len(tensors) == 1:
         sequence = tensors[0]
         if type(sequence) in (list, tuple):
             relevant_args = sequence
-        elif isinstance(sequence, (list, tuple)) and not hasattr(
-            type(sequence), "__torch_function__"
+        elif (
+            isinstance(sequence, (list, tuple))
+            and getattr(
+                type(sequence),
+                "__torch_function__",
+                torch._C._disabled_torch_function_impl,
+            )
+            is torch._C._disabled_torch_function_impl
         ):
             # Read stored items without calling a custom iterator.
             if isinstance(sequence, list):
                 relevant_args = list.copy(sequence)
             else:
                 relevant_args = tuple(tuple.__iter__(sequence))
-    # An active mode can still handle an empty sequence.
-    return relevant_args if has_torch_function(relevant_args or tensors) else None
+    # has_torch_function checks for modes while iterating over the arguments.
+    if not relevant_args:
+        return relevant_args if torch._C._is_torch_function_mode_enabled() else None
+    return relevant_args if has_torch_function(relevant_args) else None
 
 
 def _meshgrid(*tensors, indexing: str | None):
