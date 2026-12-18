@@ -1015,6 +1015,11 @@ class CachingAutotuner(KernelInterface):
                 self._precompile_worker()
             return
         with self.lock:
+            if self.inductor_meta.get("compile_on_first_launch", False) and (
+                self.launchers
+            ):
+                # Another thread's first launch compiled it while this one waited.
+                return
             first_launch_compile = (
                 self.inductor_meta.get("compile_on_first_launch", False)
                 and not self.compile_results
@@ -1108,10 +1113,12 @@ class CachingAutotuner(KernelInterface):
         if self.inductor_meta.get("compile_on_first_launch", False):
             # The int64 version of a dual kernel compiles here, in this process, on
             # its first launch, not in a compile worker: point Triton at the ptxas and
-            # libdevice the workers use. These set process-wide environment variables,
-            # always to the same values, so kernels compiling at once on other threads
-            # see the same ones. precompile has checked that compiling is allowed, so
-            # a forbidden launch changes nothing.
+            # libdevice the workers use. These are process-wide settings. The ptxas
+            # path is always the same. libdevice is set to the CUDA toolkit's when the
+            # compile that generated this kernel used it, and then stays set for later
+            # compiles in this process, as after any compile that sets it. precompile
+            # has checked that compiling is allowed, so a forbidden launch changes
+            # nothing.
             from .compile_tasks import (
                 _set_triton_libdevice_path,
                 _set_triton_ptxas_path,
@@ -2215,6 +2222,10 @@ class CachingAutotuner(KernelInterface):
         autotuning_inputs_log.debug("=" * 60)
 
     def benchmark_all_configs(self, *args, **kwargs):
+        if not self.launchers:
+            # The int64 version of a dual kernel is built without compiling, and its
+            # configs are benchmarked through its launchers.
+            self.precompile()
         with (
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
