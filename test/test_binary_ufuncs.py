@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
 from torch import inf, nan
+from torch.profiler import kineto_available
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
@@ -70,6 +71,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     slowTest,
     TEST_SCIPY,
+    TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
     torch_to_numpy_dtype_dict,
@@ -2171,6 +2173,59 @@ class TestBinaryUfuncsDevice(TestCase):
         # dtype), with full blocks, a short remainder and a long remainder.
         sizes = [4095, 4096, 4097, 8191, 8192, 8193, 3 * 8192 + 17, (1 << 20) + 5]
         _check_contiguous_elementwise(self, device, dtype, sizes)
+
+    @onlyAccelerator
+    def test_mixed_dtype_binary_low_precision_out(self, device):
+        # The float input must not be rounded to the output dtype before the op.
+        for dtype in (torch.bfloat16, torch.half):
+            for n in (1, 16383, 16384, 65537):
+                a = torch.randn(n, device=device).to(dtype)
+                b = torch.randn(n, device=device)
+                out = torch.empty(n, device=device, dtype=dtype)
+                torch.add(a, b, out=out)
+                out, a, b = out.cpu(), a.cpu(), b.cpu()
+                expected = (a.float() + b).to(dtype)
+                if TEST_WITH_ROCM:
+                    # RDNA fuses the add and the conversion (v_fma_mix*), rounding the
+                    # exact sum once instead of through float. Accept that more accurate
+                    # result too. Rounding the double sum to float with round-to-odd
+                    # makes the final .to(dtype) a correct single rounding; a plain
+                    # double .to(dtype) would round through float again.
+                    s = a.double() + b.double()
+                    f = s.float()
+                    trunc = f.view(torch.int32) - (f.double().abs() > s.abs()).int()
+                    odd = torch.where(f.double() == s, f.view(torch.int32), trunc | 1)
+                    once = odd.view(torch.float32).to(dtype)
+                    expected = torch.where(out == once, once, expected)
+                self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @onlyAccelerator
+    def test_vectorized_elementwise_remainder_sizes(self, device):
+        # Sizes around the 256 / 1024 / 4096 boundaries of the vectorized kernel's
+        # remainder block, alone and after full blocks.
+        sizes = [1, 255, 256, 257, 1023, 1024, 1025, 2047, 4095, 4096, 4097]
+        sizes += [4096 + 256, 4096 + 1024, 3 * 4096 + 17, 65537]
+        for dtype in (torch.float32, torch.bfloat16, torch.float16, torch.uint8):
+            for n in sizes:
+                a, b, c = (
+                    torch.randint(0, 100, (n,), device=device).to(dtype)
+                    for _ in range(3)
+                )
+                a_cpu, b_cpu, c_cpu = a.cpu(), b.cpu(), c.cpu()
+                out = torch.full((n + 64,), 7, device=device, dtype=dtype)
+                torch.add(a, b, out=out[:n])
+                self.assertEqual(out[:n], a_cpu + b_cpu)
+                self.assertEqual(out[n:], torch.full((64,), 7, dtype=dtype))
+                self.assertEqual(
+                    torch.addcmul(a, b, c), torch.addcmul(a_cpu, b_cpu, c_cpu)
+                )
+                self.assertEqual(torch.square(a), torch.square(a_cpu))
+                self.assertEqual(a.float(), a_cpu.float())
+        for n in sizes:
+            # Same values through the strided kernel must give identical results.
+            x, y = torch.randn(2, n, device=device)
+            x_nc = torch.empty(2 * n, device=device)[::2].copy_(x)
+            self.assertEqual(torch.atan2(x, y), torch.atan2(x_nc, y), atol=0, rtol=0)
 
     # Tests that device tensors on different devices cannot be used in the same
     # binary operation, and that device "scalars" cannot be used in the same
@@ -4965,6 +5020,24 @@ class TestBinaryUfuncsDevice(TestCase):
             x = make_tensor((2, 3, 4), dtype=x_dtype, device=device)
             test_helper(x, q)
 
+    @dtypes(torch.float64)
+    @parametrize(
+        "case",
+        [
+            # (a, x, igamma, igammac), using mpmath reference values.
+            (25.0, 25.0, 0.52660153144365064, 0.47339846855634936),
+            (150.0, 150.0, 0.51085822974935968, 0.48914177025064032),
+            (20.5, 14.555, 0.082060083042801457, 0.91793991695719854),
+            (20.5, 26.445, 0.89903964361056320, 0.10096035638943680),
+            (50.0, 45.0, 0.24680203440017027, 0.75319796559982973),
+            (1000.0, 1010.0, 0.62767894473699473, 0.37232105526300527),
+        ],
+    )
+    def test_igamma_igammac_asymptotic_series_precision(self, device, dtype, case):
+        a, x, p, q = torch.tensor(case, dtype=dtype, device=device).unbind()
+        self.assertEqual(torch.igamma(a, x), p, rtol=1e-13, atol=0)
+        self.assertEqual(torch.igammac(a, x), q, rtol=1e-13, atol=0)
+
     @onlyAccelerator
     @dtypes(torch.chalf)
     def test_mul_chalf_tensor_and_cpu_scalar(self, device, dtype):
@@ -5132,6 +5205,69 @@ class TestBinaryUfuncsCUDA(TestCase):
         self.assertEqual(
             result_neg, torch.tensor([-1.0, -1.0], dtype=dtype, device=device)
         )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_inner_contiguous_views(self, device, dtype):
+        # Chunk and slice views with a unit-stride inner dim, aligned (offset 0)
+        # and misaligned (offset 1), compared against the same ops on
+        # contiguous copies made on the CPU, so the reference never runs
+        # through a strided path.
+        x_cpu = make_tensor((128, 1032), dtype=dtype, device="cpu")
+        bias_cpu = make_tensor((512,), dtype=dtype, device="cpu")
+        x, bias = x_cpu.to(device), bias_cpu.to(device)
+        bias_ref = bias_cpu.expand(128, 512).contiguous().to(device)
+        for lo, (name, op) in product((0, 1), _inner_contiguous_ops().items()):
+            p, q = x[:, lo : lo + 512], x[:, lo + 512 : lo + 1024]
+            p_ref = x_cpu[:, lo : lo + 512].contiguous().to(device)
+            q_ref = x_cpu[:, lo + 512 : lo + 1024].contiguous().to(device)
+            # ROCm's strided and vectorized f16 gelu kernels differ by 1 ulp on a few inputs.
+            tol = 0 if name in ("add", "mul", "bias") or not TEST_WITH_ROCM else None
+            self.assertEqual(
+                op(p, q, bias), op(p_ref, q_ref, bias_ref), atol=tol, rtol=tol, msg=name
+            )
+
+    @skipCUDAIfNotRocm
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_inner_contiguous_views_kernel(self, device, dtype):
+        # On ROCm, unary and binary Half/BFloat16 ops on views whose inner dim
+        # is unit-stride and a multiple of 8, with 16-byte aligned base pointers
+        # and outer strides, take the vectorized kernel; an offset of 1 does not.
+        x = make_tensor((128, 1032), dtype=dtype, device=device)
+        bias = make_tensor((512,), dtype=dtype, device=device)
+
+        def launches_inner_contiguous(fn):
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]
+            ) as prof:
+                fn()
+                torch.cuda.synchronize()
+            return any(
+                k in e.name
+                for k in (
+                    "inner_contiguous_elementwise_kernel",
+                    "inner_broadcast_vectorized_elementwise_kernel",
+                )
+                for e in prof.events()
+            )
+
+        a, b = x[:, :512], x[:, 512:1024]
+        c, d = x[:, 1:513], x[:, 513:1025]
+        for name, op in _inner_contiguous_ops().items():
+            self.assertTrue(launches_inner_contiguous(lambda: op(a, b, bias)), msg=name)
+            self.assertFalse(
+                launches_inner_contiguous(lambda: op(c, d, bias)), msg=name
+            )
+
+
+def _inner_contiguous_ops():
+    return {
+        "add": lambda p, q, b: p + q,
+        "mul": lambda p, q, b: p * q,
+        "bias": lambda p, q, b: p + b,
+        "tanh": lambda p, q, b: torch.tanh(p),
+        "gelu": lambda p, q, b: torch.nn.functional.gelu(p),
+    }
 
 
 tensor_binary_ops = [

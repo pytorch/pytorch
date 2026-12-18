@@ -6,11 +6,11 @@ AlbertForMaskedLM,pass,4,397,0
 
 
 
-AllenaiLongformerBase,pass,8,2407,0
+AllenaiLongformerBase,pass,5,2407,0
 
 
 
-BartForCausalLM,pass,7,67,4
+BartForCausalLM,pass,5,67,4
 
 
 
@@ -30,7 +30,7 @@ DistilBertForMaskedLM,pass,4,494,0
 
 
 
-DistillGPT2,pass,7,540,0
+DistillGPT2,pass,5,540,0
 
 
 
@@ -54,7 +54,7 @@ M2M100ForConditionalGeneration,pass,4,893,0
 
 
 
-MBartForCausalLM,pass,7,67,4
+MBartForCausalLM,pass,5,67,4
 
 
 
@@ -70,15 +70,15 @@ MobileBertForMaskedLM,pass,3,1309,0
 
 
 
-OPTForCausalLM,pass,7,62,4
+OPTForCausalLM,pass,5,62,4
 
 
 
-PLBartForCausalLM,pass,7,67,4
+PLBartForCausalLM,pass,5,67,4
 
 
 
-PegasusForCausalLM,pass,7,63,4
+PegasusForCausalLM,pass,5,63,4
 
 
 
@@ -102,7 +102,7 @@ T5Small,pass,4,1239,0
 
 
 
-TrOCRForCausalLM,pass,6,61,1
+TrOCRForCausalLM,pass,5,61,1
 
 
 
