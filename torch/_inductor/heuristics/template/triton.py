@@ -37,18 +37,29 @@ from ...kernel.mm import (
     xpu_non_persistent_mm_template,
     xpu_persistent_mm_template,
 )
+from ...kernel.mm_grouped import (
+    triton_grouped_mm_template,
+    triton_scaled_grouped_mm_template,
+    triton_xpu_grouped_mm_template,
+)
 from ...kernel.mm_plus_mm import mm_plus_mm_template
-from ...kernel_inputs import KernelInputs, MMKernelInputs
+from ...kernel_inputs import GroupedMMKernelInputs, KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
 from ...runtime.runtime_utils import next_power_of_2
+from ...runtime.triton_compat import tl
 from ...utils import (
+    _descriptor_max_offset,
+    _descriptor_shape_fits_in_int32,
+    _descriptor_shapes_fit_in_int32,
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
     _TDM_MIN_INNERMOST_REQUEST_BYTES,
+    _tma_descriptor_max_offset_fits_in_int32,
     clear_on_fresh_cache,
     commit_tdm_operand_layout,
     get_backend_num_stages,
     get_default_kpack,
+    get_gpu_shared_memory,
     get_num_sms,
     get_tma_workspace_arg,
     has_free_symbols,
@@ -79,7 +90,7 @@ if TYPE_CHECKING:
 
     from triton import Config as TritonConfig
 
-    from ...ir import IRNode
+    from ...ir import IRNode, Layout
     from ...utils import _IntLike
     from .params import KernelTemplateParams
 
@@ -1136,6 +1147,16 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             GemmConfig(32, 32, 128, 1, 8),
             GemmConfig(64, 64, 16, 2, 4),
             GemmConfig(32, 32, 16, 1, 2),
+        ]
+
+        # Pruned per problem by GroupedMMTemplateConfigMixin.
+        self.grouped_mm_configs: list[BaseConfig] = [
+            GemmConfig(block_m, block_n, block_k, num_stages, num_warps)
+            for block_m in [16, 32, 64, 128]
+            for block_n in [64, 128, 256]
+            for block_k in [64, 128, 256]
+            for num_stages in [3, 4]
+            for num_warps in [4, 8]
         ]
 
         self.conv_configs: list[BaseConfig] = [
@@ -2822,6 +2843,24 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             XPUGemmConfig(128, 64, 64, 2, 8, split_k=4),
             XPUGemmConfig(128, 64, 64, 2, 16, split_k=2),
         ]
+        # Xe2 (BMG) tiles of the XPU grouped mm template. Its A/B tensor descriptors
+        # lower to 2D block loads, so num_stages is the 2D block prefetch distance
+        # rather than a shared memory pipeline depth.
+        self.xpu_grouped_mm_configs: list[BaseConfig] = [
+            GemmConfig(256, 256, 32, 2, 32),
+            GemmConfig(256, 128, 64, 2, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+            GemmConfig(128, 128, 64, 3, 16),
+            GemmConfig(64, 256, 64, 3, 16),
+            GemmConfig(32, 256, 64, 3, 8),
+            GemmConfig(16, 256, 64, 3, 8),
+        ]
+        # Only for problems whose output is too small for the tiles above to fill
+        # the device.
+        self.xpu_grouped_mm_small_problem_configs: list[BaseConfig] = [
+            GemmConfig(64, 128, 32, 2, 16),
+            GemmConfig(64, 64, 64, 2, 16),
+        ]
         self.xpu_default_flex_config = {
             (torch.float32, 64): FlexConfig(128, 32, 1, 16),
             (torch.float32, 128): FlexConfig(128, 32, 1, 16),
@@ -4152,6 +4191,80 @@ class ScaledBlackwellTMAConfigMixin(
         return super()._filter_configs(configs)
 
 
+class GroupedMMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
+    """
+    Configs of the persistent grouped mm template, for grouped_mm and
+    scaled_grouped_mm. Expects GroupedMMKernelInputs and a BaseConfigHeuristic.
+    """
+
+    grouped_mm_configs: list[BaseConfig]
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, GroupedMMKernelInputs):
+            raise AssertionError("Expect GroupedMMKernelInputs")
+        mat_a, mat_b = kernel_inputs.mat1mat2()
+        a_is_2d = len(mat_a.get_size()) == 2
+        b_is_2d = len(mat_b.get_size()) == 2
+        experimental_descriptor = hasattr(tl, "_experimental_make_tensor_descriptor")
+        use_tma_load = (
+            (hasattr(tl, "make_tensor_descriptor") or experimental_descriptor)
+            and _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
+            and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
+            and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
+            and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
+        )
+        template_kwargs = {
+            "SCALED": op_name == "scaled_grouped_mm",
+            "A_IS_2D": a_is_2d,
+            "B_IS_2D": b_is_2d,
+            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+            "USE_FAST_ACCUM": kernel_inputs.get_scalar("use_fast_accum"),
+            "NUM_SMS": get_num_sms(),
+            "USE_TMA_LOAD": use_tma_load,
+            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": experimental_descriptor,
+        }
+
+        g = kernel_inputs.num_groups()
+        m, _, _ = kernel_inputs.mnk_symbolic()
+        dtype_size = kernel_inputs.dtype().itemsize
+        max_shared_memory = get_gpu_shared_memory()
+        for c in self.grouped_mm_configs:
+            # 1. Prune configs depending on g and m.
+            if not has_free_symbols((g, m)):
+                m_avg = m // g if a_is_2d and not b_is_2d else m
+                if m_avg <= 16:
+                    if c.block_m > 32:
+                        continue
+                elif m_avg <= 32:
+                    if c.block_m > 64:
+                        continue
+                elif m_avg <= 64:
+                    if c.block_m <= 16:
+                        continue
+                elif c.block_m <= 32:
+                    continue
+
+            # 2. make sure we have enough smem
+            smem = (c.block_m + c.block_n) * c.block_k * c.num_stages * dtype_size
+            if smem > max_shared_memory:
+                continue
+
+            yield {
+                **template_kwargs,
+                "BLOCK_M": c.block_m,
+                "BLOCK_N": c.block_n,
+                "BLOCK_K": c.block_k,
+                "num_stages": c.num_stages,
+                "num_warps": c.num_warps,
+            }
+
+
 # Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
 # Each batch entry moves at most 12 KiB. Below 1 MiB in total, benchmarking cannot
 # reliably tell the template and cuBLAS apart.
@@ -4730,6 +4843,22 @@ class CUDAInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, CUDAConfigHeu
         self.exhaustive_configs = self.int8_mm_configs
 
 
+@register_template_heuristic(
+    triton_grouped_mm_template.uid,
+    "cuda",
+    register=torch.version.hip is None,
+)
+@register_template_heuristic(
+    triton_scaled_grouped_mm_template.uid,
+    "cuda",
+    register=torch.version.hip is None,
+)
+class CUDAGroupedMMTemplateConfigHeuristic(
+    GroupedMMTemplateConfigMixin, CUDAConfigHeuristic
+):
+    """Grouped MM template heuristic for CUDA"""
+
+
 # ROCm template-specific classes
 
 
@@ -4845,6 +4974,22 @@ class ROCmMMPlusMMTemplateConfigHeuristic(
         # TODO(coconutruben): remove this once we have validated exhaustive support
         # for scaled_mm
         self.exhaustive_configs = self.mm_plus_mm_configs
+
+
+@register_template_heuristic(
+    triton_grouped_mm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+)
+@register_template_heuristic(
+    triton_scaled_grouped_mm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+)
+class ROCmGroupedMMTemplateConfigHeuristic(
+    GroupedMMTemplateConfigMixin, ROCmConfigHeuristic
+):
+    """Grouped MM template heuristic for ROCm"""
 
 
 # CPU template-specific classes
@@ -5228,6 +5373,91 @@ class XPUAddmmNonPersistentMMTemplateConfigHeuristic(
     AddMMConfigMixin, XPUNonPersistentMMTemplateConfigHeuristic
 ):
     """Addmm specific mixin for the XPU non-persistent mm template"""
+
+
+def _use_xpu_grouped_mm_descriptor_store(
+    layout: Layout, a_is_2d: bool, b_is_2d: bool
+) -> bool:
+    """Whether a ragged-M grouped GEMM can store its output tiles through a
+    descriptor ending at each group's last row: XPU masked pointer stores bound
+    by a runtime group size cannot lower to 2D block stores, but a descriptor
+    store can, letting the hardware drop rows past the group. Beyond
+    xpu_descriptor_store_compatible, that needs more than one output row, since a
+    single row drops out of the store index and leaves a 1D descriptor for the 2D
+    tile, and an int32 max offset."""
+    return (
+        a_is_2d
+        and not b_is_2d
+        and xpu_descriptor_store_compatible(layout)
+        and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
+        and _descriptor_shapes_fit_in_int32(
+            [[_descriptor_max_offset(layout.size, layout.stride)]], add_guards=True
+        )
+    )
+
+
+@register_template_heuristic(triton_xpu_grouped_mm_template.uid, "xpu")
+class XPUGroupedMMTemplateConfigHeuristic(
+    GemmMaxAutotuneTemplateConfigHeuristics, XPUConfigHeuristic
+):
+    """Grouped MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
+
+    def _tiles(
+        self, g: Any, m: Any, n: Any, a_is_2d: bool, b_is_2d: bool
+    ) -> list[BaseConfig]:
+        if has_free_symbols((g, m)):
+            return self.xpu_grouped_mm_configs
+        tiles = self.xpu_grouped_mm_configs
+        if not has_free_symbols((n,)):
+            # Ragged M or N gives a 2D output, otherwise it is [g, m, n].
+            num_outputs = m * n if a_is_2d != b_is_2d else g * m * n
+            if num_outputs <= 2**20:
+                tiles = tiles + self.xpu_grouped_mm_small_problem_configs
+        m_avg = m // g if a_is_2d and not b_is_2d else m
+        # Tall tiles waste the rows of small groups, short tiles lose on large groups.
+        return [
+            c
+            for c in tiles
+            if c.block_m <= max(16, 2 * m_avg)
+            and not (m_avg >= 512 and c.block_m <= 32)
+        ]
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, GroupedMMKernelInputs):
+            raise AssertionError("Expect GroupedMMKernelInputs")
+        mat_a, mat_b = kernel_inputs.mat1mat2()
+        a_is_2d = len(mat_a.get_size()) == 2
+        b_is_2d = len(mat_b.get_size()) == 2
+        template_kwargs = {
+            "A_IS_2D": a_is_2d,
+            "B_IS_2D": b_is_2d,
+            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+        }
+        # Each tile also gets a config that stores a ragged-M output tile through a
+        # per-group descriptor (USE_DESC_STORE), when the output allows it.
+        layout = kernel_inputs.output_layout()
+        use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
+        g = kernel_inputs.num_groups()
+        m, n, _ = kernel_inputs.mnk_symbolic()
+        for c in self._tiles(g, m, n, a_is_2d, b_is_2d):
+            for desc_store in (False, True) if use_desc_store else (False,):
+                yield {
+                    **template_kwargs,
+                    "BLOCK_M": c.block_m,
+                    "BLOCK_N": c.block_n,
+                    "BLOCK_K": c.block_k,
+                    "USE_DESC_STORE": desc_store,
+                    "num_stages": c.num_stages,
+                    "num_warps": c.num_warps,
+                    "call_sizes": (g, m, n),
+                    "tma_store": desc_store,
+                }
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")

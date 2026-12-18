@@ -410,3 +410,28 @@ class MMKernelInputs(KernelInputs):
         if len(mat1_shape) >= 3:
             return mat1_shape[-3]  # Batch from third-to-last dimension
         return 1  # Non-batched operation
+
+
+class GroupedMMKernelInputs(MMKernelInputs):
+    """
+    MMKernelInputs for grouped mm, whose mat1 and mat2 are the first two inputs and
+    are each 2D or 3D. The output layout comes from the lowering, since a grouped
+    output, e.g. [G, M, N] for 2D x 2D, does not follow mm's.
+    """
+
+    def __init__(
+        self,
+        input_nodes: list[Any],
+        layout: Layout,
+        num_groups: sympy.Expr,
+        scalars: dict[str, float | int] | None = None,
+    ):
+        super().__init__(input_nodes, scalars, layout.dtype, mat1_idx=0, mat2_idx=1)
+        self._layout = layout
+        self._num_groups = num_groups
+
+    def num_groups(self) -> sympy.Expr:
+        return self._num_groups
+
+    def output_layout(self, flexible: bool = True) -> Layout:
+        return self._layout

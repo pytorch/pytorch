@@ -1,14 +1,12 @@
 # mypy: allow-untyped-defs
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Any, cast
 
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
 from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
-from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
-from torch._inductor.runtime.triton_compat import tl
 from torch._inductor.virtualized import V
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
@@ -22,6 +20,7 @@ from ..ir import (
     Layout,
     TensorBox,
 )
+from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
@@ -32,23 +31,17 @@ from ..select_algorithm import (
 )
 from ..utils import (
     _descriptor_max_offset,
-    _descriptor_shape_fits_in_int32,
     _descriptor_shapes_fit_in_int32,
-    _tma_descriptor_max_offset_fits_in_int32,
     _use_xpu_descriptor_template_for_layout,
     flydsl_device_properties,
     flydsl_xcc_count,
-    get_gpu_shared_memory,
-    get_num_sms,
     GPU_ALIGN_BYTES,
-    has_free_symbols,
     is_bf16x9_matmul,
     use_aten_gemm_kernels,
     use_blackwell_cutedsl_grouped_mm,
     use_flydsl_gemm_template,
     use_nv_universal_gemm_template,
     use_triton_template,
-    xpu_descriptor_store_compatible,
 )
 from .mm_common import (
     _fits_int32_buffer_span,
@@ -61,111 +54,6 @@ from .mm_common import (
 
 log = logging.getLogger(__name__)
 aten = torch.ops.aten
-
-
-@dataclass
-class Config:
-    kwargs: dict[str, int]
-    num_stages: int
-    num_warps: int
-
-
-_NV_CONFIGS = [
-    Config(
-        {
-            "BLOCK_M": block_size_m,
-            "BLOCK_N": block_size_n,
-            "BLOCK_K": block_size_k,
-        },
-        num_stages=num_stages,
-        num_warps=num_warps,
-    )
-    for block_size_m in [16, 32, 64, 128]
-    for block_size_n in [64, 128, 256]
-    for block_size_k in [64, 128, 256]
-    for num_stages in [3, 4]
-    for num_warps in [4, 8]
-]
-
-
-def _xpu_configs(tiles) -> list[Config]:
-    return [
-        Config(
-            {
-                "BLOCK_M": block_size_m,
-                "BLOCK_N": block_size_n,
-                "BLOCK_K": block_size_k,
-                "USE_DESC_STORE": use_desc_store,
-            },
-            num_stages=num_stages,
-            num_warps=num_warps,
-        )
-        for block_size_m, block_size_n, block_size_k, num_stages, num_warps in tiles
-        for use_desc_store in (False, True)
-    ]
-
-
-# Configs of the XPU template, tuned on Xe2 (BMG). The A/B tensor descriptors lower
-# to 2D block loads, so num_stages is the 2D block prefetch distance rather than a
-# shared memory pipeline depth. USE_DESC_STORE stores a ragged-M output tile through
-# a per-group descriptor, see _use_xpu_grouped_mm_descriptor_store.
-_XPU_CONFIGS = _xpu_configs(
-    (
-        (256, 256, 32, 2, 32),
-        (256, 128, 64, 2, 32),
-        (128, 256, 64, 2, 32),
-        (128, 128, 64, 3, 16),
-        (64, 256, 64, 3, 16),
-        (32, 256, 64, 3, 8),
-        (16, 256, 64, 3, 8),
-    )
-)
-# Only for problems whose output is too small for the tiles above to fill the device.
-_XPU_SMALL_PROBLEM_CONFIGS = _xpu_configs(((64, 128, 32, 2, 16), (64, 64, 64, 2, 16)))
-
-
-def grouped_mm_configs():
-    return _NV_CONFIGS
-
-
-def early_config_prune(g, m, dtsize, configs, named_args):
-    pruned_configs = []
-    for config in configs:
-        kw = config.kwargs
-        BLOCK_M, BLOCK_N, BLOCK_K, num_stages = (
-            kw["BLOCK_M"],
-            kw["BLOCK_N"],
-            kw["BLOCK_K"],
-            config.num_stages,
-        )
-
-        # 1. Prune NV configs depending on g and m.
-        if not has_free_symbols((g, m)):
-            a_is_2d, b_is_2d = named_args["A_IS_2D"], named_args["B_IS_2D"]
-            m_avg = m // g if a_is_2d and not b_is_2d else m
-            if m_avg <= 16:
-                if BLOCK_M > 32:
-                    continue
-            elif m_avg <= 32:
-                if BLOCK_M > 64:
-                    continue
-            elif m_avg <= 64:
-                if BLOCK_M <= 16:
-                    continue
-            else:
-                if BLOCK_M <= 32:
-                    continue
-
-        # 2. make sure we have enough smem
-        max_shared_memory = get_gpu_shared_memory()
-
-        required_shared_memory = (BLOCK_M + BLOCK_N) * BLOCK_K * num_stages * dtsize
-        if required_shared_memory > max_shared_memory:
-            continue
-
-        pruned_configs.append(config)
-
-    return pruned_configs
 
 
 triton_grouped_mm_template = TritonTemplate(
@@ -333,90 +221,17 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def _use_xpu_grouped_mm_descriptor_store(
-    layout: Layout, a_is_2d: bool, b_is_2d: bool
-) -> bool:
-    """Whether a ragged-M grouped GEMM can store its output tiles through a
-    descriptor ending at each group's last row: XPU masked pointer stores bound
-    by a runtime group size cannot lower to 2D block stores, but a descriptor
-    store can, letting the hardware drop rows past the group. Beyond
-    xpu_descriptor_store_compatible, that needs more than one output row, since a
-    single row drops out of the store index and leaves a 1D descriptor for the 2D
-    tile, and an int32 max offset."""
-    return (
-        a_is_2d
-        and not b_is_2d
-        and xpu_descriptor_store_compatible(layout)
-        and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
-        and _descriptor_shapes_fit_in_int32(
-            [[_descriptor_max_offset(layout.size, layout.stride)]], add_guards=True
-        )
-    )
-
-
-def _xpu_grouped_mm_configs(g, m, n, a_is_2d: bool, b_is_2d: bool) -> list[Config]:
-    if has_free_symbols((g, m)):
-        return _XPU_CONFIGS
-    configs = _XPU_CONFIGS
-    if not has_free_symbols((n,)):
-        # Ragged M or N gives a 2D output, otherwise it is [g, m, n].
-        num_outputs = m * n if a_is_2d != b_is_2d else g * m * n
-        if num_outputs <= 2**20:
-            configs = configs + _XPU_SMALL_PROBLEM_CONFIGS
-    m_avg = m // g if a_is_2d and not b_is_2d else m
-    # Tall tiles waste the rows of small groups, short tiles lose on large groups.
-    return [
-        c
-        for c in configs
-        if c.kwargs["BLOCK_M"] <= max(16, 2 * m_avg)
-        and not (m_avg >= 512 and c.kwargs["BLOCK_M"] <= 32)
-    ]
-
-
-def _append_xpu_grouped_mm_choices(
-    choices: list[ChoiceCaller],
-    input_nodes: list[Any],
-    layout: Layout,
-    mat_a: TensorBox,
-    mat_b: TensorBox,
-    g,
-    m,
-    n,
-    a_is_2d: bool,
-    b_is_2d: bool,
-) -> None:
+def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
     # The XPU template only loads through tensor descriptors. Triton does not check
     # a descriptor's base, and an unaligned one silently loads wrong data. One range
     # check installs at most one guard, and none if it fails.
     if is_unaligned(mat_a) or is_unaligned(mat_b):
-        return
+        return False
     operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
-    if not _descriptor_shapes_fit_in_int32(
+    return _descriptor_shapes_fit_in_int32(
         [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
         add_guards=True,
-    ):
-        return
-    kwargs = {
-        "A_IS_2D": a_is_2d,
-        "B_IS_2D": b_is_2d,
-        "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
-        "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
-    }
-    use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
-    for config in _xpu_grouped_mm_configs(g, m, n, a_is_2d, b_is_2d):
-        if config.kwargs["USE_DESC_STORE"] and not use_desc_store:
-            continue
-        triton_xpu_grouped_mm_template.maybe_append_choice(
-            choices,
-            input_nodes=input_nodes,
-            layout=layout,
-            num_stages=config.num_stages,
-            num_warps=config.num_warps,
-            call_sizes=(g, m, n),
-            tma_store=config.kwargs["USE_DESC_STORE"],
-            **kwargs,
-            **config.kwargs,
-        )
+    )
 
 
 def has_grouped_mm_triton_support(
@@ -727,9 +542,13 @@ def _tuned_grouped_mm_common(
             and not scaled
             and use_triton_template(layout)
             and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
+            and _xpu_grouped_mm_operands_compatible(mat_a, mat_b)
         ):
-            _append_xpu_grouped_mm_choices(
-                choices, input_nodes, layout, mat_a, mat_b, g, m, n, a_is_2d, b_is_2d
+            kernel_inputs = GroupedMMKernelInputs(input_nodes, layout, g)
+            choices.extend(
+                V.choices.get_template_configs(
+                    kernel_inputs, [triton_xpu_grouped_mm_template], algorithm_name
+                )
             )
     elif (
         is_nonzero
@@ -737,51 +556,20 @@ def _tuned_grouped_mm_common(
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
         and (not scaled or has_scaled_grouped_mm_triton_support(mat_a, mat_b))
     ):
-        a_is_k_major = mat_a.get_stride()[-1] == 1
-        b_is_k_major = mat_b.get_stride()[-2] == 1
-
-        triton_has_make_tensor_descriptor = hasattr(tl, "make_tensor_descriptor")
-        triton_has_experimental_make_tensor_descriptor = hasattr(
-            tl, "_experimental_make_tensor_descriptor"
+        kernel_inputs = GroupedMMKernelInputs(
+            input_nodes, layout, g, scalars=dict(use_fast_accum=use_fast_accum)
         )
-        use_tma_load = (
-            (
-                triton_has_make_tensor_descriptor
-                or triton_has_experimental_make_tensor_descriptor
+        choices.extend(
+            V.choices.get_template_configs(
+                kernel_inputs, [kernel_template], algorithm_name
             )
-            and _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
-            and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
         )
-        kwargs = {
-            "SCALED": scaled,
-            "A_IS_2D": a_is_2d,
-            "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": a_is_k_major,
-            "B_IS_K_MAJOR": b_is_k_major,
-            "USE_FAST_ACCUM": use_fast_accum,
-            "NUM_SMS": get_num_sms(),
-            "USE_TMA_LOAD": use_tma_load,
-            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": triton_has_experimental_make_tensor_descriptor,
-        }
-
-        for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
-        ):
-            kernel_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                **kwargs,
-                **config.kwargs,
-            )
 
     if use_blackwell_cutedsl_grouped_mm(
         mat_a, mat_b, layout, a_is_2d, b_is_2d, offs, bias, scale_result
     ):
+        from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
+
         for config in get_groupgemm_configs():
             kwargs = dict(
                 ACC_DTYPE="cutlass.Float32",
