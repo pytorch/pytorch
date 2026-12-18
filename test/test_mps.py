@@ -23,7 +23,7 @@ from collections import defaultdict
 from torch.export import Dim, export
 from torch.testing._internal import opinfo
 from torch.testing._internal.common_utils import \
-    (decorateIf, parametrize, preserves_unittest_skip_marks, run_tests, TestCase, MACOS_VERSION, IS_CI,
+    (decorateIf, get_cycles_per_ms, parametrize, preserves_unittest_skip_marks, run_tests, TestCase, MACOS_VERSION, IS_CI,
      NoTest, skipIfSlowGradcheckEnv, suppress_warnings, serialTest, instantiate_parametrized_tests, xfailIf)
 from torch.testing._internal.common_mps import mps_ops_modifier, mps_ops_grad_modifier
 from torch.testing import make_tensor
@@ -9442,6 +9442,93 @@ for dtype, tol in {tols}.items():
             elapsed_time = start_event.elapsed_time(end_event)
             self.assertGreaterEqual(elapsed_time, 0.0)
             self.assertLess(elapsed_time, 1000.0)
+
+    def _assert_timing_windows_ordered(self, work_fn, iterations):
+        stream = torch.mps.current_stream()
+        pairs = [
+            (torch.mps.Event(enable_timing=True), torch.mps.Event(enable_timing=True))
+            for _ in range(8)
+        ]
+        for _ in range(iterations):
+            for i, (start, end) in enumerate(pairs):
+                start.record()
+                work_fn(i)
+                end.record()
+            stream.synchronize()
+            for i, (start, end) in enumerate(pairs):
+                self.assertGreaterEqual(start.elapsed_time(end), 0.0)
+                if i + 1 < len(pairs):
+                    self.assertGreaterEqual(end.elapsed_time(pairs[i + 1][0]), 0.0)
+
+    @parametrize("use_default_stream", [True, False])
+    def test_mps_event_back_to_back_timing_windows(self, use_default_stream):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209860.
+        stream = torch.mps.default_stream() if use_default_stream else torch.mps.Stream()
+        with torch.mps.stream(stream):
+            x = torch.ones(1, 3, 540, 960, device="mps")
+            self._assert_timing_windows_ordered(
+                lambda i: x.mul_(1.0001) if i % 2 == 0 else None, iterations=50
+            )
+
+    def test_mps_event_consecutive_timing_windows(self):
+        x = torch.ones(1, 3, 540, 960, device="mps")
+        y = torch.empty_like(x)
+        x_cpu = torch.ones_like(x, device="cpu")
+        a = torch.ones(128, 128, device="mps")
+        for work in (
+            lambda _: x.mul_(1.0001),
+            lambda _: torch.mm(a, a),
+            lambda _: y.copy_(x),
+            lambda _: y.copy_(x_cpu, non_blocking=True),
+            lambda _: None,
+        ):
+            self._assert_timing_windows_ordered(work, iterations=10)
+
+    @serialTest()
+    @parametrize("drain_after_start", [False, True])
+    def test_mps_event_timing_across_split_command_buffer(self, drain_after_start):
+        stream = torch.mps.current_stream()
+        # Use a separate heap so Metal doesn't serialize the tail with _sleep.
+        tail = torch.ones(1 << 20, device="mps")
+        sleep_cycles = int(20 * get_cycles_per_ms("mps"))
+        start = torch.mps.Event(enable_timing=True)
+        end = torch.mps.Event(enable_timing=True)
+
+        def measure(split):
+            start.record()
+            if drain_after_start:
+                stream.synchronize()
+            torch.mps._sleep(sleep_cycles)
+            if split:
+                # Submit the sleep without waiting. The end event must still include it.
+                stream.query()
+            tail.add_(1.0)
+            end.record()
+            return start.elapsed_time(end)
+
+        # Use the unsplit interval as a baseline because GPU clock speeds vary.
+        ratios = [measure(True) / measure(False) for _ in range(5)]
+        self.assertGreater(np.median(ratios), 0.5)
+
+    @serialTest()
+    def test_mps_event_timing_cross_stream(self):
+        producer, consumer = torch.mps.Stream(), torch.mps.Stream()
+        sleep_cycles = int(20 * get_cycles_per_ms("mps"))
+        start = torch.Event("mps", enable_timing=True)
+        end = torch.Event("mps", enable_timing=True)
+        for i in range(4):
+            with torch.mps.stream(producer):
+                torch.mps._sleep(sleep_cycles)
+                src = torch.full((4,), float(i), device="mps")
+                start.record(producer)
+            with torch.mps.stream(consumer):
+                start.wait(consumer)
+                dst = src.clone()
+                end.record(consumer)
+            consumer.synchronize()
+            self.assertGreaterEqual(start.elapsed_time(end), 0.0)
+            self.assertEqual(dst.cpu(), torch.full((4,), float(i)))
+            producer, consumer = consumer, producer
 
     @parametrize("start_timing,end_timing", [(False, True), (True, False)])
     def test_mps_event_elapsed_time_requires_timing(self, start_timing, end_timing):
