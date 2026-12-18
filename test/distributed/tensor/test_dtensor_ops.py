@@ -6,6 +6,7 @@ import random
 import re
 import threading
 import warnings
+from functools import partial
 
 import torch
 import torch._dynamo
@@ -19,6 +20,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor._ops.single_dim_strategy import _ShardingPlaceholder
 from torch.overrides import resolve_name
 from torch.testing._internal.common_device_type import (
@@ -33,6 +35,7 @@ from torch.testing._internal.common_ops_unbacked import ops_dde_xfail, ops_unbac
 from torch.testing._internal.common_utils import (
     freeze_rng_state,
     np,
+    parametrize,
     run_tests,
     SEED,
     suppress_warnings,
@@ -144,15 +147,6 @@ dtensor_fails = {
     xfail("linalg.lstsq", "grad_oriented"),
     xfail("masked_select"),
     xfail("nn.functional.ctc_loss"),
-    # 0-dim tensor edge cases: strategies don't handle scalar tensors
-    xfail("transpose"),
-    # conv stride+padding: TP convolution rejects stride != 1 with padding
-    xfail("nn.functional.conv1d"),
-    xfail("nn.functional.conv2d"),
-    xfail("nn.functional.conv3d"),
-    xfail("nn.functional.conv_transpose1d"),
-    xfail("nn.functional.conv_transpose2d"),
-    xfail("nn.functional.conv_transpose3d"),
     # "cannot resize variables that require grad" from test harness
     xfail("resize_"),
     xfail("resize_as_"),
@@ -226,16 +220,12 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
     xfail("view"),
     xfail("view_as"),
-    # No sharding strategy for aten.transpose_copy.int on 0-d inputs.
-    xfail("transpose_copy"),
     # View-type ops that decompose into as_strided (at autograd level).
     # DTensor only answers as_strided when it is a permutation of the base
     # dims, which these are not.
@@ -277,13 +267,8 @@ dtensor_compiled_fails = {
     xfail("nonzero_static"),
     # Decompositions with .is_cuda checks that fail during sharding
     # propagation for aten.is_cuda / prim::device.
-    xfail("nn.functional.binary_cross_entropy_with_logits"),
     xfail("nn.functional.gaussian_nll_loss"),
-    xfail("nn.functional.logsigmoid"),
     xfail("scatter"),
-    # False positives: these have no sharding strategy and their
-    # eager DTensor failure is registered elsewhere.
-    xfail("nn.functional.multilabel_soft_margin_loss"),
     # Flaky in CI: https://github.com/pytorch/pytorch/issues/181204
     skip("norm", "nuc"),
     # Flaky in CI: https://github.com/pytorch/pytorch/issues/176973
@@ -291,6 +276,16 @@ dtensor_compiled_fails = {
     xfail("nn.functional.linear_cross_entropy", "chunked"),
     xfail("nn.functional.linear_cross_entropy", "chunked_none"),
 }
+
+if not torch._dynamo.config.use_cpp_fake_tensor:
+    dtensor_compiled_fails |= {
+        # The log_sigmoid_forward decomp checks self.is_cuda, which on a Python
+        # FakeTensor dispatches prim::device into PlacementTrackingMode, where
+        # sharding propagation fails. C++ FakeTensor answers it from the
+        # TensorImpl without dispatching.
+        xfail("nn.functional.logsigmoid"),
+        xfail("nn.functional.multilabel_soft_margin_loss"),
+    }
 
 # Ops that compile successfully but fail numeric checks in eager DTensor tests.
 # These are excluded from TestCompiledDTensorOps skip list since we don't check numerics.
@@ -345,7 +340,6 @@ dtensor_fails_no_strategy = {
     xfail("as_strided_scatter"),
     xfail("block_diag"),
     xfail("cdist"),
-    xfail("complex"),
     xfail("exponential"),
     xfail("fft.ihfft2"),
     xfail("fft.ihfftn"),
@@ -374,7 +368,6 @@ dtensor_fails_no_strategy = {
     xfail("nn.functional.rrelu"),
     xfail("nn.functional.unfold"),
     xfail("nonzero"),
-    xfail("polar"),
     xfail("put"),
     xfail("renorm"),
     xfail("scatter_reduce", "amax"),
@@ -410,13 +403,34 @@ OP_DB_WORLD_SIZE = 4
 DEVICE_TYPE = "cpu"
 
 
-class TestDTensorOps(TestCase):
-    __test__ = False
+def _generate_samples_under_lock(lock, make_samples):
+    """Generate OpInfo samples in one rank thread at a time, then sync all ranks.
 
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        cls.__test__ = True
+    Rank threads share the process-global torch, Python and NumPy RNGs, so rank
+    threads generating samples concurrently interleave their draws and get different
+    non-tensor args (e.g. a random scalar). ``lock`` must be shared by all ranks.
+    The fixed seed covers draws a sample function makes before returning its
+    iterator; the caller's RNG state is restored afterwards.
+    """
+    with lock:
+        python_rng_state = random.getstate()
+        numpy_rng_state = np.random.get_state() if TEST_NUMPY else None
+        try:
+            with freeze_rng_state():
+                torch.manual_seed(SEED)
+                random.seed(SEED)
+                if TEST_NUMPY:
+                    np.random.seed(SEED)
+                samples = list(make_samples())
+        finally:
+            random.setstate(python_rng_state)
+            if numpy_rng_state is not None:
+                np.random.set_state(numpy_rng_state)
+    dist.barrier()
+    return samples
 
+
+class DTensorOpsMixin:
     @property
     def world_size(self) -> int:
         return OP_DB_WORLD_SIZE
@@ -475,25 +489,7 @@ class TestDTensorOps(TestCase):
                 yield from valid_samples()
                 return
 
-            # Threaded ranks share process-global RNG state. Materialize samples
-            # with a fixed RNG state so non-tensor args match across ranks.
-            with sample_lock:
-                python_rng_state = random.getstate()
-                numpy_rng_state = np.random.get_state() if TEST_NUMPY else None
-                try:
-                    with freeze_rng_state():
-                        torch.manual_seed(SEED)
-                        random.seed(SEED)
-                        if TEST_NUMPY:
-                            np.random.seed(SEED)
-                        samples = list(valid_samples())
-                finally:
-                    random.setstate(python_rng_state)
-                    if numpy_rng_state is not None:
-                        np.random.set_state(numpy_rng_state)
-
-            dist.barrier()
-            yield from samples
+            yield from _generate_samples_under_lock(sample_lock, valid_samples)
 
         def test():
             for args, kwargs in iter_samples():
@@ -684,9 +680,54 @@ class TestDTensorOps(TestCase):
             _ = torch.ops.aten.embedding.default(weight_dtensor, input_dtensor)
 
 
-class TestMultiThreadedDTensorOps(DTensorOpTestBase, TestDTensorOps):
+class TestMultiThreadedDTensorOps(DTensorOpTestBase, DTensorOpsMixin):
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestMultiThreadedDTensorOps")
     _op_db_sample_lock = threading.Lock()
+
+    @parametrize("op_name", ["__lshift__", "__rshift__"])
+    def test_shift_dunder(self, device, op_name):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        expected = getattr(value, op_name)(2)
+
+        result = getattr(dt, op_name)(2)
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        out_op = getattr(torch.ops.aten, op_name).Scalar_out
+        schema = OpSchema(out_op, (), {})
+        self.assertFalse(schema.is_inplace_op())
+        self.assertTrue(schema.is_out_variant_op())
+
+        output = distribute_tensor(torch.empty_like(value), mesh, [Shard(0)])
+        result = out_op(dt, 2, out=output)
+        self.assertIs(result, output)
+        self.assertEqual(output.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        result = getattr(dt, "__i" + op_name[2:])(2)
+        self.assertIs(result, dt)
+        self.assertEqual(dt.full_tensor(), expected)
+
+    def test_shift_dunder_broadcast(self, device):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        shifts = torch.arange(34, device=device, dtype=torch.int32).reshape(2, 17) % 4
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        rhs = distribute_tensor(shifts.clone(), mesh, [Replicate()])
+
+        result = dt << rhs
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.placements, (Shard(1),))
+        self.assertEqual(result.full_tensor(), value << shifts)
+        self.assertEqual(dt.placements, (Shard(0),))
+        self.assertEqual(dt.full_tensor(), value)
+        self.assertEqual(rhs.placements, (Replicate(),))
+        self.assertEqual(rhs.full_tensor(), shifts)
 
     @suppress_warnings
     @ops(_op_db, allowed_dtypes=(torch.float,))
@@ -703,7 +744,7 @@ class TestMultiThreadedDTensorOps(DTensorOpTestBase, TestDTensorOps):
         self.run_one_hot()
 
 
-class TestLocalDTensorOps(TestDTensorOps):
+class TestLocalDTensorOps(DTensorOpsMixin, TestCase):
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestLocalDTensorOps")
 
     def setUp(self) -> None:
@@ -757,11 +798,6 @@ ops_unbacked_dtensor_dde = {
     xfail("_segment_reduce", "offsets"),
     xfail("_native_batch_norm_legit"),
     xfail("_unsafe_masked_index"),
-    xfail("addmm"),
-    xfail("addmm", "decomposed"),
-    xfail("addr"),
-    xfail("alias_copy"),
-    xfail("aminmax"),
     xfail("argsort"),
     xfail("argwhere"),
     xfail("as_strided"),
@@ -776,8 +812,6 @@ ops_unbacked_dtensor_dde = {
     xfail("constant_pad_nd"),
     xfail("cumprod"),
     xfail("diagonal_scatter"),
-    xfail("dist"),
-    xfail("fill"),
     xfail("flatten"),
     xfail("flip"),
     xfail("fliplr"),
@@ -798,7 +832,6 @@ ops_unbacked_dtensor_dde = {
     xfail("linalg.lu_factor"),
     xfail("linalg.lu_factor_ex"),
     xfail("lu"),
-    xfail("masked_fill"),
     xfail("masked_scatter"),
     xfail("masked_select"),
     xfail("matmul"),
@@ -807,9 +840,7 @@ ops_unbacked_dtensor_dde = {
     xfail("min", "reduction_with_dim"),
     xfail("mode"),
     xfail("msort"),
-    xfail("mv"),
     xfail("narrow"),
-    xfail("narrow_copy"),
     xfail("new_empty"),
     xfail("new_empty_strided"),
     xfail("new_full"),
@@ -824,7 +855,6 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.conv_transpose2d"),
     xfail("nn.functional.conv_transpose3d"),
     xfail("nn.functional.cosine_embedding_loss"),
-    xfail("nn.functional.glu"),
     xfail("nn.functional.hinge_embedding_loss"),
     xfail("nn.functional.interpolate", "nearest"),
     xfail("nn.functional.interpolate", "nearest-exact"),
@@ -834,30 +864,19 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.multilabel_soft_margin_loss"),
     xfail("nn.functional.pad", "constant"),
     xfail("nn.functional.poisson_nll_loss"),
-    xfail("nn.functional.soft_margin_loss"),
-    xfail("nn.functional.triplet_margin_loss"),
-    xfail("nn.functional.triplet_margin_with_distance_loss"),
     xfail("nn.functional.upsample_nearest"),
     xfail("nonzero_static"),
-    xfail("permute_copy"),
     xfail("prod"),
     xfail("quantile"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
-    xfail("rsub"),
-    xfail("rot90"),
     xfail("scatter"),
     xfail("scatter_add"),
     xfail("select_scatter"),
     xfail("sort"),
-    xfail("squeeze_copy"),
-    xfail("std_mean"),
     xfail("topk"),
-    xfail("transpose_copy"),
     xfail("unflatten"),
-    xfail("unsqueeze_copy"),
-    xfail("vdot"),
     xfail("view"),
     xfail("view_as"),
     xfail("view_as_complex"),
@@ -865,7 +884,7 @@ ops_unbacked_dtensor_dde = {
 }
 
 
-class TestUnbackedDTensorOps(TestDTensorOps):
+class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
     """
     Test suite for DTensor ops with unbacked symints.
 
@@ -971,7 +990,7 @@ class TestUnbackedDTensorOps(TestDTensorOps):
     @skipOps(
         ops_dde_xfail
         | ops_unbacked_dtensor_dde
-        | dtensor_fails_no_strategy
+        | (dtensor_fails_no_strategy - {xfail("squeeze_copy")})
         | ops_unbacked_skip,
     )
     def test_unbacked_dtensor_op_db(self, dtype, op):
@@ -985,6 +1004,8 @@ class TestUnbackedDTensorOps(TestDTensorOps):
 
 
 class TestSingleDimStrategies(DTensorOpTestBase):
+    _sample_lock = threading.Lock()
+
     @property
     def world_size(self) -> int:
         return 2
@@ -1017,12 +1038,13 @@ class TestSingleDimStrategies(DTensorOpTestBase):
         },
     )
     def test_single_dim_strategy(self, dtype, op):
-        torch.manual_seed(42)
         mesh = init_device_mesh(DEVICE_TYPE, (self.world_size,))
         sharding_prop = DTensor._op_dispatcher.sharding_propagator
 
         try:
-            samples = list(op.sample_inputs(DEVICE_TYPE, dtype, requires_grad=False))
+            lock = self.__class__._sample_lock
+            make_samples = partial(op.sample_inputs, DEVICE_TYPE, dtype)
+            samples = _generate_samples_under_lock(lock, make_samples)
         except Exception:
             self.skipTest(f"Failed to get sample inputs for {op.name}")
         if not samples:
@@ -1121,7 +1143,7 @@ class TestSingleDimStrategies(DTensorOpTestBase):
                 )
 
 
-class TestCompiledDTensorOps(TestDTensorOps):
+class TestCompiledDTensorOps(DTensorOpsMixin, TestCase):
     """
     Test DTensor ops compile successfully with aot_eager backend.
     Uses fake PG for speed - focuses on compilation, not output correctness.

@@ -3,130 +3,19 @@
 # Forwarding rule: an environment variable reaches CMake (as a cache variable of
 # the same name) if it (a) starts with BUILD_, USE_, or CMAKE_, (b) ends with
 # EXITCODE or EXITCODE__TRYRUN_OUTPUT, or (c) appears in the _ENV_ALIASES /
-# _ENV_PASSTHROUGH / _LOW_PRIORITY_ALIASES lists below. Anything else is not
+# _ENV_PASSTHROUGH lists below. Anything else is not
 # forwarded -- set it as a CMake option with -D / cmake.define instead.
 #
-# ============================================================================
-# Build environment variable reference. Vars below that match the forwarding
-# rule are passed through by this module; the rest are handled where noted.
-# See CONTRIBUTING.md for the recommended developer setup.
-# ============================================================================
+# Precedence: a forwarded variable overrides the cache on every configure, so the
+# environment wins over -D / cmake.define, which win over pyproject.toml, and all
+# three win over what the build directory remembers from the last configure. To
+# change one setting for a single command, put the variable in front of the
+# command. An alias applies only when its canonical name is not in the
+# environment itself.
 #
-# Everyday knobs:
-#   DEBUG=1                  build with -O0 -g; mapped to the CMake build type
-#                            by [[tool.scikit-build.overrides]] in pyproject.toml
-#   REL_WITH_DEB_INFO=1      optimized build with -g, same mechanism as DEBUG
-#   MAX_JOBS                 compile parallelism; aliased to
-#                            CMAKE_BUILD_PARALLEL_LEVEL by [tool.scikit-build.env]
-#                            in pyproject.toml
-#   FLASH_ATTENTION_MAX_JOBS max concurrent FlashAttention CUDA compilations;
-#                            unset by default, set by CUDA CI based on runner memory
-#   CC / CXX / CFLAGS        compiler and flags; read by CMake / scikit-build-core
-#                            directly (CFLAGS also applies to C++ unless CXXFLAGS
-#                            is set)
-#   USE_CUDA=0, BUILD_TEST=0, ...   feature toggles, next section
-#   TORCH_CUDA_ARCH_LIST     CUDA arches to build for, e.g. "8.0;9.0"
-#   TORCH_NATIVE_AOT=0       skip the native-AOT stage-2 step (export DSL
-#                            kernels, relink them into libtorch_cuda). Honored by
-#                            both tools/native_aot/build_stage2.py and the
-#                            generated build/native_aot/native_aot.cmake. Not
-#                            forwarded: both sides read the environment directly
-#
-# Feature toggles (USE_*/BUILD_*, forwarded by prefix):
-#   USE_CUDA=0                disables CUDA build
-#   USE_CUDNN=0               disables the cuDNN build
-#   USE_CUSPARSELT=0          disables the cuSPARSELt build
-#   USE_CUDSS=0               disables the cuDSS build
-#   USE_CUFILE=0              disables the cuFile build
-#   USE_FBGEMM=0              disables the FBGEMM build
-#   USE_MSLK=0                disables the MSLK build
-#   USE_KINETO=0              disables libkineto profiling
-#   USE_NUMPY=0               disables the NumPy build
-#   USE_ITT=0                 disables Intel(R) VTune ITT functionality
-#   USE_NNPACK=0              disables NNPACK build
-#   USE_DISTRIBUTED=0         disables distributed (c10d, gloo, mpi, etc.) build
-#   USE_TENSORPIPE=0          disables the Tensorpipe backend
-#   USE_GLOO=0                disables the gloo backend
-#   USE_MPI=0                 disables the MPI backend
-#   USE_SYSTEM_NCCL=0         use the submoduled nccl instead of system nccl
-#   USE_OPENMP=0              disables OpenMP parallelization
-#   USE_MKLDNN=0              disables MKLDNN
-#   USE_MKLDNN_ACL           enables Compute Library backend for MKLDNN on Arm
-#                            (USE_MKLDNN must be explicitly enabled)
-#   USE_STATIC_MKL           prefer to link MKL statically (Unix only)
-#   USE_FLASH_ATTENTION=0    disables flash attention for scaled dot product attn
-#   USE_MEM_EFF_ATTENTION=0  disables memory efficient attention for SDPA
-#   USE_ROCM_KERNEL_ASSERT=1 enables kernel assert on ROCm
-#   USE_ROCM_CK_GEMM=1       builds the CK GEMM backend on ROCm
-#   USE_ROCM_CK_SDPA=1       builds the CK SDPA backend on ROCm
-#   USE_ROCM_CK_SDPA_GFX12=1 enables CK SDPA for targeted gfx12 architectures
-#   USE_LAYERNORM_FAST_RECIPROCAL  fast reciprocals for layer norm (default on)
-#   USE_MIMALLOC             static-link mimalloc into c10 (default: Windows/AArch64)
-#   USE_CUSTOM_DEBINFO="a.cpp;b.cpp"  build debug info only for the listed files
-#   USE_SYSTEM_LIBS          use system-provided third-party libraries; expands
-#                            to the individual USE_SYSTEM_* toggles in CMake
-#   BUILD_TEST=0             disables the test build
-#   BUILD_BINARY             enables the extra binaries/ build
-#   BUILD_LIBTORCH_WHL       builds libtorch.so and deps as a wheel
-#   BUILD_PYTHON_ONLY        builds the python wheel against a separate libtorch.so
-#
-# Architecture selection (forwarded by prefix or read from the environment):
-#   TORCH_CUDA_ARCH_LIST     CUDA arches to build for, e.g. "6.0;7.0" (passthrough)
-#   TORCH_XPU_ARCH_LIST      XPU arches, e.g. "ats-m150,lnl-m" (passthrough)
-#   PYTORCH_ROCM_ARCH        AMD GPU targets, e.g. "gfx900;gfx906" (read from env
-#                            in cmake/public/utils.cmake)
-#
-# Library/backend selection (passthrough or read from the environment):
-#   BLAS                     MKL, Eigen, ATLAS, FlexiBLAS, or OpenBLAS; fails the
-#                            build if the requested BLAS is not found (passthrough)
-#   MKL_THREADING            MKL threading mode: SEQ, TBB, or OMP (default)
-#   MKLDNN_CPU_RUNTIME       MKL-DNN threading mode: TBB or OMP (default)
-#   ATEN_THREADING           OMP or NATIVE intra-/inter-op parallel backend
-#   ONNX_NAMESPACE           namespace for the ONNX built here
-#   ATEN_AVX512_256=TRUE     let ATen AVX2 kernels use 32 ymm registers (read from
-#                            the environment in cmake/Codegen.cmake)
-#
-# Library location hints (passthrough, alias, read from env, or CMake-native):
-#   CUDA_HOME (Linux/macOS) / CUDA_PATH (Windows)  CUDA install location
-#   CUDAHOSTCXX              host compiler for nvcc (alias)
-#   CUDA_NVCC_EXECUTABLE     nvcc to use (passthrough; CI points this at a cache)
-#   CUDNN_LIBRARY / CUDNN_INCLUDE_DIR / CUDNN_LIB_DIR   cuDNN location (CUDNN_LIB_DIR
-#                            is an alias for CUDNN_LIBRARY)
-#   MIOPEN_PATH              MIOpen install root (read from env in LoadHIP.cmake).
-#                            NOTE: the old MIOPEN_LIB_DIR/INCLUDE_DIR/LIBRARY env
-#                            vars are no longer used.
-#   NCCL_ROOT / NCCL_LIB_DIR / NCCL_INCLUDE_DIR   nccl location (read from env in
-#                            cmake/Modules/FindNCCL.cmake)
-#   ACL_ROOT_DIR             Arm Compute Library location (read from env in
-#                            cmake/Modules/FindACL.cmake)
-#   LIBRARY_PATH / LD_LIBRARY_PATH   searched for libraries (compiler/linker native)
-#
-# Handled outside this module (NOT forwarded here; see also the everyday knobs
-# above, which are all handled via pyproject.toml or natively):
-#   PYTORCH_BUILD_VERSION / PYTORCH_BUILD_NUMBER   wheel version; consumed by the
-#                            version metadata provider (tools/metadata)
-#
-# CMake options, set with -D / cmake.define (NOT environment variables):
-#   DEBUG_CUDA               when compiling DEBUG, also build CUDA kernels with
-#                            debug flags (may OOM nvcc). This was always a CMake
-#                            option; the setup.py comment that listed it as an env
-#                            var was inaccurate -- it was never forwarded.
-#   CUDA_DEVICE_DEBUG        build CUDA device code with -g -G (read in
-#                            cmake/public/cuda.cmake; no effect on MSVC)
-#
-# Removed with setup.py (no longer available):
-#   CMAKE_FRESH              force a fresh configure. Delete the build/ directory
-#                            to reconfigure from scratch instead.
-#   CMAKE_ONLY               configure without building; no equivalent (this was a
-#                            setup.py-only debugging aid).
-#   USE_NINJA                select the generator via CMAKE_GENERATOR=Ninja instead
-#                            (ninja is the default when available).
-
-# Additional env vars that are forwarded with a different CMake variable name.
-set(_ENV_ALIASES
-  "CUDNN_LIB_DIR=CUDNN_LIBRARY"
-  "USE_CUDA_STATIC_LINK=CAFFE2_STATIC_LINK_CUDA"
-)
+# The full reference -- every build environment variable, what it does, and how it reaches
+# CMake -- lives in the "Build environment variable reference" section of CONTRIBUTING.md.
+# Keep it in sync with the lists below.
 
 # Additional env vars forwarded with the same name.
 set(_ENV_PASSTHROUGH
@@ -141,13 +30,16 @@ set(_ENV_PASSTHROUGH
   CUDNN_ROOT
   EXPERIMENTAL_SINGLE_THREAD_POOL
   FLASH_ATTENTION_MAX_JOBS
+  TORCH_HIP_OFFLOAD_JOBS
   INSTALL_TEST
   INTEL_MKL_DIR
   INTEL_OMP_DIR
+  LLVM_BOLT_PROFILES_DIR
   MKL_THREADING
   MKLDNN_CPU_RUNTIME
   MSVC_Z7_OVERRIDE
   CAFFE2_USE_MSVC_STATIC_RUNTIME
+  CAFFE2_CUSTOM_PROTOC_EXECUTABLE
   Numa_INCLUDE_DIR
   Numa_LIBRARIES
   ONNX_ML
@@ -158,35 +50,21 @@ set(_ENV_PASSTHROUGH
   STATIC_DISPATCH_BACKEND
   SELECTED_OP_LIST
   TORCH_CUDA_ARCH_LIST
+  TORCH_CK_GEMM_ARCH_LIST
   TORCH_XPU_ARCH_LIST
-  TRACING_BASED
 )
 
-# Low-priority aliases: if the canonical var is not set, use the alias.
-set(_LOW_PRIORITY_ALIASES
+# Env vars forwarded under a different CMake name ("env name=cmake name"). Where
+# several aliases name the same variable, the first listed one wins.
+set(_ENV_ALIASES
+  "CUDNN_LIB_DIR=CUDNN_LIBRARY"
+  "USE_CUDA_STATIC_LINK=CAFFE2_STATIC_LINK_CUDA"
   "CUDA_HOST_COMPILER=CMAKE_CUDA_HOST_COMPILER"
   "CUDAHOSTCXX=CUDA_HOST_COMPILER"
   "CMAKE_CUDA_HOST_COMPILER=CUDA_HOST_COMPILER"
   "CMAKE_CUDA_COMPILER=CUDA_NVCC_EXECUTABLE"
   "CUDACXX=CUDA_NVCC_EXECUTABLE"
 )
-
-# Forward aliased env vars (env name -> different cmake name)
-foreach(_alias IN LISTS _ENV_ALIASES)
-  string(REPLACE "=" ";" _parts "${_alias}")
-  list(GET _parts 0 _env_name)
-  list(GET _parts 1 _cmake_name)
-  if(DEFINED ENV{${_env_name}} AND NOT DEFINED ${_cmake_name})
-    set(${_cmake_name} "$ENV{${_env_name}}" CACHE STRING "From env ${_env_name}" FORCE)
-  endif()
-endforeach()
-
-# Forward passthrough env vars (same name)
-foreach(_var IN LISTS _ENV_PASSTHROUGH)
-  if(DEFINED ENV{${_var}} AND NOT DEFINED ${_var})
-    set(${_var} "$ENV{${_var}}" CACHE STRING "From env ${_var}" FORCE)
-  endif()
-endforeach()
 
 # Forward all BUILD_*, USE_*, CMAKE_* environment variables (plus names ending
 # in EXITCODE / EXITCODE__TRYRUN_OUTPUT) into the CMake cache, mirroring the -D
@@ -278,14 +156,25 @@ if(NOT _envfwd_rc EQUAL 0)
 endif()
 cmake_language(EVAL CODE "${_envfwd_code}")
 
-# Low-priority aliases
-foreach(_alias IN LISTS _LOW_PRIORITY_ALIASES)
+# Passthrough names, same semantics as the prefix names above.
+foreach(_var IN LISTS _ENV_PASSTHROUGH)
+  if(DEFINED ENV{${_var}})
+    _envfwd_apply("${_var}" "$ENV{${_var}}")
+  endif()
+endforeach()
+
+# Aliases apply with the same semantics, but only when the canonical name is not
+# in the environment itself (the prefix and passthrough passes above already
+# applied it), and the first listed alias of a name wins over later ones.
+set(_envfwd_aliased "")
+foreach(_alias IN LISTS _ENV_ALIASES)
   string(REPLACE "=" ";" _parts "${_alias}")
   list(GET _parts 0 _env_name)
   list(GET _parts 1 _cmake_name)
-  if(DEFINED ENV{${_env_name}} AND NOT DEFINED ${_cmake_name})
-    _envfwd_note("${_cmake_name}")
-    set(${_cmake_name} "$ENV{${_env_name}}" CACHE STRING "From env alias ${_env_name}" FORCE)
+  if(DEFINED ENV{${_env_name}} AND NOT DEFINED ENV{${_cmake_name}}
+     AND NOT "${_cmake_name}" IN_LIST _envfwd_aliased)
+    list(APPEND _envfwd_aliased "${_cmake_name}")
+    _envfwd_apply("${_cmake_name}" "$ENV{${_env_name}}")
   endif()
 endforeach()
 
