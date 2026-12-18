@@ -13,7 +13,7 @@ Example:
     python compile_benchmark.py --model auraflow --mode full
     python compile_benchmark.py --model flux --mode full --backend eager
 
-For Wan, install ftfy. For LTX, install sentencepiece and protobuf.
+Install gguf for AuraFlow, ftfy for Wan, and sentencepiece and protobuf for LTX.
 If you see issues downloading models, try running pip uninstall hf_xet.
 """
 
@@ -612,7 +612,13 @@ def _compile_kwargs(backend: str, cudagraphs: bool) -> dict[str, Any]:
         raise ValueError("CUDA graphs require the inductor backend")
     kwargs: dict[str, Any] = {"backend": backend, "fullgraph": True}
     if backend == "inductor":
-        kwargs["options"] = {"triton.cudagraphs": cudagraphs}
+        options = {"triton.cudagraphs": cudagraphs}
+        if cudagraphs:
+            # A captured partition can mask eager fallbacks in the same graph.
+            options.update(
+                {"graph_partition": False, "triton.cudagraph_or_error": True}
+            )
+        kwargs["options"] = options
     return kwargs
 
 
@@ -624,6 +630,7 @@ def configure_compilation(
     backend: str,
     cudagraphs: bool,
 ) -> Iterator[dict[str, Any]]:
+    """Configure a fresh component. Only hierarchical region markers are restored."""
     if mode not in MODES:
         raise ValueError(f"invalid compilation mode: {mode}")
     if mode == "eager":
@@ -725,7 +732,12 @@ def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
         tensors = [_extract_tensor(item, fields) for item in value]
         return torch.stack(tensors)
     # Only postprocessed pipeline outputs are images, so Pillow stays optional.
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        raise TypeError(
+            f"cannot extract a tensor from output type {type(value).__name__}"
+        ) from None
 
     if isinstance(value, Image.Image):
         return torch.from_numpy(np.asarray(value).copy())
@@ -733,7 +745,7 @@ def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
 
 
 def _tensor_summary(tensor: Any) -> dict[str, Any]:
-    contiguous = tensor.contiguous()
+    contiguous = tensor.contiguous().reshape(-1)
     byte_view = contiguous.view(dtype=torch.uint8)
     digest = hashlib.sha256(byte_view.numpy().tobytes()).hexdigest()
     return {"shape": list(tensor.shape), "dtype": str(tensor.dtype), "sha256": digest}
@@ -779,8 +791,7 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
     if cudagraphs:
         from torch._inductor.cudagraph_trees import get_manager
 
-        # Inductor skips CUDA graphs per graph, at compile time or by falling back
-        # to eager at runtime, so captures elsewhere do not prove full coverage.
+        # Reject reported skips even if other graphs were captured.
         skips = counters["inductor"]["cudagraph_skips"]
         if skips:
             raise RuntimeError(
@@ -788,8 +799,6 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
                 "time(s); the worker log has the reasons"
             )
         index = torch.device(device).index
-        if index is None:
-            index = torch.cuda.current_device()
         manager = get_manager(index, create_if_none_exists=False)
         nodes = [] if manager is None else list(manager.get_roots())
         capture_count = 0
@@ -921,6 +930,7 @@ def execute_scenario(
     if scenario.execution.num_threads is not None:
         torch.set_num_threads(scenario.execution.num_threads)
 
+    loader = RECIPES[scenario.model.name].loader
     paths = _prefetch(scenario.model.artifacts)
     # Start the device runtime outside the setup timer; synchronizing and
     # resetting peaks are no-ops on an uninitialized indexed device ("cuda:0").
@@ -928,13 +938,12 @@ def execute_scenario(
     _synchronize(device)
     _reset_device_memory(device)
     setup_start = time.perf_counter()
-    loaded = RECIPES[scenario.model.name].loader(scenario, paths, device, dtype)
+    loaded = loader(scenario, paths, device, dtype)
     _synchronize(device)
     setup_s = time.perf_counter() - setup_start
     setup_memory = _device_memory(device)
     torch._dynamo.reset()
     counters.clear()
-    compilation_time_metrics.clear()
 
     compile_start = time.perf_counter()
     with (
@@ -978,7 +987,7 @@ def execute_scenario(
             new_graphs = counters["stats"]["unique_graphs"] - graphs_before_measurement
             if new_graphs or new_compiler_metrics:
                 raise RuntimeError(
-                    "compilation occurred during steady-state measurement: "
+                    "compiler activity during steady-state measurement: "
                     f"new_graphs={new_graphs}, phases={sorted(new_compiler_metrics)}"
                 )
         request_memory = _device_memory(device)
@@ -1017,6 +1026,10 @@ def execute_scenario(
         "model_setup_s": setup_s,
         "compile_wrapper_setup_s": compile_setup_s,
         "compile_time_s": compile_time_s,
+        "compile_time_definition": (
+            "Dynamo frame and backward compilation wall time, excluding runtime "
+            "autotuning and CUDA graph recording"
+        ),
         "first_request_s": first_request_s,
         "steady_state_samples_s": samples,
         "steady_state_median_s": median_s,
