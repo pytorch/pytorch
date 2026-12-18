@@ -68,28 +68,30 @@ def _test_m(
     k: int = 8,
     dtype: torch.dtype = torch.float32,
     device_index: int | None = None,
+    n: int | None = None,
 ) -> int:
-    return max(256, _gate_min_m(k, dtype, device_index))
+    return max(256, _gate_min_m(k, dtype, device_index, n))
 
 
 def _gate_min_m(
     k: int,
     dtype: torch.dtype = torch.float32,
     device_index: int | None = None,
+    n: int | None = None,
 ) -> int:
-    from torch._native.ops.topk.flydsl_impl import (
-        _min_rows_for_full_wave,
-        _RADIX_MIN_CU_WAVES,
-        _REGISTER_MIN_CU_WAVES,
-    )
+    from torch._native.ops.topk.flydsl_impl import _min_rows
 
     if device_index is None:
         device_index = torch.cuda.current_device()
-    min_rows = _min_rows_for_full_wave(device_index)
-    min_cu_waves = (
-        _REGISTER_MIN_CU_WAVES[dtype] if k in _REGISTER_KS else _RADIX_MIN_CU_WAVES
-    )
-    return min_rows * min_cu_waves
+    if n is None:
+        n = _test_n(k, dtype)
+    kernel = "register" if k in _REGISTER_KS else "radix"
+    min_rows = _min_rows(device_index, kernel, k, n, dtype)
+    if min_rows is None:
+        raise unittest.SkipTest(
+            f"FlyDSL TopK {kernel} K={k} N={n} {dtype} is gated off"
+        )
+    return min_rows
 
 
 def _make_test_input(shape, dtype: torch.dtype) -> torch.Tensor:
@@ -163,7 +165,7 @@ class TestFlyDSLTopKHost(TestCase):
         torch.cuda.current_device() if torch.cuda.is_available() else 0,
         _SUPPORTED_ARCHES,
     ),
-    "FlyDSL TopK override requires gfx950",
+    "FlyDSL TopK override requires gfx950 or gfx11",
 )
 class TestFlyDSLTopK(TestCase):
     def setUp(self):
@@ -254,9 +256,9 @@ class TestFlyDSLTopK(TestCase):
             for largest in (True, False):
                 for k in (2, 8, 65, 256, 257, 513, 1024):
                     n = _test_n(k, dtype)
-                    rows = _test_m(k, dtype)
                     kernel = _expected_kernel(k, n, dtype)
                     with self.subTest(dtype=dtype, largest=largest, k=k, n=n):
+                        rows = _test_m(k, dtype)
                         x = _make_test_input((rows, n), dtype)
                         misses = topk_cache_info(kernel).misses
                         self._assert_topk_matches_aten(x, k, largest=largest)
@@ -272,9 +274,9 @@ class TestFlyDSLTopK(TestCase):
             for largest in (True, False):
                 for k in (8, 65):
                     n = _test_n(k, dtype)
-                    m = _test_m(k, dtype)
                     kernel = _expected_kernel(k, n, dtype)
                     with self.subTest(dtype=dtype, largest=largest, k=k):
+                        m = _test_m(k, dtype)
                         if dtype.is_floating_point:
                             background = float("-inf") if largest else float("inf")
                             tiny = torch.tensor(
@@ -391,9 +393,9 @@ class TestFlyDSLTopK(TestCase):
             for largest in (True, False):
                 for k in (8, 65):
                     n = _test_n(k, dtype)
-                    m = _test_m(k, dtype)
                     kernel = _expected_kernel(k, n, dtype)
                     with self.subTest(dtype=dtype, largest=largest, k=k):
+                        m = _test_m(k, dtype)
                         x = torch.empty((m, n), device="cuda", dtype=dtype)
                         x_bits = x.view(torch.int16)
                         x_bits[:, 0::2] = positive_nan
@@ -675,8 +677,8 @@ class TestFlyDSLTopK(TestCase):
         for dtype in _SUPPORTED_DTYPES:
             for largest in (True, False):
                 n = _test_n(k, dtype)
-                m = _test_m(k, dtype)
                 with self.subTest(dtype=dtype, largest=largest, n=n):
+                    m = _test_m(k, dtype)
                     self.assertEqual(_expected_kernel(k, n, dtype), "register")
                     buf = _make_test_input((m * n + 1,), dtype)
                     x = buf[1:].reshape(m, n)
@@ -786,7 +788,7 @@ class TestFlyDSLTopK(TestCase):
         torch.manual_seed(12)
         n = _test_n_max(k, dtype)
         kernel = _expected_kernel(k, n, dtype)
-        x = _make_test_input((_test_m(k, dtype), n), dtype)
+        x = _make_test_input((_test_m(k, dtype, n=n), n), dtype)
         misses = topk_cache_info(kernel).misses
         self._assert_topk_matches_aten(x, k, largest=largest)
         self.assertEqual(topk_cache_info(kernel).misses, misses + 1)
@@ -813,7 +815,7 @@ class TestFlyDSLTopK(TestCase):
     def test_each_device_gets_its_own_specialization(self):
         k = 704
         if not all(fu._is_supported_arch(index, _SUPPORTED_ARCHES) for index in (0, 1)):
-            self.skipTest("requires two gfx950 devices")
+            self.skipTest("requires two supported devices")
 
         old_device = torch.cuda.current_device()
         try:

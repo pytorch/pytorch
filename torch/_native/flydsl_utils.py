@@ -141,9 +141,9 @@ def _resolve_rocm_arch(device_index: int) -> str | None:
 
 @functools.cache
 def _is_supported_arch(device_index: int, supported_arches: tuple[str, ...]) -> bool:
-    """Whether a device architecture is supported by a FlyDSL operator."""
+    """Whether a device architecture starts with one of ``supported_arches``."""
     arch = _resolve_rocm_arch(device_index)
-    return arch in supported_arches
+    return arch is not None and arch.startswith(supported_arches)
 
 
 def _fits_int32_buffer_span(rows_m: int, n: int, itemsize: int) -> bool:
