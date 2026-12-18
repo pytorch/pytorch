@@ -5,16 +5,7 @@ SCRIPT_PARENT_DIR=$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )
 # shellcheck source=./common.sh
 source "$SCRIPT_PARENT_DIR/common.sh"
 
-# Git Bash can put its own link.exe ahead of the linker selected by vcvarsall.
-msvc_tools=$(cygpath -u "${VCToolsInstallDir:?MSVC environment is not initialized}")
-export PATH="${msvc_tools%/}/bin/Host${VSCMD_ARG_HOST_ARCH:?}/${VSCMD_ARG_TGT_ARCH:?}:$PATH"
-
 run_tests() {
-    if [[ "$TEST_CONFIG" == "openreg" ]]; then
-        "$SCRIPT_PARENT_DIR"/win-arm64-test-helpers/test_openreg.bat
-        return
-    fi
-
     echo Running smoke_test.py...
     python ./.ci/pytorch/smoke_test/smoke_test.py --package torchonly
 
@@ -27,6 +18,13 @@ run_tests() {
         echo "Running test: $t"
         python "$t" --verbose --save-xml --use-pytest -vvvv -rfEsxXP -p no:xdist
     done
+
+    echo Running OpenReg tests...
+    # Git Bash can put its own link.exe ahead of the linker selected by vcvarsall.
+    local msvc_tools
+    msvc_tools=$(cygpath -u "${VCToolsInstallDir:?MSVC environment is not initialized}")
+    PATH="${msvc_tools%/}/bin/Host${VSCMD_ARG_HOST_ARCH:?}/${VSCMD_ARG_TGT_ARCH:?}:$PATH" \
+        DISTUTILS_USE_SDK=1 python run_test.py --openreg --verbose
 }
 
 run_tests
