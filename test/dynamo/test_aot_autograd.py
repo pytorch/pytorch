@@ -1,9 +1,11 @@
 # Owner(s): ["module: dynamo"]
 import copy
+import gc
 import operator
 import random
 import re
 import unittest
+import weakref
 from textwrap import dedent
 from unittest.mock import patch
 
@@ -24,7 +26,11 @@ from torch._dynamo.testing import (
 )
 from torch._dynamo.utils import counters, guard_failures
 from torch._functorch._aot_autograd import input_output_analysis
-from torch._functorch.aot_autograd import _aot_export_function, create_functional_call
+from torch._functorch.aot_autograd import (
+    _aot_export_function,
+    aot_module_simplified,
+    create_functional_call,
+)
 from torch._functorch.partitioners import _extract_fwd_bwd_modules
 from torch._guards import (
     CompileContext,
@@ -2614,6 +2620,29 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         torch._dynamo.reset()
         result = torch.compile(f)(x, w)  # noqa: UNSPECIFIED_BACKEND
         self.assertIsInstance(result, torch.Tensor)
+
+    @parametrize("force_non_lazy", [False, True])
+    def test_backward_compile_state_freed(self, force_non_lazy):
+        with torch._functorch.config.patch(
+            force_non_lazy_backward_lowering=force_non_lazy
+        ):
+            x = torch.randn(3, requires_grad=True)
+            out = torch.compile(lambda x: x.sin(), backend="aot_eager")(x)
+        info = out.grad_fn._forward_cls._lazy_backward_info
+        out.sum().backward()
+        self.assertEqual((info.saved_context, info.placeholder_list), (None, []))
+
+    def test_dynamo_graph_module_freed(self):
+        refs = []
+
+        def backend(gm, example_inputs):
+            refs.append(weakref.ref(gm))
+            return aot_module_simplified(gm, example_inputs, fw_compiler=lambda g, _: g)
+
+        fn = torch.compile(lambda x: x.sin(), backend=backend)
+        fn(torch.randn(3, requires_grad=True)).sum().backward()
+        gc.collect()
+        self.assertEqual([r() for r in refs], [None])
 
 
 class StorageOverlapAnalysisTests(torch._inductor.test_case.TestCase):

@@ -5228,11 +5228,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 for path in evict_paths:
                     PyCodeCache.modules_no_attr.pop(path, None)
                     PyCodeCache.linemaps.pop(path, None)
-                PyCodeCache.modules[:] = [
-                    module
-                    for module in PyCodeCache.modules
-                    if getattr(module, "__file__", None) not in evict_paths
-                ]
+                    PyCodeCache.modules.discard_path(path)
 
             if precompile_key is not None:
                 self.precompile_cache.pop(precompile_key, None)
