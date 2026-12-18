@@ -625,7 +625,8 @@ use_torch_profiler_benchmarker: bool = Config(
 max_autotune = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE") == "1"
 
 # enable slow autotuning passes to select pointwise algorithms. Until
-# max_autotune_reduction stops defaulting to None, this also covers reductions.
+# max_autotune_reduction and max_autotune_foreach stop defaulting to None,
+# this also covers reductions and the foreach heuristic.
 max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") == "1"
 
 # Widen the configs tried for reduction, persistent reduction and split
@@ -637,6 +638,16 @@ max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") 
 # kernels.
 max_autotune_reduction: bool | None = get_tristate_env(
     "TORCHINDUCTOR_MAX_AUTOTUNE_REDUCTION"
+)
+
+# Widen the num_warps configs tried by the `foreach` heuristic, which handles
+# combo kernels that are not autotuned. None follows max_autotune_pointwise.
+# max_autotune=True enables this regardless.
+# TODO: once no callers rely on max_autotune_pointwise also covering the
+# foreach heuristic (they set max_autotune_foreach=True instead), default this
+# to False and remove the None fallback.
+max_autotune_foreach: bool | None = get_tristate_env(
+    "TORCHINDUCTOR_MAX_AUTOTUNE_FOREACH"
 )
 
 # enable slow autotuning passes to select gemm algorithms
@@ -3475,19 +3486,25 @@ class cuda(cutlass):
     # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
     # autotuning and records the solutions; with autotune_tunableop_ladder it also
     # tunes a range of sizes of each GEMM's dynamic dim, the traced shape among
-    # them. A GEMM the ladder skips -- maybe_range_pretune has the full list,
-    # which includes a static shape, a dynamic K, a CPU winner, a choice it
-    # cannot rebuild metas for, and an operand still flexible after finalize()
-    # -- has its traced shape tuned only where autotune leaves it more than one
-    # choice, so the aten candidate is benchmarked and routed through the
+    # them. The skips are spread across queue_range_pretune (mode and ladder
+    # flag), maybe_range_pretune (static shape, dynamic K, CPU winner, a choice
+    # whose metas cannot be rebuilt, an operand still flexible after
+    # finalize()) and Scheduler.finalize_multi_template_buffers (the layout
+    # conflict fallback). A GEMM any of them skips has its traced shape tuned
+    # only where autotune leaves it more than one choice, so the aten candidate
+    # is benchmarked and routed through the
     # worker. With max-autotune off there is only the aten choice,
     # autotune returns without benchmarking, and the shape is covered only with
     # PYTORCH_TUNABLEOP_ENABLED set on a later run. Tuning happens while
-    # lowering, so a warm FxGraphCache or AOTAutogradCache hit tunes nothing at
-    # all: a tune pass needs a cold cache, or force_disable_caches. "reuse"
-    # instead borrows the nearest recorded shape, benchmarks it against the
-    # default kernel, and records the winner. Run as separate passes: "tune"
-    # builds the results file, "reuse" borrows from it and appends its own
+    # lowering, so an FX or autotune cache hit skips it. A mode does not bypass
+    # those caches, it warns unless they are disabled; pipelined autotuning is
+    # turned off.
+    # "reuse" instead borrows the nearest recorded shape, benchmarks it against
+    # the default kernel, and records the winner. It borrows only where an aten
+    # GEMM is actually benchmarked, so it shares the precondition above: with
+    # max-autotune off, or on a single-choice or deterministic exit, or on an
+    # autotune cache hit, reuse does nothing. Run as separate passes:
+    # "tune" builds the results file, "reuse" borrows from it and appends its own
     # verdicts to the same file, so copy it first to keep the two apart.
     # Taken as given: tunableop._mode() normalizes the value and warns on
     # unknown values, for env and patched values alike.
@@ -3795,9 +3812,15 @@ class trace:
         os.environ.get("TORCH_COMPILE_DEBUG_EXTEND", "0") == "1"
     )
 
-    # Emit a zero-length profiler event "inductor_provenance:<kernel>:<debug_handle>"
-    # before each Python wrapper kernel launch that has a provenance debug handle,
-    # so kernels in any profiler trace can be joined to the provenance artifacts.
+    # Emit a profiler event "inductor_provenance:<kernel>:<debug_handle>" at each
+    # kernel launch with a provenance debug handle (needs provenance tracking), so
+    # profiler traces can be joined to the provenance artifacts. Per wrapper:
+    # - Python wrapper: a zero-length event just before the launch.
+    # - AOTInductor: a record held open until the next call site, so a launch's
+    #   External id names its call site or a record nested in it. Costs a
+    #   RecordFunction per call site even with no profiler attached; CUDA graph
+    #   replays emit none.
+    # - JIT cpp_wrapper (non-AOT) and the constant-folding graph: nothing.
     provenance_profiler_markers = (
         os.environ.get("TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS", "0") == "1"
     )
