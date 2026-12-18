@@ -154,6 +154,10 @@ TEST_F(FileStoreTest, testGetAndSetWithPrefix) {
 TEST_F(FileStoreTest, testListKeysOmitsBookkeeping) {
   c10d::FileStore writer(path_, 2);
   c10d::FileStore reader(path_, 2);
+  {
+    // A live writer and reader keep the cleanup record on disk.
+    c10d::FileStore extra(path_, 2);
+  }
   EXPECT_TRUE(reader.listKeys().empty());
 
   c10d::test::set(writer, "refcount/", "user value");
