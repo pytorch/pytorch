@@ -1623,7 +1623,12 @@ test_inductor_pallas() {
 }
 
 test_inductor_benchmark_runner() {
-  python test/run_test.py --include dynamo/test_benchmark_runner --verbose
+  # The CPU job covers the shared tests. Reserve the GPU job for device tests.
+  local args=()
+  if [[ "${PYTORCH_TESTING_DEVICE_ONLY_FOR:-}" == "cuda" ]]; then
+    args+=(--pytest-k-expr DeviceCUDA)
+  fi
+  python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
   assert_git_not_dirty
 }
 

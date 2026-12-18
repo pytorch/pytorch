@@ -467,6 +467,19 @@ class TestHuggingFacePrefill(HuggingFacePrefillTestCase):
         self.assertEqual(inputs["input_ids"].shape, (3, expected_length))
         self.assertEqual(batch_size, 3)
 
+    def test_generate_workload_after_load(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = common.parse_args(["-dcpu", "--performance", "--inference"])
+        runner.model_iter_fn = runner.forward_pass
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, model, inputs, _ = runner.load_model("cpu", "Qwen/Qwen3-0.6B")
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertTrue(workload.compile_forward)
+        with mock.patch.object(model, "generate") as generate:
+            workload.iter_fn(model, inputs)
+        generate.assert_called_once_with(**inputs)
+        self.assertEqual(runner.get_workload(inputs).iter_fn, runner.forward_pass)
+
     def test_prompt_must_fit_generation_context(self):
         runner = self.huggingface.HuggingfaceRunner()
         name = "Qwen/Qwen3-0.6B"
