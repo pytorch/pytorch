@@ -62,10 +62,20 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 def _requires_two_devices(test):
+    def should_skip(params):
+        device = params["device"]
+        if _fsdp_device_count(device) < 2:
+            return True
+        try:
+            dist.get_default_backend_for_device(device)
+        except ValueError:
+            return True
+        return False
+
     test._min_gpus_required = 2  # Used by the distributed CI test selector.
     return decorateIf(
-        unittest.skip("requires two devices of the selected type"),
-        lambda params: _fsdp_device_count(params["device"]) < 2,
+        unittest.skip("requires two devices with a registered distributed backend"),
+        should_skip,
     )(test)
 
 
@@ -238,9 +248,11 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         return sharding_strategy
 
     @_requires_two_devices
+    @decorateIf(
+        unittest.skip("Inductor needs Triton on the selected device"),
+        lambda params: not has_triton_for_device(params["device"]),
+    )
     def test_fsdp_compile(self, device):
-        if not has_triton_for_device(device):
-            self.skipTest("Inductor needs Triton on the selected device")
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -613,30 +625,7 @@ class TestFSDPUseOrigParamsMultipleParamGroups(FSDPTest):
         self._check_ddp_fsdp_param_parity(ddp_model, fsdp_model)
 
 
-class _OrigParamsContinuousTest(FSDPTestContinuous):
-    @classmethod
-    def backend_str(cls, device=None):
-        try:
-            return dist.get_default_backend_for_device(device or cls.device_type)
-        except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        torch.get_device_module(cls.device_type).set_device(rank)
-        # FSDPTestContinuous would bind the default accelerator again.
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-        if dist.get_backend(cls.pg) not in (dist.Backend.GLOO, dist.Backend.MPI):
-            cls.pg.bound_device_id = torch.device(cls.device_type, rank)
-
-    def setUp(self):
-        if _fsdp_device_count(self.device_type) < self.world_size:
-            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
-        super().setUp()
-
-
-class TestFSDPUseOrigParamsUnshardReshard(_OrigParamsContinuousTest):
+class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
     """Tests the unshard/reshard flow."""
 
     hw_classification = HardwareClassification.ACCELERATOR
@@ -972,7 +961,7 @@ class WritebackModel(nn.Module):
         return out.sum()
 
 
-class TestFSDPUseOrigParamsWriteback(_OrigParamsContinuousTest):
+class TestFSDPUseOrigParamsWriteback(FSDPTestContinuous):
     """Tests parameter and gradient writeback."""
 
     hw_classification = HardwareClassification.ACCELERATOR
@@ -1304,7 +1293,7 @@ class TestFSDPUseOrigParamsFQNs(FSDPTest):
         fsdp_model(inp)
 
 
-class TestFSDPUseOrigParamsNoSync(_OrigParamsContinuousTest):
+class TestFSDPUseOrigParamsNoSync(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = 2
@@ -1519,16 +1508,6 @@ class TestMultiTensorApply(TestCase):
         torch._foreach_mul_(size0_tensors, 0.1)
 
 
-class TestMultiTensorApplyOnCPU(TestCase):
-    # Keep this CPU _foreach_ regression test available on CPU-only hosts.
-    hw_classification = HardwareClassification.CPU
-
-    def test_multi_tensor_apply_size0_tensors_cpu(self):
-        size0_tensors = [torch.empty(0, device="cpu") for _ in range(NUM_SIZE0_TENSORS)]
-        # Check that this does not segfault
-        torch._foreach_mul_(size0_tensors, 0.1)
-
-
 instantiate_device_type_tests(
     TestFSDPUseOrigParamsMultipleParamGroups,
     globals(),
@@ -1574,7 +1553,6 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestMultiTensorApply,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
