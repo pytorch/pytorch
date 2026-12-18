@@ -3220,14 +3220,14 @@ def get_rank(group: ProcessGroup | None = None) -> int:
 
     Rank is a unique identifier assigned to each process within a distributed
     process group. They are always consecutive integers ranging from 0 to
-    ``world_size``.
+    ``world_size - 1``.
 
     Args:
         group (ProcessGroup, optional): The process group to work on. If None,
             the default process group will be used.
 
     Returns:
-        The rank of the process group
+        The rank of the current process in the process group
         -1, if not part of the group
 
     """
@@ -4451,7 +4451,7 @@ def send_object_list(
     sent.
 
     Args:
-        object_list (List[Any]): List of input objects to sent.
+        object_list (List[Any]): Non-empty list of input objects to send.
             Each object must be picklable. Receiver must provide lists of equal sizes.
         dst (int): Destination rank to send ``object_list`` to.
             Destination rank is based on global process group (regardless of ``group`` argument)
@@ -4520,6 +4520,9 @@ def send_object_list(
         _warn_not_in_group("send_object_list")
         return
 
+    if len(object_list) == 0:
+        raise ValueError("send_object_list: ``object_list`` must not be empty.")
+
     # Current device selection.
     # To preserve backwards compatibility, ``device`` is default to ``None``
     # in which case we run current logic of device selection, i.e.
@@ -4576,7 +4579,7 @@ def recv_object_list(
     Similar to :func:`recv`, but can receive Python objects.
 
     Args:
-        object_list (List[Any]): List of objects to receive into.
+        object_list (List[Any]): Non-empty list of objects to receive into.
             Must provide a list of sizes equal to the size of the list being sent.
         src (int, optional): Source rank from which to recv ``object_list``.
             Source rank is based on global process group (regardless of ``group`` argument)
@@ -4645,6 +4648,9 @@ def recv_object_list(
     if _rank_not_in_group(group):
         _warn_not_in_group("recv_object_list")
         return -1
+
+    if len(object_list) == 0:
+        raise ValueError("recv_object_list: ``object_list`` must not be empty.")
 
     # Current device selection.
     # To preserve backwards compatibility, ``device`` is default to ``None``
@@ -7014,6 +7020,10 @@ def new_group(
         device_id (torch.device, optional): a single, specific device
             to "bind" this process to,  The `new_group` call will try to initialize
             a communication backend immediately for the device if this field is given.
+            If ``None`` is passed in, the device bound to the default process group
+            is inherited, unless ``backend`` has no backend registered for that
+            device type, in which case the new group is left unbound and its
+            backend is initialized lazily.
         sort_ranks (bool, optional): If ``True`` (the default), sort the
             ``ranks`` list before creating the group. If ``False``, preserve
             the caller-provided rank order so that position in the ``ranks``
@@ -7067,7 +7077,8 @@ def _new_group_with_tag(
     global _world
 
     default_pg = _get_default_group()
-    if device_id is None:
+    inherit_device_id = device_id is None
+    if inherit_device_id:
         device_id = default_pg.bound_device_id
     elif default_pg.bound_device_id is not None:
         if device_id != default_pg.bound_device_id:
@@ -7104,6 +7115,10 @@ def _new_group_with_tag(
             )
         if ranks is not None and get_rank() not in ranks:
             return GroupMember.NON_GROUP_MEMBER
+
+    if inherit_device_id and device_id is not None:
+        if device_id.type not in BackendConfig(backend).get_device_backend_map():
+            device_id = None
 
     # checks the input ranks
     if ranks is not None:
