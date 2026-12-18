@@ -3,9 +3,10 @@ name: greenlight-policy-replay
 
 # Asks pytorch/test-infra to replay past GreenLight reviews under this PR's
 # .github/greenlight/SKILL.md and under its merge base's, and to comment the
-# comparison here. Runs from main once greenlight-config-check passed on a pull
-# request; test-infra re-checks the PR, its author's write access and the policy
-# at the PR head before it replays anything.
+# comparison here. Runs from main each time greenlight-config-check passes on a
+# pull request, so every new head of the PR (and every re-run) asks again.
+# test-infra skips a PR that does not change SKILL.md, and re-checks the PR, its
+# author's write access and the policy at the PR head before it replays.
 
 on:
   workflow_run:
@@ -31,6 +32,7 @@ jobs:
     with:
       head_sha: ${{ github.event.workflow_run.head_sha }}
       head_owner: ${{ github.event.workflow_run.head_repository.owner.login }}
+      # The dispatch workflow finds the PR against main by its head:
+      # workflow_run lists no PR for a fork's head, and may list several,
+      # in no fixed order, for a branch that backs more than one.
       head_branch: ${{ github.event.workflow_run.head_branch }}
-      # Empty for a pull request from a fork; the dispatch workflow finds it.
-      pr_number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number) }}

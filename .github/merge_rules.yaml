@@ -169,6 +169,7 @@
   - .github/workflows/check_mergeability_ghstack.yml
   - .github/workflows/cherry-pick.yml
   - .github/workflows/delete_old_branches.yml
+  - .github/workflows/greenlight-policy-replay.yml
   - .github/workflows/revert.yml
   - .github/workflows/stale.yml
   - .github/workflows/trunk-tagging.yml
