@@ -244,7 +244,6 @@ calls for the rest of the process.
     breakable_graph
     no_graph
     force_no_graph
-    is_in_breakable_graph
 ```
 
 ### CUDA graph lifecycle hooks

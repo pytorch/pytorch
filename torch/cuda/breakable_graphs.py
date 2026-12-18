@@ -35,7 +35,6 @@ __all__ = [
     "breakable_graph",
     "no_graph",
     "force_no_graph",
-    "is_in_breakable_graph",
 ]
 
 # cudaErrorStreamCaptureUnjoined; same value on HIP.
@@ -59,11 +58,9 @@ def _capturing_into_breakable_graph() -> bool:
     # Identifies the capture, so this also works on forked side streams.
     if not _active_captures:
         return False
-    if not (torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()):
-        return False
     try:
         graph = torch._C._CUDAGraph.get_currently_capturing_graph()
-    except RuntimeError:  # Capture not started by a CUDAGraph.
+    except RuntimeError:  # Not capturing, or not into a CUDAGraph.
         return False
     with _active_captures_lock:
         return any(c._current_graph is graph for c in _active_captures)
@@ -73,16 +70,8 @@ def _name(fn: Callable[..., Any]) -> str:
     return getattr(fn, "__qualname__", None) or repr(fn)
 
 
-def is_in_breakable_graph() -> bool:
-    r"""is_in_breakable_graph() -> bool
-
-    Whether a :class:`~torch.cuda.breakable_graph` capture is active in the
-    current context. Breaks may still raise here, e.g. from another thread or
-    after the capture failed.
-
-    .. warning::
-        This API is in prototype and may change in future releases.
-    """
+def _is_in_breakable_graph() -> bool:
+    # Breaks may still raise, e.g. from another thread or after a failure.
     return _active_ctx() is not None
 
 
@@ -111,28 +100,25 @@ def _debug_ctx() -> breakable_graph | None:
 def _on_event_record(event_id: int, stream_id: int) -> None:
     ctx = _debug_ctx()
     if ctx is not None:
-        ctx._event_to_stream_id[event_id] = stream_id
+        # The streams whose work the event is ordered after.
+        joined = ctx._joined_into.get(stream_id, set())
+        ctx._event_stream_ids[event_id] = {stream_id} | joined
 
 
 def _on_event_wait(event_id: int, stream_id: int) -> None:
     ctx = _debug_ctx()
     if ctx is None:
         return
-
-    recording_stream_id = ctx._event_to_stream_id.get(event_id)
-    if recording_stream_id is None:
+    stream_ids = ctx._event_stream_ids.get(event_id)
+    if stream_ids is None:
         return
-
-    recording_is_capturing = ctx._is_capturing_stream_id(recording_stream_id)
-    waiting_is_capturing = ctx._is_capturing_stream_id(stream_id)
-
-    if recording_is_capturing == waiting_is_capturing:
+    # Waits on external events count as joins, though they are not.
+    if ctx._is_capturing_stream_id(stream_id):
+        ctx._forked_stream_ids -= stream_ids
         return
-
-    if recording_is_capturing:
+    ctx._joined_into.setdefault(stream_id, set()).update(stream_ids)
+    if ctx._capture_stream_id in stream_ids or stream_ids & ctx._forked_stream_ids:
         ctx._forked_stream_ids.add(stream_id)
-    else:
-        ctx._forked_stream_ids.discard(recording_stream_id)
 
 
 _gpu_trace_initialized: bool = False
@@ -631,7 +617,8 @@ class breakable_graph:
         self._token: contextvars.Token[breakable_graph | None] | None = None
         self._debug_log: logging.Logger | None = None
         self._forked_stream_ids: set[int] = set()
-        self._event_to_stream_id: dict[int, int] = {}
+        self._event_stream_ids: dict[int, set[int]] = {}
+        self._joined_into: dict[int, set[int]] = {}
         self._liveness_outputs: set[int] = set()
         self._had_break = False
 
@@ -675,8 +662,8 @@ class breakable_graph:
             self._exit_graph_ctx(graph_ctx, g, None, None, None)
             if g._tracker is not None:
                 self._liveness_outputs.update(g._tracker._internal_outputs)
-            if self._capture_pool is None:
-                self._capture_pool = g.pool()
+            # The pool actually used: cudaMallocAsync ignores user-created pools.
+            self._capture_pool = g.pool()
         except torch.AcceleratorError as e:
             if getattr(e, "error_code", None) != _STREAM_CAPTURE_UNJOINED_ERROR:
                 raise
@@ -692,7 +679,8 @@ class breakable_graph:
             e.add_note(msg)
             raise
         finally:
-            self._event_to_stream_id.clear()
+            self._event_stream_ids.clear()
+            self._joined_into.clear()
         # Only successfully captured segments join the sequence.
         self._cuda_graph._segments.append(g)
 
@@ -793,7 +781,8 @@ class breakable_graph:
         self._capture_pool = None
         self._capture_stream = None
         self._failure = None
-        self._event_to_stream_id.clear()
+        self._event_stream_ids.clear()
+        self._joined_into.clear()
         self._forked_stream_ids.clear()
         self._liveness_outputs = set()
         self._had_break = False

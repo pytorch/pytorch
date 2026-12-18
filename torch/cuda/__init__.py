@@ -35,7 +35,6 @@ from .breakable_graphs import (
     breakable_graph,
     BreakableCUDAGraph,
     force_no_graph,
-    is_in_breakable_graph,
     no_graph,
 )
 from .graphs import (
@@ -2270,7 +2269,6 @@ __all__ = [
     "is_available",
     "is_bf16_supported",
     "is_current_stream_capturing",
-    "is_in_breakable_graph",
     "is_initialized",
     "is_tf32_supported",
     "jiterator",
