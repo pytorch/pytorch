@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import functools
 import re
@@ -1076,6 +1077,16 @@ class TestBenchmarkChoiceFailures(TestCase):
                 failure = self._pool_failure(job)
                 self.assertIs(type(failure.__cause__), RuntimeError)
                 timings, bad, good = self._benchmark(failure)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    @requires_triton()
+    def test_triton_compilation_error_drops_choice(self):
+        from triton.compiler.errors import CompilationError
+
+        error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
+        for exc in (error, self._pool_failure(functools.partial(_raise, error))):
+            with self.subTest(type(exc).__name__):
+                timings, bad, good = self._benchmark(exc)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):
