@@ -320,6 +320,7 @@ exclude_patterns = [
     'torch/headeronly/cpu/vec/vec256/vec256_half.h',
     'torch/headeronly/cpu/vec/vec256/vec256_int.h',
     'torch/headeronly/cpu/vec/vec256/vec256_mask.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_types.h',
     'torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h',
     'torch/headeronly/cpu/vec/vec256/vsx/vec256_common_vsx.h',
     'torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_double_vsx.h',

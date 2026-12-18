@@ -161,11 +161,3 @@ inline Vectorized<scalar_t> convert_from_float(
     const Vectorized<float>&);
 
 } // namespace at::vec
-
-HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
-inline namespace CPU_CAPABILITY {
-
-using at::vec::convert;
-
-} // namespace CPU_CAPABILITY
-HIDDEN_NAMESPACE_END(torch, headeronly, vec)

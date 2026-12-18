@@ -59,6 +59,7 @@ using vechold_type = typename VecHoldType<VT>::hold_type;
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {
 
+// Import overloads after the selected backend has declared them.
 using at::vec::cast;
 using at::vec::clamp_min;
 using at::vec::convert;

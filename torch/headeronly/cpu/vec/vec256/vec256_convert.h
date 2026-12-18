@@ -1,9 +1,9 @@
 #pragma once
 
-#include <torch/headeronly/cpu/vec/functional.h>
 #include <torch/headeronly/cpu/vec/intrinsics.h>
 #include <torch/headeronly/cpu/vec/vec_base.h>
 #include <torch/headeronly/cpu/vec/vec_convert.h>
+#include <torch/headeronly/cpu/vec/vec_reduced_precision.h>
 
 namespace at::vec {
 inline namespace CPU_CAPABILITY {
