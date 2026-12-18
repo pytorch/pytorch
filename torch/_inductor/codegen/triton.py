@@ -938,7 +938,7 @@ class BlockDescriptorOptions:
 class TensorDescriptorOptions(BlockDescriptorOptions):
     def format_offsets(self) -> str:
         offsets = [V.kernel.index_to_str(offset) for offset in self.offsets]
-        if V.kernel.get_index_dtype_as_torch_dtype() != torch.int32:
+        if V.kernel.get_index_dtype_and_disable_body_reuse() != torch.int32:
             offsets = [f"({offset}).to(tl.int32)" for offset in offsets]
         return f"[{', '.join(offsets)}]"
 
@@ -2731,7 +2731,7 @@ class TritonKernelOverrides(TritonOverrides):
         # We only respect non-int32/int64 dtypes and otherwise use the current
         # kernel indexing dtype. Value-producing uses that need to preserve an
         # explicit int dtype are rewritten to value_expr.
-        index_dtype = V.kernel.index_expr_dtype()
+        index_dtype = V.kernel._access_underlying_dtype_unsafe()
         if dtype in (torch.int32, torch.int64):
             cast_dtype = index_dtype
         else:
@@ -2790,24 +2790,14 @@ class TritonKernelOverrides(TritonOverrides):
 
     @classmethod
     def value_expr(cls, expr, dtype):
-        """
-        Like :meth:`index_expr`, but honors ``dtype`` by setting the kernel
-        index dtype before emitting, with floating-point compute promotion.
-        """
+        """Emit an expression at its requested dtype instead of the kernel dtype."""
         dtype = upcast_compute_type(dtype)
-        real_index_dtype = V.kernel._index_dtype
-        V.kernel._index_dtype = (
-            dtype if dtype in (torch.int32, torch.int64) else torch.int64
-        )
-        # The requested dtype is written as is, so it is the same in both versions of
-        # a shared body.
+        expr_index_dtype = dtype if dtype in (torch.int32, torch.int64) else torch.int64
         placeholder = V.kernel.write_index_dtype_as_placeholder
-        V.kernel.write_index_dtype_as_placeholder = False
-        try:
+        with V.kernel._use_index_dtype_for_value_expr(
+            expr_index_dtype
+        ) as real_index_dtype:
             var = cls.index_expr(expr, dtype)
-        finally:
-            V.kernel._index_dtype = real_index_dtype
-            V.kernel.write_index_dtype_as_placeholder = placeholder
         # In a shared body, real_index_dtype is the int32 version's, so this may write
         # a cast the int64 version would leave out, or leave one out that it would
         # write; either cast is to the dtype the value already has.
@@ -3378,7 +3368,7 @@ class TMACompatibilityChecker:
         and proving its descriptor-local coordinate range needs more information
         than the buffer layout currently exposes here.
         """
-        if self.kernel.get_index_dtype_as_torch_dtype() == torch.int32:
+        if self.kernel.get_index_dtype_and_disable_body_reuse() == torch.int32:
             return True
         # Forced template TMA accesses index per dim, bounded by the template's
         # sizes, which use_triton_tma_template already range-checks.
@@ -4606,7 +4596,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self.allow_block_ptr
             and use_block_ptr_enabled()
             # workaround https://github.com/triton-lang/triton/issues/2821
-            and self.get_index_dtype_as_torch_dtype() == torch.int32
+            and self.get_index_dtype_and_disable_body_reuse() == torch.int32
         )
         can_use_tma = (
             contiguous_x
@@ -5541,7 +5531,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.body,
             f"tl.arange(0, {runs}){self.indexing_size_str(ndim - 1)}"
             f"{self.index_dtype_suffix()}",
-            dtype=self.get_index_dtype_as_torch_dtype(),
+            dtype=self.get_index_dtype_and_disable_body_reuse(),
             shape=("1",) * (ndim - 1) + (str(runs),),
         )
         index = index.xreplace({run_id: sympy_index_symbol(str(run_index))})
@@ -6642,7 +6632,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 index,
                 cast(torch.dtype, index.dtype)
                 if isinstance(index, CSEVariable)
-                else V.kernel.get_index_dtype_as_torch_dtype(),
+                else V.kernel.get_index_dtype_and_disable_body_reuse(),
             )
             if result_kind == "value_and_index":
                 result_value, result_index = result_var
@@ -6701,7 +6691,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.get_index_dtype_as_torch_dtype()
+            self.get_index_dtype_and_disable_body_reuse()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -7185,7 +7175,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.get_index_dtype_as_torch_dtype()
+                index_dtype = self.get_index_dtype_and_disable_body_reuse()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -8968,7 +8958,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         triton_meta_signature = signature_to_meta(
             signature,
-            size_dtype=self.dtype_to_str(self._index_dtype),
+            # Each variant gets its own signature even when it shares the body.
+            size_dtype=self.dtype_to_str(self._access_underlying_dtype_unsafe()),
             argdefs=argdefs,
         )
         triton_meta: TritonMeta = cast(
@@ -9335,7 +9326,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def index_dtype_suffix(self) -> str:
         """Return the suffix that casts an int32 tl.arange to the index dtype."""
-        return self.index_dtype_cast()
+        return self.index_dtype_cast_or_placeholder()
 
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
         if entry.tensor_dim is None:
@@ -9395,7 +9386,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             key = f"tl.program_id({reversed_pid_map[entry.grid_dim]})"
 
         pid = entry.pid_cache.get(key, key)
-        return f"{pid}{self.index_dtype_cast()}"
+        return f"{pid}{self.index_dtype_cast_or_placeholder()}"
 
     def needs_yz_grid_overflow(self, entry: IterationRangesRoot) -> bool:
         # Combo kernels use flattened dispatch where y_pid_offset is computed
