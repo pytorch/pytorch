@@ -161,16 +161,26 @@ class TensorInfo:
         reads: list of read accesses to the tensor that were performed since
             the last write.
         write: the last write access to the tensor.
+        recorded_streams: streams registered via ``record_stream()`` (plus the
+            allocation stream) whose accesses are synchronized before the
+            allocator may reuse the block after deallocation.
+        allocated: whether this pointer currently refers to a live allocation.
+            Entries with ``allocated=False`` retain pending accesses from
+            unrecorded streams after deallocation so use-after-free on block
+            reuse is detected.
     """
 
     allocation_stack_trace: traceback.StackSummary | None
     reads: list[Access] = field(default_factory=list)
     write: Access | None = None
+    recorded_streams: set[StreamId] = field(default_factory=set)
+    allocated: bool = True
 
 
 class _TensorsAccessed:
     def __init__(self) -> None:
         self.accesses: dict[DataPtr, TensorInfo] = {}
+        self.deallocated_ptrs: set[DataPtr] = set()
 
     def ensure_tensor_exists(self, data_ptr: DataPtr) -> None:
         if data_ptr not in self.accesses:
@@ -183,7 +193,7 @@ class _TensorsAccessed:
             self.create_tensor(data_ptr, None)
 
     def ensure_tensor_does_not_exist(self, data_ptr: DataPtr) -> None:
-        if data_ptr in self.accesses:
+        if data_ptr in self.accesses and self.accesses[data_ptr].allocated:
             logger.info(
                 "Found duplicate tensor allocation in the trace for tensor with "
                 "pointer: %s. Assuming the trace for tensor deallocation "
@@ -194,12 +204,75 @@ class _TensorsAccessed:
             self.delete_tensor(data_ptr)
 
     def create_tensor(
-        self, data_ptr: DataPtr, stack_trace: traceback.StackSummary | None
+        self,
+        data_ptr: DataPtr,
+        stack_trace: traceback.StackSummary | None,
+        alloc_stream: StreamId | None = None,
     ) -> None:
-        self.accesses[data_ptr] = TensorInfo(stack_trace)
+        recorded_streams = {alloc_stream} if alloc_stream is not None else set()
+        existing = self.accesses.get(data_ptr)
+        if existing is not None and not existing.allocated:
+            # Block was freed while unrecorded streams still had pending
+            # accesses; preserve those accesses so reusing the block without
+            # synchronization is caught as a data race.
+            existing.allocation_stack_trace = stack_trace
+            existing.recorded_streams = recorded_streams
+            existing.allocated = True
+            self.deallocated_ptrs.discard(data_ptr)
+        else:
+            self.accesses[data_ptr] = TensorInfo(
+                stack_trace, recorded_streams=recorded_streams
+            )
 
     def delete_tensor(self, data_ptr: DataPtr) -> None:
         del self.accesses[data_ptr]
+        self.deallocated_ptrs.discard(data_ptr)
+
+    def record_stream(self, data_ptr: DataPtr, stream: StreamId) -> None:
+        self.accesses[data_ptr].recorded_streams.add(stream)
+
+    def get_recorded_streams(self, data_ptr: DataPtr) -> set[StreamId]:
+        return self.accesses[data_ptr].recorded_streams
+
+    def mark_deallocated(
+        self,
+        data_ptr: DataPtr,
+        remaining_reads: list[Access],
+        remaining_write: Access | None,
+    ) -> None:
+        if remaining_write is None and not remaining_reads:
+            self.delete_tensor(data_ptr)
+        else:
+            info = self.accesses[data_ptr]
+            info.reads = remaining_reads
+            info.write = remaining_write
+            info.recorded_streams.clear()
+            info.allocated = False
+            self.deallocated_ptrs.add(data_ptr)
+
+    def prune_deallocated(
+        self, host_sync_state: dict[StreamId, SeqNum] | None = None
+    ) -> None:
+        if not self.deallocated_ptrs:
+            return
+        if host_sync_state is None:
+            for data_ptr in self.deallocated_ptrs:
+                del self.accesses[data_ptr]
+            self.deallocated_ptrs.clear()
+            return
+        for data_ptr in list(self.deallocated_ptrs):
+            info = self.accesses[data_ptr]
+            info.reads = [
+                access
+                for access in info.reads
+                if access.seq_num > host_sync_state.get(access.stream, -1)
+            ]
+            if info.write is not None and info.write.seq_num <= host_sync_state.get(
+                info.write.stream, -1
+            ):
+                info.write = None
+            if info.write is None and not info.reads:
+                self.delete_tensor(data_ptr)
 
     def were_there_reads_since_last_write(self, data_ptr: DataPtr) -> bool:
         return bool(self.accesses[data_ptr].reads)
@@ -435,7 +508,9 @@ class EventHandler:
     def _handle_event_wait(self, event: EventId, stream: StreamId) -> None:
         self.syncs.stream_wait_for_event(stream, event)
 
-    def _handle_memory_allocation(self, data_ptr: DataPtr) -> None:
+    def _handle_memory_allocation(
+        self, data_ptr: DataPtr, stream: StreamId | None = None
+    ) -> None:
         self.tensors_accessed.ensure_tensor_does_not_exist(data_ptr)
         stack_trace = traceback.StackSummary.extract(
             traceback.walk_stack(inspect.currentframe()), lookup_lines=False
@@ -446,23 +521,56 @@ class EventHandler:
         self.tensors_accessed.create_tensor(
             data_ptr,
             stack_trace,
+            alloc_stream=stream,
         )
+
+    def _is_access_ordered_before_free(
+        self, access: Access, recorded_streams: set[StreamId]
+    ) -> bool:
+        if access.seq_num <= self.syncs.host_sync_state.get(access.stream, -1):
+            return True
+        return any(
+            self.syncs.is_ordered_after(recorded_stream, access.seq_num, access.stream)
+            for recorded_stream in recorded_streams
+        )
+
+    def _handle_record_stream(self, data_ptr: DataPtr, stream: StreamId) -> None:
+        self.tensors_accessed.ensure_tensor_exists(data_ptr)
+        self.tensors_accessed.record_stream(data_ptr, stream)
 
     def _handle_memory_deallocation(self, data_ptr: DataPtr) -> None:
         self.tensors_accessed.ensure_tensor_exists(data_ptr)
-        self.tensors_accessed.delete_tensor(data_ptr)
+        recorded_streams = self.tensors_accessed.get_recorded_streams(data_ptr)
+        remaining_reads = [
+            access
+            for access in self.tensors_accessed.get_reads(data_ptr)
+            if not self._is_access_ordered_before_free(access, recorded_streams)
+        ]
+        prev_write = self.tensors_accessed.get_write(data_ptr)
+        remaining_write = (
+            None
+            if prev_write is None
+            or self._is_access_ordered_before_free(prev_write, recorded_streams)
+            else prev_write
+        )
+        self.tensors_accessed.mark_deallocated(
+            data_ptr, remaining_reads, remaining_write
+        )
 
     def _handle_stream_creation(self, stream: StreamId) -> None:
         self.syncs.create_stream(stream)
 
     def _handle_device_synchronization(self) -> None:
         self.syncs.sync_all_streams()
+        self.tensors_accessed.prune_deallocated()
 
     def _handle_stream_synchronization(self, stream: StreamId) -> None:
         self.syncs.all_streams_wait_for_stream(stream)
+        self.tensors_accessed.prune_deallocated(self.syncs.host_sync_state)
 
     def _handle_event_synchronization(self, event: EventId) -> None:
         self.syncs.all_streams_wait_for_event(event)
+        self.tensors_accessed.prune_deallocated(self.syncs.host_sync_state)
 
 
 def zip_by_key(a: dict[TK, TVa], b: dict[TK, TVb]) -> Iterator[tuple[TK, TVa, TVb]]:
@@ -573,7 +681,9 @@ class CUDASanitizerDispatchMode(TorchDispatchMode):
             self.event_handler._handle_event_wait
         )
         gpu_trace.register_callback_for_memory_allocation(
-            self.event_handler._handle_memory_allocation
+            lambda data_ptr: self.event_handler._handle_memory_allocation(
+                data_ptr, torch.cuda.current_stream().cuda_stream
+            )
         )
         gpu_trace.register_callback_for_memory_deallocation(
             self.event_handler._handle_memory_deallocation
@@ -595,9 +705,22 @@ class CUDASanitizerDispatchMode(TorchDispatchMode):
         if kwargs is None:
             kwargs = {}
 
-        # record_stream is not a kernel dispatch, skip it
+        # record_stream is not a kernel dispatch, but track the recorded stream
+        # so pending accesses on it are known to be synchronized before reuse.
         if func is aten.record_stream.default:
-            return func(*args, **kwargs)
+            result = func(*args, **kwargs)
+            if len(args) >= 2:
+                tensor, stream = args[0], args[1]
+                if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                    storage_ptr = tensor.untyped_storage().data_ptr()
+                    stream_handle = getattr(
+                        stream, "native_handle", getattr(stream, "cuda_stream", None)
+                    )
+                    if storage_ptr and stream_handle is not None:
+                        self.event_handler._handle_record_stream(
+                            storage_ptr, stream_handle
+                        )
+            return result
 
         is_factory = bool(FACTORY_FUNCTION_REGEX.match(func._schema.name))
 
