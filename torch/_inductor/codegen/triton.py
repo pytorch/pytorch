@@ -28,6 +28,7 @@ import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
 from torch._prims_common import is_integer_dtype, type_to_dtype
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
@@ -1316,6 +1317,10 @@ def needs_upcast_to_float32(arg: Any) -> bool:
     )
 
 
+# Values stay below 2**31, so casts between these keep them.
+_BENCHMARK_INDEX_DTYPES = (torch.int32, torch.int64)
+
+
 class TritonCSEVariable(CSEVariable):
     def __init__(
         self,
@@ -1330,6 +1335,9 @@ class TritonCSEVariable(CSEVariable):
         # Whether this value is zero when the compile-time autotune block runs the
         # kernel (see TritonKernel.load).
         self.zero_in_autotune_block = False
+        # The buffer whose elements this value is; see Note [Random indices in
+        # the kernel benchmark harness].
+        self.index_source: str | None = None
         if dtype is None:
             raise AssertionError("TritonCSEVariable must have dtype")
         if shape is None:
@@ -1339,9 +1347,13 @@ class TritonCSEVariable(CSEVariable):
         if name == "indirect_indexing":
             # Wrapping a negative index leaves a zero index as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            # and a non-negative one too.
+            self.index_source = args[0].index_source
         elif name == "to_dtype" and isinstance(args[0], TritonCSEVariable):
             # A cast leaves zero as it is.
             self.zero_in_autotune_block = args[0].zero_in_autotune_block
+            if self.dtype in _BENCHMARK_INDEX_DTYPES:
+                self.index_source = args[0].index_source
         for arg in args:
             if isinstance(arg, TritonCSEVariable):
                 self.mask_vars.update(arg.mask_vars)
@@ -2570,6 +2582,11 @@ class TritonKernelOverrides(TritonOverrides):
         # because the libdevice registrations are populated during lowerings
         self._setup_libdevice_routing()
 
+    def indirect_indexing(self, var, size, check=True, wrap_neg=True):
+        if isinstance(V.kernel, TritonKernel):
+            V.kernel.record_benchmark_index(var, size)
+        return super().indirect_indexing(var, size, check, wrap_neg)
+
     @classmethod
     @functools.cache
     def _setup_libdevice_routing(cls):
@@ -3754,6 +3771,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Whether a device assert can fail on the generated inputs of the
         # compile-time autotune block, so that the block must not launch it.
         self.asserts_need_real_inputs = False
+        # See Note [Random indices in the kernel benchmark harness].
+        self._benchmark_index_sizes: dict[str, list[sympy.Expr]] = {}
+        self._benchmark_zero_buffers: OrderedSet[str] | None = OrderedSet()
         self.triton_meta: TritonMeta | None = None
 
         if self.inside_reduction:
@@ -5956,6 +5976,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self._is_zero_in_autotune_block(name)
         ):
             result_var.zero_in_autotune_block = True
+        # A buffer this kernel wrote holds what it wrote, not the generated input.
+        if dtype in _BENCHMARK_INDEX_DTYPES and name not in self.store_buffer_names:
+            result_var.index_source = name
         return result_var
 
     @staticmethod
@@ -5971,6 +5994,51 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and name not in graph.mutated_buffers
             and not graph.get_dtype(name).is_floating_point
         )
+
+    # Note [Random indices in the kernel benchmark harness]
+    # get_args() fills an index buffer below the smallest size its elements
+    # index, so every bounds check on them still passes. Any read of a buffer
+    # that bypasses load() must call keep_benchmark_zeros.
+
+    def keep_benchmark_zeros(self, name: str | None = None) -> None:
+        """Keep zeros in the kernel benchmark harness for integer buffer `name`,
+        or for every buffer if None."""
+        if name is None:
+            self._benchmark_zero_buffers = None
+        elif self._benchmark_zero_buffers is not None:
+            self._benchmark_zero_buffers.add(name)
+
+    def record_benchmark_index(self, var: object, size: sympy.Expr | int) -> None:
+        source = var.index_source if isinstance(var, TritonCSEVariable) else None
+        size = sympy.sympify(size)
+        if source is None:
+            # e.g. offsets[i] + j can leave the range for elements inside it.
+            self.keep_benchmark_zeros()
+        elif free_unbacked_symbols(size):
+            # Unbacked hints need not agree with the buffer's allocated size.
+            self.keep_benchmark_zeros(source)
+        else:
+            self._benchmark_index_sizes.setdefault(source, []).append(size)
+
+    def benchmark_index_highs(self) -> dict[str, int]:
+        """Integer buffers that get_args() fills with random values in
+        [0, high), mapped to high."""
+        zero_buffers = self._benchmark_zero_buffers
+        # An override replaces whole size expressions, so a high computed here
+        # can exceed the size the kernel computes from its size arguments.
+        if zero_buffers is None or self.hint_override is not None:
+            return {}
+        highs = {}
+        for source, sizes in self._benchmark_index_sizes.items():
+            high = min(V.graph.sizevars.optimization_hint(size) for size in sizes)
+            high = min(high, torch.iinfo(torch.int32).max)
+            if (
+                high > 1
+                and source not in zero_buffers
+                and V.graph.get_dtype(source) in _BENCHMARK_INDEX_DTYPES
+            ):
+                highs[source] = high
+        return highs
 
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
@@ -6082,6 +6150,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.inductor_meta_common()
         ):
             self.asserts_need_real_inputs = True
+        # Its condition may hold on zeros only.
+        self.keep_benchmark_zeros()
         self.compute.writeline(f"tl.device_assert({cond}, {repr(msg)})")
 
     def guard_cooperative_store(self, name, buffer):
@@ -6127,8 +6197,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         # The search reads both lookup tensors at offsets known only at runtime.
         self._record_negative_offset(boundaries[0], None)
+        self.keep_benchmark_zeros(boundaries[0])
         if sorter:
             self._record_negative_offset(sorter[0], None)
+            self.keep_benchmark_zeros(sorter[0])
 
         boundaries_ptr = self.args.input(boundaries[0])
         boundary_size = self.index_to_str(boundaries[1])
@@ -8122,6 +8194,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         result = IndentedBuffer()
         _argdefs, call_args, signature, _ = self.args.python_argdefs()
 
+        index_highs = self.benchmark_index_highs()
+
+        def int_high(name: str) -> str:
+            return f", int_high={index_highs[name]}" if name in index_highs else ""
+
         result.writelines(["", "", "def get_args():"])
         with result.indent():
             name_cnt = itertools.count()
@@ -8139,7 +8216,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         hint_override=self.hint_override,
                     )
                     result.writeline(
-                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()})"
+                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()}{int_high(arg_name)})"
                     )
                 elif arg_name in V.graph.constants:
                     # note that random seed is put in V.graph.constants
@@ -8153,7 +8230,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         hint_override=self.hint_override,
                     )
                     result.writeline(
-                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(const_tensor.device)}', dtype={const_tensor.dtype})"  # type: ignore[arg-type]
+                        f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(const_tensor.device)}', dtype={const_tensor.dtype}{int_high(arg_name)})"  # type: ignore[arg-type]
                     )
                 elif isinstance(arg_sig, SizeArg):
                     symval_hint = V.graph.sizevars.optimization_hint_with_override(
