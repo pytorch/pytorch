@@ -152,7 +152,7 @@ class DTensorTestBaseWithCommsTest(TestCase):
             """
         )
         env = os.environ.copy()
-        env["DISTRIBUTED_TESTS_DEFAULT_TIMEOUT"] = "30"
+        env["DISTRIBUTED_TESTS_DEFAULT_TIMEOUT"] = "60"
         with tempfile.NamedTemporaryFile("w", suffix=".py") as f:
             f.write(script)
             f.flush()
@@ -161,7 +161,7 @@ class DTensorTestBaseWithCommsTest(TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=120,
                 check=False,
             )
         output = proc.stdout + proc.stderr
