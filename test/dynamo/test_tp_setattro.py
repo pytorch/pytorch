@@ -775,6 +775,26 @@ class TpSetattroTests(TestCase):
         self.assertFalse(hasattr(filled, "a"))
         self.assertEqual(cnt.frame_count, 2)
 
+    def test_delete_attribute_twice(self):
+        def fn(x, obj):
+            out = []
+            plain, slotted = _Plain(x), _SlottedUnset()
+            plain.a = slotted.a = x
+            for o in (plain, slotted, obj):
+                for _ in range(2):
+                    try:
+                        del o.a
+                        out.append("deleted")
+                    except AttributeError as e:
+                        out.append(repr(e))
+            return out
+
+        eager_obj, compiled_obj = _Plain(1), _Plain(1)
+        eager_obj.a = compiled_obj.a = 1
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt(torch.ones(3), compiled_obj), fn(torch.ones(3), eager_obj))
+        self.assertFalse(hasattr(compiled_obj, "a"))
+
     @unittest.expectedFailure
     def test_module_delete_missing_attribute(self):
         # nn.Module.__delattr__ ends in super().__delattr__, which still takes
