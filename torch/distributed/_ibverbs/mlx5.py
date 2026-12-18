@@ -36,7 +36,6 @@ The fields of :class:`ExportedQueue`:
 on a CUDA device.
 """
 
-import ctypes
 import mmap
 import sys
 from collections.abc import Sequence
@@ -73,9 +72,6 @@ __all__ = [
 ]
 
 _PAGE = mmap.PAGESIZE
-_CQE_INVALID = 0xF
-# MLX5_INVALID_LKEY: ends the scatter list of a receive WQE.
-_INVALID_LKEY = 0x100
 _INTERNAL = object()
 
 
@@ -151,13 +147,12 @@ class GpuQueues:
             same order as ``qps`` passed to :func:`map_queues`.
     """
 
-    def __init__(self, device: int, *, _token: object = None) -> None:
+    def __init__(self, *, _token: object = None) -> None:
         if _token is not _INTERNAL:
             raise TypeError(
                 "GpuQueues cannot be constructed directly; use map_queues()"
             )
         self.queues: list[GpuQueue] = []
-        self._device: int = device
         self._exports: list[ExportedQueue] = []
         # (host base, host end, device base) of each registration.
         self._mapped: list[tuple[int, int, int]] = []
@@ -194,39 +189,39 @@ class GpuQueues:
         """Unregister CUDA mappings and close the exported queues.
 
         Does not synchronize running GPU kernels; synchronize any CUDA streams
-        using these queues before calling ``close()``.
+        using these queues before calling ``close()``. Always closes all
+        exported queues, releases the retained CUDA primary context, and marks
+        this handle closed even if a CUDA unregistration call fails (re-raising
+        the first error afterward).
         """
         if self._closed:
             return
         from torch.cuda._utils import _check_cuda_bindings
 
         first_err: BaseException | None = None
-        remaining: list[tuple[int, int, int]] = []
         driver = None
         if self._mapped:
             driver = _ibverbs._cuda_driver("map_queues")
-            _check_cuda_bindings(driver.cuCtxPushCurrent(self._cu_ctx))
             try:
-                for entry in reversed(self._mapped):
-                    base, _, _ = entry
-                    try:
-                        _check_cuda_bindings(driver.cuMemHostUnregister(base))
-                    except BaseException as exc:
-                        remaining.append(entry)
-                        if first_err is None:
+                _check_cuda_bindings(driver.cuCtxPushCurrent(self._cu_ctx))
+            except BaseException as exc:
+                first_err = exc
+            else:
+                try:
+                    for base, _, _ in reversed(self._mapped):
+                        try:
+                            _check_cuda_bindings(driver.cuMemHostUnregister(base))
+                        except BaseException as exc:
+                            if first_err is None:
+                                first_err = exc
+                finally:
+                    pop_res = driver.cuCtxPopCurrent()
+                    if first_err is None:
+                        try:
+                            _check_cuda_bindings(pop_res)
+                        except BaseException as exc:
                             first_err = exc
-            finally:
-                pop_res = driver.cuCtxPopCurrent()
-                if first_err is None:
-                    try:
-                        _check_cuda_bindings(pop_res)
-                    except BaseException as exc:
-                        first_err = exc
-        self._mapped = list(reversed(remaining))
-        if self._mapped and first_err is not None:
-            # While this object is alive, keep exports and primary context so
-            # qp.close() cannot free still-registered pages and close() can retry.
-            raise first_err
+            self._mapped = []
         while self._exports:
             self._exports.pop().close()
         self.queues = []
@@ -274,23 +269,6 @@ def _pages(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
-def _reset_cq(cq: CqInfo) -> None:
-    op_own = (_CQE_INVALID << 4) | 1
-    buf = (ctypes.c_uint8 * (cq.cqe_cnt * cq.cqe_size)).from_address(cq.buf)
-    memoryview(buf).cast("B")[cq.cqe_size - 1 :: cq.cqe_size] = (
-        bytes([op_own]) * cq.cqe_cnt
-    )
-    ctypes.c_uint32.from_address(cq.dbrec).value = 0
-
-
-def _post_receives(q: ExportedQueue) -> None:
-    wqe = bytes(4) + _INVALID_LKEY.to_bytes(4, "big")
-    receives = wqe.ljust(q.rq_stride, b"\0") * q.rq_wqe_cnt
-    ctypes.memmove(q.rq_buf, receives, len(receives))
-    count = (q.rq_wqe_cnt & 0xFFFF).to_bytes(4, "big")
-    ctypes.memmove(q.rq_dbrec, count, 4)
-
-
 def map_queues(
     qps: Sequence["QueuePair"], device: "torch.device | int | None" = None
 ) -> GpuQueues:
@@ -311,6 +289,7 @@ def map_queues(
     the call fails, it closes the exports that it made, and the host still
     cannot use those queue pairs.
     """
+    qps = list(qps)
     seen_qps: set[int] = set()
     for qp in qps:
         if id(qp) in seen_qps:
@@ -324,7 +303,7 @@ def map_queues(
             f"map_queues: invalid CUDA device index {device_idx} "
             f"(available devices: {device_count})"
         )
-    gpu = GpuQueues(device_idx, _token=_INTERNAL)
+    gpu = GpuQueues(_token=_INTERNAL)
     if not qps:
         return gpu
     driver = _ibverbs._cuda_driver("map_queues")
@@ -343,15 +322,6 @@ def map_queues(
             gpu._exports.append(export_queue(qp))
         ranges = []
         for q in gpu._exports:
-            if q.rq_wqe_cnt:
-                if q.rq_wqe_cnt >= 0x10000:
-                    raise ValueError(
-                        f"map_queues: rq_wqe_cnt ({q.rq_wqe_cnt}) must be less than 65536"
-                    )
-                if q.rq_stride < 16:
-                    raise ValueError(
-                        f"map_queues: rq_stride ({q.rq_stride}) must be at least 16"
-                    )
             ranges += [
                 (q.sq_buf, q.sq_wqe_cnt * q.sq_stride),
                 (q.rq_buf, q.rq_wqe_cnt * q.rq_stride),
@@ -374,8 +344,8 @@ def map_queues(
                     host | driver.CU_MEMHOSTREGISTER_IOMEMORY,
                 )
             # Rings and doorbell records live in libmlx5-allocated host memory;
-            # initialize them synchronously on the host before any GPU kernel runs.
-            reset_cqs: set[tuple[int, int]] = set()
+            # initialize them synchronously on the host with release barriers
+            # before any GPU kernel runs.
             for q in gpu._exports:
                 send_cq, recv_cq = (
                     GpuCq(
@@ -402,13 +372,7 @@ def map_queues(
                     send_cq,
                     recv_cq,
                 )
-                for cq in (q.send_cq, q.recv_cq):
-                    key = (cq.buf, cq.cqn)
-                    if key not in reset_cqs:
-                        _reset_cq(cq)
-                        reset_cqs.add(key)
-                if q.rq_wqe_cnt:
-                    _post_receives(q)
+                q.init_rings()
                 gpu.queues.append(queue)
         except BaseException:
             driver.cuCtxPopCurrent()
