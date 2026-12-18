@@ -730,21 +730,16 @@ std::optional<GemmOperand> resolve_gemm_operand(const Tensor& t) {
 
 enum class GemmSplit { None, Batch, M, N, K };
 
-// Check MPP's stride and offset limits, ignoring unused singleton strides.
+// MPP uses int32 offsets even for the last, possibly incomplete, block.
 GemmSplit gemm_split(const Tensor& A,
                      const Tensor& B,
                      const Tensor& out,
                      const Tensor& bias,
                      bool trans_a,
                      bool trans_b) {
-  // macOS 26 uses signed byte offsets. Allow for fp32 partials on output.
-  const auto fits = [](const Tensor& t, bool output = false) {
-    const int64_t bytes = output ? sizeof(float) : t.itemsize();
-    const auto limit = kMppGemmRowStrideLimit / bytes;
-    return (t.size(-2) == 1 || t.stride(-2) < limit) && (t.size(-1) == 1 || t.stride(-1) < limit) &&
-        canUse32BitIndexMath(t, INT32_MAX / bytes - kMppGemmMaxOvershoot);
-  };
-  const bool a_fits = fits(A), b_fits = fits(B), out_fits = fits(out, true) && fits(bias);
+  const bool a_fits = canUse32BitIndexMath(A, kMppGemmMaxOffset);
+  const bool b_fits = canUse32BitIndexMath(B, kMppGemmMaxOffset);
+  const bool out_fits = canUse32BitIndexMath(out, kMppGemmMaxOffset) && canUse32BitIndexMath(bias, kMppGemmMaxOffset);
   if (a_fits && b_fits && out_fits) {
     return GemmSplit::None;
   }
@@ -1560,16 +1555,6 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
-  // With a full row tile per core, long dots amortize a separate GEMV launch per matrix.
-  static const auto cores = at::mps::MPSDevice::getInstance()->getCoreCount();
-  if (always_use_metal() && batch2.size(2) == 1 && batch1.is_contiguous() && supportedFloatingType(batch1) &&
-      batch1.size(1) >= cores * kMppGemmUnit && batch1.size(2) >= gemm_tuning(batch1.scalar_type()).thin_long_side) {
-    for (const auto i : c10::irange(batch1.size(0))) {
-      auto out = result[i];
-      mm_out_mps_impl(batch1[i], batch2[i], out);
-    }
-    return result;
-  }
   if (always_use_metal() && try_mpp_gemm(batch1, batch2, result)) {
     return result;
   }

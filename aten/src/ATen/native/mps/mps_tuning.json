@@ -3,7 +3,7 @@
     "gemv": {
       "float32": {
         "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
-        "small_outlen": 3072, "t2d_kq": 8, "scalar_cols_k": 0,
+        "small_outlen": 3584, "t2d_kq": 8, "scalar_cols_k": 0,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 60,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
         "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 0, "nt_sk_min_k": 1536, "rows_sk_min_k": 1024
@@ -162,7 +162,7 @@
     "gemv": {
       "float32": {
         "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
-        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 16384,
+        "small_outlen": 256, "t2d_kq": 8, "scalar_cols_k": 16384,
         "t2d_wide_kq": 8, "t2d_wide_max_k": 16384, "scalar_cols_cores": 0,
         "nt_nsimd_lo": 4, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048,
         "nt_sk_rows_per_core": 16, "nt_sk_bytes_per_core": 524288, "nt_sk_min_k": 768, "rows_sk_min_k": 1024

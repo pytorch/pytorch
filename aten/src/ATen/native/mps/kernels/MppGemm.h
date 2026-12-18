@@ -47,13 +47,14 @@ enum class MppGemmPace : int32_t {
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSimdgroups = 16;
 // longest K step built (i.e. KC)
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxStep = 64;
-// Reserve room for the last, possibly incomplete, K step.
+// Look for kMppGemmMaxOffset to check what this is for.
+// (hint its for tensors which need long indexing)
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
     2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep;
 
 #ifndef __METAL__
-// On macOS 27 a row stride wraps at 256 MiB.
-C10_METAL_CONSTEXPR int64_t kMppGemmRowStrideLimit = int64_t{1} << 28;
+C10_METAL_CONSTEXPR int64_t kMppGemmMaxOffset =
+    INT32_MAX - kMppGemmMaxOvershoot;
 // addbmm sums all products into one [M x N] output. If both inputs repeat,
 // scale a single product by the batch count. Otherwise choose between:
 // 1) partials: every batch writes its [M x N] product to its own fp32 plane,
@@ -82,8 +83,6 @@ C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
 // TM, TN and KC are sized in these units.
 C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16;
 C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
-// Halve a block when padding would cost at least one eighth of its rows.
-C10_METAL_CONSTEXPR int32_t kMppGemmEdgeRows = 8 * kMppGemmUnit;
 C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2; // tiles along its side
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8; // threadgroups along K
 // K groups a tile doubles up to to hide memory latency.
@@ -91,10 +90,7 @@ C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
 C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4; // steps between paces
 C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32; // shortest K step built
-// Amortize the reduction over at least four 32-wide K steps. Limit
-// extra fp32 storage on deep reductions to about eight rows of length K.
 C10_METAL_CONSTEXPR int32_t kMppGemmMinChunk = 4 * kMppGemmMinStep;
-C10_METAL_CONSTEXPR int32_t kMppGemmPartialRows = 8;
 // Share inputs across four blocks in a row or a 2x2 tile.
 C10_METAL_CONSTEXPR int32_t kMppGemmReuseGroups = 4;
 // Most units of K a K group of a thin product steps by.

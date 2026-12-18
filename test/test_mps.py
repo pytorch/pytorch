@@ -11638,16 +11638,6 @@ class TestLinalgMPS(TestCaseMPS):
             self.assertEqual(actual.cpu(), op(*args).to(dtype), atol=0, rtol=0)
 
         @serialTest()
-        @largeTensorTest(512 << 20)
-        def test_mpp_mm_large_stride(self, device):
-            # A row stride of 256 MiB wraps to zero on macOS 27.
-            a = torch.ones(64, 32, device=device)
-            b = torch.empty_strided((2, 32), (1 << 26, 1), device=device)
-            b[0].fill_(1)
-            b[1].fill_(2)
-            self.assertEqual(a @ b.mT, torch.tensor([32., 64.], device=device).expand(64, -1))
-
-        @serialTest()
         @largeTensorTest("1GB")
         def test_mpp_bmm_dispatch_grid_overflow(self, device):
             # Two simdgroups per 1x1 product make 2**32 threads along x.

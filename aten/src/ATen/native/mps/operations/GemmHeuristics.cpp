@@ -488,30 +488,12 @@ GemmTile select_gemm_tile(const MppGemmShape& shape, const MppGemmTuning& tuning
   if (is_thin(shape)) {
     return select_thin_gemm(shape, tuning, cores, apple10);
   }
-  int target = shape.K > tuning.long_k ? tuning.long_tile_simdgroups : tuning.tile_simdgroups;
-  if (apple10 && shape.dtype == at::kFloat && shape.batch > 1 && shape.N <= kMppGemmReuseGroups * kMppGemmBlock &&
-      shape.K <= kMppGemmReuseGroups * kMppGemmMinStep) {
-    target = kMppGemmReuseGroups;
-  }
+  const int target = shape.K > tuning.long_k ? tuning.long_tile_simdgroups : tuning.tile_simdgroups;
   if (cores >= kMppGemmUltraCores) {
     return select_ultra_gemm(shape, tuning, cores, target);
   }
-  // Reuse A across columns when consecutive rows of B are far apart.
-  if (!shape.trans_b && shape.N >= tuning.thin_long_side) {
-    target = tuning.long_tile_simdgroups;
-  }
   GemmTile tile{.shape = shape, .simd_n = target};
   tile.fit_columns(target);
-  // Split long products until the panels of one uber tile fit in cache.
-  if (!shape.partials && !shape.combine_batches && shape.a_aligned && shape.b_aligned && shape.K > tuning.long_k &&
-      std::min(tile.tiles_m(), tile.tiles_n()) > kMppGemmUberTile) {
-    const int64_t bytes = kMppGemmUberTile * (tile.rows() + tile.cols()) * c10::elementSize(shape.dtype);
-    const auto cache_k = tuning.cache_bytes_per_core * cores / bytes;
-    while (tile.splits < kMppGemmMaxSplits && ceil_div(shape.K, tile.splits) > cache_k) {
-      tile.splits *= 2;
-      tile.raster_m = tile.cols() >= tile.rows();
-    }
-  }
   return tile;
 }
 
@@ -531,7 +513,7 @@ void shrink_tile_to_fill_grid(GemmTile& tile, int64_t cores) {
   }
 }
 
-void fit_edge_blocks(GemmTile& tile, const MppGemmTuning& tuning, int64_t cores, bool apple10) {
+void fit_edge_blocks(GemmTile& tile, const MppGemmTuning& tuning, int64_t cores) {
   const auto& shape = tile.shape;
   const auto full_grid = tuning.full_grid_per_core * cores;
   const auto M = shape.M, N = shape.N;
@@ -552,16 +534,14 @@ void fit_edge_blocks(GemmTile& tile, const MppGemmTuning& tuning, int64_t cores,
   // Smaller fp32 blocks expose more parallelism when B fits in cache or there are idle cores.
   const auto groups = tile.threadgroups();
   const int64_t b_bytes = N * shape.K * c10::elementSize(shape.dtype);
-  const bool cached = b_bytes <= tuning.cache_bytes_per_core * cores;
-  const bool padded_rows = !apple10 && M <= kMppGemmEdgeRows && ceil_div(M, unit) % 2 &&
-      (cached || (shape.dtype != at::kFloat && cores < kMppGemmUltraCores));
-  const bool few_groups = shape.dtype == at::kFloat && groups * tile.blocks() < tuning.latency_simdgroups_per_core * cores;
-  if (padded_rows || (few_groups && (groups < cores || cached))) {
+  if (shape.dtype == at::kFloat && groups * tile.blocks() < tuning.latency_simdgroups_per_core * cores &&
+      (groups < cores || b_bytes <= tuning.cache_bytes_per_core * cores)) {
     tile.tm = std::min(tile.tm, unit);
   }
 }
 
-int64_t select_k_groups(const GemmTile& tile, const MppGemmTuning& tuning, int64_t cores, int64_t steps) {
+int64_t select_k_groups(const GemmTile& tile, const MppGemmTuning& tuning, int64_t cores, int64_t kc) {
+  const auto steps = ceil_div(tile.shape.K, kc);
   const auto simdgroups = tile.threadgroups() * tile.blocks();
   auto groups = tile.k_groups;
   if (is_thin(tile.shape)) {
@@ -575,10 +555,10 @@ int64_t select_k_groups(const GemmTile& tile, const MppGemmTuning& tuning, int64
     groups = std::min<int64_t>(steps, kMppGemmMaxGroupsPerTile);
   }
 
-  // Use spare simdgroups to hide latency within this K chunk.
+  // Use spare simdgroups to hide latency only when K is not already split across threadgroups.
   const bool streamed = tile.tiles_m() == 1 || tile.tiles_n() == 1;
   const auto target = tuning.latency_simdgroups_per_core * cores;
-  if (simdgroups > (streamed ? tuning.full_grid_per_core * cores : target)) {
+  if (tile.splits > 1 || simdgroups > (streamed ? tuning.full_grid_per_core * cores : target)) {
     return groups;
   }
   while (simdgroups * groups < target && tile.blocks() * groups < kMppGemmMaxGroupsPerTile &&
@@ -672,11 +652,6 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmTuning& tuning
   const auto cores = device_cores > 0 ? device_cores : kGemvDefaultCores;
 
   auto tile = select_gemm_tile(shape, tuning, cores, apple10);
-  // Deep reductions can afford extra partials when the output is small.
-  if (!apple10 && !shape.partials && !shape.combine_batches && shape.K > tuning.long_k && !is_thin(shape)) {
-    const auto chunk = std::max<int64_t>(kMppGemmMinChunk, shape.M * shape.N * shape.batch / kMppGemmPartialRows);
-    tile.splits = std::max(tile.splits, ceil_div(shape.K, chunk));
-  }
   shrink_tile_to_fill_grid(tile, cores);
 
   // Round each split to whole matmul2d steps, then drop any empty final splits.
@@ -690,9 +665,9 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmTuning& tuning
   // Apple10 pads 8-wide fp16/bf16 blocks to 16. A full block uses the same
   // registers and skips masking lanes in the K reduction.
   if (!apple10 || shape.dtype == at::kFloat || !is_thin(shape)) {
-    fit_edge_blocks(tile, tuning, cores, apple10);
+    fit_edge_blocks(tile, tuning, cores);
   }
-  tile.k_groups = select_k_groups(tile, tuning, cores, k_chunk / kc);
+  tile.k_groups = select_k_groups(tile, tuning, cores, kc);
   return gemm_launch_plan(tile, kc, k_chunk, tuning, cores, apple10);
 }
 
