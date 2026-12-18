@@ -131,11 +131,10 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
                 1,
             )
 
-            torch._dynamo.reset()
             strict = torch.compile(fn, backend="eager", fullgraph=True)
             with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, reason) as cm:
                 strict(x)
-            self.assertIn("fullgraph=True", str(cm.exception))
+            self.assertIn("with block", str(cm.exception))
             self.assertIn("Python functions and methods", str(cm.exception))
 
         if enabled:
@@ -248,8 +247,15 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter)
         counters.clear()
-        result = compiled(x, True)
-        self.assertEqual(compiled(x, True), result)
+        with self.assertLogs("torch._dynamo.symbolic_convert", "WARNING") as logs:
+            result = compiled(x, True)
+            # Both fn and helper may be traced on the first invocation.
+            first = counters["unimplemented"].copy()
+            self.assertEqual(compiled(x, True), result)
+            self.assertEqual(counters["unimplemented"], first)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("GradModeVariable", logs.output[0])
+        self.assertIn("helper (", logs.output[0])
         self.assert_decorator_fallback()
         self.assertEqual(result, fn(x, True))
         self.assertFalse(result.requires_grad)
@@ -257,6 +263,14 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         before = counter.frame_count
         self.assertEqual(compiled(x, False), x.sin())
         self.assertGreater(counter.frame_count, before)
+
+        # A cached eager fallback must not satisfy a later strict request.
+        strict = torch.compile(fn, backend=counter, fullgraph=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "Unsupported context manager decorator target",
+        ):
+            strict(x, True)
 
     def test_decorator_created_in_caller(self):
         layer = torch.nn.Linear(4, 4)
@@ -330,7 +344,7 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         def fn(x):
             dec = torch.no_grad()
-            y = apply(dec, x)
+            y = apply(dec, x.sin())
             # Keep the decorator live in the caller across the break.
             return y, x * 2, dec
 
@@ -339,7 +353,9 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
             torch._dynamo.config.patch(nested_graph_breaks=nested),
         ):
             expected, _, _ = fn(x)
-            compiled = torch.compile(fn, backend="eager")
+            counters.clear()
+            counter = torch._dynamo.testing.CompileCounter()
+            compiled = torch.compile(fn, backend=counter)
             for _ in range(2):
                 y, later, dec = compiled(x)
                 self.assertTrue(torch.is_grad_enabled())
@@ -349,6 +365,14 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(
                     torch.autograd.grad(later.sum(), x)[0], 2 * torch.ones_like(x)
                 )
+
+            self.assertGreaterEqual(counter.frame_count, 2)
+            self.assertTrue(
+                any(
+                    "Unsupported context manager decorator target" in msg
+                    for msg in counters["graph_break"]
+                )
+            )
 
     def test_autocast_decorator_captures_defaults(self):
         layer = torch.nn.Linear(4, 4)
@@ -361,7 +385,11 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
             expected, _ = fn(x)
-            actual, dec = torch.compile(fn, backend="eager")(x)
+            counters.clear()
+            counter = torch._dynamo.testing.CompileCounter()
+            actual, dec = torch.compile(fn, backend=counter)(x)
+            self.assert_decorator_fallback()
+            self.assertEqual(counter.frame_count, 0)
             self.assertEqual(actual, expected)
             self.assertEqual(actual.dtype, torch.float16)
             with dec:
@@ -369,6 +397,57 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(torch.get_autocast_dtype("cpu"), torch.float16)
             self.assertTrue(torch.is_autocast_cache_enabled())
             self.assertEqual(torch.get_autocast_dtype("cpu"), torch.bfloat16)
+
+    def test_autocast_runtime_defaults(self):
+        def fn(x):
+            with torch.autocast("cpu"):
+                return x @ x
+
+        x = torch.randn(4, 4)
+        compiled = torch.compile(fn, backend="eager")
+        previous = torch.get_autocast_dtype("cpu")
+        try:
+            for dtype in (torch.bfloat16, torch.float16, torch.bfloat16):
+                torch.set_autocast_dtype("cpu", dtype)
+                self.assertEqual(compiled(x), fn(x))
+        finally:
+            torch.set_autocast_dtype("cpu", previous)
+
+    def test_grad_decorator_clone(self):
+        from torch._dynamo.variables import ctx_manager
+
+        with mock.patch.object(ctx_manager, "install_guard"):
+            for mode in (True, False):
+                for initialized in (True, False):
+                    var = ctx_manager.GradModeVariable(
+                        [mode], initial_values=[not mode], initialized=initialized
+                    )
+                    clone = var.clone()
+                    self.assertEqual(clone.python_type(), var.python_type())
+                    self.assertEqual(clone.target_values, var.target_values)
+                    self.assertEqual(clone.mode, mode)
+
+    def test_explicit_autocast_decorator_resume(self):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(2, 4)
+
+        def fn(x):
+            dec = torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=False)
+            y = x.sin()
+            return dec(layer)(y), x.cos()
+
+        counters.clear()
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(fn, backend=counter)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertGreaterEqual(counter.frame_count, 2)
+        self.assertTrue(any("cos" in gm.code for gm in counter.graphs))
+        self.assertTrue(
+            any(
+                "Unsupported context manager decorator target" in msg
+                for msg in counters["graph_break"]
+            )
+        )
 
     @parametrize("ambient", [False, True])
     def test_inference_grad_decorator_module(self, ambient):
@@ -384,7 +463,14 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         target = fn if ambient else nested
         with torch.inference_mode() if ambient else contextlib.nullcontext():
+            counters.clear()
             y = torch.compile(target, backend="aot_eager")(x)
+            self.assertTrue(
+                any(
+                    "Unsupported context manager decorator target" in msg
+                    for msg in counters["unimplemented"]
+                )
+            )
             self.assertEqual(y, target(x))
             self.assertTrue(y.is_inference())
             self.assertFalse(y.requires_grad)
@@ -1415,7 +1501,7 @@ class GraphModule(torch.nn.Module):
         l_x_ = L_x_
         l_y_ = L_y_
 
-        _enter_autocast = torch.amp.autocast_mode._enter_autocast('cpu', torch.bfloat16, True, True)
+        _enter_autocast = torch.amp.autocast_mode._enter_autocast('cpu', None, True, None)
 
         matmul: "bf16[3, 3]" = l_x_ @ l_y_;  l_x_ = l_y_ = None
 

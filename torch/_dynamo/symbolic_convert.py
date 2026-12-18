@@ -63,6 +63,7 @@ from torch._guards import (
     tracing,
     TracingContext,
 )
+from torch._logging import warning_once
 from torch._logging.structured import dump_file
 from torch._utils import normalize_path_separator
 from torch.fx.experimental.symbolic_shapes import guard_bool
@@ -2076,6 +2077,24 @@ class InstructionTranslatorBase(
                         reason=reason,
                         exc=e,
                     )
+
+                    if (
+                        isinstance(e, Unsupported)
+                        and e.gb_type == "Unsupported context manager decorator target"
+                        and e.skip_frame
+                        and not self.export
+                        and not self.output.output_instructions
+                    ):
+                        # Cache the original bytecode under the guards collected
+                        # on this path. A code-wide SKIP would also suppress
+                        # compilation of branches that bypass the decorator.
+                        self.output.add_output_instructions(self.instructions)
+                        warning_once(
+                            log,
+                            "Dynamo is running the frame eagerly due to %s",
+                            e.msg,
+                        )
+                        return
 
                 if not isinstance(e, exc.RestartAnalysis):
                     self.output.side_effects.log_side_effects_summary()

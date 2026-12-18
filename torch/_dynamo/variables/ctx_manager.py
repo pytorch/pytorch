@@ -66,6 +66,21 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _decorator_fallback_allowed() -> bool:
+    from ..eval_frame import dynamo_tls
+
+    # Fullgraph wrappers collect skip reasons for the duration of the call.
+    return dynamo_tls.skip_reasons is None and not _get_error_on_graph_break()
+
+
+def _guard_decorator_fallback(builder: GuardBuilder, guard: Guard) -> None:
+    builder.add_python_lambda_leaf_guard_to_root(
+        ["_decorator_fallback_allowed()"],
+        ["Context decorator fallback requires graph breaks to be allowed"],
+        {"_decorator_fallback_allowed": _decorator_fallback_allowed},
+    )
+
+
 class ContextWrappingVariable(VariableTracker):
     _nonvar_fields = {
         "cm_obj",
@@ -166,27 +181,26 @@ class ContextWrappingVariable(VariableTracker):
                     for block in current.block_stack
                 )
                 current = current.parent
-            if not tx.one_graph and not tx.error_on_graph_break:
-                warning_once(
-                    log,
-                    "Dynamo cannot compile this context manager decorator target. "
-                    + (
-                        "Running the entire frame eagerly; subsequent calls may retrace."
-                        if skip_frame
-                        else "Running the unsupported operation eagerly."
-                    ),
-                )
+            if (
+                not tx.one_graph
+                and not tx.error_on_graph_break
+                and tx.output.is_root_tracer()
+            ):
+                guard = Guard(GlobalStateSource(), _guard_decorator_fallback)
+                if skip_frame:
+                    install_guard(guard)
+                else:
+                    # Carry the guard across the restart that emits the continuation.
+                    tx.output.reconstruction_guards |= frozenset((guard,))
             unimplemented(
                 gb_type="Unsupported context manager decorator target",
-                context=f"Decorator: {self}, target: {args[0]}",
+                context=f"Decorator: {self}, target: {args[0]} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
                 explanation=(
                     "Dynamo supports decorating Python functions and methods, "
-                    "but cannot trace this target. With fullgraph=True, "
-                    "compilation stops at this call."
+                    "but cannot trace this target."
                 ),
                 hints=[
                     "Use the same context manager in a with block around the call.",
-                    "Run eagerly to preserve the decorator's gradient behavior.",
                     *graph_break_hints.SUPPORTABLE,
                 ],
                 skip_frame=skip_frame,
@@ -745,11 +759,12 @@ class GradModeVariable(ContextWrappingVariable):
         target_values: Any,
         initial_values: Sequence[bool] | None = None,
         initialized: bool = True,
+        mode: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # Both stack and local reconstruction call fn_name() with target_values.
         # Only set_grad_enabled takes a mode and mutates state at construction.
-        self.mode = target_values[0]
+        self.mode = target_values[0] if mode is None else mode
         super().__init__(
             target_values=target_values if initialized else (),
             initial_values=initial_values,
@@ -1256,12 +1271,6 @@ class AutocastModeVariable(ContextWrappingVariable):
             else:
                 target_values.append(arg)
 
-        # Eager captures defaults at construction, even when the decorator
-        # is applied after leaving the context that supplied those defaults.
-        if target_values[1] is None:
-            target_values[1] = torch.get_autocast_dtype(target_values[0])
-        if target_values[3] is None:
-            target_values[3] = torch.is_autocast_cache_enabled()
         var = AutocastModeVariable(target_values, initial_values=None, **kwargs)
         return var
 
@@ -1285,7 +1294,10 @@ class AutocastModeVariable(ContextWrappingVariable):
         return variables.ConstantVariable.create(None)
 
     def can_reconstruct_as_decorator(self) -> bool:
-        return True
+        # Implicit defaults belong to the construction scope. Resolving them
+        # while tracing would also specialize ordinary FX and export graphs.
+        _, dtype, _, cache_enabled = self.target_values
+        return dtype is not None and cache_enabled is not None
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         ctx = torch.amp._enter_autocast(*self.target_values)
