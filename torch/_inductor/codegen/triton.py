@@ -2753,7 +2753,8 @@ class TritonKernelOverrides(TritonOverrides):
             # With the flag off, this index written with the placeholder and the same
             # index written as an explicit int32 value (value_expr) are the same text,
             # so they are one CSE variable; in a shared body they are two. Keep the
-            # int32 source the flag-off kernel by not sharing such a body.
+            # int32 source the flag-off kernel by not sharing such a body: the int32
+            # version is then generated again, without placeholders.
             # The index as the int32 version writes it.
             index_str = V.kernel.render_index_dtype(indexing.index_str)
             if derived:
