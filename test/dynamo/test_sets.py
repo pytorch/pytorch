@@ -333,6 +333,37 @@ class MiscTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(fn(), torch.compile(fn, backend="eager", fullgraph=True)())
 
+    def test_return_set_of_new_objects_hashing_attribute(self):
+        # The set is rebuilt in the output bytecode, which calls __hash__, so
+        # the attributes of the new objects must already be set by then.
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+            def __hash__(self):
+                return hash(self.value)
+
+            def __eq__(self, other):
+                return isinstance(other, Box) and self.value == other.value
+
+        def returned(x):
+            return x + 1, {Box(0), Box(1)}
+
+        def across_graph_break(x):
+            s = {Box(0), Box(1)}
+            torch._dynamo.graph_break()
+            return x + 1, s
+
+        def dict_keys(x):
+            return x + 1, {Box(0): "a", Box(1): "b"}
+
+        x = torch.zeros(1)
+        for fn in (returned, across_graph_break, dict_keys):
+            torch._dynamo.reset()
+            ref = fn(x)
+            res = torch.compile(fn, backend="eager")(x)
+            self.assertEqual(ref, res)
+
 
 @instantiate_parametrized_tests
 class DictSetOperandTests(torch._dynamo.test_case.TestCase):
