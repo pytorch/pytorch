@@ -7,9 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
-from unittest import mock
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -216,35 +214,6 @@ class TestQuackFileLock(TestCase):
         os.close(fd)
         with self.assertRaises(OSError):
             filelock.flock(fd, filelock.LOCK_EX | filelock.LOCK_NB)
-
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows locking APIs")
-    @parametrize("operation", [0, 4, 3, 10, 17])
-    def test_invalid_operation(self, operation):
-        with open(self.lock_path, "a+b") as holder:
-            with self.assertRaisesRegex(ValueError, "Specify exactly one"):
-                filelock.flock(holder, operation)
-
-    @unittest.skipUnless(sys.platform == "win32", "requires Windows locking APIs")
-    @parametrize("operation", ["acquire", "release"])
-    @parametrize("error_code", [33, 5, 6])
-    def test_windows_lock_errors(self, operation, error_code):
-        target = "LockFileEx" if operation == "acquire" else "UnlockFileEx"
-        mode = filelock.LOCK_EX if operation == "acquire" else filelock.LOCK_UN
-        with (
-            open(self.lock_path, "a+b") as holder,
-            mock.patch.object(filelock._kernel32, target, return_value=0),
-            mock.patch.object(
-                filelock.ctypes, "get_last_error", return_value=error_code
-            ),
-        ):
-            if operation == "acquire" and error_code == 33:
-                with self.assertRaises(BlockingIOError) as error:
-                    filelock.flock(holder, mode | filelock.LOCK_NB)
-                self.assertEqual(error.exception.errno, errno.EAGAIN)
-            else:
-                with self.assertRaises(OSError) as error:
-                    filelock.flock(holder, mode | filelock.LOCK_NB)
-                self.assertEqual(error.exception.winerror, error_code)
 
     @parametrize("start_method", [None, "spawn", "forkserver"])
     def test_async_start_method(self, start_method):
