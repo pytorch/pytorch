@@ -201,6 +201,7 @@ def _register_single_dim_pointwise(
         op,
         schema_info=schema_info,
         allow_uneven_sharding=True,
+        allow_uneven_peer_layouts=True,
         allow_unbacked_sharding=True,
         different_mesh_args=different_mesh_args,
     )(strategy_fn)
@@ -379,6 +380,8 @@ non_decreasing_unary_ops = [
     # foreach variants
     aten._foreach_exp.default,
     aten._foreach_exp_.default,
+    aten._foreach_clamp.default,
+    aten._foreach_clamp_.default,
     aten._foreach_clamp_max_.Scalar,
     aten._foreach_clamp_min_.Scalar,
 ]

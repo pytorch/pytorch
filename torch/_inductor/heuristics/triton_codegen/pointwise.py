@@ -42,20 +42,43 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
+        from torch._inductor.runtime.triton_heuristics import is_deterministic_mode
+
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
+        extra_configs: list[Config] = []
+        if (
+            triton_meta is not None
+            and triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and n <= 2
+            and inductor_meta.get("autotune_pointwise", True)
+            and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
+        ):
+            # Autotuning config derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            if n == 1:
+                extra_configs.append(triton_config_fn(size_hints, 2048, num_warps=4))
+            elif tile_hint == TileHint.SQUARE:
+                extra_configs.append(triton_config_fn(size_hints, 256, 32, num_warps=8))
+            else:
+                extra_configs.append(
+                    triton_config_fn(size_hints, 16, 128, num_warps=16)
+                )
         if n == 1:
             if inductor_meta.get("tma_variant"):
                 # 1D bulk TMA copies prefer a wider block with 2 warps on sm90+ (#187175);
                 # triton_config raises blocks of 128+ elements to 4 warps (#97950).
                 xblock = min(2 * bs, size_hints["x"])
                 return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
-            return self._configs_1d(
+            configs = self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            return configs + extra_configs
         if n == 2:
-            return self._configs_2d(
+            configs = self._configs_2d(
                 size_hints,
                 bs,
                 hinted_configs,
@@ -63,10 +86,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 tile_hint,
                 inductor_meta,
             )
+            return configs + extra_configs
         if n >= 3:
-            return self._configs_3d(
+            configs = self._configs_3d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            return configs + extra_configs
         raise NotImplementedError(f"size_hints: {size_hints}")
 
     def _configs_1d(
@@ -77,11 +102,19 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             or inductor_meta.get("max_autotune_pointwise")
         ):
             return [triton_config_fn(size_hints, bs)]
-        return [
+        configs = [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
             *hinted_configs,
         ]
+        if inductor_meta.get("atomic_add_found"):
+            # A thread's contiguous atomic adds lower to one vector red each: 4
+            # elements per thread is one 16-byte red.v4.f32. The configs above give
+            # 8 (two reds per thread, much slower on B200) or 2 (red.v2).
+            configs.append(
+                triton_config_fn(size_hints, bs // 2, num_elements_per_warp=128)
+            )
+        return configs
 
     def _configs_2d(
         self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta

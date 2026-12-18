@@ -203,8 +203,8 @@ the path's last matching rule, except the author, owners without push access,
 and anyone pending, who has reviewed, or who was ever requested on the PR. It
 reads the rules from `OWNERSHIP.yaml` in the generated file's order
 (`ordered_groups` in `generate_codeowners.py`), so both agree on which rule
-matches a path last. Requests go out with `GITHUB_TOKEN`, which can't request
-teams or map emails to logins, so `OWNERSHIP.yaml` allows only user logins.
+matches a path last. Requests go to user logins only, not teams or emails, so
+`OWNERSHIP.yaml` allows only user logins.
 
 The same rules tell the LLM which changed files are already owned, and in
 planning a team whose roster member is a requested codepath owner needs no
@@ -226,6 +226,14 @@ there are supporters or actionable labelers to filter.
   `OWNERSHIP.yaml`, the two files in `.github/auto-pr-triage/`, and the
   `bot-retriage`, `actionable`, `triaged`, `bot-triaged`, `bot-triage-error`,
   and `missing actionable issue` labels. The workflow does not create labels.
+  The analyze job reads through the triage GitHub App: install it on the
+  repository and add `TRIAGE_APP_ID` and `TRIAGE_APP_PRIVATE_KEY` to the
+  `bedrock` environment. If minting its token fails, the job falls back to
+  `GITHUB_TOKEN`. The apply and record-error jobs write through the separate
+  `pytorch-triage-apply` App, whose `TRIAGE_APPLY_APP_ID` and
+  `TRIAGE_APPLY_APP_PRIVATE_KEY` live only in the main-only `triage-apply`
+  environment, so the model-facing analyze job never holds a write-capable key.
+  They also fall back to `GITHUB_TOKEN` if minting fails.
 - **Shadow mode** makes no changes, so every run plans as if earlier runs hadn't
   happened. Labels such as `bot-shadow-close` and `bot-shadow-triaged` from
   earlier shadow runs mean nothing to planning.
