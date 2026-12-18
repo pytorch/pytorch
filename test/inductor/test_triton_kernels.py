@@ -10011,6 +10011,19 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=None)
 
     @requires_gpu_and_triton
+    def test_fusion_reduction_epilogue_single_row(self):
+        # With one row, the tile's row dim is simplified out of the index of the
+        # reduction's output, which is still stored from a tile of BLOCK_M rows.
+        def fn(x):
+            out = double(x, (16, 64))
+            return out.view(1, 4, 32).pow(2).sum(-1)
+
+        x = torch.randn(1, 128, device=GPU_TYPE)
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=None)
+
+    @requires_gpu_and_triton
     def test_fusion_gemm_qk_norm_epilogue(self):
         # RMSNorm over each head of the GEMM output. Each block row holds two heads, so
         # the tile is reshaped into reduction ranges of one head.

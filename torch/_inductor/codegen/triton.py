@@ -9489,6 +9489,14 @@ class FusedUserDefinedTritonKernel(TritonKernel):
             ]
         )
 
+    def indexing(self, index: sympy.Expr, **kwargs: Any):
+        # The epilogue's values have the shape of the user kernel's tile. An output dimension
+        # of size 1 is simplified out of the index, so the index no longer matches the tile's
+        # shape and has to be broadcast to it.
+        if any(tree.numel == 1 for tree in self.range_trees):
+            kwargs["dense_indexing"] = True
+        return super().indexing(index, **kwargs)
+
     def load(self, name: str, index: sympy.Expr) -> TritonCSEVariable:
         # must be true because `self.ir_node.can_fuse_epilogue()`
         if len(self.ir_node.mutable_args) != 1:
