@@ -154,6 +154,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -520,6 +521,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
