@@ -1974,10 +1974,14 @@
   structured_delegate: cumprod.out
   device_check: NoCheck   # TensorIterator
   variants: function, method
+  dispatch:
+    Meta: cumprod_meta
 
 - func: cumprod_(Tensor(a!) self, int dim, *, ScalarType? dtype=None) -> Tensor(a!)
   structured_delegate: cumprod.out
   variants: method
+  dispatch:
+    Meta: cumprod__meta
 
 - func: cumprod.out(Tensor self, int dim, *, ScalarType? dtype=None, Tensor(a!) out) -> Tensor(a!)
   structured: True
@@ -1995,11 +1999,15 @@
   structured_delegate: cumsum.out
   device_check: NoCheck   # TensorIterator
   variants: function, method
+  dispatch:
+    Meta: cumsum_meta
   tags: core
 
 - func: cumsum_(Tensor(a!) self, int dim, *, ScalarType? dtype=None) -> Tensor(a!)
   structured_delegate: cumsum.out
   variants: method
+  dispatch:
+    Meta: cumsum__meta
 
 - func: cumsum.out(Tensor self, int dim, *, ScalarType? dtype=None, Tensor(a!) out) -> Tensor(a!)
   structured: True

@@ -340,6 +340,38 @@ def logcumsumexp(self, dim):
     return torch.empty_like(self, memory_format=torch.contiguous_format)
 
 
+# Functional and inplace variants use SymInt-aware C++ Meta kernels in
+# ReduceOps.cpp (via cpp_meta_supports_symint_ops); torchgen forbids explicit
+# Meta dispatch overrides on structured .out functions, so keep a direct meta
+# here to avoid falling back to the quadratic _cumsumprod_common decomposition.
+@register_meta([aten.cumsum.out, aten.cumprod.out])
+def meta_cumsum_cumprod_out(
+    self: Tensor,
+    dim: int,
+    *,
+    dtype: torch.dtype | None = None,
+    out: Tensor,
+) -> Tensor:
+    maybe_wrap_dim(dim, self.ndim)
+    out_dtype = out.dtype if dtype is None else dtype
+    torch._check(
+        out_dtype == out.dtype,
+        lambda: (
+            f"Expected out tensor to have dtype {out_dtype}, "
+            f"but got {out.dtype} instead"
+        ),
+    )
+    torch._check(
+        out.device == self.device,
+        lambda: (
+            f"Expected out tensor to have device {self.device}, "
+            f"but got {out.device} instead"
+        ),
+    )
+    _maybe_resize_out(out, self.shape, torch.contiguous_format)
+    return out
+
+
 # Stride-related code from _exec_fft in aten/src/ATen/native/mkl/SpectralOps.cpp
 # and aten/src/ATen/cuda/SpectralOps.cpp
 #
@@ -9831,6 +9863,10 @@ cpp_meta_supports_symint_ops = {
     aten.le.Scalar,
     aten.eq.Tensor,
     aten.ne.Scalar,
+    aten.cumsum.default,
+    aten.cumsum_.default,
+    aten.cumprod.default,
+    aten.cumprod_.default,
 }
 
 
