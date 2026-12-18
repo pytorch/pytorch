@@ -1015,7 +1015,21 @@ class VariableBuilder:
 
         if self.source != result.source:
             dup_guard = make_dupe_guard(self.source, result.source)
-            if dup_guard is not None:
+            if (
+                isinstance(result, (ListVariable, ConstDictVariable))
+                and result.source is not None
+                and (
+                    is_from_optimizer_source(self.source)
+                    or is_from_optimizer_source(result.source)
+                )
+            ):
+                # DUPLICATE_INPUT skips optimizer sources. Replaying a write
+                # through the first tracker requires the two paths to alias.
+                install_guard(
+                    self.source.make_guard(GuardBuilder.ID_MATCH),
+                    result.source.make_guard(GuardBuilder.ID_MATCH),
+                )
+            elif dup_guard is not None:
                 self.install_guards(dup_guard)
             elif (
                 is_from_attr_proxy_source(self.source)
