@@ -143,6 +143,15 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
                 torch.autograd.grad(expected, inputs, grad),
             )
 
+    def assert_decorator_fallback(self):
+        self.assertTrue(
+            any(
+                "Unsupported context manager decorator target" in msg
+                for msg in counters["unimplemented"]
+            ),
+            counters["unimplemented"],
+        )
+
     @parametrize("mode", [True, False])
     def test_set_grad_enabled_module_restores_mode(self, mode):
         layer = torch.nn.Linear(8, 8)
@@ -154,11 +163,9 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         with torch.set_grad_enabled(not mode):
             expected, _, _ = fn(x)
-            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
-                actual, after, later = torch.compile(fn, backend="eager")(x)
-            self.assertIn(
-                "Unsupported context manager decorator target", "\n".join(logs.output)
-            )
+            counters.clear()
+            actual, after, later = torch.compile(fn, backend="eager")(x)
+            self.assert_decorator_fallback()
             self.assertEqual(torch.is_grad_enabled(), not mode)
             self.assertEqual(after, not mode)
             self.assertEqual(later.requires_grad, not mode)
@@ -176,24 +183,26 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("outer", [None, "outer"])
     def test_disabled_hooks_module_restores_state(self, outer):
-        layer = torch.nn.Linear(4, 4)
+        class CheckHooks(torch.nn.Module):
+            def forward(self, x):
+                return (
+                    x.sin(),
+                    torch._C._autograd._saved_tensors_hooks_get_disabled_error_message(),
+                )
+
+        layer = CheckHooks()
         x = torch.randn(1, 4, requires_grad=True)
         disable = torch.autograd.graph.disable_saved_tensors_hooks
 
         def fn(x):
             return disable("inner")(layer)(x)
 
-        # A regression must not leave hooks disabled for subsequent tests.
-        if outer is None:
-            self.addCleanup(torch._C._autograd._saved_tensors_hooks_enable)
         with disable(outer) if outer is not None else contextlib.nullcontext():
-            expected = fn(x)
-            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
-                actual = torch.compile(fn, backend="eager")(x)
-            self.assertIn(
-                "Unsupported context manager decorator target", "\n".join(logs.output)
-            )
-            self.assertEqual(actual, expected)
+            counters.clear()
+            actual, message = torch.compile(fn, backend="eager")(x)
+            self.assert_decorator_fallback()
+            self.assertEqual(message, "inner")
+            self.assertEqual(actual, x.sin())
             if outer is not None:
                 with self.assertRaisesRegex(RuntimeError, outer):
                     with torch.autograd.graph.save_on_cpu():
@@ -211,14 +220,18 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             return torch.profiler.record_function("layer")(layer)(x)
 
+        counters.clear()
         with torch._dynamo.config.patch(capture_profiler_record_function=capture):
-            expected = fn(x)
-            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as prof:
                 actual = torch.compile(fn, backend="eager")(x)
-            self.assertIn(
-                "Unsupported context manager decorator target", "\n".join(logs.output)
-            )
-            self.assertEqual(actual, expected)
+        self.assert_decorator_fallback()
+        self.assertEqual(actual, layer(x))
+        # After fallback, the decorator wrapper can itself be traced.
+        # With capture disabled, Dynamo may treat record_function as a no-op.
+        if capture:
+            self.assertIn("layer", [event.name for event in prof.events()])
 
     def test_inlined_decorator_fallback_does_not_skip_other_calls(self):
         layer = torch.nn.Linear(4, 4)
@@ -234,17 +247,79 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter)
-        with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
+        counters.clear()
+        with self.assertNoLogs("torch._dynamo.exc", "WARNING"):
             result = compiled(x, True)
-        self.assertIn(
-            "Unsupported context manager decorator target", "\n".join(logs.output)
-        )
+            self.assertEqual(compiled(x, True), result)
+        self.assert_decorator_fallback()
         self.assertEqual(result, fn(x, True))
         self.assertFalse(result.requires_grad)
         self.assertTrue(torch.is_grad_enabled())
         before = counter.frame_count
         self.assertEqual(compiled(x, False), x.sin())
         self.assertGreater(counter.frame_count, before)
+
+    def test_decorator_created_in_caller(self):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4, requires_grad=True)
+
+        def apply(decorator, x):
+            return decorator(layer)(x)
+
+        def fn(x):
+            return apply(torch.set_grad_enabled(False), x)
+
+        # Breaking only at the call to apply would replay the mode change
+        # before reconstructing the decorator and lose the original state.
+        with torch.enable_grad():
+            counters.clear()
+            actual = torch.compile(fn, backend="eager")(x)
+            self.assert_decorator_fallback()
+            self.assertTrue(torch.is_grad_enabled())
+            self.assertFalse(actual.requires_grad)
+            self.assertEqual(actual, fn(x))
+
+    @parametrize("inline", [False, True])
+    @parametrize("enabled", [False, True])
+    def test_nested_grad_decorator_module(self, inline, enabled):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4, requires_grad=True)
+        outer = torch.enable_grad if enabled else torch.no_grad
+        inner = torch.no_grad if enabled else torch.enable_grad
+
+        def helper(x):
+            return inner()(layer)(x)
+
+        def fn(x):
+            with outer():
+                y = helper(x) if inline else inner()(layer)(x)
+                inside = torch.is_grad_enabled()
+            return y, inside, x * 2
+
+        with torch.set_grad_enabled(enabled):
+            expected = fn(x)
+            counters.clear()
+            actual = torch.compile(fn, backend="eager")(x)
+            self.assert_decorator_fallback()
+            self.assertEqual(torch.is_grad_enabled(), enabled)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual[0].requires_grad, not enabled)
+            self.assertEqual(actual[2].requires_grad, enabled)
+
+    def test_nested_autocast_decorator_module(self):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(1, 4)
+
+        def fn(x):
+            with torch.autocast("cpu", dtype=torch.float16):
+                return torch.autocast("cpu")(layer)(x)
+
+        expected = fn(x)
+        counters.clear()
+        actual = torch.compile(fn, backend="eager")(x)
+        self.assert_decorator_fallback()
+        self.assertEqual(actual.dtype, expected.dtype)
+        self.assertEqual(actual, expected)
 
     def test_no_grad(self):
         def fn1(a, b):

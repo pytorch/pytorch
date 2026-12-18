@@ -157,6 +157,13 @@ class ContextWrappingVariable(VariableTracker):
             ),
         ):
             skip_frame = not self.can_reconstruct_as_decorator()
+            # Stack values are rebuilt before outer with blocks are re-entered.
+            # Rebuilding a grad decorator can change the mode those blocks save,
+            # and autocast can pick up the wrong default dtype.
+            current: InstructionTranslatorBase | None = tx
+            while current is not None and not skip_frame:
+                skip_frame = bool(current.block_stack)
+                current = current.parent
             unimplemented(
                 gb_type="Unsupported context manager decorator target",
                 context=f"Decorator: {self}, target: {args[0]}",
@@ -165,7 +172,9 @@ class ContextWrappingVariable(VariableTracker):
                     "Use the same context manager in a with block around the call.",
                     *graph_break_hints.SUPPORTABLE,
                 ],
-                log_warning=True,
+                # Uncached frame skips can retrace on each call. Keep the
+                # diagnostic in counters without logging on every iteration.
+                log_warning=not skip_frame,
                 skip_frame=skip_frame,
                 preserve_skip_frame_after_inline=skip_frame,
                 # Other calls to this code may bypass the decorator entirely.
@@ -192,9 +201,9 @@ class ContextWrappingVariable(VariableTracker):
             raise AssertionError("Unexpected arg type")
 
     def can_reconstruct_as_decorator(self) -> bool:
-        # Opt in only if construction has no side effects and reconstruction
-        # preserves __call__. For example, disabling saved tensor hooks changes
-        # state at construction, and record_function may become a nullcontext.
+        # Can this decorator be rebuilt outside any active with blocks?
+        # Replaying constructor effects can lose the prior state (saved
+        # tensor hooks), or reconstruction can drop __call__ (record_function).
         return False
 
     def supports_graph_breaks(self) -> bool:
