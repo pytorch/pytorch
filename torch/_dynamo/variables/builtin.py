@@ -460,9 +460,9 @@ class TypeVariable(VariableTracker):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
-        # type_setattro. Also reached unbound through type.__setattr__(cls, ...)
-        # with any class as self; BuiltinVariable also wraps builtin functions,
-        # which take the generic object setattr.
+        # type_setattro. type.__setattr__(cls, ...) calls this unbound with a
+        # non-TypeVariable self (e.g. a UDCV), so avoid super(). BuiltinVariable
+        # also wraps builtin functions, which are not types.
         if self.is_python_constant() and isinstance(self.as_python_constant(), type):
             raise_if_immutable_type(tx, self.as_python_constant(), name)
         return object_generic_setattr(tx, self, name, value)
