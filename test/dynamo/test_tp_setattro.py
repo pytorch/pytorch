@@ -1129,6 +1129,19 @@ class TpSetattroTests(TestCase):
             [type(k) for k in eager_obj.__dict__],
         )
 
+        def fn_delete(x, obj):
+            delattr(obj, _StrSubclass("a"))
+            return x + 1, list(obj.__dict__)
+
+        eager_obj, compiled_obj = _Bag(), _Bag()
+        for obj in (eager_obj, compiled_obj):
+            obj.a, obj.b = 1, 2
+        compiled = torch.compile(fn_delete, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), compiled_obj), fn_delete(torch.ones(1), eager_obj)
+        )
+        self.assertEqual(compiled_obj.__dict__, eager_obj.__dict__)
+
 
 instantiate_parametrized_tests(TpSetattroTests)
 

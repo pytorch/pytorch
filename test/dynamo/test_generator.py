@@ -2321,6 +2321,21 @@ class TestGeneratorCoroutine(GeneratorTestsBase):
             fn(torch.ones(1)),
         )
 
+    def test_gi_name_of_input_generator(self):
+        def f():
+            yield
+
+        f.__name__ = "renamed"
+        g = f()
+
+        def fn(x, g):
+            return x + 1, g.__name__, g.__qualname__
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
+        g.__qualname__ = "other"
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
+
     @make_dynamo_test
     def test_generator_exit_not_caught_by_except_exception(self):
         log = []
