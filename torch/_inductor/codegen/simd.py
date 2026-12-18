@@ -132,6 +132,27 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # int64 version generates its own body; body_not_reusable_for_int64_reason says why.
 
 
+def _copied_for_versions(value: object) -> bool:
+    """Whether SIMDKernel.make_version_from_shared_body gives each version its own
+    copy of a kernel attribute of this type."""
+    return isinstance(
+        value,
+        (IndentedBuffer, OrderedSet, dict, list, itertools.count, contextlib.ExitStack),
+    )
+
+
+def _is_immutable_state(value: object) -> bool:
+    """Whether the versions can share a kernel attribute of this value."""
+    if value is None or isinstance(
+        value,
+        (bool, int, float, str, torch.dtype, torch.device, sympy.Basic, enum.Enum),
+    ):
+        return True
+    return isinstance(value, (tuple, frozenset)) and all(
+        _is_immutable_state(v) for v in value
+    )
+
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
@@ -904,36 +925,64 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         cast = "" if self.__index_dtype == torch.int32 else f".to({dtype})"
         return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
 
+    # Attributes that make_version_from_shared_body does not copy: the versions share
+    # the range trees, with the counter that names their entries, and what only body
+    # generation writes. cse and args are copied separately.
+    _SHARED_WITH_VERSIONS = OrderedSet(
+        [
+            "range_trees",
+            "range_tree_nodes",
+            "iter_vars_count",
+            "features",
+            "simplify_indexing",
+            "helper_functions",
+            "cse",
+            "args",
+        ]
+    )
+
+    def _state_not_copied_for_versions(self) -> str | None:
+        """An attribute of this kernel that make_version_from_shared_body neither
+        copies nor shares on purpose, or None."""
+        for name, value in vars(self).items():
+            if name in self._SHARED_WITH_VERSIONS or _copied_for_versions(value):
+                continue
+            if not _is_immutable_state(value):
+                return f"{name} ({type(value).__name__})"
+        return None
+
     def make_version_from_shared_body(
         self,
         index_dtype: torch.dtype,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None,
     ) -> Self:
         """Return the int32 or int64 version of this kernel, whose body was generated
-        once with placeholders (config.dual_index_dtype_shared_body), using
-        optimization_hint_overrides. This kernel's own source is never generated:
-        codegen_kernel changes the kernel it runs on, so each version is a copy with
-        its own buffers, CSE caches, args and buffer sets, which numbers the
-        temporaries its source adds from where the body stopped. Generating one
-        version's source then changes neither this kernel nor the other version. The
-        copies share the range trees, which hold sizes and names, not the index
-        dtype. Kernel state that codegen_kernel changes and that is not an
-        IndentedBuffer, OrderedSet, dict or list has to be copied here too."""
+        once with placeholders (config.dual_index_dtype_shared_body). codegen_kernel
+        changes the kernel it runs on, so each version is a copy, and generating its
+        source changes neither this kernel nor the other version. Kernel state of a
+        type not copied below keeps the body from being shared; see
+        _state_not_copied_for_versions."""
         if not self.write_index_dtype_as_placeholder:
             raise AssertionError(
                 "the body must be generated with write_index_dtype_as_placeholder"
             )
         clone = copy.copy(self)
         for name, value in vars(self).items():
+            if name in self._SHARED_WITH_VERSIONS:
+                continue
             if isinstance(value, IndentedBuffer):
                 buf = copy.copy(value)
                 buf._lines = list(value._lines)
                 setattr(clone, name, buf)
-            elif isinstance(value, (OrderedSet, dict, list)) and name not in (
-                "range_trees",
-                "range_tree_nodes",
-            ):
+            elif isinstance(value, (OrderedSet, dict, list)):
                 setattr(clone, name, copy.copy(value))
+            elif isinstance(value, itertools.count):
+                # Each copy counts on from where the body stopped.
+                next_id = next(value)
+                setattr(self, name, itertools.count(next_id))
+                setattr(clone, name, itertools.count(next_id))
+            elif isinstance(value, contextlib.ExitStack):
+                setattr(clone, name, contextlib.ExitStack())
         clone.cse = self.cse.clone()
         clone.cse._cache = dict(self.cse._cache)
         clone.cse.store_cache = dict(self.cse.store_cache)
@@ -958,6 +1007,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             return "not generated for sharing"
         if self._body_not_reusable_for_int64_reason is not None:
             return self._body_not_reusable_for_int64_reason
+        if (state := self._state_not_copied_for_versions()) is not None:
+            return f"kernel state {state} that the versions do not copy"
         if self.cooperative_reduction:
             return "a cooperative reduction"
         if self.mix_order_reduction:
@@ -5231,22 +5282,24 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _can_share_index_dtype_body(kernel_features: SIMDKernelFeatures) -> bool:
-        """Whether to generate the int32 version of a dual kernel so that its int64
-        version can reuse its body (config.dual_index_dtype_shared_body). Not for
-        kernels whose body uses the index dtype beyond the index arithmetic: arg
-        reductions, scans and sorts keep indices in it, block pointers and TMA support
-        int32 only, and triton.multi_kernel builds several choices."""
+        """Whether to generate the int32 version so that the int64 version can reuse
+        its body (config.dual_index_dtype_shared_body)."""
         from .triton_utils import use_block_ptr_enabled
 
         if (
             not config.dual_index_dtype_shared_body
+            # Builds several choices of the kernel, each with its own body.
             or config.triton.multi_kernel
+            # Tensor descriptors and block pointers take int32 offsets only, so their
+            # code depends on the index dtype.
             or config.triton.autotune_tensor_descriptor != "off"
             or use_block_ptr_enabled()
+            # Scans and sorts keep indices in the index dtype.
             or kernel_features.contains_op("scan")
             or kernel_features.contains_op("sort")
         ):
             return False
+        # Arg reductions keep indices in the index dtype too.
         return not any(
             node.node is not None
             and hasattr(node.node, "get_reduction_type")
