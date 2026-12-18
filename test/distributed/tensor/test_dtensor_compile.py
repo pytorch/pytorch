@@ -18,10 +18,11 @@ import torch.nn as nn
 from torch._C import FileCheck
 from torch._dynamo.functional_export import dynamo_graph_capture_for_export
 from torch._dynamo.testing import AotEagerAndRecordGraphs
+from torch._dynamo.utils import counters
 from torch._functorch._aot_autograd.autograd_cache import check_cacheable
 from torch._functorch.aot_autograd import aot_export_joint_with_descriptors
 from torch._guards import tracing
-from torch._inductor.utils import run_and_get_triton_code
+from torch._inductor.utils import fresh_cache, run_and_get_triton_code
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
     CheckpointImpl,
@@ -3008,6 +3009,27 @@ class outer_fn(torch.nn.Module):
         dt1 = DTensor.from_local(local1, mesh, [Shard(0)], run_check=False)
         h0, h1 = dt0._stable_hash_for_caching(), dt1._stable_hash_for_caching()
         self.assertNotEqual(h0, h1)
+
+    @parametrize("autograd_cache", (False, True))
+    def test_compile_cache_hits_with_another_cached_mesh_hash(self, autograd_cache):
+        # https://github.com/pytorch/pytorch/issues/210122
+        mesh = init_device_mesh("cpu", (self.world_size,))
+
+        def f(x):
+            # The mesh is a graph input, which puts it in both cache keys.
+            return DTensor.from_local(x, mesh, [Replicate()]).to_local() @ x
+
+        cache, hit = ("inductor", "fxgraph_cache_hit")
+        if autograd_cache:
+            cache, hit = ("aot_autograd", "autograd_cache_hit")
+        config = torch._functorch.config.patch(enable_autograd_cache=autograd_cache)
+        with fresh_cache(), config:
+            torch.compile(f)(torch.ones(4, 4))
+            torch._dynamo.reset()
+            counters.clear()
+            mesh._hash = hash(mesh) + 1  # as cached under another hash seed
+            torch.compile(f)(torch.ones(4, 4))
+        self.assertEqual(counters[cache][hit], 1)
 
 
 @instantiate_parametrized_tests

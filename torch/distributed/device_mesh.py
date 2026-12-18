@@ -426,6 +426,9 @@ else:
             # Exclude _pg_registry from pickle since ProcessGroup objects can't be pickled
             state = self.__dict__.copy()
             state.pop("_pg_registry", None)
+            # The memoized hash() differs across processes, and this state goes into
+            # compile cache keys. Keep the entry: _hash is a registered opaque member.
+            state["_hash"] = None
             return state
 
         def __setstate__(self, state: dict) -> None:
