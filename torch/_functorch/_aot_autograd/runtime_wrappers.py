@@ -3479,9 +3479,13 @@ def _codegen_backward_epilogue(
 
         if has_subclass:
             buf.bind(_wrap_subclasses_=wrap_tensor_subclasses)
-            if maybe_subclass_meta.grad_input_metas is None:  # pyrefly: ignore [missing-attribute]
+            if (
+                maybe_subclass_meta.grad_input_metas is None
+            ):  # pyrefly: ignore [missing-attribute]
                 raise AssertionError("grad_input_metas must not be None")
-            buf.bind(_grad_input_metas_=maybe_subclass_meta.grad_input_metas)  # pyrefly: ignore [missing-attribute]
+            buf.bind(
+                _grad_input_metas_=maybe_subclass_meta.grad_input_metas
+            )  # pyrefly: ignore [missing-attribute]
             if codegen_wrap_fn is not None:
                 buf.bind(_wrap_=codegen_wrap_fn)
                 buf.writeline("if make_subclass_override is None:")
