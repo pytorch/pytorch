@@ -11,10 +11,10 @@ Route each issue to exactly ONE sub-oncall. When in doubt, default to `oncall: d
 ### `oncall: distributed parallelisms` (default)
 
 Covers the parallel training APIs that users interact with directly:
-- **FSDP** (FSDP1 and FSDP2): `FullyShardedDataParallel`, `fully_shard`, sharding strategies, mixed precision
+- **FSDP** (FSDP1 and FSDP2): `FullyShardedDataParallel`, `fully_shard`, sharding strategies, mixed precision, `FSDPMemTracker`
 - **DDP**: `DistributedDataParallel`, gradient synchronization, parameter broadcasting
 - **DTensor**: `distribute_tensor`, placements (`Shard`, `Replicate`), tensor redistribution
-- **Tensor Parallel**: column/row parallel, sequence parallel
+- **Tensor Parallel**: column/row parallel, sequence parallel, Async TP (`micro_pipeline_tp`)
 - **Context Parallel**: context parallelism for long sequences
 - **Pipeline Parallel**: `PipelineSchedule`, `PipelineStage`, pipeline schedules
 - **Activation Checkpointing** (when used with distributed training)
@@ -27,7 +27,7 @@ Covers the communication infrastructure layer:
 - **Backends**: NCCL, Gloo, MPI, UCC — backend-specific errors, configuration, initialization
 - **Elastic / torchrun**: `torch.distributed.elastic`, `torchrun`, rendezvous, agent, worker management
 - **RPC**: `torch.distributed.rpc`, RRef, distributed autograd
-- **Distributed tools**: debugging utilities, flight recorder, distributed logging
+- **Distributed tools**: debugging utilities, flight recorder, distributed logging (FSDP/parallelism-specific tools like `FSDPMemTracker` go to `oncall: distributed parallelisms`)
 - **DeviceMesh**: `init_device_mesh`, mesh dimensions, multi-dimensional parallelism
 - **Symmetric Memory**: `SymmetricMemory`, `symm_mem`
 
@@ -44,8 +44,9 @@ Covers saving/loading distributed model state:
 Match the issue against the three sections above. When an issue could fit more than one bucket, apply in this order:
 
 1. `oncall: distributed checkpointing` — if the issue is about saving/loading distributed state.
-2. `oncall: distributed infra` — otherwise, if the issue is about the communication/infra layer.
-3. `oncall: distributed parallelisms` — otherwise (also the default when unsure).
+2. `oncall: distributed parallelisms` — if the issue is about FSDP, DDP, DTensor, TP/Async TP, CP, PP, or parallelism-specific tools (even when collectives or `symm_mem` are involved).
+3. `oncall: distributed infra` — if the root cause is in the communication/infra layer itself.
+4. Otherwise (when unsure) — default to `oncall: distributed parallelisms`.
 
 ### Edge Cases
 

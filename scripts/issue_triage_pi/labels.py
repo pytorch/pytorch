@@ -18,6 +18,7 @@ SUB_QUEUES = {
 }
 # Distributed component labels; parallelisms needs at least one to complete triage.
 DISTRIBUTED_MODULES = {
+    "inductor: micro pipeline tp",
     "module: activation checkpointing",
     "module: c10d",
     "module: context parallel",
