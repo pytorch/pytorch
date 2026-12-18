@@ -374,7 +374,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         loading the state dict, where the source and target models may have a
         checkpoint wrapper."""
 
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def apply_ac_to_linears(model) -> None:
             non_reentrant_wrapper = partial(
@@ -432,8 +432,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         TODO: Investigate why the test above does not cover everything in this
         test and de-duplicate afterwards.
         """
-        device = torch.device(torch.device(device).type, self.rank)
-        torch.accelerator.set_device_index(device)
         if state_dict_type == "sharded_state_dict" and rank0_only_and_offload:
             return  # not supported
         model_ac = TransformerWithSharedParams.init(
@@ -457,6 +455,9 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
             layer = checkpoint_wrapper(layer)
             model_ac.transformer.decoder.layers[i] = FSDP(layer)
         model_ac.transformer = FSDP(model_ac.transformer)
+        self.assertEqual(
+            model_ac.transformer.compute_device.type, torch.device(device).type
+        )
 
         # Save, load, and compare the two models
         with self._get_state_dict_mgr(
@@ -484,8 +485,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("state_dict_type", _SUPPORTED_STATE_DICT_IMPLS)
     def test_state_dict_with_shared_parameters(self, device, state_dict_type):
-        device = torch.device(torch.device(device).type, self.rank)
-        torch.accelerator.set_device_index(device)
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer}
         )
@@ -498,6 +497,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         )
 
         fsdp_model = model_creator()
+        self.assertEqual(fsdp_model.compute_device.type, torch.device(device).type)
         with self._get_state_dict_mgr(fsdp_model, state_dict_type, False):
             state_dict = fsdp_model.state_dict()
 
@@ -598,7 +598,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         with various configs such as fp16 and cpu offload and parameters
         match as expected.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if (state_dict_rank0_and_offload and state_dict_type != "state_dict") or (
             use_orig_params and state_dict_type not in _UNFLATTENED_STATE_DICT_IMPLS
         ):
@@ -701,7 +701,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         Tests that we can save a state_dict and load it for modules with persistent buffers, including
         in the context of non-default mixed precision, different ``state_dict_type`` s and CPU offloading.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if (state_dict_rank0_and_offload and state_dict_type != "state_dict") or (
             use_orig_params and state_dict_type not in _UNFLATTENED_STATE_DICT_IMPLS
         ):
@@ -761,7 +761,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         Test that saving after some training results in params being updated as
         expected.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if state_dict_rank0_and_offload and state_dict_type != "state_dict":
             return
         mixed_precision = (
@@ -832,7 +832,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         if wrap_fsdp:
             model = FSDP(model)
         elif wrap_ddp:
-            model = DistributedDataParallel(model, device_ids=[self.rank])
+            model = DistributedDataParallel(model)
         return model
 
     @staticmethod
@@ -897,7 +897,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("state_dict_type", _SUPPORTED_STATE_DICT_IMPLS)
     def test_state_dict_save_load_flow(self, device, state_dict_type):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"move_to_cpu": [True, False]},
             self._test_state_dict_save_load_flow,
@@ -918,7 +918,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("state_dict_type", _SUPPORTED_STATE_DICT_IMPLS)
     def test_fsdp_state_dict_keys(self, device, state_dict_type):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         state_dict = self._state_dict(
             self._initialize_model(device, True), state_dict_type
         )
@@ -949,7 +949,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         """
         Tests that FSDP's state_dict can be loaded into a local model.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if state_dict_rank0_and_offload and state_dict_type != "state_dict":
             return
         if not fsdp_root:
@@ -1018,7 +1018,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     @parametrize("state_dict_type", _SUPPORTED_STATE_DICT_IMPLS)
     @parametrize("double_nest", [True])
     def test_state_dict_skip_module(self, device, state_dict_type, double_nest):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def _create_module(wrap_fsdp=True):
             LINEAR_SKIP = "linear_skip"
@@ -1089,7 +1089,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_wrong_state_dict_config(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = FSDP(Model(wrap_fsdp=True).to(device))
         with self.assertRaisesRegex(RuntimeError, "Expected state_dict_config of type"):
             with model.state_dict_type(
@@ -1107,7 +1107,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
     ):
         # Initialize an FSDP-wrapped model with an ignored module that includes
         # both parameters and a buffer
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = Model(
             wrap_fsdp=True,
             register_buffers=True,
@@ -1200,11 +1200,10 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_state_dict_type(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
-        torch.accelerator.set_device_index(device)
         module = SkipModel(double_nest=True)
         with enable_wrap(wrapper_cls=FSDP):
             fsdp = wrap(module)
+        self.assertEqual(fsdp.compute_device.type, torch.device(device).type)
         with FSDP.state_dict_type(fsdp, StateDictType.LOCAL_STATE_DICT):
             pass
         for module in FSDP.fsdp_modules(fsdp):
@@ -1212,7 +1211,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_local_state_dict_with_empty_ranks(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         class Model(Module):
             def __init__(self) -> None:
@@ -1240,7 +1239,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_torch_save_load(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = Model(wrap_fsdp=True).to(device)
         with FSDP.state_dict_type(model, StateDictType.LOCAL_STATE_DICT):
             state_dict = model.state_dict()
@@ -1272,7 +1271,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_shared_module_and_shared_parameter(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = FSDP(TestDummyModel().to(device))
         with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT):
             state_dict = model.state_dict()
@@ -1284,7 +1283,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_full_state_dict_missing_unexpected_keys_cleaned(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = self._get_simple_nested_model(device)
         sd = model.state_dict()
         # Create a missing key
@@ -1303,7 +1302,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_sharded_load_multi_backend_pg(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer}
         )
@@ -1313,8 +1312,8 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         }
         for load_cpu in [True, False]:
             with self.subTest(load_cpu=load_cpu):
-                backend = torch.distributed.get_default_backend_for_device(device.type)
-                pg = dist.new_group(backend=f"cpu:gloo,{device.type}:{backend}")
+                backend = torch.distributed.get_default_backend_for_device(device)
+                pg = dist.new_group(backend=f"cpu:gloo,{device}:{backend}")
                 fsdp_model = TransformerWithSharedParams.init(
                     pg,
                     FSDPInitMode.RECURSIVE,
@@ -1343,8 +1342,6 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_world_size_one(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
-        torch.accelerator.set_device_index(device)
         my_pg = None
         for i in range(self.world_size):
             pg = dist.new_group(ranks=[i])
@@ -1356,6 +1353,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
             FSDPInitMode.RECURSIVE,
             DEVICEInitMode.DEVICE_BEFORE,
         )
+        self.assertEqual(model.compute_device.type, torch.device(device).type)
         with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
             state_dict = model.state_dict()
             model.load_state_dict(state_dict)
@@ -1379,7 +1377,7 @@ class TestFSDPStateDict4GPUs(_FSDPStateDictTestMixin, FSDPTest):
         local_state_dict, there are still some corner cases that
         using local_state_dict is a better solution.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = FSDP(Model(wrap_fsdp=True)).to(device)
         optim = torch.optim.SGD(model.parameters(), lr=0.1)
 
