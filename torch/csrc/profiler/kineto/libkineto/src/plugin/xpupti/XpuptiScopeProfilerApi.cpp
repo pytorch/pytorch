@@ -8,6 +8,7 @@
 
 #include "XpuptiScopeProfilerApi.h"
 #include "Config.h"
+#include "ScopeExit.h"
 #include "ThrowUtil.h"
 #include "XpuptiProfilerMacros.h"
 #include "XpuptiScopeProfilerConfig.h"
@@ -68,6 +69,30 @@ XpuptiScopeProfilerApi::safe_pti_scope_collection_handle_t::
 }
 
 void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
+  const auto& spcfg = XpuptiScopeProfilerConfig::get(cfg);
+
+  // Check the mode before any PTI call, so an unsupported config is reported
+  // as such even where PTI can't enumerate metric devices.
+  pti_metrics_scope_mode_t collectionMode = spcfg.xpuptiProfilerPerKernel()
+      ? PTI_METRICS_SCOPE_AUTO_KERNEL
+      : PTI_METRICS_SCOPE_USER;
+
+  if (collectionMode == PTI_METRICS_SCOPE_USER) {
+    KINETO_THROW(
+        std::runtime_error,
+        "XPUPTI_PROFILER_ENABLE_PER_KERNEL has to be set to 1. Other variants are currently not supported.");
+  }
+#if PTI_VERSION_AT_LEAST(1, 2)
+  XPUPTI_CALL(ptiMetricsEnable(nullptr));
+  const auto metricsGuard = makeScopeExit([this]() {
+    try {
+      XPUPTI_CALL(ptiMetricsDisable(nullptr));
+    } catch (...) {
+      exceptFromScopeHandleDestructor_ = std::current_exception();
+    }
+  });
+#endif
+
   uint32_t deviceCount = 0;
   XPUPTI_CALL(ptiMetricsGetDevices(nullptr, &deviceCount));
 
@@ -83,7 +108,6 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
     devicesHandles[i] = devices[i]._handle;
   }
 
-  const auto& spcfg = XpuptiScopeProfilerConfig::get(cfg);
   const auto& activitiesXpuptiMetrics = spcfg.activitiesXpuptiMetrics();
 
   std::vector<const char*> metricNames;
@@ -94,21 +118,10 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
       std::back_inserter(metricNames),
       [](const std::string& s) { return s.c_str(); });
 
-  pti_metrics_scope_mode_t collectionMode = spcfg.xpuptiProfilerPerKernel()
-      ? PTI_METRICS_SCOPE_AUTO_KERNEL
-      : PTI_METRICS_SCOPE_USER;
-
-  if (collectionMode == PTI_METRICS_SCOPE_USER) {
-    KINETO_THROW(
-        std::runtime_error,
-        "XPUPTI_PROFILER_ENABLE_PER_KERNEL has to be set to 1. Other variants are currently not supported.");
-  }
-
   scopeHandleOpt_.emplace(exceptFromScopeHandleDestructor_);
 
   const auto& requestedDevices = spcfg.xpuptiProfilerDevices();
 
-#if PTI_VERSION_AT_LEAST(0, 18)
   if (requestedDevices.empty()) {
     // Auto-detect: PTI profiles whichever devices the workload actually uses.
     XPUPTI_CALL(ptiMetricsScopeConfigure(
@@ -130,30 +143,6 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
         metricNames.data(),
         metricNames.size()));
   }
-#else
-  // PTI < 0.18 (pre PTI-363): multi-device metrics scope is not available;
-  // ptiMetricsScopeConfigure accepts only a single device.
-  if (requestedDevices.size() > 1) {
-    KINETO_THROW(
-        std::runtime_error,
-        "XPUPTI_PROFILER_DEVICES lists more than one device, but this build "
-        "links PTI < 0.18 which supports only single-device metrics scope. "
-        "Rebuild against PTI >= 0.18 for multi-device support.");
-  }
-  // Point at the single requested device (default: first device).
-  pti_device_handle_t singleHandle = requestedDevices.empty()
-      ? devicesHandles[0]
-      : selectDeviceHandles(
-            {devicesHandles.get(), deviceCount}, requestedDevices)
-            .front();
-  XPUPTI_CALL(ptiMetricsScopeConfigure(
-      *scopeHandleOpt_,
-      collectionMode,
-      &singleHandle,
-      1,
-      metricNames.data(),
-      metricNames.size()));
-#endif
 
   uint64_t expectedKernels = spcfg.xpuptiProfilerMaxScopes();
   size_t estimatedCollectionBufferSize = 0;

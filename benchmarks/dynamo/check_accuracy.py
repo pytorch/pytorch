@@ -171,8 +171,7 @@ def main():
     parser.add_argument(
         "--require-complete",
         action="store_true",
-        help="Fail unless each expected model has exactly one result and no other "
-        "models have results (unsharded suites).",
+        help="Also fail if an expected model has no result (unsharded suites).",
     )
     args = parser.parse_args()
 

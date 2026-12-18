@@ -3,8 +3,7 @@ from __future__ import annotations
 import itertools
 import textwrap
 from dataclasses import dataclass, field
-from typing import Literal, TYPE_CHECKING
-from typing_extensions import assert_never
+from typing import assert_never, Literal, TYPE_CHECKING
 
 import torchgen.api.cpp as cpp
 import torchgen.api.meta as meta
@@ -31,6 +30,7 @@ from torchgen.model import (
     BackendIndex,
     DeviceCheckType,
     DispatchKey,
+    gets_generated_inplace_meta_kernel,
     gets_generated_out_inplace_wrapper,
     is_cuda_dispatch_key,
     NativeFunction,
@@ -86,6 +86,9 @@ def gen_registration_headers(
         headers.append("#include <ATen/Functions.h>")
 
     headers.append("#include <c10/macros/Macros.h>")
+    if has_native_aot and backend_index.dispatch_key != DispatchKey.CUDA:
+        headers.append("#include <ATen/NativeAotStubs.h>")
+        headers.append("#include <ATen/Context.h>")
     return headers
 
 
@@ -427,16 +430,7 @@ class RegisterDispatchKey:
             inplace_meta = False
             gets_out_inplace_wrapper = False
             if not self.backend_index.has_kernel(f):
-                if (
-                    self.backend_index.dispatch_key == DispatchKey.Meta
-                    and f.func.kind() is SchemaKind.inplace
-                    and
-                    # Defer to composites for meta implementation
-                    not f.has_composite_kernel
-                    and
-                    # Inplace list operations are not supported
-                    len(f.func.returns) == 1
-                ):
+                if gets_generated_inplace_meta_kernel(f, self.backend_index):
                     inplace_meta = True
                 elif (
                     not self.backend_index.use_out_as_primary
@@ -538,6 +532,7 @@ return {sig.name()}({", ".join(e.expr for e in translate(cpp_sig.arguments(), si
                     )
 
                 device_guard = "// DeviceGuard omitted"  # default
+                device_guarded = False
                 if f.device_guard and self.backend_index.device_guard:
                     has_tensor_options = any(
                         isinstance(a, TensorOptionsArguments)
@@ -578,16 +573,28 @@ return {sig.name()}({", ".join(e.expr for e in translate(cpp_sig.arguments(), si
                         )
                         if device_of is not None:
                             device_guard = f"const OptionalDeviceGuard device_guard(device_of({device_of}));"
+                            device_guarded = True
 
                 aot_consultation = ""
                 aot_manifest = self.native_aot_manifests.get(str(f.func.name))
                 if aot_manifest is not None and not aot_manifest.structured:
-                    from torchgen.native_aot import gen_stub_consultation
+                    from torchgen.native_aot import (
+                        first_tensor_arg,
+                        gen_stub_consultation,
+                    )
 
                     aot_consultation = gen_stub_consultation(
                         aot_manifest,
                         ", ".join(a.name for a in sig.arguments()),
                         returns_type=returns_type,
+                        return_arg=(
+                            f.func.arguments.self_arg.argument.name
+                            if f.func.kind() == SchemaKind.inplace
+                            and f.func.arguments.self_arg
+                            else None
+                        ),
+                        tensor_arg=first_tensor_arg(f),
+                        device_guarded=device_guarded,
                     )
                 return f"""\
 namespace {{

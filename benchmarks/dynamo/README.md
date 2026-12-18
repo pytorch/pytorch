@@ -141,7 +141,7 @@ Prefill and decode require `--inference` and a backend. They reject `--amp`,
 `--dynamic-batch-only`, `--dynamic-shapes`, `--enable-activation-checkpointing`,
 `--export`, `--export-aot-inductor`, `--export-nativert`, `--find-batch-sizes`,
 `--fsdp`, `--multiprocess`, `--optimus`, `--quantization`,
-`--recompile-profiler`, `--tolerance`, `--torchscript-jit-trace`,
+`--recompile-profiler`, `--tolerance`,
 `--trace-on-xla`, `--unbacked-batch-only`, and `--xla`.
 
 CSV `abs_latency` and `eager_latency` are milliseconds for all
@@ -242,7 +242,8 @@ Both use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
 Accuracy checks require exactly one result matching the baseline for each
 supported model. Update both phase baselines with
 `python benchmarks/dynamo/ci_expected_accuracy/update_expected.py <commit-sha>`,
-using a SHA with completed `inductor-periodic` accuracy artifacts.
+using a SHA with completed `inductor-periodic` accuracy artifacts. The updater
+merges rows. When dropping a model, remove its baseline row manually.
 Performance CSV names end in `_<phase>_tp2_performance.csv`.
 Use the numeric periodic run ID with `perf_cli.py summary` or `repro`; branch
 discovery and `launch` still select the nightly workflows. Automatic baseline
@@ -250,4 +251,4 @@ selection requires a successful TP performance job on the same runner hardware;
 unrelated failures elsewhere in the periodic workflow do not exclude that run.
 Comparisons pair the same hardware, phase, TP degree, model, batch size, prompt
 length, and decode length. Reproduction commands preserve those workload
-dimensions.
+dimensions except for the placeholder batch size of zero on failure rows.

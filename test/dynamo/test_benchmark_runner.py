@@ -23,14 +23,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from packaging.version import Version
-
 import torch
 from torch._dynamo.testing import (
     AotEagerAndRecordGraphs,
     CompileCounter,
     CompileCounterWithBackend,
 )
+from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -408,6 +407,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         clock = [0.0]
         result = {}
         warmup_times = []
+        collect_outputs_calls = []
         timed = common.timed
 
         def measure_warmup(*args, **kwargs):
@@ -426,7 +426,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             def pick_grad(self, name, is_training):
                 return contextlib.nullcontext()
 
-            def generate(self, model, inputs, collect_outputs=False):
+            def generate(self, model, inputs, collect_outputs=True):
+                collect_outputs_calls.append(collect_outputs)
                 return model(inputs)
 
             def get_workload(self, example_inputs, *, is_performance=False):
@@ -483,6 +484,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
+        self.assertEqual(collect_outputs_calls, [False] * 6)
         self.assertEqual(calls["setup"], 6 if prefill else 0)
         self.assertEqual(calls["eager"], 1)
         self.assertEqual(calls["compiled"], 5)
@@ -522,9 +524,11 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
         return TextGenerationCacheModel(model, 2, 4, 11).eval()
 
     def _decode_inputs(self, device):
+        from benchmarks.dynamo.huggingface_llm_models import _decode_ids
+
         return {
             "input_ids": torch.randint(0, 32, (2, 4), device=device),
-            "decode_ids": torch.randint(0, 32, (2, 5), device=device),
+            "decode_ids": _decode_ids(32, 2, 5, device),
         }
 
     @contextlib.contextmanager
@@ -803,11 +807,34 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
                 ],
             )
 
-    def test_whisper_turbo_skips_training(self):
+    @parametrize("training", (True, False))
+    def test_whisper_turbo_sweep(self, training):
         runner = self.huggingface.HuggingfaceRunner()
-        skipped = runner.skip_not_suitable_for_training_models
-        self.assertIn("openai/whisper-large-v3-turbo", skipped)
-        self.assertNotIn("openai/whisper-tiny", skipped)
+        # Isolate the training filter from the separate CPU skip list.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(vars(common)),
+            mock.patch.dict(os.environ),
+            mock.patch.dict(runner._skip["device"], cpu=set()),
+            mock.patch.object(common, "print_summary"),
+            mock.patch.object(subprocess, "check_call") as launch,
+        ):
+            args = common.parse_args(
+                [
+                    "-dcpu",
+                    "--backend=eager",
+                    "--performance",
+                    "--training" if training else "--inference",
+                    "--filter=^openai/whisper-",
+                    f"--output={tmp}/results.csv",
+                ]
+            )
+            common.run(runner, args)
+        models = {call.args[0][-1] for call in launch.call_args_list}
+        expected = {"--only=openai/whisper-tiny"}
+        if not training:
+            expected.add("--only=openai/whisper-large-v3-turbo")
+        self.assertEqual(models, expected)
 
     @parametrize("mode", ("prefill", "decode"))
     def test_phase_requires_inference_backend(self, mode):
@@ -905,6 +932,10 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         )
         if mode == "decode":
             self.assertEqual(inputs["decode_ids"].shape, (3, 128))
+            for step in range(3):
+                tokens = inputs["decode_ids"][:, step : step + 1]
+                self.assertTrue(tokens.is_contiguous())
+                self.assertEqual(tokens.data_ptr() % 16, 0)
         else:
             self.assertNotIn("decode_ids", inputs)
 
@@ -1134,12 +1165,12 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
                 "--batch-size=2",
                 "--prompt-length=7",
                 "--log-operator-inputs",
-                f"--output={tmp}/results.csv",
+                f"--output-directory={tmp}",
                 *extra,
                 mode=mode,
             )
             common.run(runner, args)
-            self.assertGreaterEqual(run_forward.call_count, 2)
+            self.assertEqual(run_forward.call_count, 2)
             self.assertEqual(setup.call_count, run_forward.call_count)
             log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
             self.assertIn("aten.", log.read_text())
@@ -2578,10 +2609,27 @@ class TestTensorParallelPerfCli(TestCase):
         with mock.patch.object(perf, "gh", return_value=output):
             selected = perf.get_perf_jobs(perf.get_run_jobs(5, attempt))
         resolved = [(job["attempt"], job["job_id"]) for job in selected]
-        self.assertEqual(resolved, [(1, 1), (2, 4)] if attempt is None else [(1, 1)])
-        url = perf.s3_artifact_url(5, selected[0])
-        self.assertIn("/5/1/artifact/", url)
-        self.assertTrue(url.endswith("_1.zip"))
+        expected = [(1, 1), (2, 4)] if attempt is None else [(1, 1)]
+        self.assertEqual(resolved, expected)
+        for job, (run_attempt, job_id) in zip(selected, expected, strict=True):
+            url = perf.s3_artifact_url(5, job)
+            self.assertIn(f"/5/{run_attempt}/artifact/", url)
+            self.assertTrue(url.endswith(f"_{job_id}.zip"))
+
+    @parametrize("attempt", (-1, 0, 2))
+    def test_rejects_unknown_attempt(self, attempt):
+        perf = self.perf_cli
+        with mock.patch.object(perf, "gh", return_value=json.dumps(self._job())):
+            with self.assertRaisesRegex(SystemExit, f"has no attempt {attempt}"):
+                perf.get_run_jobs(5, attempt)
+
+    def test_unstarted_jobs_keep_their_own_status(self):
+        perf = self.perf_cli
+        jobs = [self._job(conclusion="cancelled"), self._job(job_id=2, attempt=2)]
+        with mock.patch.object(
+            perf, "gh", return_value="\n".join(map(json.dumps, jobs))
+        ):
+            self.assertEqual(perf.get_run_jobs(5), [jobs[1]])
 
     def test_periodic_baseline_matches_tp_hardware(self):
         perf = self.perf_cli
@@ -2601,9 +2649,14 @@ class TestTensorParallelPerfCli(TestCase):
                     runs,
                 ],
             ) as gh,
-            mock.patch.object(perf, "get_run_jobs", side_effect=jobs.__getitem__),
+            mock.patch.object(
+                perf,
+                "get_run_jobs",
+                side_effect=lambda run_id, attempt=None: jobs[run_id],
+            ) as get_jobs,
         ):
-            self.assertEqual(perf.resolve_baseline(5), 2)
+            self.assertEqual(perf.resolve_baseline(5, 1), 2)
+        self.assertEqual(get_jobs.call_args_list[0].args, (5, 1))
         args = gh.call_args.args
         self.assertEqual(args[args.index("--workflow") + 1], "123")
         self.assertEqual(args[args.index("--status") + 1], "completed")
@@ -2640,7 +2693,7 @@ class TestTensorParallelPerfCli(TestCase):
         )
         with (
             mock.patch.object(perf, "_resolve_head_runs", return_value={"a10g-4": 5}),
-            mock.patch.object(perf, "resolve_baseline", return_value=2),
+            mock.patch.object(perf, "resolve_baseline", return_value=2) as resolve,
             mock.patch.object(perf, "get_run_jobs", return_value=jobs) as get_jobs,
             mock.patch.object(perf, "download_and_extract_csvs", return_value=csvs),
             mock.patch.object(perf, "fetch_run_meta"),
@@ -2651,6 +2704,7 @@ class TestTensorParallelPerfCli(TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             perf.cmd_summary(args)
+        resolve.assert_called_once_with(5, 1)
         # --attempt applies to the head run; the baseline uses its latest attempt.
         calls = [call.args for call in get_jobs.call_args_list]
         self.assertEqual(calls, [(5, 1), (2, None)])
