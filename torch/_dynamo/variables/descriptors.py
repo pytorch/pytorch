@@ -1191,7 +1191,11 @@ class MemberDescriptorVariable(DescriptorVariable):
             result = entry.getter(obj, tx)
             if result is not None:
                 return result
-        cls_name = obj.python_type_name()
+        # PyMember_GetOne formats the type with tp_name, and with %T since 3.13.
+        if sys.version_info >= (3, 13):
+            cls_name = obj.python_qualified_name()
+        else:
+            cls_name = obj.python_type_name()
         missing_msg = f"'{cls_name}' object has no attribute '{attr_name}'"
         # A slot written or deleted during tracing is only in side effects.
         se = tx.output.side_effects

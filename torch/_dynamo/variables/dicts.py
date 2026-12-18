@@ -1192,6 +1192,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             size = len(self.items)
             value = self.items.setdefault(key, x)
             if len(self.items) != size:
+                # Recorded after the insert, as in dict_popitem: a rejected
+                # mutation raises Unsupported and analysis restarts with new VTs.
                 tx.output.side_effects.mutation(self)
                 return x
         if value is not None and type(value) is not variables.DeletedVariable:
