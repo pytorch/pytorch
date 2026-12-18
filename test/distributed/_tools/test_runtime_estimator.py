@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 from torch import nn, optim
@@ -59,6 +60,32 @@ class SimpleCNN(nn.Module):
         x = nn.functional.relu(self.fc2(x))
         x = self.fc3(x)
         return x
+
+
+class TestRooflineWithoutAccelerator(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _estimate(self, gpu_type: str | None) -> float:
+        with (
+            FakeTensorMode(),
+            patch("torch.accelerator.is_available", return_value=False),
+        ):
+            x = torch.empty(16, 16)
+            estimator = RuntimeEstimator(gpu_type=gpu_type)
+            with estimator("operator-level-cost-model"):
+                torch.mm(x, x)
+            return estimator.total_runtime
+
+    def test_pinned_gpu(self):
+        self.assertGreater(self._estimate("NVIDIA H100"), 0)
+
+    def test_unknown_gpu(self):
+        with self.assertRaisesRegex(ValueError, "not found in datasheet"):
+            self._estimate("unknown")
+
+    def test_no_gpu_type(self):
+        with self.assertRaisesRegex(AssertionError, "Roofline estimation needs"):
+            self._estimate(None)
 
 
 class TestRuntimeEstimator(TestCase):
