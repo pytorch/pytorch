@@ -1286,11 +1286,6 @@ def aot_module_simplified(
         def forward(*runtime_args: tuple[Any]) -> Any:
             return runtime_fn([*params_buffers_flat, *runtime_args])
 
-    # Just for convenience
-    forward.zero_grad = mod.zero_grad  # type: ignore[attr-defined]
-    forward.named_parameters = mod.named_parameters  # type: ignore[attr-defined]
-    forward.named_buffers = mod.named_buffers  # type: ignore[attr-defined]
-
     # Add a serialize function
     def grab_serialize_fn(fn: Any) -> Callable[..., Any] | None:
         if isinstance(fn, SerializableCompiledFunction):
