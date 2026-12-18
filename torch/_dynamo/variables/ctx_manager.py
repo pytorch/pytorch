@@ -157,24 +157,38 @@ class ContextWrappingVariable(VariableTracker):
             ),
         ):
             skip_frame = not self.can_reconstruct_as_decorator()
-            # Stack values are rebuilt before outer with blocks are re-entered.
-            # Rebuilding a grad decorator can change the mode those blocks save,
-            # and autocast can pick up the wrong default dtype.
+            # AOT may lose inference tensor semantics across a continuation.
+            # Check the enclosing contexts of inlined callers as well.
             current: InstructionTranslatorBase | None = tx
             while current is not None and not skip_frame:
-                skip_frame = bool(current.block_stack)
+                skip_frame = any(
+                    isinstance(block.with_context, InferenceModeVariable)
+                    for block in current.block_stack
+                )
                 current = current.parent
+            if not tx.one_graph and not tx.error_on_graph_break:
+                warning_once(
+                    log,
+                    "Dynamo cannot compile this context manager decorator target. "
+                    + (
+                        "Running the entire frame eagerly; subsequent calls may retrace."
+                        if skip_frame
+                        else "Running the unsupported operation eagerly."
+                    ),
+                )
             unimplemented(
                 gb_type="Unsupported context manager decorator target",
                 context=f"Decorator: {self}, target: {args[0]}",
-                explanation="Dynamo cannot trace this context manager decorating the given callable.",
+                explanation=(
+                    "Dynamo supports decorating Python functions and methods, "
+                    "but cannot trace this target. With fullgraph=True, "
+                    "compilation stops at this call."
+                ),
                 hints=[
                     "Use the same context manager in a with block around the call.",
+                    "Run eagerly to preserve the decorator's gradient behavior.",
                     *graph_break_hints.SUPPORTABLE,
                 ],
-                # Uncached frame skips can retrace on each call. Keep the
-                # diagnostic in counters without logging on every iteration.
-                log_warning=not skip_frame,
                 skip_frame=skip_frame,
                 preserve_skip_frame_after_inline=skip_frame,
                 # Other calls to this code may bypass the decorator entirely.
@@ -201,7 +215,7 @@ class ContextWrappingVariable(VariableTracker):
             raise AssertionError("Unexpected arg type")
 
     def can_reconstruct_as_decorator(self) -> bool:
-        # Can this decorator be rebuilt outside any active with blocks?
+        # Can this decorator be rebuilt before surrounding contexts re-enter?
         # Replaying constructor effects can lose the prior state (saved
         # tensor hooks), or reconstruction can drop __call__ (record_function).
         return False
@@ -733,18 +747,26 @@ class GradModeVariable(ContextWrappingVariable):
         initialized: bool = True,
         **kwargs: Any,
     ) -> None:
+        # Both stack and local reconstruction call fn_name() with target_values.
+        # Only set_grad_enabled takes a mode and mutates state at construction.
+        self.mode = target_values[0]
         super().__init__(
-            target_values=target_values, initial_values=initial_values, **kwargs
+            target_values=target_values if initialized else (),
+            initial_values=initial_values,
+            **kwargs,
         )
         self.initialized = initialized
         install_guard(self._guards_singleton)
 
     def can_reconstruct_as_decorator(self) -> bool:
         # set_grad_enabled changes mode before the decorator is applied.
-        return not self.initialized
+        # During tracing, ambient inference mode can look like no_grad.
+        # Compiling a resumed enable_grad wrapper in that case can attach
+        # gradients to inference tensors under AOTAutograd.
+        return not self.initialized and (not self.mode or torch.is_grad_enabled())
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        self._call_func(tx, self.target_values)
+        self._call_func(tx, [self.mode])
         return variables.ConstantVariable.create(None)
 
     def exit(
@@ -759,7 +781,8 @@ class GradModeVariable(ContextWrappingVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self._call_func(tx, self.initial_values)  # undo eager initialization
+        if self.initialized:
+            self._call_func(tx, self.initial_values)  # undo eager initialization
         return super().call_function(tx, args, kwargs)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:
@@ -777,10 +800,12 @@ class GradModeVariable(ContextWrappingVariable):
         return "torch"
 
     def fn_name(self) -> str:
-        return "set_grad_enabled"
+        return self.python_type().__name__
 
     def python_type(self) -> type:
-        return torch.set_grad_enabled
+        if self.initialized:
+            return torch.set_grad_enabled
+        return torch.enable_grad if self.mode else torch.no_grad
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -1231,6 +1256,12 @@ class AutocastModeVariable(ContextWrappingVariable):
             else:
                 target_values.append(arg)
 
+        # Eager captures defaults at construction, even when the decorator
+        # is applied after leaving the context that supplied those defaults.
+        if target_values[1] is None:
+            target_values[1] = torch.get_autocast_dtype(target_values[0])
+        if target_values[3] is None:
+            target_values[3] = torch.is_autocast_cache_enabled()
         var = AutocastModeVariable(target_values, initial_values=None, **kwargs)
         return var
 

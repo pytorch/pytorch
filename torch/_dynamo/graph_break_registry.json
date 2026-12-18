@@ -3424,9 +3424,10 @@
     {
       "Gb_type": "Unsupported context manager decorator target",
       "Context": "Decorator: {self}, target: {args[0]}",
-      "Explanation": "Dynamo cannot trace this context manager decorating the given callable.",
+      "Explanation": "Dynamo supports decorating Python functions and methods, but cannot trace this target. With fullgraph=True, compilation stops at this call.",
       "Hints": [
         "Use the same context manager in a with block around the call.",
+        "Run eagerly to preserve the decorator's gradient behavior.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

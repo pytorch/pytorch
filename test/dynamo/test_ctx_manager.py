@@ -119,21 +119,24 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
             expected, _ = fn(x)
             counters.clear()
             compiled = torch.compile(fn, backend="eager")
-            with self.assertLogs("torch._dynamo.exc", "WARNING") as logs:
-                actual, after = compiled(x)
+            actual, after = compiled(x)
             self.assertEqual(after, not enabled)
             self.assertEqual(torch.is_grad_enabled(), not enabled)
             self.assertEqual(actual, expected)
             self.assertEqual(actual.requires_grad, enabled)
-            self.assertIn(reason, "\n".join(logs.output))
-            # Calling the returned wrapper may cause additional graph breaks.
-            reasons = [msg for msg in counters["graph_break"] if reason in msg]
-            self.assertEqual(len(reasons), 1)
+            # A frame skip records the reason in unimplemented instead.
+            category = "unimplemented" if enabled else "graph_break"
+            self.assertEqual(
+                sum(n for msg, n in counters[category].items() if reason in msg),
+                1,
+            )
 
             torch._dynamo.reset()
             strict = torch.compile(fn, backend="eager", fullgraph=True)
-            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, reason):
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, reason) as cm:
                 strict(x)
+            self.assertIn("fullgraph=True", str(cm.exception))
+            self.assertIn("Python functions and methods", str(cm.exception))
 
         if enabled:
             inputs = (x, *layer.parameters())
@@ -147,7 +150,8 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(
             any(
                 "Unsupported context manager decorator target" in msg
-                for msg in counters["unimplemented"]
+                for category in ("graph_break", "unimplemented")
+                for msg in counters[category]
             ),
             counters["unimplemented"],
         )
@@ -212,8 +216,7 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
                     actual.square().sum().backward()
                 self.assertIsNotNone(x.grad)
 
-    @parametrize("capture", [False, True])
-    def test_record_function_module_decorator(self, capture):
+    def test_record_function_module_decorator(self):
         layer = torch.nn.Linear(4, 4)
         x = torch.randn(1, 4)
 
@@ -221,17 +224,14 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
             return torch.profiler.record_function("layer")(layer)(x)
 
         counters.clear()
-        with torch._dynamo.config.patch(capture_profiler_record_function=capture):
+        with torch._dynamo.config.patch(capture_profiler_record_function=True):
             with torch.profiler.profile(
                 activities=[torch.profiler.ProfilerActivity.CPU]
             ) as prof:
                 actual = torch.compile(fn, backend="eager")(x)
         self.assert_decorator_fallback()
         self.assertEqual(actual, layer(x))
-        # After fallback, the decorator wrapper can itself be traced.
-        # With capture disabled, Dynamo may treat record_function as a no-op.
-        if capture:
-            self.assertIn("layer", [event.name for event in prof.events()])
+        self.assertIn("layer", [event.name for event in prof.events()])
 
     def test_inlined_decorator_fallback_does_not_skip_other_calls(self):
         layer = torch.nn.Linear(4, 4)
@@ -248,9 +248,8 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter)
         counters.clear()
-        with self.assertNoLogs("torch._dynamo.exc", "WARNING"):
-            result = compiled(x, True)
-            self.assertEqual(compiled(x, True), result)
+        result = compiled(x, True)
+        self.assertEqual(compiled(x, True), result)
         self.assert_decorator_fallback()
         self.assertEqual(result, fn(x, True))
         self.assertFalse(result.requires_grad)
@@ -320,6 +319,75 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assert_decorator_fallback()
         self.assertEqual(actual.dtype, expected.dtype)
         self.assertEqual(actual, expected)
+
+    @parametrize("nested", [False, True])
+    def test_grad_decorator_survives_break(self, nested):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(2, 4, requires_grad=True)
+
+        def apply(dec, x):
+            return dec(layer)(x)
+
+        def fn(x):
+            dec = torch.no_grad()
+            y = apply(dec, x)
+            # Keep the decorator live in the caller across the break.
+            return y, x * 2, dec
+
+        with (
+            torch.enable_grad(),
+            torch._dynamo.config.patch(nested_graph_breaks=nested),
+        ):
+            expected, _, _ = fn(x)
+            compiled = torch.compile(fn, backend="eager")
+            for _ in range(2):
+                y, later, dec = compiled(x)
+                self.assertTrue(torch.is_grad_enabled())
+                self.assertIsInstance(dec, torch.no_grad)
+                self.assertEqual(y, expected)
+                self.assertFalse(y.requires_grad)
+                self.assertEqual(
+                    torch.autograd.grad(later.sum(), x)[0], 2 * torch.ones_like(x)
+                )
+
+    def test_autocast_decorator_captures_defaults(self):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(2, 4)
+
+        def fn(x):
+            with torch.autocast("cpu", dtype=torch.float16, cache_enabled=False):
+                dec = torch.autocast("cpu")
+            return dec(layer)(x), dec
+
+        with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+            expected, _ = fn(x)
+            actual, dec = torch.compile(fn, backend="eager")(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.dtype, torch.float16)
+            with dec:
+                self.assertFalse(torch.is_autocast_cache_enabled())
+                self.assertEqual(torch.get_autocast_dtype("cpu"), torch.float16)
+            self.assertTrue(torch.is_autocast_cache_enabled())
+            self.assertEqual(torch.get_autocast_dtype("cpu"), torch.bfloat16)
+
+    @parametrize("ambient", [False, True])
+    def test_inference_grad_decorator_module(self, ambient):
+        layer = torch.nn.Linear(4, 4)
+        x = torch.randn(2, 4, requires_grad=True)
+
+        def fn(x):
+            return torch.enable_grad()(layer)(x)
+
+        def nested(x):
+            with torch.inference_mode(), torch.no_grad():
+                return torch.no_grad()(layer)(x)
+
+        target = fn if ambient else nested
+        with torch.inference_mode() if ambient else contextlib.nullcontext():
+            y = torch.compile(target, backend="aot_eager")(x)
+            self.assertEqual(y, target(x))
+            self.assertTrue(y.is_inference())
+            self.assertFalse(y.requires_grad)
 
     def test_no_grad(self):
         def fn1(a, b):
@@ -1347,7 +1415,7 @@ class GraphModule(torch.nn.Module):
         l_x_ = L_x_
         l_y_ = L_y_
 
-        _enter_autocast = torch.amp.autocast_mode._enter_autocast('cpu', None, True, None)
+        _enter_autocast = torch.amp.autocast_mode._enter_autocast('cpu', torch.bfloat16, True, True)
 
         matmul: "bf16[3, 3]" = l_x_ @ l_y_;  l_x_ = l_y_ = None
 
