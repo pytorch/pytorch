@@ -476,10 +476,13 @@ static void sort_out_mps_impl(const Tensor& self,
 
   const bool use_radix =
       should_use_radix(sort_size, self.element_size(), elems_per_tg, self.is_floating_point(), n_rows);
-  // float32 uses the comparator-free keyed merge wherever the heuristic picks
-  // merge over radix (multi-block, direct-final).
+  // Non-stable float32 uses the comparator-free keyed merge wherever the
+  // heuristic picks merge over radix (multi-block, direct-final). Stable
+  // requests stay on the non-keyed path because mb_sort_block_fkey invokes
+  // block_merge_sort with STABLE=false.
   const bool direct_final = is_last_dim || sel.count == 1;
-  const bool keyed = self.scalar_type() == at::kFloat && !use_radix && sort_size > elems_per_tg && direct_final;
+  const bool keyed =
+      self.scalar_type() == at::kFloat && !stable_kernel && !use_radix && sort_size > elems_per_tg && direct_final;
 
   if (use_radix) {
     sort_radix(self, out_vals, out_inds, dim, descending, sort_size, sel);
