@@ -2,7 +2,8 @@
 name: linux-binary-test-rocm
 
 # Reusable ROCm manywheel binary test. The builder image is the job container,
-# so the runner needs no Docker daemon.
+# so the runner needs no Docker daemon. A private-registry build uses the public
+# GHCR copy of that same tag (ghcr.io/pytorch/ci-image:<image>-<tag>).
 
 on:
   workflow_call:
@@ -40,10 +41,10 @@ on:
         default: ""
         type: string
         description: |
-          Registry host prefix (with trailing slash) prepended to the
-          pytorch/<image> path. Empty means Docker Hub. The job image is
-          pulled before any step, so a login cannot run first. A non-empty
-          host skips the test instead of failing the pull.
+          Registry host prefix from the caller. Empty means the Docker Hub
+          tag, which the runner can pull. A non-empty host is the private
+          registry. The job image is pulled before any step, so this job
+          pulls the public GHCR copy of that tag instead of logging in.
       DESIRED_PYTHON:
         required: false
         type: string
@@ -62,13 +63,12 @@ permissions:
 
 jobs:
   test:
-    # Empty host is Docker Hub, which the runner can pull. A private host
-    # would be pulled before the login step, so skip instead of failing.
-    if: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST == '' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     container:
-      image: ${{ format('{0}pytorch/{1}:{2}', inputs.DOCKER_IMAGE_REGISTRY_HOST, inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) }}
+      # Private host: ghcr.io/pytorch/ci-image:<image>-<tag-prefix>, and the
+      # prefix already ends in -<docker-tree hash>. Empty host: Docker Hub.
+      image: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST == '' && format('pytorch/{0}:{1}', inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) || format('ghcr.io/pytorch/ci-image:{0}-{1}', inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) }}
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: ${{ inputs.PACKAGE_TYPE }}
@@ -76,7 +76,7 @@ jobs:
       INDEX_SUBFOLDER: ${{ inputs.INDEX_SUBFOLDER }}
       GPU_ARCH_VERSION: ${{ inputs.GPU_ARCH_VERSION }}
       GPU_ARCH_TYPE: ${{ inputs.GPU_ARCH_TYPE }}
-      DOCKER_IMAGE: ${{ format('{0}pytorch/{1}:{2}', inputs.DOCKER_IMAGE_REGISTRY_HOST, inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) }}
+      DOCKER_IMAGE: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST == '' && format('pytorch/{0}:{1}', inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) || format('ghcr.io/pytorch/ci-image:{0}-{1}', inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) }}
       SKIP_ALL_TESTS: 1
       DESIRED_PYTHON: ${{ inputs.DESIRED_PYTHON }}
       ALPINE_IMAGE: "308535385114.dkr.ecr.us-east-1.amazonaws.com/tool/alpine"
@@ -141,11 +141,3 @@ jobs:
           OUTPUT_SCRIPT=/run.sh bash .ci/pytorch/binary_linux_test.sh
           source "${BINARY_ENV_FILE}"
           bash -x /run.sh
-
-  skip-private-registry:
-    if: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST != '' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Explain the skip
-        run: |
-          echo "::warning::ROCm manywheel test skipped: the builder image is not on Docker Hub, and this runner pulls the job image before it can log in."
