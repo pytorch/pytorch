@@ -19,13 +19,18 @@ from torch._inductor.ir import (
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import ops, V
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 from torch.testing._internal.inductor_utils import HAS_CPU
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
 
+@instantiate_parametrized_tests
 class TestDependencies(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -51,6 +56,25 @@ class TestDependencies(InductorTestCase):
     def tearDown(self):
         self._stack.close()
         super().tearDown()
+
+    @parametrize("lower,hint,expected", [(4, None, 4), (0, None, 0), (4, 6, 6)])
+    def test_unbacked_dependency_size_hint(self, lower, hint, expected):
+        shape_env = self._graph.sizevars.shape_env
+        batch = shape_env.create_unbacked_symint()
+        size = batch.node.expr
+        shape_env.constrain_symbol_range(size, lower, 8)
+        if hint is not None:
+            shape_env._set_unbacked_var_to_hint_override(batch, hint)
+
+        name = "buf"
+        self._graph.name_to_buffer[name] = self._create_buffer(name, (size,))
+        index = sympy_index_symbol("i")
+        dep = MemoryDep(name, index, (index,), (size,))
+
+        self.assertEqual(
+            self._graph.get_dep_size_hint(dep, count_bytes=False), expected
+        )
+        self.assertEqual(self._graph.get_dep_size_hint(dep), 4 * expected)
 
     def test_bucketize_dependencies_no_sorter(self):
         offsets = self._create_buffer("offsets", (1025,), torch.int32)
