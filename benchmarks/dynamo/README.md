@@ -140,7 +140,7 @@ Prefill and decode require `--inference` and a backend. They reject `--amp`,
 `--dynamic-batch-only`, `--dynamic-shapes`, `--enable-activation-checkpointing`,
 `--export`, `--export-aot-inductor`, `--export-nativert`, `--find-batch-sizes`,
 `--fsdp`, `--multiprocess`, `--optimus`, `--quantization`,
-`--recompile-profiler`, `--tolerance`, `--torchscript-jit-trace`,
+`--recompile-profiler`, `--tolerance`,
 `--trace-on-xla`, `--unbacked-batch-only`, and `--xla`.
 
 CSV `abs_latency` and `eager_latency` are milliseconds for all

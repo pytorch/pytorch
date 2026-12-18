@@ -15,10 +15,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from packaging.version import Version
-
 import torch
 from torch._dynamo.testing import CompileCounter
+from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -134,6 +133,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         clock = [0.0]
         result = {}
         warmup_times = []
+        collect_outputs_calls = []
         timed = common.timed
 
         def measure_warmup(*args, **kwargs):
@@ -152,7 +152,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             def pick_grad(self, name, is_training):
                 return contextlib.nullcontext()
 
-            def generate(self, model, inputs, collect_outputs=False):
+            def generate(self, model, inputs, collect_outputs=True):
+                collect_outputs_calls.append(collect_outputs)
                 return model(inputs)
 
             def get_workload(self, example_inputs, *, is_performance=False):
@@ -209,6 +210,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
+        self.assertEqual(collect_outputs_calls, [False] * 6)
         self.assertEqual(calls["setup"], 6 if prefill else 0)
         self.assertEqual(calls["eager"], 1)
         self.assertEqual(calls["compiled"], 5)
@@ -311,9 +313,11 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
         return TextGenerationCacheModel(model, 2, 4, 11).eval()
 
     def _decode_inputs(self, device):
+        from benchmarks.dynamo.huggingface_llm_models import _decode_ids
+
         return {
             "input_ids": torch.randint(0, 32, (2, 4), device=device),
-            "decode_ids": torch.randint(0, 32, (2, 5), device=device),
+            "decode_ids": _decode_ids(32, 2, 5, device),
         }
 
     def _decode(self, model, example_inputs):
@@ -654,6 +658,10 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(batch_size, 3)
         if mode == "decode":
             self.assertEqual(inputs["decode_ids"].shape, (3, 128))
+            for step in range(3):
+                tokens = inputs["decode_ids"][:, step : step + 1]
+                self.assertTrue(tokens.is_contiguous())
+                self.assertEqual(tokens.data_ptr() % 16, 0)
         else:
             self.assertNotIn("decode_ids", inputs)
 
@@ -832,12 +840,12 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
                 "--batch-size=2",
                 "--prompt-length=7",
                 "--log-operator-inputs",
-                f"--output={tmp}/results.csv",
+                f"--output-directory={tmp}",
                 *extra,
                 mode=mode,
             )
             common.run(runner, args)
-            self.assertGreaterEqual(run_forward.call_count, 2)
+            self.assertEqual(run_forward.call_count, 2)
             self.assertEqual(setup.call_count, run_forward.call_count)
             log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
             self.assertIn("aten.", log.read_text())
