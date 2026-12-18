@@ -8958,12 +8958,9 @@ class GraphModule(torch.nn.Module):
     @skip_on_cpu
     @skip_on_mps  # asserts TritonTemplateKernel layout-freezing internal
     def test_flex_attention_always_freezes_layout(self, device):
-        """Test that flex attention always freezes FlexibleLayout inputs.
-
-        When always_freeze_layout=True on flex attention templates,
-        get_stride_and_maybe_freeze_layout should freeze FlexibleLayout
-        immediately rather than using layout constraints.
-        """
+        """Every input whose strides the flex attention template reads must
+        have a FixedLayout by then, whether it was frozen before reaching
+        get_stride_and_maybe_freeze_layout or by it (always_freeze_layout)."""
         from torch._inductor import ir
         from torch._inductor.select_algorithm import TritonTemplateKernel
 
@@ -8974,19 +8971,12 @@ class GraphModule(torch.nn.Module):
         key = torch.randn(B, H, S, D, device=device, dtype=dtype)
         value = torch.randn(B, H, S, D, device=device, dtype=dtype)
 
-        flexible_layout_called = False
+        layouts = []
         orig_stride_call = TritonTemplateKernel.get_stride_and_maybe_freeze_layout
 
         def tracking_get_stride(self, node):
-            nonlocal flexible_layout_called
-            flexible_layout = isinstance(node.data.layout, ir.FlexibleLayout)
             result = orig_stride_call(self, node)
-            if flexible_layout:
-                flexible_layout_called = True
-                if not isinstance(node.data.layout, ir.FixedLayout):
-                    raise AssertionError(
-                        f"Expected FixedLayout, got {type(node.data.layout)}"
-                    )
+            layouts.append(node.data.layout)
             return result
 
         with patch.object(
@@ -8997,10 +8987,9 @@ class GraphModule(torch.nn.Module):
             compiled_flex = torch.compile(flex_attention, fullgraph=True)
             compiled_flex(query, key, value)
 
-        self.assertTrue(
-            flexible_layout_called,
-            "get_stride_and_maybe_freeze_layout should be called with FlexibleLayout nodes",
-        )
+        self.assertTrue(layouts, "expected the template to read input strides")
+        for layout in layouts:
+            self.assertIsInstance(layout, ir.FixedLayout)
 
     @unittest.skip(
         "Too large to run reliably in CI. Kept as a manual repro for #185262"
