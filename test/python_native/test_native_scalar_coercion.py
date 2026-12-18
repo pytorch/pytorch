@@ -8,6 +8,8 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
 
@@ -24,15 +26,16 @@ class TestNativeScalarCoercion(TestCase):
             for inplace in (False, True)
         ],
     )
+    @parametrize("shape", ((), (3,)))
     def test_float_scalar_coercion_precision(
-        self, dtype: torch.dtype, value: float, inplace: bool
+        self, dtype: torch.dtype, value: float, inplace: bool, shape: tuple[int, ...]
     ) -> None:
         from torch._native.registry import _scalar_arg_coercer
 
-        expected_dtype = torch.float64 if dtype is torch.float64 else torch.float32
+        expected_dtype = torch.float64
         op = torch.ops.aten.add_.Tensor if inplace else torch.ops.aten.add.Tensor
         args, result_dtype = _scalar_arg_coercer(op)(
-            (torch.ones(3, dtype=dtype), value)
+            (torch.ones(shape, dtype=dtype), value)
         )
         self.assertEqual(
             args[1], torch.tensor(value, dtype=expected_dtype), atol=0, rtol=0
@@ -41,11 +44,15 @@ class TestNativeScalarCoercion(TestCase):
 
     @parametrize("value", (7, 70000))
     def test_unsigned_scalar_wrap_preserves_the_value(self, value: int) -> None:
-        from torch._native.registry import _weak_wrap
+        from torch._native.registry import _scalar_arg_coercer
 
-        out = _weak_wrap(value, [torch.uint16], torch.uint16)
-        self.assertEqual(out.item(), value)
-        self.assertEqual(out.dtype, torch.uint16 if value == 7 else torch.int64)
+        args, _ = _scalar_arg_coercer(torch.ops.aten.add.Tensor)(
+            (torch.empty(3, dtype=torch.uint16), value)
+        )
+        self.assertEqual(args[1].item(), value)
+        self.assertTrue(torch._C._is_wrapped_number(args[1]))
+        self.assertFalse(torch._C._is_wrapped_number(torch.tensor(value)))
+        self.assertEqual(torch.result_type(*args), torch.uint16)
 
     @parametrize(
         "value",
@@ -56,12 +63,31 @@ class TestNativeScalarCoercion(TestCase):
             for offset in (-1, 0, 1)
         ],
     )
-    def test_fp32_rounding_matches_direct_tensor_cast(self, value: int | float) -> None:
+    @parametrize(
+        "route",
+        (
+            "native",
+            subtest("scalar", decorators=[skipIfNoCuteDSL]),
+            subtest("cpu", decorators=[skipIfNoCuteDSL]),
+        ),
+    )
+    def test_fp32_rounding_matches_direct_tensor_cast(
+        self, value: int | float, route: str
+    ) -> None:
         from torch._native.utils.scalar import f32
 
         dtype = torch.int64 if isinstance(value, int) else torch.float64
         expected = torch.tensor(value, dtype=dtype).float().item()
-        self.assertEqual(f32(value), expected, atol=0, rtol=0)
+        actual = f32(value)
+        if route != "native":
+            from torch._native.cutedsl.dtypes import cpu_scalar_arg, scalar_arg
+
+            actual = float(
+                scalar_arg(value, torch.float32)
+                if route == "scalar"
+                else cpu_scalar_arg(torch.tensor(value, dtype=dtype), torch.float32)
+            )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
     def test_integer_scalar_accepts_fraction_below_overflow(self) -> None:
         from torch._native.utils.scalar import check_scalar

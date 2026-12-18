@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cutlass
+import cutlass.cute as cute
 from cutlass import dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
@@ -10,6 +11,19 @@ from cutlass._mlir.dialects import llvm
 
 if TYPE_CHECKING:
     from .types import Scalar
+
+
+@cute.jit
+def storage_cast(value: Scalar, dtype: cutlass.Constexpr) -> Scalar:
+    if cutlass.const_expr(
+        dtype in (cutlass.Float16, cutlass.BFloat16)
+        and value.__class__.width >= 32
+        and value.__class__ is not cutlass.Float32
+    ):
+        value = round_float32(
+            value, round_to_odd=cutlass.const_expr(value.__class__ is cutlass.Float64)
+        )
+    return dtype(value)
 
 
 @dsl_user_op

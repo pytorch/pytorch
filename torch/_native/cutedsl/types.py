@@ -7,9 +7,10 @@ from cutlass._mlir import ir
 
 
 Scalar = cutlass.Numeric
-# Bind storage to the common dtype and compute to the computation dtype.
+# Bind storage to TI's common dtype, output to the output dtype, and compute to opmath.
 # Box scalar constants with the declared dtype before calling a functor.
 StorageScalar = Annotated[Scalar, "storage"]
+OutputScalar = Annotated[Scalar, "output"]
 ComputeScalar = Annotated[Scalar, "compute"]
 ScalarResult = Scalar | ir.Value
 MathResult = ScalarResult | tuple[ScalarResult, ...]

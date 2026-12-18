@@ -48,6 +48,38 @@ class TmaLayout(NamedTuple):
     rows_first: bool
 
 
+class IterationChunk(NamedTuple):
+    inputs: tuple[torch.Tensor, ...]
+    outputs: tuple[torch.Tensor, ...]
+    output_offset: int
+
+
+def iteration_chunks(
+    inputs: list[torch.Tensor], outputs: list[torch.Tensor], *, with_index: bool = False
+) -> list[IterationChunk]:
+    iterator = TensorIterator(
+        outputs=[*outputs],
+        const_inputs=inputs,
+        resize_outputs=False,
+        check_all_same_dtype=False,
+        check_all_same_device=False,
+        check_mem_overlap=False,
+        allow_cpu_scalars=True,
+        enforce_linear_iteration=with_index,
+    )
+    chunks = []
+    for sub in iterator.with_32bit_indexing():
+        views = [sub.operand_view(i) for i in range(sub.ntensors)]
+        chunks.append(
+            IterationChunk(
+                tuple(views[sub.noutputs :]),
+                tuple(views[: sub.noutputs]),
+                sub.data_offset(0),
+            )
+        )
+    return chunks
+
+
 class IterationLayout(NamedTuple):
     shape: Shape
     strides: tuple[Shape, ...]
