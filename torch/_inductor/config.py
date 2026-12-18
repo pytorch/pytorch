@@ -2436,6 +2436,17 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # With max-autotune, benchmark one-pass against one structural OUTER plan at
+    # first use instead of selecting the plan directly; unsupported AOT/C++
+    # wrappers then keep the ordinary one-pass reduction.
+    autotune_experimental_large_output_outer_reductions = (
+        os.environ.get(
+            "TORCHINDUCTOR_AUTOTUNE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS",
+            "0",
+        )
+        == "1"
+    )
+
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
