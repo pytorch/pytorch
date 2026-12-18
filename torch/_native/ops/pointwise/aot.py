@@ -80,7 +80,7 @@ class Arithmetic(NativeCoverage):
             grid += [
                 dict(spec, bf16_input=[0, 1])
                 for spec in grid
-                if spec["dtype"] == "float32"
+                if spec["layout"] == "dense" and spec["dtype"] == "float32"
             ]
         if self.ATEN_OP in _SCALAR_OPS:
             grid += [
@@ -146,7 +146,11 @@ class Arithmetic(NativeCoverage):
         return (
             _VIEWS.cpp_iterator_view(_CFG.ITERATION_DIMS)
             + f"""
-struct PointwiseAotMatch {{ int layout=0, work_per_thread=1, vec_bits=128, transpose=0, shape=0, scalar=0; bool host=false; }};
+struct PointwiseAotMatch {{
+  enum Layout {{ Unmatched, Dense, Tma, Scalar, MixedDense }} layout = Unmatched;
+  int work_per_thread=1, vec_bits=128, transpose=0, shape=0, scalar=0;
+  bool host=false;
+}};
 struct PointwiseAotPreset {{ at::ScalarType dtype; int64_t min_n; int work_per_thread, vec_bits; }};
 template <typename T> inline T pointwise_aot_scalar(const at::Tensor& t) {{
   return c10::fetch_and_cast<T>(t.scalar_type(), t.const_data_ptr());
@@ -181,7 +185,7 @@ inline PointwiseAotMatch pointwise_aot_match(
       }} else if (scalar.device() != vector.device() || dtype != vector.scalar_type() || scalar._is_zerotensor()) return m;
       if (out && out->is_alias_of(scalar) && at::get_overlap_status(*out, scalar) != at::MemOverlapStatus::No) return m;
       m = pointwise_aot_match({{&vector}}, out, props, scalar_presets);
-      m.layout = m.layout == 1 ? 3 : 0;
+      m.layout = m.layout == PointwiseAotMatch::Dense ? PointwiseAotMatch::Scalar : PointwiseAotMatch::Unmatched;
       m.scalar = index; m.host = scalar.is_cpu();
       return m;
     }}
@@ -211,7 +215,7 @@ inline PointwiseAotMatch pointwise_aot_match(
     for (const auto& p : presets) if (p.dtype == dtype && n >= p.min_n * fill) {{
       m.work_per_thread = p.work_per_thread; m.vec_bits = p.vec_bits;
     }}
-    if (n % (m.vec_bits / bits) == 0) m.layout = mixed ? 4 : 1;
+    if (n % (m.vec_bits / bits) == 0) m.layout = mixed ? PointwiseAotMatch::MixedDense : PointwiseAotMatch::Dense;
     return m;
   }}
   if (mixed || ref.dim() != 2 || (out ? !out->is_contiguous() : ref.stride(1) != 1)) return m;
@@ -235,7 +239,7 @@ inline PointwiseAotMatch pointwise_aot_match(
   const auto groups = (cols + {_CFG.TMA_TILE * _CFG.TMA_STAGES - 1}) / {_CFG.TMA_TILE * _CFG.TMA_STAGES};
   if (!splitting && (rows_first ? groups : rows / {_CFG.TMA_TILE}) > 65535) return m;
   const auto smem = ins.size() * ({_CFG.TMA_STAGES * _CFG.TMA_TILE**2} * width + {_CFG.TMA_SMEM_ALIGNMENT}) + {_CFG.TMA_STAGES * 8};
-  if (smem <= props->sharedMemPerBlockOptin) m.layout = 2;
+  if (smem <= props->sharedMemPerBlockOptin) m.layout = PointwiseAotMatch::Tma;
   return m;
 }}
 struct PointwiseAotChunk {{ std::vector<at::Tensor> inputs; at::Tensor output; }};
@@ -256,7 +260,7 @@ inline PointwiseAotPlan pointwise_aot_plan(
   plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets, true, false, mixed);
   if (!plan.match.layout) return plan;
   const auto& dst = out ? *out : ref;
-  if (plan.match.layout == 3) return plan;
+  if (plan.match.layout == PointwiseAotMatch::Scalar) return plan;
   bool small = ref.numel() < std::numeric_limits<int32_t>::max();
   for (const auto* t : ins) small = small && at::native::canUse32BitIndexMath(*t, std::numeric_limits<int32_t>::max() / t->element_size());
   small = small && at::native::canUse32BitIndexMath(dst, std::numeric_limits<int32_t>::max() / dst.element_size());
@@ -264,7 +268,7 @@ inline PointwiseAotPlan pointwise_aot_plan(
     plan.match = pointwise_aot_match(ins, out, props, presets, scalar_presets, false, false, mixed);
     return plan;
   }}
-  const bool dense = plan.match.layout != 2;
+  const bool dense = plan.match.layout == PointwiseAotMatch::Dense || plan.match.layout == PointwiseAotMatch::MixedDense;
   const auto unit = dense ? 16 / (mixed ? 2 : ref.element_size()) : {_CFG.TMA_TILE};
   auto unit_view = [&](const at::Tensor& t) {{
     return dense ? t.as_strided({{t.numel() / unit}}, {{unit}})
@@ -494,7 +498,11 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
     def cpp_covers(self) -> str:
         out = "out ? &*out : nullptr" if self.STRUCTURED else "nullptr"
         inputs = ", ".join("&" + n for n in self._argument_names("Tensor"))
-        layouts = "== 1" if self.ATEN_OP == "rsub.Tensor" else "!= 0"
+        layouts = (
+            "== PointwiseAotMatch::Dense"
+            if self.ATEN_OP == "rsub.Tensor"
+            else "!= PointwiseAotMatch::Unmatched"
+        )
         return (
             self._checks()
             + f"if ({self._plan_call(out)}.match.layout {layouts}) return true;\n"
@@ -520,7 +528,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             prelude
             + f"auto plan = {self._plan_call('&out')};\nauto match = plan.match;\n"
             + (
-                "if (match.layout == 2) match.layout = 0;\n"
+                "if (match.layout == PointwiseAotMatch::Tma) match.layout = PointwiseAotMatch::Unmatched;\n"
                 if self.ATEN_OP == "rsub.Tensor"
                 else ""
             )
@@ -529,6 +537,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             + f"auto generic = match.layout ? std::nullopt : {self._generic_call('generic_out')};\n"
             + "if (!match.layout && !generic) return false;\n"
             + f"if (generic && !generic->numel()) {{ {'aot_result = out;' if not self.STRUCTURED else ''} return true; }}\n"
+            + "if (generic && !cutedsl_aot_offset_dims_ok(*generic)) return false;\n"
             + f"if (generic && (generic->ndim() > 32 || !generic->can_use_32bit_indexing())) {{\n  plan.chunks = pointwise_aot_generic_chunks(*generic, {{{inputs}}}, generic_out);\n  if (plan.chunks.empty()) return false;\n}}"
         )
 
@@ -537,21 +546,22 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             return f"!match.layout && generic && common_dtype == {_DTYPES[spec['dtype']][0]}"
         dtype = f"_naot_ref.scalar_type() == {_DTYPES[spec['dtype']][0]}"
         if spec["layout"] == "scalar":
-            layout = f"match.layout == 3 && match.scalar == {spec['scalar']} && match.host == {str(spec['host']).lower()} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
+            layout = f"match.layout == PointwiseAotMatch::Scalar && match.scalar == {spec['scalar']} && match.host == {str(spec['host']).lower()} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
         elif spec["layout"] == "dense":
             mixed = "bf16_input" in spec
             if mixed:
                 operand = self._argument_names("Tensor")[spec["bf16_input"]]
                 dtype = f"{operand}.scalar_type() == at::kBFloat16"
-            layout = f"match.layout == {4 if mixed else 1} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
+            kind = "MixedDense" if mixed else "Dense"
+            layout = f"match.layout == PointwiseAotMatch::{kind} && match.work_per_thread == {spec['work_per_thread']} && match.vec_bits == {spec['vec_bits']}"
         else:
-            layout = f"match.layout == 2 && match.transpose == {spec['transpose']} && match.shape == {spec['shape']}"
+            layout = f"match.layout == PointwiseAotMatch::Tma && match.transpose == {spec['transpose']} && match.shape == {spec['shape']}"
         if (
             spec["layout"] == "tma"
             and self.ATEN_OP == "pow.Tensor_Tensor"
             and spec["dtype"] == "bfloat16"
         ):
-            layout = f"match.layout == 2 && match.transpose == {spec['transpose']}"
+            layout = f"match.layout == PointwiseAotMatch::Tma && match.transpose == {spec['transpose']}"
         return dtype + " && " + layout
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:

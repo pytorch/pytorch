@@ -242,7 +242,13 @@ def _scalar(
             torch.pow,
         )
     else:
-        _check_scalar_capture(device, getattr(torch, dtype), op, kind, case)
+        _check_scalar_capture(TestCase(), device, getattr(torch, dtype), op, kind, case)
+
+
+def _offset_rank(device: str, op: str) -> None:
+    from python_native.test_pointwise_kernel import _check_offset_rank
+
+    _check_offset_rank(TestCase(), device, op)
 
 
 def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
@@ -254,7 +260,7 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     dtype = getattr(torch, dtype_name)
     with disabled():
         if case == "high_rank":
-            strides = tuple(i % 2 for i in range(33))
+            strides = tuple(i % 2 for i in range(27)) + (0,) * 6
             source = torch.arange(
                 sum(strides) + 1, device=device, dtype=dtype
             ).as_strided((2,) * 33, strides)
@@ -273,15 +279,14 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
         elif case in ("dense", "mixed_count"):
             count = 2**31 + (20 if case == "mixed_count" else 16)
             source = torch.full((count,), 1.25, dtype=dtype, device=device)
-            boundary = (
-                (torch.iinfo(torch.int32).max // 16) * (16 // dtype.itemsize)
-                if variant == "copy"
-                else 2**31
-            )
-            positions = [
-                i for b in range(boundary, source.numel(), boundary) for i in (b - 1, b)
-            ]
-            indices = torch.tensor([0, *positions, source.numel() - 1], device=device)
+            boundaries = list(range(2**26, count, 2**26))
+            if variant == "copy":
+                chunk = (torch.iinfo(torch.int32).max // 16) * (16 // dtype.itemsize)
+                boundaries.extend(range(chunk, count, chunk))
+            elif case == "mixed_count":
+                boundaries.append(count - 4)  # Vector tail.
+            positions = {0, count - 1, *(i for b in boundaries for i in (b - 1, b))}
+            indices = torch.tensor(sorted(positions), device=device)
             source[indices] = torch.arange(
                 2, 2 + len(indices), dtype=dtype, device=device
             )
@@ -305,7 +310,9 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
             rhs = source
             if case == "mixed_count":
                 rhs = torch.full_like(source, 1.25, dtype=other_dtype)
-                rhs[indices] = source[indices].flip((0,)).to(other_dtype)
+                rhs[indices] = 2 * torch.arange(
+                    len(indices), device=device, dtype=other_dtype
+                )
             expected = (
                 source[indices]
                 if variant == "copy"
@@ -428,6 +435,7 @@ def _rng_state(
         view_offset=None if capture else 1,
         warmup=1,
         explicit_generator=explicit,
+        entrypoint="redispatch" if explicit and layout == "negative" else "registered",
         layout=layout,
     )
     check._check_draws(device, 4096, case)
@@ -580,6 +588,12 @@ class TestPointwiseAot(TestCase):
     ) -> None:
         self._require_coverage(op, device)
         self._run_probe("_generic", device, dtype_name, op, jit_enabled=True)
+
+    @largeTensorTest("1GB")
+    @parametrize("op", ("add.Tensor", "copy_", "uniform_", "normal_"))
+    def test_native_offset_rank_error(self, device: str, op: str) -> None:
+        self._require_coverage(op, device)
+        self._run_probe("_offset_rank", device, op)
 
     @largeTensorTest("22GB")
     @parametrize(

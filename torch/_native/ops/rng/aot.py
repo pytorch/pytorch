@@ -44,7 +44,6 @@ class Distribution(NativeCoverage):
                 "#include <ATen/cuda/CUDAGeneratorImpl.h>",
                 "#include <ATen/MemoryOverlap.h>",
                 "#include <ATen/TensorIterator.h>",
-                "#include <ATen/ops/empty_like.h>",
                 "#include <ATen/ops/from_blob.h>",
                 "#include <c10/cuda/CUDAGraphsC10Utils.h>",
                 "#include <c10/core/impl/COW.h>",
@@ -86,8 +85,8 @@ if (!(from >= -limit && from <= to && to <= limit && to - from <= limit)) return
             self._checks()
             + "at::assert_no_internal_overlap(self);\n"
             + "if (!self.numel()) { aot_result = self; return true; }\n"
-            + "auto output = self.is_neg() ? at::empty_like(self) : self;\n"
-            + "auto iterator = at::TensorIterator::borrowing_nullary_op(output);\n"
+            + "auto iterator = at::TensorIterator::borrowing_nullary_op(self);\n"
+            + "if (!cutedsl_aot_offset_dims_ok(iterator)) return false;\n"
             + "const bool strided = !iterator.is_contiguous();\n"
             + "const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;"
         )
@@ -114,7 +113,7 @@ if (!iterator.can_use_32bit_indexing()) {{
 }}
 for (auto& sub : iterator.with_32bit_indexing()) {{
 const int64_t n = sub.numel();
-auto target = cutedsl_aot_iteration_view(output, sub, 0, self.scalar_type());
+auto target = cutedsl_aot_iteration_view(self, sub, 0, self.scalar_type());
 if (!strided) target = target.as_strided({{n}}, {{1}});
 const int32_t grid = std::min<int64_t>((n + {_CFG.RNG_BLOCK - 1}) / {_CFG.RNG_BLOCK},
     _naot_props->multiProcessorCount * (_naot_props->maxThreadsPerMultiProcessor / {_CFG.RNG_BLOCK}));
@@ -133,7 +132,6 @@ auto rng_offset = at::from_blob(capture ? static_cast<void*>(state.offset_.ptr) 
     capture ? 0 : int64_t(state.seed_.val), capture ? 0 : int64_t(state.offset_.val),
     int64_t(state.offset_intragraph_), a, b, c, iterations, grid, int32_t(sub.ndim()), at::cuda::getCurrentCUDAStream());
 }}
-if (self.is_neg()) self.copy_(output);
 aot_result = self;
 """
 

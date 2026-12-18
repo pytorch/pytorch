@@ -281,6 +281,7 @@ aot_result = self;
                 else "float(negate)"
             )
             return f"""
+if (!cutedsl_aot_offset_dims_ok(iterator)) return false;
 std::vector<std::tuple<at::Tensor, at::Tensor, int32_t>> views;
 for (auto& sub : iterator.with_32bit_indexing()) {{
   auto view = [&](const at::Tensor& tensor, int operand) {{

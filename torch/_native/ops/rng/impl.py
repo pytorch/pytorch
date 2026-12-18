@@ -9,6 +9,7 @@ import torch
 from ... import cutedsl_utils as cu
 from ...cutedsl import config as _CFG
 from ...cutedsl.config import POINTWISE_ARCH_MAJORS as _ARCH_MAJORS
+from ...cutedsl.iteration_spec import cuda_offset_dims_ok
 from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.scalar import f32
@@ -34,6 +35,7 @@ def _serveable(self: torch.Tensor, generator: torch.Generator | None) -> bool:
         and cap.device_ok(
             self, _ARCH_MAJORS, capabilities=_CFG.POINTWISE_OVERRIDE_CAPABILITIES
         )
+        and cuda_offset_dims_ok((self,))
     )
 
 

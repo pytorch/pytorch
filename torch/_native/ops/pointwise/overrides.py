@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import warnings
+from contextlib import nullcontext
 from typing import Any, get_args, TYPE_CHECKING
 
 import torch
@@ -22,6 +23,7 @@ from ...cutedsl.config import (
     POINTWISE_HOST_CACHE_LIMIT,
     POINTWISE_OVERRIDE_CAPABILITIES as _CAPABILITIES,
 )
+from ...cutedsl.iteration_spec import cuda_offset_dims_ok, CUDA_OFFSET_MAX_DIMS
 from ...registry import _resolve_overload
 from ...utils import capability as cap
 from ...utils.lazy import LazyModule
@@ -337,6 +339,8 @@ def _make_impl(
         signature: Signature,
         fn_override: Functor | None = None,
     ) -> None:
+        if not cuda_offset_dims_ok(targets, ins):
+            raise RuntimeError(f"tensor has too many (>{CUDA_OFFSET_MAX_DIMS}) dims")
         compute = signature.compute
         ct = dt.torch2cute[compute]
         casts = tuple(
@@ -449,6 +453,18 @@ def _conv_serveable(src: torch.Tensor, dst_dtype: torch.dtype) -> bool:
     )
 
 
+def _copy_math_bits_ok(
+    src: torch.Tensor, dtype: torch.dtype, neg: bool, conj: bool
+) -> bool:
+    # Copy.cu dispatches neg on the destination type and (neg_)conj on the source.
+    unsigned = (torch.uint16, torch.uint32, torch.uint64)
+    if src.is_conj() != conj:
+        return (
+            src.dtype.is_complex if src.is_neg() != neg else src.dtype not in unsigned
+        )
+    return src.is_neg() == neg or (dtype is not torch.bool and dtype not in unsigned)
+
+
 def _copy_intermediate(src_dtype: torch.dtype, dst_dtype: torch.dtype) -> torch.dtype:
     if src_dtype.is_floating_point:
         if dst_dtype in (torch.uint8, torch.int8, torch.int16):
@@ -484,9 +500,12 @@ def _run_conversion(
     if not src._is_zerotensor() and src.shape != target.shape:
         src = src.expand(target.shape)
     zero = src._is_zerotensor()
+    if not cuda_offset_dims_ok((target,), () if zero else (src,)):
+        raise RuntimeError(f"tensor has too many (>{CUDA_OFFSET_MAX_DIMS}) dims")
     negative_in, negative_out = int(src.is_neg() and not zero), int(target.is_neg())
     conjugate = int((src.is_conj() and not zero) != target.is_conj())
     source_bool = src.dtype is torch.bool
+    # Detach COW storage before constructing writable aliases of the target.
     target.data_ptr()
     if (
         src.numel() != 0
@@ -513,9 +532,7 @@ def _run_conversion(
         and not zero
         and (not same_bool or linear_bool)
     ):
-        word = {1: torch.uint8, 2: torch.uint16, 4: torch.uint32, 8: torch.uint64}[
-            min(src.element_size(), 8)
-        ]
+        word = TC._TORCH_WORD[min(src.element_size(), 8)]
         inputs = [_storage_view(src, word)]
         output = _storage_view(target, word)
         function, consts, compute, indexed = ops.get_fn("_identity"), (), word, False
@@ -570,7 +587,7 @@ def _run_conversion(
         input_flags = negative_in | (2 if src.dtype.is_complex and conjugate else 0)
         consts = (dt.Int32(input_flags), dt.Int32(negative_out), dt.Int32(zero))
         if component:
-            consts += (dt.Int32(conjugate), dt.Int32(imaginary_zero))
+            consts += (dt.Int32(imaginary_zero),)
         inputs, indexed = [source], component
     K.run(
         function,
@@ -611,7 +628,9 @@ def _to_copy_cond(
         if requested != x.device:
             return False
     dst = x.dtype if dtype is None else dtype
-    return _conv_serveable(x, dst)
+    return _conv_serveable(x, dst) and (
+        not x.numel() or x._is_zerotensor() or _copy_math_bits_ok(x, dst, False, False)
+    )
 
 
 def _to_copy_impl(
@@ -627,7 +646,7 @@ def _to_copy_impl(
         dtype=dst,
         memory_format=torch.preserve_format if memory_format is None else memory_format,
     )
-    with torch.cuda.device(x.device):
+    with nullcontext() if cap.on_current_device(x) else torch.cuda.device(x.device):
         return _run_conversion("_to_copy", x, out)
 
 
@@ -843,13 +862,17 @@ def _copy_cond(
     if tuple(shape) != tuple(self.shape):
         return False
     torch._C._assert_no_tensor_overlap(self, [src])
-    return True
+    return not self.numel() or _copy_math_bits_ok(
+        src, self.dtype, self.is_neg(), self.is_conj()
+    )
 
 
 def _copy_impl(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> torch.Tensor:
-    with torch.cuda.device(self.device):
+    with (
+        nullcontext() if cap.on_current_device(self) else torch.cuda.device(self.device)
+    ):
         if self._is_zerotensor():
             raise AssertionError("copy_ executor requires a mutable output")
         if _same_copy_data(self, src):
@@ -923,7 +946,7 @@ def _fill_cond(self: torch.Tensor, value: Number) -> bool:
         check_scalar(value, self.dtype)
     except (OverflowError, ValueError):
         return False
-    return True
+    return cuda_offset_dims_ok((self,))
 
 
 def _fill_impl(self: torch.Tensor, value: Number) -> torch.Tensor:
