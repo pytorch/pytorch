@@ -22,8 +22,7 @@
 // SEE RFC: https://github.com/pytorch/pytorch/issues/39662
 // *************************************************************************
 
-constexpr auto kProcessGroupDefaultTimeout =
-    std::chrono::milliseconds(30 * 60 * 1000);
+constexpr auto kProcessGroupDefaultTimeout = kBackendDefaultTimeout;
 
 namespace c10d {
 

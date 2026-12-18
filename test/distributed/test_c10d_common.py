@@ -350,6 +350,16 @@ class AbstractTimeoutTest:
 
 
 class TimeoutTest(TestCase):
+    def test_default_pg_timeout(self):
+        self.assertEqual(dist.default_pg_timeout, timedelta(minutes=10))
+        if dist.is_gloo_available():
+            self.assertEqual(
+                dist.ProcessGroupGloo._Options()._timeout, dist.default_pg_timeout
+            )
+        nccl_timeout = dist.constants.default_pg_nccl_timeout
+        if nccl_timeout is not None:
+            self.assertEqual(dist.default_pg_timeout, nccl_timeout)
+
     @retry_on_connect_failures
     def test_store_based_barrier(self):
         f = tempfile.NamedTemporaryFile(delete=False)  # noqa: SIM115
@@ -576,6 +586,12 @@ class BackendEntryPointTest(TestCase):
         self.assertEqual(
             out.split(), ["False", "False", "torch.distributed._backends.fake"]
         )
+
+    @parametrize("backend", ["gloo", "undefined", "cpu:gloo,cuda:nccl"])
+    def test_non_nccl_backend_default_timeout(self, backend):
+        nccl_timeout = timedelta(seconds=1)
+        with unittest.mock.patch.object(c10d, "default_pg_nccl_timeout", nccl_timeout):
+            self.assertEqual(c10d._get_default_timeout(backend), timedelta(minutes=10))
 
     @parametrize("backend", ["nccl", "nccl2", "nccl-lazy"])
     def test_nccl_backend_default_timeout(self, backend):
