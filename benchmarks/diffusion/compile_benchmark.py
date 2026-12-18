@@ -1,4 +1,21 @@
-"""Diffusion benchmark components and the legacy pipeline command line."""
+"""
+Compile benchmarks for diffusion model transformers.
+
+These models have large numbers of repeated transformer blocks, leading to high
+cold-start compile times under full-model compilation. This makes them good
+candidates for regional/hierarchical compilation strategies that reduce compile
+time by compiling individual blocks instead of the full model.
+
+But if you are looking to reduce the cold start time for full models, these are
+excellent candidates.
+
+Example:
+    python compile_benchmark.py --model auraflow --mode full
+    python compile_benchmark.py --model flux --mode full --backend eager
+
+For Wan, install ftfy. For LTX, install sentencepiece and protobuf.
+If you see issues downloading models, try running pip uninstall hf_xet.
+"""
 
 from __future__ import annotations
 
@@ -15,10 +32,6 @@ if TYPE_CHECKING:
 
 
 MODES = ("eager", "full", "regional", "hierarchical")
-OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
-STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
-DEFAULT_OUTPUT = "diffusion_benchmark.csv"
-BENCHMARK_NAME = "PyTorch diffusion pipeline benchmark"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -31,7 +44,7 @@ class ModelArtifact:
 
     @property
     def key(self) -> str:
-        return f"{self.repo_type}:{self.repo_id}:{self.filename or ''}"
+        return f"{self.repo_type}:{self.repo_id}@{self.revision}:{self.filename or ''}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,12 +52,10 @@ class ModelConfig:
     name: str
     checkpoint: str
     revision: str
-    component: str
     component_attr: str
     repeated_block_classes: tuple[str, ...]
     default_device: str
     default_dtype: str
-    validation: str
     dependencies: tuple[str, ...]
     artifacts: tuple[ModelArtifact, ...]
 
@@ -70,9 +81,13 @@ class ExecutionConfig:
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
+    """A loader builds the pipeline from the scenario and prefetched artifact
+    paths on the requested device and dtype. Only the scenario crosses processes.
+    """
+
     model: ModelConfig
     workload: WorkloadConfig
-    loader: str
+    loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -81,16 +96,20 @@ class Scenario:
     workload: WorkloadConfig
     execution: ExecutionConfig
     mode: str
-    loader: str
 
     @property
     def scenario_id(self) -> str:
         cg = "cudagraphs" if self.execution.cudagraphs else "no-cudagraphs"
-        return f"{self.model.name}:{self.mode}:{self.execution.backend}:{cg}"
+        device, dtype = _device_and_dtype_names(self)
+        return f"{self.model.name}:{self.mode}:{self.execution.backend}:{cg}:{device}:{dtype}"
 
 
 @dataclasses.dataclass
 class LoadedPipeline:
+    """Each make_request call resets the scheduler and returns fresh inputs
+    and a generator seeded for the same request.
+    """
+
     pipeline: Any
     component: Any
     make_request: Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]
@@ -127,31 +146,31 @@ def _recipe(
     repeated_blocks: tuple[str, ...],
     parameters: dict[str, Any],
     output_boundary: str,
-    loader: str,
+    loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline],
     *,
     component_attr: str = "transformer",
     device: str = "cuda",
     dtype: str = "bfloat16",
     seed: int = 0,
-    validation: str = "not executed in this change",
     dependencies: tuple[str, ...] = COMMON_DEPENDENCIES,
-    artifacts: tuple[ModelArtifact, ...] | None = None,
+    ignore_patterns: tuple[str, ...] = (),
+    extra_artifacts: tuple[ModelArtifact, ...] = (),
 ) -> Recipe:
+    artifacts: tuple[ModelArtifact, ...] = ()
+    if not checkpoint.startswith("builtin://"):
+        primary = _artifact(checkpoint, revision, ignore_patterns=ignore_patterns)
+        artifacts = (primary, *extra_artifacts)
     return Recipe(
         ModelConfig(
             name=name,
             checkpoint=checkpoint,
             revision=revision,
-            component=f"pipeline.{component_attr}",
             component_attr=component_attr,
             repeated_block_classes=repeated_blocks,
             default_device=device,
             default_dtype=dtype,
-            validation=validation,
             dependencies=dependencies,
-            artifacts=(
-                (_artifact(checkpoint, revision),) if artifacts is None else artifacts
-            ),
+            artifacts=artifacts,
         ),
         WorkloadConfig(parameters, seed, output_boundary),
         loader,
@@ -176,12 +195,11 @@ def _recipes() -> dict[str, Recipe]:
                 "output_type": "latent",
             },
             "latent",
-            "_load_tiny_stable_diffusion",
+            _load_tiny_stable_diffusion,
             component_attr="unet",
             device="cpu",
             dtype="float32",
             seed=1337,
-            validation="validated pilot",
         ),
         "auraflow": _recipe(
             "auraflow",
@@ -196,18 +214,14 @@ def _recipes() -> dict[str, Recipe]:
                 "output_type": "pil",
             },
             "postprocessed_output",
-            "_load_auraflow",
+            _load_auraflow,
             dependencies=COMMON_DEPENDENCIES + ("gguf",),
-            artifacts=(
-                _artifact(
-                    "fal/AuraFlow-v0.3",
-                    "2cd8588f04c886002be4571697d84654a50e3af3",
-                    ignore_patterns=(
-                        "aura_flow_0.3.safetensors",
-                        "transformer/*.safetensors",
-                        "*.fp16.*",
-                    ),
-                ),
+            ignore_patterns=(
+                "aura_flow_0.3.safetensors",
+                "transformer/*.safetensors",
+                "*.fp16.*",
+            ),
+            extra_artifacts=(
                 _artifact(
                     "city96/AuraFlow-v0.3-gguf",
                     "f747743ef0dcc57229879fe54340dd20e907c456",
@@ -233,13 +247,10 @@ def _recipes() -> dict[str, Recipe]:
                 "output_type": "np",
             },
             "postprocessed_output",
-            "_load_wan",
-            artifacts=(
-                _artifact(
-                    "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
-                    "b184e23a8a16b20f108f727c902e769e873ffc73",
-                    ignore_patterns=("assets/*", "examples/*"),
-                ),
+            _load_wan,
+            dependencies=COMMON_DEPENDENCIES + ("ftfy",),
+            ignore_patterns=("assets/*", "examples/*"),
+            extra_artifacts=(
                 _artifact(
                     "huggingface/documentation-images",
                     "541575dc4c26c063abbd2a259c740835e88a3e6d",
@@ -264,14 +275,9 @@ def _recipes() -> dict[str, Recipe]:
                 "output_type": "latent",
             },
             "latent",
-            "_load_ltx",
-            artifacts=(
-                _artifact(
-                    "Lightricks/LTX-Video-0.9.7-dev",
-                    "2101082f5eb5540770a2df43747feadb6f69b889",
-                    ignore_patterns=("media/*",),
-                ),
-            ),
+            _load_ltx,
+            dependencies=COMMON_DEPENDENCIES + ("sentencepiece", "protobuf"),
+            ignore_patterns=("media/*",),
         ),
         "flux": _recipe(
             "flux",
@@ -288,15 +294,8 @@ def _recipes() -> dict[str, Recipe]:
                 "output_type": "pil",
             },
             "postprocessed_output",
-            "_load_flux",
-            validation="not executed in this change; checkpoint access is gated",
-            artifacts=(
-                _artifact(
-                    "black-forest-labs/FLUX.1-dev",
-                    "3de623fc3c33e44ffbe2bad470d0f45bccf2eb21",
-                    ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
-                ),
-            ),
+            _load_flux,
+            ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
         ),
         "toy": _recipe(
             "toy",
@@ -305,30 +304,15 @@ def _recipes() -> dict[str, Recipe]:
             ("ToyBlock",),
             {"num_inference_steps": 2, "output_type": "latent"},
             "latent",
-            "_load_toy",
+            _load_toy,
             component_attr="denoiser",
             device="cpu",
             dtype="float32",
             seed=11,
-            validation="download-free test workload",
             dependencies=("torch", "numpy"),
-            artifacts=(),
         ),
     }
     return recipes
-
-
-BENCHMARKS = _recipes()
-
-
-def _dtype_from_name(name: str) -> Any:
-    import torch
-
-    return {
-        "float32": torch.float32,
-        "float16": torch.float16,
-        "bfloat16": torch.bfloat16,
-    }[name]
 
 
 def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
@@ -336,17 +320,6 @@ def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     device = model.default_device if execution.device == "auto" else execution.device
     dtype = model.default_dtype if execution.dtype == "auto" else execution.dtype
     return device, dtype
-
-
-def _resolve_device_and_dtype(scenario: Scenario) -> tuple[str, str, Any]:
-    import torch
-
-    device, dtype_name = _device_and_dtype_names(scenario)
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(
-            f"{scenario.model.name} requires CUDA, but CUDA is unavailable"
-        )
-    return device, dtype_name, _dtype_from_name(dtype_name)
 
 
 def _prefetch(artifacts: tuple[ModelArtifact, ...]) -> dict[str, str]:
@@ -381,8 +354,6 @@ def _fresh_request(
     device: str,
     mutable_parameters: dict[str, Callable[[], Any]] | None = None,
 ) -> Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]:
-    import torch
-
     scheduler_class = type(pipeline.scheduler)
     scheduler_config = dict(pipeline.scheduler.config)
 
@@ -428,7 +399,7 @@ def _finish_loading(
 
 
 def _load_tiny_stable_diffusion(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import StableDiffusionPipeline
 
@@ -440,7 +411,7 @@ def _load_tiny_stable_diffusion(
 
 
 def _load_auraflow(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import (
         AuraFlowPipeline,
@@ -464,13 +435,11 @@ def _load_auraflow(
 
 
 def _load_wan(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
     from PIL import Image
     from transformers import CLIPVisionModel
-
-    import torch
 
     model, image_artifact = scenario.model.artifacts
     model_path = paths[model.key]
@@ -497,7 +466,7 @@ def _load_wan(
 
 
 def _load_ltx(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import LTXConditionPipeline
 
@@ -509,7 +478,7 @@ def _load_ltx(
 
 
 def _load_flux(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import FluxPipeline
 
@@ -519,10 +488,8 @@ def _load_flux(
 
 
 def _load_toy(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
-    import torch
-
     class ToyBlock(torch.nn.Module):
         def __init__(self, width: int) -> None:
             super().__init__()
@@ -532,8 +499,6 @@ def _load_toy(
             return torch.tanh(self.linear(value) + timestep)
 
     class ToyDenoiser(torch.nn.Module):
-        _repeated_blocks = ("ToyBlock",)
-
         def __init__(self) -> None:
             super().__init__()
             self.blocks = torch.nn.ModuleList(ToyBlock(8) for _ in range(2))
@@ -542,11 +507,6 @@ def _load_toy(
             for block in self.blocks:
                 value = block(value, timestep)
             return value
-
-        def compile_repeated_blocks(self, *args: Any, **kwargs: Any) -> None:
-            for module in self.modules():
-                if type(module).__name__ in self._repeated_blocks:
-                    module.compile(*args, **kwargs)
 
     class ToyScheduler:
         config = {"step_scale": 0.01}
@@ -573,6 +533,7 @@ def _load_toy(
             self.denoiser.to(device=target, dtype=dtype)
             return self
 
+        @torch.no_grad()
         def __call__(
             self,
             *,
@@ -588,6 +549,9 @@ def _load_toy(
 
     torch.manual_seed(scenario.workload.seed)
     return _finish_loading(ToyPipeline(), scenario, device)
+
+
+RECIPES = _recipes()
 
 
 def _scenario_to_dict(scenario: Scenario) -> dict[str, Any]:
@@ -609,7 +573,6 @@ def _scenario_from_dict(value: dict[str, Any]) -> Scenario:
         workload=WorkloadConfig(**value["workload"]),
         execution=ExecutionConfig(**value["execution"]),
         mode=value["mode"],
-        loader=value["loader"],
     )
 
 
@@ -787,7 +750,7 @@ def flux_benchmark(mode, backend="inductor"):
     bench(run)
 
 
-LEGACY_BENCHMARKS = {
+BENCHMARKS = {
     "auraflow": auraflow_benchmark,
     "wan": wan_benchmark,
     "ltx": ltx_benchmark,
@@ -796,9 +759,11 @@ LEGACY_BENCHMARKS = {
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=LEGACY_BENCHMARKS, required=True)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--model", choices=BENCHMARKS, required=True)
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--backend", default="inductor")
     args = parser.parse_args()
-    LEGACY_BENCHMARKS[args.model](args.mode, args.backend)
+    BENCHMARKS[args.model](args.mode, args.backend)
