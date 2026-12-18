@@ -78,6 +78,33 @@ INSTANTIATE_MATMUL_SIMD_DTYPE(float);
 INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
 
+// Multiply real/imaginary pairs by [[re, im], [-im, re]] on the right,
+// or its transpose on the left.
+// Fold conjugation of either operand into the signs of the expanded rows.
+template <typename T>
+[[max_total_threads_per_threadgroup(kComplexGemmThreads)]]
+kernel void complex_embed(
+    device const vec<T, 2>* x [[buffer(0)]],
+    device vec<T, 2>* out [[buffer(1)]],
+    constant ComplexEmbedParams<>& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
+  const long c = gid.x, r = gid.y;
+  const auto z = x[gid.z * p.plane + r * p.rs + c * p.cs];
+  const float im = p.sign_in * z.y;
+  const float neg_im = -p.sign_out * im;
+  out += 2 * (long(gid.z) * grid.y + r) * p.ld;
+  out[c] = vec<T, 2>(z.x, p.left ? neg_im : im);
+  out[c + p.ld] = vec<T, 2>(p.left ? im : neg_im, p.sign_out * z.x);
+}
+
+#define INSTANTIATE_COMPLEX_GEMM(T)                                            \
+  template                                                                     \
+      [[host_name("complex_embed_" #T)]] [[kernel]] decltype(complex_embed<T>) \
+          complex_embed<T>
+INSTANTIATE_COMPLEX_GEMM(float);
+INSTANTIATE_COMPLEX_GEMM(half);
+
 template <typename T1, typename T2, typename TA>
 inline TA matmul_inner(
     device const T1* mat1Data,

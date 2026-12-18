@@ -2,7 +2,6 @@
 
 #include <c10/metal/common.h>
 
-C10_METAL_CONSTEXPR uint32_t kMpsGraphComplexMaxK = 2048;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileN = 64;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileK = 16;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileRowsSmall = 16;
@@ -19,6 +18,22 @@ inline constexpr uint32_t matmul_simdgroups(
       : tile_rows >= kMatmulTileRowsLarge ? 4
                                           : 2;
 }
+
+// Four simdgroups keep the conversion grid busy on small matrices.
+C10_METAL_CONSTEXPR uint32_t kComplexGemmThreads =
+    4 * c10::metal::simdgroup_size;
+// Pad expanded complex rows for aligned real GEMM loads.
+C10_METAL_CONSTEXPR uint32_t kComplexGemmRowAlignBytes = 64;
+
+template <typename idx_t = int64_t>
+struct ComplexEmbedParams {
+  idx_t rs, cs, plane, ld;
+  float sign_in, sign_out;
+  bool left;
+};
+static_assert(
+    sizeof(ComplexEmbedParams<>) == 48,
+    "Unexpected ComplexEmbedParams layout");
 
 template <typename idx_t>
 struct MatmulParams {

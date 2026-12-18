@@ -11604,6 +11604,12 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    @dtypes(torch.complex32)
+    def test_mm_complex_half_cancellation(self, device, dtype):
+        a = torch.tensor([[1024, 1024j, 2]], dtype=dtype, device=device)
+        b = torch.tensor([[1024], [1024j], [1 + 1j]], dtype=dtype, device=device)
+        self.assertEqual(a @ b.repeat(1, 32), torch.full((1, 32), 2 + 2j, dtype=dtype, device=device))
+
     _has_mpp = torch.backends.mps.is_available() and torch.backends.mps.is_mpp_available()
     if _has_mpp:
         # The 17xN and Mx17 cases target 16x32 and 32x16 tiles across GPU core counts.
@@ -15181,6 +15187,9 @@ class TestConsistency(TestCaseMPS):
         if dtype == torch.complex64:
             if op.name == "mv":
                 return (2e-5, 1e-5)
+            # Inverting an eigenvalue near 0.05 amplifies rounding in eigh.
+            if op.name == "linalg.pinv" and op.variant_test_name == "hermitian":
+                return (1.5e-5, 1.3e-6)
             # Complex pow uses the float32 polar form exp(y*log(x)); its
             # precise:: transcendentals round differently than CPU libm, and
             # the phase error is amplified by the result magnitude.

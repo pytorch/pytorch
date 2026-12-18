@@ -65,10 +65,10 @@ static Tensor _mps_linear_backward_input(IntArrayRef input_size, const Tensor& g
   // (see _mps_linear), so grad_output is missing it too. Restore both, otherwise mm
   // gets a vector for mat2 and rejects it.
   if (weight.dim() == 1) {
-    return at::mm(grad_output.reshape({-1, 1}), weight_contig.unsqueeze(0)).view(input_size);
+    return at::mm(grad_output.reshape({-1, 1}), weight_contig.unsqueeze(0).conj()).view(input_size);
   }
   const auto grad_output_2d = grad_output.dim() != 2 ? grad_output.reshape({-1, grad_output.size(-1)}) : grad_output;
-  return at::mm(grad_output_2d, weight_contig).view(input_size);
+  return at::mm(grad_output_2d, weight_contig.conj()).view(input_size);
 }
 
 static std::tuple<Tensor, Tensor> _mps_linear_backward_weights(const Tensor& grad_output,
@@ -101,7 +101,7 @@ static std::tuple<Tensor, Tensor> _mps_linear_backward_weights(const Tensor& gra
   const auto grad_output_2d = grad_output.reshape({-1, out_features});
   const auto input_2d = input.dim() != 2 ? input.reshape({-1, input.size(-1)}) : input;
 
-  auto grad_weight = at::mm(grad_output_2d.t(), input_2d.contiguous()).view(weight.sizes());
+  auto grad_weight = at::mm(grad_output_2d.t(), input_2d.contiguous().conj()).view(weight.sizes());
   // autocast promotes sum() to float32, but linear_backward's meta keeps grad_output's
   // dtype; cast back so inductor's baked-in dtype matches the runtime buffer.
   auto grad_bias = bias_defined ? grad_output_2d.sum(0).to(grad_output.scalar_type()) : Tensor();
