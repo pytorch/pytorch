@@ -1088,12 +1088,13 @@ class _KinetoProfile:
         if path.endswith(".html"):
             self.mem_tl.export_memory_timeline_html(path, device)
         elif path.endswith(".gz"):
-            with tempfile.NamedTemporaryFile("w+t", suffix=".json") as fp:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_path = os.path.join(temp_dir, "memory_timeline.json")
                 if path.endswith("raw.json.gz"):
-                    self.mem_tl.export_memory_timeline_raw(fp.name, device)
+                    self.mem_tl.export_memory_timeline_raw(temp_path, device)
                 else:
-                    self.mem_tl.export_memory_timeline(fp.name, device)
-                with open(fp.name) as fin, gzip.open(path, "wt") as fout:
+                    self.mem_tl.export_memory_timeline(temp_path, device)
+                with open(temp_path) as fin, gzip.open(path, "wt") as fout:
                     fout.writelines(fin)
         else:
             self.mem_tl.export_memory_timeline(path, device)

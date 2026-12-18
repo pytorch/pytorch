@@ -1,7 +1,11 @@
 # Owner(s): ["oncall: profiler"]
 import functools
 import gc
+import gzip
 import itertools as it
+import json
+import os
+import tempfile
 import textwrap
 import unittest
 from collections.abc import Callable, Iterator
@@ -14,6 +18,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     IS_MACOS,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TestCase,
@@ -1512,6 +1517,28 @@ class TestMemoryProfilerE2EDeviceType(TestCase):
 @skipIfTorchDynamo("TorchDynamo changes Python calls that memory profiling relies on.")
 class TestMemoryProfilerTimeline(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("suffix", [".json", ".json.gz", ".raw.json.gz"])
+    def test_export_memory_timeline(self, device, suffix) -> None:
+        with profile() as prof:
+            tensor = torch.randn(10, 10, device=device)
+            tensor @ tensor
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "memory_timeline" + suffix)
+            expected_path = os.path.join(temp_dir, "expected.json")
+            timeline = _memory_profiler.MemoryProfileTimeline(prof._memory_profile())
+            if suffix == ".raw.json.gz":
+                timeline.export_memory_timeline_raw(expected_path, device)
+            else:
+                timeline.export_memory_timeline(expected_path, device)
+
+            prof.export_memory_timeline(path, device)
+            open_output = gzip.open if suffix.endswith(".gz") else open
+            with open_output(path, "rt") as actual, open(expected_path) as expected:
+                actual_data = json.load(actual)
+                self.assertTrue(actual_data)
+                self.assertEqual(actual_data, json.load(expected))
 
     def test_memory_timeline_no_id(self, device) -> None:
         # On CPU the default behavior is to simply forward to malloc. That
