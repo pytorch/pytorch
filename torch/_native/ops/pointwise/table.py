@@ -6,7 +6,7 @@ from typing import Literal, NamedTuple, TYPE_CHECKING
 import torch
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND as PromotionKind
 
-from .export_metadata import ARITHMETIC_SPECS
+from .export_metadata import ARITHMETIC_SPECS, CPU_SCALAR_INPUTS
 from .signature import Functor
 
 
@@ -37,7 +37,6 @@ class PointwiseDef(NamedTuple):
     mode_kwarg: str | None = None
     mode_fns: dict[Mode, Functor] | None = None
     mode_promotion: dict[Mode, PromotionKind] | None = None
-    mode_int_only: tuple[Mode, ...] = ()
     # Allowed CPU scalar input indices; None permits any single input.
     cpu_scalar_inputs: tuple[int, ...] | None = None
     # Native out kernels requiring the computed result dtype.
@@ -49,6 +48,7 @@ _INT2FLOAT = PromotionKind.INT_TO_FLOAT
 _BOOL = PromotionKind.ALWAYS_BOOL
 
 _INT_DTYPES = (torch.int32, torch.int64)
+_DIV = Functor("_div", cpu_rhs=Functor("_mul", reciprocal_rhs=True, preset="mul"))
 
 
 def _lowest(dt: torch.dtype) -> int | float:
@@ -80,15 +80,11 @@ def _bitwise_out(ins: Sequence[torch.Tensor], tgt: torch.Tensor | None) -> bool:
 
 
 def _logical_out(ins: Sequence[torch.Tensor], tgt: torch.Tensor | None) -> bool:
-    if tgt is None or tgt.dtype is torch.bool:
-        return True
-    if tgt.dtype in (torch.uint16, torch.uint32, torch.uint64):
-        return False
-    try:
-        # Promotion preserves zero detection across native input casts.
-        return torch.promote_types(ins[0].dtype, tgt.dtype) == tgt.dtype
-    except RuntimeError:
-        return False
+    return tgt is None or tgt.dtype not in (torch.uint16, torch.uint32, torch.uint64)
+
+
+def _floating_out(ins: Sequence[torch.Tensor], tgt: torch.Tensor | None) -> bool:
+    return tgt is None or tgt.dtype.is_floating_point
 
 
 def _lerp_dtypes_ok(ins: Sequence[torch.Tensor], tgt: torch.Tensor | None) -> bool:
@@ -139,10 +135,9 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor",
         2,
-        Functor("_div"),
+        _DIV,
         promotion=_INT2FLOAT,
         int_via_float=True,
-        cpu_scalar_inputs=(),
     ),
     PointwiseDef("maximum", 2, Functor("_maximum"), int_dtypes=_INT_DTYPES),
     PointwiseDef("minimum", 2, Functor("_minimum"), int_dtypes=_INT_DTYPES),
@@ -174,14 +169,14 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         "logaddexp",
         2,
         Functor("_logaddexp"),
-        cpu_scalar_inputs=(),
-        exact_out_dtype=True,
+        cpu_scalar_inputs=CPU_SCALAR_INPUTS["logaddexp"],
+        precondition=_floating_out,
     ),
     PointwiseDef(
         "xlogy.Tensor", 2, Functor("_xlogy"), promotion=_INT2FLOAT, int_via_float=True
     ),
     # Integer power uses ATen.
-    PointwiseDef("pow.Tensor_Tensor", 2, Functor("_pow"), skip_out_variant=True),
+    PointwiseDef("pow.Tensor_Tensor", 2, Functor("_pow", cpu_rhs=Functor("_pow_cpu"))),
     PointwiseDef(
         "fmod.Tensor",
         2,
@@ -294,7 +289,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         1,
         Functor("_threshold"),
         scalars=("threshold", "value"),
-        precondition=_all_same_dtype,
+        precondition=_floating_out,
     ),
     PointwiseDef(
         "hardshrink",
@@ -398,19 +393,23 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         "bitwise_left_shift.Tensor",
         2,
         Functor("_bitwise_left_shift"),
-        exact_out_dtype=True,
+        precondition=_bitwise_out,
         dtypes=_INT_DTYPES,
     ),
     PointwiseDef(
         "bitwise_right_shift.Tensor",
         2,
         Functor("_bitwise_right_shift"),
-        exact_out_dtype=True,
+        precondition=_bitwise_out,
         dtypes=_INT_DTYPES,
     ),
     # Ternary and multiple-output operations.
     PointwiseDef(
-        "addcmul", 3, Functor("_addcmul"), scalars=("value",), cpu_scalar_inputs=(2,)
+        "addcmul",
+        3,
+        Functor("_addcmul"),
+        scalars=("value",),
+        cpu_scalar_inputs=CPU_SCALAR_INPUTS["addcmul"],
     ),
     PointwiseDef(
         "frexp.Tensor",
@@ -442,8 +441,8 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         "logaddexp2",
         2,
         Functor("_logaddexp2"),
-        cpu_scalar_inputs=(),
-        exact_out_dtype=True,
+        cpu_scalar_inputs=CPU_SCALAR_INPUTS["logaddexp2"],
+        precondition=_floating_out,
     ),
     PointwiseDef("special_entr", 1, Functor("_entr"), promotion=_INT2FLOAT),
     PointwiseDef(
@@ -464,7 +463,11 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     ),
     # ATen rejects integer addcdiv.
     PointwiseDef(
-        "addcdiv", 3, Functor("_addcdiv"), scalars=("value",), cpu_scalar_inputs=()
+        "addcdiv",
+        3,
+        Functor("_addcdiv"),
+        scalars=("value",),
+        cpu_scalar_inputs=CPU_SCALAR_INPUTS["addcdiv"],
     ),
     # Mode-selected formulas and optional scalars.
     PointwiseDef(
@@ -483,17 +486,23 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "div.Tensor_mode",
         2,
-        Functor("_div"),
+        _DIV,
         mode_kwarg="rounding_mode",
         mode_fns={
-            None: Functor("_div"),
-            "floor": Functor("_floor_divide_int"),
-            "trunc": Functor("_div_trunc_int"),
+            None: _DIV,
+            "floor": Functor(
+                "_floor_divide",
+                cpu_rhs=Functor("_floor_divide_cpu", preset="floor_divide"),
+                preset="floor_divide",
+            ),
+            "trunc": Functor(
+                "_div_trunc",
+                cpu_rhs=Functor("_div_trunc_cpu", preset="div_trunc"),
+                preset="div_trunc",
+            ),
         },
         mode_promotion={None: _INT2FLOAT, "floor": _DEFAULT, "trunc": _DEFAULT},
         int_dtypes=_INT_DTYPES,
-        mode_int_only=("floor", "trunc"),
-        cpu_scalar_inputs=(),
     ),
     # Omitted clamp bounds use the matching infinity or integer limit.
     PointwiseDef(
@@ -503,7 +512,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         scalars=("min", "max"),
         optional_defaults={"min": _lowest, "max": _highest},
         int_dtypes=_INT_DTYPES,
-        precondition=_all_same_dtype,
+        exact_out_dtype=True,
     ),
     # Default infinity replacements depend on the result dtype's finite limits.
     PointwiseDef(
@@ -521,7 +530,7 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
     PointwiseDef(
         "lerp.Scalar",
         2,
-        Functor("_lerp_scalar"),
+        Functor("_lerp_scalar", preset="lerp_scalar"),
         scalars=("weight",),
         precondition=_lerp_dtypes_ok,
         cpu_scalar_inputs=(),
@@ -531,6 +540,6 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         3,
         Functor("_lerp"),
         precondition=_lerp_dtypes_ok,
-        cpu_scalar_inputs=(2,),
+        cpu_scalar_inputs=CPU_SCALAR_INPUTS["lerp.Tensor"],
     ),
 )

@@ -1,6 +1,15 @@
 from typing import Literal, NamedTuple
 
 
+CPU_SCALAR_INPUTS = {
+    "logaddexp": (),
+    "logaddexp2": (),
+    "addcdiv": (),
+    "addcmul": (2,),
+    "lerp.Tensor": (2,),
+}
+
+
 class ArithmeticSpec(NamedTuple):
     name: str
     nin: int

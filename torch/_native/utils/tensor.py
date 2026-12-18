@@ -23,7 +23,7 @@ def can_use_32bit_indexing(tensor: torch.Tensor, *, max_index: int = 2**31 - 1) 
     span = sum(
         (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
     )
-    return tensor.numel() < max_index and span < max_index
+    return tensor.numel() <= max_index and span < max_index
 
 
 def reshape_contiguous(
