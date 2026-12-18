@@ -569,6 +569,10 @@ class HuggingfaceRunner(BenchmarkRunner):
         if self.args.hf_inference_mode != "generate":
             phase = INFERENCE_PHASES[self.args.hf_inference_mode]
             tokens = example_inputs[phase.tokens_input].numel()
+            # Warm up at least five compiled forwards including the measured
+            # request. A single decode request usually covers them all.
+            decode_ids = example_inputs.get("decode_ids")
+            steps = decode_ids.size(1) if decode_ids is not None else 1
             return BenchmarkWorkload(
                 phase.iter_fn,
                 setup_fn=phase.setup_fn,
@@ -576,7 +580,7 @@ class HuggingfaceRunner(BenchmarkRunner):
                 report_eager_latency=True,
                 request_tokens={phase.tokens_column: tokens},
                 measure_iters=1,
-                stabilization_iters=4,
+                stabilization_iters=4 // steps,
             )
         if self.hf_llm and is_performance:
             return BenchmarkWorkload(
