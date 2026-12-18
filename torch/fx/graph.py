@@ -806,7 +806,13 @@ class CodeGen:
 
                 meta_val = node.meta.get(
                     "val",
-                    node.meta.get("tensor_meta", node.meta.get("example_value", None)),
+                    node.meta.get(
+                        "tensor_meta",
+                        node.meta.get(
+                            "example_value_metadata",
+                            node.meta.get("example_value", None),
+                        ),
+                    ),
                 )
 
                 def _tensor_annotation(t: torch.Tensor) -> str:
