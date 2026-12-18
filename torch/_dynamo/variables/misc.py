@@ -416,6 +416,14 @@ class SuperVariable(VariableTracker):
 
             no_keywords(tx, "wrapper __setattr__", kwargs)
             return object_generic_setattr(tx, self.objvar, *args)
+        elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
+            inner_fn == type.__setattr__.__get__(self.objvar.value)
+            or inner_fn == type.__delattr__.__get__(self.objvar.value)
+        ):
+            # super().__setattr__ from a metaclass __setattr__: type_setattro.
+            no_keywords(tx, f"wrapper {name}", kwargs)
+            value = args[1] if name == "__setattr__" else None
+            return self.objvar.type_setattro(tx, args[0], value)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
