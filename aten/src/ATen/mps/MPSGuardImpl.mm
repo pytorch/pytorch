@@ -3,6 +3,7 @@
 #include <ATen/mps/MPSAllocatorInterface.h>
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSGuardImpl.h>
+#include <c10/util/ScopeExit.h>
 
 namespace at::mps {
 
@@ -27,17 +28,19 @@ void MPSGuardImpl::record(void** event,
               stream.device_index(),
               ".");
 
-  // Check if the MPS event ID is valid. If not, acquire a new event from the
-  // MPS event pool and assign it to the event pointer. Then record the event in
-  // the MPS event pool.
-  auto mps_event_id = (__bridge id_t)(intptr_t)(*event);
-  bool enable_timing = (flag & EventFlag::TIMING);
-  if (!mps_event_id) {
-    mps_event_id = at::mps::getMPSEventPool()->acquireEvent(enable_timing);
-    *event = (__bridge void*)(intptr_t)(mps_event_id);
+  // Pass the stream to recordEvent rather than resetting a live event: a
+  // failed timing marker allocation must not invalidate the previous record.
+  auto pool = getMPSEventPool();
+  auto* record_stream = getStreamByID(stream.id());
+  if (*event) {
+    pool->recordEvent((__bridge id_t)(intptr_t)(*event), /*syncEvent=*/true, record_stream);
+    return;
   }
-  at::mps::getMPSEventPool()->resetEvent(mps_event_id, getStreamByID(stream.id()), enable_timing);
-  at::mps::getMPSEventPool()->recordEvent(mps_event_id, true);
+  auto mps_event_id = pool->acquireEvent(flag & EventFlag::TIMING);
+  auto rollback = c10::make_scope_exit([&] { pool->releaseEvent(mps_event_id); });
+  pool->recordEvent(mps_event_id, /*syncEvent=*/true, record_stream);
+  rollback.release();
+  *event = (__bridge void*)(intptr_t)(mps_event_id);
 }
 
 void MPSGuardImpl::block(void* event, const Stream& stream) const {

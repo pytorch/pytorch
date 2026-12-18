@@ -132,8 +132,6 @@ class MPSEventPool {
   // these are mainly used for MPSHooks and torch.mps.Event() bindings
   id_t acquireEvent(bool enable_timing);
   void releaseEvent(id_t event_id);
-  // rebinds an already-acquired event to `stream`
-  void resetEvent(id_t event_id, MPSStream* stream, bool enable_timing);
   void recordEvent(id_t event_id, bool syncEvent, MPSStream* stream = nullptr);
   void waitForEvent(id_t event_id, bool syncEvent, MPSStream* stream = nullptr);
   void synchronizeEvent(id_t event_id);

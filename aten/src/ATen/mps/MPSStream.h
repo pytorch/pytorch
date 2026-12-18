@@ -27,6 +27,7 @@ C10_DIAGNOSTIC_POP()
 typedef MPSCommandBuffer* MPSCommandBuffer_t;
 typedef id<MTLCommandQueue> MTLCommandQueue_t;
 typedef id<MTLComputeCommandEncoder> MTLComputeCommandEncoder_t;
+typedef id<MTLEvent> MTLEvent_t;
 typedef id<MTLSharedEvent> MTLSharedEvent_t;
 typedef id<MTLDevice> MTLDevice_t;
 typedef id<MTLBuffer> MTLBuffer_t;
@@ -38,6 +39,7 @@ typedef void* MPSGraphExecutionDescriptor;
 typedef void* MPSGraphCompilationDescriptor;
 typedef void* MTLCommandQueue_t;
 typedef void* MTLComputeCommandEncoder_t;
+typedef void* MTLEvent_t;
 typedef void* MTLSharedEvent_t;
 typedef void* MTLDevice_t;
 typedef void* MTLBuffer_t;
@@ -170,6 +172,15 @@ class TORCH_API MPSStream {
   };
   std::mutex _commandBufferErrorMutex;
   std::optional<CommandBufferError> _commandBufferError;
+
+  // Lazily allocated and used only on the stream's serial queue.
+  MTLEvent_t _timingEvent = nil;
+  MTLBuffer_t _timingScratchBuffer = nil;
+  uint64_t _timingSignalCounter = 0;
+
+  friend class MPSEvent;
+  // Called after ending active encoders, before the event's signal and commit.
+  void encodeTimingMarker();
 
   // use synchronize() to access any of these commit functions outside MPSStream
   void commit();

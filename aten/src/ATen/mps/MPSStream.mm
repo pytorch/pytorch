@@ -67,6 +67,8 @@ MPSStream::MPSStream(Stream stream) : _stream(stream) {
 }
 
 MPSStream::~MPSStream() {
+  [_timingEvent release];
+  [_timingScratchBuffer release];
   [_queryEvent release];
   _queryEvent = nil;
   [_commandQueue release];
@@ -203,6 +205,8 @@ void MPSStream::flush() {
     // if commitAndContinue is disabled (e.g., for Profiler), we keep the command
     // buffer so we could wait on it later, if required.
     if (!_enableCommitAndContinue) {
+      // Consecutive event records can flush repeatedly before a full sync.
+      [_prevCommandBuffer release];
       _prevCommandBuffer = _commandBuffer;
     } else {
       [_commandBuffer release];
@@ -263,6 +267,37 @@ bool MPSStream::query() {
     }
   });
   return done;
+}
+
+void MPSStream::encodeTimingMarker() {
+  dispatch_assert_queue(_serialQueue);
+  if (!_timingEvent) {
+    _timingEvent = [device() newEvent];
+    TORCH_CHECK(_timingEvent, "MPS event timing could not allocate a Metal event");
+  }
+  if (!_timingScratchBuffer) {
+    _timingScratchBuffer = [device() newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+    TORCH_CHECK(_timingScratchBuffer, "MPS event timing could not allocate a scratch buffer");
+  }
+
+  // A signal-only command buffer can report a later GPUEndTime than the next
+  // compute buffer (observed on macOS 27). Give the marker real GPU work.
+  // On Apple Silicon we observe that a signal followed by a wait also
+  // separates independent passes across commits on the same queue. Place
+  // one on each side so earlier work finishes before the blit and later
+  // work starts after it. No private wait depends on another buffer's signal.
+  id<MTLCommandBuffer> cb = commandBuffer();
+  auto barrier = [&] {
+    [cb encodeSignalEvent:_timingEvent value:++_timingSignalCounter];
+    [cb encodeWaitForEvent:_timingEvent value:_timingSignalCounter];
+  };
+  barrier();
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  TORCH_CHECK(blit, "MPS event timing could not create a blit encoder");
+  [blit fillBuffer:_timingScratchBuffer range:NSMakeRange(0, 4) value:0];
+  [blit endEncoding];
+  barrier();
+  markWorkEncoded();
 }
 
 bool MPSStream::encodeQuerySignalIfNeeded() {

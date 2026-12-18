@@ -16,9 +16,13 @@ MPSEvent::~MPSEvent() {
 
 void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
   TORCH_INTERNAL_ASSERT(!m_enable_timing || syncEvent, "Timing-enabled MPS events must commit when recorded");
-  if (stream) {
-    m_stream = stream;
+  MPSStream* record_stream = stream ? stream : m_stream;
+  record_stream->endKernelCoalescing();
+  if (m_enable_timing) {
+    // Allocate and encode the marker before changing the previous recording.
+    record_stream->encodeTimingMarker();
   }
+  m_stream = record_stream;
   // If the stream has been changed since the last `record` and there are still
   // pending signals on the previous stream, create a new Metal event so that
   // pending waits stay bound to the old Metal event.
@@ -27,8 +31,6 @@ void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
     m_event = [m_stream->device() newSharedEvent];
   }
   m_signal_stream = m_stream;
-  // active encoders must end before encoding or waiting
-  m_stream->endKernelCoalescing();
   const uint64_t signalCounter = ++m_signalCounter;
   if (syncEvent) {
     // If there's pending work, encode a query signal before this event's
@@ -83,11 +85,18 @@ void MPSEvent::record(bool needsLock, bool syncEvent, MPSStream* stream) {
     return;
   }
   MPSStream* dispatch_stream = stream ? stream : m_stream;
-  dispatch_sync(dispatch_stream->queue(), ^() {
+  auto record_block = ^() {
     @autoreleasepool {
       recordLocked(syncEvent, stream);
     }
-  });
+  };
+  // Propagate marker allocation errors without adding the rethrow helper's
+  // commitIfNeeded() to non-timing allocator records.
+  if (m_enable_timing) {
+    dispatch_sync_with_rethrow(dispatch_stream->queue(), record_block);
+  } else {
+    dispatch_sync(dispatch_stream->queue(), record_block);
+  }
 }
 
 bool MPSEvent::wait(bool needsLock, bool syncEvent, MPSStream* stream) {
@@ -214,11 +223,6 @@ void MPSEventPool::releaseEvent(id_t event_id) {
   TORCH_CHECK(m_in_use_events.count(event_id) > 0, "Invalid Event ID: ", event_id);
   // returns the event back to the MPSEventPool
   m_in_use_events.erase(event_id);
-}
-
-void MPSEventPool::resetEvent(id_t event_id, MPSStream* stream, bool enable_timing) {
-  MPSEvent* event = getInUseEvent(event_id);
-  event->reset(stream, enable_timing);
 }
 
 void MPSEventPool::recordEvent(id_t event_id, bool syncEvent, MPSStream* stream) {
