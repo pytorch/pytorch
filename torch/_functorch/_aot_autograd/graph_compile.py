@@ -2872,15 +2872,15 @@ def _aot_stage2b_bw_compile(
 
                 _LazyGraphModule.force_recompile(bw_module)
 
-            saved_context = TracingContext.try_get()
-            saved_compile_context = CompileContext.try_get()
-
+            # An eagerly compiled backward needs only bw_module, for compiled
+            # autograd; the rest is lazy-compile state.
+            lazy = compiled_bw_func is None
             lazy_backward_info = AutogradLazyBackwardCompileInfo(
                 # pyrefly: ignore [bad-argument-type]
                 bw_module,
-                placeholder_list,
-                saved_context,
-                saved_compile_context,
+                placeholder_list if lazy else [],
+                TracingContext.try_get() if lazy else None,
+                CompileContext.try_get() if lazy else None,
             )
 
             return lazy_backward_info, compiled_bw_func
