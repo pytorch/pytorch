@@ -249,13 +249,20 @@ class TestDiffusionCompileBenchmark(TestCase):
             mock.patch.object(
                 benchmark, "_reset_device_memory", side_effect=record("reset")
             ),
+            mock.patch.object(benchmark, "time") as timer,
             self._mock_toy_loader(side_effect=RuntimeError("reached model setup")),
             self.assertRaisesRegex(RuntimeError, "reached model setup"),
         ):
+            timer.perf_counter.side_effect = lambda: calls.append(("timer", None))
             benchmark.execute_scenario(scenario)
         # Synchronizing and resetting peaks do not start the runtime of an indexed
         # device, so without the explicit initialization setup would include it.
-        expected = [("init", "cuda:0"), ("sync", "cuda:0"), ("reset", "cuda:0")]
+        expected = [
+            ("init", "cuda:0"),
+            ("sync", "cuda:0"),
+            ("reset", "cuda:0"),
+            ("timer", None),
+        ]
         self.assertEqual(calls, expected)
 
     @parametrize("cudagraphs", (True, False))
@@ -340,6 +347,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         failure_record = benchmark.dashboard_records(
             {"scenario_id": "failed", "status": "failed", "error": "boom /home/user"}
         )[0]
+        self.assertNotIn("/home/user", json.dumps(failure_record))
         self.assertNotIn("benchmark_values", failure_record["metric"])
         self.assertEqual(
             failure_record["metric"]["extra_info"], {"benchmark_values": ["failed"]}
@@ -351,19 +359,19 @@ class TestDiffusionCompileBenchmark(TestCase):
     )
     def test_worker_failure_stays_visible_alongside_success(self, failure):
         signals = ("killed", "crashed", "reported_then_killed")
-        if failure in signals and sys.platform == "win32":
+        if failure in signals and IS_WINDOWS:
             self.skipTest("POSIX signals are unavailable on Windows")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             success_path = root / "success.json"
-            success_value = self._success_result(self._scenario("toy"))
-            success_value["scenario_id"] = "success"
+            eager, compiled = self._toy_scenarios(("eager", "full"))
+            success_value = self._success_result(eager)
             success_code = (
                 "from pathlib import Path; "
                 f"Path({str(success_path)!r}).write_text({json.dumps(success_value)!r})"
             )
             success = benchmark.run_worker_process(
-                "success",
+                eager,
                 [sys.executable, "-c", success_code],
                 success_path,
                 root / "success.log",
@@ -372,7 +380,7 @@ class TestDiffusionCompileBenchmark(TestCase):
 
             failure_path = root / "failure.json"
             failure_value = {
-                "scenario_id": failure,
+                "scenario_id": compiled.scenario_id,
                 "status": "failed",
                 "error": "intentional failure",
             }
@@ -391,8 +399,10 @@ class TestDiffusionCompileBenchmark(TestCase):
                 "missing": "pass",
             }[failure]
             timeout = 0.05 if failure == "timed_out" else 60
+            # A reused path must not hide a crash or supply stale timings.
+            failure_path.write_text(json.dumps(self._success_result(compiled)))
             failed = benchmark.run_worker_process(
-                failure,
+                compiled,
                 [sys.executable, "-c", code],
                 failure_path,
                 root / f"{failure}.log",
@@ -405,10 +415,38 @@ class TestDiffusionCompileBenchmark(TestCase):
         if failure == "reported_then_killed":
             self.assertEqual(failed["error"], "intentional failure")
         errors = benchmark.validate_scenario_results(
-            ["success", failure], [success, failed]
+            [eager.scenario_id, compiled.scenario_id], [success, failed]
         )
-        self.assertTrue(any(failure in error for error in errors))
+        self.assertIn(compiled.scenario_id, errors[0])
+        record = benchmark.dashboard_records(failed)[0]
+        expected = benchmark.dashboard_records(self._success_result(compiled))[0]
+        self.assertEqual(record["model"], expected["model"])
+        self.assertEqual(record["benchmark"]["dtype"], "float32")
+        self.assertEqual(record["benchmark"]["extra_info"]["device"], "cpu")
         self.assertEqual(len(errors), 1)
+
+    def test_output_comparison_requires_matching_scenarios(self):
+        eager, compiled = self._toy_scenarios(("eager", "full"))
+        other = dataclasses.replace(
+            compiled, execution=dataclasses.replace(compiled.execution, dtype="float16")
+        )
+        with self.assertRaisesRegex(ValueError, "matching"):
+            benchmark._compare_outputs([eager, other], [], {})
+        with self.assertRaisesRegex(ValueError, "only one reference"):
+            benchmark._compare_outputs([eager, eager], [], {})
+
+    def test_missing_output_does_not_abort_comparisons(self):
+        scenarios = self._toy_scenarios(("eager", "full", "regional", "hierarchical"))
+        results = [self._success_result(scenario) for scenario in scenarios[:-1]]
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory) / "sample.pt"
+            torch.save(torch.ones(2), sample)
+            paths = {scenarios[i].scenario_id: sample for i in (0, 2)}
+            benchmark._compare_outputs(scenarios, results, paths)
+        self.assertEqual(
+            [r["status"] for r in results], ["success", "failed", "success"]
+        )
+        self.assertIn("relative RMS", results[2]["output_check"])
 
     def test_interruption_reaps_worker(self):
         wait = benchmark.subprocess.Popen.wait
@@ -428,7 +466,7 @@ class TestDiffusionCompileBenchmark(TestCase):
                 root = Path(directory)
                 with self.assertRaisesRegex(KeyboardInterrupt, "cancelled worker"):
                     benchmark.run_worker_process(
-                        "interrupted",
+                        self._scenario("toy"),
                         [sys.executable, "-c", "import time; time.sleep(60)"],
                         root / "result.json",
                         root / "worker.log",
@@ -472,6 +510,21 @@ class TestDiffusionCompileBenchmark(TestCase):
         ):
             benchmark.execute_scenario(scenario)
         self.assertEqual(len(outputs), 5)
+
+    @parametrize("mode", ("full", "regional", "hierarchical"))
+    def test_compiled_toy_matches_eager(self, mode):
+        scenario = self._scenario("toy")
+        execution = dataclasses.replace(
+            scenario.execution, num_threads=None, repetitions=2
+        )
+        eager = dataclasses.replace(scenario, execution=execution)
+        with torch.random.fork_rng(devices=[]):
+            expected = benchmark.execute_scenario(eager)
+            actual = benchmark.execute_scenario(dataclasses.replace(eager, mode=mode))
+        self.assertEqual(actual["output_summary"], expected["output_summary"])
+        self.assertEqual(len(actual["steady_state_samples_s"]), 2)
+        self.assertTrue(actual["compiled_targets"])
+        self.assertIn("Dynamo", actual["compile_time_definition"])
 
     def test_steady_state_recompilation_is_rejected(self):
         scenario = self._scenario("toy", "full")
@@ -743,7 +796,10 @@ class TestDiffusionCompileBenchmark(TestCase):
         pipeline_cls.from_pretrained.assert_called_once_with(
             "snapshot", torch_dtype=torch.float32, **options
         )
-        self.assertIs(loaded.component, getattr(pipeline, recipe.model.component_attr))
+        expected = (
+            pipeline.unet if name == "tiny_stable_diffusion" else pipeline.transformer
+        )
+        self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
     def test_video_dependencies(self):
@@ -839,15 +895,19 @@ class TestDiffusionCompileBenchmark(TestCase):
                 "killpg",
                 side_effect=PermissionError("cannot kill"),
                 create=True,
-            ),
+            ) as killpg,
             self.assertRaisesRegex(KeyboardInterrupt, "stopped") as caught,
         ):
             root = Path(directory)
             benchmark.run_worker_process(
-                "interrupted", [], root / "result.json", root / "worker.log", 30
+                self._scenario("toy"), [], root / "result.json", root / "worker.log", 30
             )
         self.assertIsInstance(caught.exception.__cause__, PermissionError)
         process.wait.assert_called_once_with(timeout=30)
+        if IS_WINDOWS:
+            process.kill.assert_called_once_with()
+        else:
+            killpg.assert_called_once_with(123, benchmark.signal.SIGKILL)
 
     def test_provenance_excludes_credentials_and_paths(self):
         environment = {
@@ -864,11 +924,14 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(recorded, expected)
         result = self._success_result(self._scenario("toy"))
         result["environment"] = recorded
+        result["traceback"] = "private traceback"
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.csv"
             benchmark.write_outputs(output, [result])
-            self.assertNotIn("secret", output.read_text())
-            self.assertNotIn("/private/compiler", output.read_text())
+            with output.open(newline="") as file:
+                provenance = json.loads(next(csv.DictReader(file))["provenance"])
+            self.assertEqual(provenance["environment"], expected)
+            self.assertNotIn("traceback", provenance)
 
 
 instantiate_parametrized_tests(TestDiffusionCompileBenchmark)

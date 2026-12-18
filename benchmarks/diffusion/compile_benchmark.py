@@ -13,7 +13,7 @@ Example:
     python compile_benchmark.py --model auraflow --mode full
     python compile_benchmark.py --model flux --mode full --backend eager
 
-For Wan, install ftfy. For LTX, install sentencepiece and protobuf.
+Install gguf for AuraFlow, ftfy for Wan, and sentencepiece and protobuf for LTX.
 If you see issues downloading models, try running pip uninstall hf_xet.
 """
 
@@ -28,12 +28,12 @@ import importlib.metadata
 import json
 import math
 import os
-import pickle
 import platform
 import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -621,7 +621,13 @@ def _compile_kwargs(backend: str, cudagraphs: bool) -> dict[str, Any]:
         raise ValueError("CUDA graphs require the inductor backend")
     kwargs: dict[str, Any] = {"backend": backend, "fullgraph": True}
     if backend == "inductor":
-        kwargs["options"] = {"triton.cudagraphs": cudagraphs}
+        options = {"triton.cudagraphs": cudagraphs}
+        if cudagraphs:
+            # A captured partition can mask eager fallbacks in the same graph.
+            options.update(
+                {"graph_partition": False, "triton.cudagraph_or_error": True}
+            )
+        kwargs["options"] = options
     return kwargs
 
 
@@ -633,6 +639,7 @@ def configure_compilation(
     backend: str,
     cudagraphs: bool,
 ) -> Iterator[dict[str, Any]]:
+    """Configure a fresh component. Only hierarchical region markers are restored."""
     if mode not in MODES:
         raise ValueError(f"invalid compilation mode: {mode}")
     if mode == "eager":
@@ -734,7 +741,12 @@ def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
         tensors = [_extract_tensor(item, fields) for item in value]
         return torch.stack(tensors)
     # Only postprocessed pipeline outputs are images, so Pillow stays optional.
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        raise TypeError(
+            f"cannot extract a tensor from output type {type(value).__name__}"
+        ) from None
 
     if isinstance(value, Image.Image):
         return torch.from_numpy(np.asarray(value).copy())
@@ -742,7 +754,7 @@ def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
 
 
 def _tensor_summary(tensor: Any) -> dict[str, Any]:
-    contiguous = tensor.contiguous()
+    contiguous = tensor.contiguous().reshape(-1)
     byte_view = contiguous.view(dtype=torch.uint8)
     digest = hashlib.sha256(byte_view.numpy().tobytes()).hexdigest()
     return {"shape": list(tensor.shape), "dtype": str(tensor.dtype), "sha256": digest}
@@ -788,8 +800,7 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
     if cudagraphs:
         from torch._inductor.cudagraph_trees import get_manager
 
-        # Inductor skips CUDA graphs per graph, at compile time or by falling back
-        # to eager at runtime, so captures elsewhere do not prove full coverage.
+        # Reject reported skips even if other graphs were captured.
         skips = counters["inductor"]["cudagraph_skips"]
         if skips:
             raise RuntimeError(
@@ -797,8 +808,6 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
                 "time(s); the worker log has the reasons"
             )
         index = torch.device(device).index
-        if index is None:
-            index = torch.cuda.current_device()
         manager = get_manager(index, create_if_none_exists=False)
         nodes = [] if manager is None else list(manager.get_roots())
         capture_count = 0
@@ -930,6 +939,7 @@ def execute_scenario(
     if scenario.execution.num_threads is not None:
         torch.set_num_threads(scenario.execution.num_threads)
 
+    loader = RECIPES[scenario.model.name].loader
     paths = _prefetch(scenario.model.artifacts)
     # Start the device runtime outside the setup timer; synchronizing and
     # resetting peaks are no-ops on an uninitialized indexed device ("cuda:0").
@@ -937,13 +947,12 @@ def execute_scenario(
     _synchronize(device)
     _reset_device_memory(device)
     setup_start = time.perf_counter()
-    loaded = RECIPES[scenario.model.name].loader(scenario, paths, device, dtype)
+    loaded = loader(scenario, paths, device, dtype)
     _synchronize(device)
     setup_s = time.perf_counter() - setup_start
     setup_memory = _device_memory(device)
     torch._dynamo.reset()
     counters.clear()
-    compilation_time_metrics.clear()
 
     compile_start = time.perf_counter()
     with (
@@ -987,7 +996,7 @@ def execute_scenario(
             new_graphs = counters["stats"]["unique_graphs"] - graphs_before_measurement
             if new_graphs or new_compiler_metrics:
                 raise RuntimeError(
-                    "compilation occurred during steady-state measurement: "
+                    "compiler activity during steady-state measurement: "
                     f"new_graphs={new_graphs}, phases={sorted(new_compiler_metrics)}"
                 )
         request_memory = _device_memory(device)
@@ -1026,6 +1035,10 @@ def execute_scenario(
         "model_setup_s": setup_s,
         "compile_wrapper_setup_s": compile_setup_s,
         "compile_time_s": compile_time_s,
+        "compile_time_definition": (
+            "Dynamo frame and backward compilation wall time, excluding runtime "
+            "autotuning and CUDA graph recording"
+        ),
         "first_request_s": first_request_s,
         "steady_state_samples_s": samples,
         "steady_state_median_s": median_s,
@@ -1099,24 +1112,12 @@ def _write_json(path: str | Path, value: Any) -> None:
 def _worker_main(config_path: str) -> int:
     config = json.loads(Path(config_path).read_text(encoding="utf-8"))
     scenario = _scenario_from_dict(config["scenario"])
-    device, dtype = _device_and_dtype_names(scenario)
     result_path = config["result_path"]
     try:
         result = execute_scenario(scenario, config.get("sample_path"))
     except BaseException as error:
-        result = {
-            "scenario_id": scenario.scenario_id,
-            "status": "failed",
-            "error": f"{type(error).__name__}: {error}",
-            "traceback": traceback.format_exc(),
-            "model": dataclasses.asdict(scenario.model),
-            "workload": dataclasses.asdict(scenario.workload),
-            "execution": dataclasses.asdict(scenario.execution),
-            "mode": scenario.mode,
-            "device": device,
-            "dtype": dtype,
-            "pid": os.getpid(),
-        }
+        result = _failure_result(scenario, "failed", f"{type(error).__name__}: {error}")
+        result["pid"] = os.getpid()
         _write_json(result_path, result)
         traceback.print_exc()
         return 1
@@ -1124,8 +1125,18 @@ def _worker_main(config_path: str) -> int:
     return 0
 
 
-def _failure_result(scenario_id: str, status: str, error: str) -> dict[str, Any]:
-    return {"scenario_id": scenario_id, "status": status, "error": error}
+def _failure_result(scenario: Scenario, status: str, error: str) -> dict[str, Any]:
+    # A failed attempt must use the same dashboard series as a successful one.
+    device, dtype = _device_and_dtype_names(scenario)
+    return {
+        **_scenario_to_dict(scenario),
+        "scenario_id": scenario.scenario_id,
+        "status": status,
+        "error": error,
+        "device": device,
+        "dtype": dtype,
+        "torch": {"version": torch.__version__},
+    }
 
 
 def _validate_worker_result(
@@ -1149,6 +1160,14 @@ def _validate_worker_result(
             result.get(name), dict
         ):
             raise ValueError(f"malformed {name}: expected an object")
+    if "torch" in result:
+        info = result["torch"]
+        if (
+            not isinstance(info, dict)
+            or not isinstance(info.get("version"), str)
+            or not info["version"]
+        ):
+            raise ValueError("malformed torch metadata: expected a version string")
     if status != "success":
         if not isinstance(result.get("error"), str):
             raise ValueError("failed worker result is missing an error message")
@@ -1242,7 +1261,7 @@ def _validate_worker_result(
 
 
 def run_worker_process(
-    scenario_id: str,
+    scenario: Scenario,
     command: list[str],
     result_path: str | Path,
     log_path: str | Path,
@@ -1250,10 +1269,15 @@ def run_worker_process(
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     log = Path(log_path)
-    log.parent.mkdir(parents=True, exist_ok=True)
+    result_file = Path(result_path)
     with contextlib.ExitStack() as stack:
         try:
-            log_file = stack.enter_context(log.open("w", encoding="utf-8"))
+            log.parent.mkdir(parents=True, exist_ok=True)
+            result_file.unlink(missing_ok=True)
+            # Preserve the previous run's log if the worker is interrupted.
+            temporary = stack.enter_context(tempfile.TemporaryDirectory(dir=log.parent))
+            pending_log = Path(temporary) / log.name
+            log_file = stack.enter_context(pending_log.open("w", encoding="utf-8"))
             process = subprocess.Popen(
                 command,
                 stdout=log_file,
@@ -1264,7 +1288,7 @@ def run_worker_process(
             )
         except OSError as error:
             return _failure_result(
-                scenario_id, "failed", f"could not start worker: {error}"
+                scenario, "failed", f"could not start worker: {error}"
             )
         timed_out = False
         try:
@@ -1283,25 +1307,26 @@ def run_worker_process(
             if not isinstance(error, subprocess.TimeoutExpired):
                 raise
             timed_out = True
+        log_file.close()
+        pending_log.replace(log)
     if timed_out:
         return _failure_result(
-            scenario_id,
+            scenario,
             "timed_out",
             f"worker exceeded {timeout_s:g}s; log: {log}",
         )
-    result_file = Path(result_path)
     # A worker that wrote its own result reports it, even if it then crashed.
     if not result_file.exists() and process.returncode < 0:
         signum = -process.returncode
         status = "killed" if signum in (signal.SIGKILL, signal.SIGTERM) else "failed"
         return _failure_result(
-            scenario_id,
+            scenario,
             status,
             f"worker terminated by signal {signum}; log: {log}",
         )
     if not result_file.exists():
         return _failure_result(
-            scenario_id,
+            scenario,
             "missing",
             f"worker exited {process.returncode} without a result; log: {log}",
         )
@@ -1309,24 +1334,28 @@ def run_worker_process(
         result = json.loads(result_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         return _failure_result(
-            scenario_id,
+            scenario,
             "malformed",
             f"could not read worker result: {error}; log: {log}",
         )
     try:
-        _validate_worker_result(result, scenario_id)
+        _validate_worker_result(result, scenario.scenario_id, scenario)
     except ValueError as error:
         return _failure_result(
-            scenario_id,
+            scenario,
             "malformed",
             f"{error}; log: {log}",
         )
     if process.returncode and result.get("status") == "success":
         return _failure_result(
-            scenario_id,
+            scenario,
             "malformed",
             f"worker exited {process.returncode} but reported success; log: {log}",
         )
+    if result["status"] != "success":
+        return _failure_result(scenario, result["status"], result["error"])
+    result.setdefault("torch", {"version": torch.__version__})
+    result["output_check"] = "not requested"
     return result
 
 
@@ -1384,7 +1413,26 @@ def _check_pipeline_output(actual: Any, eager: Any) -> str:
     # correct compilations. The difference is reported, not bounded.
     expected = eager.double()
     difference = ((actual.double() - expected).norm() / expected.norm()).item()
+    if not math.isfinite(difference):
+        raise ValueError("non-finite relative RMS difference")
     return f"unbounded: relative RMS difference vs eager {difference:.3g}"
+
+
+def _load_sample(path: Path) -> torch.Tensor:
+    try:
+        sample = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        # Truncated pickles can also raise IndexError or struct.error.
+        raise ValueError(f"could not read output: {error}") from error
+    if not isinstance(sample, torch.Tensor):
+        raise ValueError("output is not a tensor")
+    if (
+        sample.device.type != "cpu"
+        or sample.layout != torch.strided
+        or sample.is_quantized
+    ):
+        raise ValueError("expected a dense CPU tensor")
+    return sample
 
 
 def _compare_outputs(
@@ -1392,25 +1440,29 @@ def _compare_outputs(
     results: list[dict[str, Any]],
     sample_paths: dict[str, Path],
 ) -> None:
-    eager = next((scenario for scenario in scenarios if scenario.mode == "eager"), None)
-    if eager is None:
-        raise ValueError("--check-outputs requires an eager scenario")
-    eager_result = next(
-        result for result in results if result["scenario_id"] == eager.scenario_id
-    )
+    references = [scenario for scenario in scenarios if scenario.mode == "eager"]
+    if len(references) != 1:
+        raise ValueError(
+            "--check-outputs requires an eager scenario and only one reference"
+        )
+    eager = references[0]
+    for scenario in scenarios:
+        if (
+            scenario.model != eager.model
+            or scenario.workload != eager.workload
+            or _device_and_dtype_names(scenario) != _device_and_dtype_names(eager)
+        ):
+            raise ValueError(
+                "output comparison requires matching model, workload, device and dtype"
+            )
+    by_id = {result["scenario_id"]: result for result in results}
+    # Missing results are accounted for by validate_scenario_results.
+    eager_result = by_id.get(eager.scenario_id, {})
     reference = None
     if eager_result.get("status") == "success":
         try:
-            reference = torch.load(sample_paths[eager.scenario_id], weights_only=True)
-            if not isinstance(reference, torch.Tensor):
-                raise ValueError("eager output is not a tensor")
-        except (
-            OSError,
-            RuntimeError,
-            EOFError,
-            pickle.UnpicklingError,
-            ValueError,
-        ) as error:
+            reference = _load_sample(sample_paths[eager.scenario_id])
+        except (KeyError, ValueError) as error:
             eager_result["status"] = "failed"
             eager_result["error"] = (
                 f"could not load eager output for comparison: {error}"
@@ -1436,11 +1488,7 @@ def _compare_outputs(
     for scenario in scenarios:
         if scenario.mode == "eager":
             continue
-        result = next(
-            result
-            for result in results
-            if result["scenario_id"] == scenario.scenario_id
-        )
+        result = by_id.get(scenario.scenario_id, {})
         if result.get("status") != "success":
             continue
         if unavailable is not None:
@@ -1449,18 +1497,9 @@ def _compare_outputs(
             )
             continue
         try:
-            actual = torch.load(sample_paths[scenario.scenario_id], weights_only=True)
-            if not isinstance(actual, torch.Tensor):
-                raise ValueError("compiled output is not a tensor")
+            actual = _load_sample(sample_paths[scenario.scenario_id])
             check = _check_pipeline_output(actual, reference)
-        except (
-            AssertionError,
-            OSError,
-            RuntimeError,
-            EOFError,
-            pickle.UnpicklingError,
-            ValueError,
-        ) as error:
+        except (AssertionError, KeyError, RuntimeError, ValueError) as error:
             result["status"] = "failed"
             result["error"] = f"output sanity check failed: {error}"
             result["output_check"] = "failed"
@@ -1472,6 +1511,7 @@ def _provenance(result: dict[str, Any]) -> dict[str, Any]:
     excluded = {
         "status",
         "error",
+        "traceback",
         "model_setup_s",
         "compile_wrapper_setup_s",
         "compile_time_s",
