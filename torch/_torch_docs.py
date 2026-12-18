@@ -1819,12 +1819,14 @@ add_docstr(
     r"""
 bitwise_xor(input, other, *, out=None) -> Tensor
 
-Computes the bitwise XOR of :attr:`input` and :attr:`other`. The input tensor must be of
-integral or Boolean types. For bool tensors, it computes the logical XOR.
+Computes the bitwise XOR of :attr:`input` and :attr:`other`. Tensor operands must have
+integral or Boolean dtypes. For bool tensors, it computes the logical XOR.
+At least one operand must be a tensor. If the first operand is a scalar, pass it
+positionally. The ``out`` argument is only supported when the first operand is a tensor.
 
 Args:
-    input: the first input tensor
-    other: the second input tensor
+    input (Tensor or int or bool): the first operand.
+    other (Tensor or int or bool): the second operand.
 
 Keyword args:
     {out}
