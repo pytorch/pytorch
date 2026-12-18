@@ -92,9 +92,14 @@ def check_accuracy(
     if require_complete:
         if expected_csv.empty:
             raise ValueError("Expected results must contain at least one model")
-        for data in (actual_csv, expected_csv):
+        for source, data in (("actual", actual_csv), ("expected", expected_csv)):
             if data["name"].isna().any() or data["name"].eq("").any():
                 raise ValueError("Every result must have a model name")
+            duplicates = data.loc[data["name"].duplicated(), "name"]
+            if not duplicates.empty:
+                raise ValueError(
+                    f"Duplicate {source} results for {', '.join(duplicates.unique())}"
+                )
         models = pd.concat([models, expected_csv["name"]]).drop_duplicates()
 
     for model in models:
@@ -171,7 +176,7 @@ def main():
     parser.add_argument(
         "--require-complete",
         action="store_true",
-        help="Also fail if an expected model has no result (unsharded suites).",
+        help="Require one result per expected model in an unsharded suite.",
     )
     args = parser.parse_args()
 

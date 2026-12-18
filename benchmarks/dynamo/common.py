@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import weakref
 from contextlib import contextmanager
@@ -116,6 +117,7 @@ output_filename = None
 disable_output = False
 
 MAX_DOWNLOAD_ATTEMPTS = 5
+HF_INFERENCE_MODES = ("generate", "prefill", "decode")
 
 
 class CI(NamedTuple):
@@ -670,8 +672,6 @@ def print_summary(filename, print_dataframe=False):
     data = pd.read_csv(filename)
     if "tag" in data.columns:
         for tag in data.tag.unique():
-            if tag == "0.0000":
-                continue  # This happens for failed runs
             print(f"\nSummary for tag={tag}:")
             print_summary_table(data[data.tag == tag], print_dataframe=print_dataframe)
     else:
@@ -2141,7 +2141,7 @@ class BenchmarkRunner:
         # Override raw CLI settings with effective per-model values in result metadata.
         return {}
 
-    def get_requested_metadata(self):
+    def get_requested_metadata(self, model_name):
         # Like get_model_metadata, for rows written without a loaded model.
         return {}
 
@@ -3604,7 +3604,7 @@ def parse_args(args=None):
     )
     parser.add_argument(
         "--hf-inference-mode",
-        choices=("generate", "prefill", "decode"),
+        choices=HF_INFERENCE_MODES,
         default="generate",
         help="Inference workload for registered Hugging Face generation models.",
     )
@@ -3622,8 +3622,9 @@ def parse_args(args=None):
         "--tp-size",
         type=int,
         default=1,
-        help="Hugging Face tensor-parallel degree for prefill and decode. Runs one "
-        "torchrun worker per GPU on a single node; launched automatically.",
+        help="Hugging Face prefill and decode tensor-parallel degree. Automatically "
+        "launches one worker per GPU on one node, or CPU/Gloo workers with -dcpu "
+        "on a CPU-only build. Direct torchrun launches require --only.",
     )
     parser.add_argument(
         "--iterations", type=int, default=2, help="how many iterations to run"
@@ -4271,9 +4272,14 @@ def parse_inductor_config(options):
     return values
 
 
-def run_tp_worker_group(cmd, tp_size, timeout, env):
-    """Like subprocess.check_call(cmd) for a Python command, but runs cmd's script
-    as one torchrun worker per TP rank."""
+def run_tp_worker_group(script_args, tp_size, timeout, env):
+    """Launch a Python script and its arguments under torchrun, one worker per rank."""
+
+    def on_sigterm(signum, frame):
+        # A normal SIGTERM would exit without forwarding it to torchrun.
+        raise SystemExit(128 + signum)
+
+    previous_handler = None
     shutdown_timeout = 30
     cmd = [
         sys.executable,
@@ -4283,10 +4289,12 @@ def run_tp_worker_group(cmd, tp_size, timeout, env):
         "--standalone",
         f"--shutdown-timeout={shutdown_timeout}",
         f"--nproc-per-node={tp_size}",
-        *cmd[1:],
+        *script_args,
     ]
     proc = subprocess.Popen(cmd, env=env)
     try:
+        if threading.current_thread() is threading.main_thread():
+            previous_handler = signal.signal(signal.SIGTERM, on_sigterm)
         returncode = proc.wait(timeout=timeout)
     except BaseException:
         # torchrun forwards SIGTERM to its workers, which run in their own
@@ -4299,13 +4307,17 @@ def run_tp_worker_group(cmd, tp_size, timeout, env):
             proc.kill()
             proc.wait()
         raise
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
     if returncode:
         raise subprocess.CalledProcessError(returncode, cmd)
 
 
-def run_tp_model(name, cmd, args, env, suite):
-    """Launch a model, preserving its result and reporting missing worker output."""
-    check_output = output_filename is not None and not disable_output
+def run_model_subprocess(name, script_args, args, env, suite):
+    """Run one benchmark subprocess or worker group and report its failures."""
+    is_tp = args.tp_size > 1
+    check_output = is_tp and output_filename is not None and not disable_output
 
     def read_rows():
         if not check_output or not os.path.exists(output_filename):
@@ -4315,14 +4327,23 @@ def run_tp_model(name, cmd, args, env, suite):
 
     previous_rows = len(read_rows())
     status = None
+    timeout = args.timeout * (2 if should_diff_branch(args) else 1)
     try:
-        run_tp_worker_group(cmd, args.tp_size, args.timeout, env)
+        if is_tp:
+            run_tp_worker_group(script_args, args.tp_size, timeout, env)
+        else:
+            subprocess.check_call(
+                [sys.executable, *script_args], timeout=timeout, env=env
+            )
     except subprocess.TimeoutExpired:
         status = "timeout"
     except subprocess.CalledProcessError as exc:
-        log.error("TP workers for %s exited with code %s", name, exc.returncode)
+        log.error("Benchmark for %s exited with code %s", name, exc.returncode)
         status = "worker_failed"
 
+    # A non-TP worker reports its own execution failures. A TP worker may
+    # have exited immediately to avoid hanging peers in a collective.
+    needs_failure_row = not is_tp and status == "timeout"
     if check_output:
         rows = read_rows()[previous_rows:]
         if not rows:
@@ -4342,12 +4363,13 @@ def run_tp_model(name, cmd, args, env, suite):
                 valid = False
             if not valid:
                 status = status or "performance_failed"
-        if not any(row.get("name") == name for row in rows):
-            write_csv_when_exception(args, name, status)
+        needs_failure_row = not any(row.get("name") == name for row in rows)
 
-    if status is not None:
+    if needs_failure_row:
+        write_csv_when_exception(args, name, status)
+    if status is not None and (is_tp or needs_failure_row):
         output_signpost({"name": name}, args, suite, error=status)
-        log.error("TP benchmark failed for %s: %s", name, status)
+        log.error("Benchmark failed for %s: %s", name, status)
     return status is None
 
 
@@ -5113,10 +5135,6 @@ def run(runner, args, original_dir=None):
         torch.fx.experimental._config.translation_validation = False
 
     experiment = functools.partial(experiment, args)
-    # Outside torchrun, a TP run only launches worker groups.
-    launch_tp_workers = args.tp_size > 1 and not is_torchrun_worker()
-    if launch_tp_workers:
-        set_current_metadata(args, model_metadata=runner.get_requested_metadata())
 
     if args.only and should_diff_branch(args):
         import git
@@ -5136,7 +5154,7 @@ def run(runner, args, original_dir=None):
         finally:
             # Go back to main branch
             repo.git.checkout(main_branch)
-    elif args.only and not launch_tp_workers:
+    elif args.only and (args.tp_size == 1 or is_torchrun_worker()):
         model_name = args.only
         for device in args.devices:
             batch_size = args.batch_size
@@ -5329,9 +5347,10 @@ def run(runner, args, original_dir=None):
             )
     else:
         metrics.purge_old_log_files()
+        is_tp = args.tp_size > 1
         if output_filename and not args.retain_output and not args.only:
             output_files = [output_filename]
-            if launch_tp_workers:
+            if is_tp:
                 output_files.append(os.path.splitext(output_filename)[0] + ".json")
             for filename in output_files:
                 if os.path.exists(filename):
@@ -5343,38 +5362,25 @@ def run(runner, args, original_dir=None):
         else:
             model_names = list(runner.iter_model_names(args))
         nmodels = len(model_names)
-        failed_tp_models = []
+        failed = False
         for i, name in enumerate(model_names):
             current_name = name
             if args.progress:
                 print(f"Running model {i + 1}/{nmodels}", flush=True)
-
-            try:
-                timeout = args.timeout
-                if should_diff_branch(args):
-                    timeout *= 2
-                env = os.environ.copy()
-                if args.ci and name in CI_PRESERVE_COMPILE_DEBUG:
-                    env["TORCH_COMPILE_DEBUG"] = "1"
-                cmd = [sys.executable] + sys.argv + [f"--only={name}"]
-                if launch_tp_workers:
-                    if not run_tp_model(name, cmd, args, env, runner.suite_name):
-                        failed_tp_models.append(name)
-                else:
-                    subprocess.check_call(cmd, timeout=timeout, env=env)
-            except subprocess.TimeoutExpired:
-                write_csv_when_exception(args, name, "timeout")
-                # NB: device is potentially multiple here, though we should
-                # try our best to report in anyway TODO
-                output_signpost(
-                    {"name": name}, args, runner.suite_name, error="timeout"
+            if is_tp:
+                set_current_metadata(
+                    args, model_metadata=runner.get_requested_metadata(name)
                 )
-            except subprocess.CalledProcessError as e:
-                print("Run failed with return code: ", e.returncode, file=sys.stderr)
-                print("Output: ", e.output, file=sys.stderr)
-                print("Error: ", e.stderr, file=sys.stderr)
+            env = os.environ.copy()
+            if args.ci and name in CI_PRESERVE_COMPILE_DEBUG:
+                env["TORCH_COMPILE_DEBUG"] = "1"
+            script_args = sys.argv if args.only else [*sys.argv, f"--only={name}"]
+            if not run_model_subprocess(
+                name, script_args, args, env, runner.suite_name
+            ):
+                failed = True
         print_summary(output_filename, print_dataframe=args.print_dataframe_summary)
-        if failed_tp_models:
+        if is_tp and failed:
             raise SystemExit(1)
 
 

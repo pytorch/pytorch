@@ -170,8 +170,11 @@ def get_artifacts_urls(results, suites, is_rocm=False):
     return urls
 
 
+TP_SUITE = "inductor_huggingface_tp"
+
+
 def normalize_suite_filename(suite_name):
-    if suite_name == "inductor_huggingface_tp":
+    if suite_name == TP_SUITE:
         return "huggingface"
     strs = suite_name.split("_")
     subsuite = strs[-1]
@@ -188,7 +191,7 @@ def download_single_artifact(suite, shard, url_candidates):
     (suite, phase) -> DataFrame, or None if download failed.
     """
     subsuite = normalize_suite_filename(suite)
-    is_tp = suite == "inductor_huggingface_tp"
+    is_tp = suite == TP_SUITE
     phases = ("prefill", "decode") if is_tp else ("training", "inference")
     for url in url_candidates:
         try:
@@ -320,7 +323,7 @@ if __name__ == "__main__":
             ["huggingface", "timm", "torchbench"],
         )
     }
-    suites.add("inductor_huggingface_tp")
+    suites.add(TP_SUITE)
 
     root_path = "benchmarks/dynamo/ci_expected_accuracy/"
     if not os.path.exists(root_path):

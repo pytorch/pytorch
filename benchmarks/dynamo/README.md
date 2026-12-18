@@ -183,9 +183,17 @@ model, for example because it crashed or timed out. A group that writes
 several rows, an empty accuracy status, or a non-positive or non-finite speedup
 or latency keeps its rows but counts as failed. The driver continues through
 the remaining models, then exits unsuccessfully if any group failed. Reported
-accuracy statuses, including `fail_accuracy`, are results; judge them against a
-baseline with `check_accuracy.py`.
-It can also run as a torchrun worker directly, which
+accuracy statuses, including `fail_accuracy`, count as results. To judge them
+with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
+Compare against `ci_expected_accuracy/inductor_huggingface_tp_prefill.csv` or
+`ci_expected_accuracy/inductor_huggingface_tp_decode.csv` for the corresponding
+phase at TP degree 2. Single-device baselines measure a different workload.
+
+The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
+cleanup. Set `--timeout` below any outer job deadline and allow at least 60
+seconds for shutdown before forcibly stopping the driver.
+
+The script can also run as a torchrun worker directly, which
 requires `--only` and `WORLD_SIZE == N` on one node:
 
 ```
@@ -209,12 +217,14 @@ request counts as its slowest rank's duration, through device completion;
 `abs_latency` and `eager_latency` are the median over repetitions of those
 per-request maxima summed over `--iterations-per-run`. Token throughput counts
 logical tokens only (`iterations * batch_size * prompt_length` or
-`decode_length`), never multiplied by `N`. Rank 0 writes the CSV and JSON
-results, which add `phase`, `tp_size`, `prompt_length`, and `decode_length`
-columns, report the maximum peak memory over ranks in `eager_peak_mem` and
-`dynamo_peak_mem`, and list each rank's value in `*_peak_mem_per_rank`. Default
-output names get a `_<phase>_tp<N>` suffix; profiler traces and memory
-snapshots get per-rank names.
+`decode_length`), never multiplied by `N`. Rank 0 writes the results.
+The CSV includes `phase`, `tp_size`, `prompt_length`, and `decode_length`
+columns. JSON records those fields in `benchmark.extra_info`. Both formats
+report the maximum peak memory across ranks in `eager_peak_mem` and
+`dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
+string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
+Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
+memory snapshots get per-rank names.
 Accuracy runs agree on comparison outcomes across ranks. Exceptions during
 loading or execution, including the FP64 reference, terminate the worker
 immediately so torchrun can stop peers blocked in model collectives, without
@@ -235,18 +245,15 @@ unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 The periodic `inductor_huggingface_tp` CI job checks accuracy and runs the TP
 tests on GPUs. A separate `inductor_huggingface_tp_perf` job measures
 performance, so accuracy or test failures do not hide successful performance
-results; per-model failures are recorded in its CSVs without failing the job.
+results. Each phase must have one row per expected model and at least one
+finite positive speedup. A failed model can have a zero speedup.
 Both use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
 Accuracy checks require exactly one result matching the baseline for each
-supported model. Update both phase baselines with
+supported model. Worker crashes, timeouts, out-of-memory errors and eager
+failures also fail the driver even if listed in a baseline. Only completed
+comparisons such as `fail_accuracy` can be accepted this way.
+Update both phase baselines with
 `python benchmarks/dynamo/ci_expected_accuracy/update_expected.py <commit-sha>`,
 using a SHA with completed `inductor-periodic` accuracy artifacts. The updater
 merges rows. When dropping a model, remove its baseline row manually.
 Performance CSV names end in `_<phase>_tp2_performance.csv`.
-Use the numeric periodic run ID with `perf_cli.py summary` or `repro`; branch
-discovery and `launch` still select the nightly workflows. Automatic baseline
-selection requires a successful TP performance job on the same runner hardware;
-unrelated failures elsewhere in the periodic workflow do not exclude that run.
-Comparisons pair the same hardware, phase, TP degree, model, batch size, prompt
-length, and decode length. Reproduction commands preserve those workload
-dimensions except for the placeholder batch size of zero on failure rows.

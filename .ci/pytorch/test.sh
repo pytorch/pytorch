@@ -1499,6 +1499,16 @@ test_perf_for_dashboard() {
   done
 }
 
+check_dynamo_results() {
+  local actual="$1" expected="$2" validation_status=0
+  shift 2
+  python benchmarks/dynamo/check_accuracy.py --actual "$actual" --expected "$expected" "$@" \
+    || validation_status=$?
+  python benchmarks/dynamo/check_graph_breaks.py --actual "$actual" --expected "$expected" \
+    || validation_status=$?
+  return "$validation_status"
+}
+
 test_single_dynamo_benchmark() {
   # Usage: test_single_dynamo_benchmark inductor_inference huggingface 0 --args-for-script
 
@@ -1547,16 +1557,8 @@ test_single_dynamo_benchmark() {
       "${DYNAMO_BENCHMARK_FLAGS[@]}" \
       "$@" "${partition_flags[@]}" \
       --output "$TEST_REPORTS_DIR/${name}_${suite}.csv"
-    local validation_status=0
-    python benchmarks/dynamo/check_accuracy.py \
-      --actual "$TEST_REPORTS_DIR/${name}_$suite.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv" \
-      || validation_status=$?
-    python benchmarks/dynamo/check_graph_breaks.py \
-      --actual "$TEST_REPORTS_DIR/${name}_$suite.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv" \
-      || validation_status=$?
-    return "$validation_status"
+    check_dynamo_results "$TEST_REPORTS_DIR/${name}_$suite.csv" \
+      "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv"
   fi
 }
 
@@ -1623,8 +1625,13 @@ test_inductor_pallas() {
 }
 
 test_inductor_benchmark_runner() {
-  # Also runs the multi-process tensor-parallel tests.
-  PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner --verbose
+  # The CPU job covers the shared tests. Reserve the GPU job for device tests.
+  local args=()
+  if [[ "${PYTORCH_TESTING_DEVICE_ONLY_FOR:-}" == "cuda" ]]; then
+    args+=(--pytest-k-expr "DeviceCUDA or TensorParallelCUDA or HuggingFaceTensorParallelLaunch")
+  fi
+  # Also run the multi-process tensor-parallel tests.
+  PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
   assert_git_not_dirty
 }
 
@@ -1744,6 +1751,7 @@ test_huggingface_tp_benchmark() {
 
   local validation_status=0
   local mode="${1:-accuracy}"
+  local suite="${TEST_CONFIG%_perf}"
   local tp_size=2
   local phase
   for phase in prefill decode; do
@@ -1751,6 +1759,7 @@ test_huggingface_tp_benchmark() {
       --ci --inference --bfloat16 --inductor --disable-cudagraphs --device cuda --nopython
       --tp-size="$tp_size" --batch-size=1 --hf-inference-mode="$phase"
     )
+    local expected="benchmarks/dynamo/ci_expected_accuracy/${suite}_${phase}.csv"
     if [[ "$mode" == "performance" ]]; then
       local csv="$TEST_REPORTS_DIR/inductor_no_cudagraphs_huggingface_bfloat16_inference_cuda_${phase}_tp${tp_size}_performance.csv"
       # A failed model leaves a row. A driver crash can leave a partial CSV,
@@ -1758,38 +1767,33 @@ test_huggingface_tp_benchmark() {
       rm -f "$csv"
       python benchmarks/dynamo/huggingface.py --performance "${tp_args[@]}" \
         --output "$csv" || echo "Checking failed TP run for missing results"
-      local expected="benchmarks/dynamo/ci_expected_accuracy/inductor_huggingface_tp_${phase}.csv"
       python - "$csv" "$expected" <<'PYTHON' || validation_status=$?
 import csv
+import math
 import sys
 
-def names(path):
-    with open(path, newline="") as file:
-        return sorted(row["name"] for row in csv.DictReader(file))
-
-actual, expected = map(names, sys.argv[1:])
+with open(sys.argv[1], newline="") as file:
+    rows = list(csv.DictReader(file))
+with open(sys.argv[2], newline="") as file:
+    expected = sorted(row["name"] for row in csv.DictReader(file))
+actual = sorted(row["name"] for row in rows)
 if not expected or actual != expected:
     raise SystemExit(f"Incomplete TP performance results: {actual}, expected {expected}")
+if not any(0 < float(row["speedup"]) < math.inf for row in rows):
+    raise SystemExit("No successful TP performance results")
 PYTHON
       continue
     fi
     python benchmarks/dynamo/huggingface.py --accuracy --timing --explain \
       "${tp_args[@]}" --output "$TEST_REPORTS_DIR/${phase}_huggingface.csv" \
       || validation_status=$?
-    python benchmarks/dynamo/check_accuracy.py \
-      --require-complete \
-      --actual "$TEST_REPORTS_DIR/${phase}_huggingface.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${TEST_CONFIG}_${phase}.csv" \
-      || validation_status=$?
-    python benchmarks/dynamo/check_graph_breaks.py \
-      --actual "$TEST_REPORTS_DIR/${phase}_huggingface.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${TEST_CONFIG}_${phase}.csv" \
-      || validation_status=$?
+    check_dynamo_results "$TEST_REPORTS_DIR/${phase}_huggingface.csv" "$expected" \
+      --require-complete || validation_status=$?
   done
   # The process-launching TP tests only run with PYTORCH_TEST_WITH_SLOW=1.
   if [[ "$mode" == "accuracy" ]]; then
     PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner \
-      -k TensorParallel --verbose || validation_status=$?
+      -k 'TensorParallel and not (Options or Results)' --verbose || validation_status=$?
   fi
   return "$validation_status"
 }

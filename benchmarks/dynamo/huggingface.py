@@ -569,6 +569,10 @@ class HuggingfaceRunner(BenchmarkRunner):
         if self.args.hf_inference_mode != "generate":
             phase = INFERENCE_PHASES[self.args.hf_inference_mode]
             tokens = example_inputs[phase.tokens_input].numel()
+            # Warm up at least five compiled forwards including the measured
+            # request. A single decode request usually covers them all.
+            decode_ids = example_inputs.get("decode_ids")
+            steps = decode_ids.size(1) if decode_ids is not None else 1
             return BenchmarkWorkload(
                 phase.iter_fn,
                 setup_fn=phase.setup_fn,
@@ -576,7 +580,7 @@ class HuggingfaceRunner(BenchmarkRunner):
                 report_eager_latency=True,
                 request_tokens={phase.tokens_column: tokens},
                 measure_iters=1,
-                stabilization_iters=4,
+                stabilization_iters=4 // steps,
             )
         if self.hf_llm and is_performance:
             return BenchmarkWorkload(
@@ -599,20 +603,17 @@ class HuggingfaceRunner(BenchmarkRunner):
             "decode_length": decode.shape[1] if decode is not None else 0,
         }
 
-    def get_requested_metadata(self):
+    def get_requested_metadata(self, model_name):
         mode = self.args.hf_inference_mode
         if mode == "generate":
             return {}
-        decode_length = 0
-        if mode == "decode":
-            decode_length = (
-                self.args.decode_length or TextGenerationBenchmark.DECODE_LENGTH
-            )
+        benchmark_cls = HF_LLM_MODELS[model_name]
         return {
             "phase": mode,
-            "prompt_length": self.args.prompt_length
-            or TextGenerationBenchmark.INPUT_LENGTH,
-            "decode_length": decode_length,
+            "prompt_length": self.args.prompt_length or benchmark_cls.INPUT_LENGTH,
+            "decode_length": (self.args.decode_length or benchmark_cls.DECODE_LENGTH)
+            if mode == "decode"
+            else 0,
         }
 
     def deepcopy_model(self, model):
