@@ -53,7 +53,7 @@ from ..exc import (
     raise_value_error,
     unimplemented,
 )
-from ..guards import _has_tangent, GuardBuilder, install_guard
+from ..guards import _has_tangent, GuardBuilder, install_guard, strip_local_scope
 from ..mutation_guard import unpatched_nn_module_init
 from ..source import (
     AttrSource,
@@ -1189,7 +1189,16 @@ class AutogradFunctionVariable(VariableTracker):
         # create_with_source can guard the function's code, but callers also
         # observe function identity (for example, setup_context comparisons).
         func_source = AttrSource(descriptor_source, "__func__")
-        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.ID_MATCH),
+            recompile_hint=(
+                f"Dynamo traced the staticmethod {strip_local_scope(source.name)!r} "
+                "of a torch.autograd.Function class. It guards that this attribute is "
+                "still the same function object because the compiled code contains "
+                "that function's traced body. Replacing it recompiles, even with an "
+                "equivalent function."
+            ),
+        )
         install_guard(func_source.make_guard(GuardBuilder.ID_MATCH))
         return traced.create_with_source(  # type: ignore[attr-defined]
             func, source=func_source
@@ -1203,7 +1212,17 @@ class AutogradFunctionVariable(VariableTracker):
 
         source = mro_attr_source(tx, self.fn_cls, self.fn_cls_source, name)
         if source is not None:
-            install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+            attr = f"{strip_local_scope(self.fn_cls_source.name)}.{name}"
+            install_guard(
+                source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo looked up {attr!r} on a torch.autograd.Function class. "
+                    "It guards the type of the raw class attribute, such as "
+                    "staticmethod or classmethod, because that type decides how "
+                    "Dynamo resolves it. Replacing it with a different kind of "
+                    "attribute recompiles."
+                ),
+            )
         return source
 
     def _unsupported_method(self, name: str) -> NoReturn:
@@ -1284,9 +1303,19 @@ class AutogradFunctionVariable(VariableTracker):
                 ).call_function(tx, args, kwargs)
         elif type(obj) is classmethod:
             descriptor_source = self._get_raw_attribute_source(tx, name)
-            if descriptor_source is not None:
+            if descriptor_source is not None and source is not None:
                 func_source = AttrSource(descriptor_source, "__func__")
-                install_guard(func_source.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    func_source.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        "Dynamo traced the classmethod "
+                        f"{strip_local_scope(source.name)!r} of a "
+                        "torch.autograd.Function class. It guards that the "
+                        "classmethod still wraps the same function object because "
+                        "the compiled code contains that function's traced body. "
+                        "Replacing it recompiles, even with an equivalent function."
+                    ),
+                )
                 return variables.UserMethodVariable(
                     variables.UserFunctionVariable.create_with_source(
                         obj.__func__, func_source

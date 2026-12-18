@@ -446,6 +446,73 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertIn(expected_call, failures[0])
         self.assertIn("torch.no_grad()", failures[0])
 
+    @parametrize(
+        "before,after,guard_code,hint",
+        (
+            (
+                "static",
+                "static",
+                "___check_obj_id(cls.helper",
+                "(HINT: Dynamo traced the staticmethod 'cls.helper' of a torch.autograd.Function class. It guards that this attribute is still the same function object because the compiled code contains that function's traced body. Replacing it recompiles, even with an equivalent function.)",
+            ),
+            (
+                "class",
+                "class",
+                "___check_obj_id(dict(cls.__dict__)['helper'].__func__",
+                "(HINT: Dynamo traced the classmethod 'cls.helper' of a torch.autograd.Function class. It guards that the classmethod still wraps the same function object because the compiled code contains that function's traced body. Replacing it recompiles, even with an equivalent function.)",
+            ),
+            (
+                "class",
+                "static",
+                "___check_type_id(dict(cls.__dict__)['helper']",
+                "(HINT: Dynamo looked up 'cls.helper' on a torch.autograd.Function class. It guards the type of the raw class attribute, such as staticmethod or classmethod, because that type decides how Dynamo resolves it. Replacing it with a different kind of attribute recompiles.)",
+            ),
+        ),
+    )
+    def test_helper_descriptor_recompile_hint(self, before, after, guard_code, hint):
+        def static_one(x):
+            return x + 1
+
+        def static_two(x):
+            return x + 2
+
+        def class_one(cls, x):
+            return x + 3
+
+        def class_two(cls, x):
+            return x + 4
+
+        descriptors = {
+            "static": (staticmethod(static_one), staticmethod(static_two)),
+            "class": (classmethod(class_one), classmethod(class_two)),
+        }
+
+        class Function(torch.autograd.Function):
+            helper = descriptors[before][0]
+
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return grad_output
+
+        def fn(x, cls):
+            return cls.helper(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x, Function), fn(x, Function))
+        with mock.patch.object(Function, "helper", descriptors[after][1]):
+            self.assertEqual(compiled(x, Function), fn(x, Function))
+        self.assertEqual(len(failures), 1)
+        self.assertIn(guard_code, failures[0])
+        self.assertIn(hint, failures[0])
+
     def test_apply_override_not_routed_to_autograd_function(self):
         class Function(torch.autograd.Function):
             @staticmethod
