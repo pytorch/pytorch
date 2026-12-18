@@ -301,17 +301,25 @@ std::tuple<Tensor, Tensor> _euclidean_dist_backward(
       x2 * ratio.sum(-2, false).unsqueeze(-1) - ratio.mT().matmul(x1)};
 }
 
-// Forward-mode counterpart of _euclidean_dist_backward: with
-// result_ij = |x1_i - x2_j|, d result_ij = <x1_i - x2_j, dx1_i - dx2_j> /
-// result_ij, taking the subgradient 0 where result_ij == 0.
+// Forward-mode counterpart of _euclidean_dist_backward: with result_ij = |x1_i
+// - x2_j|, d result_ij = <x1_i - x2_j, dx1_i - dx2_j> / result_ij, taking the
+// subgradient 0 where result_ij == 0. Both num and res are masked before
+// dividing so 0 / 0 does not produce NaN gradients in forward-over-reverse AD.
 Tensor _euclidean_dist_jvp(
     const Tensor& x1,
     const Tensor& x2,
     const Tensor& dx1,
     const Tensor& dx2,
     const Tensor& res) {
-  auto num = (x1 * dx1).sum(-1, true) + (x2 * dx2).sum(-1).unsqueeze(-2) -
-      dx1.matmul(x2.mT()) - x1.matmul(dx2.mT());
+  Tensor num;
+  if (dx2._is_zerotensor()) {
+    num = (x1 * dx1).sum(-1, true) - dx1.matmul(x2.mT());
+  } else if (dx1._is_zerotensor()) {
+    num = (x2 * dx2).sum(-1).unsqueeze(-2) - x1.matmul(dx2.mT());
+  } else {
+    num = (x1 * dx1).sum(-1, true) + (x2 * dx2).sum(-1).unsqueeze(-2) -
+        dx1.matmul(x2.mT()) - x1.matmul(dx2.mT());
+  }
   auto is_zero = res == 0;
   return num.masked_fill(is_zero, 0) / res.masked_fill(is_zero, 1);
 }

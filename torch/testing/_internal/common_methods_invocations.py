@@ -2421,6 +2421,28 @@ def sample_inputs_cdist(op_info, device, dtype, requires_grad, **kwargs):
                 # The args should never be non-contiguous as this is not supported in the backward
                 yield SampleInput(make_arg(t1_size), make_arg(t2_size), p, cm)
 
+def sample_inputs_cdist_euclid_mm(op_info, device, dtype, requires_grad, **kwargs):
+    small_S = 2
+    # Empty shapes dispatch to _cdist_forward even in use_mm_for_euclid_dist mode.
+    test_cases = (
+        ((S, S, 2), (S, S + 1, 2)),
+        ((S, S), (S, S)),
+        ((S, S, S), (S, S, S)),
+        ((3, 5), (3, 5)),
+        ((2, 3, 5), (2, 3, 5)),
+        ((1, 2, 3), (1, 2, 3)),
+        ((1, 1), (S, 1)),
+        # Using S here would make this one test take 9s
+        ((small_S, small_S, small_S + 1, 2), (small_S, small_S, small_S + 2, 2)),
+        ((small_S, 1, 1, small_S), (1, small_S, small_S)),
+        ((1, 1, small_S), (small_S, 1, small_S, small_S)),
+    )
+
+    make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
+    for t1_size, t2_size in test_cases:
+        # The args should never be non-contiguous as this is not supported in the backward
+        yield SampleInput(make_arg(t1_size), make_arg(t2_size), 2.0, "use_mm_for_euclid_dist")
+
 def _fill_np(a, value):
     a = a.copy()
     a.fill(value)
@@ -13439,6 +13461,24 @@ op_db: list[OpInfo] = [
            supports_gradgrad=True,
            assert_autodiffed=False,
            sample_inputs_func=sample_inputs_cdist,
+           skips=(
+               DecorateInfo(toleranceOverride(
+                   {
+                       torch.float16: tol(atol=1e-3, rtol=2e-2),
+                       torch.float32: tol(atol=1.6e-5, rtol=1.6e-6),
+                   }),
+                   'TestConsistency', device_type='mps'),
+           )),
+    OpInfo('cdist',
+           variant_test_name='euclid_mm',
+           dtypes=floating_types(),
+           dtypesIfMPS=floating_types_and(torch.float16, torch.bfloat16),
+           supports_out=False,
+           supports_gradgrad=True,
+           supports_forward_ad=True,
+           supports_fwgrad_bwgrad=True,
+           assert_autodiffed=False,
+           sample_inputs_func=sample_inputs_cdist_euclid_mm,
            skips=(
                DecorateInfo(toleranceOverride(
                    {
