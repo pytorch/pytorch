@@ -5774,14 +5774,15 @@ class SourcelessBuilder:
             )
         elif isinstance(value, types.MethodType):
             if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod. A non-function __func__ (e.g. a
-                # functools.partial) has no __name__ to look it up by.
+                # value is a classmethod, looked up again on its class by
+                # name. A non-function __func__ may have no __name__ (e.g. a
+                # functools.partial) or one naming another attribute (e.g.
+                # classmethod(len)); both reach the unsupported graph break.
                 func_name = getattr(value.__func__, "__name__", None)
-                if func_name is not None:
-                    if getattr(value.__self__, func_name) != value:
-                        raise AssertionError(
-                            f"Classmethod lookup mismatch: {func_name} on {value.__self__}"
-                        )
+                if (
+                    func_name is not None
+                    and getattr(value.__self__, func_name, None) == value
+                ):
                     cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
                     try:
                         # pyrefly: ignore[bad-argument-type]
