@@ -1176,16 +1176,17 @@ class _FlopCounterMode(TorchDispatchMode):
             operands: Arguments to pass to the branch function
 
         Returns:
-            Tuple of (result, flop_counts) where result is the branch output
-            and flop_counts is a copy of the FLOP counts after execution
+            A tuple of the result and the FLOP counts for this branch.
         """
-        import copy
-        checkpointed_flop_counts = copy.copy(self.counter.flop_counts)
-        with self:
-            result = branch_fn(*operands)
-        flop_counts = copy.copy(self.counter.flop_counts)
-        self.counter.flop_counts = checkpointed_flop_counts
-        return result, flop_counts
+        previous_counts = self.counter.flop_counts
+        branch_counts = defaultdict(lambda: defaultdict(int))
+        self.counter.flop_counts = branch_counts
+        try:
+            with self:
+                result = branch_fn(*operands)
+        finally:
+            self.counter.flop_counts = previous_counts
+        return result, branch_counts
 
     def _handle_higher_order_ops(self, func, types, args, kwargs):
         is_triton = func in {torch.ops.higher_order.triton_kernel_wrapper_mutation,
@@ -1251,7 +1252,8 @@ class _FlopCounterMode(TorchDispatchMode):
 
             # Step 3: update the counter with merged counts
             for outer_key, inner_dict in merged_flop_counts.items():
-                self.counter.flop_counts[outer_key].update(inner_dict)
+                for func_key, count in inner_dict.items():
+                    self.counter.flop_counts[outer_key][func_key] += count
 
             # It doesn't matter which one we return since true_fn and false_fn return
             # output with the same structure.
