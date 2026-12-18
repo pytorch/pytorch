@@ -9637,6 +9637,28 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
         torch.testing.assert_close(block_mask.kv_indices, kv_indices)
         torch.testing.assert_close(block_mask.q_num_blocks, kv_num_blocks)
         torch.testing.assert_close(block_mask.q_indices[..., :1], kv_indices)
+        expected_dense = torch.eye(3, dtype=torch.int32, device=device).view(1, 1, 3, 3)
+        torch.testing.assert_close(block_mask.to_dense(), expected_dense)
+
+    @supported_platform
+    def test_to_dense_compact_kv_indices_with_full_blocks(self, device):
+        kv_num_blocks = torch.ones((1, 1, 1), dtype=torch.int32, device=device)
+        kv_indices = torch.tensor([[[[3]]]], dtype=torch.int32, device=device)
+        full_kv_num_blocks = torch.ones((1, 1, 1), dtype=torch.int32, device=device)
+        full_kv_indices = torch.tensor([[[[0]]]], dtype=torch.int32, device=device)
+
+        block_mask = BlockMask.from_kv_blocks(
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+            BLOCK_SIZE=4,
+            seq_lengths=(4, 16),
+        )
+        expected_dense = torch.tensor(
+            [[[[1, 0, 0, 1]]]], dtype=torch.int32, device=device
+        )
+        torch.testing.assert_close(block_mask.to_dense(), expected_dense)
 
     @supported_platform
     def test_from_kv_blocks_fullgraph_compile_with_inferred_seq_lengths(self, device):
