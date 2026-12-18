@@ -43,7 +43,6 @@ from torch.testing._internal.common_utils import (
     NAVI4_ARCH,
     skipIfCppFakeTensor,
     skipIfRocm,
-    skipIfRocmArch,
     skipIfTorchDynamo,
     run_tests,
     decorateIf,
@@ -735,7 +734,9 @@ class TestTransformersAccelerator(NNTestCase):
             )
             x = torch.randn(8, 32, 96, device=device, dtype=torch.float16) * 238.15560380049612
             uses_fused_sdpa = True
-            if torch.device(device).type == "cuda":
+            if torch.device(device).type == "xpu":
+                uses_fused_sdpa = mha.head_dim % 8 == 0
+            elif torch.device(device).type == "cuda":
                 q = x.view(x.size(0), -1, mha.num_heads, mha.head_dim).transpose(1, 2)
                 fused = (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION)
                 uses_fused_sdpa = torch._fused_sdp_choice(q, q, q) in [b.value for b in fused]
@@ -1631,7 +1632,6 @@ class TestTransformersAccelerator(NNTestCase):
 
 
     @unittest.skipIf(TEST_WITH_CROSSREF, 'Fastpath not available with crossref')
-    @skipIfXpu(msg="MHA fastpath is not available on XPU")
     @torch.no_grad()
     def test_disable_fastpath(self, device):
         def _test_te_fastpath_called(model, args, kwargs=None, return_value=None, is_called=True):
@@ -6193,18 +6193,22 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                           torch.nn.functional.scaled_dot_product_attention(query, key, value).sum().backward())
 
     @onlyCUDA
-    # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
-    @skipIfRocmArch(MI350_ARCH)
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Platform does not support fused SDPA")
+    @parametrize("sdpa_backend", ["aotriton", "ck"] if PLATFORM_SUPPORTS_CK_SDPA else ["aotriton"])
     @setSdpaBackendsToDefaultFinally
-    def test_mem_eff_backwards_determinism(self, device):
+    def test_mem_eff_backwards_determinism(self, device, sdpa_backend):
+        # CK mem-efficient attention is fp16/bf16 only, so the fp32 this test has
+        # always used would be rejected before reaching the CK backward.
+        dtype = torch.bfloat16 if sdpa_backend == "ck" else torch.float32
         if TEST_WITH_ROCM:
-            # CK's mem-efficient backward ignores deterministic mode; pin AOTriton.
-            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+            # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
+            if dtype == torch.float32 and isRocmArchAnyOf(MI350_ARCH):
+                self.skipTest("AOTriton's fp32 forward is not deterministic on gfx950")
+            torch.backends.cuda.preferred_rocm_fa_library(sdpa_backend)
         # Without deterministic mode this shape uses num_splits_key > 1, whose grad_q accumulation order is racy
         shape = (1, 1, 4096, 64)
-        query, key, value = (torch.rand(shape, device=device, requires_grad=True) for _ in range(3))
-        upward_grad = torch.rand(shape, device=device)
+        query, key, value = (torch.rand(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+        upward_grad = torch.rand(shape, device=device, dtype=dtype)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
             out = F.scaled_dot_product_attention(query, key, value)
             expected = torch.autograd.grad(out, (query, key, value), upward_grad)

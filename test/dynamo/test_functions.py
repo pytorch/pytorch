@@ -6508,6 +6508,44 @@ class GraphModule(torch.nn.Module):
         # The rounding is traced symbolically: no recompilation across sizes.
         self.assertEqual(cnt.frame_count, 1)
 
+    def test_round_without_dunder_round_type_error(self):
+        class NoRound:
+            pass
+
+        class InstanceRound:
+            def __init__(self):
+                self.__round__ = lambda: 5
+
+        class Shadowed:
+            def __init__(self):
+                self.__round__ = lambda: 2
+
+            def __round__(self):
+                return 1
+
+        class RoundNone:
+            __round__ = None
+
+        cases = {
+            "str": lambda: round("abc"),
+            "object": lambda: round(NoRound()),
+            "instance_attr": lambda: round(InstanceRound()),
+            "ndigits": lambda: round([1], 2),
+            "shadowed": lambda: round(Shadowed()),
+            "none": lambda: round(RoundNone()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_round(self):
         def fn(t):
             return t + round(1.00002000011, 7)

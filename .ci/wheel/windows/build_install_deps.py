@@ -45,7 +45,7 @@ PIP_PACKAGES: list[str] = [
     "ninja",
     "typing_extensions",
     "setuptools==78.1.1",
-    "scikit-build-core==1.1.2",
+    "scikit-build-core==1.2.0",
     "spin==0.17",
 ]
 
