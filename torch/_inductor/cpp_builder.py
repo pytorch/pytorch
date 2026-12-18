@@ -1163,7 +1163,7 @@ def _get_cpu_arch_cflags(cpp_compiler: str) -> list[str]:
 
 
 def _get_optimization_cflags(
-    cpp_compiler: str, min_optimize: bool = False, aot_mode: bool = False
+    cpp_compiler: str, min_optimize: bool = False
 ) -> tuple[list[str], list[str]]:
     cflags: list[str] = []
     ldflags: list[str] = []
@@ -1203,11 +1203,7 @@ def _get_optimization_cflags(
         else:
             cflags.append("fno-omit-frame-pointer")
 
-    if (
-        aot_mode
-        and config.aot_inductor.enable_line_tables
-        and not should_add_debug_symbol_flags
-    ):
+    if config.aot_inductor.enable_line_tables and not should_add_debug_symbol_flags:
         if not _IS_WINDOWS:
             if _is_clang(cpp_compiler):
                 cflags.append("gline-tables-only")
@@ -1254,7 +1250,6 @@ def get_cpp_options(
     warning_all: bool = True,
     extra_flags: Sequence[str] = (),
     min_optimize: bool = False,
-    aot_mode: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str], list[str]]:
     definitions: list[str] = []
     include_dirs: list[str] = []
@@ -1264,9 +1259,7 @@ def get_cpp_options(
     libraries: list[str] = []
     passthrough_args: list[str] = []
 
-    opt_cflags, opt_ldflags = _get_optimization_cflags(
-        cpp_compiler, min_optimize, aot_mode
-    )
+    opt_cflags, opt_ldflags = _get_optimization_cflags(cpp_compiler, min_optimize)
 
     cflags = (
         opt_cflags
@@ -1332,14 +1325,12 @@ class CppOptions(BuildOptionsBase):
         min_optimize: bool = False,
         precompiling: bool = False,
         preprocessing: bool = False,
-        aot_mode: bool = False,
     ) -> None:
         super().__init__(
             compile_only=compile_only,
             use_relative_path=use_relative_path,
             precompiling=precompiling,
             preprocessing=preprocessing,
-            aot_mode=aot_mode,
         )
         self._compiler = compiler if compiler else get_cpp_compiler()
 
@@ -1357,7 +1348,6 @@ class CppOptions(BuildOptionsBase):
             extra_flags=extra_flags,
             warning_all=warning_all,
             min_optimize=min_optimize,
-            aot_mode=aot_mode,
         )
 
         _append_list(self._definitions, definitions)
@@ -2000,8 +1990,9 @@ class CppTorchOptions(CppOptions):
             min_optimize=min_optimize,
             precompiling=precompiling,
             preprocessing=preprocessing,
-            aot_mode=aot_mode,
         )
+
+        self._aot_mode = aot_mode
 
         (
             torch_definitions,
@@ -2700,7 +2691,14 @@ class CppBuilder:
             else:
                 self._cflags_args += f"-{cflag} "
 
-        for definition in BuildOption.get_definitions():
+        definitions = BuildOption.get_definitions()
+        if not _IS_WINDOWS and (
+            self._precompiling or BuildOption.precompiled_header or self._preprocessing
+        ):
+            # AOTInductor and JIT enable PCH independently. Mark actual PCH builds
+            # and consumers, rather than all builds with either config enabled.
+            definitions = [*definitions, "TORCH_INDUCTOR_USE_PCH"]
+        for definition in definitions:
             if _IS_WINDOWS:
                 self._definitions_args += f"/D {definition} "
             else:
