@@ -946,7 +946,8 @@ class TokenSwitchNCCL(TokenSwitch):
     that uses them has been destroyed. When they are dropped, NCCL EP
     resources are reclaimed on later creation calls or
     :func:`~torch.distributed.destroy_process_group`. If the process group is
-    aborted (for example via ``_abort_process_group()`` or backend abort), its
+    aborted (for example via ``_abort_process_group()`` or backend abort),
+    reconfigured, or abandoned after a communicator borrow drain timeout, its
     remaining NCCL EP resources and the tensor storage they reference remain
     allocated until process exit. Run group and routing creation, explicit
     close, and :func:`~torch.distributed.destroy_process_group` outside CUDA

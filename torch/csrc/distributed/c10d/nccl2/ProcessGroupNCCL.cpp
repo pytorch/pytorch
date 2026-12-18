@@ -686,6 +686,7 @@ void ProcessGroupNCCL::finalize() {
       {
         std::lock_guard<std::mutex> lock(memory_registration_mutex_);
         nccl_comm_ = nullptr;
+        memoryRegistrationHandles_.clear();
       }
       detachMemoryHook();
     } else {
@@ -717,6 +718,7 @@ void ProcessGroupNCCL::abortNcclComm() {
     // commAbort().
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
     comm = std::exchange(nccl_comm_, nullptr);
+    memoryRegistrationHandles_.clear();
   }
   try {
     if (comm != nullptr) {
@@ -842,6 +844,7 @@ void ProcessGroupNCCL::revokeNcclComm() {
     {
       std::lock_guard<std::mutex> lock(memory_registration_mutex_);
       nccl_comm_ = nullptr;
+      memoryRegistrationHandles_.clear();
     }
     detachMemoryHook();
     return;
