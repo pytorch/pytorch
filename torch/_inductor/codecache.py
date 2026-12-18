@@ -25,8 +25,9 @@ import tempfile
 import textwrap
 import threading
 import warnings
+import weakref
 from bisect import bisect_right
-from collections.abc import Mapping, Set as AbstractSet
+from collections.abc import Collection, Mapping, Set as AbstractSet
 from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
@@ -215,7 +216,7 @@ class CacheInfo(TypedDict, total=False):
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, KeysView, Sequence
+    from collections.abc import Callable, Generator, Iterator, KeysView, Sequence
     from concurrent.futures import Future
 
     from .compile_fx import _CompileFxKwargs
@@ -5246,15 +5247,51 @@ def exec_from_cache_file(code: str, name: str) -> dict[str, Any]:
     return namespace
 
 
+class _LoadedModules(Collection[ModuleType]):
+    """Loaded modules in load order, one per path, held weakly: those with attrs
+    carry graph constants and must die with their owner. Reloading a path (e.g.
+    with different constants) replaces its entry. The paths of dead modules are
+    kept so that PyCodeCache.cache_clear(purge=True) can delete their files."""
+
+    def __init__(self) -> None:
+        self._refs: dict[str, weakref.ref[ModuleType]] = {}
+
+    def append(self, mod: ModuleType) -> None:
+        if mod.__file__ is None:
+            raise AssertionError(f"Module {mod} has no __file__ attribute")
+        self._refs[mod.__file__] = weakref.ref(mod)
+
+    def discard_path(self, path: str) -> None:
+        self._refs.pop(path, None)
+
+    def clear(self) -> None:
+        self._refs.clear()
+
+    def paths(self) -> list[str]:
+        return list(self._refs)
+
+    def __contains__(self, mod: object) -> bool:
+        path = getattr(mod, "__file__", None)
+        if not isinstance(path, str):
+            return False
+        ref = self._refs.get(path)
+        return ref is not None and ref() is mod
+
+    def __iter__(self) -> Iterator[ModuleType]:
+        # Iterate over a snapshot: callers may load or evict modules meanwhile.
+        for ref in list(self._refs.values()):
+            if (mod := ref()) is not None:
+                yield mod
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
 @clear_on_fresh_cache
 class PyCodeCache:
     """Caches generated Python modules and their source mappings."""
 
-    # Track the loaded modules so we can remove the on-disk artifacts when
-    # clearing the cache. Note also that we may load the same path more
-    # than once, but attach different attributes, i.e., due to different
-    # constant values.
-    modules: list[ModuleType] = []
+    modules: _LoadedModules = _LoadedModules()
 
     # Modules loaded without extra attributes are stored here, those do not
     # need to be re-loaded.
@@ -5318,6 +5355,13 @@ class PyCodeCache:
         if attrs is not None:
             for k, v in attrs.items():
                 setattr(mod, k, v)
+            # Not sys.modules, which would keep the attrs (graph constants) alive
+            # forever. Instead the module lives as long as its functions' globals.
+            if sys.modules.get(mod.__name__) is mod:
+                del sys.modules[mod.__name__]
+            mod._inductor_self_ref = mod  # type: ignore[attr-defined]
+            if kernel_sources:
+                _unregister_jit_functions(mod.__name__)
 
         if in_toplevel:
             # we only cache when attrs is None
@@ -5334,11 +5378,9 @@ class PyCodeCache:
         corresponding on-disk source files.
         """
         if purge:
-            for mod in cls.modules:
+            for path in cls.modules.paths():
                 try:
-                    if not mod.__file__:
-                        raise AssertionError(f"Module {mod} has no __file__ attribute")
-                    os.remove(mod.__file__)
+                    os.remove(path)
                 except FileNotFoundError:
                     pass
         cls.modules.clear()
@@ -5373,6 +5415,15 @@ class PyCodeCache:
             ]
 
         return parse_stack_trace(entry)
+
+
+def _unregister_jit_functions(module_name: str) -> None:
+    """Drop the module's kernels from Triton's global registry, which only serves
+    preloading specializations and would keep the module (and its attrs) alive."""
+    jit = sys.modules.get("triton.runtime.jit")
+    registry = getattr(jit, "_triton_jit_function_registry", {})
+    for key in [k for k in registry if k.startswith(f"{module_name}:")]:
+        del registry[key]
 
 
 def _load_with_compiled_kernels(
