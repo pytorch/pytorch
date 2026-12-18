@@ -2907,6 +2907,21 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertEqual(ref_grad, param.grad.full_tensor())
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_automatic_finalization_drops_reduction_log(self):
+        model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type))
+        state = model._get_fsdp_state()
+        x = torch.randn(4, 8, device=device_type.type)
+        model.set_manual_backward_finalization(True)
+        with state._backward_reduction_scope():
+            model(x).sum().backward()
+        model.finalize_backward()
+        # Not gathered, so the log is kept until a later automatic finalization.
+        self.assertEqual(len(state._state_ctx.reduction_log), 1)
+        model.set_manual_backward_finalization(False)
+        model(x).sum().backward()
+        self.assertIsNone(state._state_ctx.reduction_log)
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_before_first_forward(self):
         model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type))
 

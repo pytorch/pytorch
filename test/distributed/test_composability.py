@@ -714,6 +714,38 @@ class ComposabilityTest(MultiProcContinuousTest):
         for name, p in sharded_params.items():
             torch.testing.assert_close(p.grad.full_tensor(), expected[name])
 
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @skip_if_lt_x_gpu(2)
+    def test_pp_fsdp_policy_rejects_mismatched_reductions(self):
+        class Branches(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = nn.Linear(8, 8, bias=False)
+                self.b = nn.Linear(8, 8, bias=False)
+
+            def forward(self, x):
+                return torch.stack([self.a(x), self.b(x)])
+
+        torch.get_device_module(device_type).set_device(self.device)
+        device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
+        model = fully_shard(Branches().to(self.device), mesh=device_mesh["dp"])
+        pp_group = device_mesh["pp"].get_group()
+        stage = PipelineStage(model, 0, 1, self.device, group=pp_group)
+        # Every rank runs both branches, but rank 0's loss uses a different
+        # parameter. The equal sizes pair the mismatched reduce-scatters
+        # without a hang.
+        branch = 0 if self.rank == 0 else 1
+        schedule = ScheduleGPipe(
+            stage,
+            n_microbatches=2,
+            loss_fn=lambda output, target: output[branch].sum(),
+            fsdp_policy=FSDPPolicy(reduce="microbatch"),
+        )
+        x = torch.randn(2, 8, device=self.device)
+        target = torch.zeros(2, device=self.device)
+        with self.assertRaisesRegex(RuntimeError, "reduced different parameter"):
+            schedule.step(x, target=target)
+
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
     def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(self):

@@ -4048,11 +4048,18 @@ class TestFSDPPolicy(TestCase):
                     prepare(actions, policy)
 
     def test_compute_only_executor_rejects_policy(self):
+        class DelegatingSchedule(PipelineScheduleMulti):
+            def _step_microbatches(self, *args, **kwargs):
+                return super()._step_microbatches(*args, **kwargs)
+
         stage = MockPipelineStage(num_stages=1)
         policy = FSDPPolicy(reduce="microbatch")
         with self.assertRaisesRegex(ValueError, "without FSDP gradient finalization"):
             PipelineScheduleMulti([stage], n_microbatches=1, fsdp_policy=policy)
         PipelineScheduleMulti([stage], n_microbatches=1)
+        schedule = DelegatingSchedule([stage], n_microbatches=1, fsdp_policy=policy)
+        with self.assertRaisesRegex(ValueError, "without FSDP gradient finalization"):
+            schedule._step_microbatches()
 
     def test_stage_rejects_split_backward_and_dw_builder(self):
         stage = MockPipelineStage(num_stages=1)

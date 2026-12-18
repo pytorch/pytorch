@@ -593,10 +593,10 @@ class FSDPState(_State):
         ``_backward_reduction_scope`` started logging, then stop logging.
 
         Returns each reduction process group of this FSDP tree with every
-        rank's hash of its log, for ``_check_gradient_reductions``. Returns no
-        hashes during graph capture, which can neither copy the log to the
-        device nor read the result, so captured steps and their replays are not
-        checked.
+        rank's hash of its log, for ``_check_gradient_reductions``. Does not
+        synchronize the host. Returns no hashes during graph capture, since the
+        check cannot read them and replays would reuse the captured hashes, so
+        captured steps and their replays are not checked.
         """
         reduction_log = self._state_ctx.reduction_log
         if reduction_log is None:
@@ -624,7 +624,10 @@ class FSDPState(_State):
         for pg, pg_entries in entries.items():
             if pg.size() == 1:
                 continue
-            local = torch.tensor([hash(tuple(pg_entries))], device=self._device)
+            # Unlike torch.tensor's host-to-device copy, the fill kernel takes
+            # the hash as an argument, so the host does not wait.
+            signature = hash(tuple(pg_entries))
+            local = torch.full((1,), signature, dtype=torch.int64, device=self._device)
             output = local.new_empty(pg.size())
             dist.all_gather_into_tensor(output, local, group=pg)
             gathered.append((pg, output))
@@ -758,6 +761,10 @@ class FSDPState(_State):
         # when set_reduce_scatter_max_input_buffers retains more than
         # one in flight, the rest.
         self._comm_ctx.release_reduce_scatter_states()
+        # Only the caller of a manual finalization gathers the log, so an
+        # automatic one, e.g. eager training after a deferred PP step, drops it.
+        if not self._state_ctx.manual_backward_finalization_active:
+            self._state_ctx.reduction_log = None
         self._state_ctx.manual_backward_finalization_active = None
 
     def wait_for_gradient_reduction(

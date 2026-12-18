@@ -876,10 +876,10 @@ class FSDPParamGroup:
             if not unsharded_grads:
                 return
             if (reduction_log := self._state_ctx.reduction_log) is not None:
+                # In packing order, which groups parameters by gradient dtype.
                 reduced = set(fsdp_params_with_grad)
-                indices = tuple(
-                    i for i, p in enumerate(self.fsdp_params) if p in reduced
-                )
+                order = self._reduce_scatter_param_indices
+                indices = tuple(i for i in order if self.fsdp_params[i] in reduced)
                 reduction_log.append((self, indices))
             self._wait_for_post_backward()
             with record_function(self._with_fqn("FSDP::post_backward_reduce")):

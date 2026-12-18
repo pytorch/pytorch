@@ -670,11 +670,13 @@ microbatch, such as an MoE expert that receives no tokens, needs
 `set_reduce_scatter_unused_params(True)` on its FSDP module. A group that some
 ranks do not use in a microbatch is not supported. At each stage's final
 gradient reduction, the data-parallel ranks all-gather a hash of the groups and
-parameters they reduced, one small all-gather per reduction process group, and
-at the end of `step()` every rank raises `RuntimeError` on a mismatch, with one
-host synchronization. This catches mismatched reductions that complete; a
-mismatch that changes the number or size of the reductions can instead hang or
-fail in the collective. The check does not run during graph capture, e.g. with
+parameters they reduced, in packing order, one small all-gather per reduction
+process group. At the end of `step()`, with one host synchronization, the ranks
+of each reduction process group whose hashes differ raise `RuntimeError`, after
+post-accumulate-grad hooks have run on the reduced gradients. This diagnostic
+catches mismatched reductions that complete; a mismatch that changes the number,
+size or dtype of the reductions can instead hang or fail in the collective. The
+check does not run during graph capture, e.g. with
 CUDA graphs, so captured steps and their replays are not checked. The default
 policy reduces all groups in a fixed order at the end of the step instead.
 
