@@ -121,9 +121,12 @@ class FlightRecorderLoaderTest(TestCase):
                 (2, ["restart2.rank_0", "restart2.rank_1"], [0, 1], "2.9"),
             ):
                 for prefix in ("rank_", None):
-                    details, got_ver = read_dir(self._ns(d, prefix, restart))
-                    self.assertEqual((sorted(details), got_ver), (files, ver))
-                    self.assertEqual(sorted(v["rank"] for v in details.values()), ranks)
+                    with self.subTest(restart=restart, prefix=prefix):
+                        details, got_ver = read_dir(self._ns(d, prefix, restart))
+                        self.assertEqual((sorted(details), got_ver), (files, ver))
+                        self.assertEqual(
+                            sorted(v["rank"] for v in details.values()), ranks
+                        )
             with self.assertRaisesRegex(AssertionError, "no dumps of restart 3"):
                 read_dir(self._ns(d, "rank_", restart=3))
             details, ver = read_dir(self._ns(d, "restart1.rank_"))
@@ -144,13 +147,14 @@ class FlightRecorderLoaderTest(TestCase):
                 ]
                 self._write_restarts(d, pairs)
                 for arg_prefix in (prefix, None):
-                    details, ver = read_dir(self._ns(d, arg_prefix))
-                    self.assertEqual(
-                        (sorted(details), ver),
-                        ([f"restart1.{prefix}0", f"restart1.{prefix}1"], "2.9"),
-                    )
-                    details0, _ = read_dir(self._ns(d, arg_prefix, restart=0))
-                    self.assertEqual(sorted(details0), [f"{prefix}0", f"{prefix}1"])
+                    with self.subTest(prefix=prefix, arg_prefix=arg_prefix):
+                        details, ver = read_dir(self._ns(d, arg_prefix))
+                        self.assertEqual(
+                            (sorted(details), ver),
+                            ([f"restart1.{prefix}0", f"restart1.{prefix}1"], "2.9"),
+                        )
+                        details0, _ = read_dir(self._ns(d, arg_prefix, restart=0))
+                        self.assertEqual(sorted(details0), [f"{prefix}0", f"{prefix}1"])
 
     def test_read_dir_filename_matching(self):
         with tempfile.TemporaryDirectory() as d:

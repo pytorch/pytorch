@@ -10,6 +10,7 @@
 import json
 import os
 import pickle
+import stat
 import sys
 import tempfile
 import time
@@ -1318,10 +1319,12 @@ class DebugInfoWriterFileTest(MultiProcessTestCase):
 
     def _init_fake_hook(self):
         dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
-        return FlightRecorderHook.attach(dist.group.WORLD, [0])
+        hook = FlightRecorderHook.attach(dist.group.WORLD, [0])
+        self.addCleanup(hook.remove)
+        return hook
 
     def test_atomic_replace(self):
-        hook = self._init_fake_hook()
+        self._init_fake_hook()
         t = torch.ones(4)
         dist.all_reduce(t)
         dump = torch._C._distributed_c10d._dump_fr_trace_file
@@ -1330,17 +1333,35 @@ class DebugInfoWriterFileTest(MultiProcessTestCase):
 
         dump(0, backend="fake")
         ino_before = os.stat(path).st_ino
+        if os.name == "posix":
+            os.chmod(path, 0o600)
         dist.broadcast(t, src=0)
         dump(0, backend="fake")
         if os.name == "posix":
-            self.assertNotEqual(os.stat(path).st_ino, ino_before)
+            st = os.stat(path)
+            self.assertNotEqual(st.st_ino, ino_before)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
         with open(path, "rb") as f:
             names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
         self.assertIn("fake:broadcast", names)
         self.assertEqual(
             [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
         )
-        hook.remove()
+
+        # Non-regular targets (e.g. symlink) take the direct-write path and stay intact.
+        if os.name == "posix":
+            real_target = os.path.join(dirname, "real_trace_0")
+            os.remove(path)
+            open(real_target, "wb").close()
+            os.symlink(real_target, path)
+            dist.all_reduce(t)
+            dump(0, backend="fake")
+            self.assertTrue(os.path.islink(path))
+            with open(real_target, "rb") as f:
+                self.assertIn(
+                    "fake:all_reduce",
+                    [e["profiling_name"] for e in pickle.load(f)["entries"]],
+                )
 
 
 class _NoResultWork(dist.Work):
