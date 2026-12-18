@@ -2164,7 +2164,18 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
             a.foo = 2
             return t + 1, a == b, b == a, a < b, C(1) < b, a != C(3)
 
-        self._assert_fn_matches_eager(fn, torch.ones(1), C(1))
+        def fn_inputs(t, a, b):
+            a.foo = 2
+            return t + 1, a == b, a < b
+
+        # Fresh inputs per run, so the compiled run starts from foo=1.
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), C(1)), fn(torch.ones(1), C(1)))
+        opt_fn_inputs = torch.compile(fn_inputs, backend="eager", fullgraph=True)
+        self.assertEqual(
+            opt_fn_inputs(torch.ones(1), C(1), C(2)),
+            fn_inputs(torch.ones(1), C(1), C(2)),
+        )
 
     def test_int_subclass_eq_from_unrelated_class(self):
         # bpo-37619: a slot wrapper taken from another class raises TypeError.
