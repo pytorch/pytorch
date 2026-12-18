@@ -82,7 +82,7 @@ the error column identifies the exception that prevented comparison.
   timing. Recipe-specific filters exclude unused weight variants and replacement
   components; AuraFlow loads its transformer configuration from the same pinned
   snapshot.
-- `model_setup_s` covers construction and device placement.
+- `model_setup_s` includes first imports during model loading, construction and device placement.
 - `compile_wrapper_setup_s` covers installing the requested compile wrappers;
   compilation itself remains lazy.
 - `compile_time_s` is the total Dynamo and Inductor compile wall time,
@@ -152,8 +152,9 @@ class at most once, and restores class methods after the scenario. Diagnostics
 require at least one compiled graph for compiled modes, and for hierarchical
 mode a traced nested region (an `invoke_subgraph_trace` compiler phase); they
 deliberately do not infer reuse from a shared subgraph identifier.
-When CUDA graphs are requested, the worker additionally requires a recorded
-CUDA graph and fails if Inductor skipped CUDA graphs for any graph, at compile
-time or at runtime. `cudagraph_capture_count` counts recorded graphs retained
+With `--cudagraphs`, the worker disables Inductor graph partitioning, enables
+`triton.cudagraph_or_error`, requires a recording and rejects reported skips.
+These checks cover compiled graphs. Python and eager work outside the compiled
+targets still run outside CUDA graphs. `cudagraph_capture_count` counts recorded graphs retained
 across all tree nodes, excluding kernel-free nodes; a compiled function called
 several times per request records one node per call.
