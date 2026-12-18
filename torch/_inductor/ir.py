@@ -1782,6 +1782,13 @@ class Reduction(Loops):
         return reduction_numel_hint >= 1024 and numel_hint < 2 * 128 * num_sm
 
     @staticmethod
+    def _is_experimental_large_output_outer_default_mode_outputs(
+        numel_hint: int, num_sm: int
+    ) -> bool:
+        """Default-mode band: under 3/4 of one 128-wide one-pass CTA per SM."""
+        return 4 * numel_hint < 3 * 128 * num_sm
+
+    @staticmethod
     def num_splits(
         device: torch.device,
         dst_dtype: torch.dtype,
@@ -1907,8 +1914,29 @@ class Reduction(Loops):
         numel_static = _is_static(numel) or V.graph.sizevars.statically_known_equals(
             numel, numel_hint
         )
+        structural_plan_allowed = (
+            config.triton.enable_experimental_large_output_outer_reductions
+            and should_split
+            and (
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
+            )
+            and not config.deterministic
+            and not config.batch_invariant
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+        if not config.max_autotune:
+            # Measured devices and band only; static outputs bound the workspace.
+            structural_plan_allowed = (
+                structural_plan_allowed
+                and props.cc in (100, 103)
+                and numel_static
+                and Reduction._is_experimental_large_output_outer_default_mode_outputs(
+                    numel_hint, num_sm
+                )
+            )
         preserve_large_outer_hint = (
-            config.max_autotune
+            (config.max_autotune or structural_plan_allowed)
             and reduction_type == "sum"
             and src_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and dst_dtype == torch.float32
@@ -1935,17 +1963,7 @@ class Reduction(Loops):
                 )
             )
         )
-        split_large_outer = (
-            preserve_large_outer_hint
-            and should_split
-            and (
-                not config.triton.autotune_experimental_large_output_outer_reductions
-                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
-            )
-            and not config.deterministic
-            and not config.batch_invariant
-            and not torch.are_deterministic_algorithms_enabled()
-        )
+        split_large_outer = preserve_large_outer_hint and structural_plan_allowed
         if large_output and not preserve_large_outer_hint:
             return ReductionHint.DEFAULT, 1
 
@@ -2146,6 +2164,9 @@ class Reduction(Loops):
                         num_sm=num_sm,
                     ):
                         return ReductionHint.OUTER, split
+                # Keep DEFAULT's configs and tiling for sums that do not split.
+                if not config.max_autotune:
+                    return ReductionHint.DEFAULT, 1
                 return ReductionHint.OUTER_NO_SPLIT, 1
             return ReductionHint.OUTER, outer_reduction_splits(
                 reduction_numel_hint, numel_hint
