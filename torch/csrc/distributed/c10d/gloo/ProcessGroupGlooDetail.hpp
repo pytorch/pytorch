@@ -2,6 +2,7 @@
 
 #ifdef USE_C10D_GLOO
 
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/util/Registry.h>
 #include <torch/csrc/distributed/c10d/ProcessGroupGloo.hpp>
 
