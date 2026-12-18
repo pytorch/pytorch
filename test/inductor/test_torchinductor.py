@@ -17739,6 +17739,30 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             warnings.simplefilter("ignore", UserWarning)
             self.common(fn, (sequence, sorter, values), check_lowp=False)
 
+    def test_searchsorted_mixed_dtypes(self):
+        # Eager compares values and boundaries in their result type.
+        class Search(torch.nn.Module):
+            def __init__(self, out_int32=False):
+                super().__init__()
+                self.out_int32 = out_int32
+
+            def forward(self, boundaries, values, sorter=None):
+                return torch.searchsorted(
+                    boundaries, values, out_int32=self.out_int32, sorter=sorter
+                )
+
+        # In int16, not uint8, -1 is below 0.
+        int8_boundaries = torch.tensor([-100, -1, 5, 50], dtype=torch.int8)
+        uint8_values = torch.tensor([0, 3, 10, 200], dtype=torch.uint8)
+        # A 0-d float64 value is rounded to float32 0.1 before the search.
+        boundaries = torch.tensor([0.0, 0.1, 0.2])
+        value = torch.tensor(0.1000000015, dtype=torch.float64)
+        sorter = torch.tensor([2, 1, 0])
+
+        self.common(Search(), (int8_boundaries, uint8_values), check_lowp=False)
+        self.common(Search(True), (boundaries, value), check_lowp=False)
+        self.common(Search(), (boundaries.flip(0), value, sorter), check_lowp=False)
+
     def test_searchsorted_expanded_boundaries_zero_stride(self):
         def fn(base, values):
             return torch.searchsorted(
