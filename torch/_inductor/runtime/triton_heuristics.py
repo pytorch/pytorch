@@ -1014,29 +1014,48 @@ class CachingAutotuner(KernelInterface):
                 self._fall_back_to_tuning(e)
                 self._precompile_worker()
             return
-        first_launch = self.inductor_meta.get("compile_on_first_launch", False)
-        with (
-            self.lock,
-            dynamo_timed(
-                "CachingAutotuner.compile_on_first_launch",
-                log_pt2_compile_event=True,
-                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us="triton_compile_time_us",
-                compile_id=self.compile_id,
-                is_backward=self.is_backward,
-                log_waitcounter=True,
-                waitcounter_name_override="compile_triton",
+        with self.lock:
+            first_launch_compile = (
+                self.inductor_meta.get("compile_on_first_launch", False)
+                and not self.compile_results
             )
-            if first_launch and not self.compile_results
-            else contextlib.nullcontext(),
-        ):
-            # Helper function for reloading a kernel generated in a worker
-            # in the parent class. Normally we don't need to reload the kernel
-            # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
-            # we need to actually run compilation on the parent process
-            if reload_kernel is not None:
-                self._reload_kernel = reload_kernel
-            self._precompile_locked(static_triton_bundle_key)
+            if first_launch_compile:
+                # Checked before the compile is timed, so that a forbidden launch
+                # records no compile.
+                from torch.compiler._no_compile import check_compilation_allowed
+
+                check_compilation_allowed(
+                    "Triton kernel compilation",
+                    f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
+                    "dual_index_dtype_kernels kernel, which this graph compiles on its "
+                    "first launch, once a size passes int32. To run it without compiling, "
+                    "compile the graph into a precompile artifact "
+                    "(torch.compiler.precompile), which compiles this version with the "
+                    "graph, or set torch._inductor.config.dual_index_dtype_kernels=False "
+                    "together with avoid_32bit_indexing_guards=True, which builds one "
+                    "64-bit kernel with no guard on the sizes.",
+                )
+            with (
+                dynamo_timed(
+                    "CachingAutotuner.compile_on_first_launch",
+                    log_pt2_compile_event=True,
+                    metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                    dynamo_compile_column_us="triton_compile_time_us",
+                    compile_id=self.compile_id,
+                    is_backward=self.is_backward,
+                    log_waitcounter=True,
+                    waitcounter_name_override="compile_triton",
+                )
+                if first_launch_compile
+                else contextlib.nullcontext()
+            ):
+                # Helper function for reloading a kernel generated in a worker
+                # in the parent class. Normally we don't need to reload the kernel
+                # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
+                # we need to actually run compilation on the parent process
+                if reload_kernel is not None:
+                    self._reload_kernel = reload_kernel
+                self._precompile_locked(static_triton_bundle_key)
 
     def _precompile_locked(self, key: str | None) -> None:
         # Plugin opt-out: ``pre_compile`` returning anything other
@@ -1091,26 +1110,13 @@ class CachingAutotuner(KernelInterface):
             # its first launch, not in a compile worker: point Triton at the ptxas and
             # libdevice the workers use. These set process-wide environment variables,
             # always to the same values, so kernels compiling at once on other threads
-            # see the same ones. Only once compiling is allowed: a forbidden launch
-            # changes nothing.
-            from torch.compiler._no_compile import check_compilation_allowed
-
+            # see the same ones. precompile has checked that compiling is allowed, so
+            # a forbidden launch changes nothing.
             from .compile_tasks import (
                 _set_triton_libdevice_path,
                 _set_triton_ptxas_path,
             )
 
-            check_compilation_allowed(
-                "Triton kernel compilation",
-                f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
-                "dual_index_dtype_kernels kernel, which this graph compiles on its "
-                "first launch, once a size passes int32. To run it without compiling, "
-                "compile the graph into a precompile artifact "
-                "(torch.compiler.precompile), which compiles this version with the "
-                "graph, or set torch._inductor.config.dual_index_dtype_kernels=False "
-                "together with avoid_32bit_indexing_guards=True, which builds one "
-                "64-bit kernel with no guard on the sizes.",
-            )
             _set_triton_ptxas_path()
             _set_triton_libdevice_path(
                 self.inductor_meta.get("first_launch_config", {}).get(
@@ -4338,7 +4344,7 @@ def _cached_autotune(
     if "reset_to_zero" in triton_meta:
         reset_to_zero_arg_names.extend(triton_meta.pop("reset_to_zero"))
 
-    def build(fn):
+    def decorator(fn):
         # Remove XBLOCK from config if it's not a function argument.
         # This way, coordinate descent tuning will not try to tune it.
         #
@@ -4355,7 +4361,7 @@ def _cached_autotune(
                     tconfig.kwargs.pop("XBLOCK")
 
         if inductor_meta.get("profile_bandwidth"):
-            return debug_autotuner_cls(
+            tuner = debug_autotuner_cls(
                 fn,
                 triton_meta=triton_meta,
                 inductor_meta=inductor_meta,
@@ -4374,30 +4380,28 @@ def _cached_autotune(
                 filename=filename,
                 with_bandwidth_info=True,
             )
-        return caching_autotuner_cls(
-            fn,
-            triton_meta=triton_meta,
-            inductor_meta=inductor_meta,
-            configs=configs,
-            save_cache_hook=autotune_cache and autotune_cache.save,
-            mutated_arg_names=mutated_arg_names,
-            reset_to_zero_arg_names=reset_to_zero_arg_names,
-            optimize_mem=optimize_mem,
-            heuristic_type=heuristic_type,
-            size_hints=size_hints,
-            custom_kernel=custom_kernel,
-            filename=filename,
-            autotune_cache_info=autotune_cache_info,
-        )
-
-    def decorator(fn):
-        tuner = build(fn)
+        else:
+            tuner = caching_autotuner_cls(
+                fn,
+                triton_meta=triton_meta,
+                inductor_meta=inductor_meta,
+                configs=configs,
+                save_cache_hook=autotune_cache and autotune_cache.save,
+                mutated_arg_names=mutated_arg_names,
+                reset_to_zero_arg_names=reset_to_zero_arg_names,
+                optimize_mem=optimize_mem,
+                heuristic_type=heuristic_type,
+                size_hints=size_hints,
+                custom_kernel=custom_kernel,
+                filename=filename,
+                autotune_cache_info=autotune_cache_info,
+            )
         if inductor_meta.get("compile_on_first_launch", False):
             if not tuner.configs_from_lookup_table:
                 # The first launch reads the cache that the tuning result is saved
-                # to. Its key comes from the configs as they were before build removed
-                # XBLOCK, so a cache made from the tuner's configs then would not find
-                # the entry.
+                # to. Its key comes from the configs as they were before XBLOCK was
+                # removed above, so a cache made from the tuner's configs then would
+                # not find the entry.
                 tuner.first_launch_autotune_cache = autotune_cache
         return tuner
 
