@@ -747,6 +747,17 @@ class TestPlannerHelpers(TestCase):
         self.assertTrue(_compare_save_plans(plan1, plan1))
         self.assertTrue(_compare_save_plans(plan2, plan2))
 
+    def test_compare_save_plans_dtype_change(self):
+        # The plan cache must not reuse a plan after a tensor changes only its dtype:
+        # the cached global plan holds the metadata, which records that dtype.
+        def create_plan(dtype):
+            state_dict = {"tensor": torch.zeros(10, dtype=dtype)}
+            return create_default_local_save_plan(state_dict, True)
+
+        plan_fp16 = create_plan(torch.float16)
+        self.assertTrue(_compare_save_plans(plan_fp16, create_plan(torch.float16)))
+        self.assertFalse(_compare_save_plans(plan_fp16, create_plan(torch.float32)))
+
 
 class TestValidateGlobalPlan(TestCase):
     hw_classification = HardwareClassification.GENERIC
