@@ -1897,10 +1897,13 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                         ]
                     )
                     side_effect_occurred = True
-            elif isinstance(
-                var, variables.UserDefinedClassVariable
-            ) and var.metaclass_overrides_setattr(delete=True):
-                # The metaclass __delattr__ already ran during tracing.
+            elif (
+                isinstance(var, variables.UserDefinedClassVariable)
+                and var.traced_metaclass_setattr(delete=True)
+                and hasattr(var.value, name)
+            ):
+                # The metaclass __delattr__ already ran during tracing. An
+                # attribute added and deleted in the region needs no replay.
                 cg.load_import_from("builtins", "type")
                 cg.load_method("__delattr__")
                 cg(var)
@@ -1956,7 +1959,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             side_effect_occurred = True
         elif isinstance(
             var, variables.UserDefinedClassVariable
-        ) and var.metaclass_overrides_setattr(delete=False):
+        ) and var.traced_metaclass_setattr(delete=False):
             # The metaclass __setattr__ already ran during tracing.
             cg.load_import_from("builtins", "type")
             cg.load_method("__setattr__")
