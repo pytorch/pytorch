@@ -3,6 +3,7 @@
 __setattr__/__delattr__ slots."""
 
 import collections
+import ctypes
 import enum
 import functools
 import sys
@@ -113,6 +114,10 @@ class _WithMeta(metaclass=_Meta):
 
 
 _Point = collections.namedtuple("_Point", ["a", "b"])
+
+
+class _Color(enum.Enum):
+    RED = 1
 
 
 def _slot_target(a, b=1, *, c=2):
@@ -825,9 +830,6 @@ class TpSetattroTests(TestCase):
             frozen = 1
             a = 1
 
-        class Color(enum.Enum):
-            RED = 1
-
         def fn(x):
             errors = []
             try:
@@ -839,12 +841,17 @@ class TpSetattroTests(TestCase):
             except AttributeError as e:
                 errors.append(str(e))
             try:
-                Color.RED = 2
+                _Color.RED = 2
             except AttributeError as e:
                 errors.append(str(e))
             C.b = 2
             C.a = 3
             del C.a
+            # Added and deleted inside the region: nothing to replay.
+            C.tmp = 4
+            del C.tmp
+            _Color.tmp = 5
+            del _Color.tmp
             return x + 1, errors
 
         _, errors = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(3))
@@ -857,9 +864,25 @@ class TpSetattroTests(TestCase):
             ],
         )
         # Each hook runs once, during tracing; the replay must not rerun it.
-        self.assertEqual(log, [("set", "b"), ("set", "a"), ("del", "a")])
+        expected_log = [("set", "b"), ("set", "a"), ("del", "a")]
+        self.assertEqual(log, expected_log + [("set", "tmp"), ("del", "tmp")])
         self.assertEqual((C.frozen, C.b, hasattr(C, "a")), (1, 2, False))
-        self.assertEqual(Color.RED.value, 1)
+        self.assertFalse(hasattr(C, "tmp") or hasattr(_Color, "tmp"))
+        self.assertEqual(_Color.RED.value, 1)
+
+    def test_c_metaclass_setattr_replays(self):
+        # PyCStructType implements tp_setattro in C, so the write is stored
+        # generically and the hook runs when it is replayed.
+        class S(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int)]
+
+        def fn(x):
+            S.tag = 3
+            return x + S.tag
+
+        result = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+        self.assertEqual(result, torch.full((1,), 4.0))
+        self.assertEqual(S.tag, 3)
 
     @unittest.expectedFailure
     def test_tensor_delete_missing_attribute(self):
