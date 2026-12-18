@@ -14535,7 +14535,7 @@ class TestAutogradDeviceType(TestCase):
     @dtypes(torch.double)
     def test_cdist_euclidean_dist_forward_ad(self, device, dtype):
         # Coincident points must produce a zero tangent without poisoning
-        # another pair's forward-over-reverse gradient with NaN.
+        # another pair's reverse-over-forward gradient with NaN.
         x1 = torch.tensor([[1.0, 0.0]], device=device, dtype=dtype)
         x2 = x1.new_tensor([[1.0, 0.0], [3.0, 0.0]])
         t1 = torch.ones_like(x1, requires_grad=True)

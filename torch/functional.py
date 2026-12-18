@@ -1513,8 +1513,11 @@ def cdist(x1, x2, p=2.0, compute_mode="use_mm_for_euclid_dist_if_necessary"):
 
     .. note::
         Forward-mode AD is supported on non-empty inputs when :math:`p = 2` uses the
-        matrix multiplication path (``compute_mode='use_mm_for_euclid_dist'``, or the
-        default mode when :math:`P > 25` or :math:`R > 25`).
+        matrix multiplication path (``compute_mode='use_mm_for_euclid_dist'``, or
+        ``compute_mode='use_mm_for_euclid_dist_if_necessary'`` when :math:`P > 25` or
+        :math:`R > 25`). Other configurations raise :exc:`NotImplementedError`; for
+        smaller inputs with :math:`p = 2`, pass
+        ``compute_mode='use_mm_for_euclid_dist'`` to enable forward-mode AD.
 
     Example:
 

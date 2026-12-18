@@ -301,10 +301,11 @@ std::tuple<Tensor, Tensor> _euclidean_dist_backward(
       x2 * ratio.sum(-2, false).unsqueeze(-1) - ratio.mT().matmul(x1)};
 }
 
-// Forward-mode counterpart of _euclidean_dist_backward: with result_ij = |x1_i
-// - x2_j|, d result_ij = <x1_i - x2_j, dx1_i - dx2_j> / result_ij, taking the
-// subgradient 0 where result_ij == 0. Both num and res are masked before
-// dividing so 0 / 0 does not produce NaN gradients in forward-over-reverse AD.
+// Forward-mode counterpart of _euclidean_dist_backward: given distance
+// result_ij = |x1_i - x2_j|, d result_ij = <x1_i - x2_j, dx1_i - dx2_j> /
+// result_ij, with subgradient 0 where result_ij == 0. Both num and res are
+// masked before dividing so 0 / 0 does not produce NaN gradients in
+// reverse-over-forward AD.
 Tensor _euclidean_dist_jvp(
     const Tensor& x1,
     const Tensor& x2,
