@@ -48,9 +48,31 @@ import pytorch_sphinx_theme2
 html_theme = "pytorch_sphinx_theme2"
 html_theme_path = [pytorch_sphinx_theme2.get_html_theme_path()]
 
-# Add the source directory to sys.path so that redirects.py can be imported
+# Add the source directory to sys.path so that redirects.py can be imported.
+# sphinx_reredirects reads the `redirects` config value set by this import.
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-from redirects import redirects  # noqa: F401
+from redirects import redirects
+
+
+def _check_redirect_targets(redirects):
+    # sphinx-reredirects writes the redirect for "a/b" to a/b.html with the target
+    # as-is, and the browser resolves it relative to that page's folder. A target
+    # for a key in a subfolder therefore needs one "../" per folder level to start
+    # from the docs root (https://github.com/pytorch/pytorch/issues/208533).
+    bad = [
+        f"{src!r}: {dst!r}"
+        for src, dst in redirects.items()
+        if "://" not in dst and not dst.startswith("../" * src.count("/"))
+    ]
+    if bad:
+        raise ValueError(
+            "These redirect targets are resolved relative to the redirect page's "
+            "folder and need one '../' per folder level in the key:\n  "
+            + "\n  ".join(bad)
+        )
+
+
+_check_redirect_targets(redirects)
 
 
 # -- General configuration ------------------------------------------------
