@@ -31,6 +31,15 @@ finally:
     )
 
 
+def _decode_ids(vocab_size, batch_size, decode_length, device):
+    # Use step-major storage so each [batch, 1] slice is contiguous. Pad odd
+    # batches to keep every int64 column 16-byte aligned for Inductor.
+    tokens = torch.randint(
+        vocab_size, (decode_length, batch_size + batch_size % 2), device=device
+    )
+    return tokens[:, :batch_size].T
+
+
 class Benchmark:
     @staticmethod
     def get_model_and_inputs(model_name, device):
@@ -121,17 +130,16 @@ class TextGenerationBenchmark(Benchmark):
         example_inputs = {"input_ids": input_ids}
         if inference_mode == "decode":
             # Fixed tokens instead of argmax, so eager, compiled, and fp64 runs match.
-            example_inputs["decode_ids"] = torch.randint(
-                low=0,
-                high=tokenizer.vocab_size,
-                size=(batch_size, decode_length),
-                device=device,
-                dtype=torch.long,
+            example_inputs["decode_ids"] = _decode_ids(
+                tokenizer.vocab_size, batch_size, decode_length, device
             )
         if tp_size > 1:
-            # Every rank of the TP group must serve the same request.
+            # Broadcast a dense buffer even when decode columns have padding.
             for tensor in example_inputs.values():
-                torch.distributed.broadcast(tensor, src=0)
+                buffer = tensor.contiguous()
+                torch.distributed.broadcast(buffer, src=0)
+                if buffer is not tensor:
+                    tensor.copy_(buffer)
         return model, example_inputs
 
 
