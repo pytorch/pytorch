@@ -119,9 +119,9 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # Note [Shared body for the int64 version]
 # With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
 # the body generated for the int32 version instead of generating its own from the
-# nodes. Code that writes the index dtype into the body (SIMDKernel.index_dtype_or_placeholder
-# and index_dtype_cast, TritonKernelOverrides.index_expr) writes a placeholder, and each
-# version's source replaces it with its own dtype (SIMDKernel.render_index_dtype).
+# nodes. Code that writes the dtype into the shared body uses index_dtype_or_placeholder
+# or index_dtype_cast_or_placeholder. Each version fills in its placeholders in
+# SIMDKernel.render_index_dtype.
 #
 # The body is generated once, as the int32 version, so a value computed from the index
 # arithmetic is recorded as int32 (CSEVariable.dtype) although it is int64 in the int64
@@ -137,9 +137,9 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # int64 version build its own body; body_not_reusable_for_int64_reason says why, and the
 # reason is logged and counted:
 # - a flagged value goes into an op outside _INDEX_DTYPE_AGNOSTIC_OPS, whose code may
-#   depend on its width (CSEProxy._index_dtype_derived_inputs);
-# - code asks for the actual index dtype (get_index_dtype_as_torch_dtype), e.g. to
-#   choose block pointers: it gets int32 and decides for the int32 version only;
+#   depend on the width of that value;
+# - code calls get_index_dtype_and_disable_body_reuse to read the concrete dtype,
+#   for example to decide whether to use block pointers;
 # - an index is used both as an index and as an explicit int32 value
 #   (TritonKernelOverrides.index_expr): the flag-off kernel writes them as one
 #   variable, a shared body as two. The int32 version is then generated again,
@@ -766,6 +766,13 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
         self.saved_partial_accumulate: list[PartialAccumulate] = []
+        # Do not access _index_dtype directly outside SIMDKernel.
+        # Prefer writing one body for both index widths. Use
+        # index_dtype_or_placeholder for the dtype name and
+        # index_dtype_cast_or_placeholder for the cast suffix so more kernels
+        # can share a body. If those helpers cannot express the difference and
+        # codegen needs the actual dtype to decide what to emit, use
+        # get_index_dtype_and_disable_body_reuse.
         self._index_dtype = (
             override_index_dtype
             if override_index_dtype is not None
@@ -853,62 +860,69 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def dtype_to_str(self, dtype: torch.dtype) -> str:
         raise NotImplementedError
 
-    def index_expr_dtype(self) -> torch.dtype:
-        """The index dtype of the kernel being generated, which is the dtype to record
-        for an index_expr result. Unlike get_index_dtype_as_torch_dtype, it does not
-        mark the body not reusable for the int64 version, because the index_expr
-        result is flagged as index-derived."""
+    def _access_underlying_dtype_unsafe(self) -> torch.dtype:
+        """Return the concrete dtype without disabling body reuse.
+
+        Only use this when generating a separate signature for each variant or
+        when implementing index_expr and its dtype propagation. Codegen marks
+        index_expr results as index-derived so it can check whether later
+        operations can use the same code for both index widths.
+        """
         return self._index_dtype
 
-    def get_index_dtype_as_torch_dtype(self) -> torch.dtype:
-        """index_expr_dtype, for code that decides something from it. While
-        write_index_dtype_as_placeholder is set, that decision would only hold for the
-        int32 version, so this also marks the body not reusable for the int64 version.
-        Code that writes the index dtype uses index_dtype_or_placeholder or
-        index_dtype_cast instead."""
+    def get_index_dtype_and_disable_body_reuse(self) -> torch.dtype:
+        """Return the concrete dtype and disable body reuse in placeholder mode."""
         if self.write_index_dtype_as_placeholder:
             self.mark_body_not_reusable_for_int64(
                 "the index dtype is read outside the placeholders"
             )
-        return self.index_expr_dtype()
+        return self._index_dtype
 
     @property
     def index_dtype(self) -> str:
-        """The index dtype as text: "tl.int32" or "tl.int64". While
-        write_index_dtype_as_placeholder is set, code that writes the index dtype into
-        the body uses index_dtype_or_placeholder instead, so a read here may decide
-        something for the int32 version only, and it marks the body not reusable for
-        the int64 version."""
-        if self.write_index_dtype_as_placeholder:
-            self.mark_body_not_reusable_for_int64(
-                "the index dtype is read outside the placeholders"
-            )
-        return self.dtype_to_str(self._index_dtype)
+        """Return the concrete dtype name and disable reuse in placeholder mode."""
+        return self.dtype_to_str(self.get_index_dtype_and_disable_body_reuse())
 
     @property
     def index_dtype_or_placeholder(self) -> str:
-        """The index dtype as written into the kernel's code: index_dtype, or while
-        write_index_dtype_as_placeholder is set, a placeholder, which
-        render_index_dtype fills in for each version."""
+        """Return the dtype name or a placeholder to fill in for each variant."""
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE
-        return self.index_dtype
+        return self.dtype_to_str(self._index_dtype)
 
-    def index_dtype_cast(self) -> str:
-        """The cast of an int32 value such as tl.program_id to the index dtype: "" for
-        int32, ".to(tl.int64)" for int64. While write_index_dtype_as_placeholder is
-        set, a placeholder instead, which render_index_dtype fills in for each
-        version."""
+    def index_dtype_cast_or_placeholder(self) -> str:
+        """Return a suffix that casts an int32 value to the kernel index dtype.
+
+        The suffix is empty for int32 and .to(tl.int64) for int64. In placeholder
+        mode, return a token for the whole suffix.
+        """
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE_CAST
         if self._index_dtype == torch.int32:
             return ""
-        return f".to({self.index_dtype})"
+        return f".to({self.dtype_to_str(self._index_dtype)})"
+
+    @contextlib.contextmanager
+    def _use_index_dtype_for_value_expr(
+        self, dtype: torch.dtype
+    ) -> Iterator[torch.dtype]:
+        """Emit a value expression with a fixed index dtype and yield the kernel dtype.
+
+        Disable placeholders while printing because both variants use the same
+        dtype for the expression.
+        """
+        kernel_dtype = self._index_dtype
+        placeholder = self.write_index_dtype_as_placeholder
+        self._index_dtype = dtype
+        self.write_index_dtype_as_placeholder = False
+        try:
+            yield kernel_dtype
+        finally:
+            self._index_dtype = kernel_dtype
+            self.write_index_dtype_as_placeholder = placeholder
 
     def render_index_dtype(self, code: str) -> str:
-        """Fill in the placeholders that index_dtype_or_placeholder and
-        index_dtype_cast wrote with this kernel's index dtype. Called once per version, on its finished source, at
-        the end of codegen_kernel."""
+        """Fill in the dtype name and cast suffix for this kernel variant."""
         if not self.write_index_dtype_as_placeholder:
             return code
         dtype = self.dtype_to_str(self._index_dtype)

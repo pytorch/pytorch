@@ -951,7 +951,8 @@ class ComboKernel(Kernel):
         """Write the @triton_heuristics.<heuristics> decorator line for the combo kernel."""
 
         can_use_32bit = all(
-            k.get_index_dtype_as_torch_dtype() == torch.int32 for k in self.sub_kernels
+            k.get_index_dtype_and_disable_body_reuse() == torch.int32
+            for k in self.sub_kernels
         )
         size_dtype = "tl.int32" if can_use_32bit else "tl.int64"
         for i, sub in enumerate(self.sub_kernels):
