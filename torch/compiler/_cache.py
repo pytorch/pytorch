@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Generator
@@ -210,7 +211,9 @@ class CacheArtifactManager:
           used unless code version matches.
     """
 
-    # Protected by the compile_lock
+    # Leaf lock guarding cross-thread record_artifact/serialize calls.
+    _lock: threading.RLock = threading.RLock()
+    # Protected by _lock (and compile_lock on compilation paths).
     _new_cache_artifacts: CacheArtifactsResult = defaultdict(list)
     # Keep a separate seen artifacts list to avoid unnecessary duplicates
     # This list will not be cleared between serialize() calls
@@ -225,30 +228,35 @@ class CacheArtifactManager:
 
     @classmethod
     def clear(cls) -> None:
-        cls._new_cache_artifacts.clear()
-        cls._seen_artifacts.clear()
-        cls._serializer.clear()
-        cls._cache_info.clear()
+        with cls._lock:
+            cls._new_cache_artifacts.clear()
+            cls._seen_artifacts.clear()
+            cls._serializer.clear()
+            cls._cache_info.clear()
 
     @classmethod
     @contextmanager
     def with_fresh_cache(cls) -> Generator[None, None, None]:
-        original_new_cache_artifacts = cls._new_cache_artifacts
-        original_seen_artifacts = cls._seen_artifacts
-        original_serializer = cls._serializer
-        original_cache_info = cls._cache_info
+        with cls._lock:
+            original_new_cache_artifacts = cls._new_cache_artifacts
+            original_seen_artifacts = cls._seen_artifacts
+            original_serializer = cls._serializer
+            original_cache_info = cls._cache_info
 
-        cls._new_cache_artifacts = defaultdict(list)
-        cls._seen_artifacts = OrderedSet()
-        cls._serializer = AppendingByteSerializer(serialize_fn=_serialize_single_cache)
-        cls._cache_info = cls._cache_info.__class__()
+            cls._new_cache_artifacts = defaultdict(list)
+            cls._seen_artifacts = OrderedSet()
+            cls._serializer = AppendingByteSerializer(
+                serialize_fn=_serialize_single_cache
+            )
+            cls._cache_info = cls._cache_info.__class__()
         try:
             yield
         finally:
-            cls._new_cache_artifacts = original_new_cache_artifacts
-            cls._seen_artifacts = original_seen_artifacts
-            cls._serializer = original_serializer
-            cls._cache_info = original_cache_info
+            with cls._lock:
+                cls._new_cache_artifacts = original_new_cache_artifacts
+                cls._seen_artifacts = original_seen_artifacts
+                cls._serializer = original_serializer
+                cls._cache_info = original_cache_info
 
     @classmethod
     def record_artifact(
@@ -262,44 +270,47 @@ class CacheArtifactManager:
         "mega" list
         """
         artifact = CacheArtifactFactory.encode_create(artifact_type, key, content)
-        if artifact in cls._seen_artifacts:
-            return
-        log.debug("Recording %s", artifact)
-        cls._new_cache_artifacts[artifact_type].append(artifact)
-        cls._seen_artifacts.add(artifact)
+        with cls._lock:
+            if artifact in cls._seen_artifacts:
+                return
+            log.debug("Recording %s", artifact)
+            cls._new_cache_artifacts[artifact_type].append(artifact)
+            cls._seen_artifacts.add(artifact)
 
     @classmethod
     def need_serialize(cls) -> bool:
         """
         Have we seen new artifacts since last serialize call?
         """
-        return len(cls._new_cache_artifacts) != 0
+        with cls._lock:
+            return len(cls._new_cache_artifacts) != 0
 
     @classmethod
     def serialize(cls) -> tuple[bytes, CacheInfo] | None:
         """
         Converts the "mega" list into portable format
         """
-        for artifact in chain(*cls._new_cache_artifacts.values()):
-            log.debug("saving: %s", artifact)
-            cls._cache_info.add(artifact)
+        with cls._lock:
+            for artifact in chain(*cls._new_cache_artifacts.values()):
+                log.debug("saving: %s", artifact)
+                cls._cache_info.add(artifact)
 
-        if cls._cache_info.empty():
-            # If there are no artifacts, don't just return bytes with
-            # version.
+            if cls._cache_info.empty():
+                # If there are no artifacts, don't just return bytes with
+                # version.
+                return None
+
+            try:
+                # We deep copy cls._cache_info since later compilations
+                # can keep adding to cache_info
+                info = copy.deepcopy(cls._cache_info)
+                cls._serializer.extend(cls._new_cache_artifacts.items())
+                artifact_bytes = cls._serializer.to_bytes()
+                cls._new_cache_artifacts.clear()
+                return artifact_bytes, info
+            except Exception:
+                log.warning("Failed to pickle cache artifacts", exc_info=True)
             return None
-
-        try:
-            # We deep copy cls._cache_info since later compilations
-            # can keep adding to cache_info
-            info = copy.deepcopy(cls._cache_info)
-            cls._serializer.extend(cls._new_cache_artifacts.items())
-            artifact_bytes = cls._serializer.to_bytes()
-            cls._new_cache_artifacts.clear()
-            return artifact_bytes, info
-        except Exception:
-            log.warning("Failed to pickle cache artifacts", exc_info=True)
-        return None
 
     @staticmethod
     def deserialize(serialized_artifacts: bytes) -> CacheArtifactsResult | None:
