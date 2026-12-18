@@ -1591,11 +1591,127 @@ class TestCustomOp(CustomOpTestCaseBase):
             return x
 
         op = self.ns().pyobject_dispatch_redispatch_requires_keyset.default
-        with self.assertRaisesRegex(
-            TypeError,
-            "redispatch\\(\\) expected redispatch\\(keyset, \\*args, \\*\\*kwargs\\)",
-        ):
-            op._pyobj_dispatcher.redispatch()
+        for name in ("redispatch", "redispatch_below_autograd"):
+            fn = getattr(op._pyobj_dispatcher, name)
+            usage = f"{name}\\(\\) expected {name}\\(keyset, \\*args, \\*\\*kwargs\\)"
+            with self.assertRaisesRegex(TypeError, usage):
+                fn()
+            for keyset in (1, None):
+                msg = f"{name}\\(\\) expected a DispatchKeySet"
+                with self.assertRaisesRegex(TypeError, msg):
+                    fn(keyset, torch.ones(2))
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
+    def test_pyobject_redispatch_below_autograd(self):
+        lib = self.lib()
+        lib.define("pyobject_redispatch_below_autograd(Tensor x) -> Tensor")
+        autograd_excluded = []
+
+        def cpu_impl(x):
+            autograd_excluded.append(
+                torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    torch._C.DispatchKey.AutogradOther
+                )
+            )
+            return x + 1
+
+        def autograd_impl(x):
+            raise AssertionError("the Autograd kernel should be skipped")
+
+        lib.impl("pyobject_redispatch_below_autograd", cpu_impl, "CPU")
+        lib.impl("pyobject_redispatch_below_autograd", autograd_impl, "Autograd")
+        op = self.ns().pyobject_redispatch_below_autograd.default
+        handed_back = []
+
+        def redispatch_boxed(keyset, *args, **kwargs):
+            handed_back.append(keyset)
+            return op._handle.redispatch_boxed(keyset, *args, **kwargs)
+
+        redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
+            op._handle, op._cpp_dispatch_handle, redispatch_boxed
+        )[2]
+
+        class TorchFunctionTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.CPU) | (
+            torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU)
+        )
+        x = torch.ones(2)
+        sub = x.as_subclass(TorchFunctionTensor)
+        # A __torch_function__ input sends the redispatch through the C++
+        # Dispatcher, with the Autograd keys removed.
+        for arg, num_handed_back in ((x, 0), (sub, 1)):
+            autograd_excluded.clear()
+            handed_back.clear()
+            self.assertEqual(redispatch(keyset, arg), torch.full((2,), 2.0))
+            self.assertEqual(autograd_excluded, [True])
+            self.assertEqual(len(handed_back), num_handed_back)
+            for ks in handed_back:
+                self.assertFalse(ks.has(torch._C.DispatchKey.AutogradCPU))
+        self.assertFalse(
+            torch._C._dispatch_tls_is_dispatch_key_excluded(
+                torch._C.DispatchKey.AutogradOther
+            )
+        )
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_custom_op_autograd_defaults(self):
+        setup_context_inputs = []
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_autograd_defaults", mutates_args=()
+        )
+        def f(x: Tensor, n: int = 2, *, k: int = 3) -> Tensor:
+            return x * n * k
+
+        def setup_context(ctx, inputs, keyword_only_inputs, output):
+            setup_context_inputs.append((inputs[1:], keyword_only_inputs))
+            ctx.c = inputs[1] * keyword_only_inputs["k"]
+
+        f.register_autograd(
+            lambda ctx, grad: (grad * ctx.c, None), setup_context=setup_context
+        )
+        # Without fill_defaults, with and without PyObject dispatch: the call's
+        # args and kwargs, the expected gradient, and what setup_context gets.
+        calls = [
+            ((), {}, 6.0, ((2,), {"k": 3})),
+            ((5,), {}, 15.0, ((5,), {"k": 3})),
+            ((), {"k": 4}, 8.0, ((2,), {"k": 4})),
+        ]
+        no_fill = AssertionError("fill_defaults called")
+        with patch("torch._library.utils.fill_defaults", side_effect=no_fill):
+            for enabled in (True, False):
+                f._opoverload._enable_pyobj_dispatch(enabled)
+                for args, kwargs, grad, inputs in calls:
+                    setup_context_inputs.clear()
+                    x = torch.randn(3, requires_grad=True)
+                    f(x, *args, **kwargs).sum().backward()
+                    self.assertEqual(x.grad, torch.full_like(x, grad))
+                    self.assertEqual(setup_context_inputs, [inputs])
+
+        # Each call's setup_context gets its own copy of a list default.
+        seen_dims = []
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_autograd_list_default",
+            mutates_args=(),
+            schema="(Tensor x, int[] dims=[0]) -> Tensor",
+        )
+        def g(x, dims=None):
+            return x.clone()
+
+        def append_to_dims(ctx, inputs, output):
+            seen_dims.append(list(inputs[1]))
+            inputs[1].append(1)
+
+        g.register_autograd(lambda ctx, grad: grad, setup_context=append_to_dims)
+        for _ in range(2):
+            g(torch.randn(3, requires_grad=True))
+        self.assertEqual(seen_dims, [[0], [0]])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_respects_torch_function_mode(self):
@@ -7111,6 +7227,21 @@ Please use `add.register_fake` to add an fake impl.""",
                 ([x.t()], x + 1),
             )
         )
+        # A single output may be passed without a tuple.
+        self.assertTrue(test_fn((x,), {}, x.t()))
+        self.assertFalse(test_fn((x,), {}, y))
+        self.assertTrue(test_fn((x,), {}, [y, x.view(-1)]))
+        # Outputs may not alias each other.
+        self.assertTrue(test_fn((x,), {}, (y, y.view(-1))))
+        self.assertTrue(test_fn((x,), {}, ([y, y.t()],)))
+        # Not next to each other in the outputs, nor (probably) by address.
+        self.assertTrue(test_fn((x,), {}, (y, x + 1, y.view(-1))))
+        xs = [torch.randn(1) for _ in range(100)]
+        ys = [torch.randn(1) for _ in range(100)]
+        self.assertFalse(test_fn((xs,), {}, (ys,)))
+        self.assertTrue(test_fn((xs,), {}, (ys + [xs[57].view(-1)],)))
+        # Reversed, so that the check can't rely on allocation order.
+        self.assertTrue(test_fn((xs[::-1],), {}, (ys + [xs[57].view(-1)],)))
 
     def test_library_get_kernel(self):
         """Test registering a custom kernel, using it, then deregistering and verifying error."""
