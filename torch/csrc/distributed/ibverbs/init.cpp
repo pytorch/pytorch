@@ -200,6 +200,26 @@ Returns:
           &mlx5::ExportedQueue::close,
           NoGil(),
           R"(Release the external hold on the queue pair so ``qp.close()`` may proceed. Idempotent.)")
+      .def(
+          "init_rings",
+          &mlx5::ExportedQueue::initRings,
+          py::kw_only(),
+          py::arg("post_empty_receives") = true,
+          NoGil(),
+          R"(
+Initialize exported CQ and RQ rings in host memory for GPU-driven use.
+
+Call once before posting any work requests or consuming completions. Sets every
+CQE opcode/owner byte in ``send_cq`` (and ``recv_cq`` if distinct) to invalid
+with owner bit ``1`` and release-stores ``0`` to each CQ doorbell record. When
+``post_empty_receives`` is ``True`` and ``rq_wqe_cnt > 0``, fills all receive
+WQE slots with ``MLX5_INVALID_LKEY`` (zero-length scatter list) and
+release-stores ``rq_wqe_cnt`` to ``rq_dbrec``.
+
+Args:
+    post_empty_receives (bool): Whether to pre-post empty receive WQEs when
+        ``rq_wqe_cnt > 0`` (default: ``True``).
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def(
           "__exit__",

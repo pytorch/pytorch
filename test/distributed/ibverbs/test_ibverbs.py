@@ -1,7 +1,10 @@
 # Owner(s): ["oncall: distributed"]
 
+import ctypes
 import errno
+import functools
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -67,80 +70,35 @@ def _active_devices() -> list[str]:
 DEVICES = _active_devices()
 
 
-# One thread posts RDMA writes with immediate on the send queue, rings the
-# doorbell, and polls the send and receive CQs. Write i copies src[i] to dst[i]
-# with immediate data i. The kernel stops at the first bad completion.
-POST_AND_POLL = r"""
-typedef unsigned int u32;
-typedef unsigned long long u64;
+# Keep field order in sync with QueueArgs in mlx5_post_and_poll.cu.
+class _QueueArgs(ctypes.Structure):
+    _fields_ = [
+        ("sq_buf", ctypes.c_uint64),
+        ("sq_wqe_cnt", ctypes.c_uint64),
+        ("sq_stride", ctypes.c_uint64),
+        ("qpn", ctypes.c_uint64),
+        ("sq_dbrec", ctypes.c_uint64),
+        ("bf_reg", ctypes.c_uint64),
+        ("send_cq_buf", ctypes.c_uint64),
+        ("send_cq_cnt", ctypes.c_uint64),
+        ("send_cq_dbrec", ctypes.c_uint64),
+        ("rq_dbrec", ctypes.c_uint64),
+        ("rq_wqe_cnt", ctypes.c_uint64),
+        ("recv_cq_buf", ctypes.c_uint64),
+        ("recv_cq_cnt", ctypes.c_uint64),
+        ("recv_cq_dbrec", ctypes.c_uint64),
+        ("cqe_size", ctypes.c_uint64),
+        ("src_addr", ctypes.c_uint64),
+        ("lkey", ctypes.c_uint64),
+        ("dst_addr", ctypes.c_uint64),
+        ("rkey", ctypes.c_uint64),
+    ]
 
-struct Queues {
-  u64 sq, sq_cnt, qpn, sq_dbrec, bf, scq, scq_cnt, scq_dbrec;
-  u64 rq_dbrec, rq_cnt, rcq, rcq_cnt, rcq_dbrec, cqe_size;
-  u64 src, lkey, dst, rkey;
-};
 
-__device__ u32 be32(u32 x) { return __byte_perm(x, 0, 0x0123); }
-__device__ u64 be64(u64 x) { return ((u64)be32(x) << 32) | be32(x >> 32); }
-__device__ u64 now() {
-  u64 t;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-  return t;
-}
-__device__ void st_sys(u64 p, u32 v) {
-  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
-
-// Returns the last 8 bytes of entry ci, or 0 at the deadline. Checks only
-// the owner bit.
-__device__ u64 poll(u64 cq, u64 cnt, u64 size, u32 ci, u64 deadline) {
-  u64 at = cq + (ci & (cnt - 1)) * size + size - 8;
-  u32 owner = (ci / cnt) & 1;
-  while (now() < deadline) {
-    u64 tail;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(tail) : "l"(at) : "memory");
-    if (((tail >> 56) & 1) == owner) return tail;
-  }
-  return 0;
-}
-
-extern "C" __global__ void post_and_poll(const Queues* q, int writes, u64* out) {
-  u64 deadline = now() + 10000000000ull;
-  for (u32 i = 0; i < writes; ++i) {
-    volatile u64* wqe = (volatile u64*)(q->sq + (i & (q->sq_cnt - 1)) * 64);
-    // Control (RDMA write with immediate, 3 segments, CQ update), remote
-    // address, data segments.
-    wqe[0] = ((u64)be32((q->qpn << 8) | 3) << 32) | be32(((i & 0xFFFF) << 8) | 0x09);
-    wqe[1] = ((u64)be32(i) << 32) | (0x08ull << 24);
-    wqe[2] = be64(q->dst + 8 * i);
-    wqe[3] = be32(q->rkey);
-    wqe[4] = ((u64)be32(q->lkey) << 32) | be32(8);
-    wqe[5] = be64(q->src + 8 * i);
-    __threadfence_system();
-    st_sys(q->sq_dbrec, be32((i + 1) & 0xFFFF));
-    __threadfence_system();
-    u64 bell = ((u64)be32(q->qpn << 8) << 32) | be32(((i + 1) & 0xFFFF) << 8);
-    asm volatile("st.mmio.relaxed.sys.global.u64 [%0], %1;" ::"l"(q->bf), "l"(bell) : "memory");
-    u64 sent = poll(q->scq, q->scq_cnt, q->cqe_size, i, deadline);
-    u64 got = sent ? poll(q->rcq, q->rcq_cnt, q->cqe_size, i, deadline) : 0;
-    out[1] = sent;
-    out[2] = got;
-    if (!sent || !got) return;
-    const volatile u32* cqe = (const volatile u32*)(
-        q->rcq + (i & (q->rcq_cnt - 1)) * q->cqe_size + q->cqe_size - 64);
-    u32 imm = be32(cqe[9]), bytes = be32(cqe[11]);
-    out[3] = ((u64)imm << 32) | bytes;
-    u32 counter = (((sent >> 32) & 0xFF) << 8) | ((sent >> 40) & 0xFF);
-    if ((sent >> 60) != 0 || (got >> 60) != 1 || counter != (i & 0xFFFF) ||
-        imm != i || bytes != 8)
-      return;
-    st_sys(q->scq_dbrec, be32((i + 1) & 0xFFFFFF));
-    st_sys(q->rcq_dbrec, be32((i + 1) & 0xFFFFFF));
-    st_sys(q->rq_dbrec, be32((q->rq_cnt + i + 1) & 0xFFFF));
-    out[0] = i + 1;
-  }
-}
-"""
+@functools.cache
+def _post_and_poll_kernel():
+    src = Path(__file__).with_name("mlx5_post_and_poll.cu").read_text()
+    return torch.cuda._compile_kernel(src, "post_and_poll")
 
 
 def _gid_index(ctx: "ibverbs.Context") -> int:
@@ -330,18 +288,22 @@ class TestIbVerbsLoader(TestCase):
     def test_helpers(self):
         from torch.distributed._ibverbs.mlx5 import _PAGE, _pages
 
+        page_a = 0x1000 * _PAGE
+        page_b = page_a + _PAGE
+        shared_page = 0x2000 * _PAGE
+
         # Distinct adjacent pages must not merge across VMA boundaries.
         self.assertEqual(
-            _pages([(0x1000 * _PAGE, _PAGE), (0x1001 * _PAGE, _PAGE)]),
+            _pages([(page_a, _PAGE), (page_b, _PAGE)]),
             [
-                (0x1000 * _PAGE, 0x1001 * _PAGE),
-                (0x1001 * _PAGE, 0x1002 * _PAGE),
+                (page_a, page_b),
+                (page_b, page_b + _PAGE),
             ],
         )
         # Ranges sharing a page must merge.
         self.assertEqual(
-            _pages([(0x2000 * _PAGE + 16, 4), (0x2000 * _PAGE + 64, 4)]),
-            [(0x2000 * _PAGE, 0x2001 * _PAGE)],
+            _pages([(shared_page + 16, 4), (shared_page + 64, 4)]),
+            [(shared_page, shared_page + _PAGE)],
         )
         self.assertGreater(
             ibverbs._parse_rate_gbps("400 Gb/sec (4X NDR)"),
@@ -505,10 +467,23 @@ class TestIbVerbs(TestCase):
             mlx5.export_queue(a.qp)
         with self.assertRaisesRegex(RuntimeError, "Release it first"):
             a.qp.close()
+        q.init_rings(post_empty_receives=False)
+        for cq in (q.send_cq, q.recv_cq):
+            op_own = ctypes.c_uint8.from_address(cq.buf + cq.cqe_size - 1).value
+            self.assertEqual(op_own, 0xF1)
+            self.assertEqual(ctypes.c_uint32.from_address(cq.dbrec).value, 0)
+        self.assertEqual(ctypes.c_uint32.from_address(q.rq_dbrec).value, 0)
+        q.init_rings()
+        rq_dbrec = int.from_bytes(
+            bytes((ctypes.c_uint8 * 4).from_address(q.rq_dbrec)), "big"
+        )
+        self.assertEqual(rq_dbrec, q.rq_wqe_cnt)
         q.close()
         self.assertEqual(repr(q), "ExportedQueue(closed)")
         with self.assertRaisesRegex(RuntimeError, "closed"):
             q.sq_buf
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            q.init_rings()
         a.qp.close()
 
     def test_mlx5_export_needs_unused_queues(self):
@@ -716,6 +691,31 @@ class TestIbVerbsCudaMemory(TestCase):
             ):
                 self.assertEqual(ibverbs.nearest_devices(0), ["nic_real"])
 
+        # Known GPU NUMA node must prefer local NICs even over faster remote NICs.
+        numa_devs = [
+            SimpleNamespace(name="nic_local"),
+            SimpleNamespace(name="nic_remote"),
+        ]
+        numa_sysfs = {
+            os.path.join(SYSFS, "nic_local", "ports", "1", "state"): "4: ACTIVE",
+            os.path.join(SYSFS, "nic_local", "ports", "1", "rate"): "100 Gb/sec",
+            os.path.join(SYSFS, "nic_local", "device", "numa_node"): "0",
+            os.path.join(SYSFS, "nic_remote", "ports", "1", "state"): "4: ACTIVE",
+            os.path.join(SYSFS, "nic_remote", "ports", "1", "rate"): "400 Gb/sec",
+            os.path.join(SYSFS, "nic_remote", "device", "numa_node"): "1",
+        }
+
+        def fake_numa_read(path, _fs=numa_sysfs):
+            if path.startswith("/sys/bus/pci/devices/"):
+                return "0"
+            return _fs.get(path, "")
+
+        with (
+            patch.object(ibverbs, "get_device_list", return_value=numa_devs),
+            patch.object(ibverbs, "_read", side_effect=fake_numa_read),
+        ):
+            self.assertEqual(ibverbs.nearest_devices(0), ["nic_local"])
+
     @parametrize("pair", ["one_nic", "two_nics"])
     def test_gpu_queues(self, pair):
         a, b = _endpoints(self, pair)
@@ -730,7 +730,7 @@ class TestIbVerbsCudaMemory(TestCase):
         with self.assertRaisesRegex(ValueError, "invalid CUDA device index"):
             mlx5.map_queues([a.qp], device=-1)
         with self.assertRaisesRegex(TypeError, "cannot be constructed directly"):
-            mlx5.GpuQueues(0)
+            mlx5.GpuQueues()
         gpu = mlx5.map_queues([a.qp, b.qp])
         self.addCleanup(gpu.close)
         send, recv = gpu.queues
@@ -757,32 +757,32 @@ class TestIbVerbsCudaMemory(TestCase):
         src = torch.arange(1000, 1000 + writes, dtype=torch.int64)
         dst = torch.zeros(writes, dtype=torch.int64)
         src_mr, dst_mr = a.register(src), b.register(dst)
-        # The order of struct Queues in POST_AND_POLL.
-        fields = [
-            send.sq_buf,
-            send.sq_wqe_cnt,
-            send.qpn,
-            send.sq_dbrec,
-            send.bf_reg,
-            send.send_cq.buf,
-            send.send_cq.cqe_cnt,
-            send.send_cq.dbrec,
-            recv.rq_dbrec,
-            recv.rq_wqe_cnt,
-            recv.recv_cq.buf,
-            recv.recv_cq.cqe_cnt,
-            recv.recv_cq.dbrec,
-            send.send_cq.cqe_size,
-            src.data_ptr(),
-            src_mr.lkey,
-            dst.data_ptr(),
-            dst_mr.rkey,
-        ]
-        queues = torch.tensor(fields, dtype=torch.int64, device="cuda")
-        out = torch.zeros(4, dtype=torch.int64, device="cuda")
-        kernel = torch.cuda._compile_kernel(POST_AND_POLL, "post_and_poll")
+        args = _QueueArgs(
+            sq_buf=send.sq_buf,
+            sq_wqe_cnt=send.sq_wqe_cnt,
+            sq_stride=send.sq_stride,
+            qpn=send.qpn,
+            sq_dbrec=send.sq_dbrec,
+            bf_reg=send.bf_reg,
+            send_cq_buf=send.send_cq.buf,
+            send_cq_cnt=send.send_cq.cqe_cnt,
+            send_cq_dbrec=send.send_cq.dbrec,
+            rq_dbrec=recv.rq_dbrec,
+            rq_wqe_cnt=recv.rq_wqe_cnt,
+            recv_cq_buf=recv.recv_cq.buf,
+            recv_cq_cnt=recv.recv_cq.cqe_cnt,
+            recv_cq_dbrec=recv.recv_cq.dbrec,
+            cqe_size=send.send_cq.cqe_size,
+            src_addr=src.data_ptr(),
+            lkey=src_mr.lkey,
+            dst_addr=dst.data_ptr(),
+            rkey=dst_mr.rkey,
+        )
+        queues = torch.frombuffer(bytearray(args), dtype=torch.uint8).cuda()
+        out = torch.zeros(4, dtype=torch.uint64, device="cuda")
+        kernel = _post_and_poll_kernel()
         kernel(args=[queues, writes, out])
-        done, sent, got, imm_bytes = (v % (1 << 64) for v in out.tolist())
+        done, sent, got, imm_bytes = out.tolist()
         msg = f"send CQE 0x{sent:x}, receive CQE 0x{got:x}, imm/bytes 0x{imm_bytes:x}"
         self.assertEqual(done, writes, msg)
         self.assertEqual(dst, src)
@@ -838,6 +838,7 @@ class TestIbVerbsCudaMemory(TestCase):
             self.assertEqual((queue.sq_wqe_cnt, queue.sq_buf), (0, 0))
             self.assertGreater(queue.rq_wqe_cnt, 0)
             self.assertGreater(queue.rq_buf, 0)
+            self.assertEqual((queue.rq_wqe_cnt * queue.rq_stride) % 65536, 0)
 
     def test_gpu_queues_from_worker_thread(self):
         ctx = ibverbs.open_device(DEVICES[0])
@@ -873,7 +874,8 @@ class TestIbVerbsCudaMemory(TestCase):
 
         t = threading.Thread(target=worker)
         t.start()
-        t.join()
+        t.join(timeout=30)
+        self.assertFalse(t.is_alive(), "worker thread timed out")
         if err:
             raise err[0]
 

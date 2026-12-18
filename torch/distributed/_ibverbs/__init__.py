@@ -214,13 +214,10 @@ def default_gid_index(ctx: "Context", port: int = 1) -> int:
     port_attr = ctx.query_port(port)
     types = os.path.join(_SYSFS_IB, ctx.name, "ports", str(port), "gid_attrs", "types")
     best, best_score = None, -1
-    fallback: int | None = None
     for index in range(port_attr.gid_tbl_len):
         gid = ctx.query_gid(port, index)
         if gid == bytes(16):
             continue
-        if fallback is None:
-            fallback = index
         kind = _read(os.path.join(types, str(index))).lower()
         if not kind:
             if port_attr.link_layer == LinkLayer.INFINIBAND:
@@ -231,8 +228,6 @@ def default_gid_index(ctx: "Context", port: int = 1) -> int:
         if score > best_score:
             best, best_score = index, score
     if best is None:
-        if fallback is not None:
-            return fallback
         raise RuntimeError(f"{ctx.name} has no GID on port {port}")
     return best
 
