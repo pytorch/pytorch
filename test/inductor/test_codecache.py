@@ -2,6 +2,7 @@
 import base64
 import copy
 import functools
+import gc
 import hashlib
 import io
 import json
@@ -17,6 +18,7 @@ import threading
 import types
 import unittest
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, nullcontext
 from typing import Any, cast
@@ -668,6 +670,15 @@ class TestPyCodeCache(TestCase):
             if module_name is not None:
                 sys.modules.pop(module_name, None)
             PyCodeCache.cache_clear()
+
+    def test_purge_deletes_files_of_freed_modules(self):
+        with fresh_cache():
+            key, path = PyCodeCache.write("value = 1\n")
+            ref = weakref.ref(PyCodeCache.load_by_key_path(key, path, attrs={"x": 1}))
+            gc.collect()
+            self.assertIsNone(ref())
+            PyCodeCache.cache_clear(purge=True)
+            self.assertFalse(os.path.exists(path))
 
     @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
     def test_editable_cached_wrapper(self):

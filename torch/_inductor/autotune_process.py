@@ -1330,11 +1330,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
                     if close is not None:
                         close()
 
-        PyCodeCache.modules[:] = [
-            module
-            for module in PyCodeCache.modules
-            if getattr(module, "__file__", None) != self.module_path
-        ]
+        PyCodeCache.modules.discard_path(self.module_path)
         PyCodeCache.linemaps.pop(self.module_path, None)
 
     def precompile(self):
