@@ -44,6 +44,7 @@ set(C10_CUDA_HEADERS
     CUDAAllocatorConfig.h
     CUDACachingAllocator.h
     CUDAGraphMemory.h
+    CUDACachingAllocatorGraph.h
     CUDADeviceAssertionHost.h
     CUDAException.h
     CUDAEvent.h
