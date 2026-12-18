@@ -31,7 +31,10 @@ from torch.distributed.tensor._collective_utils import (
     unpad_tensor,
 )
 from torch.distributed.tensor.placement_types import _Partial, Shard
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import (
+    ACCELERATOR_DIST_BACKENDS,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_utils import run_tests, TEST_HPU, TEST_XPU, TestCase
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
@@ -67,8 +70,8 @@ def _set_env_var(addr="localhost", port="25364", world_size=1, rank=0, local_ran
 
 @unittest.skipIf(TEST_XPU or TEST_HPU, "XPU/HPU does not support gloo backend.")
 class DeviceMeshTestGlooBackend(DTensorTestBase):
-    @property
-    def backend(self):
+    @classmethod
+    def backend_str(cls, device) -> str:
         return "gloo"
 
     @with_comms
@@ -215,8 +218,8 @@ class DeviceMeshTest(DTensorTestBase):
 
         # when eager init is used, the subgroup is created from nccl comm split and
         # there would be bound_device_id immediately assigned for the subgroup.
-        if self.backend == "nccl":
-            curr_device = torch.cuda.current_device()
+        if self.backend_str(self.device_type) in ACCELERATOR_DIST_BACKENDS:
+            curr_device = torch.accelerator.current_device_index()
             self.assertEqual(mesh_2d.get_group(0).bound_device_id.index, curr_device)
             self.assertEqual(mesh_2d.get_group(1).bound_device_id.index, curr_device)
 
@@ -271,7 +274,9 @@ class DeviceMeshTest(DTensorTestBase):
             torch.device(self.device_type)
         )
         if default_backend.supports_splitting:
-            self.skipTest(f"{self.backend} supports communicator splitting")
+            self.skipTest(
+                f"{self.backend_str(self.device_type)} supports communicator splitting"
+            )
 
         mesh_shape = (2, self.world_size // 2)
         with mock.patch(
@@ -310,7 +315,9 @@ class DeviceMeshTest(DTensorTestBase):
             torch.device(self.device_type)
         )
         if not default_backend.supports_splitting:
-            self.skipTest(f"{self.backend} does not support communicator splitting")
+            self.skipTest(
+                f"{self.backend_str(self.device_type)} does not support communicator splitting"
+            )
 
         mesh_shape = (2, self.world_size // 2)
         with mock.patch(

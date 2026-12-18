@@ -57,6 +57,7 @@ struct MPSScalar {
     c10::complex<at::Half> ch;
     at::BFloat16 bf16;
     c10::Float8_e4m3fn f8;
+    c10::Float8_e8m0fnu f8e8m0;
   } value{};
 };
 
@@ -615,6 +616,21 @@ static inline void mtl_dispatch1DJob(id<MTLComputeCommandEncoder> encoder,
   auto size = MTLSizeMake(length, 1, 1);
   auto threadGroupSize = MTLSizeMake(std::clamp(length, 1UL, maxThreadsPerGroup), 1, 1);
   [encoder dispatchThreads:size threadsPerThreadgroup:threadGroupSize];
+}
+
+// thread_position_in_grid is 32-bit, so a 1D job over more threads takes several dispatches of at most max_chunk
+// threads. set_offset gets each chunk's first thread index before the chunk is dispatched, to pass it to the kernel
+// (which adds it to its thread index) or to rebind the buffers there
+template <typename SetOffsetFn>
+static inline void mtl_dispatch1DJobChunked(id<MTLComputeCommandEncoder> encoder,
+                                            id<MTLComputePipelineState> cplState,
+                                            int64_t length,
+                                            SetOffsetFn set_offset,
+                                            int64_t max_chunk = std::numeric_limits<uint32_t>::max()) {
+  for (int64_t offset = 0; offset < length; offset += max_chunk) {
+    set_offset(offset);
+    mtl_dispatch1DJob(encoder, cplState, std::min(max_chunk, length - offset));
+  }
 }
 
 // Dispatch a 2D grid (x = inner, y = outer). The kernel receives `uint2

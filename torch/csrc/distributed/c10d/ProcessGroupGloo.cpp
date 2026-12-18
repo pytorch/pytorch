@@ -786,7 +786,13 @@ void ProcessGroupGloo::runLoop(int workerIndex) {
 
     AsyncWork::execute(work);
     lock.lock();
-    workInProgress_[workerIndex].reset();
+    auto finished = std::move(workInProgress_[workerIndex]);
+    lock.unlock();
+    // Releasing a work can take the GIL (PyObject decrefs), while a thread
+    // holding the GIL can be blocked in enqueue() on workMutex_.
+    finished.reset();
+    work.reset();
+    lock.lock();
   }
 }
 
@@ -1082,6 +1088,12 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allreduce(
 
   work = GlooAllreduceRegistry()->Create(
       device.type(), context, inputs, opts.reduceOp, tag, seq_, opts.timeout);
+  TORCH_CHECK(
+      work,
+      "ProcessGroupGloo::allreduce: no allreduce implementation is registered ",
+      "for device type ",
+      device.type(),
+      " in this build of PyTorch");
 
   enqueue(work);
   return work;

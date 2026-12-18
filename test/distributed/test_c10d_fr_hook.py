@@ -469,6 +469,9 @@ class AbstractFlightRecorderHookTest:
         pg = self._init_pg()
         self._fr_hook(pg)
         sub = dist.new_group([last])
+        # Gloo's connecting side returns from init before its peer has finished
+        # the handshake; a non-member exiting now would fail the peer's connect.
+        dist.barrier()
         if self.rank != last:
             return
         hook = self._fr_hook(sub)
@@ -632,6 +635,9 @@ class AbstractFlightRecorderHookTest:
 
         child = dist.split_group(split_ranks=[list(range(self.world_size))])
         self.assertEqual(self._hook_entries()[len(entries) :], [])
+        # Gloo's connecting side returns from split_group before its peer has
+        # finished the handshake; closing the child then fails the peer's connect.
+        dist.barrier()
         dist.destroy_process_group(child)
         hook.remove()
 
@@ -1255,10 +1261,11 @@ class AbstractFlightRecorderHookTest:
 
 def _make_fr_hook_test_class(backend_name, device_type):
     class FlightRecorderHookTest(AbstractFlightRecorderHookTest, MultiProcessTestCase):
-        pass
+        @property
+        def device_type(self) -> str:
+            return device_type
 
     FlightRecorderHookTest.backend_name = backend_name
-    FlightRecorderHookTest.device_type = device_type
     FlightRecorderHookTest.__name__ = (
         f"{backend_name.capitalize()}FlightRecorderHookTest"
     )

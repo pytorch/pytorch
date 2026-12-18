@@ -17,12 +17,14 @@ from .hints import (
     TRITON_MAX_BLOCK,
     TRITON_MAX_TENSOR_NUMEL,
 )
-from .runtime_utils import red_text, triton_config_to_hashable
+from .runtime_utils import get_max_y_grid, red_text, triton_config_to_hashable
 from .tiling import (
     block_to_prefix,
     get_max_block,
     get_pointwise_prefixes,
     get_reduction_prefixes,
+    get_yz_grid_extents,
+    get_z_prefixes,
     pointwise_prefixes,
     reduction_prefixes,
 )
@@ -275,9 +277,27 @@ class CoordescTuner:
     @staticmethod
     def has_improvement(baseline, test):
         threshold = 0.001  # 0.1%
-        return test is not None and test < baseline * (1 - threshold)
+        # GPU event timers (e.g. HIP on Windows) can report negative times. For a
+        # negative baseline, baseline * (1 - threshold) is above the baseline, so an
+        # equal timing would count as an improvement and autotune() would cycle
+        # between cached configs forever. (1 + threshold) keeps the 0.1% decrease.
+        factor = (1 - threshold) if baseline >= 0 else (1 + threshold)
+        return test is not None and test < baseline * factor
 
     def is_valid_config(self, config) -> bool:
+        # Rounded size hints can overestimate launchable legacy 3D grids.
+        if (
+            not self.is_mm
+            and not self.is_native_matmul
+            and self.size_hints
+            and len(get_z_prefixes(self.size_hints)) > 1
+        ):
+            block_sizes = {block_to_prefix(k): v for k, v in config.kwargs.items()}
+            if any(
+                extent > get_max_y_grid()
+                for extent in get_yz_grid_extents(self.size_hints, block_sizes).values()
+            ):
+                return False
         if self.is_mix_order_reduction:
             split_size = config.kwargs["RSPLIT_SIZE"]
             rnumel_hint = (
