@@ -24,11 +24,17 @@ import contextlib
 import dataclasses
 import hashlib
 import importlib.metadata
+import json
 import math
 import os
 import platform
+import signal
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -42,6 +48,7 @@ if TYPE_CHECKING:
 
 MODES = ("eager", "full", "regional", "hierarchical")
 OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
+STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1110,6 +1117,318 @@ def _scenario_from_dict(value: dict[str, Any]) -> Scenario:
         execution=ExecutionConfig(**value["execution"]),
         mode=value["mode"],
     )
+
+
+def _write_json(path: str | Path, value: Any) -> None:
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(value, file, indent=2)
+    temporary.replace(output)
+
+
+def _worker_main(config_path: str) -> int:
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    scenario = _scenario_from_dict(config["scenario"])
+    result_path = config["result_path"]
+    try:
+        result = execute_scenario(scenario, config.get("sample_path"))
+    except BaseException as error:
+        result = _failure_result(scenario, "failed", f"{type(error).__name__}: {error}")
+        result["pid"] = os.getpid()
+        _write_json(result_path, result)
+        traceback.print_exc()
+        return 1
+    _write_json(result_path, result)
+    return 0
+
+
+def _failure_result(scenario: Scenario, status: str, error: str) -> dict[str, Any]:
+    # A failed attempt must use the same dashboard series as a successful one.
+    device, dtype = _device_and_dtype_names(scenario)
+    return {
+        **_scenario_to_dict(scenario),
+        "scenario_id": scenario.scenario_id,
+        "status": status,
+        "error": error,
+        "device": device,
+        "dtype": dtype,
+        "torch": {"version": torch.__version__},
+    }
+
+
+def _validate_worker_result(
+    result: Any, scenario_id: str, scenario: Scenario | None = None
+) -> None:
+    if not isinstance(result, dict) or result.get("scenario_id") != scenario_id:
+        raise ValueError("worker result has the wrong scenario id")
+    status = result.get("status")
+    if status not in STATUS_VALUES:
+        raise ValueError(f"malformed status: {status!r}")
+    for name in (
+        "model",
+        "workload",
+        "execution",
+        "compiler_diagnostics",
+        "setup_device_peak",
+        "request_device_peak",
+        "output_summary",
+    ):
+        if (status == "success" or name in result) and not isinstance(
+            result.get(name), dict
+        ):
+            raise ValueError(f"malformed {name}: expected an object")
+    if "torch" in result:
+        info = result["torch"]
+        if (
+            not isinstance(info, dict)
+            or not isinstance(info.get("version"), str)
+            or not info["version"]
+        ):
+            raise ValueError("malformed torch metadata: expected a version string")
+    if status != "success":
+        if not isinstance(result.get("error"), str):
+            raise ValueError("failed worker result is missing an error message")
+        return
+
+    if result.get("mode") not in MODES:
+        raise ValueError(f"malformed mode: {result.get('mode')!r}")
+    for name, value in (
+        ("model.name", result["model"].get("name")),
+        ("execution.backend", result["execution"].get("backend")),
+        ("execution.dtype", result["execution"].get("dtype")),
+        ("dtype", result.get("dtype")),
+        ("device", result.get("device")),
+    ):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"malformed {name}: expected a nonempty string")
+    if result["workload"].get("output_boundary") not in OUTPUT_BOUNDARIES:
+        raise ValueError("malformed output boundary")
+    targets = result.get("compiled_targets", [])
+    if not isinstance(targets, list) or any(
+        not isinstance(target, str) for target in targets
+    ):
+        raise ValueError("malformed compiled targets")
+    if result["mode"] != "eager" and not targets:
+        raise ValueError("missing compiled targets")
+    graphs = result["compiler_diagnostics"].get("unique_graphs")
+    eager = result["mode"] == "eager"
+    if type(graphs) is not int or graphs < 0 or (graphs == 0) != eager:
+        raise ValueError("missing or inconsistent compiled graph count")
+    summary = result["output_summary"]
+    if (
+        not isinstance(summary.get("shape"), list)
+        or not isinstance(summary.get("dtype"), str)
+        or not isinstance(summary.get("sha256"), str)
+    ):
+        raise ValueError("missing output summary fields")
+    if scenario is not None:
+        declared = _scenario_to_dict(scenario)
+        for name in ("model", "workload", "execution", "mode"):
+            actual = json.dumps(result.get(name), sort_keys=True)
+            if actual != json.dumps(declared[name], sort_keys=True):
+                raise ValueError(f"worker result does not match requested {name}")
+        expected = dict(zip(("device", "dtype"), _device_and_dtype_names(scenario)))
+        for name, value in expected.items():
+            if result[name] != value:
+                raise ValueError(f"worker result has unexpected {name}: {result[name]}")
+
+    timings = {
+        name: [result.get(name)]
+        for name in (
+            "model_setup_s",
+            "compile_wrapper_setup_s",
+            "compile_time_s",
+            "first_request_s",
+            "steady_state_median_s",
+            "steady_state_mad_s",
+        )
+    }
+    samples = result.get("steady_state_samples_s")
+    repetitions = result["execution"].get("repetitions")
+    if (
+        type(repetitions) is not int
+        or repetitions < 1
+        or not isinstance(samples, list)
+        or len(samples) != repetitions
+    ):
+        raise ValueError("missing or wrong number of steady-state samples")
+    timings["steady_state_samples_s"] = samples
+    compiler_times = result["compiler_diagnostics"].get("compiler_times_s")
+    if not isinstance(compiler_times, dict):
+        raise ValueError("malformed compiler_times_s: expected an object")
+    timings.update(
+        {f"compiler_times_s.{name}": values for name, values in compiler_times.items()}
+    )
+    for name, values in timings.items():
+        if not isinstance(values, list) or any(
+            type(value) not in (int, float)
+            or value < 0
+            or (isinstance(value, float) and not math.isfinite(value))
+            for value in values
+        ):
+            raise ValueError(f"malformed {name}: expected finite non-negative values")
+    for phase in ("setup", "request"):
+        memory = result[f"{phase}_device_peak"]
+        for kind in ("allocated_bytes", "reserved_bytes"):
+            if kind not in memory:
+                raise ValueError(f"missing {phase} {kind}")
+            value = memory[kind]
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"malformed {phase} {kind}: {value!r}")
+
+
+def run_worker_process(
+    scenario: Scenario,
+    command: list[str],
+    result_path: str | Path,
+    log_path: str | Path,
+    timeout_s: float,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    log = Path(log_path)
+    result_file = Path(result_path)
+    pending_log = None
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        result_file.unlink(missing_ok=True)
+        # Keep both this worker's output and the previous log on interruption.
+        # A unique file also avoids following an existing symlink.
+        with tempfile.NamedTemporaryFile(
+            dir=log.parent, prefix=f"{log.stem}.", suffix=".pending.log", delete=False
+        ) as log_file:
+            pending_log = Path(log_file.name)
+            process = subprocess.Popen(
+                command,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=sys.platform != "win32",
+            )
+    except OSError as error:
+        if pending_log is not None:
+            with contextlib.suppress(OSError):
+                pending_log.unlink()
+        return _failure_result(scenario, "failed", f"could not start worker: {error}")
+    timed_out = False
+    try:
+        process.wait(timeout=timeout_s)
+    except BaseException as error:
+        error.add_note(f"Worker log: {pending_log}")
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                if sys.platform == "win32":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+            error.add_note(f"could not reap worker {process.pid}: {cleanup_error}")
+            raise error from cleanup_error
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+        timed_out = True
+    try:
+        pending_log.replace(log)
+    except OSError as error:
+        print(
+            f"Could not replace {log}: {error}. Worker log: {pending_log}",
+            file=sys.stderr,
+        )
+        log = pending_log
+    if timed_out:
+        return _failure_result(
+            scenario,
+            "timed_out",
+            f"worker exceeded {timeout_s:g}s; log: {log}",
+        )
+    # A worker that wrote its own result reports it, even if it then crashed.
+    if not result_file.exists() and process.returncode < 0:
+        signum = -process.returncode
+        status = "killed" if signum in (signal.SIGKILL, signal.SIGTERM) else "failed"
+        return _failure_result(
+            scenario,
+            status,
+            f"worker terminated by signal {signum}; log: {log}",
+        )
+    if not result_file.exists():
+        return _failure_result(
+            scenario,
+            "missing",
+            f"worker exited {process.returncode} without a result; log: {log}",
+        )
+    try:
+        result = json.loads(result_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"could not read worker result: {error}; log: {log}",
+        )
+    try:
+        _validate_worker_result(result, scenario.scenario_id, scenario)
+    except ValueError as error:
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"{error}; log: {log}",
+        )
+    if process.returncode and result.get("status") == "success":
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"worker exited {process.returncode} but reported success; log: {log}",
+        )
+    if result["status"] != "success":
+        failure = _failure_result(
+            scenario, result["status"], f"{result['error']}; log: {log}"
+        )
+        failure["pid"] = process.pid
+        return failure
+    result.setdefault("torch", {"version": torch.__version__})
+    result["output_check"] = "not requested"
+    return result
+
+
+def validate_scenario_results(
+    declared_scenario_ids: list[str], results: list[dict[str, Any]]
+) -> list[str]:
+    errors = []
+    if len(declared_scenario_ids) != len(set(declared_scenario_ids)):
+        errors.append("declared scenario ids contain duplicates")
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for result in results:
+        scenario_id = result.get("scenario_id") if isinstance(result, dict) else None
+        if not isinstance(scenario_id, str):
+            errors.append("malformed result without a string scenario_id")
+            continue
+        by_id.setdefault(scenario_id, []).append(result)
+    for scenario_id in declared_scenario_ids:
+        matches = by_id.get(scenario_id, [])
+        if not matches:
+            errors.append(f"missing result for {scenario_id}")
+            continue
+        if len(matches) > 1:
+            errors.append(f"duplicate results for {scenario_id}")
+            continue
+        result = matches[0]
+        try:
+            _validate_worker_result(result, scenario_id)
+        except ValueError as error:
+            errors.append(f"malformed result for {scenario_id}: {error}")
+            continue
+        status = result["status"]
+        if status != "success":
+            errors.append(
+                f"{scenario_id} {status}: {result.get('error', 'unknown error')}"
+            )
+            continue
+    unexpected = set(by_id) - set(declared_scenario_ids)
+    for scenario_id in sorted(unexpected):
+        errors.append(f"unexpected result for {scenario_id}")
+    return errors
 
 
 # The legacy CLI below is retained until the worker and reporting paths are wired up.
