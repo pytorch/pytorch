@@ -279,7 +279,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_fsdp_zero2_eval_with_prefetch(self, device):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         # Test FSDP validation with SHARD_GRAD_OP and forward_prefetch
 
         class Mnist(nn.Module):
@@ -402,7 +402,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
     def test_fsdp_module_no_compute_grad(
         self, device, use_second_layer, sharding_strategy
     ):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         # When use_second_layer=True, b is involved in forward computation but does
         # not receive grad in backward. Otherwise, b is not involved in forward
         # computation.
@@ -444,7 +444,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_fsdp_not_all_outputs_used_in_loss(self, device):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         self.run_subtests(
             {
                 "sharding_strategy": [
@@ -536,7 +536,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_fsdp_optim_overlap_no_use_orig_params_error(self, device):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         fsdp_overlap = FSDP(
             MyModel().to(device=device),
             auto_wrap_policy=always_wrap_policy,
@@ -559,7 +559,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_fsdp_optimizer_overlap(self, device):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         torch.manual_seed(0)
         for cpu_offload in [True, False]:
             offload = CPUOffload(offload_params=cpu_offload)
@@ -672,7 +672,7 @@ class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
         """Tests that passing a CPU module to FSDP preserves that the wrapped
         module is on CPU after FSDP initialization, albeit after logging a
         warning, and that FSDP moves CPU input to GPU before the forward."""
-        device = self._rank_device(device)
+        device = torch.device(device).type
         regex = "passed-in `module` is on CPU"
         context = self.assertWarnsRegex(
             expected_warning=UserWarning, expected_regex=regex
