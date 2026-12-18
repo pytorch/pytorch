@@ -66,6 +66,13 @@ void MPSGuardImpl::synchronizeDevice(const DeviceIndex device_index) const {
   at::mps::synchronizeAllMPSStreams(SyncType::COMMIT_AND_WAIT);
 }
 
+void MPSGuardImpl::synchronizeStream(const Stream& stream) const {
+  auto* mps_stream = getStreamByID(stream.id());
+  dispatch_sync_with_rethrow(mps_stream->queue(), ^() {
+    mps_stream->synchronize(at::mps::SyncType::COMMIT_AND_WAIT);
+  });
+}
+
 void MPSGuardImpl::recordDataPtrOnStream(const c10::DataPtr& data_ptr, const Stream& stream) const {
   at::mps::getIMPSAllocator()->recordStream(data_ptr, stream);
 }

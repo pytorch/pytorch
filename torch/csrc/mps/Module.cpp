@@ -285,7 +285,7 @@ static PyObject* MPSModule_setStream_wrap(
   if (!PyArg_ParseTupleAndKeywords(
           args,
           kwargs,
-          "|LLL",
+          "LLL",
           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
           const_cast<char**>(kwlist),
           &stream_id,
@@ -294,10 +294,18 @@ static PyObject* MPSModule_setStream_wrap(
     return nullptr;
   }
   TORCH_CHECK(
+      device_type <= std::numeric_limits<int8_t>().max() &&
+          device_type >= std::numeric_limits<int8_t>().min(),
+      "expected an MPS stream but got ",
+      device_type);
+  TORCH_CHECK(
       static_cast<c10::DeviceType>(device_type) == c10::kMPS,
       "expected an MPS stream but got ",
       static_cast<c10::DeviceType>(device_type));
-  TORCH_CHECK(device_index <= 0, "unrecognized MPS device index ", device_index)
+  TORCH_CHECK(
+      device_index == 0 || device_index == -1,
+      "unrecognized MPS device index ",
+      device_index);
   at::mps::setCurrentMPSStream(at::mps::getStreamByID(stream_id));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
