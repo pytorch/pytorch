@@ -972,6 +972,10 @@ class OutputGraph(OutputGraphCommon):
         # list holds strong refs so the identity checks stay meaningful.
         self._pending_event_record_violations: list[tuple[list[Any], str]] = []
 
+        # Guards that need the complete set of side effects, even for a
+        # bytecode-only frame where no FX graph finalizer runs.
+        self.deferred_side_effect_guards: list[Callable[[SideEffects], None]] = []
+
         # A list of register_finalizer_fns to apply to the output graph module
         self.register_finalizer_fns: list[Callable[[fx.GraphModule], None]] = []
 
@@ -2891,6 +2895,8 @@ class OutputGraph(OutputGraphCommon):
 
         if self.reconstruction_guards:
             install_guard(*self.reconstruction_guards)
+        for install_side_effect_guards in self.deferred_side_effect_guards:
+            install_side_effect_guards(self.side_effects)
         return all_stack_locals_metas
 
     def codegen_cells(self, tx: "InstructionTranslatorBase", cg: PyCodegen) -> None:
@@ -4319,6 +4325,7 @@ class OutputGraph(OutputGraphCommon):
         self.mro_source_cache.clear()
         self.guarded_mro_absent_keys.clear()
         self.signature_cache.clear()
+        self.deferred_side_effect_guards.clear()
         self.register_finalizer_fns.clear()
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()

@@ -2973,6 +2973,37 @@ class GuardBuilder(GuardBuilderBase):
                 guard.user_stack,
             )
 
+    @skip_guard_check_spec
+    def OBJECT_ID_NOT_IN(self, guard: Guard, *, excluded_ids: frozenset[int]) -> None:
+        code = [f"id({self.arg_ref(guard)}) not in {sorted(excluded_ids)}"]
+        self._set_guard_export_info(guard, code)
+        manager = self.get_guard_manager(guard)
+        # There is no native negative identity guard. Check the whole set
+        # once per input, not once per parameter or group. DictGuardManager
+        # only accepts ID_MATCH leaf guards, so check those inputs at the root.
+        if isinstance(manager, DictGuardManager):
+            source = guard.originating_source
+            global_scope = {"G": self.runtime_global_scope, **_get_closure_vars()}
+
+            def check(locals_dict: dict[str, Any]) -> bool:
+                try:
+                    value = source.get_value(global_scope, {"L": locals_dict}, {})
+                except (AttributeError, IndexError, KeyError, NameError, TypeError):
+                    return False
+                return id(value) not in excluded_ids
+
+            self.guard_manager.root.add_epilogue_lambda_guard(  # noqa: LAMBDA_GUARD
+                check,  # pyrefly: ignore [bad-argument-type]
+                get_verbose_code_parts(code, guard),
+                guard.user_stack,
+            )
+        else:
+            manager.add_lambda_guard(  # noqa: LAMBDA_GUARD
+                lambda value: id(value) not in excluded_ids,
+                get_verbose_code_parts(code, guard),
+                guard.user_stack,
+            )
+
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
         eval_fn=lambda value, metadata: value is not None,
