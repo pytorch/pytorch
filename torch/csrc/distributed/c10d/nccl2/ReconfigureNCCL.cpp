@@ -483,6 +483,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
       {
         std::lock_guard<std::mutex> lock(memory_registration_mutex_);
         nccl_comm_ = nullptr;
+        memoryRegistrationHandles_.clear();
       }
       detachMemoryHook();
     } else {

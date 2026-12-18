@@ -81,5 +81,5 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL2_RECONFIGURE_SHRINK_GROW``
   - **`nccl` and `nccl-lazy` only.** If set to ``1``, ``reconfigure`` uses NCCL's shrink/grow fast path (NCCL 2.29 or later) when NCCL's rank order matches c10d's; otherwise it creates a new communicator. Set the same value on every rank. Default: ``0``.
 * - ``TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC``
-  - **`nccl` and `nccl-lazy` only.** Maximum time in milliseconds (``0`` to ``86400000``) that communicator teardown or reconfigure waits for active host communicator borrows (for example, in-flight NCCL EP operations) to release before abandoning the communicator to avoid use-after-free. Default: ``5000``.
+  - **`nccl` and `nccl-lazy` only.** Maximum time in milliseconds (``0`` to ``86400000``) that communicator teardown or reconfigure waits for active host communicator borrows (for example, in-flight NCCL EP operations) to release before abandoning the communicator to avoid use-after-free. ``0`` abandons immediately if any borrow is held. An abandoned communicator leaks until process exit and disallows the shrink path in ``reconfigure``. Default: ``5000``.
 ```
