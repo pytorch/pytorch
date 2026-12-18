@@ -23462,6 +23462,19 @@ if TEST_XPU and has_triton_for_device("xpu"):
                     supports_cow_input_no_materialize_forward=False,
                     decorators=[DecorateInfo(onlyOn("xpu"))],
                     skips=(
+                        *(
+                            DecorateInfo(
+                                unittest.skip("Pure Meta loses the XPU device hint required for quantization"),
+                                "TestMeta",
+                                test_name,
+                                device_type="xpu",
+                            )
+                            for test_name in (
+                                "test_meta_outplace",
+                                "test_dispatch_meta_outplace",
+                                "test_dispatch_symbolic_meta_outplace",
+                            )
+                        ),
                         DecorateInfo(unittest.skip("export is deferred"), "TestExportOpInfo"),
                         DecorateInfo(unittest.skip("export is deferred"), "TestExportOnFakeCuda"),
                     ),

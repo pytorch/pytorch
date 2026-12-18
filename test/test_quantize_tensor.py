@@ -799,6 +799,34 @@ class TestMXFPReferenceNumerics(TestCase):
             return SwizzleType.NO_SWIZZLE
         return SwizzleType.SWIZZLE_32_4_4
 
+    def _assert_nd_input_view(self, input, dim, square, swizzled, *, dual):
+        with patch.object(
+            torch.Tensor, "contiguous", side_effect=AssertionError("materialized input")
+        ):
+            if self.device_type == "xpu":
+                from torch._native.ops.quantize_tensor.blockscaled_triton.blockscaled_triton_impl import (
+                    _prepare_blockscaled,
+                )
+
+                block_shape = (32 if square else 1, 32)
+                for axes in (dim, dim[::-1]) if dual else (dim,):
+                    matrix, _, _, inverse = _prepare_blockscaled(
+                        input, axes, torch.float8_e4m3fn, block_shape
+                    )
+                    self.assertEqual(matrix.permute(inverse).stride(), input.stride())
+                    self.assertEqual(matrix.data_ptr(), input.data_ptr())
+            else:
+                from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
+                    _canonicalize_matrix_input,
+                    _plan_matrix_input,
+                )
+
+                layout = _plan_matrix_input(
+                    input, dim, square, swizzled, dual=dual, quant_block_size=(1, 32)
+                )
+                matrix = _canonicalize_matrix_input(input, layout)
+                self.assertEqual(matrix.data_ptr(), input.data_ptr())
+
     def test_f32_to_e8m0_rceil(self, device):
         # copied from
         # https://github.com/pytorch/ao/blob/3972ed015091f659418dedf12edb980a8ca56b53/test/prototype/mx_formats/test_mx_tensor.py#L113
@@ -1346,6 +1374,22 @@ class TestMXFPReferenceNumerics(TestCase):
         qdata_ref, scales_ref = _quantize_mxfp_reference_nd(
             data_hp, dim, square, swizzled
         )
+        expected_view = layout in {
+            "leading",
+            "leading_short_tile",
+            "trailing_singleton",
+            "interleaved_batch",
+            "interleaved_rank3",
+            "interleaved_singleton",
+            "interleaved_multi_batch",
+            "permuted_interleaved_batch",
+            "permuted",
+        } or (
+            layout in {"transposed", "transposed_interleaved_batch"}
+            and mode in {"k_swizzled", "m_swizzled"}
+        )
+        if self.device_type == "xpu" or (expected_view and mode != "m_compact"):
+            self._assert_nd_input_view(data_hp, dim, square, swizzled, dual=False)
         qdata, scales = F.quantize_tensor(
             data_hp,
             **{**_MXFP8_KWARGS, "dim": dim},
@@ -1410,6 +1454,17 @@ class TestMXFPReferenceNumerics(TestCase):
         qdata_m_ref, scales_m_ref = _quantize_mxfp_reference_nd(
             data_hp, axes[::-1], square, swizzled
         )
+        if self.device_type == "xpu" or layout in {
+            "leading",
+            "leading_reverse",
+            "interleaved_batch",
+            "interleaved_rank3",
+            "interleaved_singleton",
+            "interleaved_multi_batch",
+            "permuted_interleaved_batch",
+            "transposed_interleaved_batch",
+        }:
+            self._assert_nd_input_view(data_hp, axes, square, swizzled, dual=True)
         qdata_k, scales_k, qdata_m, scales_m = F.quantize_tensor_dual(
             data_hp,
             **{**_MXFP8_KWARGS, "dim": axes},
@@ -1636,11 +1691,13 @@ class TestMXFPReferenceNumerics(TestCase):
         ),
     )
     def test_quantize_tensor_nd_meta(self, qdata_dtype, layout, mode, device):
-        swizzle = (
-            SwizzleType.NO_SWIZZLE
-            if mode.endswith("compact")
-            else SwizzleType.SWIZZLE_32_4_4
-        )
+        square = mode.endswith("square")
+        if mode.endswith("compact"):
+            swizzle = SwizzleType.NO_SWIZZLE
+        elif square:
+            swizzle = self._default_swizzle()
+        else:
+            swizzle = SwizzleType.SWIZZLE_32_4_4
         self._require_mxfp_cast(device, swizzle)
         input, axes = _make_nd_quantize_input(layout, device)
         dim = (
@@ -1656,7 +1713,7 @@ class TestMXFPReferenceNumerics(TestCase):
             "dim": dim,
             "qdata_dtype": qdata_dtype,
             "swizzle_type": swizzle,
-            "scaling_type_use_square_block_size": mode.endswith("square"),
+            "scaling_type_use_square_block_size": square,
         }
         actual = F.quantize_tensor(input, **kwargs)
         if self.device_type == "xpu":
@@ -1670,7 +1727,7 @@ class TestMXFPReferenceNumerics(TestCase):
         expected = _quantize_mxfp_reference_nd(
             input,
             dim,
-            mode.endswith("square"),
+            square,
             swizzle == SwizzleType.SWIZZLE_32_4_4,
             qdata_dtype=qdata_dtype,
         )
@@ -1865,6 +1922,141 @@ class TestMXFPReferenceNumerics(TestCase):
         for result, reference in zip(actual, expected, strict=True):
             self.assertEqual(result, reference)
             self.assertEqual(result.stride(), reference.stride())
+
+    @parametrize(
+        "invalid",
+        ("dtype", "size", "alignment", "grid_z", "folded_grid_z", "tma_dim", "grid_y"),
+    )
+    def test_to_mx_invalid_input_before_materialization(self, invalid, device):
+        swizzle = self._default_swizzle()
+        self._require_mxfp_cast(device, swizzle)
+        if self.device_type == "xpu" and invalid not in {"dtype", "size", "alignment"}:
+            self.skipTest("requires CUDA TMA size and grid limits")
+        dim = (0, 1)
+
+        if invalid == "size":
+            data_hp = torch.empty((64, 96), dtype=torch.bfloat16, device=device)[:, ::2]
+            error = "quantized axis 1 must be divisible by 32; got size 48"
+        elif invalid == "alignment":
+            data_hp = torch.empty(64 * 48 + 1, dtype=torch.bfloat16, device=device)[
+                1:
+            ].view(64, 48)
+            error = "quantized axis 1 must be divisible by 32; got size 48"
+        elif invalid == "grid_z":
+            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
+                64, 128, 65536
+            )
+            error = r"batch axes \(2,\) have sizes \(65536,\); product 65536 exceeds CUDA grid.z limit 65535"
+        elif invalid == "folded_grid_z":
+            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
+                300, 64, 300, 128
+            )
+            dim = (1, 3)
+            error = r"batch axes \(0, 2\) have sizes \(300, 300\); product 90000 exceeds CUDA grid.z limit 65535"
+        elif invalid == "tma_dim":
+            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
+                64, 2**32 + 32, 2
+            )
+            error = "input axis 1 has size 4294967328; maximum TMA dimension size is 4294967296"
+        elif invalid == "grid_y":
+            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
+                65536 * 128, 32, 2
+            )
+            error = r"grid=\(1, 65536, 2\)"
+        else:
+            data_hp = torch.empty((64, 128), dtype=torch.float64, device=device)[:, ::2]
+            error = (
+                "quantize_tensor supports only fp16, bf16, and fp32 input"
+                if self.device_type == "xpu"
+                else "blockscaled TMA supports only bf16, fp16, and fp32 input"
+            )
+        with (
+            patch.object(
+                torch.Tensor, "contiguous", side_effect=AssertionError("copied input")
+            ),
+            patch.object(
+                torch.Tensor, "clone", side_effect=AssertionError("cloned input")
+            ),
+        ):
+            if self.device_type == "xpu":
+                with (
+                    patch.object(
+                        torch.Tensor,
+                        "new_empty",
+                        side_effect=AssertionError("allocated output"),
+                    ),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    F.quantize_tensor(
+                        data_hp,
+                        **{**_MXFP8_KWARGS, "dim": dim},
+                        swizzle_type=swizzle,
+                    )
+            else:
+                from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_impl import (
+                    _blockscaled_tma_impl,
+                )
+
+                with self.assertRaisesRegex(ValueError, error):
+                    _blockscaled_tma_impl(data_hp, dim, False, True)
+
+    @skipCUDAIf(
+        TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MXFP4_GEMM,
+        "requires NVIDIA MXFP4 GEMM with SWIZZLE_32_4_4 support",
+    )
+    def test_quantize_tensor_scaled_mm_mxfp4(self, device):
+        swizzle = self._default_swizzle()
+        self._require_mxfp_cast(device, swizzle)
+        mat_a = torch.randn((128, 256), dtype=torch.bfloat16, device=device)
+        mat_b = torch.randn((256, 192), dtype=torch.bfloat16, device=device)
+        qa, sa = F.quantize_tensor(
+            mat_a,
+            **_MXFP_KWARGS,
+            qdata_dtype=torch.float4_e2m1fn_x2,
+            swizzle_type=swizzle,
+        )
+        qb, sb = F.quantize_tensor(
+            mat_b.t(),
+            **_MXFP_KWARGS,
+            qdata_dtype=torch.float4_e2m1fn_x2,
+            swizzle_type=swizzle,
+        )
+        out = F.scaled_mm(
+            qa,
+            qb.t(),
+            sa,
+            F.ScalingType.BlockWise1x32,
+            sb,
+            F.ScalingType.BlockWise1x32,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
+        )
+        sa_ref, qa_ref = to_mxfp_reference(
+            mat_a,
+            format="mxfp4",
+            swizzle_type=swizzle,
+        )
+        sb_ref, qb_ref = to_mxfp_reference(
+            mat_b.t().contiguous(),
+            format="mxfp4",
+            swizzle_type=swizzle,
+        )
+        expected = F.scaled_mm(
+            qa_ref,
+            qb_ref.t(),
+            sa_ref,
+            F.ScalingType.BlockWise1x32,
+            sb_ref,
+            F.ScalingType.BlockWise1x32,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
+        )
+        self.assertEqual(out, expected)
+        self.assertEqual(tuple(out.shape), (128, 192))
+        self.assertGreater(
+            compute_error(mat_a.float() @ mat_b.float(), out.float()).item(),
+            10.0,
+        )
 
 
 @instantiate_parametrized_tests
@@ -2251,209 +2443,11 @@ class TestQuantizeTensorMeta(TestCase):
             )
 
 
-class TestMXFPCudaBlockscaledTma(TestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    @parametrize("layout", _MXFP8_SINGLE_LAYOUTS)
-    @parametrize("mode", ("k_compact", "k_swizzled", "m_swizzled", "k_square"))
-    @skipIfNoCuteDSL
-    def test_to_mx_rceil_nd_tma_view(self, layout, mode, device):
-        if not PLATFORM_SUPPORTS_MXFP8_CAST:
-            self.skipTest("MXFP cast is not implemented on this platform")
-        expected_view = layout in {
-            "leading",
-            "leading_short_tile",
-            "trailing_singleton",
-            "interleaved_batch",
-            "interleaved_rank3",
-            "interleaved_singleton",
-            "interleaved_multi_batch",
-            "permuted_interleaved_batch",
-            "permuted",
-        } or (
-            layout in {"transposed", "transposed_interleaved_batch"}
-            and mode in {"k_swizzled", "m_swizzled"}
-        )
-        if not expected_view:
-            return
-        data_hp, axes = _get_tensor_and_quant_dims(layout, device)
-        dim = axes[::-1] if mode == "m_swizzled" else axes
-        square = mode == "k_square"
-        swizzled = mode != "k_compact"
-        from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
-            _canonicalize_matrix_input,
-            _plan_matrix_input,
-        )
-
-        matrix_layout = _plan_matrix_input(
-            data_hp, dim, square, swizzled, dual=False, quant_block_size=(1, 32)
-        )
-        with patch.object(
-            torch.Tensor,
-            "contiguous",
-            side_effect=AssertionError("materialized input"),
-        ):
-            matrix_input = _canonicalize_matrix_input(data_hp, matrix_layout)
-        self.assertEqual(matrix_input.data_ptr(), data_hp.data_ptr())
-
-    @parametrize(
-        "layout",
-        (
-            "leading",
-            "leading_reverse",
-            "interleaved_batch",
-            "interleaved_rank3",
-            "interleaved_singleton",
-            "interleaved_multi_batch",
-            "permuted_interleaved_batch",
-            "transposed_interleaved_batch",
-        ),
-    )
-    @parametrize("square", (False, True))
-    @skipIfNoCuteDSL
-    def test_to_mx_rceil_nd_dual_tma_view(self, layout, square, device):
-        if not PLATFORM_SUPPORTS_MXFP8_CAST:
-            self.skipTest("MXFP cast is not implemented on this platform")
-        data_hp, axes = _get_tensor_and_quant_dims(layout, device)
-        from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_impl import (
-            _canonicalize_matrix_input,
-            _plan_matrix_input,
-        )
-
-        matrix_layout = _plan_matrix_input(
-            data_hp, axes, square, True, dual=True, quant_block_size=(1, 32)
-        )
-        with patch.object(
-            torch.Tensor,
-            "contiguous",
-            side_effect=AssertionError("materialized input"),
-        ):
-            matrix_input = _canonicalize_matrix_input(data_hp, matrix_layout)
-        self.assertEqual(matrix_input.data_ptr(), data_hp.data_ptr())
-
-    @parametrize(
-        "invalid",
-        ("dtype", "size", "alignment", "grid_z", "folded_grid_z", "tma_dim", "grid_y"),
-    )
-    @skipIfNoCuteDSL
-    def test_to_mx_invalid_input_before_materialization(self, invalid, device):
-        if not PLATFORM_SUPPORTS_MXFP8_CAST:
-            self.skipTest("MXFP cast is not implemented on this platform")
-        dim = (0, 1)
-        from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_impl import (
-            _blockscaled_tma_impl,
-        )
-
-        if invalid == "size":
-            data_hp = torch.empty((64, 96), dtype=torch.bfloat16, device=device)[:, ::2]
-            error = "quantized axis 1 must be divisible by 32; got size 48"
-        elif invalid == "alignment":
-            data_hp = torch.empty(64 * 48 + 1, dtype=torch.bfloat16, device=device)[
-                1:
-            ].view(64, 48)
-            error = "quantized axis 1 must be divisible by 32; got size 48"
-        elif invalid == "grid_z":
-            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
-                64, 128, 65536
-            )
-            error = r"batch axes \(2,\) have sizes \(65536,\); product 65536 exceeds CUDA grid.z limit 65535"
-        elif invalid == "folded_grid_z":
-            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
-                300, 64, 300, 128
-            )
-            dim = (1, 3)
-            error = r"batch axes \(0, 2\) have sizes \(300, 300\); product 90000 exceeds CUDA grid.z limit 65535"
-        elif invalid == "tma_dim":
-            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
-                64, 2**32 + 32, 2
-            )
-            error = "input axis 1 has size 4294967328; maximum TMA dimension size is 4294967296"
-        elif invalid == "grid_y":
-            data_hp = torch.empty(1, dtype=torch.bfloat16, device=device).expand(
-                65536 * 128, 32, 2
-            )
-            error = r"grid=\(1, 65536, 2\)"
-        else:
-            data_hp = torch.empty((64, 128), dtype=torch.float64, device=device)[:, ::2]
-            error = "blockscaled TMA supports only bf16, fp16, and fp32 input"
-        with (
-            patch.object(
-                torch.Tensor, "contiguous", side_effect=AssertionError("copied input")
-            ),
-            patch.object(
-                torch.Tensor, "clone", side_effect=AssertionError("cloned input")
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, error):
-                _blockscaled_tma_impl(data_hp, dim, False, True)
-
-    @skipIfNoCuteDSL
-    def test_quantize_tensor_scaled_mm_mxfp4(self, device):
-        if not PLATFORM_SUPPORTS_MXFP8_CAST:
-            self.skipTest("MXFP cast is not implemented on this platform")
-        if TEST_WITH_ROCM or not PLATFORM_SUPPORTS_MXFP4_GEMM:
-            self.skipTest("requires NVIDIA MXFP4 GEMM with SWIZZLE_32_4_4 support")
-        mat_a = torch.randn((128, 256), dtype=torch.bfloat16, device=device)
-        mat_b = torch.randn((256, 192), dtype=torch.bfloat16, device=device)
-        swizzle = SwizzleType.SWIZZLE_32_4_4
-        qa, sa = F.quantize_tensor(
-            mat_a,
-            **_MXFP_KWARGS,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            swizzle_type=swizzle,
-        )
-        qb, sb = F.quantize_tensor(
-            mat_b.t(),
-            **_MXFP_KWARGS,
-            qdata_dtype=torch.float4_e2m1fn_x2,
-            swizzle_type=swizzle,
-        )
-        out = F.scaled_mm(
-            qa,
-            qb.t(),
-            sa,
-            F.ScalingType.BlockWise1x32,
-            sb,
-            F.ScalingType.BlockWise1x32,
-            swizzle_a=swizzle,
-            swizzle_b=swizzle,
-        )
-        sa_ref, qa_ref = to_mxfp_reference(
-            mat_a,
-            format="mxfp4",
-            swizzle_type=swizzle,
-        )
-        sb_ref, qb_ref = to_mxfp_reference(
-            mat_b.t().contiguous(),
-            format="mxfp4",
-            swizzle_type=swizzle,
-        )
-        expected = F.scaled_mm(
-            qa_ref,
-            qb_ref.t(),
-            sa_ref,
-            F.ScalingType.BlockWise1x32,
-            sb_ref,
-            F.ScalingType.BlockWise1x32,
-            swizzle_a=swizzle,
-            swizzle_b=swizzle,
-        )
-        self.assertEqual(out, expected)
-        self.assertEqual(tuple(out.shape), (128, 192))
-        self.assertGreater(
-            compute_error(mat_a.float() @ mat_b.float(), out.float()).item(),
-            10.0,
-        )
-
-
 instantiate_device_type_tests(
     TestMXFPReferenceNumerics,
     globals(),
     except_for=("cpu", "hpu", "privateuse1"),
     allow_xpu=True,
-)
-instantiate_device_type_tests(
-    TestMXFPCudaBlockscaledTma, globals(), only_for="cuda"
 )
 instantiate_device_type_tests(TestNVFP4ReferenceNumerics, globals(), only_for="cuda")
 
