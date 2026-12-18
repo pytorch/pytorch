@@ -395,6 +395,12 @@ pwlf==2.2.1
 #Pinned versions: 2.2.1
 #test that import: test_sac_estimator.py
 
+pyDOE==0.9.3
+#Description: imported by pwlf; pydoe 0.9.6+ only ships the lowercase pydoe module
+#Pinned versions: 0.9.3, the last release with the pyDOE module that installs with
+#every numpy pin above (0.9.4 and 0.9.5 still ship pyDOE but need numpy>=2.2.6)
+#test that import: test_sac_estimator.py, test_sac_ilp.py
+
 # To build PyTorch itself
 pip==26.2.2
 pyyaml==6.0.3
