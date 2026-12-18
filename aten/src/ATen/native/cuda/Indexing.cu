@@ -847,7 +847,6 @@ __global__ void index_add_sorted_long_first_pass_kernel(
     scratch_t* scratch,
     int64_t num_indices,
     int64_t max_segments,
-    int64_t max_long_chunks,
     int64_t inner_size,
     int64_t feature_offset,
     int64_t feature_count) {
@@ -904,7 +903,7 @@ __global__ void index_add_sorted_long_first_pass_kernel(
           for (int u = 0; u < kUnroll; ++u) {
             rows[u] = static_cast<int64_t>(sorted_positions[current + u]);
           }
-          decltype(memory::load_vector<2>(outer_grad, pair)) loaded[kUnroll];
+          memory::aligned_vector<scalar_t, 2> loaded[kUnroll];
 #pragma unroll
           for (int u = 0; u < kUnroll; ++u) {
             loaded[u] =
@@ -926,10 +925,8 @@ __global__ void index_add_sorted_long_first_pass_kernel(
         for (; current < end; ++current) {
           const int64_t source_row =
               static_cast<int64_t>(sorted_positions[current]);
-          const int64_t source_offset =
-              (outer * num_indices + source_row) * inner_size;
-          const auto values = memory::load_vector<2>(
-              grad + source_offset, static_cast<uint32_t>(feature / 2));
+          const auto values =
+              memory::load_vector<2>(outer_grad + source_row * inner_size, pair);
           sum0 += static_cast<acc_t>(values.val[0]);
           sum1 += static_cast<acc_t>(values.val[1]);
         }
@@ -973,9 +970,7 @@ __global__ void index_add_sorted_long_first_pass_kernel(
         for (; current < end; ++current) {
           const int64_t source_row =
               static_cast<int64_t>(sorted_positions[current]);
-          const int64_t source_offset =
-              (outer * num_indices + source_row) * inner_size + feature;
-          sum += static_cast<acc_t>(grad[source_offset]);
+          sum += static_cast<acc_t>(feature_grad[source_row * inner_size]);
         }
         scratch[chunk * feature_count + local_feature] =
             static_cast<scratch_t>(sum);
@@ -1004,7 +999,6 @@ __global__ void index_add_sorted_long_final_pass_kernel(
     output_t* grad_input,
     int64_t num_rows,
     int64_t max_segments,
-    int64_t max_long_chunks,
     int64_t inner_size,
     int64_t feature_offset,
     int64_t feature_count) {
@@ -1755,6 +1749,13 @@ bool indexShouldBeMajor(cuda::detail::TensorInfo<scalar_t, unsigned int> &info,
 #if defined(USE_ROCM)
 // Sorted-reduction index_add_ for large dim-contiguous workloads on
 // gfx942/gfx950. Returns false when the caller should use indexFunc.
+//
+// Note [Sorted index_add_ OOM fallback invariant]:
+// All temporary allocations must happen before any kernel writes to `result`
+// (currently `long_scratch` is the last allocation, before `launch_dense` and
+// `launch_long_passes`). The caller catches `c10::OutOfMemoryError` and falls
+// back to the stock kernels, which would double-accumulate if `result` had
+// already been modified.
 static bool index_add_sorted_rocm(
     const Tensor& result,
     int64_t dim,
@@ -1953,7 +1954,6 @@ static bool index_add_sorted_rocm(
                 long_scratch.mutable_data_ptr<scalar_t>(),
                 num_indices,
                 max_segments,
-                max_long_chunks,
                 inner_size,
                 feature_offset,
                 feature_count);
@@ -1978,7 +1978,6 @@ static bool index_add_sorted_rocm(
                 result.mutable_data_ptr<scalar_t>(),
                 num_rows,
                 max_segments,
-                max_long_chunks,
                 inner_size,
                 feature_offset,
                 feature_count);
@@ -2074,13 +2073,17 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
     return;
   }
 #if defined(USE_ROCM)
-  // The sorted path allocates all temporaries before any kernel writes to
-  // result, so on OOM the stock kernels (no temporaries) can still run.
+  // See Note [Sorted index_add_ OOM fallback invariant].
+  // Note that catching OOM still incurs CUDACachingAllocator's OOM side
+  // effects (cache flush, num_ooms increment, OOM observers) on that call.
   try {
     if (index_add_sorted_rocm(result, dim, index, source, alpha)) {
       return;
     }
   } catch (const c10::OutOfMemoryError&) {
+    TORCH_WARN_ONCE(
+        "ROCm sorted index_add_ ran out of memory allocating temporaries; "
+        "falling back to stock index_add_ kernels.");
   }
 #endif
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
