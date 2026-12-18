@@ -755,7 +755,6 @@ def libtorch_sources(gencode_pattern = ":generate-code[{}]"):
     )
 
 libtorch_cuda_core_sources = [
-    "torch/csrc/CudaIPCTypes.cpp",
     "torch/csrc/cuda/comm.cpp",
     "torch/csrc/cuda/memory_snapshot.cpp",
     "torch/csrc/cuda/CUDAPluggableAllocator.cpp",
@@ -982,6 +981,7 @@ libtorch_python_core_sources = [
     "torch/csrc/PyObjectConversionPythonImpl.cpp",
     "torch/csrc/distributed/python_placement.cpp",
     "torch/csrc/dynamo/python_compiled_autograd.cpp",
+    "torch/csrc/dynamo/bytecode_tracing_timed.cpp",
     "torch/csrc/dynamo/cache_entry.cpp",
     "torch/csrc/dynamo/cpp_shim.cpp",
     "torch/csrc/dynamo/cpython_defs.c",
@@ -1537,6 +1537,8 @@ aten_native_source_non_codegen_list = [
     "aten/src/ATen/native/Repeat.cpp",
     "aten/src/ATen/native/ReplicationPadding.cpp",
     "aten/src/ATen/native/Resize.cpp",
+    "aten/src/ATen/native/RoundedConversion.cpp",
+    "aten/src/ATen/native/RoundedConversionKernel.cpp",
     "aten/src/ATen/native/RowwisePrune.cpp",
     "aten/src/ATen/native/SegmentReduce.cpp",
     "aten/src/ATen/native/Scalar.cpp",
