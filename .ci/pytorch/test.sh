@@ -1622,6 +1622,17 @@ test_inductor_pallas() {
   assert_git_not_dirty
 }
 
+test_inductor_benchmark_runner() {
+  # The CPU job covers the shared tests. Reserve the GPU job for device tests.
+  local args=()
+  if [[ "${PYTORCH_TESTING_DEVICE_ONLY_FOR:-}" == "cuda" ]]; then
+    args+=(--pytest-k-expr "DeviceCUDA or TensorParallelCUDA")
+  fi
+  # Also run the multi-process tensor-parallel tests.
+  PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
+  assert_git_not_dirty
+}
+
 test_inductor_flydsl() {
   install_flydsl
   (
@@ -2955,6 +2966,8 @@ elif [[ "${TEST_CONFIG}" == *operator_microbenchmark* ]]; then
   test_operator_microbenchmark
 elif [[ "${TEST_CONFIG}" == *attention_microbenchmark* ]]; then
   test_attention_microbenchmark
+elif [[ "${TEST_CONFIG}" == "inductor_benchmark_runner" ]]; then
+  test_inductor_benchmark_runner
 elif [[ "${TEST_CONFIG}" == *inductor_distributed* ]]; then
   setup_torch_trace
   test_inductor_distributed

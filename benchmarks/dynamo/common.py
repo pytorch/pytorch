@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import weakref
 from contextlib import contextmanager
@@ -89,7 +90,7 @@ except ImportError:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 _D = TypeVar("_D", bound=dict[str, Any])
 _T = TypeVar("_T")
@@ -116,6 +117,7 @@ output_filename = None
 disable_output = False
 
 MAX_DOWNLOAD_ATTEMPTS = 5
+HF_INFERENCE_MODES = ("generate", "prefill", "decode")
 
 
 class CI(NamedTuple):
@@ -327,6 +329,23 @@ def load_model_from_path(path_and_class_str):
     return model, inputs
 
 
+# Columns that identify a tensor-parallel result row, after dev, name, batch_size.
+TP_IDENTITY_HEADERS = ("phase", "tp_size", "prompt_length", "decode_length")
+
+
+def set_current_metadata(args, *, model_metadata=None):
+    global current_backend, current_mode, current_dtype
+    global current_quantization, current_settings
+    current_backend = args.backend
+    current_mode = (
+        "training" if args.training else "inference" if args.inference else ""
+    )
+    dtypes = ("float16", "bfloat16", "float32", "amp")
+    current_dtype = next((dtype for dtype in dtypes if getattr(args, dtype)), "")
+    current_quantization = args.quantization
+    current_settings = collections.ChainMap(model_metadata or {}, vars(args))
+
+
 def write_outputs(filename, headers, row, upload_to_benchmark_db: bool = True):
     """
     Write both CSV and JSON outputs using the original CSV output interface
@@ -372,6 +391,7 @@ def output_json(filename, headers, row):
     elif "timm_models" in filename:
         origin = "timm_models"
 
+    mapping_headers = {headers[i]: v for i, v in enumerate(row)}
     extra_info = {
         "device": current_device,
         "quantization": current_quantization,
@@ -379,16 +399,28 @@ def output_json(filename, headers, row):
     }
     if current_settings:
         extra_info.update(current_settings)
-
-    mapping_headers = {headers[i]: v for i, v in enumerate(row)}
+    model_name = current_name
+    is_tp = extra_info.get("tp_size", 1) > 1
+    if is_tp:
+        # The driver also writes rows for workers that failed, so the row
+        # supplies the model, device, and batch size.
+        extra_info["world_size"] = extra_info["tp_size"]
+        extra_info["device"] = mapping_headers.get("dev", current_device)
+        extra_info["batch_size"] = mapping_headers.get("batch_size", current_batch_size)
+        model_name = mapping_headers.get("name", current_name)
+        extra_info["only"] = model_name
+    else:
+        extra_info.pop("tp_size", None)
     with open(f"{os.path.splitext(filename)[0]}.json", "a") as f:
         for header, value in mapping_headers.items():
-            # These headers are not metric names
-            if header in ("dev", "name", "batch_size"):
+            # These headers are not metric names; extra_info has the TP identity.
+            if header in ("dev", "name", "batch_size") or (
+                is_tp and header in TP_IDENTITY_HEADERS
+            ):
                 continue
 
             # Make sure that the record is valid
-            if not current_name:
+            if not model_name:
                 continue
 
             record = {
@@ -399,7 +431,7 @@ def output_json(filename, headers, row):
                     "extra_info": extra_info,
                 },
                 "model": {
-                    "name": current_name,
+                    "name": model_name,
                     "type": "OSS model",
                     "backend": current_backend,
                     "origins": [origin],
@@ -423,16 +455,6 @@ def output_json(filename, headers, row):
                 }
 
             print(json.dumps(record, default=str), file=f)
-
-
-def get_suite_from_model_iter_fn(model_iter_fn):
-    # TODO: This is a bit of a hack
-    suite = None
-    if (runner := getattr(model_iter_fn, "__self__", None)) and hasattr(
-        runner, "suite_name"
-    ):
-        suite = runner.suite_name
-    return suite
 
 
 def output_signpost(data, args, suite, error=None):
@@ -510,6 +532,9 @@ def output_signpost(data, args, suite, error=None):
     from torch._dynamo.utils import calculate_time_spent, compilation_time_metrics
 
     wall_time_by_phase = calculate_time_spent()
+    if args.tp_size > 1 and getattr(args, "rank", 0) != 0:
+        # Rank 0 reports for the tensor-parallel group.
+        return wall_time_by_phase["total_wall_time"]
 
     open_source_signpost(
         subsystem="dynamo_benchmark",
@@ -573,6 +598,50 @@ def synchronize():
     pass
 
 
+def artifact_safe_name(name):
+    return name.replace("/", "_").replace("\\", "_")
+
+
+def hf_inference_suffix(args):
+    suffix = f"_{args.hf_inference_mode}"
+    if args.tp_size > 1:
+        suffix += f"_tp{args.tp_size}"
+    return suffix
+
+
+def gather_across_ranks(value, group):
+    values = [None] * torch.distributed.get_world_size(group)
+    torch.distributed.all_gather_object(values, value, group=group)
+    return values
+
+
+def exit_on_tensor_parallel_error(args):
+    if args.tp_size > 1:
+        # Peers may still be in model collectives. Skip CUDA cleanup and let
+        # torchrun terminate them instead of entering another collective.
+        try:
+            log.exception("Tensor-parallel worker failed")
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(1)
+
+
+def tensor_parallel_identity(args):
+    if args.tp_size == 1:
+        return [], []
+    # Model metadata has the loaded workload's dimensions; rows written without a
+    # loaded model record the requested ones.
+    settings = current_settings or vars(args)
+    fields = [
+        args.hf_inference_mode,
+        args.tp_size,
+        settings["prompt_length"],
+        settings["decode_length"],
+    ]
+    return list(TP_IDENTITY_HEADERS), fields
+
+
 def summarize_graph_break(filename):
     """
     Sorts and de-dupes the graphs breaks on the reason string. Note that this
@@ -603,8 +672,6 @@ def print_summary(filename, print_dataframe=False):
     data = pd.read_csv(filename)
     if "tag" in data.columns:
         for tag in data.tag.unique():
-            if tag == "0.0000":
-                continue  # This happens for failed runs
             print(f"\nSummary for tag={tag}:")
             print_summary_table(data[data.tag == tag], print_dataframe=print_dataframe)
     else:
@@ -621,7 +688,7 @@ def print_summary_table(data, print_dataframe=False):
     width = max(map(len, data.columns))
     for col in data.columns:
         try:
-            if col in ("dev", "name", "batch_size", "tag"):
+            if col in ("dev", "name", "batch_size", "tag", *TP_IDENTITY_HEADERS):
                 continue
             elif col in ("pct_ops", "pct_time"):
                 print(col.ljust(width), f"{data[col].mean():.3%}")
@@ -629,6 +696,10 @@ def print_summary_table(data, print_dataframe=False):
                 print(col.ljust(width), f"{data[col].mean():.3f}")
             elif col in ("compilation_latency"):
                 print(col.ljust(width), f"mean={data[col].mean():.3f} seconds")
+            elif col in ("abs_latency", "eager_latency"):
+                print(col.ljust(width), f"mean={data[col].mean():.3f} ms")
+            elif col.endswith("_tokens_per_second"):
+                print(col.ljust(width), f"mean={data[col].mean():.3f} tokens/s")
             elif col in ("compression_ratio"):
                 print(col.ljust(width), f"mean={data[col].mean():.3f}x")
             elif col in ("accuracy"):
@@ -663,7 +734,12 @@ def timed(
     return_result=False,
     collect_outputs=False,
     batch_size=None,
+    setup_fn=None,
+    group=None,
 ):
+    # setup_fn prepares each independent request outside the measured interval.
+    # With a process group, ranks start each request together and the request
+    # takes as long as its slowest rank.
     use_xla = tensor_is_on_xla(example_inputs)
     synchronize()
 
@@ -695,7 +771,8 @@ def timed(
                 break
         return t
 
-    time_total = 0
+    sync_each_request = setup_fn is not None or group is not None
+    request_times = []
     # Dont collect outputs to correctly measure timing
     for i in range(times):
         # If batch_size is 1, it too often collides with other non batch size
@@ -711,6 +788,11 @@ def timed(
         # Put this call inside the loop to reset the seed for each iteration.
         # Don't include reset_rng_state() to correctly measure timing
         reset_rng_state(use_xla)
+        if setup_fn is not None:
+            setup_fn(model, example_inputs)
+            synchronize()
+        if group is not None:
+            torch.distributed.barrier(group=group)
         t_iter_begin = time.perf_counter()
         result = model_iter_fn(model, example_inputs, collect_outputs=collect_outputs)
 
@@ -725,15 +807,21 @@ def timed(
             # we need the mark step to send the optimizer graph out for
             # compilation.
             xm.mark_step()
+        if sync_each_request:
+            synchronize()
         t_iter_end = time.perf_counter()
-        time_total += t_iter_end - t_iter_begin
+        request_times.append(t_iter_end - t_iter_begin)
 
-    t_0 = time.perf_counter()
-    if use_xla:
-        xm.wait_device_ops()
-    synchronize()
-    t_1 = time.perf_counter()
-    time_total += t_1 - t_0
+    if group is not None:
+        request_times = list(map(max, *gather_across_ranks(request_times, group)))
+    time_total = sum(request_times)
+    if not sync_each_request:
+        t_0 = time.perf_counter()
+        if use_xla:
+            xm.wait_device_ops()
+        synchronize()
+        t_1 = time.perf_counter()
+        time_total += t_1 - t_0
     return (time_total, result) if return_result else time_total
 
 
@@ -935,7 +1023,7 @@ def latency_experiment(args, model_iter_fn, model, example_inputs, mark, **kwarg
                 )
 
     if args.export_profiler_trace:
-        name = args.profiler_trace_name + "_" + model.name
+        name = args.profiler_trace_name + "_" + artifact_safe_name(model.name)
         if hasattr(args, "rank"):
             name += f"_rank_{args.rank}"
         name += ".json"
@@ -950,7 +1038,8 @@ def latency_experiment_summary(suite_name, args, model, timings, **kwargs):
     speedup = median[0] / median[1]
     if args.dump_raw_metrics:
         np.save(
-            f"{output_filename[:-4]}-raw_timings-{current_name}-{current_device}.npy",
+            f"{output_filename[:-4]}-raw_timings-"
+            f"{artifact_safe_name(current_name)}-{current_device}.npy",
             timings,
         )
 
@@ -1073,9 +1162,8 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
     elif args.aot_precompile:
         frozen_model_iter_fn = aot_precompile(model, example_inputs)
     else:
-        if kwargs["hf_llm"]:
-            # If it's an llm, we want to optimize model.forward, and use
-            # the generate function
+        if kwargs["compile_forward"]:
+            # Compile the forward, keeping generation and cache setup outside it.
             model.forward = torch._dynamo.run(model.forward)
             frozen_model_iter_fn = model_iter_fn
         else:
@@ -1102,6 +1190,8 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
                 times=times,
                 collect_outputs=args.collect_outputs,
                 batch_size=kwargs.get("batch_size"),
+                setup_fn=kwargs.get("setup_fn"),
+                group=kwargs.get("tp_group"),
             )
 
         # call mark_step between the 2 calls to make the comparison fair.
@@ -1114,6 +1204,8 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
             return_result=True,
             times=times,
             collect_outputs=args.collect_outputs,
+            setup_fn=kwargs.get("setup_fn"),
+            group=kwargs.get("tp_group"),
         )
 
     # Collect profiler trace in a separate run so that profiler overhead
@@ -1132,6 +1224,8 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
                     return_result=False,
                     times=times,
                     collect_outputs=False,
+                    setup_fn=kwargs.get("setup_fn"),
+                    group=kwargs.get("tp_group"),
                 )
             with maybe_mark_profile(p=p, mark="actual"):
                 timed(
@@ -1141,9 +1235,11 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
                     return_result=False,
                     times=times,
                     collect_outputs=False,
+                    setup_fn=kwargs.get("setup_fn"),
+                    group=kwargs.get("tp_group"),
                 )
 
-        name = args.profiler_trace_name + "_" + model.name
+        name = args.profiler_trace_name + "_" + artifact_safe_name(model.name)
         if hasattr(args, "rank"):
             name += f"_rank_{args.rank}"
         if args.export_perfdoctor and trace_handler:
@@ -1155,9 +1251,11 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
 
     median = np.median(timings, axis=0)
     speedup = median[0] / median[1]
-    if args.dump_raw_metrics:
+    # Timings are already reduced across a TP group, so one rank writes them.
+    if args.dump_raw_metrics and (args.tp_size == 1 or args.rank == 0):
         np.save(
-            f"{output_filename[:-4]}-raw_timings-{current_name}-{current_device}.npy",
+            f"{output_filename[:-4]}-raw_timings-"
+            f"{artifact_safe_name(current_name)}-{current_device}.npy",
             timings,
         )
 
@@ -1166,6 +1264,9 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
     if "tag" in kwargs:
         first_headers.append("tag")
         first_fields.append(kwargs["tag"])
+    tp_headers, tp_fields = tensor_parallel_identity(args)
+    first_headers += tp_headers
+    first_fields += tp_fields
     headers = first_headers + ["speedup", "abs_latency"]
     row = first_fields + [float(speedup), median[1] * 1000]
     msg = f"{speedup:.3f}x"
@@ -1201,6 +1302,10 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
         row.append(kwargs["compression_ratio"])
         row.append(kwargs["eager_peak_mem"])
         row.append(kwargs["dynamo_peak_mem"])
+        if "eager_peak_mem_per_rank" in kwargs:
+            headers += ["eager_peak_mem_per_rank", "dynamo_peak_mem_per_rank"]
+            for key in ("eager_peak_mem_per_rank", "dynamo_peak_mem_per_rank"):
+                row.append(";".join(f"{mem:.3f}" for mem in kwargs[key]))
 
     if "cache_lookup_latency" in kwargs:
         headers.append("cache_lookup_latency")
@@ -1210,6 +1315,14 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
         for k, v in kwargs["dynamo_stats"].items():
             headers.append(k)
             row.append(v)
+    if kwargs.get("report_eager_latency", False):
+        headers.append("eager_latency")
+        row.append(median[0] * 1000)
+    request_tokens = kwargs.get("request_tokens")
+    if request_tokens is not None:
+        for column, tokens in request_tokens.items():
+            headers.append(column)
+            row.append(times * tokens / median[1])
     write_outputs(
         output_filename,
         headers,
@@ -1226,11 +1339,7 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
         first_fields + c_data,
     )
 
-    output_signpost(
-        dict(zip(headers, row)),
-        args,
-        get_suite_from_model_iter_fn(model_iter_fn),
-    )
+    output_signpost(dict(zip(headers, row)), args, kwargs.get("suite"))
 
     return msg
 
@@ -1751,6 +1860,7 @@ def maybe_snapshot_memory(should_snapshot_memory, suffix):
     finally:
         if should_snapshot_memory:
             try:
+                suffix = artifact_safe_name(suffix)
                 torch.cuda.memory._dump_snapshot(
                     os.path.join(
                         torch._dynamo.config.base_dir,
@@ -1763,7 +1873,27 @@ def maybe_snapshot_memory(should_snapshot_memory, suffix):
             torch.cuda.memory._record_memory_history(enabled=None)
 
 
+@dataclasses.dataclass(frozen=True)
+class BenchmarkWorkload:
+    # iter_fn(model, inputs, collect_outputs=True) runs one request.
+    iter_fn: Callable
+    # setup_fn(model, inputs) prepares each request outside the compiled and
+    # timed iteration.
+    setup_fn: Callable | None = None
+    # Compile model.forward instead of iter_fn.
+    compile_forward: bool = False
+    report_eager_latency: bool = False
+    # CSV throughput columns mapped to tokens per request; the reported rate
+    # covers all --iterations-per-run requests.
+    request_tokens: dict[str, int] | None = None
+    # Performance warmup; measured iterations determine compilation latency.
+    measure_iters: int = 5
+    stabilization_iters: int = 0
+
+
 class BenchmarkRunner:
+    suite_name: str | None = None
+
     def __init__(self):
         self.model_iter_fn = None
         self.grad_scaler = DummyGradScaler()
@@ -1977,6 +2107,44 @@ class BenchmarkRunner:
     def get_accuracy_check_runs(self, name):
         return 1
 
+    def validate_args(self, args):
+        if args.hf_inference_mode != "generate":
+            raise ValueError(
+                f"--hf-inference-mode={args.hf_inference_mode} requires the huggingface suite"
+            )
+        if args.prompt_length is not None:
+            raise ValueError("--prompt-length requires the huggingface suite")
+        if args.decode_length is not None:
+            raise ValueError("--decode-length requires the huggingface suite")
+        if args.tp_size != 1:
+            raise ValueError("--tp-size requires the huggingface suite")
+
+    def get_workload(self, example_inputs, *, is_performance=False):
+        # Suites may retain a different accuracy workload, such as forward vs generate.
+        return BenchmarkWorkload(self.model_iter_fn)
+
+    @property
+    def tp_group(self):
+        return torch.distributed.group.WORLD if self.args.tp_size > 1 else None
+
+    def agree_on_status(self, status):
+        """
+        Returns the first status other than "pass" in rank order, so that every
+        rank of a TP group takes the same path, even if only one rank failed.
+        """
+        if self.tp_group is None:
+            return status
+        statuses = gather_across_ranks(status, self.tp_group)
+        return next((s for s in statuses if s != "pass"), "pass")
+
+    def get_model_metadata(self, example_inputs):
+        # Override raw CLI settings with effective per-model values in result metadata.
+        return {}
+
+    def get_requested_metadata(self, model_name):
+        # Like get_model_metadata, for rows written without a loaded model.
+        return {}
+
     def iter_models(self, args):
         for model_name in self.iter_model_names(args):
             for device in args.devices:
@@ -2033,9 +2201,12 @@ class BenchmarkRunner:
         model = self.deepcopy_model(model)
         example_inputs = clone_inputs(example_inputs)
         model, example_inputs = self.cast_based_on_args(model, example_inputs)
+        workload = self.get_workload(example_inputs)
         with self.pick_grad(name, self.args.training):
             try:
-                self.model_iter_fn(model, example_inputs)
+                if workload.setup_fn is not None:
+                    workload.setup_fn(model, example_inputs)
+                workload.iter_fn(model, example_inputs)
             except Exception as e:
                 raise RuntimeError("Eager run failed") from e
 
@@ -2070,11 +2241,13 @@ class BenchmarkRunner:
             batch_size = self.decay_batch_exp(batch_size)
         return 1
 
-    def run_n_iterations(self, mod, inputs, model_iter_fn):
-        n = self.args.iterations
-        for _ in range(n - 1):
-            model_iter_fn(mod, inputs, collect_outputs=False)
-        return model_iter_fn(mod, inputs, collect_outputs=True)
+    def run_n_iterations(self, mod, inputs, model_iter_fn, *, setup_fn=None):
+        n = max(self.args.iterations, 1)
+        for i in range(n):
+            if setup_fn is not None:
+                setup_fn(mod, inputs)
+            result = model_iter_fn(mod, inputs, collect_outputs=i == n - 1)
+        return result
 
     @torch._disable_dynamo(recursive=True)
     def optimizer_zero_grad(self, mod):
@@ -2176,8 +2349,9 @@ class BenchmarkRunner:
         """
         Shared CSV + signpost writer for accuracy checks.
         """
-        headers = ["dev", "name", "batch_size", "accuracy"]
-        fields = [current_device, current_name, current_batch_size, status]
+        tp_headers, tp_fields = tensor_parallel_identity(self.args)
+        headers = ["dev", "name", "batch_size", *tp_headers, "accuracy"]
+        fields = [current_device, current_name, current_batch_size, *tp_fields, status]
 
         if tag is not None:
             headers.insert(3, "tag")
@@ -2212,6 +2386,8 @@ class BenchmarkRunner:
         1) Collect the outputs with fp64 datatype. This is useful for error checking.
         2) Checks if eager itself has variations.
         """
+        workload = self.get_workload(example_inputs)
+        model_iter_fn = workload.iter_fn
         start_stats = get_dynamo_stats()
 
         def record_status(accuracy_status, dynamo_start_stats):
@@ -2248,7 +2424,7 @@ class BenchmarkRunner:
                 )
                 self.init_optimizer(name, current_device, model_fp64.parameters())
                 fp64_outputs = self.run_n_iterations(
-                    model_fp64, inputs_fp64, self.model_iter_fn
+                    model_fp64, inputs_fp64, model_iter_fn, setup_fn=workload.setup_fn
                 )
                 fp64_outputs = tree_map(
                     lambda x: x.to(torch.float64)
@@ -2257,6 +2433,7 @@ class BenchmarkRunner:
                     fp64_outputs,
                 )
             except Exception:
+                exit_on_tensor_parallel_error(self.args)
                 log.warning(
                     "fp64 golden ref were not generated for %s. Setting accuracy check to cosine",
                     name,
@@ -2274,7 +2451,6 @@ class BenchmarkRunner:
 
             # Cast the model to float16/float32 as necessary
             model, example_inputs = self.maybe_cast(model, example_inputs)
-            accuracy_status = "pass"
 
             # Get results of native pytorch
             reset_rng_state()
@@ -2284,9 +2460,13 @@ class BenchmarkRunner:
                     model_copy = self.deepcopy_and_maybe_parallelize(model)
                     self.init_optimizer(name, current_device, model_copy.parameters())
                     correct_result = self.run_n_iterations(
-                        model_copy, clone_inputs(example_inputs), self.model_iter_fn
+                        model_copy,
+                        clone_inputs(example_inputs),
+                        model_iter_fn,
+                        setup_fn=workload.setup_fn,
                     )
             except Exception as e:
+                exit_on_tensor_parallel_error(self.args)
                 accuracy_status = (
                     "eager_1st_run_OOM"
                     if isinstance(e, torch.cuda.OutOfMemoryError)
@@ -2306,9 +2486,13 @@ class BenchmarkRunner:
                     model_copy = self.deepcopy_and_maybe_parallelize(model)
                     self.init_optimizer(name, current_device, model_copy.parameters())
                     correct_rerun_result = self.run_n_iterations(
-                        model_copy, clone_inputs(example_inputs), self.model_iter_fn
+                        model_copy,
+                        clone_inputs(example_inputs),
+                        model_iter_fn,
+                        setup_fn=workload.setup_fn,
                     )
             except Exception as e:
+                exit_on_tensor_parallel_error(self.args)
                 accuracy_status = (
                     "eager_2nd_run_OOM"
                     if isinstance(e, torch.cuda.OutOfMemoryError)
@@ -2344,8 +2528,10 @@ class BenchmarkRunner:
                 # Sometimes torch.allclose may throw RuntimeError
                 is_same = False
 
-            if not is_same:
-                accuracy_status = "eager_two_runs_differ"
+            accuracy_status = self.agree_on_status(
+                "pass" if is_same else "eager_two_runs_differ"
+            )
+            if accuracy_status != "pass":
                 return record_status(accuracy_status, dynamo_start_stats=start_stats)
 
             correct_rerun_result = None
@@ -2382,11 +2568,19 @@ class BenchmarkRunner:
                                 model_copy, example_inputs
                             )
                     else:
-                        optimized_model_iter_fn = optimize_ctx(self.model_iter_fn)
+                        if workload.compile_forward:
+                            model_copy.forward = optimize_ctx(model_copy.forward)
+                            optimized_model_iter_fn = model_iter_fn
+                        else:
+                            optimized_model_iter_fn = optimize_ctx(model_iter_fn)
                         new_result = self.run_n_iterations(
-                            model_copy, example_inputs, optimized_model_iter_fn
+                            model_copy,
+                            example_inputs,
+                            optimized_model_iter_fn,
+                            setup_fn=workload.setup_fn,
                         )
                 except Exception as e:
+                    exit_on_tensor_parallel_error(self.args)
                     log.exception("")
                     print(
                         "TorchDynamo optimized model failed to run because of following error"
@@ -2483,6 +2677,10 @@ class BenchmarkRunner:
                     # Sometimes torch.allclose may throw RuntimeError
                     run_passed = False
 
+                run_passed = (
+                    self.agree_on_status("pass" if run_passed else "fail_accuracy")
+                    == "pass"
+                )
                 if run_passed:
                     pass_count += 1
 
@@ -2759,6 +2957,7 @@ class BenchmarkRunner:
                     percentage = psutil.Process(os.getpid()).memory_percent()
                     peak_mem = percentage * total / 10**9
             except Exception:
+                exit_on_tensor_parallel_error(self.args)
                 log.exception("Backend %s failed in warmup()", mode)
                 write_csv_when_exception(
                     self.args, current_name, "warmup_failed", current_device
@@ -2904,18 +3103,19 @@ class BenchmarkRunner:
         tag=None,
         batch_size=None,
     ):
-        measure_iters = 5
-        stabilization_iters = 0
-        if getattr(self, "hf_llm", False):
-            # If we're benchmarking an llm, we want to use the generate function
-            self.model_iter_fn = self.generate
-            measure_iters = 1
-            stabilization_iters = 4
+        workload = self.get_workload(example_inputs, is_performance=True)
+        model_iter_fn, setup_fn = workload.iter_fn, workload.setup_fn
+        measure_iters = workload.measure_iters
+        stabilization_iters = workload.stabilization_iters
+        tp_group = self.tp_group
+        snapshot_name = str(self.args.only)
+        if tp_group is not None:
+            snapshot_name += f"_rank_{self.args.rank}"
 
         if self.args.xla:
             with self.pick_grad(name, self.args.training):
                 return experiment(
-                    self.model_iter_fn, *self.maybe_cast(model, example_inputs)
+                    model_iter_fn, *self.maybe_cast(model, example_inputs)
                 )
 
         uses_export_warmup = (
@@ -2942,13 +3142,27 @@ class BenchmarkRunner:
                     empty_gpu_cache(current_device)
                 elif current_device == "hpu":
                     torch.hpu.reset_peak_memory_stats()
-                t0 = time.perf_counter()
-                for _ in range(measure_iters):
-                    fn(model, example_inputs, **warmup_kwargs)
-                t1 = time.perf_counter()
-                latency = t1 - t0
+                if setup_fn is None:
+                    t0 = time.perf_counter()
+                    for _ in range(measure_iters):
+                        fn(model, example_inputs, **warmup_kwargs)
+                    latency = time.perf_counter() - t0
+                else:
+                    latency = timed(
+                        model,
+                        fn,
+                        example_inputs,
+                        times=measure_iters,
+                        setup_fn=setup_fn,
+                        **warmup_kwargs,
+                        group=tp_group,
+                    )
                 for _ in range(stabilization_iters):
+                    if setup_fn is not None:
+                        setup_fn(model, example_inputs)
                     fn(model, example_inputs, **warmup_kwargs)
+                if setup_fn is not None:
+                    synchronize()
                 if current_device == "cuda":
                     peak_mem = get_peak_memory()
                 elif current_device == "hpu":
@@ -2958,6 +3172,7 @@ class BenchmarkRunner:
                     percentage = psutil.Process(os.getpid()).memory_percent()
                     peak_mem = percentage * total / 10**9
             except Exception:
+                exit_on_tensor_parallel_error(self.args)
                 log.exception("Backend %s failed in warmup()", mode)
                 write_csv_when_exception(
                     self.args, current_name, "warmup_failed", current_device
@@ -2983,11 +3198,12 @@ class BenchmarkRunner:
             ok, total = Stats.reset_counters()
             experiment_kwargs = {}
             experiment_kwargs["batch_size"] = batch_size
+            experiment_kwargs["suite"] = self.suite_name
             if tag is not None:
                 experiment_kwargs["tag"] = tag
             results = []
             with maybe_snapshot_memory(
-                self.args.snapshot_memory, f"eager_{self.args.only}"
+                self.args.snapshot_memory, f"eager_{snapshot_name}"
             ):
                 with torch.compiler.set_stance("force_eager"):
                     eager_model = self.deepcopy_and_maybe_parallelize(model)
@@ -2996,7 +3212,7 @@ class BenchmarkRunner:
                     self.init_optimizer(name, current_device, eager_model.parameters())
                     try:
                         eager_latency, eager_peak_mem, _ = warmup(
-                            self.model_iter_fn,
+                            model_iter_fn,
                             eager_model,
                             example_inputs,
                             "eager",
@@ -3004,7 +3220,7 @@ class BenchmarkRunner:
                         )
                         if self.args.use_warm_peak_memory:
                             _, eager_peak_mem, _ = warmup(
-                                self.model_iter_fn,
+                                model_iter_fn,
                                 eager_model,
                                 example_inputs,
                                 "eager",
@@ -3026,16 +3242,15 @@ class BenchmarkRunner:
             if uses_export_warmup:
                 optimized_model_iter_fn = optimize_ctx
             else:
-                if getattr(self, "hf_llm", False):
-                    # If it's an llm, we want to optimize model.forward, and use
-                    # the generate function
+                if workload.compile_forward:
+                    # Keep generation and cache setup outside the compiled forward.
                     model.forward = optimize_ctx(model.forward)
-                    optimized_model_iter_fn = self.model_iter_fn
+                    optimized_model_iter_fn = model_iter_fn
                 else:
-                    optimized_model_iter_fn = optimize_ctx(self.model_iter_fn)
+                    optimized_model_iter_fn = optimize_ctx(model_iter_fn)
 
             with maybe_snapshot_memory(
-                self.args.snapshot_memory, f"compiled_{self.args.only}"
+                self.args.snapshot_memory, f"compiled_{snapshot_name}"
             ):
                 dynamo_latency, dynamo_peak_mem, dynamo_stats = warmup(
                     optimized_model_iter_fn,
@@ -3073,6 +3288,12 @@ class BenchmarkRunner:
                 )
                 dynamo_cache_lookup_latency = events[0].self_cpu_time_total
 
+            if tp_group is not None:
+                eager_peak_mems = gather_across_ranks(eager_peak_mem, tp_group)
+                dynamo_peak_mems = gather_across_ranks(dynamo_peak_mem, tp_group)
+                eager_peak_mem = max(eager_peak_mems)
+                dynamo_peak_mem = max(dynamo_peak_mems)
+
             compilation_time = dynamo_latency - eager_latency
             compression_ratio = (
                 eager_peak_mem / dynamo_peak_mem if dynamo_peak_mem else 0.0
@@ -3093,6 +3314,9 @@ class BenchmarkRunner:
                 experiment_kwargs["eager_peak_mem"] = eager_peak_mem
                 experiment_kwargs["dynamo_peak_mem"] = dynamo_peak_mem
                 experiment_kwargs["dynamo_stats"] = dynamo_stats
+                if tp_group is not None:
+                    experiment_kwargs["eager_peak_mem_per_rank"] = eager_peak_mems
+                    experiment_kwargs["dynamo_peak_mem_per_rank"] = dynamo_peak_mems
                 if self.args.profile_dynamo_cache_lookup:
                     experiment_kwargs["cache_lookup_latency"] = (
                         dynamo_cache_lookup_latency
@@ -3115,12 +3339,18 @@ class BenchmarkRunner:
                     f"{ok:3}/{total:3} +{frames_third_pass} frames {compilation_time:3.0f}s"
                 )
 
-            experiment_kwargs["hf_llm"] = getattr(self, "hf_llm", False)
+            experiment_kwargs["compile_forward"] = workload.compile_forward
+            experiment_kwargs["report_eager_latency"] = workload.report_eager_latency
+            if setup_fn is not None:
+                experiment_kwargs["setup_fn"] = setup_fn
+            request_tokens = workload.request_tokens
+            if request_tokens is not None:
+                experiment_kwargs["request_tokens"] = request_tokens
+            if tp_group is not None:
+                experiment_kwargs["tp_group"] = tp_group
 
             results.append(
-                experiment(
-                    self.model_iter_fn, model, example_inputs, **experiment_kwargs
-                )
+                experiment(model_iter_fn, model, example_inputs, **experiment_kwargs)
             )
             return " ".join(map(str, results))
 
@@ -3146,7 +3376,7 @@ class BenchmarkRunner:
             repro_dir = torch._dynamo.config.base_dir
 
         try:
-            shutil.move("repro.py", f"{repro_dir}/{name}_repro.py")
+            shutil.move("repro.py", f"{repro_dir}/{artifact_safe_name(name)}_repro.py")
         except OSError:
             log.error("Could not find repro script for model %s", name)
         else:
@@ -3371,6 +3601,30 @@ def parse_args(args=None):
     )
     parser.add_argument(
         "--batch-size", "--batch_size", type=int, help="batch size for benchmarking"
+    )
+    parser.add_argument(
+        "--hf-inference-mode",
+        choices=HF_INFERENCE_MODES,
+        default="generate",
+        help="Inference workload for registered Hugging Face generation models.",
+    )
+    parser.add_argument(
+        "--prompt-length",
+        type=int,
+        help="Uniform prompt length for Hugging Face prefill and decode benchmarks (default: 1000).",
+    )
+    parser.add_argument(
+        "--decode-length",
+        type=int,
+        help="Timed decode steps per request for Hugging Face decode benchmarks (default: 128).",
+    )
+    parser.add_argument(
+        "--tp-size",
+        type=int,
+        default=1,
+        help="Hugging Face prefill and decode tensor-parallel degree. Automatically "
+        "launches one worker per GPU on one node, or CPU/Gloo workers with -dcpu "
+        "on a CPU-only build. Direct torchrun launches require --only.",
     )
     parser.add_argument(
         "--iterations", type=int, default=2, help="how many iterations to run"
@@ -3895,6 +4149,12 @@ def parse_args(args=None):
         "--inference", action="store_true", help="Performs inference"
     )
     parsed = parser.parse_args(args)
+    if parsed.inductor:
+        parsed.backend = "inductor"
+    elif parsed.optimus:
+        parsed.backend = "optimus"
+    elif parsed.quantization:
+        parsed.backend = "torchao"
     if parsed.batch_invariant and not parsed.accuracy:
         parser.error("--batch-invariant requires --accuracy")
     if parsed.dashboard and parsed.performance:
@@ -3934,6 +4194,185 @@ def process_entry(rank, runner, original_dir, args):
         return result
 
 
+def tensor_parallel_backend(args):
+    """Returns the process-group backend for a TP run, rejecting unusable devices."""
+    devices = args.devices or (["cuda"] if torch.cuda.is_available() else ["cpu"])
+    if devices == ["cuda"]:
+        if torch.cuda.device_count() < args.tp_size:
+            raise ValueError(
+                f"--tp-size={args.tp_size} needs {args.tp_size} CUDA devices, "
+                f"found {torch.cuda.device_count()}"
+            )
+        return "nccl"
+    if devices == ["cpu"]:
+        if torch.accelerator.current_accelerator() is not None:
+            raise ValueError(
+                "CPU tensor parallelism requires a PyTorch build without accelerator "
+                "support, since Hugging Face places TP shards on the accelerator"
+            )
+        return "gloo"
+    raise ValueError(f"--tp-size supports only -dcuda or -dcpu, got {devices}")
+
+
+def is_torchrun_worker():
+    return all(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+
+
+def tensor_parallel_entry(runner, original_dir, args):
+    """Runs one torchrun worker of a single-node tensor-parallel group."""
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    if world_size != args.tp_size:
+        raise ValueError(
+            f"--tp-size={args.tp_size} must equal WORLD_SIZE={world_size}; "
+            "only one tensor-parallel group is supported"
+        )
+    if int(os.environ.get("LOCAL_WORLD_SIZE", world_size)) != world_size:
+        raise ValueError("--tp-size supports a single node only")
+    if not args.only:
+        raise ValueError(
+            "torchrun workers require --only; omit torchrun to launch one worker "
+            "group per selected model"
+        )
+    backend = tensor_parallel_backend(args)
+    device_id = None
+    if backend == "nccl":
+        torch.cuda.set_device(local_rank)
+        device_id = torch.device("cuda", local_rank)
+
+    args.rank = rank
+    args.world_size = world_size
+    # Rendezvous comes from torchrun's MASTER_ADDR and MASTER_PORT.
+    try:
+        torch.distributed.init_process_group(backend, device_id=device_id)
+        result = run(runner, args, original_dir)
+    except BaseException:
+        exit_on_tensor_parallel_error(args)
+        raise
+    torch.distributed.destroy_process_group()
+    return result
+
+
+def parse_inductor_config(options):
+    """Parses --inductor-config KEY=VALUE options into typed config values."""
+    values = {}
+    for option in options or ():
+        key, value = option.split("=")
+        typ = type(inductor_config.__getattr__(key))
+        if issubclass(typ, bool):
+            if value not in ("0", "1", "True", "False"):
+                raise AssertionError(f"expected bool value for {key}, got {value}")
+            value = value in ("1", "True")
+        elif issubclass(typ, (str, int, float)):
+            value = typ(value)
+        else:
+            raise NotImplementedError(typ)
+        values[key] = value
+    return values
+
+
+def run_tp_worker_group(script_args, tp_size, timeout, env):
+    """Launch a Python script and its arguments under torchrun, one worker per rank."""
+
+    def on_sigterm(signum, frame):
+        # A normal SIGTERM would exit without forwarding it to torchrun.
+        raise SystemExit(128 + signum)
+
+    previous_handler = None
+    shutdown_timeout = 30
+    cmd = [
+        sys.executable,
+        "-P",
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--shutdown-timeout={shutdown_timeout}",
+        f"--nproc-per-node={tp_size}",
+        *script_args,
+    ]
+    proc = subprocess.Popen(cmd, env=env)
+    try:
+        if threading.current_thread() is threading.main_thread():
+            previous_handler = signal.signal(signal.SIGTERM, on_sigterm)
+        returncode = proc.wait(timeout=timeout)
+    except BaseException:
+        # torchrun forwards SIGTERM to its workers, which run in their own
+        # sessions, and SIGKILLs them after a grace period. Killing torchrun
+        # outright would orphan workers blocked in collectives.
+        proc.terminate()
+        try:
+            proc.wait(timeout=2 * shutdown_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, cmd)
+
+
+def run_model_subprocess(name, script_args, args, env, suite):
+    """Run one benchmark subprocess or worker group and report its failures."""
+    is_tp = args.tp_size > 1
+    check_output = is_tp and output_filename is not None and not disable_output
+
+    def read_rows():
+        if not check_output or not os.path.exists(output_filename):
+            return []
+        with open(output_filename) as f:
+            return list(csv.DictReader(f))
+
+    previous_rows = len(read_rows())
+    status = None
+    timeout = args.timeout * (2 if should_diff_branch(args) else 1)
+    try:
+        if is_tp:
+            run_tp_worker_group(script_args, args.tp_size, timeout, env)
+        else:
+            subprocess.check_call(
+                [sys.executable, *script_args], timeout=timeout, env=env
+            )
+    except subprocess.TimeoutExpired:
+        status = "timeout"
+    except subprocess.CalledProcessError as exc:
+        log.error("Benchmark for %s exited with code %s", name, exc.returncode)
+        status = "worker_failed"
+
+    # A non-TP worker reports its own execution failures. A TP worker may
+    # have exited immediately to avoid hanging peers in a collective.
+    needs_failure_row = not is_tp and status == "timeout"
+    if check_output:
+        rows = read_rows()[previous_rows:]
+        if not rows:
+            status = status or "missing_result"
+        elif len(rows) != 1 or rows[0].get("name") != name:
+            status = status or "invalid_results"
+        elif args.accuracy:
+            # Reported statuses, including fail_accuracy, are results for
+            # check_accuracy.py to judge against a baseline.
+            if not rows[0].get("accuracy"):
+                status = status or "invalid_results"
+        elif args.performance:
+            try:
+                values = [float(rows[0][key]) for key in ("speedup", "abs_latency")]
+                valid = all(np.isfinite(value) and value > 0 for value in values)
+            except (KeyError, ValueError, TypeError):
+                valid = False
+            if not valid:
+                status = status or "performance_failed"
+        needs_failure_row = not any(row.get("name") == name for row in rows)
+
+    if needs_failure_row:
+        write_csv_when_exception(args, name, status)
+    if status is not None and (is_tp or needs_failure_row):
+        output_signpost({"name": name}, args, suite, error=status)
+        log.error("Benchmark failed for %s: %s", name, status)
+    return status is None
+
+
 def maybe_fresh_cache(args):
     cache_dir_assigned = "TORCHINDUCTOR_CACHE_DIR" in os.environ
     if not cache_dir_assigned and (
@@ -3948,6 +4387,7 @@ def main(runner, original_dir=None, args=None):
     if original_dir:
         os.chdir(original_dir)
     args = parse_args() if not args else parse_args(args)
+    runner.validate_args(args)
     if args.baseline:
         args.baseline = os.path.abspath(args.baseline)
 
@@ -3972,7 +4412,14 @@ def main(runner, original_dir=None, args=None):
             torch._dynamo.config.caching_precompile = True
 
         args.init_distributed = args.only and args.multiprocess
-        if args.init_distributed:
+        if args.tp_size > 1:
+            if is_torchrun_worker():
+                tensor_parallel_entry(runner, original_dir, args)
+            else:
+                args.init_distributed = False
+                args.world_size = 1
+                process_entry(0, runner, original_dir, args)
+        elif args.init_distributed:
             # NB: Do NOT query device count before CUDA initialization; we're
             # going to overwrite CUDA_VISIBLE_DEVICES and this will result in
             # https://github.com/pytorch/pytorch/issues/107300
@@ -4162,12 +4609,22 @@ def write_csv_when_exception(args, name: str, status: str, device=None):
     print(status)
     placeholder_batch_size = 0
     devices = [device] if device is not None else args.devices
+    tp_headers, tp_fields = tensor_parallel_identity(args)
+    if args.tag is not None and (args.accuracy or args.performance):
+        tp_headers.insert(0, "tag")
+        tp_fields.insert(0, args.tag)
     if args.accuracy:
-        headers = ["dev", "name", "batch_size", "accuracy"]
-        rows = [[device, name, placeholder_batch_size, status] for device in devices]
+        headers = ["dev", "name", "batch_size", *tp_headers, "accuracy"]
+        rows = [
+            [device, name, placeholder_batch_size, *tp_fields, status]
+            for device in devices
+        ]
     elif args.performance:
-        headers = ["dev", "name", "batch_size", "speedup", "abs_latency"]
-        rows = [[device, name, placeholder_batch_size, 0.0, 0.0] for device in devices]
+        headers = ["dev", "name", "batch_size", *tp_headers, "speedup", "abs_latency"]
+        rows = [
+            [device, name, placeholder_batch_size, *tp_fields, 0.0, 0.0]
+            for device in devices
+        ]
     else:
         headers = []
         rows = [[device, name, placeholder_batch_size, 0.0] for device in devices]
@@ -4240,20 +4697,6 @@ def run(runner, args, original_dir=None):
     args.exclude = args.exclude or [r"^$"]
     args.exclude_exact = args.exclude_exact or []
 
-    if args.inductor:
-        if args.backend is not None:
-            raise AssertionError(f"--inductor conflicts with --backend={args.backend}")
-        args.backend = "inductor"
-    if args.optimus:
-        if args.backend is not None:
-            raise AssertionError(f"--optimus conflicts with --backend={args.backend}")
-        args.backend = "optimus"
-    if args.quantization:
-        if args.backend is not None:
-            raise AssertionError(
-                f"--quantization conflicts with --backend={args.backend}"
-            )
-        args.backend = "torchao"
     if args.dynamic_batch_only:
         args.dynamic_shapes = True
         torch._dynamo.config.assume_static_by_default = True
@@ -4355,7 +4798,11 @@ def run(runner, args, original_dir=None):
             inductor_config.fallback_random = False
 
         # Some models e.g. yolov3 assert batch size on n_gpus
-        if "CUDA_VISIBLE_DEVICES" not in os.environ and not args.multiprocess:
+        if (
+            "CUDA_VISIBLE_DEVICES" not in os.environ
+            and not args.multiprocess
+            and args.tp_size == 1
+        ):
             args.device_index = "0"
 
         # Stricter check to disable fallbacks
@@ -4465,17 +4912,15 @@ def run(runner, args, original_dir=None):
         current_name, \
         current_device, \
         current_batch_size, \
-        current_backend, \
-        current_mode, \
-        current_dtype, \
-        current_quantization, \
-        current_settings, \
         output_filename, \
         disable_output, \
         optimize_ctx
     optimize_ctx = contextlib.nullcontext()
 
     if args.disable_output:
+        disable_output = True
+    if args.tp_size > 1 and getattr(args, "rank", 0) != 0:
+        # Rank 0 writes for the TP group; its rows already reduce over all ranks.
         disable_output = True
 
     if args.overhead:
@@ -4628,26 +5073,16 @@ def run(runner, args, original_dir=None):
         inductor_config.triton.divisible_by_16 = not args.disable_divisible_by_16
         if args.inference:
             inductor_config.freezing = args.freezing
-        if args.inductor_config:
-            for config in args.inductor_config:
-                key, value = config.split("=")
-                typ = type(inductor_config.__getattr__(key))
-                if issubclass(typ, bool):
-                    if value not in ("0", "1", "True", "False"):
-                        raise AssertionError(
-                            f"expected bool value for {key}, got {value}"
-                        )
-                    value = value in ("1", "True")
-                elif issubclass(typ, (str, int, float)):
-                    value = typ(value)
-                else:
-                    raise NotImplementedError(typ)
-                inductor_config.__setattr__(key, value)
+        for key, value in parse_inductor_config(args.inductor_config).items():
+            inductor_config.__setattr__(key, value)
 
     runner.setup_amp()
 
     if args.output:
         output_filename = args.output
+    elif args.hf_inference_mode != "generate" and output_filename:
+        stem, ext = os.path.splitext(output_filename)
+        output_filename = f"{stem}{hf_inference_suffix(args)}{ext}"
 
     if output_filename:
         if args.output_directory:
@@ -4690,6 +5125,8 @@ def run(runner, args, original_dir=None):
                 args.profiler_trace_name = "inductor"
             else:
                 args.profiler_trace_name = "profile"
+            if args.hf_inference_mode != "generate":
+                args.profiler_trace_name += hf_inference_suffix(args)
         else:
             args.profiler_trace_name = args.profiler_trace_name
 
@@ -4717,7 +5154,7 @@ def run(runner, args, original_dir=None):
         finally:
             # Go back to main branch
             repo.git.checkout(main_branch)
-    elif args.only:
+    elif args.only and (args.tp_size == 1 or is_torchrun_worker()):
         model_name = args.only
         for device in args.devices:
             batch_size = args.batch_size
@@ -4789,6 +5226,7 @@ def run(runner, args, original_dir=None):
                                     extra_args=extra_args,
                                 )
                 except Exception as e:
+                    exit_on_tensor_parallel_error(args)
                     import traceback
 
                     mode = "train" if args.training else "eval"
@@ -4820,23 +5258,9 @@ def run(runner, args, original_dir=None):
             current_name = name
             current_device = device
             current_batch_size = batch_size
-            current_backend = args.backend
-            current_mode = (
-                "training" if args.training else "inference" if args.inference else ""
+            set_current_metadata(
+                args, model_metadata=runner.get_model_metadata(example_inputs)
             )
-            if args.float16:
-                current_dtype = "float16"
-            elif args.bfloat16:
-                current_dtype = "bfloat16"
-            elif args.float32:
-                current_dtype = "float32"
-            elif args.amp:
-                current_dtype = "amp"
-            else:
-                current_dtype = ""
-            current_quantization = args.quantization
-            # Keep the remaining of the settings
-            current_settings = vars(args)
             set_model_name(name)
 
             # Look for stuff that looks like batch size, and mark it dynamic.
@@ -4877,8 +5301,14 @@ def run(runner, args, original_dir=None):
                     )
 
             if args.log_operator_inputs:
+                workload = runner.get_workload(example_inputs)
                 log_operator_inputs(
-                    model, example_inputs, runner.model_iter_fn, name, args
+                    model,
+                    example_inputs,
+                    workload.iter_fn,
+                    name,
+                    args,
+                    setup_fn=workload.setup_fn,
                 )
                 continue
 
@@ -4917,50 +5347,50 @@ def run(runner, args, original_dir=None):
             )
     else:
         metrics.purge_old_log_files()
-        if (
-            output_filename
-            and os.path.exists(output_filename)
-            and not args.retain_output
-        ):
-            os.unlink(output_filename)
+        is_tp = args.tp_size > 1
+        if output_filename and not args.retain_output and not args.only:
+            output_files = [output_filename]
+            if is_tp:
+                output_files.append(os.path.splitext(output_filename)[0] + ".json")
+            for filename in output_files:
+                if os.path.exists(filename):
+                    os.unlink(filename)
         if original_dir:
             os.chdir(original_dir)
-        model_names = list(runner.iter_model_names(args))
+        if args.only:
+            model_names = [args.only]
+        else:
+            model_names = list(runner.iter_model_names(args))
         nmodels = len(model_names)
+        failed = False
         for i, name in enumerate(model_names):
             current_name = name
             if args.progress:
                 print(f"Running model {i + 1}/{nmodels}", flush=True)
-
-            try:
-                timeout = args.timeout
-                if should_diff_branch(args):
-                    timeout *= 2
-                env = os.environ.copy()
-                if args.ci and name in CI_PRESERVE_COMPILE_DEBUG:
-                    env["TORCH_COMPILE_DEBUG"] = "1"
-                subprocess.check_call(
-                    [sys.executable] + sys.argv + [f"--only={name}"],
-                    timeout=timeout,
-                    env=env,
+            if is_tp:
+                set_current_metadata(
+                    args, model_metadata=runner.get_requested_metadata(name)
                 )
-            except subprocess.TimeoutExpired:
-                write_csv_when_exception(args, name, "timeout")
-                # NB: device is potentially multiple here, though we should
-                # try our best to report in anyway TODO
-                output_signpost(
-                    {"name": name}, args, runner.suite_name, error="timeout"
-                )
-            except subprocess.CalledProcessError as e:
-                print("Run failed with return code: ", e.returncode, file=sys.stderr)
-                print("Output: ", e.output, file=sys.stderr)
-                print("Error: ", e.stderr, file=sys.stderr)
+            env = os.environ.copy()
+            if args.ci and name in CI_PRESERVE_COMPILE_DEBUG:
+                env["TORCH_COMPILE_DEBUG"] = "1"
+            script_args = sys.argv if args.only else [*sys.argv, f"--only={name}"]
+            if not run_model_subprocess(
+                name, script_args, args, env, runner.suite_name
+            ):
+                failed = True
         print_summary(output_filename, print_dataframe=args.print_dataframe_summary)
+        if is_tp and failed:
+            raise SystemExit(1)
 
 
-def log_operator_inputs(model, example_inputs, model_iter_fn, name, args):
+def log_operator_inputs(
+    model, example_inputs, model_iter_fn, name, args, *, setup_fn=None
+):
     mode = "training" if args.training else "eval"
-    output = os.path.join(os.path.dirname(args.output), f"{name}_{mode}.txt")
+    output = os.path.join(
+        os.path.dirname(output_filename), f"{artifact_safe_name(name)}_{mode}.txt"
+    )
 
     # TODO - add option for coalescing inputs over multiple runs
     if os.path.exists(output):
@@ -4980,12 +5410,17 @@ def log_operator_inputs(model, example_inputs, model_iter_fn, name, args):
         model_fake = copy.deepcopy(model)
         example_inputs_fake = copy.deepcopy(example_inputs)
     try:
-        with fake_tensor_mode, operator_mode:
-            model_iter_fn(model_fake, example_inputs_fake, collect_outputs=False)
+        with fake_tensor_mode:
+            if setup_fn is not None:
+                setup_fn(model_fake, example_inputs_fake)
+            with operator_mode:
+                model_iter_fn(model_fake, example_inputs_fake, collect_outputs=False)
     except Exception as e:
         print(f"{name} failed to run with fake tensors, trying real. Exception: {e}")
         operator_mode = OperatorInputsMode()
         try:
+            if setup_fn is not None:
+                setup_fn(model, example_inputs)
             with operator_mode:
                 model_iter_fn(model, example_inputs, collect_outputs=False)
         except Exception as e2:
