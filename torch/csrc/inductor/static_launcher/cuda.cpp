@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <c10/util/irange.h>
+#include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <cstring>
 #include <filesystem>
@@ -690,6 +691,8 @@ PyObject* unload_kernel(PyObject* self, PyObject* args) {
   CUmodule mod =
       reinterpret_cast<CUmodule>(mod_ptr); // NOLINT(performance-no-int-to-ptr)
   if (mod) {
+    // The unload waits for queued work that may need other threads to run.
+    pybind11::gil_scoped_release no_gil;
 #if defined(USE_ROCM)
     AT_CUDA_DRIVER_CHECK(hipModuleUnload(mod));
 #else

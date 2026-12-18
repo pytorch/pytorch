@@ -1,7 +1,10 @@
 import functools
 import inspect
 import os
+import queue
+import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from functools import cached_property
 from typing import Any
 
@@ -97,6 +100,43 @@ def make_host_tma_expander():
         return expanded
 
     return expand_host_tma_descriptor
+
+
+class _ModuleUnloader:
+    """Unloads modules on a background thread: cuModuleUnload waits for all queued
+    device work, which can need later launches from this process (for example a
+    collective waiting on peers), so it must not block a launching thread."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[Callable[[int], Any], int]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, unload: Callable[[int], Any], module: int) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="inductor_module_unloader", daemon=True
+                )
+                self._thread.start()
+        self._queue.put((unload, module))
+
+    def flush(self) -> None:
+        """Wait until every submitted module has been unloaded."""
+        self._queue.join()
+
+    def _run(self) -> None:
+        while True:
+            unload, module = self._queue.get()
+            try:
+                unload(module)
+            except Exception:
+                pass
+            finally:
+                self._queue.task_done()
+
+
+_MODULE_UNLOADER = _ModuleUnloader()
 
 
 class StaticallyLaunchedTritonKernel:
@@ -314,7 +354,7 @@ class StaticallyLaunchedTritonKernel:
         self.modules = {}
         self.functions = {}
         for mod in modules:
-            self.C_impl._unload_kernel(mod)
+            _MODULE_UNLOADER.submit(self.C_impl._unload_kernel, mod)
 
     def __del__(self) -> None:
         try:

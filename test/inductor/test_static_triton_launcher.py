@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import weakref
 from contextlib import nullcontext
@@ -22,6 +23,7 @@ from torch._inductor.runtime import triton_helpers
 from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
     _max_tmem_columns,
+    _MODULE_UNLOADER,
     _STATIC_LAUNCHER_REGISTRY,
     is_registered_static_launch_device,
     register_statically_launched_kernel,
@@ -537,7 +539,39 @@ class TestStaticTritonLauncherUnit(TestCase):
         del launcher
         gc.collect()
         self.assertIsNone(owner_ref())
+        _MODULE_UNLOADER.flush()
         self.assertEqual(unloaded_modules, [0xC0FFEE])
+
+    def test_close_unloads_on_background_thread(self):
+        """close() hands modules to the unloader thread instead of unloading inline."""
+        started, release = threading.Event(), threading.Event()
+        unloaded = []
+
+        def unload(mod):
+            started.set()
+            release.wait(10)
+            unloaded.append((mod, threading.current_thread().name))
+
+        kernel = SimpleNamespace(
+            module=0xC0FFEE,
+            function=0xF00D,
+            modules={1: 0xBEEF},
+            functions={},
+            C_impl=SimpleNamespace(_unload_kernel=unload),
+        )
+        StaticallyLaunchedCudaKernel.close(kernel)
+        self.assertTrue(started.wait(10))
+        self.assertEqual(unloaded, [])
+        release.set()
+        _MODULE_UNLOADER.flush()
+        self.assertEqual(
+            unloaded,
+            [
+                (0xBEEF, "inductor_module_unloader"),
+                (0xC0FFEE, "inductor_module_unloader"),
+            ],
+        )
+        self.assertIsNone(kernel.module)
 
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
@@ -1367,6 +1401,55 @@ class TestStaticTritonLauncherCudaOversized(StaticLauncherTestMixin, TestCase):
             rf"Hardware limit:\s*{oversized}",
             lambda: self._make_launcher(compiled_kernel, device),
         )
+
+
+class TestStaticTritonLauncherModuleUnload(StaticLauncherTestMixin, TestCase):
+    def test_unload_does_not_block_while_device_waits_on_host(self, device):
+        """Dropping a launcher while queued device work waits on this thread
+        (like a collective waiting on peers) must not block the thread."""
+
+        @triton.jit
+        def spin(flag_ptr, out_ptr, max_iter):
+            i = 0
+            v = tl.atomic_add(flag_ptr, 0)
+            while (v == 0) & (i < max_iter):
+                v = tl.atomic_add(flag_ptr, 0)
+                i += 1
+            tl.store(out_ptr, i)
+
+        @triton.jit
+        def simple_kernel(arg0, arg1):
+            tl.store(arg0, tl.load(arg0) + arg1)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        launcher = self._make_launcher(simple_kernel[(1,)](arg0, 5), device)
+        flag = torch.zeros(1, dtype=torch.int32, device=device)
+        out = torch.zeros(1, dtype=torch.int32, device=device)
+        spin[(1,)](flag, out, 1000)
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        spin[(1,)](flag, out, 10**6)
+        torch.cuda.synchronize()
+        cap = int(10 * 10**6 / (time.perf_counter() - start))
+
+        side, setter = torch.cuda.Stream(), torch.cuda.Stream()
+        # Load fill_'s kernel now: a lazy module load would also wait on the spin.
+        with torch.cuda.stream(setter):
+            flag.fill_(0)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(side):
+            spin[(1,)](flag, out, cap)
+        start = time.perf_counter()
+        del launcher
+        gc.collect()
+        with torch.cuda.stream(setter):
+            flag.fill_(1)
+        elapsed = time.perf_counter() - start
+        _MODULE_UNLOADER.flush()
+        torch.cuda.synchronize()
+        self.assertLess(elapsed, 5)
+        # The spin ended on the flag, not its iteration cap.
+        self.assertLess(out.item(), cap)
 
 
 @requires_gpu_and_triton
@@ -2461,6 +2544,9 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestStaticTritonLauncherCudaOversized, globals(), only_for=("cuda",)
+)
+instantiate_device_type_tests(
+    TestStaticTritonLauncherModuleUnload, globals(), only_for=("cuda",)
 )
 instantiate_device_type_tests(
     TestStaticTritonLauncherXpuOnly, globals(), only_for="xpu", allow_xpu=True
