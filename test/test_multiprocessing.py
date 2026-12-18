@@ -1,6 +1,7 @@
 # Owner(s): ["module: multiprocessing"]
 import contextlib
 import copy
+import errno
 import gc
 import os
 import struct
@@ -30,7 +31,9 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     load_tests,
     parametrize,
+    pidfd_getfd_errno,
     run_tests,
+    set_warn_always_context,
     skipIfRocmVersionLessThan,
     slowTest,
     subtest,
@@ -89,8 +92,8 @@ def _test_cuda_ipc_collect_during_export():
     import torch.cuda._gpu_trace as gpu_trace
 
     test_case = TestCase()
-    # Match CUDA_IPC_REF_COUNTER_FILE_SIZE in torch/csrc/CudaIPCTypes.h.
-    # This must exceed CUDA_IPC_MAXIMUM_EVENTS_TO_USE to force stream synchronization.
+    # Match IPC_REF_COUNTER_FILE_SIZE in aten/src/ATen/DeviceIPC.h.
+    # This must exceed IPC_MAXIMUM_EVENTS_TO_USE to force stream synchronization.
     counter_file_size = 10000
     tensors = [
         torch.empty(1, dtype=torch.uint8, device="cuda")
@@ -107,11 +110,11 @@ def _test_cuda_ipc_collect_during_export():
     try:
         # Exhaust the first counter file and the IPC event allowance.
         for i in range(counter_file_size):
-            handles.append(tensors[i].untyped_storage()._share_cuda_())
+            handles.append(tensors[i].untyped_storage()._share_device_())
         torch._C._activate_gpu_trace()
         gpu_trace.register_callback_for_stream_synchronization(collect)
         # Collect during stream synchronization for the first slot in a new file.
-        handles.append(tensors[-1].untyped_storage()._share_cuda_())
+        handles.append(tensors[-1].untyped_storage()._share_device_())
         test_case.assertEqual(collections, 1)
         test_case.assertEqual(handles[0][5], 0)
         test_case.assertEqual(handles[-2][5], counter_file_size - 1)
@@ -121,7 +124,7 @@ def _test_cuda_ipc_collect_during_export():
         test_case.assertNotEqual(handles[-1][4], handles[0][4])
     finally:
         for handle in handles:
-            torch.UntypedStorage._release_ipc_counter_cuda(handle[4], handle[5])
+            torch.UntypedStorage._release_ipc_counter_device(handle[4], handle[5])
         tensors.clear()
         torch.cuda.ipc_collect()
 
@@ -180,7 +183,7 @@ def send_tensor_with_untyped_storage(queue, event, expandable, peer):
             ref_counter_offset,
             event_handle,
             event_sync_required,
-        ) = storage._share_cuda_()
+        ) = storage._share_device_()
         specs.append(
             {
                 "tensor_cls": type(tensor),
@@ -922,6 +925,16 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         self.assertEqual(p.exitcode, 0)
         del t_received
 
+    def test_cuda_ipc_deprecated_aliases(self):
+        storage = torch.ones(4, device="cuda").untyped_storage()
+        with set_warn_always_context(True):
+            with self.assertWarnsRegex(UserWarning, "_share_cuda_ is deprecated"):
+                handle = storage._share_cuda_()
+            with self.assertWarnsRegex(
+                UserWarning, "_release_ipc_counter_cuda is deprecated"
+            ):
+                torch.UntypedStorage._release_ipc_counter_cuda(handle[4], handle[5])
+
     def test_cuda_ipc_deadlock(self):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue(1)
@@ -1059,13 +1072,24 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
                 struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
                 with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
-                    mp.reductions.rebuild_cuda_tensor(
+                    mp.reductions._rebuild_device_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
+            if expandable and IS_LINUX and handle_type != 2:
+                # POSIX-fd handles are imported by duplicating the exporter's fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                # deny. Fabric handles never call it, and neither does the wrong-handle
+                # check above, so only the real import below is guarded. Probe by errno
+                # so only a denied syscall skips the test and a real import failure
+                # still fails. fd 0 exists in the child; EBADF would still mean the
+                # permission check passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
-                    mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
+                    mp.reductions._rebuild_device_tensor(**dict(s, storage_device=dev))
                     for s in specs[start : start + 3]
                 )
                 self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
@@ -1135,16 +1159,21 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event, p2c, c2p),
         )
         p.start()
+        try:
+            c2p.get()  # wait for until child process is ready
+            torch.cuda._sleep(50000000)  # spin for about 50 ms
+            event.record()
+            p2c.put(0)  # notify child event is recorded
 
-        c2p.get()  # wait for until child process is ready
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
-        event.record()
-        p2c.put(0)  # notify child event is recorded
-
-        self.assertFalse(event.query())
-        c2p.get()  # wait for synchronization in child
-        self.assertTrue(event.query())
-        p.join()
+            self.assertFalse(event.query())
+            c2p.get()  # wait for synchronization in child
+            self.assertTrue(event.query())
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     @unittest.skipIf(not TEST_MULTIGPU, "found only 1 GPU")
     def test_event_handle_multi_gpu(self):
@@ -1218,14 +1247,20 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event_cls, e0.ipc_handle(), p2c, c2p),
         )
         p.start()
-        # wait for event in child process is recorded
-        c2p.get()
+        try:
+            # wait for event in child process is recorded
+            c2p.get()
 
-        self.assertFalse(e0.query())
-        e0.synchronize()
-        self.assertTrue(e0.query())
-        p2c.put(0)
-        p.join()
+            self.assertFalse(e0.query())
+            e0.synchronize()
+            self.assertTrue(e0.query())
+        finally:
+            p2c.put(0)
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     # Check sharing a cudaMalloc allocation with different types of storage.
     # (Issue #11422)
