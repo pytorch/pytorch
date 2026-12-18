@@ -1,4 +1,5 @@
 #include <c10/util/FileSystem.h>
+#include <c10/util/env.h>
 #include <c10/util/error.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -8,6 +9,7 @@
 #include <cerrno>
 #include <chrono>
 #include <fstream>
+#include <typeinfo>
 #include <vector>
 #ifdef _WIN32
 #include <io.h>
@@ -27,12 +29,29 @@ struct DefaultWriterState {
   std::mutex mutex;
   DebugInfoWriter* active = nullptr;
   std::vector<DebugInfoWriter*> retired;
+  bool auto_registered = false;
+  bool dynamic = false;
+  int64_t attempt = 0;
 };
 
 DefaultWriterState& defaultWriterState() {
   static auto& state = *new DefaultWriterState();
   return state;
 }
+
+struct CachedRestartAttempt {
+  std::mutex mutex;
+  std::string run_id;
+  int64_t attempt = 0;
+};
+
+CachedRestartAttempt& cachedRestartAttempt() {
+  static auto& state = *new CachedRestartAttempt();
+  return state;
+}
+
+std::atomic<uint64_t> hook_arm_generation{0};
+std::atomic<uint64_t> hook_dump_kept_generation{0};
 
 bool writeTraceFile(const std::string& path, const std::string& trace) {
   std::ofstream file(path, std::ios::binary);
@@ -154,6 +173,10 @@ bool writeUniqueTempFile(
 } // namespace
 
 void DebugInfoWriter::write(const std::string& trace) {
+  writeChecked(trace);
+}
+
+bool DebugInfoWriter::writeChecked(const std::string& trace) {
   std::string filename = filename_;
   if (enable_dynamic_filename_) {
     LOG(INFO) << "Writing Flight Recorder debug info to a dynamic file name";
@@ -164,18 +187,19 @@ void DebugInfoWriter::write(const std::string& trace) {
   if (filename.empty()) {
     LOG(ERROR)
         << "Error opening file for writing Flight Recorder debug info: empty filename";
-    return;
+    return false;
   }
   // Atomic replace for regular files; write non-regular paths directly.
   const fs::path target(filename);
   std::error_code ec;
   const auto status = fs::symlink_status(target, ec);
   if (fs::exists(status) && !fs::is_regular_file(status)) {
-    if (writeTraceFile(filename, trace)) {
+    const bool ok = writeTraceFile(filename, trace);
+    if (ok) {
       LOG(INFO) << "Finished writing Flight Recorder debug info to "
                 << filename;
     }
-    return;
+    return ok;
   }
   int existing_mode = -1;
 #ifndef _WIN32
@@ -206,12 +230,15 @@ void DebugInfoWriter::write(const std::string& trace) {
   if (ok) {
     LOG(INFO) << "Finished writing Flight Recorder debug info to " << filename;
   }
+  return ok;
 }
 
 DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
   auto& state = defaultWriterState();
   std::lock_guard<std::mutex> lock(state.mutex);
-  if (state.active == nullptr) {
+  const auto attempt = detail::getRestartAttempt();
+  if (state.active == nullptr ||
+      (state.auto_registered && !state.dynamic && attempt != state.attempt)) {
 // Attempt to write to running user's HOME directory cache folder - if it
 // exists.
 #ifdef _WIN32
@@ -237,9 +264,23 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
         defaultLocation.string().c_str());
     bool useDynamicFileName =
         getCvarBool({"TORCH_FR_DUMP_DYNAMIC_FILE_NAME"}, false);
+    // Prefix restarted attempts (restart<n>.) to avoid overwriting attempt 0.
+    if (attempt > 0 && !useDynamicFileName) {
+      const fs::path path(fileNamePrefix);
+      fileNamePrefix =
+          (path.parent_path() /
+           c10::str("restart", attempt, ".", path.filename().string()))
+              .string();
+    }
+    if (state.active != nullptr) {
+      state.retired.push_back(state.active);
+    }
     state.active =
         new DebugInfoWriter(fileNamePrefix, rank, useDynamicFileName);
     hasWriterRegistered_.store(true);
+    state.auto_registered = true;
+    state.dynamic = useDynamicFileName;
+    state.attempt = attempt;
   }
   return *state.active;
 }
@@ -254,6 +295,8 @@ void DebugInfoWriter::registerWriter(std::unique_ptr<DebugInfoWriter> writer) {
         "And we will only use the last registered writer.");
   }
   hasWriterRegistered_.store(true);
+  state.auto_registered = false;
+  state.dynamic = false;
   if (state.active != nullptr) {
     state.retired.push_back(state.active);
   }
@@ -326,6 +369,63 @@ std::string dump_fr_trace_json(
 }
 
 namespace detail {
+int64_t getRestartAttempt() {
+  int64_t attempt = 0;
+  if (const auto env = c10::utils::get_env("TORCHELASTIC_RESTART_COUNT")) {
+    try {
+      size_t end = 0;
+      const auto parsed = std::stoll(*env, &end);
+      if (end == env->size() && parsed > 0) {
+        attempt = parsed;
+      }
+    } catch (const std::exception& e) {
+      VLOG(1) << "Ignoring invalid TORCHELASTIC_RESTART_COUNT=" << *env << ": "
+              << e.what();
+    }
+  }
+  const auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID");
+  if (run_id && !run_id->empty()) {
+    auto& cache = cachedRestartAttempt();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.run_id == *run_id) {
+      attempt = std::max(attempt, cache.attempt);
+    }
+  }
+  return attempt;
+}
+
+void setRestartAttempt(const std::string& run_id, int64_t attempt) {
+  auto& cache = cachedRestartAttempt();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  if (cache.run_id == run_id) {
+    cache.attempt = std::max(cache.attempt, attempt);
+  } else {
+    cache.run_id = run_id;
+    cache.attempt = std::max<int64_t>(0, attempt);
+  }
+}
+
+namespace {
+void updateMax(std::atomic<uint64_t>& target, uint64_t value) {
+  auto cur = target.load();
+  while (cur < value && !target.compare_exchange_weak(cur, value)) {
+  }
+}
+} // namespace
+
+void setHookArmGeneration(uint64_t generation) {
+  updateMax(hook_arm_generation, generation);
+}
+
+void markHookDumpKept(uint64_t generation) {
+  updateMax(hook_dump_kept_generation, generation + 1);
+}
+
+bool flightRecorderHookDumped() {
+  const auto kept = hook_dump_kept_generation.load();
+  return kept > hook_arm_generation.load();
+}
+
 bool dump_fr_trace_file(
     int rank,
     bool includeCollectives,
@@ -341,14 +441,27 @@ bool dump_fr_trace_file(
   auto trace = dump_fr_trace(
       includeCollectives, includeStackTraces, onlyActive, backend);
   std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
+  if (options.skipIfHookDumped && flightRecorderHookDumped()) {
+    LOG(INFO) << "Flight Recorder hook already dumped for " << backend
+              << " meanwhile; kept that dump";
+    return false;
+  }
   if (options.shouldWrite && !options.shouldWrite()) {
     LOG(INFO) << "Skipping stale Flight Recorder dump for " << backend;
     return false;
   }
   DebugInfoWriter& writer = DebugInfoWriter::getWriter(rank);
   LOG(INFO) << "Dumping Flight Recorder trace to " << writer.getWriterTarget();
-  writer.write(trace);
-  return true;
+  bool wrote = true;
+  if (typeid(writer) == typeid(DebugInfoWriter)) {
+    wrote = writer.writeChecked(trace);
+  } else {
+    writer.write(trace);
+  }
+  if (wrote && options.onWritten) {
+    options.onWritten();
+  }
+  return wrote;
 }
 
 bool try_dump_fr_trace_file(

@@ -1680,7 +1680,9 @@ curl -X POST \
 ```
 
 **``fr_dump_file``** — Starts a Flight Recorder dump for one backend. The
-``backend`` query parameter selects the backend-specific recorder.
+``backend`` query parameter selects the backend-specific recorder. If
+``FlightRecorderHook`` already wrote a failure dump (until the process group is
+reconfigured or rearmed), that dump is kept instead of overwriting it.
 
 ```bash
 curl -X POST \

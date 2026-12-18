@@ -8,8 +8,10 @@
 # backends like test_c10d_fault_tolerance.py.
 
 import json
+import multiprocessing
 import os
 import pickle
+import signal
 import stat
 import sys
 import tempfile
@@ -1681,6 +1683,170 @@ class FlightRecorderHookDumpSignalSingleProcessTest(
         self.assertFalse(self._dumped())
         self.assertFalse(store.check([_DUMP_SIGNAL_KEY]))
 
+    def test_control_plane_keeps_hook_dump_until_rearm(self):
+        import requests
+
+        from torch._C._distributed_c10d import _WorkerServer
+
+        server = _WorkerServer("", 0)
+        self.addCleanup(server.shutdown)
+        url = f"http://localhost:{server.port}/handler/fr_dump_file?backend=fr_signal"
+
+        dump_dir = os.path.dirname(self._dump_file_name())
+        store = _SignalStore(dist.HashStore())
+        # A failed write (missing directory) must not mark the dump as kept.
+        missing_prefix = os.path.join(dump_dir, "missing_dir", "trace_")
+        with mock.patch.dict(os.environ, {"TORCH_FR_DUMP_TEMP_FILE": missing_prefix}):
+            pg, backend, hook = self._attach_pg(store, pg_size=2)
+            pg.allreduce(torch.ones(4))
+            backend.fire_abort_hooks()
+            res = requests.post(url, timeout=60)
+            self.assertEqual(res.status_code, 200)
+            self.assertNotIn("kept", res.text)
+            hook.remove()
+
+        # Once a valid hook dump succeeds, fr_dump_file keeps it until rearm.
+        os.makedirs(os.path.dirname(missing_prefix), exist_ok=True)
+        path = missing_prefix + "0"
+        with mock.patch.dict(os.environ, {"TORCH_FR_DUMP_TEMP_FILE": missing_prefix}):
+            FlightRecorderHook._rearm(backend)
+            pg2, backend2, hook2 = self._attach_pg(store, pg_size=2)
+            pg2.allreduce(torch.ones(4))
+            backend2.fire_abort_hooks()
+            self.assertTrue(os.path.exists(path))
+            with open(path, "rb") as f:
+                frames_before = [e.get("frames") for e in pickle.load(f)["entries"]]
+            self.assertTrue(any(frames_before))
+
+            res = requests.post(url, timeout=60)
+            self.assertEqual(res.status_code, 200)
+            self.assertIn("kept", res.text)
+            with open(path, "rb") as f:
+                self.assertEqual(
+                    [e.get("frames") for e in pickle.load(f)["entries"]], frames_before
+                )
+
+            FlightRecorderHook._rearm(backend2)
+            res = requests.post(url, timeout=60)
+            self.assertEqual(res.status_code, 200)
+            self.assertNotIn("kept", res.text)
+            # Wait for the post-rearm control-plane dump (no stack traces) to land.
+            deadline = time.monotonic() + 30
+            overwritten = False
+            while time.monotonic() < deadline:
+                try:
+                    with open(path, "rb") as f:
+                        if not any(e.get("frames") for e in pickle.load(f)["entries"]):
+                            overwritten = True
+                            break
+                except (OSError, EOFError, pickle.UnpicklingError):
+                    pass
+                time.sleep(0.05)
+            self.assertTrue(overwritten, "post-rearm fr_dump_file did not land")
+            hook2.remove()
+
+    def test_restart_attempt_store_sync(self):
+        class _FlakyCheckStore(dist.Store):
+            def __init__(self, inner):
+                super().__init__()
+                _SignalStore._instances.append(self)
+                self._inner = inner
+                self.fail_job_check = False
+                self.faults = 0
+                self.compare_sets = 0
+
+            def set(self, key, value):
+                self._inner.set(key, value)
+
+            def get(self, key):
+                return self._inner.get(key)
+
+            def add(self, key, value):
+                return self._inner.add(key, value)
+
+            def check(self, keys):
+                if self.fail_job_check and any(
+                    k.startswith("fr_hook_job_attempt/") for k in keys
+                ):
+                    self.faults += 1
+                    raise RuntimeError("transient check error")
+                return self._inner.check(keys)
+
+            def compare_set(self, key, expected, desired):
+                self.compare_sets += 1
+                return self._inner.compare_set(key, expected, desired)
+
+        dump_dir = os.path.dirname(self._dump_file_name())
+        inner = dist.HashStore()
+        store = _FlakyCheckStore(inner)
+        run_id = "run_sync_test"
+        dump = torch._C._distributed_c10d._dump_fr_trace_file
+
+        # Transient store failure after add() on attempt 0 must not re-run add().
+        # Use pg_size=1 so no background poller races on store.faults.
+        store.fail_job_check = True
+        with mock.patch.dict(
+            os.environ,
+            {"TORCHELASTIC_RUN_ID": run_id, "TORCHELASTIC_RESTART_COUNT": "0"},
+        ):
+            _, h0 = self._attach(store, "g0", pg_size=1)
+            self.assertEqual(store.faults, 1)
+            store.fail_job_check = False
+            _, h1 = self._attach(store, "g1", pg_size=1)
+            self.assertEqual(inner.get(f"fr_hook_rank_attempt/{run_id}/0"), b"1")
+            dump(0, backend="fr_signal")
+            self.assertTrue(os.path.exists(self._dump_file_name()))
+            h1.remove()
+            h0.remove()
+
+        # Late peer restart publication: if a peer bumps job_attempt after g2
+        # attached, a later attach picks up restart1.<prefix>0 without re-running
+        # add() on rank_attempt.
+        run_id_2 = "run_sync_restart"
+        with mock.patch.dict(
+            os.environ,
+            {"TORCHELASTIC_RUN_ID": run_id_2, "TORCHELASTIC_RESTART_COUNT": "0"},
+        ):
+            _, h2 = self._attach(store, "g2", pg_size=1)
+            inner.set(f"fr_hook_job_attempt/{run_id_2}", "1")
+            _, h3 = self._attach(store, "g3", pg_size=1)
+            self.assertEqual(inner.get(f"fr_hook_rank_attempt/{run_id_2}/0"), b"1")
+            dump(0, backend="fr_signal")
+            expected = os.path.join(dump_dir, "restart1.trace_0")
+            self.assertTrue(os.path.exists(expected))
+            h3.remove()
+            h2.remove()
+
+        # Single-PG late peer publication: the background poller picks up the
+        # job attempt before a peer-signaled dump without a second attach.
+        run_id_3 = "run_sync_poller"
+        with mock.patch.dict(
+            os.environ,
+            {"TORCHELASTIC_RUN_ID": run_id_3, "TORCHELASTIC_RESTART_COUNT": "0"},
+        ):
+            _, h4 = self._attach(store, "g4", pg_size=2)
+            inner.set(f"fr_hook_job_attempt/{run_id_3}", "2")
+            inner.add(_DUMP_SIGNAL_KEY, 1)
+            expected_poller = os.path.join(dump_dir, "restart2.trace_0")
+            deadline = time.monotonic() + 20
+            while not os.path.exists(expected_poller) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(os.path.exists(expected_poller))
+            h4.remove()
+
+        # Publishing path: a restarted rank updates fr_hook_job_attempt via compare_set.
+        run_id_4 = "run_sync_publish"
+        with mock.patch.dict(
+            os.environ,
+            {"TORCHELASTIC_RUN_ID": run_id_4, "TORCHELASTIC_RESTART_COUNT": "3"},
+        ):
+            _, h5 = self._attach(store, "g5", pg_size=1)
+            self.assertGreaterEqual(store.compare_sets, 1)
+            self.assertEqual(inner.get(f"fr_hook_job_attempt/{run_id_4}"), b"3")
+            dump(0, backend="fr_signal")
+            self.assertTrue(os.path.exists(os.path.join(dump_dir, "restart3.trace_0")))
+            h5.remove()
+
 
 class FlightRecorderHookDumpSignalTest(_DumpSignalTestMixin, MultiProcessTestCase):
     @property
@@ -1720,6 +1886,87 @@ class FlightRecorderHookDumpSignalTest(_DumpSignalTestMixin, MultiProcessTestCas
                 time.sleep(0.01)
             fs.set("peer_dumped", b"1")
             fs.wait(["done"], timedelta(seconds=60))
+
+
+def _sigterm_worker(mode, dump_prefix, ready_q, done_ev):
+    os.environ["TORCH_FR_BUFFER_SIZE"] = "2000"
+    os.environ["TORCH_FR_DUMP_TEMP_FILE"] = dump_prefix
+    if mode == "off":
+        os.environ.pop("TORCH_FR_DUMP_ON_SIGTERM", None)
+    else:
+        os.environ["TORCH_FR_DUMP_ON_SIGTERM"] = "1"
+
+    handled = threading.Event()
+    if mode == "custom_handler":
+        signal.signal(signal.SIGTERM, lambda *_: handled.set())
+    elif mode == "sig_ign":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
+    hook = FlightRecorderHook.attach(dist.group.WORLD, [0])
+    dist.all_reduce(torch.ones(4))
+    ready_q.put("ready")
+
+    if mode == "custom_handler":
+        if not handled.wait(timeout=15):
+            os._exit(2)
+        hook.remove()
+        sys.exit(0)
+    if mode == "sig_ign":
+        if not done_ev.wait(timeout=15):
+            os._exit(2)
+        hook.remove()
+        sys.exit(0)
+    time.sleep(30)
+
+
+@unittest.skipIf(sys.platform == "win32", "SIGTERM dump is POSIX-only")
+class FlightRecorderHookSigtermTest(TestCase):
+    def _run_worker(self, mode):
+        ctx = multiprocessing.get_context("spawn")
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        prefix = os.path.join(tempdir.name, "trace_")
+        ready_q = ctx.Queue()
+        done_ev = ctx.Event()
+        proc = ctx.Process(
+            target=_sigterm_worker, args=(mode, prefix, ready_q, done_ev)
+        )
+        proc.start()
+        try:
+            self.assertEqual(ready_q.get(timeout=120), "ready")
+            os.kill(proc.pid, signal.SIGTERM)
+            done_ev.set()
+            proc.join(timeout=60)
+            self.assertIsNotNone(proc.exitcode, "worker did not exit")
+            return proc.exitcode, prefix + "0"
+        finally:
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+
+    def test_sigterm_dumps_and_exits_with_sigterm(self):
+        rc, path = self._run_worker("default")
+        self.assertEqual(rc, -signal.SIGTERM)
+        self.assertTrue(os.path.exists(path))
+        with open(path, "rb") as f:
+            entries = pickle.load(f)["entries"]
+        self.assertTrue(any(e["profiling_name"] == "fake:all_reduce" for e in entries))
+        self.assertTrue(any(e.get("frames") for e in entries))
+
+    def test_sigterm_leaves_custom_handler_and_sig_ign_untouched(self):
+        for mode in ("custom_handler", "sig_ign"):
+            with self.subTest(mode=mode):
+                rc, path = self._run_worker(mode)
+                self.assertEqual(rc, 0)
+                self.assertFalse(os.path.exists(path))
+
+    def test_sigterm_off_by_default(self):
+        rc, path = self._run_worker("off")
+        self.assertEqual(rc, -signal.SIGTERM)
+        self.assertFalse(os.path.exists(path))
 
 
 class _NoResultWork(dist.Work):

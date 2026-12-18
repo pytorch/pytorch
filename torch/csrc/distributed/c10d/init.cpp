@@ -375,7 +375,9 @@ class PythonStore : public ::c10d::Store {
     pybind11::gil_scoped_acquire gil;
     pybind11::function fn = pybind11::get_overload(
         static_cast<const ::c10d::Store*>(this), "compare_set");
-    TORCH_INTERNAL_ASSERT(fn, "Not implemented.");
+    if (!fn) {
+      return ::c10d::Store::compareSet(key, expectedValue, desiredValue);
+    }
     // Cast return value from Python to py::bytes, then implicitly
     // convert that to a std::string, so that we can construct a
     // std::vector<uint8_t>. There is no API for directly accessing
@@ -5662,7 +5664,8 @@ abort hooks. The backends own the registered hooks for their lifetimes.)");
       R"(
             Dumps the pickled work traces to the file the registered
             DebugInfoWriter points at, which defaults to
-            <TORCH_FR_DUMP_TEMP_FILE><rank>.
+            <TORCH_FR_DUMP_TEMP_FILE><rank> (or prefixed with restart<n>. on
+            torchelastic restarts when TORCH_FR_DUMP_DYNAMIC_FILE_NAME is off).
 
             Arguments:
                 rank(int): Rank used to name the per-rank output file.

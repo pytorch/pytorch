@@ -98,14 +98,26 @@ RegisterHandler frDumpFileHandler(
         return;
       }
 
+      if (::c10d::detail::flightRecorderHookDumped()) {
+        res.setStatus(200);
+        res.setContent(
+            fmt::format(
+                "Flight Recorder dump for rank {} was already written at the failure; kept",
+                rank),
+            "text/plain");
+        return;
+      }
+
       // Single-flight guard per backend: a polling health check must not spawn
       // one worker per request, all writing the same file. Different backends
       // have different recorders and must be allowed to dump concurrently.
       // The previous future's state is the signal - once wait_for(0) reports
       // ready the worker has exited, so reassigning cannot block on a join;
       // otherwise a dump is still running and we coalesce into it.
-      static std::mutex dumpFutureMutex;
-      static std::unordered_map<std::string, std::future<void>> dumpFutures;
+      // Intentionally leaked: pending dump futures may outlive static teardown.
+      static auto& dumpFutureMutex = *new std::mutex();
+      static auto& dumpFutures =
+          *new std::unordered_map<std::string, std::future<void>>();
 
       {
         std::lock_guard<std::mutex> lock(dumpFutureMutex);
@@ -120,15 +132,17 @@ RegisterHandler frDumpFileHandler(
               "text/plain");
           return;
         }
-        // std::launch::async so the future's destructor joins the worker
-        // rather than leaking a detached thread.
+        // std::launch::async so health checks can poll wait_for(0).
         dumpFuture = std::async(std::launch::async, [rank, backend]() {
-          ::c10d::dump_fr_trace_file(
+          ::c10d::detail::FrDumpOptions opts;
+          opts.skipIfHookDumped = true;
+          ::c10d::detail::dump_fr_trace_file(
               rank,
               /*includeCollectives=*/true,
               /*includeStackTraces=*/false,
               /*onlyActive=*/false,
-              backend);
+              backend,
+              opts);
         });
       }
 
