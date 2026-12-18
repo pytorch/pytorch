@@ -52,6 +52,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    TEST_CUDA,
     TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -932,16 +933,14 @@ def forward(self, x_1):
             """\
 def forward(self, pred_1, a_1, b_1, c_1):
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(c_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2));  true_graph_0 = false_graph_0 = None
+    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int));  true_graph_0 = false_graph_0 = None
     getitem = cond[0];  cond = None
     ones_like = torch.ops.aten.ones_like.default(getitem, pin_memory = False);  getitem = None
     true_graph_1 = self.true_graph_1
     false_graph_1 = self.false_graph_1
-    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = sym_size_int_1 = c_1 = sym_size_int_2 = ones_like = None
+    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = c_1 = ones_like = None
     getitem_1 = cond_1[0]
     getitem_2 = cond_1[1]
     getitem_3 = cond_1[2];  cond_1 = getitem_3 = None
@@ -2829,6 +2828,67 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)  # transitive
         self.assertEqual(outs[2].args, (view,))
 
+    def test_scan_clone_forward_output_saved_for_backward(self):
+        # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
+        # tanh saves its output for backward, so the same node can be both a
+        # forward output and a saved intermediate.  A view of the output can
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
+        from torch._higher_order_ops.scan import (
+            ScanAutogradImpl,
+            ScanForwardIntermediatesHandlingPolicy,
+        )
+
+        graph = torch.fx.Graph()
+        ph_init = graph.placeholder("init")
+        ph_init.meta["val"] = torch.empty(4)
+        ph_xs = graph.placeholder("xs")
+        ph_xs.meta["val"] = torch.empty(4)
+        tanh = graph.call_function(torch.ops.aten.tanh.default, args=(ph_xs,))
+        tanh.meta["val"] = torch.empty(4)
+        view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
+        view.meta["val"] = tanh.meta["val"].view(2, 2)
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
+        fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
+        # Stub instance: only fw_gm, n_fw_outputs, fw_spec and the output
+        # policy lists are read by the pass.
+        impl = ScanAutogradImpl.__new__(ScanAutogradImpl)
+        impl.hop_partitioned_graph = type(
+            "_S", (), {"fw_gm": fw_gm, "n_fw_outputs": 1}
+        )()
+        impl.init = init
+        impl.xs = xs
+        impl.additional_inputs = additional_inputs
+        impl.fw_spec = pytree.tree_flatten((init, xs, additional_inputs))[1]
+        impl.forward_intermediates_handling_policies = []
+        impl.saved_fw_xs = []
+        impl.saved_fw_additional_inputs = []
+
+        impl._optimize_forward_intermediates()
+
+        self.assertEqual(
+            impl.forward_intermediates_handling_policies,
+            [
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
+            ],
+        )
+        outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
+        self.assertIs(outs[0], tanh)
+        self.assertEqual(outs[1].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[1].args, (tanh,))
+        self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
+
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -2923,13 +2983,11 @@ class GraphModule(torch.nn.Module):
             gm.code.strip(),
             """\
 def forward(self, fct_1, init_1, xs_1):
-    flip = torch.ops.aten.flip.default(xs_1, [0])
+    flip = torch.ops.aten.flip.default(xs_1, [0]);  xs_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(init_1, 1)
     sym_size_int_1 = torch.ops.aten.sym_size.int(init_1, 2)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(xs_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(xs_1, 2);  xs_1 = None
     scan_combine_graph_0 = self.scan_combine_graph_0
-    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = None
     getitem = scan[0]
     getitem_1 = scan[1];  scan = None
     flip_1 = torch.ops.aten.flip.default(getitem_1, [0]);  getitem_1 = None
@@ -6991,7 +7049,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -7049,7 +7106,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -8376,10 +8432,9 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
             self.assertEqual(x, torch.ones_like(x))
             self.assertEqual(iteration, torch.zeros_like(iteration))
 
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
-        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
-    )
+    # The kwargs check runs before any graph capture, so this does not need
+    # conditional-node support.
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
     def test_while_loop_cudagraph_kwargs_error(self):
         def cond_fn(iteration):
             return iteration < 1
@@ -8824,13 +8879,10 @@ class GraphModule(torch.nn.Module):
             gm.code.strip("\n"),
             """\
 def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
-    sym_size_int = torch.ops.aten.sym_size.int(arg3_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(arg2_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(arg2_1, 0)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(arg3_1, 0)
+    sym_size_int = torch.ops.aten.sym_size.int(arg2_1, 0)
     while_loop_cond_graph_0 = self.while_loop_cond_graph_0
     while_loop_body_graph_0 = self.while_loop_body_graph_0
-    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int, sym_size_int, sym_size_int));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = None
     getitem = while_loop[0]
     getitem_1 = while_loop[1]
     getitem_2 = while_loop[2]
@@ -9016,12 +9068,10 @@ def forward(self, a_1, b_1):
     sum_1 = torch.ops.aten.sum.default(a_1)
     gt = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(b_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(a_1, 0)
+    sym_size_int_1 = torch.ops.aten.sym_size.int(a_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = None
     getitem = cond[0];  cond = None
     return getitem""",
         )
@@ -12964,6 +13014,26 @@ class TestControlFlowTracedDevice(TestCase):
             data = org_data.clone()
             output = torch.compile(fn)(predicate_true, data)
             self.assertEqual(output, org_data + 1)
+
+    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
+    def test_cond_out_kwarg_input_mutation(self, device):
+        def true_fn(x, out):
+            torch.mul(x, 2.0, out=out)
+            return x + 1
+
+        def false_fn(x, out):
+            return x - 1
+
+        def fn(pred, x, out):
+            return torch.cond(pred, true_fn, false_fn, (x, out))
+
+        x = torch.randn(8, device=device)
+        pred = torch.tensor(True, device=device)
+        with torch.no_grad():
+            out = torch.zeros(8, device=device)
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(pred, x, out)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(out, x * 2)
 
 
 class TestAutoFunctionalizeControlFlow(TestCase):
