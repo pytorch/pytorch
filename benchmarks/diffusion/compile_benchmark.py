@@ -45,7 +45,14 @@ MODES = ("eager", "full", "regional", "hierarchical")
 OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
 STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
 DEFAULT_OUTPUT = "diffusion_benchmark.csv"
-BENCHMARK_NAME = "PyTorch diffusion pipeline benchmark"
+BENCHMARK_NAME = "PyTorch diffusion benchmark"
+# CLI flag destination -> workload parameter it overrides.
+WORKLOAD_OVERRIDES = {
+    "height": "height",
+    "width": "width",
+    "batch_size": "num_images_per_prompt",
+    "guidance_scale": "guidance_scale",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,13 +83,25 @@ class ModelConfig:
 
 @dataclasses.dataclass(frozen=True)
 class WorkloadConfig:
+    name: str
     parameters: dict[str, Any]
     seed: int
     output_boundary: str
+    # Command-line values that differ from the recipe defaults; already merged
+    # into `parameters`.
+    overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Recipes share their workload across scenarios. Parameters are JSON scalars.
         object.__setattr__(self, "parameters", immutable_dict(self.parameters))
+        object.__setattr__(self, "overrides", immutable_dict(self.overrides))
+
+
+def _workload_label(name: str, overrides: dict[str, Any]) -> str:
+    if not overrides:
+        return name
+    values = ",".join(f"{key}={value}" for key, value in sorted(overrides.items()))
+    return f"{name}[{values}]"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,6 +125,9 @@ class Recipe:
     model: ModelConfig
     workload: WorkloadConfig
     loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline]
+    tunable_parameters: tuple[str, ...] = ()
+    # Height and width must be multiples of this (VAE scale factor x patch size).
+    size_multiple: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,8 +140,9 @@ class Scenario:
     @property
     def scenario_id(self) -> str:
         cg = "cudagraphs" if self.execution.cudagraphs else "no-cudagraphs"
+        workload = _workload_label(self.workload.name, self.workload.overrides)
         device, dtype = _device_and_dtype_names(self)
-        return f"{self.model.name}:{self.mode}:{self.execution.backend}:{cg}:{device}:{dtype}"
+        return f"{self.model.name}:{workload}:{self.mode}:{self.execution.backend}:{cg}:{device}:{dtype}"
 
 
 @dataclasses.dataclass
@@ -132,6 +155,7 @@ class LoadedPipeline:
     component: Any
     make_request: Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]
     output_fields: tuple[str, ...]
+    workload_details: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _artifact(
@@ -172,6 +196,8 @@ def _recipe(
     dependencies: tuple[str, ...] = COMMON_DEPENDENCIES,
     ignore_patterns: tuple[str, ...] = (),
     extra_artifacts: tuple[ModelArtifact, ...] = (),
+    tunable_parameters: tuple[str, ...] = (),
+    size_multiple: int = 1,
 ) -> Recipe:
     output_boundary = (
         "latent" if parameters["output_type"] == "latent" else "postprocessed_output"
@@ -192,8 +218,10 @@ def _recipe(
             dependencies=dependencies,
             artifacts=artifacts,
         ),
-        WorkloadConfig(parameters, seed, output_boundary),
+        WorkloadConfig("pipeline", parameters, seed, output_boundary),
         loader,
+        tunable_parameters,
+        size_multiple,
     )
 
 
@@ -325,6 +353,30 @@ def _recipes() -> dict[str, Recipe]:
             seed=11,
             dependencies=("torch", "numpy"),
         ),
+        "sd35_medium": _recipe(
+            "sd35_medium",
+            "stabilityai/stable-diffusion-3.5-medium",
+            "b940f670f0eda2d07fbb75229e779da1ad11eb80",
+            ("JointTransformerBlock",),
+            {
+                "prompt": "A capybara holding a sign that reads Hello World",
+                "height": 1024,
+                "width": 1024,
+                "num_images_per_prompt": 1,
+                "guidance_scale": 4.5,
+                "num_inference_steps": 40,
+                "max_sequence_length": 256,
+                "output_type": "latent",
+            },
+            _load_sd35_medium,
+            ignore_patterns=(
+                "sd3.5_medium.safetensors",
+                "text_encoders/*",
+                "*.fp16*",
+            ),
+            tunable_parameters=tuple(WORKLOAD_OVERRIDES.values()),
+            size_multiple=16,
+        ),
     }
     return recipes
 
@@ -371,23 +423,31 @@ def _prefetch(artifacts: tuple[ModelArtifact, ...]) -> dict[str, str]:
     if not artifacts:
         return {}
     from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub.utils import GatedRepoError
 
     paths = {}
     for artifact in artifacts:
-        if artifact.filename is None:
-            path = snapshot_download(
-                repo_id=artifact.repo_id,
-                revision=artifact.revision,
-                repo_type=artifact.repo_type,
-                ignore_patterns=list(artifact.ignore_patterns),
-            )
-        else:
-            path = hf_hub_download(
-                repo_id=artifact.repo_id,
-                revision=artifact.revision,
-                filename=artifact.filename,
-                repo_type=artifact.repo_type,
-            )
+        try:
+            if artifact.filename is None:
+                path = snapshot_download(
+                    repo_id=artifact.repo_id,
+                    revision=artifact.revision,
+                    repo_type=artifact.repo_type,
+                    ignore_patterns=list(artifact.ignore_patterns),
+                )
+            else:
+                path = hf_hub_download(
+                    repo_id=artifact.repo_id,
+                    revision=artifact.revision,
+                    filename=artifact.filename,
+                    repo_type=artifact.repo_type,
+                )
+        except GatedRepoError as error:
+            raise RuntimeError(
+                f"{artifact.repo_id}@{artifact.revision} is gated: accept its license "
+                f"at https://huggingface.co/{artifact.repo_id} and authenticate with "
+                "HF_TOKEN or `hf auth login`"
+            ) from error
         paths[artifact.key] = path
     return paths
 
@@ -423,6 +483,7 @@ def _finish_loading(
     device: str,
     mutable_parameters: dict[str, Callable[[], Any]] | None = None,
     output_fields: tuple[str, ...] = ("images", "frames"),
+    workload_details: dict[str, Any] | None = None,
 ) -> LoadedPipeline:
     pipeline = pipeline.to(device)
     if hasattr(pipeline, "set_progress_bar_config"):
@@ -440,6 +501,7 @@ def _finish_loading(
             mutable_parameters,
         ),
         output_fields=output_fields,
+        workload_details=workload_details or {},
     )
 
 
@@ -530,6 +592,48 @@ def _load_flux(
     artifact = scenario.model.artifacts[0]
     pipeline = FluxPipeline.from_pretrained(paths[artifact.key], torch_dtype=dtype)
     return _finish_loading(pipeline, scenario, device)
+
+
+def _sd3_request_details(
+    parameters: dict[str, Any], tokenizer_max_length: int
+) -> dict[str, Any]:
+    batch_size = parameters["num_images_per_prompt"]
+    guidance_scale = parameters["guidance_scale"]
+    # StableDiffusion3Pipeline packs unconditional and conditional rows when
+    # guidance_scale > 1.
+    cfg = guidance_scale > 1
+    return {
+        "height": parameters["height"],
+        "width": parameters["width"],
+        "requested_batch_size": batch_size,
+        "effective_batch_size": batch_size * (2 if cfg else 1),
+        "guidance_scale": guidance_scale,
+        "classifier_free_guidance": cfg,
+        # CLIP token embeddings followed by T5 token embeddings.
+        "conditioning_length": tokenizer_max_length + parameters["max_sequence_length"],
+        "num_inference_steps": parameters["num_inference_steps"],
+    }
+
+
+def _load_sd35_medium(
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+) -> LoadedPipeline:
+    from diffusers import StableDiffusion3Pipeline
+
+    artifact = scenario.model.artifacts[0]
+    pipeline = StableDiffusion3Pipeline.from_pretrained(
+        paths[artifact.key], torch_dtype=dtype
+    )
+    details = _sd3_request_details(
+        scenario.workload.parameters, pipeline.tokenizer_max_length
+    )
+    return _finish_loading(
+        pipeline,
+        scenario,
+        device,
+        output_fields=("images",),
+        workload_details=details,
+    )
 
 
 def _load_toy(
@@ -912,6 +1016,8 @@ def _relevant_environment() -> dict[str, str]:
 def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
     if scenario.mode not in MODES:
         raise ValueError(f"invalid compilation mode: {scenario.mode}")
+    if scenario.workload.name != "pipeline":
+        raise ValueError(f"invalid workload: {scenario.workload.name}")
     if scenario.model.name not in RECIPES:
         raise ValueError(
             f"unknown model {scenario.model.name!r}. Available recipes: {sorted(RECIPES)}"
@@ -1049,6 +1155,7 @@ def execute_scenario(
         "error": None,
         "model": dataclasses.asdict(scenario.model),
         "workload": dataclasses.asdict(scenario.workload),
+        "workload_details": loaded.workload_details,
         "execution": dataclasses.asdict(scenario.execution),
         "mode": scenario.mode,
         "pid": os.getpid(),
@@ -1182,6 +1289,7 @@ def _validate_worker_result(
     for name in (
         "model",
         "workload",
+        "workload_details",
         "execution",
         "compiler_diagnostics",
         "setup_device_peak",
@@ -1207,6 +1315,8 @@ def _validate_worker_result(
 
     if result.get("mode") not in MODES:
         raise ValueError(f"malformed mode: {result.get('mode')!r}")
+    if result["workload"].get("name") != "pipeline":
+        raise ValueError(f"malformed workload: {result['workload'].get('name')!r}")
     for name, value in (
         ("model.name", result["model"].get("name")),
         ("execution.backend", result["execution"].get("backend")),
@@ -1617,11 +1727,18 @@ def dashboard_records(result: dict[str, Any]) -> list[dict[str, Any]]:
         "dtype": result.get("dtype", "unknown"),
         "extra_info": extra_info,
     }
+    name = model.get("name", result["scenario_id"].split(":", 1)[0])
+    workload = result.get("workload", {})
+    overrides = workload.get("overrides", {})
+    label = _workload_label(workload.get("name", "unknown"), overrides)
+    builtin = model.get("checkpoint", "").startswith("builtin://")
     model_record = {
-        "name": model.get("name", result["scenario_id"].split(":", 1)[0]),
-        "type": "micro-benchmark" if model.get("name") == "toy" else "OSS model",
+        # Dashboards key on the model name, so it carries the workload and any
+        # overridden parameters.
+        "name": f"{name}:{label}",
+        "type": "micro-benchmark" if builtin else "OSS model",
         "backend": _dashboard_backend(result),
-        "origins": ["pytorch"] if model.get("name") == "toy" else ["huggingface"],
+        "origins": ["pytorch"] if builtin else ["huggingface"],
     }
     if result.get("status") != "success":
         status = result.get("status", "malformed")
@@ -1682,11 +1799,20 @@ def write_outputs(csv_path: str | Path, results: list[dict[str, Any]]) -> Path:
         "status",
         "error",
         "model",
+        "workload",
         "mode",
         "backend",
+        "cudagraphs",
         "device",
         "dtype",
         "output_boundary",
+        "checkpoint_revision",
+        "height",
+        "width",
+        "requested_batch_size",
+        "effective_batch_size",
+        "conditioning_length",
+        "guidance_scale",
         "compiled_component",
         "compiled_targets",
         "model_setup_s",
@@ -1712,17 +1838,36 @@ def write_outputs(csv_path: str | Path, results: list[dict[str, Any]]) -> Path:
             setup_memory = result.get("setup_device_peak", {})
             request_memory = result.get("request_device_peak", {})
             compiler = result.get("compiler_diagnostics", {})
+            details = result.get("workload_details", {})
+            parameters = workload.get("parameters", {})
             writer.writerow(
                 {
                     "scenario_id": result.get("scenario_id"),
                     "status": result.get("status"),
                     "error": result.get("error"),
                     "model": model.get("name"),
+                    "workload": workload.get("name"),
                     "mode": result.get("mode"),
                     "backend": _dashboard_backend(result),
+                    "cudagraphs": result.get("execution", {}).get("cudagraphs"),
                     "device": result.get("device"),
                     "dtype": result.get("dtype"),
                     "output_boundary": workload.get("output_boundary"),
+                    "checkpoint_revision": model.get("revision"),
+                    **{
+                        name: details.get(name, parameters.get(name))
+                        for name in (
+                            "height",
+                            "width",
+                            "effective_batch_size",
+                            "conditioning_length",
+                            "guidance_scale",
+                        )
+                    },
+                    # Failed workers report no details; the request still has one.
+                    "requested_batch_size": details.get(
+                        "requested_batch_size", parameters.get("num_images_per_prompt")
+                    ),
                     "compiled_component": result.get("compiled_component"),
                     "compiled_targets": json.dumps(result.get("compiled_targets")),
                     "model_setup_s": _csv_value(result.get("model_setup_s")),
@@ -1765,6 +1910,37 @@ def _execution_from_args(args: argparse.Namespace) -> ExecutionConfig:
         device=args.device,
         dtype=args.dtype,
         num_threads=args.num_threads,
+    )
+
+
+def _workload_from_args(args: argparse.Namespace, recipe: Recipe) -> WorkloadConfig:
+    overrides = {}
+    for dest, parameter in WORKLOAD_OVERRIDES.items():
+        value = getattr(args, dest)
+        if value is None:
+            continue
+        flag = "--" + dest.replace("_", "-")
+        if parameter not in recipe.tunable_parameters:
+            raise ValueError(
+                f"{flag} is not supported for {recipe.model.name} {recipe.workload.name}"
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{flag} must be finite and non-negative")
+        elif value < 1:
+            raise ValueError(f"{flag} must be positive")
+        default = recipe.workload.parameters[parameter]
+        if parameter == "guidance_scale":
+            # StableDiffusion3Pipeline disables classifier-free guidance at or below 1.
+            value = max(value, 1.0)
+        if value != default:
+            overrides[parameter] = value
+    parameters = {**recipe.workload.parameters, **overrides}
+    multiple = recipe.size_multiple
+    if parameters.get("height", 0) % multiple or parameters.get("width", 0) % multiple:
+        raise ValueError(f"--height and --width must be multiples of {multiple}")
+    return dataclasses.replace(
+        recipe.workload, parameters=parameters, overrides=overrides
     )
 
 
@@ -1921,6 +2097,18 @@ def _parser() -> argparse.ArgumentParser:
         "--dtype", choices=("auto", "float32", "float16", "bfloat16"), default="auto"
     )
     parser.add_argument("--num-threads", type=int)
+    parser.add_argument("--height", type=int, help="image height (SD3 recipes)")
+    parser.add_argument("--width", type=int, help="image width (SD3 recipes)")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        help="images per prompt (SD3 recipes); CFG doubles the transformer batch",
+    )
+    parser.add_argument(
+        "--guidance-scale",
+        type=float,
+        help="CFG scale (SD3 recipes); 1 or less disables CFG",
+    )
     parser.add_argument(
         "--check-outputs", action="store_true", help="compare compiled with eager"
     )
@@ -1951,6 +2139,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_outputs and "eager" not in modes:
             raise ValueError("--check-outputs requires --mode eager or --mode all")
         recipe = RECIPES[args.model]
+        workload = _workload_from_args(args, recipe)
         execution = _execution_from_args(args)
         if execution.cudagraphs and modes == ("eager",):
             raise ValueError("CUDA graphs require at least one compiled mode")
@@ -1962,7 +2151,7 @@ def main(argv: list[str] | None = None) -> int:
         scenarios = [
             Scenario(
                 recipe.model,
-                recipe.workload,
+                workload,
                 eager_execution if mode == "eager" else execution,
                 mode,
             )
