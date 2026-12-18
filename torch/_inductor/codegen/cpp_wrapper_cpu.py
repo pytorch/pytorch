@@ -20,6 +20,7 @@ import torch._inductor.async_compile
 import torch._ops
 from torch import dtype as torch_dtype
 from torch._inductor.runtime.runtime_utils import dynamo_timed
+from torch._utils_internal import get_file_path
 from torch.fx.experimental.symbolic_shapes import ConvertIntKey, DivideByKey, SymTypes
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexing
@@ -31,6 +32,7 @@ from ..utils import (
     _align,
     AotOnlyBuffer,
     DualIndentedBuffer,
+    get_cpp_wrapper_header_device,
     make_codegen_buffer,
     normalize_name,
 )
@@ -48,7 +50,7 @@ from .cpp_utils import (
 from .wrapper import (
     _get_profiling_args,
     _rewrite_symbol_solution_for_int_codegen,
-    codegen_reinterpret_view_helper,
+    codegen_reinterpret_view_layout_match,
     EnterKernelProfileScopeLine,
     EnterSubgraphLine,
     ExitKernelProfileScopeLine,
@@ -177,7 +179,7 @@ class DeferredCpuTritonCallWrapper:
             "const std::optional<std::string>& cubin_dir_ = std::nullopt"
         )
 
-        prefix.writeline(f"static __attribute__((noinline)) void {self.wrapper_name}(")
+        prefix.writeline(f"static AOTI_NOINLINE void {self.wrapper_name}(")
         with prefix.indent():
             for i, param in enumerate(param_lines):
                 comma = "," if i < len(param_lines) - 1 else ""
@@ -191,18 +193,23 @@ class DeferredCpuTritonCallWrapper:
         launcher_so: str,
         kernel_symbol: str,
     ) -> None:
-        # `std::call_once` keeps init thread-safe under concurrent first calls.
+        # Check the per-instance `kernels_` members rather than a function-static
+        # `std::once_flag`: an `AOTInductorModelContainer` with `num_runtimes > 1`
+        # (such as `FbAOTInductorModel` on CPU) holds multiple `AOTInductorModel`
+        # instances, each with its own `kernels_` struct, and a static `once_flag`
+        # leaves every instance after the first with null function pointers.
         kernel_member = f"kernels_.{self.kernel_name}_kernel_fn"
         launcher_member = f"kernels_.{self.kernel_name}_launcher_fn"
         prefix.splice(f"""
             using namespace torch::aot_inductor;
-            static std::once_flag {self.kernel_name}_init_flag;
-            std::call_once({self.kernel_name}_init_flag, [&]() {{
+            if ({kernel_member} == nullptr) {{
                 {kernel_member} = loadCpuTritonKernel(
                     "{kernel_so}", "{kernel_symbol}", cubin_dir_);
+            }}
+            if ({launcher_member} == nullptr) {{
                 {launcher_member} = loadCpuTritonLauncher(
                     "{launcher_so}", cubin_dir_);
-            }});
+            }}
             """)
 
     def _generate_launch(
@@ -211,6 +218,7 @@ class DeferredCpuTritonCallWrapper:
         kernel_arg_names: list[str],
         grid_arg_names: list[str],
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         # The launcher uses literal `args[i]` indices over the *original*
         # signature, so constexpr slots must be padded (nullptr) to keep
@@ -233,14 +241,13 @@ class DeferredCpuTritonCallWrapper:
         grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
         grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
 
-        # TODO: thread `num_cpu_threads` from inductor_meta (autotune support).
         prefix.splice(f"""
             void* args_arr[] = {{ {args_arr_str} }};
             {launcher_member}(
                 static_cast<uint32_t>({grid_x}),
                 static_cast<uint32_t>({grid_y}),
                 static_cast<uint32_t>({grid_z}),
-                /*num_cpu_threads=*/1,
+                /*num_cpu_threads=*/{num_cpu_threads},
                 args_arr,
                 {kernel_member});
             """)
@@ -258,6 +265,7 @@ class DeferredCpuTritonCallWrapper:
             )
 
         signature = info["signature"]
+        num_cpu_threads = info["num_cpu_threads"]
         wrapper_arg_names, kernel_arg_names, grid_arg_names = self._resolve_arg_names()
 
         prefix = wrapper.prefix
@@ -269,7 +277,13 @@ class DeferredCpuTritonCallWrapper:
                 info["launcher_so_path"],
                 info["kernel_symbol"],
             )
-            self._generate_launch(prefix, kernel_arg_names, grid_arg_names, signature)
+            self._generate_launch(
+                prefix,
+                kernel_arg_names,
+                grid_arg_names,
+                signature,
+                num_cpu_threads=num_cpu_threads,
+            )
         prefix.writeline("}")
 
         # Register .so artifacts so the AOTI packager picks them up.
@@ -289,6 +303,27 @@ def _ivalue_conversion(ivalue_var: str, to_ivalue_call: str) -> list[str]:
         f"AOTI_TORCH_ERROR_CODE_CHECK({to_ivalue_call});",
         f"RAIIC10IValueHandle RAII_{ivalue_var}({ivalue_var});",
     ]
+
+
+def _record_function_var(kernel_name: str) -> str:
+    """The C++ identifier stem for a recorded kernel name."""
+    return kernel_name.replace("::", "_").replace(".", "_")
+
+
+def _record_function_handle_line(
+    kernel_name: str, inputs_vec: str | None = None
+) -> str:
+    """The RAIIAtenRecordFunctionHandle declaration for one kernel call.
+
+    Every path that records a kernel builds its declaration here, so the name a
+    trace shows and the name of the handle holding it cannot drift apart
+    between the paths.
+    """
+    inputs = f", {inputs_vec}" if inputs_vec else ""
+    return (
+        "RAIIAtenRecordFunctionHandle "
+        f'record_{_record_function_var(kernel_name)}_("{kernel_name}", nullptr{inputs});'
+    )
 
 
 def _profiling_ivalue_lines(
@@ -454,6 +489,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # comment at CppWrapperCpu `codegen_subgraph` function.
         return CppWrapperCpu()
 
+    def defines_triton_kernels_as_code(self) -> bool:
+        # The C++ wrapper keeps each Triton kernel as an async_compile.triton(...) source
+        # string: its call wrappers and its compile-time autotune block compile from it.
+        return False
+
     @contextlib.contextmanager
     def _target_buf(self, attr: str, buf: IndentedBuffer):
         """Temporarily redirect self.<attr> to a specific buffer."""
@@ -579,13 +619,18 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # include a hash so our code cache gives different constants different files
         self.header.writeline(f"// {name} {hashed}")
 
+    def generate_tma_descriptor(self, desc):
+        raise NotImplementedError(
+            "TMA descriptors are not supported by the CPU cpp_wrapper"
+        )
+
     @staticmethod
     def get_device_include_path_jit(device: str) -> str:
-        return f"#include <torch/csrc/inductor/cpp_wrapper/{device}.h>"
+        return f"#include <torch/csrc/inductor/cpp_wrapper/{get_cpp_wrapper_header_device(device)}.h>"
 
     @staticmethod
     def get_device_include_path_aot(device: str) -> str:
-        return f"#include <torch/csrc/inductor/aoti_include/{device}.h>"
+        return f"#include <torch/csrc/inductor/aoti_include/{get_cpp_wrapper_header_device(device)}.h>"
 
     def add_device_include(self, device: str) -> None:
         if device in self.included_devices:
@@ -601,9 +646,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             f"torch/csrc/inductor/aoti_torch/generated/extend/c_shim_{self.device}.h"
         )
         extend_aoti_c_shim_path = os.path.join(
-            os.path.dirname(torch.__file__),
-            "include",
-            extend_aoti_c_shim_include,
+            get_file_path("torch"), "include", extend_aoti_c_shim_include
         )
         if os.path.exists(extend_aoti_c_shim_path):
             self.header.splice(f"#include <{extend_aoti_c_shim_include}>")
@@ -611,6 +654,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
     def _write_aoti_interface_header(self):
         """Emit the AOTI runtime interface include or inline."""
         if config.aot_inductor.dynamic_linkage:
+            if config.aot_inductor.cudagraphs:
+                self.header.splice_aot("#define AOTI_CUDA_GRAPHS")
             with open(
                 os.path.join(os.path.dirname(__file__), "aoti_runtime", "interface.cpp")
             ) as f:
@@ -701,8 +746,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 }}
                 """)
         self.prefix.writeline_aot("namespace torch::aot_inductor {")
-        if not V.graph.is_const_graph:
-            self.codegen_input_size_and_nan_asserts()
+        self.codegen_input_alignment_and_nan_asserts()
 
     def write_input_output_info(
         self,
@@ -783,7 +827,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 if solution is not None:
                     code.writeline(f"int64_t {size_symbol} = {base_name}[{dim}];")
                     expr = _rewrite_symbol_solution_for_int_codegen(solution[1])
-                    code.writeline(f"int64_t {free_symbol} = {cexpr(expr)};")
+                    # Simplifying could replace a bound symbol with an expression
+                    # of free_symbol, e.g. `s27 = size - s20` with s20 -> 7 - s27.
+                    code.writeline(
+                        f"int64_t {free_symbol} = {cexpr(expr, simplify=False)};"
+                    )
                     bound_vars.add(free_symbol)
                     if symbol_is_type(
                         free_symbol, (SymT.UNBACKED_INT, SymT.UNBACKED_FLOAT)
@@ -1292,13 +1340,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
         inputs_info_[0].name = "input0";
         inputs_info_[0].dtype = "torch.float16";
         ...
-        constants_info_[0].name = "L__self___weight";
-        constants_info_[0].dtype = at::kFloat;
-        constants_info_[0].offset = 0;
-        constants_info_[0].data_size = 8192;
-        constants_info_[0].shape = {64, 32};
-        constants_info_[0].stride = {32, 1};
-        ...
+        static constexpr int64_t constants_dims[] = {64, 32, 32, 1};
+        struct ConstantEntry { ... };
+        static constexpr ConstantEntry constants[] = {
+            {"L__self___weight", &cached_torch_dtype_float32, ..., "weight"},
+        };
+        for (size_t idx = 0; idx < 1; ++idx) {
+            ... // fill constants_info_[idx] from constants[idx]
+        }
         outputs_info_[0].name = "output0";
         outputs_info_[0].dtype = "torch.float16";
         }
@@ -1337,16 +1386,21 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 for name in V.graph.constants
                 if name not in V.graph.folded_constants
             )
+            # One constexpr table row per constant, copied into constants_info_ by a
+            # single loop: per-constant statements make the constructor O(constants)
+            # code, which C++ compilers optimize superlinearly. Rows point at the
+            # cached dtype/device/layout values, which are only set at load time.
+            dims: list[str] = []
+            num_dims = 0
+            entries: list[str] = []
+            opaque_metadata: list[str] = []
             for idx, name in enumerate(V.graph.constants.keys()):
                 tensor = V.graph.get_original_value_of_constant(name)
                 if not isinstance(tensor, torch.Tensor):
                     raise AssertionError(
                         f"expected constant {name} to be a Tensor, got {type(tensor)}"
                     )
-                self.prefix.writeline(f"""constants_info_[{idx}].name = "{name}";""")
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].dtype = {self.codegen_dtype(tensor.dtype)};"
-                )
+                dtype = self.codegen_dtype(tensor.dtype)
                 # Mixed-device constants are only supported when the secondary device is CPU
                 if tensor.device.type != self.device and tensor.device.type != "cpu":
                     raise AssertionError(
@@ -1356,12 +1410,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     )
                 # device_index is not needed because it can be set at runtime
                 device_type, _ = self.codegen_device(tensor.device).split(", ")
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].device_type = {device_type};"
-                )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].offset = {tensor.storage_offset()};"
-                )
 
                 # If constants to serialize contain cpu tensors, we always align data_size it to 64.
                 # When loading the constants, the valid data will depends on the size
@@ -1371,14 +1419,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     if tensor.is_mkldnn
                     else tensor.untyped_storage().nbytes()
                 )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].data_size = {data_size if all_cuda else _align(data_size)};"
-                )
+                if not all_cuda:
+                    data_size = _align(data_size)
 
                 from_folded = "true" if name in V.graph.folded_constants else "false"
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].from_folded = {from_folded};"
-                )
 
                 if name in V.graph.folded_constants:
                     constant_type_str = "FoldedConstant"
@@ -1396,20 +1440,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     constant_type_str = "Buffer"
                 else:
                     constant_type_str = "Unknown"
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].type = static_cast<int32_t>(torch::aot_inductor::ConstantType::{constant_type_str});"
-                )
 
-                size_str = ", ".join([str(s) for s in tensor.size()])
-                self.prefix.writeline(f"constants_info_[{idx}].shape = {{{size_str}}};")
-
-                stride_str = ", ".join([str(s) for s in tensor.stride()])
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].stride = {{{stride_str}}};"
-                )
-                self.prefix.writeline(
-                    f"constants_info_[{idx}].layout = static_cast<int32_t>({self.codegen_layout(tensor.layout)});"
-                )
+                sizes_and_strides = [*tensor.size(), *tensor.stride()]
+                if sizes_and_strides:
+                    dims.append(", ".join(str(s) for s in sizes_and_strides) + ",")
+                layout = self.codegen_layout(tensor.layout)
 
                 if tensor.is_mkldnn:
                     opaque_metadata_tensor = torch.ops.mkldnn._get_mkldnn_serialized_md(
@@ -1420,7 +1455,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
                     opaque_metadata_list = opaque_metadata_tensor.tolist()
                     opaque_metadata_str = self.codegen_shape_tuple(opaque_metadata_list)
-                    self.prefix.writeline(
+                    opaque_metadata.append(
                         f"constants_info_[{idx}].opaque_metadata = {opaque_metadata_str};"
                     )
                 if name in V.graph.dynamo_flat_name_to_original_fqn:
@@ -1431,9 +1466,63 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     original_fqn = V.graph.allocated_constant_name[name]
                 else:
                     raise AssertionError("original_fqn must be set for constant")
-                self.prefix.writeline(
-                    f"""constants_info_[{idx}].original_fqn = "{original_fqn}";"""
+                entries.append(
+                    f'{{"{name}", &{dtype}, &{device_type}, {tensor.storage_offset()}, '
+                    f"{data_size}, {from_folded}, "
+                    f"torch::aot_inductor::ConstantType::{constant_type_str}, "
+                    f'{tensor.dim()}, {num_dims}, &{layout}, "{original_fqn}"}},'
                 )
+                num_dims += len(sizes_and_strides)
+            if entries:
+                self.prefix.writeline("static constexpr int64_t constants_dims[] = {")
+                with self.prefix.indent():
+                    # C++ has no zero-length arrays, and all constants may be 0-d.
+                    self.prefix.writelines(dims or ["0"])
+                self.prefix.splice(
+                    """
+                    };
+                    struct ConstantEntry {
+                        const char* name;
+                        const int32_t* dtype;
+                        const int32_t* device_type;
+                        int64_t offset;
+                        size_t data_size;
+                        bool from_folded;
+                        torch::aot_inductor::ConstantType type;
+                        int64_t ndim;
+                        size_t dims_offset;
+                        const int32_t* layout;
+                        const char* original_fqn;
+                    };
+                    static constexpr ConstantEntry constants[] = {
+                    """,
+                    strip=True,
+                )
+                with self.prefix.indent():
+                    self.prefix.writelines(entries)
+                self.prefix.splice(
+                    f"""
+                    }};
+                    for (size_t idx = 0; idx < {len(entries)}; ++idx) {{
+                        const auto& entry = constants[idx];
+                        auto& info = constants_info_[idx];
+                        const int64_t* sizes = constants_dims + entry.dims_offset;
+                        info.name = entry.name;
+                        info.dtype = *entry.dtype;
+                        info.device_type = *entry.device_type;
+                        info.offset = entry.offset;
+                        info.data_size = entry.data_size;
+                        info.from_folded = entry.from_folded;
+                        info.type = static_cast<int32_t>(entry.type);
+                        info.shape.assign(sizes, sizes + entry.ndim);
+                        info.stride.assign(sizes + entry.ndim, sizes + 2 * entry.ndim);
+                        info.layout = *entry.layout;
+                        info.original_fqn = entry.original_fqn;
+                    }}
+                    """,
+                    strip=True,
+                )
+                self.prefix.writelines(opaque_metadata)
             self.prefix.writeline("update_constants_map(std::move(constants_map));")
             self.prefix.writeline("update_constants_array(std::move(constants_array));")
 
@@ -1466,6 +1555,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
             self.prefix.writeline(
                 "this->kernels_ = std::make_unique<AOTInductorModelKernels>();"
             )
+            if config.aot_inductor.cudagraphs:
+                self.prefix.writeline("this->cudagraphs_ = true;")
 
         self.prefix.writeline("}")
 
@@ -1611,6 +1702,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
         prefix.writeline("#endif")
         prefix.writeline("#include <mutex>")
+        prefix.writeline("#include <torch/csrc/inductor/aoti_runtime/utils.h>")
         prefix.writeline(
             "#include <torch/csrc/inductor/aoti_runtime/cpu_triton_runtime_wrappers.h>"
         )
@@ -1635,6 +1727,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
         metadata: str | None = None,
         gpu: bool = False,
         cpp_definition: str | None = None,
+        # Ignored: a C++ wrapper compiles each Triton kernel from its source string, not
+        # from a module-level def (see defines_triton_kernels_as_code). Accepted to keep
+        # one signature across _define_kernel_helper implementations.
+        standalone: bool = False,
+        autotune_body: str | None = None,
     ):
         # Misnomer: `gpu` actually means "is this a Triton kernel?"
         if gpu:
@@ -1716,10 +1813,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 continue
 
             if is_constant_buffer:
-                # See NOTE(return_constant) above.
+                # See NOTE(return_constant) above. A constant-folding output can be
+                # a non-dense view (e.g. a transposed weight slice) that kernels were
+                # compiled against, so the clone must keep its strides.
                 self.wrapper_call.writeline(
                     "AOTI_TORCH_ERROR_CODE_CHECK("
-                    f"aoti_torch_clone({output}, &output_handles[{idx}]));"
+                    f"aoti_torch_clone_preserve_strides({output}, &output_handles[{idx}]));"
                 )
             else:
                 if output in output2idx:
@@ -1956,9 +2055,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
         stack_traces: OrderedSet[str] | None = None,
         profiling_args: Sequence[str | None] | None = None,
         output_handle: str | None = None,
+        tunable_dyn_dims_mask: tuple[bool, bool, bool, bool] | None = None,
     ) -> None:
         """debug_args kwarg allows CppWrapperCpuArrayRef to pass in wrapped arguments in
         place of args while preserving debug printer output."""
+        _ = tunable_dyn_dims_mask
         # We can do this unconditionally, since we cache this call.
         self.add_device_include(device)
 
@@ -2049,6 +2150,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             args,
             device,
             profiling_args=profiling_args,
+            tunable_dyn_dims_mask=extern_kernel.tunable_dyn_dims_mask,
         )
 
         if extern_kernel.python_kernel_name in (
@@ -2118,6 +2220,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             args,
             device,
             profiling_args=profiling_args,
+            tunable_dyn_dims_mask=fallback_kernel.tunable_dyn_dims_mask,
         )
         for raii_handle in output_raii_handles:
             self.writeline(raii_handle)
@@ -2131,6 +2234,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         device: str,
         stack_traces: OrderedSet[str] | None = None,
         profiling_args: Sequence[str | None] | None = None,
+        tunable_dyn_dims_mask: tuple[bool, bool, bool, bool] | None = None,
     ) -> None:
         if out_view:
             out_name = f"{out}_as_strided"
@@ -2147,6 +2251,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             stack_traces=stack_traces,
             profiling_args=profiling_args,
             output_handle=out_name,
+            tunable_dyn_dims_mask=tunable_dyn_dims_mask,
         )
 
     def _get_scatter_reduce_enum(self, reduce):
@@ -2418,6 +2523,20 @@ class CppWrapperCpu(PythonWrapperCodegen):
     def make_free_by_names(self, names_to_del: list[str]):
         return " ".join(f"{name}.reset();" for name in names_to_del)
 
+    def codegen_free_unused_outputs(self, node: ir.ExternKernelAlloc) -> None:
+        # Every multi-output extern kernel path declares an RAII handle per
+        # tensor output, but the scheduler never schedules a free for outputs it
+        # eliminated as dead, so they would otherwise stay alive until the
+        # wrapper returns.
+        unused = [
+            out.get_name()
+            for out in torch.utils._pytree.tree_leaves(node.outputs)
+            if isinstance(out, ir.MultiOutput)
+            and out.get_name() in V.graph.removed_buffers
+        ]
+        if unused:
+            self.writeline(self.make_free_by_names(unused))
+
     def codegen_exact_buffer_reuse(self, old_name: str, new_name: str, del_line: str):
         return f"auto {new_name} = std::move({old_name});  // reuse"
 
@@ -2610,7 +2729,15 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self,
+        name,
+        device,
+        dtype,
+        shape,
+        stride,
+        allocation_shape=None,
+        is_pinned=False,
+        borrow=False,
     ):
         """Emit C++ to allocate a tensor handle via aoti_torch_empty_strided.
 
@@ -2741,10 +2868,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         reinterpreted tensor data.  Callers of this function are responsible for saving
         the handle if persistent access is needed."""
 
-        d_size, d_stride, d_offset, d_dtype, collapsible = (
-            codegen_reinterpret_view_helper(data)
-        )
-
         dim = str(len(size))
         original_offset = offset
         offset = self.codegen_sizevar(offset)
@@ -2790,17 +2913,9 @@ class CppWrapperCpu(PythonWrapperCodegen):
             ]
             return f"RAIIAtenTensorHandle({tmp_AtenTensorHandle})", tmp_call_strs
 
-        collapsed = collapsible and original_offset == d_offset
-        if collapsed:
-            same_layout = size == d_size and stride == d_stride
-            base_dtype = d_dtype
-        else:
-            same_layout = (
-                size == data.layout.size
-                and stride == data.layout.stride
-                and original_offset == data.layout.offset
-            )
-            base_dtype = data.dtype
+        same_layout, base_dtype = codegen_reinterpret_view_layout_match(
+            data, size, stride, original_offset
+        )
 
         if same_layout:
             # pure dtypeview
@@ -3099,8 +3214,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
         outer_carried_inputs = [
             buf.codegen_reference() for buf in while_loop.carried_inputs
         ]
+        # Captured view references may be owning temporaries. Preserve one owner
+        # across the condition, body, and all iterations instead of deleting the
+        # same raw handle after the first subgraph call.
         outer_additional_inputs = [
-            buf.codegen_reference() for buf in while_loop.additional_inputs
+            self.create_tmp_raii_handle_var_if_needed(buf.codegen_reference())
+            for buf in while_loop.additional_inputs
         ]
         carried_output_names = self._get_while_loop_carried_output_names(while_loop)
         cond_result_name = f"{name}_cond_result"
@@ -3289,10 +3408,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
                         a.node.expr if isinstance(a, torch.SymInt) else a for a in arg
                     ]
                     new_int_args.extend([cexpr(expr) for expr in expressions])
-                # List[Scalar]
-                elif isinstance(arg_type.getElementType(), torch.NumberType):
-                    # Only treat int Scalar as dynamic
-                    is_int_type = [isinstance(a, int) for a in arg]
+                # List[Scalar] or List[Optional[Scalar]]
+                elif arg_type.getElementType() in (
+                    torch.NumberType.get(),
+                    torch.OptionalType(torch.NumberType.get()),
+                ):
+                    # Only treat int Scalar as dynamic. `bool` is an int
+                    # subclass but is serialized as_bools and prefilled statically.
+                    is_int_type = [type(a) is int for a in arg]
                     if any(is_int_type):
                         if not all(is_int_type):
                             raise AssertionError(
@@ -3474,8 +3597,20 @@ class CppWrapperCpu(PythonWrapperCodegen):
             ) or repr(t) in ("Layout", "MemoryFormat", "ScalarType", "SymFloat")
 
         def return_supported(t: torch.JitType) -> bool:
+            if isinstance(t, torch.ListType):
+                # batch_p2p_ops and the in-place coalesced collectives model
+                # Tensor[] returns through mutated inputs and placeholders
+                # rather than one IR output per element, so all collectives
+                # keep the Python callback.
+                return (
+                    isinstance(t.getElementType(), torch.TensorType)
+                    and op.namespace != "_c10d_functional"
+                )
             if isinstance(t, torch.OptionalType):
-                return isinstance(t.getElementType(), torch.TensorType)
+                elem = t.getElementType()
+                if isinstance(elem, torch.ListType):
+                    return return_supported(elem)
+                return isinstance(elem, torch.TensorType)
             return isinstance(t, (torch.NoneType, torch.TensorType))
 
         return all(arg_supported(a.real_type) for a in op._schema.arguments) and all(
@@ -3608,12 +3743,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         """Emit JIT-mode fallback kernel code (no-Python dispatcher or Python callback)."""
         if not isinstance(op_overload, torch._ops.OpOverload):
             raise AssertionError(type(op_overload))
-        for output in output_args:
-            if not (output is None or isinstance(output, str)):
-                raise AssertionError(
-                    "fallback kernels with runtime lookup currently only support tensor "
-                    "returns, not more complicated types (such as list-of-list-of-tensor)"
-                )
 
         # In non-AOT mode, we use aoti_torch_call_dispatcher if all the inputs and
         # outputs of the op can be represented with StableIValue.  This avoids the
@@ -3638,9 +3767,15 @@ class CppWrapperCpu(PythonWrapperCodegen):
             )
             return
 
-        # Otherwise, we call back into Python, which has some extra runtime overhead,
-        # but handles situations like list[Tensor] (currently unrepresentable via
-        # StableIValue).
+        for output in output_args:
+            if not (output is None or isinstance(output, str)):
+                raise AssertionError(
+                    "fallback kernels with runtime lookup currently only support tensor "
+                    "returns, not more complicated types (such as list-of-list-of-tensor)"
+                )
+
+        # Schemas outside native dispatch support, such as Tensor?[] returns,
+        # use a Python callback with some extra runtime overhead.
         self.generate_fallback_kernel_with_runtime_lookup_python(
             buf_name,
             python_kernel_name,
@@ -3650,13 +3785,16 @@ class CppWrapperCpu(PythonWrapperCodegen):
             outputs,
         )
 
-    def generate_scoped_gil_acquire(self, declarations_before_scope, lines_in_scope):
+    def generate_scoped_gil_acquire(
+        self, declarations_before_scope, lines_in_scope, lines_before_acquire=()
+    ):
         scoped_lines = IndentedBuffer()
         for declaration in declarations_before_scope:
             scoped_lines.writeline(declaration)
 
         scoped_lines.writeline("{")
         with scoped_lines.indent():
+            scoped_lines.writelines(lines_before_acquire)
             scoped_lines.writeline("py::gil_scoped_acquire_simple acquire;")
             scoped_lines.writelines(lines_in_scope.split("\n"))
         scoped_lines.writelines("}")
@@ -3849,6 +3987,8 @@ if (!custom_op_wrapper) {
         dispatch_lines.writeline("{")
 
         with dispatch_lines.indent():
+            if kernel_profile_enabled():
+                dispatch_lines.writeline(_record_function_handle_line(str(op_overload)))
             tmp_var_number = count()
 
             def parse_arg(arg_type: torch.JitType, codegen_arg: str) -> str:
@@ -3950,8 +4090,8 @@ if (!custom_op_wrapper) {
         self,
         op_overload: torch._ops.OpOverload,
         raw_args: Sequence[Any],
-        output_args: Sequence[str | None],
-        raw_outputs: Sequence[ir.Buffer],
+        output_args: _OUTPUT_ARGS_TYPE,
+        raw_outputs: Sequence[ir.Buffer | Sequence[ir.Buffer] | None],
     ) -> None:
         """Generate a JIT-only fallback call through c10::Dispatcher.
 
@@ -3963,17 +4103,21 @@ if (!custom_op_wrapper) {
         self.include_extra_header("ATen/core/jit_type.h")
         self.include_extra_header("torch/csrc/inductor/aoti_torch/utils.h")
 
+        flat_output_args = torch.utils._pytree.tree_leaves(output_args)
+        flat_raw_outputs = torch.utils._pytree.tree_leaves(raw_outputs)
         if raw_outputs:
             declarations_before_scope = [
                 f"RAIIAtenTensorHandle {output_arg};"
-                for output_arg, raw_output_arg in zip(output_args, raw_outputs)
+                for output_arg, raw_output_arg in zip(
+                    flat_output_args, flat_raw_outputs
+                )
                 if output_arg is not None
                 and not isinstance(raw_output_arg, ir.MutationOutput)
             ]
         else:
             declarations_before_scope = [
                 f"RAIIAtenTensorHandle {output_arg};"
-                for output_arg in output_args
+                for output_arg in flat_output_args
                 if output_arg is not None
             ]
 
@@ -3982,6 +4126,8 @@ if (!custom_op_wrapper) {
         dispatch_lines.writeline("{")
 
         with dispatch_lines.indent():
+            if kernel_profile_enabled():
+                dispatch_lines.writeline(_record_function_handle_line(str(op_overload)))
             tmp_var_number = count()
 
             def next_tmp(prefix: str) -> str:
@@ -4084,6 +4230,11 @@ if (!custom_op_wrapper) {
                         raise AssertionError(type(raw_arg))
                     list_var = next_tmp("tmp_list")
                     elem_type = arg_type.getElementType()
+                    # SymInts are concrete at runtime. Box a SymInt[] as an int
+                    # list, as eager dispatch does: kernels registered with an
+                    # int[] signature only unbox lists tagged as ints.
+                    if isinstance(elem_type, torch.SymIntType):
+                        elem_type = torch.IntType.get()
                     dispatch_lines.writeline(
                         f"c10::impl::GenericList {list_var}({type_expr(elem_type)});"
                     )
@@ -4179,16 +4330,57 @@ if (!custom_op_wrapper) {
             )
             dispatch_lines.writeline(f"op.callBoxed(&{stack_var});")
 
-            stack_idx = 0
-            for output_arg, raw_output_arg in zip(output_args, raw_outputs):
+            def is_list_return(t: torch.JitType) -> bool:
+                if isinstance(t, torch.OptionalType):
+                    t = t.getElementType()
+                return isinstance(t, torch.ListType)
+
+            returns = op_overload._schema.returns
+            if len(returns) == 1 and is_list_return(returns[0].real_type):
+                # A lone Tensor[]? return that was None when traced has outputs [None].
+                single_output = None if output_args == [None] else output_args
+                outputs_by_return = [(single_output, raw_outputs)]
+            else:
+                outputs_by_return = zip(output_args, raw_outputs)
+
+            for stack_idx, (schema_return, (output_arg, raw_output_arg)) in enumerate(
+                zip(returns, outputs_by_return)
+            ):
                 if isinstance(raw_output_arg, ir.MutationOutput):
                     continue
-                if output_arg is not None:
+                return_type = schema_return.real_type
+                if is_list_return(return_type):
+                    is_optional = isinstance(return_type, torch.OptionalType)
+                    if output_arg is None and is_optional:
+                        # A Tensor[]? that was None when traced: nothing to unpack.
+                        continue
+                    if not isinstance(output_arg, list):
+                        raise AssertionError(
+                            f"Expected tensor-list outputs, got {output_arg}"
+                        )
+                    if not isinstance(raw_output_arg, (list, tuple)):
+                        raise AssertionError(
+                            f"Expected tensor-list output buffers, got {raw_output_arg}"
+                        )
+                    list_var = next_tmp("returned_list")
+                    dispatch_lines.writeline(
+                        f"auto {list_var} = std::move({stack_var}[{stack_idx}]).toTensorList();"
+                    )
+                    dispatch_lines.writeline(
+                        f"TORCH_CHECK({list_var}.size() == {len(output_arg)}, "
+                        f'"{op_overload._schema.name} return {stack_idx} expected '
+                        f'{len(output_arg)} tensors, got ", {list_var}.size());'
+                    )
+                    for idx, name in enumerate(output_arg):
+                        dispatch_lines.writeline(
+                            f"{name} = torch::aot_inductor::new_tensor_handle("
+                            f"at::Tensor({list_var}.get({idx})));"
+                        )
+                elif output_arg is not None:
                     dispatch_lines.writeline(
                         f"{output_arg} = torch::aot_inductor::new_tensor_handle("
                         f"std::move({stack_var}[{stack_idx}]).toTensor());"
                     )
-                stack_idx += 1
 
         dispatch_lines.writeline("}")
         self.writelines(dispatch_lines.getvalue().splitlines())
@@ -4289,8 +4481,16 @@ if (!custom_op_wrapper) {
                 for output_arg in output_args  # type: ignore[arg-type]
                 if output_arg is not None
             ]
+        # The record opens the block ahead of the GIL acquisition: acquiring the
+        # GIL is often the dominant cost of this fallback, so an event starting
+        # after it would hide the very thing being profiled.
+        lines_before_acquire = (
+            [_record_function_handle_line(str(op_overload))]
+            if kernel_profile_enabled()
+            else []
+        )
         scope_gil_acquire = self.generate_scoped_gil_acquire(
-            declarations_before_scope, lines
+            declarations_before_scope, lines, lines_before_acquire
         )
         self.writelines(scope_gil_acquire)
 
@@ -4323,6 +4523,10 @@ if (!custom_op_wrapper) {
         )
 
         extern_kernel_node_index = len(V.extern_kernel_nodes) - 1
+        enable_kernel_profile = kernel_profile_enabled()
+        if enable_kernel_profile:
+            self.writeline(EnterKernelProfileScopeLine(self))
+            self.write_record_function_handle(str(op_overload))
         self.writeline(
             f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_proxy_executor_call_function(proxy_executor, "
             f"{extern_kernel_node_index}, "
@@ -4331,6 +4535,8 @@ if (!custom_op_wrapper) {
             f"{len(tensor_call_args)}, "
             f"{tensor_call_str}));"
         )
+        if enable_kernel_profile:
+            self.writeline(ExitKernelProfileScopeLine(self))
 
     def codegen_runtime_lookup_tensor_call_args(
         self, tensor_call_args: Sequence[str]
@@ -4447,8 +4653,7 @@ if (!custom_op_wrapper) {
 
             # Handle optional tensors as a special case, as above.
             if isinstance(element_type, torch.TensorType):
-                base_handle = self.val_to_arg_str(val, element_type)
-                return f"&temporary_reference({base_handle}.get())"
+                return f"&temporary_reference({arg_str}.get())"
 
             var_name = f"var_{next(self.arg_var_id)}"
             if isinstance(element_type, torch.DeviceObjType):
@@ -4632,16 +4837,11 @@ if (!custom_op_wrapper) {
         kernel_name: str,
         profiling_args: Sequence[str | None] | None = None,
     ):
-        sanitized = kernel_name.replace("::", "_").replace(".", "_")
         if profiling_args:
             ivalue_lines, inputs_vec = _profiling_ivalue_lines(
-                sanitized, profiling_args
+                _record_function_var(kernel_name), profiling_args
             )
             self.writelines(ivalue_lines)
-            self.writeline(
-                f'RAIIAtenRecordFunctionHandle record_{sanitized}_("{kernel_name}", nullptr, {inputs_vec});'
-            )
+            self.writeline(_record_function_handle_line(kernel_name, inputs_vec))
         else:
-            self.writeline(
-                f'RAIIAtenRecordFunctionHandle record_{sanitized}_("{kernel_name}", nullptr);'
-            )
+            self.writeline(_record_function_handle_line(kernel_name))

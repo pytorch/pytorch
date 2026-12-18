@@ -59,6 +59,7 @@ import sys
 import textwrap
 import types
 import typing
+from dataclasses import dataclass
 from enum import auto, Enum
 from functools import lru_cache
 from pathlib import Path
@@ -69,6 +70,7 @@ import torch._guards
 from torch._utils_internal import get_file_path_2
 
 from . import config
+from ._source_range_format import format_source_range
 from .utils import counters
 
 
@@ -76,7 +78,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from torch._dynamo.variables import VariableTracker
-    from torch._guards import CompileId
+    from torch._guards import CompileId, Guard, Source
 
     from .output_graph import DynamoTracerOutput
     from .symbolic_convert import InstructionTranslatorBase
@@ -100,6 +102,7 @@ _EXCEPTION_STATE_ATTRS_TO_DROP = frozenset(
         "_torch_dynamo_tracer_output",
         "first_useful_frame",
         "frame_exec_strategy",
+        "input_realization_failure",
     )
 )
 
@@ -309,12 +312,21 @@ class BackendCompilerFailed(ShortenTraceback):
         super().__init__(msg, first_useful_frame=first_useful_frame)
 
 
+@dataclass(frozen=True)
+class InputRealizationFailure:
+    source: Source
+    value: object
+    guards: tuple[Guard, ...]
+
+
 # NOTE: important invariant! Almost any exception handler that handles Unsupported
 # should NOT suppress the exception if skip_frame is set!
 # skip_frame is used by symbolic_convert.py to bubble up Unsupported exceptions to convert_frame to cause
 # a frame skip. Once the Unsupported exn is in convert_frame, we will always skip, so skip_frame
 # won't be checked
 class Unsupported(TorchDynamoException):
+    input_realization_failure: InputRealizationFailure | None = None
+
     def __init__(
         self,
         msg: str,
@@ -326,6 +338,7 @@ class Unsupported(TorchDynamoException):
         real_stack: StackSummary | None = None,
         preserve_skip_frame_after_inline: bool = False,
         apply_to_code: bool = True,
+        input_realization_failure: InputRealizationFailure | None = None,
     ) -> None:
         super().__init__(msg)
         if not real_stack:
@@ -335,6 +348,7 @@ class Unsupported(TorchDynamoException):
         self.skip_frame = skip_frame
         self.preserve_skip_frame_after_inline = preserve_skip_frame_after_inline
         self.apply_to_code = apply_to_code
+        self.input_realization_failure = input_realization_failure
         self.category: str | None = None
         self.add_to_stats()
         self.gb_type: str | None = gb_type
@@ -613,6 +627,22 @@ def raise_value_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
     raise_observed_exception(ValueError, tx, args=[msg])
 
 
+def raise_name_error(tx: InstructionTranslatorBase, name: str) -> NoReturn:
+    """Raise a NameError as an observed exception during tracing.
+
+    `kwargs` keeps the built exception's `.name` set to `name`, matching what
+    CPython sets; test_exceptions.py asserts it.
+    """
+    from .variables import ConstantVariable
+
+    raise_observed_exception(
+        NameError,
+        tx,
+        args=[f"name '{name}' is not defined"],
+        kwargs={"name": ConstantVariable.create(name)},
+    )
+
+
 def handle_observed_exception(tx: Any) -> None:
     # This is essentially exception handling code, equivalent of this pseudo code
     #
@@ -782,6 +812,7 @@ def unimplemented(
     skip_frame: bool = False,
     preserve_skip_frame_after_inline: bool = False,
     apply_to_code: bool = True,
+    input_realization_failure: InputRealizationFailure | None = None,
 ) -> NoReturn:
     """
     Called within dynamo to cause a graph break.
@@ -803,14 +834,16 @@ def unimplemented(
     options: dict[str, Any] = {
         "preserve_skip_frame_after_inline": preserve_skip_frame_after_inline,
         "apply_to_code": apply_to_code,
+        "input_realization_failure": input_realization_failure,
     }
     if from_exc is not _NOTHING:
         past_real_stack = None
         if hasattr(from_exc, "real_stack"):
             past_real_stack = from_exc.real_stack
         options["real_stack"] = past_real_stack
-        if isinstance(from_exc, Unsupported):
+        if isinstance(from_exc, (Unsupported, StepUnsupported)):
             msg = f"{from_exc.msg}\n\n*** While handling this graph break, another graph break occurred: ***\n\n{msg}"
+        if isinstance(from_exc, Unsupported):
             # noqa: GB_REGISTRY
             raise Unsupported(msg, gb_type, skip_frame, **options)
         # noqa: GB_REGISTRY
@@ -845,14 +878,12 @@ def augment_exc_message_with_hop_name(exc: Exception, msg: str) -> str:
 
 
 def augment_exc_message(exc: Exception, msg: str = "\n", export: bool = False) -> None:
-    import traceback
-
     exc.innermost_user_frame_summary = None  # type: ignore[attr-defined]
 
     real_stack = get_real_stack(exc)
     if real_stack is not None and len(real_stack) > 0:
         exc.innermost_user_frame_summary = real_stack[-1]  # type: ignore[attr-defined]
-        msg += f"\nfrom user code:\n {''.join(traceback.format_list(real_stack))}"
+        msg += f"\nfrom user code:\n {format_user_stack(real_stack)}"
 
     if config.replay_record_enabled and hasattr(exc, "record_filename"):
         msg += (
@@ -899,6 +930,68 @@ def augment_exc_message(exc: Exception, msg: str = "\n", export: bool = False) -
         exc.args = (new_msg,) + exc.args[1:]
 
 
+_MAX_USER_STACK_SOURCE_LINES = 5
+
+
+def _format_frame_summary(frame: FrameSummary) -> str:
+    lineno = frame.lineno
+    colno = getattr(frame, "colno", None)
+    end_colno = getattr(frame, "end_colno", None)
+    end_lineno = getattr(frame, "end_lineno", None)
+    if end_lineno is None:
+        end_lineno = lineno
+
+    line_count = (
+        end_lineno - lineno + 1
+        if lineno is not None and end_lineno is not None
+        else None
+    )
+    if (
+        lineno is not None
+        and colno is not None
+        and end_colno is not None
+        and line_count is not None
+        and 1 <= line_count <= _MAX_USER_STACK_SOURCE_LINES
+        and (end_lineno != lineno or end_colno > colno)
+    ):
+        source_range = format_source_range(
+            frame.filename,
+            lineno,
+            end_lineno,
+            colno,
+            end_colno,
+            function_name=frame.name,
+        )
+        if source_range:
+            header = f'  File "{frame.filename}", line {lineno}, in {frame.name}\n'
+            source_range = textwrap.dedent(source_range).rstrip("\n")
+            return header + textwrap.indent(source_range, "    ") + "\n"
+
+    if line_count is not None and line_count > _MAX_USER_STACK_SOURCE_LINES:
+        # Keep the fallback bounded and avoid markers that bypass our display-width
+        # handling.
+        frame = FrameSummary(
+            frame.filename,
+            frame.lineno,
+            frame.name,
+            line=frame.line,
+        )
+    return "".join(format_list([frame]))
+
+
+class _UserStackSummary(StackSummary):
+    def format_frame_summary(self, frame_summary: FrameSummary, **kwargs: Any) -> str:
+        return _format_frame_summary(frame_summary)
+
+
+def format_user_stack(stack: StackSummary | list[FrameSummary]) -> str:
+    summary = _UserStackSummary()
+    # StackSummary.from_list() normalizes any legacy tuple entries, but it
+    # constructs StackSummary directly rather than preserving subclasses.
+    summary.extend(StackSummary.from_list(stack))
+    return "".join(summary.format())
+
+
 def get_exc_message(
     e: Exception, compile_id: CompileId
 ) -> tuple[str | None, int | None]:
@@ -921,17 +1014,22 @@ def _extract_stack_with_positions() -> StackSummary:
     frame = sys._getframe(1)
     while frame is not None:
         code = frame.f_code
-        # colno/end_colno kwargs were added to FrameSummary in 3.11
         kwargs: dict[str, Any] = {}
-        if sys.version_info >= (3, 11) and frame.f_lasti >= 0:
+        lineno = frame.f_lineno
+        if frame.f_lasti >= 0:
             positions = list(code.co_positions())
             idx = frame.f_lasti // 2
             if idx < len(positions):
-                _, _, kwargs["colno"], kwargs["end_colno"] = positions[idx]
+                start_lineno, end_lineno, colno, end_colno = positions[idx]
+                if start_lineno is not None:
+                    lineno = start_lineno
+                kwargs["end_lineno"] = end_lineno
+                kwargs["colno"] = colno
+                kwargs["end_colno"] = end_colno
         stack.append(
             FrameSummary(
                 code.co_filename,
-                frame.f_lineno,
+                lineno,
                 code.co_name,
                 lookup_line=False,
                 **kwargs,
@@ -1059,7 +1157,7 @@ def format_error_msg_verbose(
             + "=" * 10
             + "\n\n"
         )
-        msg += "".join(format_list(real_stack))
+        msg += format_user_stack(real_stack)
         msg += "\n"
         msg += "=" * 10
 
