@@ -5207,6 +5207,27 @@ print("DONE", flush=True)
         self.assertEqual(targets["carveout"], [cu_count - carveout], info)
         self.assertEqual(targets["no_carveout_again"], [], info)
 
+    @skipCUDAIfNotRocm
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    def test_sm_carveout_bounds_rocm(self, device) -> None:
+        if _get_torch_rocm_version() < (10, 0):
+            self.skipTest("SM carveout bounds check applies to SM_COUNT_TARGET on ROCm 10.0 or later")
+        cu_count = torch.cuda.get_device_properties(device).multi_processor_count
+        x = torch.randn(256, 256, device=device, dtype=torch.float32).to(e4m3_type)
+        y = torch.randn(256, 256, device=device, dtype=torch.float32).to(e4m3_type).t()
+        scale = torch.ones((), device=device, dtype=torch.float32)
+
+        try:
+            torch._C._set_sm_carveout_experimental(cu_count)
+            with self.assertRaisesRegex(RuntimeError, r"SM carveout must be between 0 and \d+"):
+                torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+
+            torch._C._set_sm_carveout_experimental(cu_count - 1)
+            torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+        finally:
+            torch._C._set_sm_carveout_experimental(None)
+
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_inplace_tunableop(self, device):
