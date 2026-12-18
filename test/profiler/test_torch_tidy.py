@@ -20,6 +20,7 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     run_tests,
     set_warn_always_context,
+    skipIfTorchDynamo,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
 )
@@ -820,6 +821,10 @@ class TestTorchTidyProfiler(TestCase):
                         observed_state.get(parameter.storage().data_ptr(), []),
                     )
 
+    @skipIfTorchDynamo(
+        "Dynamo inlines the empty _optimizer_step_code hook, so the profiler "
+        "does not see the Python call it uses to collect optimizer metadata."
+    )
     def test_optimizer(self):
         inputs = torch.rand(10)
         with torch.profiler.profile(with_stack=True, profile_memory=True) as p:
