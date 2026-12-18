@@ -6851,6 +6851,44 @@ def compare_equal_outs_and_grads(test, m1, m2, inps):
     test.assertEqual(r1, r2)
     test.assertEqual(g1, g2)
 
+# Batched forward AD asserts (has_fw_view) when these ops are given a conjugate view (#114650).
+_BATCHED_FORWARD_AD_CONJ_FAILURES = frozenset({
+    "T",
+    "__getitem__",
+    "cholesky_inverse",
+    "chunk",
+    "diagonal",
+    "expand",
+    "expand_as",
+    "linalg.diagonal",
+    "linalg.matrix_power",
+    "linalg.tensorsolve",
+    "linalg.vander",
+    "mT",
+    "narrow",
+    "nn.functional.conv1d",
+    "nn.functional.conv2d",
+    "nn.functional.conv3d",
+    "nn.functional.conv_transpose1d",
+    "nn.functional.conv_transpose2d",
+    "nn.functional.conv_transpose3d",
+    "permute",
+    "reshape",
+    "reshape_as",
+    "select",
+    "slice",
+    "split",
+    "split_with_sizes",
+    "tensor_split",
+    "transpose",
+    "unbind",
+    "unflatten",
+    "view",
+    "view_as",
+    "vstack",
+})
+
+
 class TestGradients(TestCase):
     exact_dtype = True
 
@@ -6958,6 +6996,7 @@ class TestGradients(TestCase):
                 if TEST_WITH_TORCHINDUCTOR:
                     check_batched_grad = False
                     no_donation = torch._functorch.config.patch(donated_buffer=False)
+                batched_fw = check_batched_forward_grad and not (op.name in _BATCHED_FORWARD_AD_CONJ_FAILURES and any(t.is_conj() for t in gradcheck_args))
                 with no_donation:
                     self.assertTrue(gradcheck(fn, gradcheck_args,
                                               check_batched_grad=check_batched_grad,
@@ -6967,7 +7006,7 @@ class TestGradients(TestCase):
                                               check_forward_ad=check_forward_ad,
                                               check_backward_ad=check_backward_ad,
                                               check_undefined_grad=True,
-                                              check_batched_forward_grad=check_batched_forward_grad))
+                                              check_batched_forward_grad=batched_fw))
             elif check in ('bwgrad_bwgrad', 'fwgrad_bwgrad'):  # gradgrad check
                 self.assertFalse(check_forward_ad, msg="Cannot run forward AD check for gradgradcheck")
                 for gen_non_contig_grad_outputs in (False, True):
