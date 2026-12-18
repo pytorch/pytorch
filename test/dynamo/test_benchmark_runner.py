@@ -571,18 +571,25 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
             yield
 
     @contextlib.contextmanager
-    def _mock_whisper(self, model):
+    def _mock_whisper_processor(self, config):
         from benchmarks.dynamo import huggingface_llm_models as llm
         from transformers import WhisperFeatureExtractor
 
         # Truncates the benchmark's 30 seconds of audio to the tiny model's 1 second.
         feature_extractor = WhisperFeatureExtractor(
-            feature_size=model.config.num_mel_bins, chunk_length=1
+            feature_size=config.num_mel_bins, chunk_length=1
         )
+        with mock.patch.object(
+            llm.WhisperProcessor, "from_pretrained", return_value=feature_extractor
+        ):
+            yield
+
+    @contextlib.contextmanager
+    def _mock_whisper(self, model):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
         with (
-            mock.patch.object(
-                llm.WhisperProcessor, "from_pretrained", return_value=feature_extractor
-            ),
+            self._mock_whisper_processor(model.config),
             mock.patch.object(
                 llm.WhisperForConditionalGeneration,
                 "from_pretrained",
@@ -799,6 +806,35 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
                     *extra,
                 ],
             )
+
+    @parametrize("training", (True, False))
+    def test_whisper_turbo_sweep(self, training):
+        runner = self.huggingface.HuggingfaceRunner()
+        # Isolate the training filter from the separate CPU skip list.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(vars(common)),
+            mock.patch.dict(os.environ),
+            mock.patch.dict(runner._skip["device"], cpu=set()),
+            mock.patch.object(common, "print_summary"),
+            mock.patch.object(subprocess, "check_call") as launch,
+        ):
+            args = common.parse_args(
+                [
+                    "-dcpu",
+                    "--backend=eager",
+                    "--performance",
+                    "--training" if training else "--inference",
+                    "--filter=^openai/whisper-",
+                    f"--output={tmp}/results.csv",
+                ]
+            )
+            common.run(runner, args)
+        models = {call.args[0][-1] for call in launch.call_args_list}
+        expected = {"--only=openai/whisper-tiny"}
+        if not training:
+            expected.add("--only=openai/whisper-large-v3-turbo")
+        self.assertEqual(models, expected)
 
     @parametrize("mode", ("prefill", "decode"))
     def test_phase_requires_inference_backend(self, mode):
@@ -1735,6 +1771,23 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
 
 
 class TestHuggingFaceWhisperDevice(HuggingFaceLLMPhaseTestCase):
+    def test_checkpoint_dtype(self, device):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        # whisper-large-v3-turbo has a float16 checkpoint.
+        turbo = llm.HF_LLM_MODELS["openai/whisper-large-v3-turbo"]
+        self.assertIs(turbo, llm.WhisperBenchmark)
+        checkpoint = _tiny_whisper().half()
+        with (
+            tempfile.TemporaryDirectory() as path,
+            self._mock_whisper_processor(checkpoint.config),
+        ):
+            checkpoint.save_pretrained(path)
+            model, _ = llm.WhisperBenchmark.get_model_and_inputs(path, device)
+        self.assertEqual(
+            {parameter.dtype for parameter in model.parameters()}, {torch.float32}
+        )
+
     def test_generate_inputs(self, device):
         runner = self.huggingface.HuggingfaceRunner()
         runner.args = common.parse_args(
