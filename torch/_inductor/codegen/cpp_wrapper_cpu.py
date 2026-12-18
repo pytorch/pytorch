@@ -323,6 +323,117 @@ class DeferredCpuTritonCallWrapper:
                 {kernel_member});
             """)
 
+    def _should_embed(self, info: dict[str, Any]) -> bool:
+        if (
+            not V.graph.aot_mode
+            or V.graph.device_type != "cpu"
+            or config.aot_inductor.package_cpp_only
+            or config.aot_inductor.embed_kernel_binary is False
+        ):
+            return False
+        kernel_asm = info.get("kernel_asm")
+        if kernel_asm is None:
+            return False
+        if "Sleef_" in kernel_asm:
+            from ..cpp_builder import get_fbcode_sleef_pic_archive
+
+            if get_fbcode_sleef_pic_archive() is None:
+                return False
+        return True
+
+    def _collect_direct_kernel_args(
+        self,
+        wrapper_arg_names: list[str],
+        arg_types: list[Any],
+        signature: dict[str, Any],
+        constant_names: list[str],
+    ) -> tuple[list[str], list[tuple[str, str, str, Any]]]:
+        """Return (c_param_types, direct_arg_specs) for the compiled CPU Triton symbol.
+
+        Each direct_arg_spec is (wrapper_name, sig_type, kind, arg_type).
+        """
+        arg_type_map = dict(zip(wrapper_arg_names, arg_types))
+        constant_set = OrderedSet(constant_names)
+        c_param_types: list[str] = []
+        direct_args: list[tuple[str, str, str, Any]] = []
+        for name, ty in signature.items():
+            if ty == "constexpr" or name in constant_set or name not in arg_type_map:
+                continue
+            if isinstance(ty, str) and ty.startswith("*"):
+                c_param_types.append("void*")
+                direct_args.append((name, ty, "ptr", arg_type_map[name]))
+            else:
+                cpp_ty = _TRITON_CPU_SCALAR_TY_TO_CPP.get(ty)
+                if cpp_ty is None:
+                    raise ValueError(
+                        f"Unsupported Triton CPU scalar type '{ty}' for arg '{name}'"
+                    )
+                c_param_types.append(cpp_ty)
+                direct_args.append((name, ty, "scalar", arg_type_map[name]))
+        c_param_types.extend(["uint32_t"] * 6)
+        return c_param_types, direct_args
+
+    def _generate_direct_launch(
+        self,
+        wrapper: CppWrapperCpu,
+        prefix: IndentedBuffer,
+        unique_symbol: str,
+        direct_args: list[tuple[str, str, str, Any]],
+        num_cpu_threads: int = 1,
+    ) -> None:
+        prefix.writeline("(void)kernels_;")
+        prefix.writeline("(void)cubin_dir_;")
+
+        call_exprs: list[str] = []
+        for idx, (name, ty, kind, arg_type) in enumerate(direct_args):
+            if kind == "ptr":
+                local_name = f"_triton_arg_{idx}"
+                prefix.writeline(f"void* {local_name} = {name}.data_ptr();")
+            else:
+                local_name = self._emit_scalar_arg_local(
+                    wrapper, prefix, idx, name, ty, arg_type
+                )
+            call_exprs.append(local_name)
+
+        arg_prefix = (", ".join(call_exprs) + ", ") if call_exprs else ""
+        prefix.splice(
+            f"""\
+            if (grid_0 == 1 && grid_1 == 1 && grid_2 == 1) {{
+                {unique_symbol}({arg_prefix}0u, 0u, 0u, 1u, 1u, 1u);
+                return;
+            }}
+            """
+        )
+        if num_cpu_threads == 1:
+            prefix.splice(
+                f"""\
+                for (uint32_t _gz = 0; _gz < grid_2; ++_gz) {{
+                    for (uint32_t _gy = 0; _gy < grid_1; ++_gy) {{
+                        for (uint32_t _gx = 0; _gx < grid_0; ++_gx) {{
+                            {unique_symbol}({arg_prefix}_gx, _gy, _gz, grid_0, grid_1, grid_2);
+                        }}
+                    }}
+                }}
+                """
+            )
+        else:
+            prefix.splice(
+                f"""\
+                uint64_t _total_grid = static_cast<uint64_t>(grid_0) * grid_1 * grid_2;
+                uint64_t _grid_xy = static_cast<uint64_t>(grid_0) * grid_1;
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(static) num_threads({num_cpu_threads})
+                #endif
+                for (uint64_t _gi = 0; _gi < _total_grid; ++_gi) {{
+                    uint32_t _gz = static_cast<uint32_t>(_gi / _grid_xy);
+                    uint64_t _rem = _gi % _grid_xy;
+                    uint32_t _gy = static_cast<uint32_t>(_rem / grid_0);
+                    uint32_t _gx = static_cast<uint32_t>(_rem % grid_0);
+                    {unique_symbol}({arg_prefix}_gx, _gy, _gz, grid_0, grid_1, grid_2);
+                }}
+                """
+            )
+
     def generate(self, wrapper: CppWrapperCpu) -> None:
         from torch._inductor.codecache import CpuTritonKernelCache
 
@@ -332,7 +443,7 @@ class DeferredCpuTritonCallWrapper:
                 f"CpuTritonKernelCache not populated for '{self.kernel_name}': "
                 "the autotune block did not save this kernel. Check that "
                 "config.triton.autotune_at_compile_time is True and the Triton "
-                "CPU backend emits a launcher .so exporting `run_from_nativert`."
+                "CPU backend emits host assembly or a NativeRT launcher."
             )
 
         signature = info["signature"]
@@ -340,13 +451,50 @@ class DeferredCpuTritonCallWrapper:
         wrapper_arg_names, arg_types, inductor_meta = self._resolve_wrapper_args(info)
 
         prefix = wrapper.prefix
+        if self._should_embed(info):
+            unique_symbol = f"__aoti_cpu_triton_{self.kernel_name}"
+            c_param_types, direct_args = self._collect_direct_kernel_args(
+                wrapper_arg_names,
+                arg_types,
+                signature,
+                info.get("constant_names", []),
+            )
+            prefix.writeline("#if !defined(_WIN32)")
+            prefix.writeline(
+                f'extern "C" __attribute__((visibility("hidden"))) '
+                f"void {unique_symbol}({', '.join(c_param_types)});"
+            )
+            prefix.writeline("#else")
+            prefix.writeline(
+                f'extern "C" void {unique_symbol}({", ".join(c_param_types)});'
+            )
+            prefix.writeline("#endif")
+            self._write_wrapper_signature(
+                prefix, wrapper_arg_names, arg_types, signature
+            )
+            with prefix.indent():
+                self._generate_grid(prefix, inductor_meta, info)
+                self._generate_direct_launch(
+                    wrapper,
+                    prefix,
+                    unique_symbol,
+                    direct_args,
+                    num_cpu_threads=num_cpu_threads,
+                )
+            prefix.writeline("}")
+            wrapper._embedded_cpu_triton_kernels[self.kernel_name] = unique_symbol
+            return
+
+        kernel_so_path, launcher_so_path = CpuTritonKernelCache.ensure_so_paths(
+            self.kernel_name
+        )
         self._write_wrapper_signature(prefix, wrapper_arg_names, arg_types, signature)
         with prefix.indent():
             self._generate_grid(prefix, inductor_meta, info)
             self._generate_load_kernel(
                 prefix,
-                info["kernel_so_path"],
-                info["launcher_so_path"],
+                kernel_so_path,
+                launcher_so_path,
                 info["kernel_symbol"],
             )
             self._generate_launch(
@@ -360,8 +508,8 @@ class DeferredCpuTritonCallWrapper:
         prefix.writeline("}")
 
         # Register .so artifacts so the AOTI packager picks them up.
-        V.graph.wrapper_code.additional_files.append(info["kernel_so_path"])
-        V.graph.wrapper_code.additional_files.append(info["launcher_so_path"])
+        V.graph.wrapper_code.additional_files.append(kernel_so_path)
+        V.graph.wrapper_code.additional_files.append(launcher_so_path)
 
 
 def _ivalue_conversion(ivalue_var: str, to_ivalue_call: str) -> list[str]:
@@ -490,6 +638,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # `call_<k>` emission. A kernel may be defined without being called.
         self._cpu_triton_kernel_names: OrderedSet[str] = OrderedSet()
         self._cpu_triton_call_wrappers: dict[str, DeferredCpuTritonCallWrapper] = {}
+        self._embedded_cpu_triton_kernels: dict[str, str] = {}
         self.used_cached_devices: OrderedSet[str] = OrderedSet()
         self.used_cached_dtypes: OrderedSet[str] = OrderedSet()
         self.used_cached_layouts: OrderedSet[str] = OrderedSet()
