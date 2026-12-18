@@ -6,6 +6,7 @@ import contextvars
 import functools
 import itertools
 import platform
+import threading
 import uuid
 import warnings
 import weakref
@@ -985,7 +986,7 @@ class _Handle:
 
 class _Holder:
     def __init__(self) -> None:
-        self.handles: dict[int, _Handle | None] = {}
+        self.handles: dict[GraphExecGroup | int, _Handle | None] = {}
 
 
 class _CheckpointFrame:
@@ -997,12 +998,12 @@ class _CheckpointFrame:
         # backward, the entries in the dict are cleared alongside the Holder
         # which will be removed when the SavedVariable is cleared.
         self.recomputed: DefaultDict[
-            int, weakref.WeakKeyDictionary[_Handle, torch.Tensor]
+            GraphExecGroup | int, weakref.WeakKeyDictionary[_Handle, torch.Tensor]
         ] = defaultdict(weakref.WeakKeyDictionary)
         # We need both recomp_counter and recomputed since they can diverge
         # https://github.com/pytorch/pytorch/pull/90105#discussion_r1135889885
-        self.recomp_counter: DefaultDict[int, int] = defaultdict(int)
-        self.is_recomputed: DefaultDict[int, bool] = defaultdict(bool)
+        self.recomp_counter: DefaultDict[GraphExecGroup | int, int] = defaultdict(int)
+        self.is_recomputed: DefaultDict[GraphExecGroup | int, bool] = defaultdict(bool)
 
         # See Rule 5
         self.early_stop = early_stop
@@ -1375,6 +1376,8 @@ class _checkpoint_hook(_checkpoint_internal_hook):
                     gid = int(uuid.uuid4())
 
             if not frame.is_recomputed[gid]:
+                if isinstance(gid, GraphExecGroup):
+                    gid._register_frame(frame)
                 args = frame.get_inputs()
 
                 try:
@@ -2118,10 +2121,40 @@ class GraphExecGroup:
     In particular, any two backward call cannot use the same saved activation for
     gradient computation.
 
+    Exiting the context manager deterministically releases any unconsumed
+    recomputed activations cached on tracked checkpoint frames for this group,
+    preventing partial ``retain_graph=True`` backwards (such as split-backward
+    pipelining) from pinning unused activations until a later backward frees the
+    autograd graph.
+
     .. note::
         This context manager only affects checkpoint with use_reentrant=False, and
         is a no-op otherwise.
     """
+
+    def __init__(self) -> None:
+        self._frames: list[weakref.ReferenceType[_CheckpointFrame]] = []
+        self._lock = threading.Lock()
+
+    def _register_frame(self, frame: _CheckpointFrame) -> None:
+        with self._lock:
+            self._frames.append(weakref.ref(frame))
+
+    def _clear(self) -> None:
+        with self._lock:
+            frames = self._frames
+            self._frames = []
+        for frame_ref in frames:
+            frame = frame_ref()
+            if frame is None:
+                continue
+            frame.recomputed.pop(self, None)
+            frame.is_recomputed.pop(self, None)
+            frame.recomp_counter.pop(self, None)
+            for weak_holder in frame.weak_holders:
+                holder = weak_holder()
+                if holder is not None:
+                    holder.handles.pop(self, None)
 
     def __enter__(self) -> Self:
         if torch._C._get_graph_exec_group() is not None:
@@ -2133,7 +2166,10 @@ class GraphExecGroup:
         return self
 
     def __exit__(self, *args: object) -> None:
-        torch._C._set_graph_exec_group(None)
+        try:
+            torch._C._set_graph_exec_group(None)
+        finally:
+            self._clear()
 
     @classmethod
     def _get_current_group(cls) -> GraphExecGroup | None:
