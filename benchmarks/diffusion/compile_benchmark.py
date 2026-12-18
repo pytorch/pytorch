@@ -1,20 +1,14 @@
-"""
-Compile benchmarks for diffusion model transformers.
+"""Repeatable torch.compile benchmarks for pretrained diffusion pipelines.
 
-These models have large numbers of repeated transformer blocks, leading to high
-cold-start compile times under full-model compilation. This makes them good
-candidates for regional/hierarchical compilation strategies that reduce compile
-time by compiling individual blocks instead of the full model.
+Each requested scenario runs in a fresh worker with an isolated compiler cache.
+The parent process writes one CSV summary and a JSON-lines artifact compatible
+with the PyTorch OSS benchmark database.
 
-But if you are looking to reduce the cold start time for full models, these are
-excellent candidates.
-
-Example:
-    python compile_benchmark.py --model auraflow --mode full
+Examples:
+    python compile_benchmark.py --model auraflow --mode full --cudagraphs
     python compile_benchmark.py --model flux --mode full --backend eager
-
-Install gguf for AuraFlow, ftfy for Wan, and sentencepiece and protobuf for LTX.
-If you see issues downloading models, try running pip uninstall hf_xet.
+    python compile_benchmark.py --model tiny_stable_diffusion --mode all \
+        --check-outputs --output results.csv
 """
 
 from __future__ import annotations
@@ -50,6 +44,7 @@ if TYPE_CHECKING:
 MODES = ("eager", "full", "regional", "hierarchical")
 OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
 STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
+DEFAULT_OUTPUT = "diffusion_benchmark.csv"
 BENCHMARK_NAME = "PyTorch diffusion pipeline benchmark"
 
 
@@ -349,12 +344,26 @@ def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     return device, dtype
 
 
+def _validate_device(device: str) -> None:
+    try:
+        parsed = torch.device(device)
+    except RuntimeError as error:
+        raise ValueError(f"invalid device {device!r}: {error}") from error
+    # torch.device can truncate an out-of-range index to a signed byte.
+    if str(parsed) != device:
+        raise ValueError(f"invalid device index in {device!r}")
+    if parsed.type == "cpu":
+        return
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None or accelerator.type != parsed.type:
+        raise ValueError(f"device {device!r} is unavailable")
+    if parsed.index is not None and parsed.index >= torch.accelerator.device_count():
+        raise ValueError(f"device index out of range for {device!r}")
+
+
 def _resolve_device_and_dtype(scenario: Scenario) -> tuple[str, str, torch.dtype]:
     device, dtype_name = _device_and_dtype_names(scenario)
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(
-            f"{scenario.model.name} requires CUDA, but CUDA is unavailable"
-        )
+    _validate_device(device)
     return device, dtype_name, _dtype_from_name(dtype_name)
 
 
@@ -912,28 +921,28 @@ def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
             f"invalid output boundary: {scenario.workload.output_boundary}"
         )
     if scenario.execution.warmups < 0:
-        raise ValueError("warmups must be non-negative")
+        raise ValueError("--warmups must be non-negative")
     if scenario.execution.repetitions < 1:
-        raise ValueError("repetitions must be positive")
+        raise ValueError("--repetitions must be positive")
     timeout = scenario.execution.timeout_s
     if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be finite and positive")
+        raise ValueError("--timeout must be finite and positive")
     if (
         scenario.execution.num_threads is not None
         and scenario.execution.num_threads < 1
     ):
-        raise ValueError("num_threads must be positive")
+        raise ValueError("--num-threads must be positive")
     if scenario.execution.cudagraphs:
         if os.environ.get("TORCHINDUCTOR_CUDAGRAPH_OR_ERROR", "1") != "1":
             raise ValueError("Unset TORCHINDUCTOR_CUDAGRAPH_OR_ERROR or set it to 1")
         if scenario.mode == "eager":
             raise ValueError("CUDA graphs cannot be enabled for eager execution")
         if scenario.execution.backend != "inductor":
-            raise ValueError("CUDA graphs require the inductor backend")
+            raise ValueError("--cudagraphs requires --backend inductor")
         if not device.startswith("cuda"):
-            raise ValueError("CUDA graphs require a CUDA device")
+            raise ValueError(f"--cudagraphs requires a CUDA device, got {device}")
         if scenario.execution.warmups < 1:
-            raise ValueError("CUDA graphs require at least one warmup request")
+            raise ValueError("--cudagraphs requires at least one warmup request")
 
 
 def execute_scenario(
@@ -1094,6 +1103,8 @@ def execute_scenario(
             "autotune_local": inductor_config.autotune_local_cache,
             "autotune_remote": inductor_config.autotune_remote_cache,
             "bundled_autotune_remote": inductor_config.bundled_autotune_remote_cache,
+            "gemm_autotune_remote": inductor_config.remote_gemm_autotune_cache,
+            "dynamo_pgo_local": torch._dynamo.config.automatic_dynamic_local_pgo,
             "dynamo_pgo_remote": torch._dynamo.config.automatic_dynamic_remote_pgo,
         },
     }
@@ -1390,7 +1401,6 @@ def run_worker_process(
         failure["pid"] = process.pid
         return failure
     result.setdefault("torch", {"version": torch.__version__})
-    result["output_check"] = "not requested"
     return result
 
 
@@ -1745,195 +1755,261 @@ def write_outputs(csv_path: str | Path, results: list[dict[str, Any]]) -> Path:
     return json_output
 
 
-# The legacy CLI below is retained until the worker and reporting paths are wired up.
-def compile_model(model, mode, block_types, backend="inductor"):
-    from torch._higher_order_ops.invoke_subgraph import mark_compile_region
-
-    if mode == "full":
-        model.compile(backend=backend, fullgraph=True, mode="reduce-overhead")
-    elif mode == "regional":
-        for submod in model.modules():
-            if isinstance(submod, block_types):
-                print("Compiling", submod.__class__)
-                submod.compile(backend=backend, fullgraph=True)
-    elif mode == "hierarchical":
-        for submod in model.modules():
-            if isinstance(submod, block_types):
-                submod.__class__.forward = mark_compile_region(submod.__class__.forward)
-        model.compile(backend=backend, fullgraph=True)
-
-
-def bench(run_fn, warmup_steps=1, bench_steps=50):
-    run_fn(warmup_steps)
-    t0 = time.perf_counter()
-    run_fn(bench_steps)
-    t1 = time.perf_counter()
-    print(f"{t1 - t0:.3f}s")
-
-
-def auraflow_benchmark(mode, backend="inductor"):
-    import diffusers
-    from diffusers import (
-        AuraFlowPipeline,
-        AuraFlowTransformer2DModel,
-        GGUFQuantizationConfig,
+def _execution_from_args(args: argparse.Namespace) -> ExecutionConfig:
+    return ExecutionConfig(
+        backend=args.backend,
+        cudagraphs=args.cudagraphs,
+        warmups=args.warmups,
+        repetitions=args.repetitions,
+        timeout_s=args.timeout,
+        device=args.device,
+        dtype=args.dtype,
+        num_threads=args.num_threads,
     )
 
-    transformer = AuraFlowTransformer2DModel.from_single_file(
-        "https://huggingface.co/city96/AuraFlow-v0.3-gguf/blob/main/aura_flow_0.3-Q2_K.gguf",
-        quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
-        torch_dtype=torch.bfloat16,
-    )
-    pipe = AuraFlowPipeline.from_pretrained(
-        "fal/AuraFlow-v0.3",
-        torch_dtype=torch.bfloat16,
-        transformer=transformer,
-    ).to("cuda")
 
-    block_types = (
-        diffusers.models.transformers.auraflow_transformer_2d.AuraFlowSingleTransformerBlock,
-        diffusers.models.transformers.auraflow_transformer_2d.AuraFlowJointTransformerBlock,
-    )
-    compile_model(pipe.transformer, mode, block_types, backend)
-
-    def run(steps):
-        pipe("A cute pony", width=512, height=512, num_inference_steps=steps)
-
-    bench(run)
+def _selected_modes(values: list[str]) -> tuple[str, ...]:
+    if "all" in values and len(values) != 1:
+        raise ValueError("--mode all cannot be combined with another --mode")
+    modes = MODES if "all" in values else tuple(values)
+    if len(modes) != len(set(modes)):
+        raise ValueError("each mode may be requested only once")
+    return modes
 
 
-def wan_benchmark(mode, backend="inductor"):
-    import diffusers
-    import numpy as np
-    from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
-    from diffusers.utils import load_image
-    from transformers import CLIPVisionModel
-
-    model_id = "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"
-    image_encoder = CLIPVisionModel.from_pretrained(
-        model_id, subfolder="image_encoder", torch_dtype=torch.float32
-    )
-    vae = AutoencoderKLWan.from_pretrained(
-        model_id, subfolder="vae", torch_dtype=torch.float32
-    )
-    pipe = WanImageToVideoPipeline.from_pretrained(
-        model_id, vae=vae, image_encoder=image_encoder, torch_dtype=torch.bfloat16
-    ).to("cuda")
-
-    image = load_image(
-        "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/astronaut.jpg"
-    )
-    max_area = 480 * 832
-    aspect_ratio = image.height / image.width
-    mod_value = pipe.vae_scale_factor_spatial * pipe.transformer.config.patch_size[1]
-    height = round(np.sqrt(max_area * aspect_ratio)) // mod_value * mod_value
-    width = round(np.sqrt(max_area / aspect_ratio)) // mod_value * mod_value
-    image = image.resize((width, height))
-
-    prompt = (
-        "An astronaut hatching from an egg, on the surface of the moon, the darkness and depth of space realised in "
-        "the background. High quality, ultrarealistic detail and breath-taking movie-like camera shot."
-    )
-    negative_prompt = "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy background, three legs, many people in the background, walking backwards"
-
-    block_types = (diffusers.models.transformers.transformer_wan.WanTransformerBlock,)
-    compile_model(pipe.transformer, mode, block_types, backend)
-
-    def run(steps):
-        pipe(
-            image=image,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            height=height,
-            width=width,
-            num_frames=33,
-            num_inference_steps=steps,
-            guidance_scale=5.0,
+def _run_scenarios(
+    scenarios: list[Scenario], output: Path, check_outputs: bool
+) -> tuple[list[dict[str, Any]], list[str]]:
+    log_dir = output.with_name(output.stem + "_logs")
+    if log_dir.is_symlink():
+        raise ValueError(f"cannot write worker logs to {log_dir}")
+    results = []
+    sample_paths: dict[str, Path] = {}
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="diffusion-benchmark-", ignore_cleanup_errors=True
+        ) as temporary:
+            root = Path(temporary)
+            for index, scenario in enumerate(scenarios):
+                scenario_dir = root / str(index)
+                scenario_dir.mkdir()
+                result_path = scenario_dir / "result.json"
+                sample_path = scenario_dir / "output.pt"
+                sample_paths[scenario.scenario_id] = sample_path
+                config_path = scenario_dir / "config.json"
+                _write_json(
+                    config_path,
+                    {
+                        "scenario": _scenario_to_dict(scenario),
+                        "result_path": str(result_path),
+                        "sample_path": str(sample_path) if check_outputs else None,
+                    },
+                )
+                cache_dir = scenario_dir / "compiler-cache"
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TORCHINDUCTOR_CACHE_DIR": str(cache_dir),
+                        "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "0",
+                        "TORCH_COMPILE_FORCE_DISABLE_CACHES": "0",
+                        "TRITON_CACHE_DIR": str(cache_dir / "triton"),
+                        "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
+                        "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+                        "TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE": "0",
+                        "TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE": "0",
+                        "TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE": "0",
+                        "TORCHINDUCTOR_BUNDLED_AUTOTUNE_REMOTE_CACHE": "0",
+                        "TORCH_DYNAMO_AUTOMATIC_DYNAMIC_REMOTE_PGO": "0",
+                    }
+                )
+                command = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--worker",
+                    str(config_path),
+                ]
+                print(f"Running {scenario.scenario_id} in a fresh worker")
+                log = log_dir / f"{index}-{scenario.mode}.log"
+                result = run_worker_process(
+                    scenario,
+                    command,
+                    result_path,
+                    log,
+                    scenario.execution.timeout_s,
+                    env,
+                )
+                if result["status"] == "success":
+                    result["output_check"] = "not requested"
+                results.append(result)
+                print(f"{scenario.scenario_id}: {result['status']}")
+            if check_outputs:
+                _compare_outputs(scenarios, results, sample_paths)
+    except BaseException as error:
+        reason = (
+            "run interrupted"
+            if isinstance(error, (KeyboardInterrupt, SystemExit))
+            else f"{type(error).__name__}: {error}"
         )
-
-    bench(run)
-
-
-def ltx_benchmark(mode, backend="inductor"):
-    import diffusers
-    from diffusers import LTXConditionPipeline
-
-    pipe = LTXConditionPipeline.from_pretrained(
-        "Lightricks/LTX-Video-0.9.7-dev", torch_dtype=torch.bfloat16
-    ).to("cuda")
-    pipe.vae.enable_tiling()
-
-    height = 512 - (512 % pipe.vae_spatial_compression_ratio)
-    width = 704 - (704 % pipe.vae_spatial_compression_ratio)
-
-    prompt = "The video depicts a winding mountain road covered in snow, with a single vehicle traveling along it. The road is flanked by steep, rocky cliffs and sparse vegetation. The landscape is characterized by rugged terrain and a river visible in the distance. The scene captures the solitude and beauty of a winter drive through a mountainous region."
-    negative_prompt = "worst quality, inconsistent motion, blurry, jittery, distorted"
-
-    block_types = (
-        diffusers.models.transformers.transformer_ltx.LTXVideoTransformerBlock,
+        for result in results:
+            if (
+                check_outputs
+                and result["status"] == "success"
+                and result["output_check"] == "not requested"
+            ):
+                result.update(
+                    status="failed",
+                    error=f"output comparison not completed: {reason}",
+                    output_check="not completed",
+                )
+        raise
+    finally:
+        if results:
+            write_outputs(output, results)
+        # A partial run still has pending logs and may need the previous logs
+        # for interrupted or unstarted scenarios.
+        if results and len(results) == len(scenarios):
+            current_logs = {
+                f"{index}-{scenario.mode}.log"
+                for index, scenario in enumerate(scenarios)
+            }
+            for stale in log_dir.glob("*.log"):
+                index_text, _, mode = stale.stem.partition("-")
+                if (
+                    stale.name not in current_logs
+                    and index_text.isdecimal()
+                    and mode in MODES
+                    and not stale.is_symlink()
+                    and stale.is_file()
+                ):
+                    stale.unlink()
+    errors = validate_scenario_results(
+        [scenario.scenario_id for scenario in scenarios], results
     )
-    compile_model(pipe.transformer, mode, block_types, backend)
-
-    def run(steps):
-        pipe(
-            conditions=None,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            width=width,
-            height=height,
-            num_frames=121,
-            num_inference_steps=steps,
-            generator=torch.Generator().manual_seed(0),
-            output_type="latent",
-        )
-
-    bench(run)
+    return results, errors
 
 
-def flux_benchmark(mode, backend="inductor"):
-    import diffusers
-    from diffusers import FluxPipeline
-
-    pipe = FluxPipeline.from_pretrained(
-        "black-forest-labs/FLUX.1-dev",
-        torch_dtype=torch.bfloat16,
-    ).to("cuda")
-
-    prompt = "A cat holding a sign that says hello world"
-
-    block_types = (
-        diffusers.models.transformers.transformer_flux.FluxTransformerBlock,
-        diffusers.models.transformers.transformer_flux.FluxSingleTransformerBlock,
-    )
-    compile_model(pipe.transformer, mode, block_types, backend)
-
-    def run(steps):
-        pipe(
-            prompt,
-            height=1024,
-            width=1024,
-            guidance_scale=3.5,
-            num_inference_steps=steps,
-            max_sequence_length=512,
-        )
-
-    bench(run)
-
-
-BENCHMARKS = {
-    "auraflow": auraflow_benchmark,
-    "wan": wan_benchmark,
-    "ltx": ltx_benchmark,
-    "flux": flux_benchmark,
-}
-
-
-if __name__ == "__main__":
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--model", choices=BENCHMARKS, required=True)
-    parser.add_argument("--mode", choices=MODES, required=True)
-    parser.add_argument("--backend", default="inductor")
-    args = parser.parse_args()
-    BENCHMARKS[args.model](args.mode, args.backend)
+    parser.add_argument("--model", choices=RECIPES, required=True)
+    parser.add_argument(
+        "--mode",
+        choices=(*MODES, "all"),
+        action="append",
+        required=True,
+        help="compilation strategy; repeat to run several, or pass all alone",
+    )
+    parser.add_argument("--backend", default="inductor", help="torch.compile backend")
+    parser.add_argument(
+        "--cudagraphs",
+        action="store_true",
+        help="enable CUDA graphs in compiled modes; needs inductor, CUDA, a warmup",
+    )
+    parser.add_argument("--warmups", type=int, default=1)
+    parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=3600.0,
+        help="seconds per scenario, including checkpoint downloads",
+    )
+    parser.add_argument(
+        "--device", default="auto", help="auto uses the recipe default device"
+    )
+    parser.add_argument(
+        "--dtype", choices=("auto", "float32", "float16", "bfloat16"), default="auto"
+    )
+    parser.add_argument("--num-threads", type=int)
+    parser.add_argument(
+        "--check-outputs", action="store_true", help="compare compiled with eager"
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help="CSV summary path; JSON records use the same stem with a .json suffix",
+    )
+    return parser
+
+
+def _exit_on_signal(signum: int, frame: Any) -> None:
+    # The default handler would end this process without killing workers, which
+    # run in their own sessions; raising lets run_worker_process reap them.
+    raise SystemExit(128 + signum)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "--worker":
+        return _worker_main(argv[1])
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        csv_output, json_output = _output_paths(args.output)
+        modes = _selected_modes(args.mode)
+        if args.check_outputs and "eager" not in modes:
+            raise ValueError("--check-outputs requires --mode eager or --mode all")
+        recipe = RECIPES[args.model]
+        execution = _execution_from_args(args)
+        if execution.cudagraphs and modes == ("eager",):
+            raise ValueError("CUDA graphs require at least one compiled mode")
+        if modes != ("eager",) and execution.backend not in torch._dynamo.list_backends(
+            exclude_tags=None
+        ):
+            raise ValueError(f"Invalid backend: {execution.backend!r}")
+        eager_execution = dataclasses.replace(execution, cudagraphs=False)
+        scenarios = [
+            Scenario(
+                recipe.model,
+                recipe.workload,
+                eager_execution if mode == "eager" else execution,
+                mode,
+            )
+            for mode in modes
+        ]
+        device, _ = _device_and_dtype_names(scenarios[0])
+        for scenario in scenarios:
+            _validate_worker_scenario(scenario, device)
+        _validate_device(device)
+        # Fail before the first worker rather than losing every result at the end.
+        try:
+            csv_output.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise ValueError(f"cannot create {csv_output.parent}: {error}") from error
+        for path in (csv_output, json_output):
+            target = path if path.exists() else path.parent
+            if path.is_dir() or not os.access(target, os.W_OK):
+                raise ValueError(f"cannot write {path}")
+        log_dir = csv_output.with_name(csv_output.stem + "_logs")
+        if log_dir.is_symlink() or (
+            log_dir.exists()
+            and (not log_dir.is_dir() or not os.access(log_dir, os.W_OK | os.X_OK))
+        ):
+            raise ValueError(f"cannot write worker logs to {log_dir}")
+        for index, scenario in enumerate(scenarios):
+            log = log_dir / f"{index}-{scenario.mode}.log"
+            if log.is_symlink() or (log.exists() and not log.is_file()):
+                raise ValueError(f"cannot write worker log {log}")
+    except ValueError as error:
+        parser.error(str(error))
+    if "full" in modes and not execution.cudagraphs:
+        print("Full mode runs without CUDA graphs.")
+    signals = [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+    previous = {signum: signal.signal(signum, _exit_on_signal) for signum in signals}
+    try:
+        _, errors = _run_scenarios(scenarios, csv_output, args.check_outputs)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    print(f"CSV: {args.output}")
+    print(f"JSON: {json_output}")
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
