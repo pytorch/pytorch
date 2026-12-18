@@ -2465,7 +2465,7 @@ class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
 
     @classmethod
     def backend_str(cls, device) -> str:
-        return "nccl"
+        return "nccl2"
 
     @property
     def device_type(self) -> str:
