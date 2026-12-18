@@ -132,6 +132,10 @@ Both denoiser recipes use `diffusers`. The full SD3.5 pipeline also needs
 and rejects dynamic shifting. Tests with a stub transformer and scheduler
 cover the input contract, timestep cycling and precision settings.
 
+Tiny SD3 and local checkpoint integration tests in
+`test/dynamo/test_diffusion_compile_benchmark.py` require `diffusers` and skip
+when it is absent. They use randomly initialized weights and need no downloads.
+
 ## Measurement boundaries
 
 - Checkpoint downloads and device runtime startup happen before model setup
