@@ -9,10 +9,12 @@
 
 #include <perfetto.h>
 
+#include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -152,6 +154,7 @@ void emitJsonExtraData(
 }
 } // namespace
 
+// NOLINTNEXTLINE(misc-use-internal-linkage): called from cuspy_python.cpp.
 std::string cuspyEncodePftrace(
     int64_t base_ns,
     const std::vector<PftraceTrack>& tracks,
@@ -329,11 +332,11 @@ std::string cuspyEncodePftrace(
       // those render stages. The extension type is absent from the
       // amalgamation, so emit by field id.
       if (g.gpu_corr_offsets) {
-        const int32_t off = g.gpu_corr_offsets[i];
-        const int32_t end = g.gpu_corr_offsets[i + 1];
+        const int64_t off = g.gpu_corr_offsets[i];
+        const int64_t end = g.gpu_corr_offsets[i + 1];
         if (end > off) {
           auto* gc = te->BeginNestedMessage<protozero::Message>(3000);
-          for (int32_t j = off; j < end; ++j) {
+          for (int64_t j = off; j < end; ++j) {
             gc->AppendVarInt(1, static_cast<uint64_t>(g.gpu_corr_ids[j]));
           }
         }
@@ -365,8 +368,8 @@ std::string cuspyEncodePftrace(
         }
       }
       for (const auto& a : g.json_annos) {
-        const int32_t off = a.offsets[i];
-        const int32_t len = a.offsets[i + 1] - off;
+        const int64_t off = a.offsets[i];
+        const int64_t len = a.offsets[i + 1] - off;
         if (len > 0) {
           emitJsonBlob(te, a.buffer + off, static_cast<size_t>(len));
         }
@@ -383,6 +386,16 @@ std::string cuspyEncodePftrace(
   }
 
   // GPU Render Stages: one packet per GPU op, on its (gpu_id, hw_queue) lane.
+  const int64_t* memcpy_bytes = nullptr;
+  if (stages.memcpy_count) {
+    for (const auto& e : stages.extra) {
+      if (e.key == "bytes") {
+        memcpy_bytes = e.vals;
+        break;
+      }
+    }
+  }
+  fmt::memory_buffer bw_buf;
   for (size_t i = 0; i < stages.n; ++i) {
     auto* pkt = trace->add_packet();
     pkt->set_timestamp(static_cast<uint64_t>(stages.ts[i]));
@@ -404,9 +417,9 @@ std::string cuspyEncodePftrace(
     // viewer draws them as flow arrows (the CUDA-graph node->node dependency
     // DAG).
     if (stages.event_wait_offsets) {
-      const int32_t off = stages.event_wait_offsets[i];
-      const int32_t end = stages.event_wait_offsets[i + 1];
-      for (int32_t j = off; j < end; ++j) {
+      const int64_t off = stages.event_wait_offsets[i];
+      const int64_t end = stages.event_wait_offsets[i + 1];
+      for (int64_t j = off; j < end; ++j) {
         gse->add_event_wait_ids(stages.event_wait_ids[j]);
       }
     }
@@ -454,11 +467,53 @@ std::string cuspyEncodePftrace(
     // Per-row collective-descriptor JSON, spread as extra_data (mirrors the
     // chrome path spreading metadata into the GPU op's args).
     if (stages.meta_offsets) {
-      const int32_t off = stages.meta_offsets[i];
-      const int32_t len = stages.meta_offsets[i + 1] - off;
+      const int64_t off = stages.meta_offsets[i];
+      const int64_t len = stages.meta_offsets[i + 1] - off;
       if (len > 0) {
         emitJsonExtraData(
             gse, stages.meta_buffer + off, static_cast<size_t>(len));
+      }
+    }
+    for (const auto& e : stages.enum_extra) {
+      if (i < e.offset || i - e.offset >= e.count) {
+        continue;
+      }
+      const auto value = e.vals[i - e.offset];
+      auto* ed = gse->add_extra_data();
+      ed->set_name(e.key);
+      if (value >= 0 && static_cast<size_t>(value) < e.dense_names.size() &&
+          !e.dense_names[static_cast<size_t>(value)].empty()) {
+        ed->set_value(e.dense_names[static_cast<size_t>(value)]);
+      } else if (!e.sparse_names.empty()) {
+        const auto name = e.sparse_names.find(value);
+        if (name != e.sparse_names.end()) {
+          ed->set_value(name->second);
+        } else {
+          ed->set_value(std::to_string(value));
+        }
+      } else {
+        ed->set_value(std::to_string(value));
+      }
+    }
+    if (memcpy_bytes && i >= stages.memcpy_offset &&
+        i - stages.memcpy_offset < stages.memcpy_count) {
+      if (memcpy_bytes[i] == 0) {
+        auto* ed = gse->add_extra_data();
+        ed->set_name("bytes");
+        ed->set_value("0");
+      }
+      if (stages.dur[i] > 0) {
+        auto* ed = gse->add_extra_data();
+        ed->set_name("memory bandwidth (GB/s)");
+        if (memcpy_bytes[i] == 0) {
+          ed->set_value("0.0");
+        } else {
+          const auto bandwidth = static_cast<double>(memcpy_bytes[i]) /
+              static_cast<double>(stages.dur[i]);
+          bw_buf.clear();
+          fmt::format_to(std::back_inserter(bw_buf), "{}", bandwidth);
+          ed->set_value(bw_buf.data(), bw_buf.size());
+        }
       }
     }
   }

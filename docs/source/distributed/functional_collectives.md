@@ -48,6 +48,18 @@ gathered = funcol.all_gather_single(tensor, gather_dim=0, group=mesh)
 ```
 
 ```{eval-rst}
+.. autofunction:: reduce
+```
+
+```{eval-rst}
+.. autofunction:: gather_single
+```
+
+```{eval-rst}
+.. autofunction:: scatter_single
+```
+
+```{eval-rst}
 .. autofunction:: permute_tensor
 ```
 

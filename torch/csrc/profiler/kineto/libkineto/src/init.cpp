@@ -25,7 +25,6 @@
 #ifdef HAS_XPUPTI
 #include "plugin/xpupti/XpuptiActivityApi.h"
 #include "plugin/xpupti/XpuptiActivityProfiler.h"
-#include "plugin/xpupti/XpuptiProfilerMacros.h"
 #include "plugin/xpupti/XpuptiScopeProfilerConfig.h"
 #endif
 #include "libkineto.h"
@@ -56,7 +55,8 @@ static bool shouldPreloadCuptiInstrumentation() {
 using namespace KINETO_NAMESPACE;
 extern "C" {
 
-void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
+void libkineto_register(bool cpuOnly) {
+  const bool hasDeviceToTrace = !cpuOnly;
   // Start with initializing the log level
   const char* logLevelEnv = getenv("KINETO_LOG_LEVEL");
   if (logLevelEnv) {
@@ -73,29 +73,33 @@ void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
     const bool registerOssDaemon = libkineto::isDaemonEnvVarSet() &&
         !ConfigLoader::hasDaemonConfigLoaderFactory();
     if (registerOssDaemon) {
-      LOG(INFO) << "Registering daemon config loader, cpuOnly = " << cpuOnly;
+      LOG(INFO) << "Registering daemon config loader, hasDeviceToTrace = "
+                << hasDeviceToTrace;
       DaemonConfigLoader::registerFactory();
     }
 #endif
 
 #ifdef HAS_CUPTI
-    if (!cpuOnly && shouldPreloadCuptiInstrumentation()) {
+    if (hasDeviceToTrace && shouldPreloadCuptiInstrumentation()) {
       CuptiActivityApi::forceLoadCupti();
     }
 #endif // HAS_CUPTI
 
 #ifdef HAS_ROCTRACER
-    if (!cpuOnly) {
+    // rocprofiler-sdk must be configured before the HSA runtime creates its
+    // queues, or it never sees their kernel dispatches. So unlike PTI below,
+    // the tool registers here, even in a process that only profiles the CPU.
+    if (hasDeviceToTrace) {
       RocprofLogger::ensureRegistered();
     }
 #endif
 
     ConfigLoader& config_loader = api.configLoader();
-    api.registerProfiler(
-        std::make_unique<ActivityProfilerProxy>(cpuOnly, config_loader));
+    api.registerProfiler(std::make_unique<ActivityProfilerProxy>(
+        hasDeviceToTrace, config_loader));
 
 #ifdef HAS_CUPTI_PM_SAMPLING
-    if (!cpuOnly) {
+    if (hasDeviceToTrace) {
       libkineto::api().registerProfilerFactory(
           []() -> std::unique_ptr<IActivityProfiler> {
             return std::make_unique<CuptiPMSamplingProfiler>();
@@ -104,21 +108,25 @@ void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
 #endif
 
 #ifdef HAS_XPUPTI
-    if (!cpuOnly) {
+    if (hasDeviceToTrace) {
+      // PTI is first touched when a trace that allows GPU tracing configures
+      // the profiler. PyTorch sessions that request only CPU activity never
+      // start it. Configs without DEVICE_TRACING_ENABLED, such as on-demand
+      // ones, allow it.
       api.registerProfilerFactory([]() -> std::unique_ptr<IActivityProfiler> {
-        XPUPTI_CALL(
-            ptiViewGPULocalAvailable(),
-            /*error_message=*/"Failed to enable Kineto Profiler on XPU.");
         XpuptiScopeProfilerConfig::registerFactory();
         return std::make_unique<XPUActivityProfiler>();
       });
     }
 #endif // HAS_XPUPTI
   }
+}
 
+void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
+  libkineto_register(cpuOnly);
 #if __linux__
   if (libkineto::isDaemonEnvVarSet()) {
-    api.initProfilerIfRegistered();
+    libkineto::api().initProfilerIfRegistered();
     VLOG(0) << "libkineto profilers activated";
   }
 #endif

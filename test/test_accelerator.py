@@ -3,11 +3,16 @@
 import gc
 import operator
 import sys
+import threading
+import time
 import unittest
 from contextlib import nullcontext
 
 import torch
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyOn,
+)
 from torch.testing._internal.common_utils import (
     NoTest,
     run_tests,
@@ -177,6 +182,13 @@ class TestAccelerator(TestCase):
         self.assertEqual(torch.accelerator.current_stream(), src_prev_stream)
         self.assertEqual(torch.accelerator.current_stream(dst_device), dst_prev_stream)
 
+        with dst_prev_stream:
+            self.assertEqual(torch.accelerator.current_device_index(), dst_device)
+            self.assertEqual(torch.accelerator.current_stream(), dst_prev_stream)
+        self.assertEqual(torch.accelerator.current_stream(dst_device), dst_prev_stream)
+        self.assertEqual(torch.accelerator.current_device_index(), src_device)
+        self.assertEqual(torch.accelerator.current_stream(), src_prev_stream)
+
     # Non-blocking MPS=>CPU copies currently return unpinned storage
     @xfailIfMPS
     def test_pin_memory_on_non_blocking_copy(self):
@@ -293,6 +305,49 @@ class TestAccelerator(TestCase):
         torch.accelerator.reset_peak_memory_stats()
         self.assertEqual(torch.accelerator.max_memory_allocated(), prev_max_allocated)
         self.assertEqual(torch.accelerator.max_memory_reserved(), prev_max_reserved)
+
+    def _heartbeats_during(self, call):
+        x = torch.randn(4096, 4096, device=self.device_type)
+        for _ in range(2):
+            torch.accelerator.synchronize()
+            start = time.perf_counter()
+            x @ x
+            torch.accelerator.synchronize()
+            per_matmul = time.perf_counter() - start
+        torch.empty(64 << 20, dtype=torch.uint8, device=x.device)
+        beats, stop = [], threading.Event()
+
+        def heartbeat():
+            while not stop.is_set():
+                beats.append(time.perf_counter())
+                time.sleep(0.001)
+
+        thread = threading.Thread(target=heartbeat)
+        thread.start()
+        try:
+            for _ in range(max(1, int(0.5 / per_matmul))):
+                x @ x
+            start = time.perf_counter()
+            call()
+            end = time.perf_counter()
+        finally:
+            stop.set()
+            thread.join()
+        return sum(start < t < end for t in beats)
+
+    @onlyOn(("cuda", "xpu"))
+    def test_empty_cache_releases_gil(self):
+        module = torch.get_device_module(self.device_type)
+        for empty_cache in (torch.accelerator.empty_cache, module.empty_cache):
+            self.assertGreaterEqual(self._heartbeats_during(empty_cache), 5)
+
+    @onlyOn(("cuda", "xpu"))
+    def test_mem_pool_teardown_releases_gil(self):
+        module = torch.get_device_module(self.device_type)
+        pools = [module.MemPool()]
+        with module.use_mem_pool(pools[0]):
+            torch.empty(64 << 20, dtype=torch.uint8, device=self.device_type)
+        self.assertGreaterEqual(self._heartbeats_during(pools.clear), 5)
 
     def test_get_memory_info(self):
         free_bytes, total_bytes = torch.accelerator.get_memory_info()

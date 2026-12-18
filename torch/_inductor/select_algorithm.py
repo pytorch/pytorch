@@ -42,7 +42,8 @@ from torch._inductor.utils import clear_on_fresh_cache
 from torch.utils._filelock import FileLock
 from torch.utils._ordered_set import OrderedSet
 
-from ..utils._sympy.functions import CeilDiv, Max, Min
+from ..utils._sympy.functions import CeilDiv, FloorDiv, Max, Min
+from ..utils._sympy.symbol import symbol_is_type, SymT
 from . import config, ir
 from .autotune_process import (
     AsyncAutotuner,
@@ -62,8 +63,9 @@ from .codegen.common import (
     WorkspaceArg,
     WorkspaceZeroMode,
 )
+from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
-from .codegen.subgraph import SubgraphChoiceCaller
+from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     texpr,
     TMACompatibilityChecker,
@@ -78,11 +80,13 @@ from .codegen.triton_utils import (
     triton_meta_device_props,
 )
 from .codegen.wrapper import pexpr
+from .compile_worker.subproc_pool import SubprocException
 from .exc import CUDACompileError
 from .fx_utils import count_flops_fx
 from .ir import ChoiceCaller, PrimitiveInfoType
 from .ops_handler import StoreMode
 from .runtime.hints import TritonMeta
+from .runtime.tiling import pointwise_prefixes
 from .runtime.triton_compat import HAS_WARP_SPEC
 from .runtime.triton_heuristics import FixedGrid
 from .utils import (
@@ -131,6 +135,15 @@ class KernelNamespace:
 extern_kernels = KernelNamespace()
 
 WORKSPACE_ARG_PLACEHOLDER = "ws_placeholder"
+
+
+def _normalize_workspace_args(
+    workspace_arg: WorkspaceArg | None = None,
+    workspace_args: Sequence[WorkspaceArg] = (),
+) -> tuple[WorkspaceArg, ...]:
+    if workspace_arg is None:
+        return tuple(workspace_args)
+    return (workspace_arg, *workspace_args)
 
 
 @dataclasses.dataclass
@@ -462,6 +475,7 @@ class ModificationWrapper(V.WrapperHandler):  # type: ignore[name-defined]
     def load(self, name: str, index: sympy.Expr):
         """Handle loading from tensor or fixed input."""
         if name not in self.fixed_inputs:
+            self.kernel._record_negative_offset(name, index)
             index_str = self._process_indexing(index)
             var = self._add_kernel_input(name)
             buffer = V.graph.get_buffer(name)
@@ -604,6 +618,7 @@ class TritonTemplateKernel(TritonKernel):
         epilogue_fn=identity,
         subgraphs: list[ir.ComputedBuffer] | None = None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         prologue_loads_all_named_inputs=False,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
@@ -620,7 +635,7 @@ class TritonTemplateKernel(TritonKernel):
                     f"TMA template output rank must be in {supported_ranks}, "
                     f"got {output_rank}"
                 )
-            prefixes = ("x", "y", "z")
+            prefixes = tuple(reversed(pointwise_prefixes(output_rank)))
             tiling = dict(zip(prefixes, output_node.get_size()))
             tiling["r0_"] = sympy.S.One
         else:
@@ -635,7 +650,8 @@ class TritonTemplateKernel(TritonKernel):
         )
         if tma_tiled:
             # By default `construct_range_trees` will return the range_trees in the order
-            # ["z", "y", "x", "r0_", "r1_", "r2_"] (see simd.py:all_prefixes)
+            # ["z0_", "y", "x", "r0_", "r1_", "r2_"] using runtime.tiling's
+            # get_pointwise_prefixes and get_reduction_prefixes filters,
             # and this order defines what the kernel block shape will be. So if the template
             # input / output has requested e.g. ["x", "y"], `construct_range_trees` will still return the
             # trees in the order ["y", "x"]. This would mean that the template would need to transpose
@@ -695,10 +711,12 @@ class TritonTemplateKernel(TritonKernel):
         # For Templated Attention this can be a list of ir.Subgraph
         self.subgraphs: list[ir.ComputedBuffer] | None = subgraphs
 
-        # Some templates use extra global memory as a workspace
-        self.workspace_arg = workspace_arg
-        if workspace_arg is not None:
-            self.args.workspace_args.append(workspace_arg)
+        # Some templates use extra global memory as workspaces
+        self.workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+        self.workspace_arg = (
+            self.workspace_args[0] if len(self.workspace_args) == 1 else workspace_arg
+        )
+        self.args.workspace_args.extend(self.workspace_args)
 
         # The following attributes (body, template_mask, output_val) are all
         # used for triton kernel codegen.
@@ -734,6 +752,12 @@ class TritonTemplateKernel(TritonKernel):
         self.template_out_shape: str | tuple[str] | None = None
         self.ops_handler: V.WrapperHandler | None = None  # type: ignore[name-defined]
         self.root_var_renames: dict[str, str] = {}
+        # Per store_output subgraph: scalar (row, col) tile origin and (rows, cols,
+        # subtiles) tile shape from block indexing, used to codegen reduction
+        # epilogues over the tile.
+        self.output_tiles: dict[
+            int, tuple[list[sympy.Symbol], tuple[int, int, int]]
+        ] = {}
 
         # When caching is enabled, the generated code is not dependent on the input nodes names, or
         # symbolic sizes names.
@@ -981,6 +1005,26 @@ class TritonTemplateKernel(TritonKernel):
                     return V.graph.sizevars.optimization_hint(f, fallback=0)
         return 0
 
+    def body_fixed_blocks(self, sig_arg_names: OrderedSet[str]) -> dict[str, int]:
+        fixed_blocks: dict[str, int] = {}
+        # prologue_cache maps a block name to the size expression that emitted its
+        # constexpr line; it also caches var -> descriptor name, which won't evaluate.
+        numeric_meta = {
+            k: v
+            for k, v in self.meta.items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+        for block_name, block_size in self.prologue_cache.items():
+            if block_name in sig_arg_names:
+                continue
+            try:
+                val = sympy.sympify(block_size).subs(numeric_meta)
+            except (sympy.SympifyError, TypeError, SyntaxError):
+                continue
+            if val.is_Integer:
+                fixed_blocks[block_name] = int(val)
+        return fixed_blocks
+
     def jit_lines(self):
         """Render decorators and metadata for the generated Triton template."""
         if self.use_jit:
@@ -998,7 +1042,8 @@ class TritonTemplateKernel(TritonKernel):
             "constants": {},
         }
         # Rendered from a deferred hook, so the body -- including any subgraph
-        # modifications that emit atomics -- already exists at this point.
+        # modifications that emit atomics and the accesses that record negative
+        # offsets -- already exists at this point.
         triton_meta["configs"] = [
             config_of(signature, pointer_range_override=self.pointer_range_override())
         ]
@@ -1033,12 +1078,12 @@ class TritonTemplateKernel(TritonKernel):
             **self.inductor_meta_common(),
             **FixedGrid.setup_grid_as_args(),
         }
+        resolved_host_tma: dict[str, Any] = {}
         if self.host_tma_descriptor_args:
             # This meta is repr'd into the generated module, so epilogue-registered
             # TensorDescriptorOptions must be resolved to plain dims first.
-            inductor_meta["host_tma_descriptor_args"] = (
-                self.resolved_host_tma_descriptor_args()
-            )
+            resolved_host_tma = self.resolved_host_tma_descriptor_args()
+            inductor_meta["host_tma_descriptor_args"] = resolved_host_tma
         if config.profile_bandwidth or config.benchmark_kernel:
             num_gb = self.estimate_kernel_num_bytes() / 1e9
             inductor_meta["kernel_num_gb"] = num_gb
@@ -1071,8 +1116,21 @@ class TritonTemplateKernel(TritonKernel):
                 """
                 triton_meta_extra[k] = v
 
+        # The signature below still shows these as pointers; _precompile_config
+        # rewrites them per config, so spell out what it will produce.
+        signature = self.triton_meta["signature"]
+        upgrades = [
+            f"#   {name} -> tensordesc<{signature[name][1:]}{desc['block_shape']}>"
+            for name, desc in resolved_host_tma.items()
+            if isinstance(signature.get(name), str) and signature[name].startswith("*")
+        ]
+        host_tma_note = ""
+        if upgrades:
+            body = "\n            ".join(upgrades)
+            host_tma_note = f"# host-side TMA, rewritten at precompile:\n            {body}\n\n            "
+
         return f"""
-            @triton_heuristics.template(
+            {host_tma_note}@triton_heuristics.template(
                 {template_args}
             )
             @triton.jit
@@ -1141,11 +1199,13 @@ class TritonTemplateKernel(TritonKernel):
                 continue
 
             arg_name = self.args.input_buffers[input_node.get_name()]
-            if input_node.get_layout().offset == 0:
+            offset = input_node.get_layout().offset
+            if not self._has_storage_offset(input_node):
                 renames.writeline(f"{name} = {arg_name}")
             else:
-                offset = texpr(self.rename_indexing(input_node.get_layout().offset))
-                renames.writeline(f"{name} = {arg_name} + {offset}")
+                self._record_negative_offset(input_node.get_name(), offset)
+                offset_expr = texpr(self.rename_indexing(offset))
+                renames.writeline(f"{name} = {arg_name} + {offset_expr}")
 
         for input_node in self.input_nodes[len(self.input_nodes) - self.suffix_args :]:
             # get args in correct order
@@ -1217,12 +1277,13 @@ class TritonTemplateKernel(TritonKernel):
         """
         Hook called from template code to declare a TMA descriptor.
 
-        When HOST_SIDE_TMA is True and the input's sizes and strides are all
-        static: registers the input's pointer arg in host_tma_descriptor_args
-        so the launcher replaces it with a TensorDescriptor. Emits an alias so
-        the template can use desc_name.
+        When HOST_SIDE_TMA is True and the launcher can evaluate the input's
+        sizes and strides (integers, or dynamic sizes it reads at launch):
+        registers the input's pointer arg in host_tma_descriptor_args so the
+        launcher replaces it with a TensorDescriptor. Emits an alias so the
+        template can use desc_name.
 
-        Otherwise (HOST_SIDE_TMA False, or an input with a dynamic dim):
+        Otherwise (HOST_SIDE_TMA False, or a dim the launcher cannot evaluate):
         emits device-side descriptor creation using tl.make_tensor_descriptor().
 
         dim_order: permutation of dimensions for TMA layout. e.g. [1, 0]
@@ -1245,16 +1306,39 @@ class TritonTemplateKernel(TritonKernel):
             if input_name is not None
             else None
         )
+        launch_args: OrderedSet[str] | None = None
+        dims: list[sympy.Expr] = []
         if host_side and arg_name is not None:
-            # The host launcher needs static dims, so a dynamic input falls back
-            # to a device-side descriptor. def_kernel merges operands that view
-            # one buffer into a single arg, and the launcher would hand that arg
-            # to all of them as a TensorDescriptor, so they must all fall back.
+            # Read dims off the IR node rather than via self.size()/self.stride():
+            # those wrap the result in tl.full(...) under int64 indexing, which is
+            # kernel-side syntax the host launcher cannot resolve.
+            node_stride = self.get_stride_and_maybe_freeze_layout(node)
+            dims = [
+                sympy.sympify(dim)
+                for dim in [size[d] for d in dim_order]
+                + [node_stride[d] for d in dim_order]
+            ]
+            launch_args = self._host_tma_launch_args(dims)
+            # def_kernel offsets the input's pointer in the kernel (A = arg_A + offset),
+            # but a host descriptor's base is data_ptr(), which already includes it.
+            if self._has_storage_offset(node):
+                launch_args = None
+            # def_kernel merges operands that view one buffer into a single arg,
+            # and the launcher would hand that arg to all of them as one
+            # TensorDescriptor. Views with dynamic dims have differing shapes, so
+            # a shared arg keeps launch-time dims out and falls back, as do dims
+            # the launcher cannot evaluate; once one view falls back, all do.
+            shared = (
+                sum(
+                    self.args.input_buffers.get(n.get_name(), name) == arg_name
+                    for name, n in self.named_input_nodes.items()
+                )
+                > 1
+            )
+            if launch_args and shared:
+                launch_args = None
             device_args = self.device_tma_descriptor_args
-            if arg_name in device_args or not all(
-                isinstance(e, (int, sympy.Integer))
-                for e in (*size, *self.get_stride_and_maybe_freeze_layout(node))
-            ):
+            if arg_name in device_args or launch_args is None:
                 if arg_name in self.host_tma_descriptor_args:
                     raise NotImplementedError(
                         f"host-side TMA cannot share arg {arg_name} with a "
@@ -1267,18 +1351,31 @@ class TritonTemplateKernel(TritonKernel):
                 raise NotImplementedError(
                     "host-side TMA descriptors for template outputs are not supported"
                 )
-            # Read dims off the IR node rather than via self.size()/self.stride():
-            # those wrap the result in tl.full(...) under int64 indexing, which is
-            # kernel-side syntax the host launcher cannot resolve.
-            node_size = node.get_size()
-            node_stride = self.get_stride_and_maybe_freeze_layout(node)
+            if launch_args is None:
+                raise AssertionError("host-side descriptor without resolved dims")
+            rendered = [self._host_tma_dim(self.rename_indexing(d)) for d in dims]
             desc: dict[str, Any] = {
                 "block_shape": [int(b) for b in block_shape],
-                "shape": [texpr(self.rename_indexing(node_size[d])) for d in dim_order],
-                "strides": [
-                    texpr(self.rename_indexing(node_stride[d])) for d in dim_order
-                ],
+                "shape": rendered[: len(dim_order)],
+                "strides": rendered[len(dim_order) :],
             }
+            if launch_args:
+                # The kernel's size args these dims read; the launcher evaluates
+                # the rendered expressions over them at each launch.
+                desc["launch_args"] = sorted(launch_args)
+                if V.graph.cpp_wrapper:
+                    from .codegen.cpp_utils import cexpr
+
+                    # Python's // floors where C++'s / truncates, so the C++
+                    # wrapper takes its own rendering rather than the launcher's.
+                    cpp_rendered = [
+                        int(d)
+                        if d.is_number
+                        else cexpr(self.rename_indexing(d), simplify=False)
+                        for d in map(V.graph.sizevars.simplify, dims)
+                    ]
+                    desc["cpp_shape"] = cpp_rendered[: len(dim_order)]
+                    desc["cpp_strides"] = cpp_rendered[len(dim_order) :]
             prev = self.host_tma_descriptor_args.get(arg_name)
             if prev is not None and prev != desc:
                 # def_kernel dedupes operands that alias one buffer into a single
@@ -1290,6 +1387,70 @@ class TritonTemplateKernel(TritonKernel):
             self.host_tma_descriptor_args[arg_name] = desc
             return f"{desc_name} = {input_name}"
 
+        return self._device_tma_descriptor(
+            desc_name, input_name, block_shape, dim_order
+        )
+
+    def _host_tma_launch_args(self, dims: list[sympy.Expr]) -> OrderedSet[str] | None:
+        """Kernel size args a host-side descriptor's dims read at launch, or None
+        if a dim cannot be evaluated by the launcher.
+
+        A dim can be read at launch when it is an integer expression whose free
+        symbols are all graph sizes (dynamic shapes), which become the kernel's
+        size args (ks0), built only from operations that pexpr prints as plain
+        Python (see _host_tma_plain_dim). The C++ wrapper's kernel call wrapper
+        takes those size args as parameters and builds the descriptor from them
+        (cpp_wrapper_gpu._host_tma_cpp_dim), but only for kernels autotuned at
+        compile time.
+        """
+        launch_args: OrderedSet[str] = OrderedSet()
+        for dim in dims:
+            dim = V.graph.sizevars.simplify(dim)
+            if not dim.free_symbols:
+                continue
+            if not dim.is_integer or not self._host_tma_plain_dim(dim):
+                return None
+            if V.graph.cpp_wrapper and config.triton.autotune_at_compile_time is False:
+                return None
+            if not all(
+                symbol_is_type(sym, (SymT.SIZE, SymT.PRECOMPUTED_SIZE))
+                for sym in dim.free_symbols
+            ):
+                return None
+            launch_args.update(
+                str(self.rename_indexing(sym)) for sym in dim.free_symbols
+            )
+        return launch_args
+
+    @staticmethod
+    def _has_storage_offset(node: ir.IRNode) -> bool:
+        return not V.graph.sizevars.statically_known_equals(node.get_layout().offset, 0)
+
+    @staticmethod
+    def _host_tma_plain_dim(dim: sympy.Expr) -> bool:
+        """Whether pexpr renders dim with only integers, names, + * // and
+        builtin max/min. Others print as math.floor(...), torch.sym_float(...)
+        and so on, which the launchers do not bind."""
+        if dim.is_Integer or dim.is_Symbol:
+            return True
+        if isinstance(dim, (sympy.Add, sympy.Mul, FloorDiv, Max, Min)):
+            return all(
+                TritonTemplateKernel._host_tma_plain_dim(arg) for arg in dim.args
+            )
+        return False
+
+    @staticmethod
+    def _host_tma_dim(dim: sympy.Expr) -> int | str:
+        """A host-side descriptor dim: an int, or launcher (Python) source."""
+        return int(dim) if dim.is_number else pexpr(dim)
+
+    def _device_tma_descriptor(
+        self,
+        desc_name: str,
+        input_name: str | None,
+        block_shape: list[int],
+        dim_order: list[int],
+    ) -> str:
         base_name = input_name if input_name is not None else "output"
         stride_exprs = ", ".join(self.stride(input_name, d) for d in dim_order)
         size_exprs = ", ".join(self.size(input_name, d) for d in dim_order)
@@ -1535,9 +1696,7 @@ class TritonTemplateKernel(TritonKernel):
             # in def_kernel above we define the inputs with the storage offset adjusted
             # creating the load in input_node.make_indexer() will also adjust by storage offset
             # so subtract here to not double increment
-            if not V.graph.sizevars.statically_known_equals(
-                input_node.layout.offset, 0
-            ):
+            if self._has_storage_offset(input_node):
                 output_index = output_index - self.rename_indexing(
                     input_node.get_layout().offset
                 )
@@ -1668,6 +1827,7 @@ class TritonTemplateKernel(TritonKernel):
         indent_width: int = 4,
         val_shape: tuple[str] | None = None,
         block_indexing: bool = False,
+        subtile_loop: tuple[str, str] | None = None,
     ):
         """Generates store-output input producers fusion, applies output epilogue fusions,
         and stores the final output unless it has been optimized away.
@@ -1682,6 +1842,9 @@ class TritonTemplateKernel(TritonKernel):
                 store_output is indented in the kernel definition.
             block_indexing (bool): Are the input indices presented as offsets for creating the block (e.g.
                 inputs to TMA) or are they tensors that should be passed in directly.
+            subtile_loop (Optional[Tuple[str, str]]): (index, count) of an enclosing unrolled
+                `tl.static_range` loop in which this call stores subtile `index` of `count`
+                subtiles that split the output tile's columns.
         """
         subgraph_idx = next(self.store_output_ctr)
         subgraph_name = self._get_store_output_subgraph_name(subgraph_idx)
@@ -1738,6 +1901,24 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 if mask:
                     raise AssertionError("Mask is not supported with blocking indexing")
+                meta = {
+                    sympy.Symbol(k): v
+                    for k, v in self.meta.items()
+                    if isinstance(v, int)
+                }
+                subtiles = subtile_loop[1] if subtile_loop else 1
+                tile = [sympy.sympify(s).subs(meta) for s in (*val_shape, subtiles)]
+                if (
+                    all(isinstance(t, sympy.Integer) for t in tile)
+                    # Automatic warp specialization's data partitioning and
+                    # 2CTA are untested with reduction epilogues.
+                    and self.meta.get("DATA_PARTITION_FACTOR", 1) == 1
+                    and not self.meta.get("TWO_CTAS", False)
+                ):
+                    self.output_tiles[subgraph_idx] = (
+                        index_symbols,
+                        (int(tile[0]), int(tile[1]), int(tile[2])),
+                    )
                 intermediate_lines: list[str] = []
                 epilogue_index_symbols: list[sympy.Symbol] = []
                 if self.tma_store or self.tma_load_for_template_epilogue:
@@ -1769,7 +1950,7 @@ class TritonTemplateKernel(TritonKernel):
                                 val_shape[i],
                                 i,
                                 len(val_shape),
-                                block_name=range_tree.symt.name,
+                                block_name=f"{range_tree.prefix.upper()}BLOCK",
                             )
                         )
                         # Generate the xmask and ymask
@@ -1783,7 +1964,7 @@ class TritonTemplateKernel(TritonKernel):
                         # Update the val_shape information to use consistent naming
                         # after the remapping.
 
-                        val_shape_copy[i] = range_tree.symt.name
+                        val_shape_copy[i] = f"{range_tree.prefix.upper()}BLOCK"
                     # pyrefly: ignore [bad-assignment]
                     val_shape = tuple(val_shape_copy)
                 else:
@@ -2117,11 +2298,13 @@ class TritonTemplateKernel(TritonKernel):
         call_args.extend(additional_call_args)
         arg_types.extend(additional_arg_types)
 
-        if self.workspace_arg is not None:
-            wrapper.generate_workspace_allocation(self.workspace_arg)
+        for ws in self.workspace_args:
+            wrapper.generate_workspace_allocation(ws)
 
         # Use FixedGrid which properly handles grid values passed as arguments
         inductor_meta = FixedGrid.setup_grid_as_args() if additional_call_args else None
+        if self.asserts_need_real_inputs:
+            inductor_meta = {**(inductor_meta or {}), "asserts_need_real_inputs": True}
         wrapper.generate_kernel_call(
             name,
             call_args,
@@ -2131,8 +2314,8 @@ class TritonTemplateKernel(TritonKernel):
             triton=True,
         )
         self._emit_post_kernel_code(wrapper, name)
-        if self.workspace_arg is not None:
-            wrapper.generate_workspace_deallocation(self.workspace_arg)
+        for ws in reversed(self.workspace_args):
+            wrapper.generate_workspace_deallocation(ws)
 
     def _emit_post_kernel_code(self, wrapper, kernel_name: str) -> None:
         """Hook for subclasses to emit code after kernel call, before workspace dealloc."""
@@ -2266,8 +2449,24 @@ class TritonTemplateKernel(TritonKernel):
             for i in range(num_store_subgraphs):
                 subgraph_name = self._get_store_output_subgraph_name(i)
                 with self.set_subgraph_body(subgraph_name):
-                    for node in self._epilogue_nodes_by_subgraph[i]:
+                    nodes = self._epilogue_nodes_by_subgraph[i]
+                    first_red = next(
+                        (j for j, n in enumerate(nodes) if n.is_reduction()), len(nodes)
+                    )
+                    if first_red < len(nodes) and self.output_tiles[i][1][2] == 1:
+                        # Nodes over rows only can't be generated in the
+                        # output's (M * N) space, but the tile pass handles them
+                        # when it isn't looped over subtiles.
+                        rows = (self.output_node.get_size()[0], sympy.S.One)
+                        first_red = next(
+                            j
+                            for j, n in enumerate(nodes)
+                            if n.is_reduction() or n.group[1] == rows
+                        )
+                    for node in nodes[:first_red]:
                         node.codegen(self.split_and_set_ranges(node.get_ranges()))
+                    if first_red < len(nodes):
+                        self.codegen_tile_reduction_epilogue(nodes[first_red:], i)
                     self.cse.invalidate(OrderedSet())
 
             self.codegen_prologues_in_subgraphs(
@@ -2309,6 +2508,58 @@ class TritonTemplateKernel(TritonKernel):
 
         return src_code
 
+    def codegen_tile_reduction_epilogue(self, nodes, subgraph_idx: int) -> None:
+        """Codegen row reductions of the output, and the nodes after them, as a
+        persistent reduction over the output tile: x spans the tile's rows and
+        r0_ its columns, so loads of the output buffer resolve to the
+        in-register tile."""
+        numels = dict(zip(("x", "r0_"), self.output_node.get_size()))
+        origin, (rows, cols, _) = self.output_tiles[subgraph_idx]
+        with patch.object(self, "persistent_reduction", True):
+            roots = self.construct_range_trees(None, True, True, numels, False)
+        range_trees = [
+            DerivedIterationRangesRoot(
+                root,
+                numel=root.numel,
+                block_size=sympy.Integer(size),
+                block_offset=offset,
+                name_suffix="tile",
+            )
+            for root, size, offset in zip(roots, (rows, cols), origin)
+        ]
+        # Stored tile values carry the template's symbolic shape; restate it as
+        # the concrete tile so they broadcast against loads in the tile space.
+        shape = (str(rows), str(cols))
+        store_cache = {
+            name: self.create_cse_var(str(v), v.bounds, v.dtype, shape)
+            for name, v in self.cse.store_cache.items()
+        }
+        with (
+            self.use_range_trees(range_trees),
+            patch.object(self.cse, "store_cache", store_cache),
+            patch.multiple(
+                self,
+                numels=numels,
+                range_tree_nodes={},
+                inside_reduction=True,
+                persistent_reduction=True,
+                template_mask=None,
+                template_out_shape=None,
+                features=SIMDKernelFeatures(nodes, numels["x"], numels["r0_"]),
+                # Tensor descriptors expect standard block symbols, not the tile's.
+                tma_store=False,
+                tma_load_for_template_epilogue=False,
+            ),
+        ):
+            for tree in range_trees:
+                self.iteration_ranges_codegen_header(tree, self.body)
+            self.body.writeline(f"rindex = {range_trees[1].name}")
+            for node in nodes:
+                # Nodes over rows only (e.g. mean's division) run outside the reduction.
+                self.inside_reduction = node.group[1] != (numels["x"], sympy.S.One)
+                node.codegen(self.split_and_set_ranges(node.get_ranges()))
+            self.codegen_body()
+
     def codegen_prologues_in_subgraphs(
         self, buf_name_to_prologue_group, prologue_preserves_zero_mask_fn
     ):
@@ -2336,9 +2587,13 @@ class TritonTemplateKernel(TritonKernel):
                                 self.prologue_fused_inputs_preserve_zero |= (
                                     prologue_node.get_buffer_names()
                                 )
-                        prologue_node.codegen(
-                            self.split_and_set_ranges(prologue_node.get_ranges())
-                        )
+                        # Masked lanes of a prologue load reach the template's tl.dot,
+                        # and zero-preserving prologues are not re-masked, so the load
+                        # itself must fill them with zeros.
+                        with patch.object(self, "_load_other", 0):
+                            prologue_node.codegen(
+                                self.split_and_set_ranges(prologue_node.get_ranges())
+                            )
                     self.cse.invalidate(OrderedSet())
 
     def _finalize_partial_render(
@@ -2812,12 +3067,14 @@ class GenerateAndLoadResult(NamedTuple):
     store_output_fusion_allowed_inputs: OrderedSet[str]
     kernel_args_sizevars_keys: tuple[sympy.Expr, ...]
     kernel_options: dict[str, Any]
+    output_tile: tuple[int, int, int] | None
 
 
 class GeneratedCodeCacheEntry(NamedTuple):
     code: str
     extra: str
     events: list[Any]
+    output_tile: tuple[int, int, int] | None
 
 
 def template_subgraph_index_dtype_nodes(
@@ -2877,11 +3134,14 @@ class GeneratedCodeCache:
         tma_load_for_template_epilogue: bool,
         transpose_discontiguous_tensor_descriptors_override: bool | None,
         subgraphs: list[ir.Buffer] | None,  # has to be none to cache
-        workspace_arg: WorkspaceArg | None,  # has to be none to cache
+        workspace_args: WorkspaceArg
+        | Sequence[WorkspaceArg]
+        | None,  # has to be none/empty to cache
         layout: ir.Layout,
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         kwargs: dict[str, Any],
+        index_dtype: str,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
     ) -> str | None:
@@ -2916,7 +3176,7 @@ class GeneratedCodeCache:
         if (
             has_flexible_layout()
             or subgraphs is not None
-            or workspace_arg is not None
+            or bool(workspace_args)
             or epilogue_fn_hash is None
         ):
             return None
@@ -2958,6 +3218,8 @@ class GeneratedCodeCache:
                 "tma_load_for_template_epilogue": tma_load_for_template_epilogue,
                 "transpose_discontiguous_tensor_descriptors_override": transpose_discontiguous_tensor_descriptors_override,
                 "kwargs": kwargs,
+                # Chosen from size hints, which the symbolic layouts above do not capture.
+                "index_dtype": index_dtype,
                 "hint_override": hint_override,
                 "emulate_precision_casts": config.emulate_precision_casts,
                 "triton_meta": triton_meta,
@@ -2981,10 +3243,11 @@ class GeneratedCodeCache:
         code: str,
         extra: str,
         events: list[Any],
+        output_tile: tuple[int, int, int] | None,
     ) -> None:
         if cache_key is None:
             return
-        entry = GeneratedCodeCacheEntry(code, extra, events)
+        entry = GeneratedCodeCacheEntry(code, extra, events, output_tile)
         self._cache.update({cache_key: entry})
 
 
@@ -3078,7 +3341,7 @@ class TritonTemplate(KernelTemplate):
         epilogue_fn: Callable[..., Any] | None,
         epilogue_fn_hash: str | None,
         subgraphs: list[ir.Buffer] | None,
-        workspace_arg: WorkspaceArg | None,
+        workspace_args: Sequence[WorkspaceArg],
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         layout: ir.Layout,
@@ -3096,6 +3359,21 @@ class TritonTemplate(KernelTemplate):
             and torch._inductor.config.enable_caching_generated_triton_templates
         )
 
+        fake_out = ir.Buffer(name="buf_out", layout=layout)
+        kernel_name = f"triton_{self.name}"
+
+        numel = sympy_product(layout.size)
+        buffers = itertools.chain(
+            input_nodes,
+            template_subgraph_index_dtype_nodes(subgraphs),
+            (fake_out,),
+        )
+
+        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
+            index_dtype = "tl.int32"
+        else:
+            index_dtype = "tl.int64"
+
         cache_key = None
         if caching_enabled:
             cache_key = self._generated_code_cache.make_key(
@@ -3111,11 +3389,12 @@ class TritonTemplate(KernelTemplate):
                 tma_load_for_template_epilogue,
                 transpose_discontiguous_tensor_descriptors_override,
                 subgraphs,
-                workspace_arg,
+                workspace_args,
                 layout,
                 num_consumer_groups,
                 num_buffers_warp_spec,
                 kwargs,
+                index_dtype,
                 hint_override,
                 triton_meta,
             )
@@ -3126,21 +3405,6 @@ class TritonTemplate(KernelTemplate):
 
         for name, val in kwargs.items():
             defines.write(f"{name} : tl.constexpr = {val}\n")
-
-        fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
-
-        numel = sympy_product(layout.size)
-        buffers = itertools.chain(
-            input_nodes,
-            template_subgraph_index_dtype_nodes(subgraphs),
-            (fake_out,),
-        )
-
-        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
-            index_dtype = "tl.int32"
-        else:
-            index_dtype = "tl.int64"
 
         # Add index dtype to defines so it's available in the template
         defines.write(f"INDEX_DTYPE : tl.constexpr = {index_dtype}\n")
@@ -3176,7 +3440,7 @@ class TritonTemplate(KernelTemplate):
             return self.kernel_type(
                 kernel_name=kernel_name,
                 output_node=fake_out,
-                workspace_arg=workspace_arg,
+                workspace_args=workspace_args,
                 use_jit=False,
                 hint_override=hint_override,
                 tma_store=tma_store,
@@ -3257,7 +3521,7 @@ class TritonTemplate(KernelTemplate):
             cache_hit = False
 
             if cache_entry is not None:
-                code, extra, events = cache_entry
+                code, extra, events, output_tile = cache_entry
                 kernel.replay_cached_events(events)
                 cache_hit = True
 
@@ -3266,14 +3530,20 @@ class TritonTemplate(KernelTemplate):
                 if result is None:  # happens at ZeroDivisionError:
                     return None
                 code, extra = result
+                tiles = [tile for _, tile in kernel.output_tiles.values()]
+                # Templates with several store_output calls don't host
+                # reduction epilogues.
+                output_tile = tiles[0] if len(tiles) == 1 else None
                 self._generated_code_cache.put_entry(
-                    cache_key, code, extra, kernel.cached_replay_events
+                    cache_key, code, extra, kernel.cached_replay_events, output_tile
                 )
 
         if not (code is not None and extra is not None):
             raise AssertionError("code and extra must not be None")
 
-        mod = PyCodeCache.load(code, extra, set_sys_modules=False)
+        # Key by code alone, as the precompile worker does: the module name is part
+        # of @triton.jit helper names, so another key misses the worker's compile.
+        mod = PyCodeCache.load(code, set_sys_modules=False)
 
         input_call_args = tuple(kernel.args.input_buffers.keys())
         load_input_fusion_allowed_inputs = (
@@ -3295,6 +3565,7 @@ class TritonTemplate(KernelTemplate):
             store_output_fusion_allowed_inputs,
             kernel_args_sizevars_keys,
             kernel_options,
+            output_tile,
         )
 
     def generate(  # type: ignore[override]
@@ -3314,6 +3585,7 @@ class TritonTemplate(KernelTemplate):
         mutated_inputs: list[ir.IRNode] | None = None,
         call_sizes: Sequence[sympy.core.symbol.Symbol] | None = None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         generate_with_caching=False,
         hint_override: int | None = None,
         tma_store: bool = False,
@@ -3357,6 +3629,8 @@ class TritonTemplate(KernelTemplate):
         if call_sizes is None:
             call_sizes = layout.size
 
+        all_workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+
         result = self.generate_and_load(
             input_nodes,
             num_stages,
@@ -3368,7 +3642,7 @@ class TritonTemplate(KernelTemplate):
             epilogue_fn,
             epilogue_fn_hash,
             subgraphs,
-            workspace_arg,
+            all_workspace_args,
             num_consumer_groups,
             num_buffers_warp_spec,
             layout,
@@ -3420,39 +3694,45 @@ class TritonTemplate(KernelTemplate):
 
         # Extract workspace metadata for async autotuning (don't create tensor here
         # as it can't be pickled for subprocess communication)
-        workspace_size_bytes: int | None = None
-        workspace_zero_fill = False
-        workspace_args = []
-        if workspace_arg is not None:
-            ws_count = V.graph.sizevars.optimization_hint(workspace_arg.count)
-            workspace_size_bytes = ws_count * get_dtype_size(workspace_arg.dtype)
-            workspace_zero_fill = (
-                workspace_arg.zero_mode != WorkspaceZeroMode.UNINITIALIZED
+        workspace_specs: tuple[tuple[int, bool], ...] = tuple(
+            (
+                V.graph.sizevars.optimization_hint(ws.count) * get_dtype_size(ws.dtype),
+                ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED,
             )
-
-            workspace_args.append(WORKSPACE_ARG_PLACEHOLDER)
+            for ws in all_workspace_args
+        )
+        workspace_placeholders = [WORKSPACE_ARG_PLACEHOLDER] * len(all_workspace_args)
 
         options = result.kernel_options
 
         def make_kernel_render(out_node, hint_override: int | None = None):
             if result is None:
                 raise AssertionError("result must not be None")
-            # Create a new unique name for the workspace arg buffer for each render
-            # to prevent buffer reuse of the same workspace arg
-            kernel_workspace_arg = workspace_arg
-            if workspace_arg is not None:
-                kernel_workspace_arg = WorkspaceArg(
-                    count=workspace_arg.count,
-                    zero_mode=workspace_arg.zero_mode,
-                    device=workspace_arg.device,
-                    outer_name=WorkspaceArg.unique_name(),
-                    inner_name=workspace_arg.inner_name,
-                    dtype=workspace_arg.dtype,
+            # ZERO_PER_GRAPH workspaces are re-zeroed by the kernel on exit, so
+            # they are shareable and keep the stable name from the heuristic:
+            # the wrapper then folds every call site into one allocation plus
+            # one zero-fill per graph (see WorkspaceArg.shared_name).  Every
+            # other mode needs a fresh name per render to prevent buffer reuse
+            # of a workspace a kernel may have left dirty.
+            kernel_workspace_args = tuple(
+                WorkspaceArg(
+                    count=ws.count,
+                    zero_mode=ws.zero_mode,
+                    device=ws.device,
+                    outer_name=(
+                        ws.outer_name
+                        if ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH
+                        else WorkspaceArg.unique_name()
+                    ),
+                    inner_name=ws.inner_name,
+                    dtype=ws.dtype,
                 )
+                for ws in all_workspace_args
+            )
             kernel = self.kernel_type(
                 kernel_name=str(Placeholder.KERNEL_NAME),
                 output_node=out_node,
-                workspace_arg=kernel_workspace_arg,
+                workspace_args=kernel_workspace_args,
                 use_jit=False,
                 hint_override=hint_override,
                 tma_store=tma_store,
@@ -3494,7 +3774,7 @@ class TritonTemplate(KernelTemplate):
             module_path=result.mod.__file__,
             module_cache_key=result.mod.key,
             kernel_name=f"triton_{self.name}",
-            extra_args=[*extra_args, *workspace_args, *grid],
+            extra_args=[*extra_args, *workspace_placeholders, *grid],
             num_stages=num_stages,
             num_warps=num_warps,
             num_consumer_groups=num_consumer_groups,
@@ -3502,8 +3782,7 @@ class TritonTemplate(KernelTemplate):
             matrix_instr_nonkdim=kwargs.get("matrix_instr_nonkdim", 0),
             waves_per_eu=kwargs.get("waves_per_eu", 0),
             kpack=kwargs.get("kpack", 2),
-            workspace_size=workspace_size_bytes,
-            workspace_zero_fill=workspace_zero_fill,
+            workspace_specs=workspace_specs,
             input_tensor_meta=TensorMeta.from_irnodes(kernel_input_nodes),  # type: ignore[arg-type]
             output_tensor_meta=TensorMeta.from_irnodes(layout),
         )
@@ -3555,12 +3834,13 @@ class TritonTemplate(KernelTemplate):
                 **{k: kwargs[k] for k in CONV_TUNABLE_KEYS if k in kwargs},
             },
             mutated_inputs=mutated_inputs,
-            workspace_arg=workspace_arg,
+            workspace_args=all_workspace_args,
             load_input_fusion_allowed_inputs=result.load_input_fusion_allowed_inputs,
             store_output_fusion_allowed_inputs=(
                 result.store_output_fusion_allowed_inputs
             ),
             hint_override=hint_override,
+            output_tile=result.output_tile,
         )
 
 
@@ -3703,9 +3983,11 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         log_info: dict[str, PrimitiveInfoType | list[PrimitiveInfoType]] | None = None,
         mutated_inputs=None,
         workspace_arg: WorkspaceArg | None = None,
+        workspace_args: Sequence[WorkspaceArg] = (),
         load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
+        output_tile: tuple[int, int, int] | None = None,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -3721,7 +4003,10 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             }
         )
         self.mutated_inputs = mutated_inputs
-        self.workspace_arg = workspace_arg
+        self.workspace_args = _normalize_workspace_args(workspace_arg, workspace_args)
+        self.workspace_arg = (
+            self.workspace_args[0] if len(self.workspace_args) == 1 else workspace_arg
+        )
         self.load_input_fusion_allowed_inputs = (
             load_input_fusion_allowed_inputs
             if load_input_fusion_allowed_inputs is not None
@@ -3733,6 +4018,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             else OrderedSet()
         )
         self.hint_override = hint_override
+        self.output_tile = output_tile
 
         self.n_regs = None
 
@@ -3780,6 +4066,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             store_output_fusion_allowed_inputs=(
                 self.store_output_fusion_allowed_inputs
             ),
+            output_tile=self.output_tile,
         )
         # Pass KTC annotation to the buffer for encoding
         if "ktc" in self.annotations:
@@ -3885,10 +4172,101 @@ class ExternKernelCaller(ChoiceCaller):
         return f"ExternKernelCaller({self.choice.call_name()})"
 
     def benchmark(self, *args, out):
+        """Time this extern candidate, in the TunableOp worker where possible.
+
+        Routed GEMMs are timed in the worker so hipBLASLt tuning cannot abort
+        or hang this process; every other path times inline with tuning off.
+        """
         if self.bmreq is None:
             raise AssertionError("self.bmreq must not be None")
+
+        from . import tunableop
+
+        # is_enabled() reports only that the process has CUDA and a mode set;
+        # submit() pins the worker to the current CUDA device, so a CPU extern
+        # candidate must not be routed there. Route only GEMMs TunableOp tunes
+        # (_TUNABLEOP_ROUTING_CHOICES -- the ladder's set plus bias_addmm):
+        # other extern kernels -- convolutions,
+        # grouped/sparse GEMMs, custom-op fallbacks -- would tune GEMMs they
+        # call internally into the results file, and their bmreqs build inputs
+        # (rand_strided, zero-filled integer tensors) that mis-time them.
+        if not (
+            tunableop.is_enabled()
+            and out.is_cuda
+            and tunableop.is_tunableop_gemm(self.choice.name)
+        ):
+            return self._benchmark_inline(args, out)
+
+        # These gates are about not spending the worker on a candidate it
+        # cannot benchmark; any that says no falls through to the guarded
+        # inline timing below. routing_is_open(): a worker that has just died
+        # three times running is containing nothing, and each fault costs a
+        # kill and a cold restart. output_tensor_meta: __init__ leaves the
+        # metas [] when TensorMeta.from_irnodes raises, which fails the
+        # worker's own assertion for an arg-less benchmark -- a guaranteed
+        # kill where inline would have worked. VERIFY: the routed path never
+        # writes `out`, so the caller's expected would be an unwritten buffer.
+        if (
+            tunableop.routing_is_open()
+            and isinstance(self.bmreq.output_tensor_meta, TensorMeta)
+            and not VERIFY
+        ):
+            # Extern kernels are otherwise benchmarked inline, assuming they do not
+            # crash (see benchmark_in_sub_process); hipBLASLt tuning can abort the
+            # process or hang, so run this candidate in the TunableOp worker. In
+            # reuse mode that is also where a borrow is validated and recorded, so
+            # the time returned already reflects whichever won.
+            outcome = tunableop.submit(
+                tunableop.BenchmarkJob(
+                    self.bmreq,
+                    tuning=tunableop.is_tune_mode(),
+                    nearest_match=tunableop.is_reuse_mode(),
+                    record_borrowed=tunableop.is_reuse_mode(),
+                    # The worker is a separate process, so the mask has to travel
+                    # with the job; the context manager below only covers the
+                    # inline fallback path.
+                    dyn_dims_mask=self.tunable_dyn_dims_mask,
+                )
+            )
+            tunableop.note_routing_outcome(outcome.status)
+            if outcome.status == "ok":
+                return outcome.time
+            # Debug, not warning: submit() has already reported the fault
+            # itself, once per kind. This fires per candidate and only says
+            # what was done about it.
+            log.debug(
+                "TunableOp benchmark of %s hit %s; timing it inline instead.",
+                self.name,
+                outcome.status,
+            )
+
+        # Time the untuned kernel inline rather than dropping the candidate.
+        # Tuning must be off while doing so, or a user enable(True) lets
+        # hipBLASLt tune inline in the parent -- exactly the abort or hang
+        # the worker contains. enable(False) alone does not get there:
+        # IsTunableOpEnabled honours PYTORCH_TUNABLEOP_ENABLED=1 over the
+        # setting, so an existing exact or wildcard hit is still served and
+        # only tuning_enable(False) stops new tuning. Both are restored so
+        # later compiles see the caller's setting.
+        tunable = torch.cuda.tunable
+        was_enabled = tunable.is_enabled()
+        was_tuning = tunable.tuning_is_enabled()
+        try:
+            tunable.enable(False)
+            tunable.tuning_enable(False)
+            return self._benchmark_inline(args, out)
+        finally:
+            tunable.enable(was_enabled)
+            tunable.tuning_enable(was_tuning)
+
+    def _benchmark_inline(self, args, out):
+        # Bind to a local: entering the dynamic_dims_mask context below drops
+        # the narrowing on self.bmreq, since a context manager could reassign it.
+        bmreq = self.bmreq
+        if bmreq is None:
+            raise AssertionError("self.bmreq must not be None")
         # pyrefly: ignore[missing-attribute]
-        self.bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
+        bmreq.benchmark_with_cudagraphs = self._benchmark_with_cudagraphs
         mask = self.tunable_dyn_dims_mask
         # TunableOp only exists in CUDA/ROCm builds; gate on the output device
         # so a non-empty mask on a CPU op does not hit a missing _C binding.
@@ -3896,8 +4274,8 @@ class ExternKernelCaller(ChoiceCaller):
             with torch.cuda.tunable.dynamic_dims_mask(
                 M=mask[0], N=mask[1], K=mask[2], BATCH=mask[3]
             ):
-                return self.bmreq.benchmark(*args, out=out)
-        return self.bmreq.benchmark(*args, out=out)
+                return bmreq.benchmark(*args, out=out)
+        return bmreq.benchmark(*args, out=out)
 
     def benchmark_collective(self, *args, out):
         """
@@ -3971,6 +4349,45 @@ class ExternKernelCaller(ChoiceCaller):
 
     def autoheuristic_id(self):
         return f"extern_{self.choice.name}"
+
+
+def prefer_extern_choice(
+    best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> ChoiceCaller:
+    """Keeps the fastest extern choice unless ``best_choice`` beats it by
+    ``V.choices.extern_choice_preference``. Timings stay raw."""
+    if isinstance(best_choice, ExternKernelCaller):
+        return best_choice
+    pref = V.choices.extern_choice_preference(timings)
+    if not pref > 1.0:
+        return best_choice
+    externs = [
+        c
+        for c, t in timings.items()
+        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
+    ]
+    if not externs:
+        return best_choice
+    extern = min(externs, key=timings.__getitem__)
+    if timings[extern] < timings[best_choice] * pref:
+        log.debug(
+            "Extern %s within %.2fx of template %s, keeping the extern",
+            extern.name,
+            pref,
+            best_choice.name,
+        )
+        return extern
+    return best_choice
+
+
+def extern_preference_factor(
+    winner: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> float:
+    """Factor a fused template's timing is scaled by before it is compared with the
+    unfused ``winner``: templates must beat an extern winner by the preference."""
+    if not isinstance(winner, ExternKernelCaller):
+        return 1.0
+    return max(1.0, V.choices.extern_choice_preference(timings))
 
 
 @functools.cache
@@ -4250,6 +4667,25 @@ def filter_choices_by_desc_regex(choices: list[ChoiceCaller]) -> list[ChoiceCall
     return choices
 
 
+def _maybe_pretune_tunableop(choice: ChoiceCaller) -> None:
+    """Widen TunableOp coverage when an extern (aten) kernel wins autotune.
+
+    Fires on every concrete extern-winner path (single-choice, deterministic,
+    empty-timings fallback, best-choice) so all of them are covered, not just
+    the deferred multi-template path handled by
+    Scheduler.finalize_multi_template_buffers. Queued rather than run: these
+    paths fire while lowering, before finalize() decides layouts, so reading
+    operand strides here would record placeholders. Function-local tunableop
+    import: select_algorithm is imported widely and must not gain a
+    module-level edge.
+    """
+    if not isinstance(choice, ExternKernelCaller):
+        return
+    from . import tunableop
+
+    tunableop.queue_range_pretune(choice)
+
+
 def _classify_kernel_operation(
     name: str, choices: list[ChoiceCaller], input_nodes
 ) -> str:
@@ -4346,6 +4782,24 @@ def _classify_kernel_operation(
     return "other"
 
 
+def _worker_exception(choice: ChoiceCaller, e: SubprocException) -> Exception:
+    """The exception a compile-pool job raised (its ``__cause__``), or ``e`` itself
+    if the pool broke and no job exception came back."""
+    orig: BaseException | None = e
+    while isinstance(orig, SubprocException):
+        orig = orig.__cause__
+    if not isinstance(orig, Exception):
+        log.error(
+            "Autotune compile pool broke while compiling %s; this is a pool failure, "
+            "not a kernel compile error",
+            choice,
+            exc_info=e,
+        )
+        return e
+    log.warning("Autotune choice %s failed in a compile worker", choice, exc_info=e)
+    return orig
+
+
 class AlgorithmSelectorCache(PersistentCache):
     """
     A persistent cache for algorithm selection results used in autotuning of GEMMs
@@ -4372,6 +4826,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 "kpack",
                 "matrix_instr_nonkdim",
                 "waves_per_eu",
+                "NUM_XCCS",
             ]
         )
     )
@@ -4469,11 +4924,13 @@ class AlgorithmSelectorCache(PersistentCache):
             if not isinstance(choices[0], CUTLASSTemplateCaller):
                 # CUTLASSTemplateCaller still needs to go through the autotuning process to retrieve workspace size.
                 node = choices[0].output_node()
+                _maybe_pretune_tunableop(choices[0])
                 return node, choices[0]
 
-        if config.deterministic:
+        if config.deterministic_mode_enabled():
             choice = self.pick_deterministic_choice(choices)
             node = choice.output_node()
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         inputs_key = create_inputs_key(input_nodes)
@@ -4654,6 +5111,7 @@ class AlgorithmSelectorCache(PersistentCache):
                         "Autotuning returned empty timings, falling back to first `ExternKernelCaller`: %s",
                         node,
                     )
+                    _maybe_pretune_tunableop(choice)
                     return node, choice
             node = choices[0].output_node()
             choice = choices[0]
@@ -4661,6 +5119,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 "Autotuning returned empty timings, falling back to first choice: %s",
                 node,
             )
+            _maybe_pretune_tunableop(choice)
             return node, choice
 
         # if we got any timings at all, pick the best of those
@@ -4706,6 +5165,7 @@ class AlgorithmSelectorCache(PersistentCache):
                     )
                     best_choice = min(fallback_choices, key=lambda c: timings[c])
 
+        best_choice = prefer_extern_choice(best_choice, timings)
         best_choice = V.choices.override_best_choice(best_choice, timings)
 
         # Test-only: force choosing decomposition (non-fallback) if available
@@ -4722,6 +5182,7 @@ class AlgorithmSelectorCache(PersistentCache):
 
         choice = best_choice
         node = choice.output_node()
+        _maybe_pretune_tunableop(choice)
 
         log.debug("Autotuning selected choice: %s", node)
         return node, choice
@@ -5468,14 +5929,14 @@ class AlgorithmSelectorCache(PersistentCache):
                 current_size = base.untyped_storage().size() // base.element_size()
                 if needed_size > current_size:
                     # Create a new base tensor with sufficient storage
-                    if base.dtype == torch.float4_e2m1fn_x2:
+                    if base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                         new_base = torch.randint(
                             0,
                             256,
-                            (needed_size,),
+                            (needed_size * base.element_size(),),
                             dtype=torch.uint8,
                             device=base.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        ).view(base.dtype)
                     else:
                         new_base = torch.randn(
                             needed_size,
@@ -5510,14 +5971,14 @@ class AlgorithmSelectorCache(PersistentCache):
 
         if needed_out_size > current_out_size:
             # Create a new base tensor with sufficient storage
-            if out_base.dtype == torch.float4_e2m1fn_x2:
+            if out_base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                 new_out_base = torch.randint(
                     0,
                     256,
-                    (needed_out_size,),
+                    (needed_out_size * out_base.element_size(),),
                     dtype=torch.uint8,
                     device=out_base.device,
-                ).view(torch.float4_e2m1fn_x2)
+                ).view(out_base.dtype)
             else:
                 new_out_base = torch.randn(
                     needed_out_size,
@@ -5757,11 +6218,19 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
         timings = {}
         for choice in choices:
+            pool_exc = None
+            timing = float("inf")
             try:
-                if is_collective:
-                    timing = cls.benchmark_collective_choice(choice, autotune_args)
-                else:
-                    timing = cls.benchmark_choice(choice, autotune_args)
+                try:
+                    if is_collective:
+                        timing = cls.benchmark_collective_choice(choice, autotune_args)
+                    else:
+                        timing = cls.benchmark_choice(choice, autotune_args)
+                except SubprocException as e:
+                    pool_exc = e
+                if pool_exc is not None:
+                    # Handle a compile-pool job's own exception like the in-process one.
+                    raise _worker_exception(choice, pool_exc)
             except CUDACompileError:
                 if not isinstance(choice, CUTLASSTemplateCaller):
                     log.exception(
@@ -5770,6 +6239,13 @@ class AlgorithmSelectorCache(PersistentCache):
                 timing = float("inf")
             except NotImplementedError:
                 log.warning("Not yet implemented", exc_info=True)
+                timing = float("inf")
+            except SubgraphCompileError:
+                log.exception(
+                    "Subgraph benchmark compile failed during autotuning for %s. "
+                    "Ignoring this choice.",
+                    choice,
+                )
                 timing = float("inf")
             except RuntimeError as e:
                 msg = str(e)
@@ -5799,15 +6275,25 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
             except Exception as e:
                 try:
+                    from triton.compiler.errors import CompilationError
                     from triton.runtime.autotuner import OutOfResources
 
                     if isinstance(e, OutOfResources):
                         log.warning(e)
                         timing = float("inf")
+                    elif isinstance(e, CompilationError):
+                        # Precompile drops choices that fail to compile, but a
+                        # choice it skipped is compiled here, at benchmark time.
+                        log.exception(
+                            "Triton compilation error during autotuning for %s. "
+                            "Ignoring this choice.",
+                            choice,
+                        )
+                        timing = float("inf")
                     else:
-                        raise e
+                        raise pool_exc or e
                 except ImportError:
-                    raise e from None
+                    raise pool_exc or e from None
 
             timings[choice] = timing
 
@@ -6531,6 +7017,8 @@ class AlgorithmSelectorCache(PersistentCache):
         pad_after = backing_size - reserve_span
         # preserve rng states to avoid the rand_strided call below changes
         # the rng states for the real model code.
+        # Triton codegen relies on rand_strided filling non-float tensors with
+        # zeros (see TritonKernel._is_zero_in_autotune_block).
         with preserve_rng_state():
             return rand_strided(
                 reserve,
