@@ -2,19 +2,17 @@
 
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
+#include <c10/util/Deprecated.h>
+#include <c10/util/llvmMathExtras.h>
 #include <c10/xpu/XPUStream.h>
 
 namespace c10::xpu::XPUCachingAllocator {
-
-struct ShareableHandle {
-  ptrdiff_t offset;
-  std::string handle;
-};
 
 class XPUAllocator : public DeviceAllocator {
  public:
   virtual void init(c10::DeviceIndex device_count) = 0;
   virtual void* raw_alloc(size_t size) = 0;
+  virtual void* raw_alloc_with_stream(size_t size, sycl::queue* queue) = 0;
   virtual void raw_delete(void* ptr) = 0;
   std::pair<size_t, size_t> getMemoryInfo(
       c10::DeviceIndex device_index) override {
@@ -32,13 +30,15 @@ class XPUAllocator : public DeviceAllocator {
 
 #if SYCL_COMPILER_VERSION >= 20260200
     namespace syclex = sycl::ext::oneapi::experimental;
-    const auto arch = device.get_info<syclex::info::device::architecture>();
-    if (arch < syclex::architecture::intel_gpu_bmg_g21) {
+    // Only Xe2+ discrete GPUs need adjustment; integrated GPUs already account
+    // for the headroom in the reported free memory.
+    if (device.has(sycl::aspect::ext_oneapi_is_integrated_gpu) ||
+        device.get_info<syclex::info::device::architecture>() <
+            syclex::architecture::intel_gpu_bmg_g21) {
       return {free, total};
     }
     // See
     // https://github.com/intel/compute-runtime/blob/master/programmers-guide/DEVICE_MEMORY_ACCOUNTING.md#umd-headroom.
-    constexpr double kIntegratedGpuUsableFraction = 0.94;
 #ifdef _WIN32
     constexpr double kDiscreteGpuUsableFraction = 0.98;
 #else
@@ -50,12 +50,12 @@ class XPUAllocator : public DeviceAllocator {
         std::make_tuple(major, minor, patch) > std::make_tuple(1, 18, 40196);
     const double kDiscreteGpuUsableFraction = is_new_driver ? 0.98 : 0.95;
 #endif
-    const double usable_fraction =
-        device.has(sycl::aspect::ext_oneapi_is_integrated_gpu)
-        ? kIntegratedGpuUsableFraction
-        : kDiscreteGpuUsableFraction;
-    const size_t free_adjust =
-        free + static_cast<size_t>((1 - usable_fraction) * total);
+    // NEO page-aligns the advertised total (usable_fraction * KMD size):
+    // https://github.com/intel/compute-runtime/blob/034eda04584302c2be0e227d186e33a7eba0d034/shared/source/device/device_caps.cpp#L78
+    // Use 4096 here as the same with NEO's MemoryConstants::pageSize.
+    const size_t umd_total = c10::llvm::alignDown(
+        static_cast<uint64_t>(kDiscreteGpuUsableFraction * total), 4096);
+    const size_t free_adjust = free + (total - umd_total);
     TORCH_CHECK(
         free_adjust <= total, "Calculated free memory exceeds total memory.");
     return {free_adjust, total};
@@ -116,6 +116,11 @@ inline void* raw_alloc(size_t size) {
   return get()->raw_alloc(size);
 }
 
+// It is the user's responsibility to keep the referenced queue alive.
+inline void* raw_alloc_with_stream(size_t size, sycl::queue* queue) {
+  return get()->raw_alloc_with_stream(size, queue);
+}
+
 inline void raw_delete(void* ptr) {
   get()->raw_delete(ptr);
 }
@@ -145,9 +150,19 @@ C10_XPU_API void attachAllocatorTraceTracker(
 
 C10_XPU_API SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0});
 
-C10_XPU_API ShareableHandle shareIpcHandle(void* ptr);
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr) instead.")
+inline CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr) {
+  return c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr);
+}
 
-C10_XPU_API std::shared_ptr<void> getIpcDevPtr(std::string handle);
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(handle) instead.")
+inline std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  return c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(std::move(handle));
+}
 
 C10_XPU_API void createOrIncrefPool(
     c10::DeviceIndex device,
