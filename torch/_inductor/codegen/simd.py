@@ -132,27 +132,6 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # int64 version generates its own body; body_not_reusable_for_int64_reason says why.
 
 
-def _copied_for_versions(value: object) -> bool:
-    """Whether SIMDKernel.make_version_from_shared_body gives each version its own
-    copy of a kernel attribute of this type."""
-    return isinstance(
-        value,
-        (IndentedBuffer, OrderedSet, dict, list, itertools.count, contextlib.ExitStack),
-    )
-
-
-def _is_immutable_state(value: object) -> bool:
-    """Whether the versions can share a kernel attribute of this value."""
-    if value is None or isinstance(
-        value,
-        (bool, int, float, str, torch.dtype, torch.device, sympy.Basic, enum.Enum),
-    ):
-        return True
-    return isinstance(value, (tuple, frozenset)) and all(
-        _is_immutable_state(v) for v in value
-    )
-
-
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
@@ -941,14 +920,44 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         ]
     )
 
+    # Types of the attributes that make_version_from_shared_body gives each version
+    # its own copy of.
+    _COPIED_FOR_VERSIONS = (
+        IndentedBuffer,
+        OrderedSet,
+        dict,
+        list,
+        itertools.count,
+        contextlib.ExitStack,
+    )
+
+    # Types of the attributes that the versions can share because they never change.
+    _IMMUTABLE_FOR_VERSIONS = (
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        torch.dtype,
+        torch.device,
+        sympy.Basic,
+        enum.Enum,
+    )
+
     def _state_not_copied_for_versions(self) -> str | None:
         """An attribute of this kernel that make_version_from_shared_body neither
         copies nor shares on purpose, or None."""
+
+        def immutable(value: object) -> bool:
+            if isinstance(value, (tuple, frozenset)):
+                return all(immutable(v) for v in value)
+            return isinstance(value, self._IMMUTABLE_FOR_VERSIONS)
+
         for name, value in vars(self).items():
-            if name in self._SHARED_WITH_VERSIONS or _copied_for_versions(value):
-                continue
-            if not _is_immutable_state(value):
-                return f"{name} ({type(value).__name__})"
+            copied = isinstance(value, self._COPIED_FOR_VERSIONS)
+            if name not in self._SHARED_WITH_VERSIONS and not copied:
+                if not immutable(value):
+                    return f"{name} ({type(value).__name__})"
         return None
 
     def make_version_from_shared_body(
@@ -968,7 +977,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             )
         clone = copy.copy(self)
         for name, value in vars(self).items():
-            if name in self._SHARED_WITH_VERSIONS:
+            if name in self._SHARED_WITH_VERSIONS or not isinstance(
+                value, self._COPIED_FOR_VERSIONS
+            ):
                 continue
             if isinstance(value, IndentedBuffer):
                 buf = copy.copy(value)
@@ -981,7 +992,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 next_id = next(value)
                 setattr(self, name, itertools.count(next_id))
                 setattr(clone, name, itertools.count(next_id))
-            elif isinstance(value, contextlib.ExitStack):
+            else:
                 setattr(clone, name, contextlib.ExitStack())
         clone.cse = self.cse.clone()
         clone.cse._cache = dict(self.cse._cache)
