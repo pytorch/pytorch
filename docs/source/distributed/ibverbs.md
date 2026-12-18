@@ -8,10 +8,8 @@
 `libibverbs` (`libibverbs.so.1`) and `libmlx5` (`libmlx5.so.1`) for RDMA
 communication and GPU-initiated queue driving.
 
-Both shared libraries are loaded lazily at runtime with `dlopen` using versioned
-symbols, so PyTorch has no build-time dependency on `rdma-core` and importing
-this module (in non-Windows builds with `USE_DISTRIBUTED=1`) is safe on machines
-without RDMA hardware. Call
+Importing this module (in non-Windows builds with `USE_DISTRIBUTED=1`) is safe
+on machines without RDMA hardware or `rdma-core` installed. Call
 {func}`~torch.distributed._ibverbs.is_available` (and
 {func}`~torch.distributed._ibverbs.mlx5.is_available` for mlx5 direct verbs) to
 check runtime availability, or
