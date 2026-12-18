@@ -11,13 +11,17 @@ with control_deps to make dependencies explicit.
 from operator import attrgetter
 from typing import cast
 
+import torch
 import torch.fx as fx
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
-from torch._higher_order_ops.utils import register_fake
+from torch._higher_order_ops.utils import reenter_make_fx, register_fake
 from torch._ops import HigherOrderOperator
 from torch.fx._lazy_graph_module import _LazyGraphModule
+from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 
 class ControlDeps(HigherOrderOperator):
@@ -88,10 +92,65 @@ def control_deps_eager(additional_deps, subgraph, *args, **kwargs):
 
 
 # Autograd impl needed because additional_deps tensors may have autograd state,
-# causing dispatch through AutogradCUDA even in post-autograd graphs.
+# causing dispatch through AutogradCUDA even in post-autograd graphs. For real
+# tensors the Autograd key outranks the Python mode key, so route through the
+# Python key (which pops the mode like ordinary proxy dispatch) to keep the HOP
+# visible only when proxy tracing is the top mode and Python is not excluded
+# (e.g. no_dispatch); otherwise run the subgraph directly to preserve eager
+# autograd and functionalization.
 @control_deps.py_impl(DispatchKey.Autograd)
 def control_deps_autograd(additional_deps, subgraph, *args, **kwargs):
+    if isinstance(
+        _get_current_dispatch_mode(), ProxyTorchDispatchMode
+    ) and not torch._C._dispatch_tls_is_dispatch_key_excluded(DispatchKey.Python):
+        return control_deps.dispatch(
+            DispatchKey.Python, additional_deps, subgraph, *args, **kwargs
+        )
     return subgraph(*args, **kwargs)
+
+
+# Needed when a pass retraces a graph that already contains control_deps, e.g.
+# decompose_scan_to_while_loop retracing a combine subgraph that post_grad_passes
+# already processed.
+@control_deps.py_impl(ProxyTorchDispatchMode)
+def control_deps_proxy(proxy_mode, additional_deps, subgraph, *args, **kwargs):
+    # Flatten args/kwargs into positional inputs so tensor/SymInt kwargs stay
+    # dynamic in both the retraced subgraph and the outer HOP node.
+    flat_args_kwargs, spec = pytree.tree_flatten((args, kwargs))
+    out = None
+
+    def call_subgraph(*flat):
+        nonlocal out
+        is_gm = isinstance(subgraph, fx.GraphModule)
+        # The interpreter binds flattened leaves by placeholder order, which only
+        # matches when kwargs is empty; with kwargs, call by name to bind correctly.
+        if is_gm and not kwargs and fx_traceback.has_preserved_node_meta():
+            with fx_traceback.preserve_node_meta():
+                out = fx.Interpreter(subgraph).run(*flat)
+        else:
+            a, kw = pytree.tree_unflatten(flat, spec)
+            out = subgraph(*a, **kw)
+        return out
+
+    # The subgraph holds post-grad ops chosen by earlier passes (e.g. fallback
+    # kernels); trace with no decompositions so they are preserved exactly.
+    # Capture the output from this single execution; re-running the subgraph
+    # would double-apply mutations and advance RNG twice.
+    traced_graph = reenter_make_fx(call_subgraph, subgraph_decomp_table={})(
+        *flat_args_kwargs
+    )
+    qualname = proxy_mode.tracer.get_fresh_qualname("subgraph")
+    proxy_mode.tracer.root.register_module(qualname, traced_graph)
+
+    node_args = (additional_deps, traced_graph, *flat_args_kwargs)
+    proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, node_args)
+    out_proxy = proxy_mode.tracer.create_proxy(
+        "call_function", control_deps, proxy_args, {}
+    )
+
+    # None/void outputs keep no proxy, but the node survives DCE via
+    # has_side_effect(control_deps).
+    return track_tensor_tree(out, out_proxy, constant=None, tracer=proxy_mode.tracer)
 
 
 def get_subgraph_name(gm: fx.GraphModule, name):
