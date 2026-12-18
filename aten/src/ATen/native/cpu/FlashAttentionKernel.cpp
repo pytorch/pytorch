@@ -21,6 +21,8 @@ namespace at::native {
 
 namespace {
 
+constexpr int64_t kv_split_size = 512;
+
 // out = val * a + b
 // is_b_stride_zero: If the stride of b is 0 (mask broadcasting case),
 //                take b as a scalar pointer.
@@ -342,7 +344,7 @@ template <typename scalar_t>
 }
 
 
-template <typename scalar_t, typename mask_t, int64_t q_split_size, int64_t kv_split_size, bool with_pack=false>
+template <typename scalar_t, typename mask_t, bool with_pack=false>
 void cpu_flash_attention(
     const Tensor& output,
     const Tensor& logsumexp,
@@ -352,7 +354,8 @@ void cpu_flash_attention(
     double dropout_p,
     bool is_causal,
     std::optional<Tensor> attn_mask,
-    std::optional<double> scale) {
+    std::optional<double> scale,
+    int64_t q_split_size) {
   // Query (Batch x Num_heads    x Q_seq_len    x Dim_per_head)
   //    -> (Batch x Q_seq_len    x Num_heads    x Dim_per_head)
   // Key   (Batch x KV_num_heads x KV_seq_len   x Dim_per_head)
@@ -792,7 +795,7 @@ void cpu_flash_attention(
   });
 }
 
-template <typename scalar_t, typename mask_t, int64_t q_split_size, int64_t kv_split_size>
+template <typename scalar_t, typename mask_t>
 void cpu_flash_attention_backward(
     const at::Tensor& grad_q,
     const at::Tensor& grad_k,
@@ -806,7 +809,8 @@ void cpu_flash_attention_backward(
     double dropout_p,
     bool is_causal,
     std::optional<Tensor> attn_mask,
-    std::optional<double> scale) {
+    std::optional<double> scale,
+    int64_t q_split_size) {
   constexpr bool is_reduced_type = is_reduced_floating_point_v<scalar_t>;
   using accum_t = at::opmath_type<scalar_t>;
   using Vec = vec::Vectorized<accum_t>;
@@ -1146,11 +1150,11 @@ void cpu_flash_attention_backward(
       AT_PRIVATE_CASE_TYPE_USING_HINT(                     \
           at::ScalarType::Half, mask_t, __VA_ARGS__))
 
-#define FLASH_ATTENTION_KERNEL(FNAME, PACK, TYPE1, TYPE2, SEQ1, SEQ2, ...)   \
-  if (PACK) {                                                      \
-    FNAME<TYPE1, TYPE2, SEQ1, SEQ2, true>(__VA_ARGS__);            \
-  } else {                                                         \
-    FNAME<TYPE1, TYPE2, SEQ1, SEQ2>(__VA_ARGS__);                  \
+#define FLASH_ATTENTION_KERNEL(FNAME, PACK, TYPE1, TYPE2, ...) \
+  if (PACK) {                                               \
+    FNAME<TYPE1, TYPE2, true>(__VA_ARGS__);                 \
+  } else {                                                  \
+    FNAME<TYPE1, TYPE2>(__VA_ARGS__);                       \
   }
 
 void flash_attention_kernel_impl(
@@ -1170,36 +1174,19 @@ void flash_attention_kernel_impl(
   bool could_pack = ((query.scalar_type() == kHalf && cpublas::could_pack(kHalf)) ||
                      (query.scalar_type() == kBFloat16 && cpublas::could_pack(kBFloat16)));
 
+  // Larger query blocks pay off for longer sequences.
+  const int64_t q_split_size = q_seq_len >= 768 ? 256 : q_seq_len >= 192 ? 64 : 32;
+
   AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, query.scalar_type(), "flash_attention", [&] {
     if (!attn_mask.has_value()) {
-      if (q_seq_len >= 768) {
-        FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, scalar_t, 256, 512,
-          output, logsumexp, query, key, value,
-          dropout_p, is_causal, attn_mask, scale);
-      } else if (q_seq_len >= 192) {
-        FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, scalar_t, 64, 512,
-          output, logsumexp, query, key, value,
-          dropout_p, is_causal, attn_mask, scale);
-      } else {
-        FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, scalar_t, 32, 512,
-          output, logsumexp, query, key, value,
-          dropout_p, is_causal, attn_mask, scale);
-      }
+      FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, scalar_t,
+        output, logsumexp, query, key, value,
+        dropout_p, is_causal, attn_mask, scale, q_split_size);
     } else {
       AT_DISPATCH_MASK_TYPES(attn_mask.value().scalar_type(), "flash_attention_mask", [&]() {
-        if (q_seq_len >= 768) {
-          FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, mask_t, 256, 512,
-            output, logsumexp, query, key, value,
-            dropout_p, is_causal, attn_mask, scale);
-        } else if (q_seq_len >= 192) {
-          FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, mask_t, 64, 512,
-            output, logsumexp, query, key, value,
-            dropout_p, is_causal, attn_mask, scale);
-        } else {
-          FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, mask_t, 32, 512,
-            output, logsumexp, query, key, value,
-            dropout_p, is_causal, attn_mask, scale);
-        }
+        FLASH_ATTENTION_KERNEL(cpu_flash_attention, could_pack, scalar_t, mask_t,
+          output, logsumexp, query, key, value,
+          dropout_p, is_causal, attn_mask, scale, q_split_size);
       });
     }
   });
@@ -1227,43 +1214,21 @@ void flash_attention_backward_kernel_impl(
   auto grad_out_contig = grad_out.contiguous();
   auto q_seq_len = query.size(1);
 
+  const int64_t q_split_size = q_seq_len >= 768 ? 256 : q_seq_len >= 192 ? 64 : 32;
+
   AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, query.scalar_type(), "flash_attention_backward", [&] {
     if (!attn_mask.has_value() || !attn_mask.value().defined()) {
       using accum_t = at::opmath_type<scalar_t>;
-      if (q_seq_len >= 768) {
-        cpu_flash_attention_backward<scalar_t, accum_t, 256, 512>(
-          grad_q, grad_k, grad_v, grad_out_contig,
-          query, key, value, out, logsumexp,
-          dropout_p, is_causal, attn_mask, scale);
-      } else if (q_seq_len >= 192) {
-        cpu_flash_attention_backward<scalar_t, accum_t, 64, 512>(
-          grad_q, grad_k, grad_v, grad_out_contig,
-          query, key, value, out, logsumexp,
-          dropout_p, is_causal, attn_mask, scale);
-      } else {
-        cpu_flash_attention_backward<scalar_t, accum_t, 32, 512>(
-          grad_q, grad_k, grad_v, grad_out_contig,
-          query, key, value, out, logsumexp,
-          dropout_p, is_causal, attn_mask, scale);
-      }
+      cpu_flash_attention_backward<scalar_t, accum_t>(
+        grad_q, grad_k, grad_v, grad_out_contig,
+        query, key, value, out, logsumexp,
+        dropout_p, is_causal, attn_mask, scale, q_split_size);
     } else {
       AT_DISPATCH_MASK_TYPES(attn_mask.value().scalar_type(), "flash_attention_mask_backward", [&]() {
-        if (q_seq_len >= 768) {
-          cpu_flash_attention_backward<scalar_t, mask_t, 256, 512>(
-            grad_q, grad_k, grad_v, grad_out_contig,
-            query, key, value, out, logsumexp,
-            dropout_p, is_causal, attn_mask, scale);
-        } else if (q_seq_len >= 192) {
-          cpu_flash_attention_backward<scalar_t, mask_t, 64, 512>(
-            grad_q, grad_k, grad_v, grad_out_contig,
-            query, key, value, out, logsumexp,
-            dropout_p, is_causal, attn_mask, scale);
-        } else {
-          cpu_flash_attention_backward<scalar_t, mask_t, 32, 512>(
-            grad_q, grad_k, grad_v, grad_out_contig,
-            query, key, value, out, logsumexp,
-            dropout_p, is_causal, attn_mask, scale);
-        }
+        cpu_flash_attention_backward<scalar_t, mask_t>(
+          grad_q, grad_k, grad_v, grad_out_contig,
+          query, key, value, out, logsumexp,
+          dropout_p, is_causal, attn_mask, scale, q_split_size);
       });
     }
   });
