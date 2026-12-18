@@ -33,33 +33,21 @@ The fields of :class:`ExportedQueue`:
   ``cqe_size`` bytes. They are the same CQ if the queue pair has one CQ.
 """
 
-import torch
-from torch.distributed import _ibverbs
+from torch._C._distributed_ibverbs_mlx5 import (
+    CqInfo,
+    export_queue,
+    ExportedQueue,
+    is_available,
+    is_supported,
+    unavailable_reason,
+)
 
 
-__all__ = ["is_available", "is_supported", "unavailable_reason"]
-
-if _ibverbs._HAS_BINDINGS:
-    from torch._C._distributed_ibverbs_mlx5 import (
-        CqInfo,
-        export_queue,
-        ExportedQueue,
-        is_supported,
-        unavailable_reason,
-    )
-
-    __all__ += ["CqInfo", "ExportedQueue", "export_queue"]
-else:
-
-    def is_supported(ctx: object) -> bool:
-        """Return ``True`` if ``ctx`` uses the ``mlx5`` provider."""
-        return False
-
-    def unavailable_reason() -> str:
-        """Return the reason mlx5 direct verbs is unavailable, or ``""``."""
-        return _ibverbs.unavailable_reason()
-
-
-def is_available() -> bool:
-    """Return ``True`` if ``libibverbs`` and ``libmlx5.so.1`` loaded with required symbols."""
-    return _ibverbs._HAS_BINDINGS and torch._C._distributed_ibverbs_mlx5.is_available()
+__all__ = [
+    "CqInfo",
+    "ExportedQueue",
+    "export_queue",
+    "is_available",
+    "is_supported",
+    "unavailable_reason",
+]
