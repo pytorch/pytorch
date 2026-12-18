@@ -22,6 +22,7 @@ if not torch._C._ibverbs_init():
 
 from torch._C._distributed_ibverbs import (
     AccessFlags,
+    CompletionQueue,
     Context,
     DEFAULT_MR_ACCESS,
     DEFAULT_QP_ACCESS,
@@ -39,11 +40,15 @@ from torch._C._distributed_ibverbs import (
     PortState,
     ProtectionDomain,
     unavailable_reason,
+    WCOpcode,
+    WCStatus,
+    WorkCompletion,
 )
 
 
 __all__ = [
     "AccessFlags",
+    "CompletionQueue",
     "Context",
     "DEFAULT_MR_ACCESS",
     "DEFAULT_QP_ACCESS",
@@ -56,6 +61,9 @@ __all__ = [
     "PortAttr",
     "PortState",
     "ProtectionDomain",
+    "WCOpcode",
+    "WCStatus",
+    "WorkCompletion",
     "get_device_list",
     "has_dmabuf",
     "is_available",
