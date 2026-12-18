@@ -8242,7 +8242,9 @@ class CPUReproTests(TestCase):
         # https://github.com/pytorch/pytorch/issues/209165
         # avg_pool2d shrinks the spatial dims so both symbolic reduction
         # ranges of the group_norm welford_reduce simplify to 1, leaving
-        # CppKernel.reduction with no reduction ranges to reduce over.
+        # CppKernel.reduction with no reduction ranges to reduce over. The
+        # fix keeps one size-1 reduction loop, so the Welford accumulator
+        # init/store in the loop prefix/suffix are still emitted.
         import tempfile
 
         from torch._inductor import aoti_compile_and_package, aoti_load_package
@@ -8269,8 +8271,8 @@ class CPUReproTests(TestCase):
         # https://github.com/pytorch/pytorch/issues/209165
         # Plain torch.compile counterpart of the AOTI test above. The
         # softmax max reduction has reduction_ranges=[s0 // 2], which
-        # simplifies to 1, and max does not use the acc helper, so this
-        # covers the else branch indexing itervars[reduction_depth].
+        # simplifies to 1, and max does not use the acc helper.
+        # The fix keeps one size-1 reduction loop for it.
         def fn(x, w1, w0):
             v7 = x[:, :, :, 1::2]
             v5 = torch.matmul(F.softmax(F.elu(v7), dim=-1), v7)
