@@ -59,6 +59,7 @@ class TestPureFP16(FSDPTestContinuous):
     def test_pure_fp16_training(self, device):
         """Tests pure FP16 training, including when the parameter's dtype is
         changed after FSDP initialization and before training."""
+        self.assertEqual(torch.get_device_module(device).current_device(), self.rank)
         self.run_subtests(
             {
                 "cpu_offload": [
@@ -67,10 +68,9 @@ class TestPureFP16(FSDPTestContinuous):
                 ]
             },
             self._test_pure_fp16_training,
-            device=torch.device(torch.device(device).type, self.rank),
         )
 
-    def _test_pure_fp16_training(self, cpu_offload: CPUOffload, device):
+    def _test_pure_fp16_training(self, cpu_offload: CPUOffload):
         self._test_fsdp_parity(
             NestedWrappedModule,
             FSDPInitMode.RECURSIVE,
@@ -79,7 +79,6 @@ class TestPureFP16(FSDPTestContinuous):
             num_iters=1,
             cpu_offload=cpu_offload,
             use_pure_fp16=True,
-            device_id=device,
         )
 
     @onlyAccelerator
@@ -106,7 +105,7 @@ class TestPureFP16(FSDPTestContinuous):
                 ],
             },
             self._test_fp16_dtypes,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
     def _test_fp16_dtypes(
@@ -120,13 +119,10 @@ class TestPureFP16(FSDPTestContinuous):
             self.process_group,
             FSDPInitMode.NO_FSDP,
             DEVICEInitMode.DEVICE_NEVER,
-            {
-                "device_id": device,
-            },
         )
         fsdp_kwargs = {
             "use_orig_params": use_orig_params,
-            "device_id": device,
+            "device_id": torch.accelerator.current_device_index(),
             "mixed_precision": mixed_precision,
         }
         if to_half_before_fsdp_init:
