@@ -184,6 +184,27 @@ class WorkspaceArg(CodegenSymbol):
         return f"{prefix}{next(V.graph.workspace_id)}"
 
     @staticmethod
+    def shared_name(tag: str, device: torch.device) -> str:
+        """A stable, device-scoped name shared by every workspace of one kind.
+
+        `unique_name` gives every workspace a fresh name, which forces one
+        allocation and one zero-fill per call site.  That is required for
+        ZERO_ON_CALL, where a kernel may leave the buffer dirty, but it defeats
+        sharing for ZERO_PER_GRAPH: those kernels re-zero the buffer before
+        returning, so one buffer can serve all of them.  Because
+        `PythonWrapperCodegen.generate_workspace_allocation` merges same-named
+        ZERO_PER_GRAPH workspaces through `WorkspaceArg.maximum`, handing out a
+        stable name turns N per-call-site allocations plus N zero-fills into a
+        single allocation plus a single zero-fill per graph.  The device is part
+        of the name because the merge only happens within one device.
+        """
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        # Rank-independent under compile-on-one-rank, as in `semaphores`.
+        suffix = "" if _coor_enabled() or device.index is None else f"_{device.index}"
+        return f"workspace_{tag}_{device.type}{suffix}"
+
+    @staticmethod
     def can_join(a: WorkspaceArg, b: WorkspaceArg) -> bool:
         return (
             a.inner_name == b.inner_name and a.dtype == b.dtype and a.device == b.device
@@ -376,6 +397,17 @@ class DeviceOpOverrides:
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
 
+    def device_exchange_functions(self) -> tuple[str, str] | None:
+        """Return the qualified names of an (exchange, restore) function pair, or
+        None.
+
+        exchange(idx) makes idx the current device and returns the previous one;
+        restore(prev_idx) switches back. The wrapper calls them in a try/finally
+        instead of entering device_guard(), which avoids a Python context
+        manager on every call. None keeps device_guard().
+        """
+        return None
+
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
         # compile-on-one-rank so the wrapper resolves its device at run time
@@ -527,7 +559,11 @@ def register_backend_for_device(
     custom_backend_codegen_configs[device] = device_custom_config
 
 
+DEFAULT_MAX_INLINE_CONSTANT_NUMEL = 8
+
+
 class BackendFeature(Enum):
+    # The backend generates ForeachKernelSchedulerNodes: foreach and combo kernels
     FOREACH = auto()
     BUCKETIZE = auto()
     INPLACE_BUFFERS = auto()
@@ -539,6 +575,35 @@ class BackendFeature(Enum):
     TRITON_TEMPLATES = auto()
     REDUCE_TO_SINGLE_ELEMENT = auto()
     INDIRECT_INDEXING = auto()
+    # Opted-in ops cast Python scalars directly to the arithmetic compute dtype.
+    OPMATH_SCALAR_CASTING = auto()
+    # The backend wants load/store indices affine in the loop variables, so
+    # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
+    PREFER_AFFINE_INDEXING = auto()
+    # The backend's scheduling implements codegen_mix_order_reduction and may
+    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
+    MIX_ORDER_REDUCTION = auto()
+    # The backend emits online_softmax_reduce, which prepare_softmax_online
+    # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.
+    ONLINE_SOFTMAX = auto()
+    # Opt-in for a backend that get_current_backend() does not call "triton",
+    # "cpp" or "mps": CSEProxy._default records op result dtypes and shapes from
+    # the operands' and fills in a missing dtype on a returned CSE variable. The
+    # backend must give masked and dot results, which are left out, a dtype and
+    # shape, as it does for its loads and reductions: an untyped operand would
+    # promote as the default dtype.
+    DTYPE_SHAPE_PROPAGATION = auto()
+    # Opt-in for a backend not called "triton": upcast_compute_type computes
+    # fp16/bf16 in fp32 under config.triton.codegen_upcast_to_fp32.
+    UPCAST_TO_FP32 = auto()
+    # Opt-in for a backend that is_triton(), "mps" and cpu's "cpp" do not cover:
+    # argmax and argmin over several dims and max_pool/fractional_max_pool offsets
+    # over 2-D/3-D windows give reduction() (value, int64 row-major index) pairs,
+    # and it must return that index (ties to the smaller one, NaN wins), not its
+    # loop's index. Where the index is the row-major index over the body's
+    # reduction ranges, Scheduler.codegen (remove_redundant_argreduce_indices)
+    # passes the bare value, and reduction() must return that row-major index.
+    LOGICAL_INDEX_ARGREDUCE = auto()
 
 
 def get_backend_features(
@@ -556,9 +621,16 @@ def get_backend_features(
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
     if not scheduling_ctor:
-        raise AssertionError(f"no scheduling registered for device {device_type}")
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
-    return scheduling.get_backend_features(device)
+    features = OrderedSet(scheduling.get_backend_features(device))
+    if device_type == "cuda":
+        features.add(BackendFeature.OPMATH_SCALAR_CASTING)
+    return features
 
 
 def has_backend_feature(
@@ -568,6 +640,15 @@ def has_backend_feature(
     if not isinstance(feature, BackendFeature):
         raise AssertionError(f"expected BackendFeature, got {type(feature)}")
     return feature in get_backend_features(device)
+
+
+def get_max_inline_constant_numel(device: torch.device) -> int:
+    """Size limit for lowering a 1-D constant on ``device`` to literals."""
+    init_backend_registration()
+    scheduling_ctor = get_scheduling_for_device(device.type)
+    if scheduling_ctor is None:
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+    return scheduling_ctor(None).max_inline_constant_numel(device)
 
 
 def get_scheduling_for_device(device: str) -> SchedulingConstructor | None:
@@ -670,7 +751,7 @@ def _init_builtin_backend_registration() -> None:
     from .mps import MetalScheduling
     from .pallas import PallasScheduling
     from .python_wrapper_mtia import PythonWrapperMtia
-    from .triton import TritonScheduling
+    from .triton import MTIATritonScheduling, TritonScheduling
     from .wrapper import PythonWrapperCodegen
     from .wrapper_fxir import WrapperFxCodegen
     from .xpu.xpu_combined_scheduling import XPUCombinedScheduling
@@ -746,10 +827,12 @@ def _init_builtin_backend_registration() -> None:
             WrapperFxCodegen,
         )
 
+    # a stack that registers its own MTIA scheduling first declares
+    # PREFER_AFFINE_INDEXING itself
     if get_scheduling_for_device("mtia") is None:
         register_backend_for_device(
             "mtia",
-            TritonScheduling,
+            MTIATritonScheduling,
             PythonWrapperMtia,
             CppWrapperGpu,
             WrapperFxCodegen,
@@ -938,6 +1021,8 @@ def deduce_output_dtype_by_name(
         return V.graph.get_dtype(buf_name)  # type: ignore[arg-type]
     elif op_name == "to_dtype_bitcast":
         return kwargs["dtype"] if "dtype" in kwargs else args[-2]
+    elif op_name == "to_dtype_rounded":
+        return kwargs["dtype"] if "dtype" in kwargs else args[-3]
     return None
 
 
@@ -1247,6 +1332,8 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
+    """Defaults shared by the code-generating backends' op overrides."""
+
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1405,6 +1492,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
     def dot(self, x: OpVarT, y: OpVarT) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: dot only implemented for Triton backend"
+        )
+
+    def to_dtype_rounded(
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> OpVarT:
+        raise NotImplementedError(
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
         )
 
     def inline_asm_elementwise(
@@ -2483,6 +2577,11 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
         self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
@@ -2973,6 +3072,10 @@ class CSEProxy(DefaultHandler):
         shape_handler = ShapePropagationOpsHandler()
 
         backend = get_current_backend()
+        named = backend in ("triton", "cpp", "mps")
+        device = V.graph.get_current_device_or_throw()
+        feature = BackendFeature.DTYPE_SHAPE_PROPAGATION
+        opted_in = not named and V.graph.has_feature(device, feature)
 
         shape_op = getattr(shape_handler, name)
         output_dtype = None
@@ -2987,7 +3090,7 @@ class CSEProxy(DefaultHandler):
             ).dtype
             # TODO: fix me
             output_shape = None
-        elif backend in ("triton", "cpp", "mps"):
+        elif named or (opted_in and name not in ("masked", "dot")):
             dtype_op = getattr(dtype_handler, name)
             output_dtype = dtype_op(*args, **kwargs)
             output_shape = shape_op(*args, **kwargs)
@@ -3016,9 +3119,9 @@ class CSEProxy(DefaultHandler):
             )
             output_idx += 1
 
-            # some cpp op implementations don't set the dtype
+            # some cpp and opted-in op implementations don't set the dtype
             if isinstance(v, CSEVariable):
-                if backend == "cpp" and v.dtype is None:
+                if (backend == "cpp" or opted_in) and v.dtype is None:
                     v.dtype = var_dtype
                 if v.shape is None:
                     v.shape = var_shape
@@ -3027,9 +3130,8 @@ class CSEProxy(DefaultHandler):
                 V.kernel.compute,
                 v,
                 bounds=bounds,
-                # pyrefly: ignore[bad-argument-type]
-                dtype=output_dtype,
-                shape=output_shape,
+                dtype=var_dtype,
+                shape=var_shape,
             )
 
             csevar.update_on_args(name, args, kwargs)
