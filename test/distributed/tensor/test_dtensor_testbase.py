@@ -16,7 +16,7 @@ from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import requires_multigpu, run_tests, TestCase
 from torch.testing._internal.distributed._tensor import common_dtensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
@@ -115,6 +115,7 @@ class DTensorTestBaseWithCommsTest(TestCase):
     a skipped test must still be reported as skipped.
     """
 
+    @requires_multigpu
     @skip_if_lt_x_gpu(2)
     def test_with_comms_rank0_failure_fails_fast(self):
         script = textwrap.dedent(
