@@ -5360,10 +5360,13 @@ reduction via xor.
 
 For sparse COO tensors on CPU and CUDA, the operation reduces all
 dimensions by hashing the coalesced stored values without densifying. Duplicate
-coordinates are summed before hashing. Implicit zeros and coordinate positions
-do not contribute to the XOR digest. Densifying can change the hash if a
-stored negative zero becomes positive zero. Dimension-wise sparse reductions are
-unsupported.
+coordinates are summed by the device's COO coalescing kernel before hashing.
+For uncoalesced inputs, summation order, rounding, and signed-zero handling can
+change the hash across devices or when duplicate entries are reordered. Implicit
+zeros and coordinate positions do not contribute to the XOR digest. Converting
+between dense and sparse layouts can change the hash if the conversion drops a
+negative zero or turns it into positive zero. Sparse reductions over only some
+dimensions are unsupported.
 
 Args:
     {input}
