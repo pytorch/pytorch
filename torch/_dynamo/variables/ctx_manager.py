@@ -66,21 +66,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _decorator_fallback_allowed() -> bool:
-    from ..eval_frame import dynamo_tls
-
-    # Fullgraph wrappers collect skip reasons for the duration of the call.
-    return dynamo_tls.skip_reasons is None and not _get_error_on_graph_break()
-
-
-def _guard_decorator_fallback(builder: GuardBuilder, guard: Guard) -> None:
-    builder.add_python_lambda_leaf_guard_to_root(
-        ["_decorator_fallback_allowed()"],
-        ["Context decorator fallback requires graph breaks to be allowed"],
-        {"_decorator_fallback_allowed": _decorator_fallback_allowed},
-    )
-
-
 class ContextWrappingVariable(VariableTracker):
     _nonvar_fields = {
         "cm_obj",
@@ -171,30 +156,26 @@ class ContextWrappingVariable(VariableTracker):
                 WrappedMethodDescriptorVariable,
             ),
         ):
-            skip_frame = not self.can_reconstruct_as_decorator()
-            # AOT may lose inference tensor semantics across a continuation.
-            # Check the enclosing contexts of inlined callers as well.
-            current: InstructionTranslatorBase | None = tx
-            while current is not None and not skip_frame:
-                skip_frame = any(
-                    isinstance(block.with_context, InferenceModeVariable)
-                    for block in current.block_stack
-                )
-                current = current.parent
+            # Reconstructing a decorator can replay constructor side effects
+            # or lose the state captured when it was created. Skip only this
+            # invocation so other branches and strict calls are still traced.
+            target = args[0].python_type_name()
             if (
                 not tx.one_graph
                 and not tx.error_on_graph_break
                 and tx.output.is_root_tracer()
             ):
-                guard = Guard(GlobalStateSource(), _guard_decorator_fallback)
-                if skip_frame:
-                    install_guard(guard)
-                else:
-                    # Carry the guard across the restart that emits the continuation.
-                    tx.output.reconstruction_guards |= frozenset((guard,))
+                warning_once(
+                    log,
+                    "Dynamo cannot trace a context manager decorating %s at %s:%s. "
+                    "Use a with block to avoid eager fallback.",
+                    target,
+                    tx.f_code.co_filename,
+                    tx.lineno,
+                )
             unimplemented(
                 gb_type="Unsupported context manager decorator target",
-                context=f"Decorator: {self}, target: {args[0]} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
+                context=f"Target: {target} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
                 explanation=(
                     "Dynamo supports decorating Python functions and methods, "
                     "but cannot trace this target."
@@ -203,10 +184,9 @@ class ContextWrappingVariable(VariableTracker):
                     "Use the same context manager in a with block around the call.",
                     *graph_break_hints.SUPPORTABLE,
                 ],
-                skip_frame=skip_frame,
-                preserve_skip_frame_after_inline=skip_frame,
-                # Other calls to this code may bypass the decorator entirely.
-                apply_to_code=not skip_frame,
+                skip_frame=True,
+                preserve_skip_frame_after_inline=True,
+                apply_to_code=False,
             )
 
         return self._wrap_function(args[0])
@@ -227,12 +207,6 @@ class ContextWrappingVariable(VariableTracker):
             return WrappedUserFunctionVariable(fn, self)
         else:
             raise AssertionError("Unexpected arg type")
-
-    def can_reconstruct_as_decorator(self) -> bool:
-        # Can this decorator be rebuilt before surrounding contexts re-enter?
-        # Replaying constructor effects can lose the prior state (saved
-        # tensor hooks), or reconstruction can drop __call__ (record_function).
-        return False
 
     def supports_graph_breaks(self) -> bool:
         r"""Whether this context can be reconstructed and re-entered in resume bytecode.
@@ -747,7 +721,6 @@ class GradModeVariable(ContextWrappingVariable):
         var = GradModeVariable(
             target_values=[target_value],
             initial_values=[torch.is_grad_enabled()],
-            initialized=initialized,
             **kwargs,
         )
         if initialized:
@@ -759,29 +732,15 @@ class GradModeVariable(ContextWrappingVariable):
         target_values: Any,
         initial_values: Sequence[bool] | None = None,
         initialized: bool = True,
-        mode: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        # Both stack and local reconstruction call fn_name() with target_values.
-        # Only set_grad_enabled takes a mode and mutates state at construction.
-        self.mode = target_values[0] if mode is None else mode
         super().__init__(
-            target_values=target_values if initialized else (),
-            initial_values=initial_values,
-            **kwargs,
+            target_values=target_values, initial_values=initial_values, **kwargs
         )
-        self.initialized = initialized
         install_guard(self._guards_singleton)
 
-    def can_reconstruct_as_decorator(self) -> bool:
-        # set_grad_enabled changes mode before the decorator is applied.
-        # During tracing, ambient inference mode can look like no_grad.
-        # Compiling a resumed enable_grad wrapper in that case can attach
-        # gradients to inference tensors under AOTAutograd.
-        return not self.initialized and (not self.mode or torch.is_grad_enabled())
-
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        self._call_func(tx, [self.mode])
+        self._call_func(tx, self.target_values)
         return variables.ConstantVariable.create(None)
 
     def exit(
@@ -796,8 +755,7 @@ class GradModeVariable(ContextWrappingVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.initialized:
-            self._call_func(tx, self.initial_values)  # undo eager initialization
+        self._call_func(tx, self.initial_values)  # undo eager initialization
         return super().call_function(tx, args, kwargs)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:
@@ -815,12 +773,10 @@ class GradModeVariable(ContextWrappingVariable):
         return "torch"
 
     def fn_name(self) -> str:
-        return self.python_type().__name__
+        return "set_grad_enabled"
 
     def python_type(self) -> type:
-        if self.initialized:
-            return torch.set_grad_enabled
-        return torch.enable_grad if self.mode else torch.no_grad
+        return torch.set_grad_enabled
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -860,9 +816,6 @@ class InferenceModeVariable(ContextWrappingVariable):
             {},
         )
         return variables.ConstantVariable.create(None)
-
-    def can_reconstruct_as_decorator(self) -> bool:
-        return True
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         disabled_inference_mode_forcibly = False
@@ -1292,12 +1245,6 @@ class AutocastModeVariable(ContextWrappingVariable):
             "call_function", torch.amp._exit_autocast, (self.proxy,), {}
         )
         return variables.ConstantVariable.create(None)
-
-    def can_reconstruct_as_decorator(self) -> bool:
-        # Implicit defaults belong to the construction scope. Resolving them
-        # while tracing would also specialize ordinary FX and export graphs.
-        _, dtype, _, cache_enabled = self.target_values
-        return dtype is not None and cache_enabled is not None
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         ctx = torch.amp._enter_autocast(*self.target_values)

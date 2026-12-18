@@ -3423,7 +3423,7 @@
   "GB6100": [
     {
       "Gb_type": "Unsupported context manager decorator target",
-      "Context": "Decorator: {self}, target: {args[0]} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
+      "Context": "Target: {target} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
       "Explanation": "Dynamo supports decorating Python functions and methods, but cannot trace this target.",
       "Hints": [
         "Use the same context manager in a with block around the call.",
