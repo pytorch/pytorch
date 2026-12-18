@@ -14,8 +14,6 @@ namespace torch::distributed::ibverbs::abi {
 struct ibv_device;
 struct ibv_comp_channel;
 struct ibv_srq;
-struct ibv_ah;
-struct ibv_mw;
 struct ibv_context;
 
 union ibv_gid {
@@ -201,13 +199,6 @@ struct ibv_sge {
   uint32_t lkey;
 };
 
-struct ibv_mw_bind_info {
-  ibv_mr* mr;
-  uint64_t addr;
-  uint64_t length;
-  unsigned int mw_access_flags;
-};
-
 struct ibv_send_wr {
   uint64_t wr_id;
   ibv_send_wr* next;
@@ -227,29 +218,9 @@ struct ibv_send_wr {
       uint64_t swap;
       uint32_t rkey;
     } atomic;
-    struct {
-      ibv_ah* ah;
-      uint32_t remote_qpn;
-      uint32_t remote_qkey;
-    } ud;
   } wr;
-  union {
-    struct {
-      uint32_t remote_srqn;
-    } xrc;
-  } qp_type;
-  union {
-    struct {
-      ibv_mw* mw;
-      uint32_t rkey;
-      ibv_mw_bind_info bind_info;
-    } bind_mw;
-    struct {
-      void* hdr;
-      uint16_t hdr_sz;
-      uint16_t mss;
-    } tso;
-  } ext;
+  // Unused qp_type/xrc and bind_mw/tso tail (56 bytes on LP64), kept zeroed.
+  uint64_t reserved[7];
 };
 
 struct ibv_recv_wr {
