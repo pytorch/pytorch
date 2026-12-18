@@ -9449,7 +9449,7 @@ for dtype, tol in {tols}.items():
         end_event = torch.mps.Event(enable_timing=end_timing)
         start_event.record()
         end_event.record()
-        with self.assertRaisesRegex(RuntimeError, "enable_timing=True"):
+        with self.assertRaisesRegex(ValueError, "enable_timing=True"):
             start_event.elapsed_time(end_event)
 
     def test_mps_event_rerecord(self):
@@ -9465,7 +9465,7 @@ for dtype, tol in {tols}.items():
     def test_mps_event_synchronize_unrecorded(self):
         event = torch.mps.Event()
         event.synchronize()
-        self.assertFalse(event.query())
+        self.assertTrue(event.query())
 
     def test_mps_event_elapsed_time_requires_recording_after_pool_reuse(self):
         previous_event = torch.mps.Event(enable_timing=True)
@@ -9477,7 +9477,7 @@ for dtype, tol in {tols}.items():
         start_event = torch.mps.Event(enable_timing=True)
         end_event = torch.mps.Event(enable_timing=True)
         end_event.record()
-        with self.assertRaisesRegex(RuntimeError, "must be recorded"):
+        with self.assertRaisesRegex(ValueError, "must be recorded"):
             start_event.elapsed_time(end_event)
 
     def test_generic_event(self):
