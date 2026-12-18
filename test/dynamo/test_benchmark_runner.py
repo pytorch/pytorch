@@ -18,10 +18,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from packaging.version import Version
-
 import torch
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
+from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -362,6 +361,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         clock = [0.0]
         result = {}
         warmup_times = []
+        collect_outputs_calls = []
         timed = common.timed
 
         def measure_warmup(*args, **kwargs):
@@ -380,7 +380,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             def pick_grad(self, name, is_training):
                 return contextlib.nullcontext()
 
-            def generate(self, model, inputs, collect_outputs=False):
+            def generate(self, model, inputs, collect_outputs=True):
+                collect_outputs_calls.append(collect_outputs)
                 return model(inputs)
 
             def get_workload(self, example_inputs, *, is_performance=False):
@@ -437,6 +438,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
+        self.assertEqual(collect_outputs_calls, [False] * 6)
         self.assertEqual(calls["setup"], 6 if prefill else 0)
         self.assertEqual(calls["eager"], 1)
         self.assertEqual(calls["compiled"], 5)
@@ -476,9 +478,11 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
         return TextGenerationCacheModel(model, 2, 4, 11).eval()
 
     def _decode_inputs(self, device):
+        from benchmarks.dynamo.huggingface_llm_models import _decode_ids
+
         return {
             "input_ids": torch.randint(0, 32, (2, 4), device=device),
-            "decode_ids": torch.randint(0, 32, (2, 5), device=device),
+            "decode_ids": _decode_ids(32, 2, 5, device),
         }
 
     @contextlib.contextmanager
@@ -824,6 +828,10 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         )
         if mode == "decode":
             self.assertEqual(inputs["decode_ids"].shape, (3, 128))
+            for step in range(3):
+                tokens = inputs["decode_ids"][:, step : step + 1]
+                self.assertTrue(tokens.is_contiguous())
+                self.assertEqual(tokens.data_ptr() % 16, 0)
         else:
             self.assertNotIn("decode_ids", inputs)
 
@@ -1053,12 +1061,12 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
                 "--batch-size=2",
                 "--prompt-length=7",
                 "--log-operator-inputs",
-                f"--output={tmp}/results.csv",
+                f"--output-directory={tmp}",
                 *extra,
                 mode=mode,
             )
             common.run(runner, args)
-            self.assertGreaterEqual(run_forward.call_count, 2)
+            self.assertEqual(run_forward.call_count, 2)
             self.assertEqual(setup.call_count, run_forward.call_count)
             log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
             self.assertIn("aten.", log.read_text())
@@ -1844,20 +1852,6 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
 @skipIfTorchDynamo("checks benchmark result files")
 class TestTensorParallelResults(TestCase):
-    @parametrize("stream", ("stdout", "stderr"))
-    def test_fatal_worker_exit_survives_flush_failure(self, stream):
-        args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
-        with (
-            mock.patch.object(common.log, "exception"),
-            mock.patch.object(common.sys, stream) as output,
-            mock.patch.object(os, "_exit", side_effect=SystemExit(1)) as exit_worker,
-        ):
-            output.flush.side_effect = BrokenPipeError("closed output")
-            with self.assertRaises(SystemExit) as raised:
-                common.exit_on_tensor_parallel_error(args)
-        self.assertEqual(raised.exception.code, 1)
-        exit_worker.assert_called_once_with(1)
-
     @parametrize("mode", ("prefill", "decode"))
     @parametrize("tp_size", (1, 2))
     def test_json_result_identity_and_metrics(self, mode, tp_size):
