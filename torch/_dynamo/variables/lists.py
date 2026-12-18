@@ -21,6 +21,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
 
@@ -978,6 +979,13 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.sq_length_impl(tx)
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not RangeVariable or "range" in codegen.tx.f_globals:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "range"))
         codegen.foreach(self.items)
@@ -1162,7 +1170,8 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython range_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/rangeobject.c#L572
-        return hash(self.as_python_constant()), False
+        # Symbolic bounds are specialized, as SymNodeVariable.tp_hash_impl does.
+        return hash(self._specialize_bounds().as_python_constant()), False
 
 
 class ListVariable(BaseListVariable):  # noqa: RVT001
@@ -1219,6 +1228,13 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], [], tx=tx
         )
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not ListVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Only a sourceless object needs the empty-then-fill placeholder. Once
@@ -1720,6 +1736,15 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     def is_python_constant(self) -> bool:
         return super().is_python_constant() and self.maxlen.is_python_constant()
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not DequeVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(
+            [self.maxlen, *self.items], visiting=visiting
+        )
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # To deal with self-referential sets
         codegen.add_push_null(lambda: codegen.load_import_from("collections", "deque"))
@@ -2051,6 +2076,13 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], args[1:], tx=tx
         )
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not TupleVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)
@@ -3109,6 +3141,13 @@ class ByteArrayVariable(VariableTracker):
         "isupper": Method(bytearray_isupper),
     }
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is ByteArrayVariable and type(self.data) is bytearray:
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "bytearray"))
         codegen.append_output(codegen.create_load_const(bytes(self.data)))
@@ -3225,6 +3264,13 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
             ),
         )
         return proxy
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SizeVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("torch", "Size"))
@@ -3452,10 +3498,11 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
                 members.append(None)
                 continue
             if not pyindex_check(maybe_get_python_type(member)):
-                raise_type_error(
-                    tx,
-                    "slice indices must be integers or None or have an __index__ method",
-                )
+                if sys.version_info >= (3, 15):
+                    msg = "slice indices must be integers or have an __index__ method"
+                else:
+                    msg = "slice indices must be integers or None or have an __index__ method"
+                raise_type_error(tx, msg)
             members.append(pynumber_index(tx, member).as_python_constant())
         return slice(*members)
 
@@ -3491,6 +3538,13 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         self_tuple = TupleVariable(list(self.items))
         other_tuple = TupleVariable(list(other.items))
         return generic_richcompare(tx, self_tuple, other_tuple, op)
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SliceVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)

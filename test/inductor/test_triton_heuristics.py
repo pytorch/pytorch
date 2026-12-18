@@ -694,6 +694,75 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    def test_pointwise_atomic_add_offers_four_elements_per_thread(self):
+        from torch._inductor.runtime import triton_heuristics
+
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def configs(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in triton_heuristics.pointwise(
+                    {"x": 1 << 30},
+                    triton_meta,
+                    inductor_meta=meta,
+                    return_configs=True,
+                )
+            ]
+
+        plain = configs({})
+        atomic = configs({"atomic_add_found": True})
+        # 512 elements over 4 warps = 4 contiguous elements per thread.
+        self.assertNotIn((512, 4), plain)
+        self.assertEqual(atomic, plain + [(512, 4)])
+
+    @parametrize(
+        "xnumel,rnumel,reduction_hint,expected_wide",
+        [
+            (2**24, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**24, 8, ReductionHint.OUTER, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**22, 64, ReductionHint.DEFAULT, [(64, 4)]),
+            (2**22, 128, ReductionHint.DEFAULT, []),
+            (2**24, 8, ReductionHint.INNER, []),
+            (256, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2)]),
+        ],
+    )
+    def test_persistent_max_autotune_wide_x_configs_for_short_reductions(
+        self, xnumel, rnumel, reduction_hint, expected_wide
+    ):
+        if torch.version.hip is not None:
+            self.skipTest("wide-x persistent candidates are CUDA-only")
+        size_hints = {"x": xnumel, "r0_": rnumel}
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def xblock_warps(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in _persistent_reduction_configs(
+                    size_hints=size_hints,
+                    reduction_hint=reduction_hint,
+                    inductor_meta=meta,
+                    triton_meta=triton_meta,
+                )
+            ]
+
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+
+        default = xblock_warps({})
+        max_autotune = xblock_warps({"max_autotune": True})
+        with patch.object(
+            ReductionHeuristic, "_persistent_wide_x_configs", return_value=[]
+        ):
+            without_wide = xblock_warps({"max_autotune": True})
+        wide = [c for c in max_autotune if c not in without_wide]
+        self.assertEqual(wide, expected_wide)
+        self.assertEqual(max_autotune[: len(without_wide)], without_wide)
+        for cfg in expected_wide:
+            self.assertNotIn(cfg, default)
+        self.assertEqual(len(max_autotune), len(set(max_autotune)))
+
     def test_max_autotune_reduction_false_keeps_default_reduction_configs(self):
         from torch._inductor.runtime import triton_heuristics
 
@@ -831,6 +900,71 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(
             [(c.kwargs["XBLOCK"], c.num_warps) for c in max_autotune_configs],
             expected_max_configs,
+        )
+
+    def test_max_autotune_foreach_tristate(self):
+        from torch._higher_order_ops.invoke_subgraph import (
+            _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS,
+        )
+        from torch._inductor.codegen.triton import TritonKernel
+        from torch._inductor.compile_fx import maybe_disable_const_graph_autotune
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_compat import triton
+
+        @triton.jit
+        def _dummy_foreach(in_ptr0, out_ptr0):
+            pass
+
+        triton_meta = {
+            "device": self._fake_cuda_device_properties(),
+            "signature": {"in_ptr0": "*fp32", "out_ptr0": "*fp32"},
+            "constants": {},
+            "configs": [],
+        }
+
+        def warps_for(meta):
+            tuner = triton_heuristics.foreach(
+                triton_meta={**triton_meta},
+                filename="/tmp/fake_foreach.py",
+                inductor_meta={**meta, "force_disable_caches": True},
+            )(_dummy_foreach)
+            return [c.num_warps for c in tuner.configs]
+
+        self.assertEqual(warps_for({}), [8])
+        self.assertEqual(warps_for({"max_autotune_pointwise": True}), [1, 2, 4, 8])
+        self.assertEqual(
+            warps_for({"max_autotune_pointwise": True, "max_autotune_foreach": False}),
+            [8],
+        )
+        self.assertEqual(warps_for({"max_autotune_foreach": True}), [1, 2, 4, 8])
+        self.assertEqual(
+            warps_for({"max_autotune": True, "max_autotune_foreach": False}),
+            [1, 2, 4, 8],
+        )
+
+        for pw, fe, expected in (
+            (False, None, False),
+            (True, None, True),
+            (True, False, False),
+            (False, True, True),
+        ):
+            with config.patch(
+                max_autotune=False,
+                max_autotune_pointwise=pw,
+                max_autotune_foreach=fe,
+            ):
+                meta = TritonKernel.inductor_meta_common()
+                self.assertIs(meta["max_autotune_foreach"], expected)
+                self.assertEqual(warps_for(meta), [1, 2, 4, 8] if expected else [8])
+
+        with config.patch(
+            {"max_autotune_foreach": True, "aot_inductor.autotune_const_graph": False}
+        ):
+            with maybe_disable_const_graph_autotune():
+                self.assertIs(config.max_autotune_foreach, False)
+
+        self.assertIn(
+            "max_autotune_foreach", _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS
         )
 
     def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
@@ -4080,6 +4214,185 @@ class TestWarpSizeUnification(TestCase):
             size_hints, 128, num_warps=1, min_elem_per_thread=4, warp_size=64
         )
         self.assertEqual(cfg64.kwargs["XBLOCK"], 2 * cfg32.kwargs["XBLOCK"])
+
+
+@instantiate_parametrized_tests
+class TestCompileWithSmallerRblock(TestCase):
+    """When every config of a looped reduction runs out of a resource, such as
+    tensor descriptor tiles staged in shared memory, the kernel is recompiled
+    with its largest reduction block that can still shrink halved."""
+
+    @staticmethod
+    def _autotuner(
+        inductor_meta=None,
+        heuristic_type=HeuristicType.REDUCTION,
+        max_rnumel=512,
+        compile_error_above=None,
+        launch_error=None,
+    ):
+        # A compiled config launches once its reduction blocks cover at most
+        # max_rnumel elements and otherwise runs out of a resource; compiling
+        # needs the kernel's function and raises OutOfResources while R0_BLOCK
+        # exceeds compile_error_above. A launcher is represented by its config.
+        from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+        from torch._inductor.runtime.triton_compat import OutOfResources
+
+        class FakeResult:
+            def __init__(self, cfg):
+                self.config = cfg
+
+            def make_launcher(self):
+                if launch_error is not None:
+                    raise launch_error
+                rblocks = [v for k, v in self.config.kwargs.items() if k[0] == "R"]
+                if math.prod(rblocks) > max_rnumel:
+                    raise torch.cuda.OutOfMemoryError("out of resource")
+                return self.config
+
+        def precompile(cfg):
+            if autotuner.fn.fn is None:
+                raise AssertionError("the kernel was not reloaded")
+            if compile_error_above and cfg.kwargs["R0_BLOCK"] > compile_error_above:
+                raise OutOfResources(1, 0, "shared memory")
+            return FakeResult(cfg)
+
+        inductor_meta = inductor_meta or {}
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.heuristic_type = heuristic_type
+        autotuner.inductor_meta = inductor_meta
+        autotuner.deterministic_mode = inductor_meta.get("deterministic", False)
+        autotuner.coordesc_tuner = CoordescTuner(inductor_meta=inductor_meta)
+        autotuner.fn = types.SimpleNamespace(fn=object())
+        autotuner.compile_results = []
+        autotuner._precompile_config = MagicMock(side_effect=precompile)
+        return autotuner
+
+    @staticmethod
+    def _config(**rblocks):
+        return triton.Config(
+            {"XBLOCK": 32, **(rblocks or {"R0_BLOCK": 1024})}, num_warps=8, num_stages=1
+        )
+
+    @staticmethod
+    def _compiled_rblocks(autotuner):
+        return [
+            call.args[0].kwargs["R0_BLOCK"]
+            for call in autotuner._precompile_config.call_args_list
+        ]
+
+    @parametrize("max_rnumel,compiled", [(512, [512]), (128, [512, 256, 128])])
+    def test_halves_rblock_until_launch_succeeds(self, max_rnumel, compiled):
+        autotuner = self._autotuner(max_rnumel=max_rnumel)
+        config = self._config()
+        launcher = autotuner.compile_with_smaller_rblock(config)
+        self.assertEqual(launcher.kwargs, {"XBLOCK": 32, "R0_BLOCK": max_rnumel})
+        self.assertEqual(launcher.num_warps, 8)
+        self.assertEqual(self._compiled_rblocks(autotuner), compiled)
+        self.assertEqual([r.config for r in autotuner.compile_results], [launcher])
+        self.assertEqual(config.kwargs["R0_BLOCK"], 1024)
+
+    @parametrize(
+        "inductor_meta,compiled",
+        [
+            (
+                {"uses_tma": True, "tma_min_block_sizes": {"R0_BLOCK": 256}},
+                [512, 256],
+            ),
+            ({"min_rblock": 512}, [512]),
+        ],
+    )
+    def test_stops_at_minimum_rblock(self, inductor_meta, compiled):
+        autotuner = self._autotuner(inductor_meta, max_rnumel=128)
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertEqual(self._compiled_rblocks(autotuner), compiled)
+
+    @parametrize(
+        "inductor_meta,rblocks,expected",
+        [
+            ({}, {"R0_BLOCK": 1024, "R1_BLOCK": 64}, {"R0_BLOCK": 512, "R1_BLOCK": 64}),
+            ({}, {"R0_BLOCK": 64, "R1_BLOCK": 1024}, {"R0_BLOCK": 64, "R1_BLOCK": 512}),
+            # R0_BLOCK is at its minimum, so R1_BLOCK is halved instead.
+            (
+                {"uses_tma": True, "tma_min_block_sizes": {"R0_BLOCK": 256}},
+                {"R0_BLOCK": 256, "R1_BLOCK": 64},
+                {"R0_BLOCK": 256, "R1_BLOCK": 32},
+            ),
+        ],
+    )
+    def test_halves_largest_rblock_that_can_shrink(
+        self, inductor_meta, rblocks, expected
+    ):
+        max_rnumel = math.prod(expected.values())
+        autotuner = self._autotuner(inductor_meta, max_rnumel=max_rnumel)
+        launcher = autotuner.compile_with_smaller_rblock(self._config(**rblocks))
+        self.assertEqual(launcher.kwargs, {"XBLOCK": 32, **expected})
+
+    def test_compile_out_of_resources_keeps_halving(self):
+        autotuner = self._autotuner(max_rnumel=256, compile_error_above=256)
+        launcher = autotuner.compile_with_smaller_rblock(self._config())
+        self.assertEqual(launcher.kwargs["R0_BLOCK"], 256)
+        self.assertEqual(self._compiled_rblocks(autotuner), [512, 256])
+
+    def test_other_launch_error_stops_retry(self):
+        from torch._inductor.runtime.triton_compat import PTXASError
+
+        autotuner = self._autotuner(launch_error=PTXASError("ptxas failed"))
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertEqual(self._compiled_rblocks(autotuner), [512])
+
+    @parametrize(
+        "heuristic_type,inductor_meta",
+        [
+            (HeuristicType.PERSISTENT_REDUCTION, {}),
+            (HeuristicType.REDUCTION, {"strict_reduction_rblock": 1024}),
+            (HeuristicType.REDUCTION, {"deterministic": True}),
+        ],
+    )
+    def test_skipped_when_rblock_is_fixed(self, heuristic_type, inductor_meta):
+        autotuner = self._autotuner(inductor_meta, heuristic_type)
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_reloads_kernel_compiled_in_worker(self):
+        # A worker process drops the kernel's function before handing it back.
+        autotuner = self._autotuner()
+        reloaded = types.SimpleNamespace(fn=types.SimpleNamespace(fn=object()))
+        autotuner.fn = types.SimpleNamespace(fn=None)
+        autotuner._reload_kernel = lambda: reloaded
+        self.assertIsNotNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertIs(autotuner.fn, reloaded.fn)
+
+    def test_skipped_for_frozen_kernel(self):
+        # Precompile serving freezes kernels without a way to reload them.
+        autotuner = self._autotuner()
+        autotuner.fn = types.SimpleNamespace(fn=None)
+        autotuner._reload_kernel = None
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_skipped_when_compilation_is_forbidden(self):
+        autotuner = self._autotuner()
+        with torch.compiler.precompile.no_compilation():
+            self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_make_launchers_retries_with_smaller_rblock(self):
+        # No config launches and there is no pipelining to disable, so
+        # _make_launchers falls back to halving the reduction block.
+        autotuner = self._autotuner(max_rnumel=512)
+        config = self._config()
+        autotuner.compile_results = [autotuner._precompile_config.side_effect(config)]
+        autotuner.launchers = []
+        autotuner.device_props = types.SimpleNamespace(type="cuda", index=0)
+        autotuner.get_device_interface = MagicMock()
+        with patch(
+            "torch._dynamo.device_interface.DeviceGuard",
+            return_value=contextlib.nullcontext(),
+        ):
+            autotuner._make_launchers()
+        (launcher,) = autotuner.launchers
+        self.assertEqual(launcher.kwargs["R0_BLOCK"], 512)
+        self.assertEqual([r.config for r in autotuner.compile_results], [launcher])
 
 
 class TestMakeLaunchersMemory(TestCase):

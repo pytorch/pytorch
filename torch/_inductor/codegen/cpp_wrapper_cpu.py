@@ -395,6 +395,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         super().__init__()
 
+        self.record_call_sites = (
+            config.trace.provenance_profiler_markers
+            and config.effective_provenance_tracking_level() != 0
+            and V.graph.aot_mode
+            and not V.graph.is_const_graph
+        )
         self.declare = "auto "
         self.declare_maybe_reference = "decltype(auto) "
         self.ending = ";"
@@ -827,7 +833,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 if solution is not None:
                     code.writeline(f"int64_t {size_symbol} = {base_name}[{dim}];")
                     expr = _rewrite_symbol_solution_for_int_codegen(solution[1])
-                    code.writeline(f"int64_t {free_symbol} = {cexpr(expr)};")
+                    # Simplifying could replace a bound symbol with an expression
+                    # of free_symbol, e.g. `s27 = size - s20` with s20 -> 7 - s27.
+                    code.writeline(
+                        f"int64_t {free_symbol} = {cexpr(expr, simplify=False)};"
+                    )
                     bound_vars.add(free_symbol)
                     if symbol_is_type(
                         free_symbol, (SymT.UNBACKED_INT, SymT.UNBACKED_FLOAT)
@@ -1773,6 +1783,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             )
 
     def generate_return(self, output_refs: list[str]):
+        self._end_call_site_record()
         cst_names = V.graph.constants.keys()
         output2idx: dict[str, int] = {}
 
@@ -2725,7 +2736,15 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self,
+        name,
+        device,
+        dtype,
+        shape,
+        stride,
+        allocation_shape=None,
+        is_pinned=False,
+        borrow=False,
     ):
         """Emit C++ to allocate a tensor handle via aoti_torch_empty_strided.
 
@@ -4819,6 +4838,26 @@ if (!custom_op_wrapper) {
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
         # TODO: consider remove "_out" and add missing inplace variants to fallback_ops.py
         return kernel_name.replace("__", "_") + "_out"
+
+    def generate_wrapper_call_locals(self) -> None:
+        if self.record_call_sites:
+            self.wrapper_call.writeline(
+                "RAIIAtenRecordFunctionHandle call_site_record_;"
+            )
+
+    def _end_call_site_record(self) -> None:
+        # Keep output copies out of the last call site's record.
+        if self.record_call_sites:
+            self.wrapper_call.writeline("call_site_record_.reset();")
+
+    def write_provenance_profiler_marker(self, marker: str) -> None:
+        if not self.record_call_sites:
+            return
+        # Move-assignment would start the new record before ending the old one.
+        self.writeline("call_site_record_.reset();")
+        self.writeline(
+            f'call_site_record_ = RAIIAtenRecordFunctionHandle("{marker}", nullptr);'
+        )
 
     def write_record_function_handle(
         self,

@@ -23,6 +23,7 @@ import torch.utils.data.datapipes as dp
 from torch import multiprocessing as mp
 from torch._utils import ExceptionWrapper
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
     skipCUDAIf,
@@ -793,13 +794,14 @@ class SleepDataset(Dataset):
 
 
 class StuckDataset(Dataset):
-    def __init__(self, size, stuck_event):
+    # Item i hangs if i < len(stuck_events), after setting stuck_events[i].
+    def __init__(self, size, stuck_events):
         self.size = size
-        self.stuck_event = stuck_event
+        self.stuck_events = stuck_events
 
     def __getitem__(self, idx):
-        if idx == 0:
-            self.stuck_event.set()
+        if idx < len(self.stuck_events):
+            self.stuck_events[idx].set()
             # Like a hung read. Bounded so that a failing test cannot leak the worker.
             time.sleep(2 * JOIN_TIMEOUT)
         return idx
@@ -811,6 +813,47 @@ class StuckDataset(Dataset):
 def _ignore_sigterm_worker_init_fn(worker_id):
     # Replaces the SIGTERM handler that DataLoader installs in its workers.
     signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class _FakeWorker:
+    # Stands in for a worker process. Joining a live one uses up the whole
+    # timeout on the fake clock. If join_error is set, the next join() raises it.
+    def __init__(self, clock, ignores_sigterm=False, signal_error=None):
+        self.clock = clock
+        self.ignores_sigterm = ignores_sigterm
+        self.signal_error = signal_error
+        self.join_error = None
+        self.alive = True
+        self.calls = []
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.signal_error is not None:
+            raise self.signal_error
+        self.alive = self.ignores_sigterm
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+        if self.join_error is not None:
+            error, self.join_error = self.join_error, None
+            raise error
+        if self.alive:
+            self.clock.now += timeout
 
 
 class SeedDataset(Dataset):
@@ -917,7 +960,7 @@ def _test_timeout_with_stuck_worker_ignoring_sigterm(persistent_workers):
     # timeout when this process exits.
     stuck_event = torch.multiprocessing.Event()
     dataloader = DataLoader(
-        StuckDataset(10, stuck_event),
+        StuckDataset(10, [stuck_event]),
         num_workers=2,
         timeout=1,
         worker_init_fn=_ignore_sigterm_worker_init_fn,
@@ -3046,6 +3089,34 @@ except RuntimeError as e:
             dataloader = DataLoader(self.dataset, batch_size=2, num_workers=1000)
 
 
+class TestSamplerDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    # https://github.com/pytorch/pytorch/issues/125844
+    @dtypes(torch.float, torch.half, torch.long)
+    def test_weighted_random_sampler_device_weights(self, device, dtype):
+        from torch.utils.data import WeightedRandomSampler
+
+        weights = torch.tensor([1, 0, 3, 4], device=device, dtype=dtype)
+
+        def draw():
+            generator = torch.Generator(device=device).manual_seed(0)
+            return list(WeightedRandomSampler(weights, 16, generator=generator))
+
+        draws = draw()
+        self.assertEqual(len(draws), 16)
+        self.assertNotIn(1, draws)
+        self.assertEqual(draws, draw())
+
+    def test_weighted_random_sampler_default_device(self, device):
+        from torch.utils.data import WeightedRandomSampler
+
+        with torch.device(device):
+            draws = list(WeightedRandomSampler([1, 0, 3, 4], 16))
+        self.assertEqual(len(draws), 16)
+        self.assertNotIn(1, draws)
+
+
 class TestDataLoaderDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -3676,7 +3747,7 @@ class TestDataLoaderMultiProcessing(TestCase):
         # multiprocessing joins it without a timeout at interpreter exit.
         stuck_event = mp.get_context(context).Event()
         loader = DataLoader(
-            StuckDataset(4, stuck_event),
+            StuckDataset(4, [stuck_event]),
             num_workers=1,
             worker_init_fn=_ignore_sigterm_worker_init_fn if ignore_sigterm else None,
             multiprocessing_context=context,
@@ -3709,6 +3780,84 @@ class TestDataLoaderMultiProcessing(TestCase):
             if worker.is_alive():
                 worker.kill()
                 worker.join(JOIN_TIMEOUT)
+
+    def test_terminate_then_kill_shares_waits(self):
+        clock = _FakeClock()
+        stuck = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(3)]
+        healthy = _FakeWorker(clock)
+        exited = _FakeWorker(clock)
+        exited.alive = False
+        with mock.patch.object(dataloader, "time", clock):
+            dataloader._terminate_then_kill([*stuck, healthy, exited], 5.0)
+        # One shared wait after SIGTERM; killed workers exit at once and are
+        # still joined.
+        self.assertEqual(clock.now, 5.0)
+        for w in stuck:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(healthy.calls, ["terminate", "join"])
+        self.assertEqual(exited.calls, [])
+
+    def test_terminate_then_kill_continues_after_a_signal_error(self):
+        clock = _FakeClock()
+        stuck = _FakeWorker(clock, ignores_sigterm=True)
+        failing = _FakeWorker(clock, signal_error=PermissionError("injected"))
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(PermissionError, "injected"):
+                dataloader._terminate_then_kill([stuck, failing], 5.0)
+        # The error does not stop the other worker from being killed.
+        self.assertEqual(stuck.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(failing.calls, ["terminate", "kill", "join"])
+        self.assertFalse(stuck.is_alive() or failing.is_alive())
+
+    def test_terminate_then_kill_continues_after_a_join_error(self):
+        # E.g., the SIGCHLD handler raises in join() when a worker of another
+        # DataLoader fails while this one waits after SIGTERM.
+        clock = _FakeClock()
+        workers = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(2)]
+        workers[0].join_error = RuntimeError("injected")
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                dataloader._terminate_then_kill(workers, 5.0)
+        # The other join and the SIGKILL step still run, within the same waits.
+        for w in workers:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+            self.assertFalse(w.is_alive())
+        self.assertEqual(clock.now, 5.0)
+
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
+    def test_shutdown_stuck_workers_escalate_together(self):
+        # Stuck workers that ignore SIGTERM are terminated together and then
+        # killed together, so the escalation does not wait once per worker.
+        num_workers, interval = 6, 1.0
+        stuck_events = [mp.Event() for _ in range(num_workers)]
+        loader = DataLoader(
+            StuckDataset(2 * num_workers, stuck_events),
+            num_workers=num_workers,
+            worker_init_fn=_ignore_sigterm_worker_init_fn,
+        )
+        it = iter(loader)
+        workers = it._workers
+        try:
+            for event in stuck_events:
+                self.assertTrue(event.wait(JOIN_TIMEOUT))
+            start = time.monotonic()
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            elapsed = time.monotonic() - start
+            for w in workers:
+                w.join(JOIN_TIMEOUT)
+                self.assertEqual(w.exitcode, -signal.SIGKILL)
+            # The graceful joins still wait one interval per stuck worker, but
+            # the SIGTERM step waits one shared interval for all of them.
+            # Serial escalation took about 2 * num_workers * interval in total.
+            self.assertLess(elapsed, 1.5 * num_workers * interval)
+        finally:
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", interval):
+                it._shutdown_workers()
+            for w in workers:
+                if w.is_alive():
+                    w.kill()
+                    w.join(JOIN_TIMEOUT)
 
     @parametrize("early_exit", [False, True])
     @parametrize("persistent_workers", [False, True])
@@ -4191,6 +4340,9 @@ class TestOutOfOrderDataLoader(TestCase):
         self.assertEqual(expected_data, data)
 
 
+instantiate_device_type_tests(
+    TestSamplerDevice, globals(), allow_mps=True, allow_xpu=True
+)
 instantiate_device_type_tests(TestDataLoaderDevice, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestDataLoaderMultiProcessing)
 instantiate_device_type_tests(
