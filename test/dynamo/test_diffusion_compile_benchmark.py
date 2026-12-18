@@ -198,7 +198,10 @@ class TestDiffusionCompileBenchmark(TestCase):
         pipeline_cls.from_pretrained.assert_called_once_with(
             "snapshot", torch_dtype=torch.float32, **options
         )
-        self.assertIs(loaded.component, getattr(pipeline, recipe.model.component_attr))
+        expected = (
+            pipeline.unet if name == "tiny_stable_diffusion" else pipeline.transformer
+        )
+        self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
     def test_video_dependencies(self):
