@@ -1,9 +1,5 @@
+#include <c10/metal/utils.h>
 #include <metal_stdlib>
-
-using metal::max;
-bfloat max(bfloat a, bfloat b) {
-  return a > b ? a : b;
-}
 
 #define kmaxThreadGroups 32
 #define kmaxTensors 32
@@ -62,6 +58,9 @@ struct MetadataArguments {
 
 enum ADAM_MODE : uint8_t { ORIGINAL = 0, ADAMW = 1 };
 
+// TODO: Load all inputs as float and round each output once on store, as
+// CUDA's fused_adam_utils.cuh does. grad, exp_avg and the param update are
+// still rounded to T mid-computation, here and in adam_math.
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
 inline void adam_math_amsgrad(
     device T& param,
@@ -77,6 +76,13 @@ inline void adam_math_amsgrad(
     const float eps,
     const uint8_t maximize,
     device const float* grad_scale) {
+  const float casted_state_steps = static_cast<float>(state_steps);
+  const auto bias_correction1 =
+      1 - metal::precise::pow(beta1, casted_state_steps);
+  const auto step_size = lr / bias_correction1;
+  const auto bias_correction2 =
+      1 - metal::precise::pow(beta2, casted_state_steps);
+  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
   T grad_ = grad;
   if (grad_scale) {
     grad_ = T(static_cast<float>(grad_) / *grad_scale);
@@ -100,24 +106,22 @@ inline void adam_math_amsgrad(
   }
 
   exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  exp_avg_sq = T(beta2 * exp_avg_sq + (1 - beta2) * grad * grad);
-  const float casted_state_steps = static_cast<float>(state_steps);
-  const auto bias_correction1 =
-      1 - metal::precise::pow(beta1, casted_state_steps);
-  const auto step_size = lr / bias_correction1;
-  const auto bias_correction2 =
-      1 - metal::precise::pow(beta2, casted_state_steps);
-  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
-  max_exp_avg_sq = max(max_exp_avg_sq, exp_avg_sq);
+  const float exp_avg_sq_ = beta2 * exp_avg_sq + (1 - beta2) * grad * grad;
+  exp_avg_sq = T(exp_avg_sq_);
+  const float max_exp_avg_sq_ =
+      c10::metal::max(static_cast<float>(max_exp_avg_sq), exp_avg_sq_);
+  max_exp_avg_sq = T(max_exp_avg_sq_);
 
   const auto denom =
-      (metal::precise::sqrt(max_exp_avg_sq) / bias_correction2_sqrt) + eps;
+      (metal::precise::sqrt(max_exp_avg_sq_) / bias_correction2_sqrt) + eps;
   param -= T(step_size * exp_avg / denom);
   grad = grad_;
 }
 
+// Without always_inline this gets outlined (a call per element), which makes
+// the half and bfloat Adam kernels 1.5x slower
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
-inline void adam_math(
+inline __attribute__((always_inline)) void adam_math(
     device T& param,
     device T& grad,
     device T& exp_avg,
