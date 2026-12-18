@@ -736,6 +736,12 @@ void addInputs(
 void addInputs(
     Node* n,
     const char* name,
+    const std::optional<at::TensorList>& value) {
+  detail::genericAddOptionalInput(n, name, value);
+}
+void addInputs(
+    Node* n,
+    const char* name,
     const std::vector<at::Tensor>& value,
     bool allow_undefined) {
   addInputs(n, name, at::ITensorListRef(value), allow_undefined);
