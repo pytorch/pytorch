@@ -2,6 +2,8 @@
 
 import csv
 import dataclasses
+import importlib.metadata
+import io
 import json
 import os
 import sys
@@ -125,6 +127,28 @@ class TestDiffusionCompileBenchmark(TestCase):
                 dataclasses.replace(scenario, workload=invalid_workload), "cpu"
             )
 
+    def test_unknown_model_and_conflicting_cudagraph_setting(self):
+        scenario = self._scenario("toy", "full")
+        invalid = dataclasses.replace(scenario.model, name="missing_model")
+        with self.assertRaisesRegex(ValueError, "unknown model .*missing_model.*toy"):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, model=invalid), "cpu"
+            )
+        execution = dataclasses.replace(
+            scenario.execution, backend="inductor", cudagraphs=True, warmups=1
+        )
+        with (
+            mock.patch.dict("os.environ", TORCHINDUCTOR_CUDAGRAPH_OR_ERROR="0"),
+            self.assertRaisesRegex(ValueError, "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR"),
+        ):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, execution=execution), "cuda:0"
+            )
+        options = benchmark._compile_kwargs("inductor", True)["options"]
+        self.assertFalse(options["graph_partition"])
+        self.assertTrue(options["triton.cudagraphs"])
+        self.assertTrue(options["triton.cudagraph_or_error"])
+
     def test_regional_prefers_model_entry_point(self):
         class Block(torch.nn.Module):
             def forward(self, value):
@@ -210,9 +234,10 @@ class TestDiffusionCompileBenchmark(TestCase):
 
         pipeline = Pipeline()
         make_request = benchmark._fresh_request(
-            pipeline, {}, 7, "cpu", mutable_parameters={"input": lambda: [1]}
+            pipeline, {}, 7, mutable_parameters={"input": lambda: [1]}
         )
         _, first = make_request()
+        self.assertEqual(first["generator"].device.type, "cpu")
         first["input"].append(2)
         first_value = torch.rand(2, generator=first["generator"])
         first_scheduler = pipeline.scheduler
@@ -383,6 +408,9 @@ class TestDiffusionCompileBenchmark(TestCase):
                 "scenario_id": compiled.scenario_id,
                 "status": "failed",
                 "error": "intentional failure",
+                "mode": "eager",
+                "device": "wrong-device",
+                "dtype": "wrong-dtype",
             }
             report = (
                 "from pathlib import Path; "
@@ -412,8 +440,10 @@ class TestDiffusionCompileBenchmark(TestCase):
         # Only an external kill is "killed"; a crash or a worker's own report is not.
         crashed = failure in ("crashed", "reported_then_killed")
         self.assertEqual(failed["status"], "failed" if crashed else failure)
-        if failure == "reported_then_killed":
-            self.assertEqual(failed["error"], "intentional failure")
+        if failure in ("failed", "reported_then_killed"):
+            self.assertIn("intentional failure", failed["error"])
+            self.assertIn(f"log: {root / (failure + '.log')}", failed["error"])
+            self.assertGreater(failed["pid"], 0)
         errors = benchmark.validate_scenario_results(
             [eager.scenario_id, compiled.scenario_id], [success, failed]
         )
@@ -447,6 +477,34 @@ class TestDiffusionCompileBenchmark(TestCase):
             [r["status"] for r in results], ["success", "failed", "success"]
         )
         self.assertIn("relative RMS", results[2]["output_check"])
+
+    def test_worker_keeps_result_if_log_replace_fails(self):
+        scenario = self._scenario("toy")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(Path, "replace", side_effect=PermissionError("busy")),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+        ):
+            root = Path(directory)
+            path = root / "result.json"
+            code = "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2]); print('finished')"
+            result = benchmark.run_worker_process(
+                scenario,
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(path),
+                    json.dumps(self._success_result(scenario)),
+                ],
+                path,
+                root / "worker.log",
+                30,
+            )
+            self.assertEqual(result["status"], "success")
+            (pending,) = root.glob("worker.*.pending.log")
+            self.assertEqual(pending.read_text().strip(), "finished")
+            self.assertIn(str(pending), stderr.getvalue())
 
     def test_interruption_reaps_worker(self):
         wait = benchmark.subprocess.Popen.wait
@@ -523,8 +581,15 @@ class TestDiffusionCompileBenchmark(TestCase):
             actual = benchmark.execute_scenario(dataclasses.replace(eager, mode=mode))
         self.assertEqual(actual["output_summary"], expected["output_summary"])
         self.assertEqual(len(actual["steady_state_samples_s"]), 2)
-        self.assertTrue(actual["compiled_targets"])
-        self.assertIn("Dynamo", actual["compile_time_definition"])
+        targets, entry_point = {
+            "full": (["ToyDenoiser"], None),
+            "regional": (["ToyBlock"], "model.compile_repeated_blocks"),
+            "hierarchical": (["ToyBlock"], "torch.compiler.nested_compile_region"),
+        }[mode]
+        self.assertEqual(actual["compiled_targets"], targets)
+        self.assertEqual(actual["regional_entry_point"], entry_point)
+        self.assertGreater(actual["compile_time_s"], 0)
+        self.assertEqual(expected["compile_time_s"], 0)
 
     def test_steady_state_recompilation_is_rejected(self):
         scenario = self._scenario("toy", "full")
@@ -575,17 +640,24 @@ class TestDiffusionCompileBenchmark(TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     benchmark._compiler_diagnostics("full", "cuda:0", True)
 
-    def test_hierarchical_requires_nested_region(self):
-        from torch._dynamo.utils import compilation_time_metrics, counters
-
+    def test_hierarchical_requires_nested_region_before_warmup(self):
+        scenario = self._scenario("toy", "hierarchical")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, warmups=1, num_threads=None
+            ),
+        )
         with (
-            mock.patch.dict(counters, {"stats": {"unique_graphs": 1}}, clear=True),
-            mock.patch.dict(compilation_time_metrics, {}, clear=True),
+            torch.random.fork_rng(devices=[]),
+            mock.patch.object(torch.compiler, "nested_compile_region", lambda fn: fn),
+            mock.patch.object(
+                benchmark, "_timed_request", wraps=benchmark._timed_request
+            ) as request,
+            self.assertRaisesRegex(RuntimeError, "no nested region"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "no nested region"):
-                benchmark._compiler_diagnostics("hierarchical", "cpu", False)
-            compilation_time_metrics["invoke_subgraph_trace"] = [0.1]
-            benchmark._compiler_diagnostics("hierarchical", "cpu", False)
+            benchmark.execute_scenario(scenario)
+        request.assert_called_once()
 
     def test_extract_tensor_handles_pipeline_outputs(self):
         import numpy as np
@@ -606,7 +678,8 @@ class TestDiffusionCompileBenchmark(TestCase):
 
     def test_pipeline_output_check(self):
         eager = torch.tensor([3.0, 4.0])
-        check = benchmark._check_pipeline_output(torch.tensor([3.0, 4.5]), eager)
+        check_output = benchmark._pipeline_output_checker(eager)
+        check = check_output(torch.tensor([3.0, 4.5]))
         self.assertEqual(check, "unbounded: relative RMS difference vs eager 0.1")
         for actual, message in (
             (eager.reshape(2, 1), "does not match eager"),
@@ -614,7 +687,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             (torch.tensor([3.0, float("inf")]), "non-finite"),
         ):
             with self.assertRaisesRegex(AssertionError, message):
-                benchmark._check_pipeline_output(actual, eager)
+                check_output(actual)
 
     @parametrize("case", ("eager_nan", "eager_zeros", "compiled_nan", "compiled_zeros"))
     def test_output_check_rejects_unusable_outputs(self, case):
@@ -754,7 +827,11 @@ class TestDiffusionCompileBenchmark(TestCase):
     def test_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
-        self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
+        restored = benchmark._scenario_from_dict(serialized)
+        self.assertEqual(restored, scenario)
+        self.assertEqual(hash(restored), hash(scenario))
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            scenario.workload.parameters["width"] = 1
         other = dataclasses.replace(scenario.execution, dtype="float16")
         self.assertNotEqual(
             scenario.scenario_id,
@@ -802,10 +879,28 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
-    def test_video_dependencies(self):
-        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
-        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
-        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+    @parametrize(
+        "name,missing",
+        (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
+    )
+    def test_video_dependencies_checked_before_download(self, name, missing):
+        def version(package):
+            if package == missing:
+                raise importlib.metadata.PackageNotFoundError(package)
+            return "installed"
+
+        scenario = self._scenario(name)
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(scenario.execution, num_threads=None),
+        )
+        with (
+            mock.patch.object(importlib.metadata, "version", side_effect=version),
+            mock.patch.object(benchmark, "_prefetch") as prefetch,
+            self.assertRaisesRegex(ImportError, f"Install {missing}"),
+        ):
+            benchmark.execute_scenario(scenario)
+        prefetch.assert_not_called()
 
     def test_auraflow_uses_prefetched_config(self):
         recipe = benchmark.RECIPES["auraflow"]
@@ -913,6 +1008,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         environment = {
             "OMP_NUM_THREADS": "2",
             "TORCHINDUCTOR_MAX_AUTOTUNE": "1",
+            "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1",
             "TORCHINDUCTOR_REDIS_URL": "redis://user:secret@cache.invalid/0",
             "TRITON_API_KEY": "secret",
             "TORCH_UNKNOWN_TOKEN": "secret",
@@ -920,7 +1016,11 @@ class TestDiffusionCompileBenchmark(TestCase):
         }
         with mock.patch.dict(os.environ, environment, clear=True):
             recorded = benchmark._relevant_environment()
-        expected = {"OMP_NUM_THREADS": "2", "TORCHINDUCTOR_MAX_AUTOTUNE": "1"}
+        expected = {
+            "OMP_NUM_THREADS": "2",
+            "TORCHINDUCTOR_MAX_AUTOTUNE": "1",
+            "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1",
+        }
         self.assertEqual(recorded, expected)
         result = self._success_result(self._scenario("toy"))
         result["environment"] = recorded
