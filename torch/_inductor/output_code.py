@@ -1118,6 +1118,12 @@ class CompiledFxGraph(OutputCode):
     def set_triton_bundle(self, triton_bundle: TritonBundle) -> None:
         self._triton_bundle = triton_bundle
 
+    def release_source_strings(self) -> None:
+        """Drop strings only needed to pickle the graph into a cache entry."""
+        self.source_code = ""
+        self.runnable_graph_str = ""
+        self.inductor_post_grad_graph_str = ""
+
     def prepare_for_serialization(self) -> None:
         # We can't really serialize callables that may be C++/Triton/etc.,
         # so we serialize their PyCodeCache disk cache location instead.

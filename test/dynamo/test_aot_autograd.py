@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import copy
+import functools
 import gc
 import operator
 import random
@@ -38,6 +39,7 @@ from torch._guards import (
     StorageOverlapPartition,
     TracingContext,
 )
+from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import (
@@ -2631,6 +2633,19 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         info = out.grad_fn._forward_cls._lazy_backward_info
         out.sum().backward()
         self.assertEqual((info.saved_context, info.placeholder_list), (None, []))
+
+    @torch._functorch.config.patch(enable_autograd_cache=False)
+    def test_inductor_source_strings_released(self):
+        graphs = []
+
+        def inner_compile(gm, example_inputs, **kwargs):
+            graphs.append(compile_fx_inner(gm, example_inputs, **kwargs))
+            return graphs[-1]
+
+        backend = functools.partial(compile_fx, inner_compile=inner_compile)
+        fn = torch.compile(lambda x: x.sin(), backend=backend)
+        fn(torch.randn(3, requires_grad=True)).sum().backward()
+        self.assertEqual([g.source_code for g in graphs], ["", ""])
 
     def test_dynamo_graph_module_freed(self):
         refs = []
