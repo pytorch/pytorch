@@ -2744,16 +2744,13 @@ test_torchtitan() {
     export OUTPUT_DIR="${PWD}/artifacts-to-be-uploaded"
   fi
 
-  # pytorch_ci_test_runner.sh doesn't forward extra args, and without
-  # --gpu_arch_type=rocm the loss comparison uses the A10G golden numerics.
-  if [[ "${BUILD_ENVIRONMENT}" == *rocm* && "${TEST_CONFIG}" == *features* ]]; then
-    python -m tests.integration_tests.run_tests \
-      --test_suite features \
-      --gpu_arch_type rocm \
-      --exclude "cpu_offload+opt_in_bwd+TP+DP+CP" \
-      --ngpu "${NGPU}" \
-      "${OUTPUT_DIR}"
-  elif [[ "${TEST_CONFIG}" == *features* ]]; then
+  # The runner reads GPU_ARCH_TYPE and forwards it as --gpu_arch_type.
+  # Without that, ROCm loss comparison uses the A10G golden numerics.
+  if [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
+    export GPU_ARCH_TYPE=rocm
+  fi
+
+  if [[ "${TEST_CONFIG}" == *features* ]]; then
     scripts/ci/pytorch_ci_test_runner.sh feature_tests
   elif [[ "${TEST_CONFIG}" == *models* ]]; then
     scripts/ci/pytorch_ci_test_runner.sh model_tests
