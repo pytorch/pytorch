@@ -2,8 +2,10 @@
 
 import dataclasses
 import importlib.metadata
+import io
 import json
 import sys
+import tempfile
 import weakref
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -14,12 +16,12 @@ import torch
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfTorchDynamo,
     subtest,
     TestCase,
-    xfailIfTorchDynamo,
 )
 
 
@@ -35,6 +37,7 @@ finally:
 skipIfWrappedByDynamo = skipIfTorchDynamo("the benchmark runner manages compilation")
 
 
+@skipIfWrappedByDynamo
 class TestDiffusionCompileBenchmark(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -51,6 +54,46 @@ class TestDiffusionCompileBenchmark(TestCase):
             num_threads=1,
         )
         return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
+
+    def _toy_scenarios(self, modes):
+        return [self._scenario("toy", mode) for mode in modes]
+
+    def _success_result(self, scenario):
+        return {
+            "scenario_id": scenario.scenario_id,
+            "status": "success",
+            "error": None,
+            "model": dataclasses.asdict(scenario.model),
+            "workload": dataclasses.asdict(scenario.workload),
+            "execution": dataclasses.asdict(scenario.execution),
+            "mode": scenario.mode,
+            "dtype": scenario.model.default_dtype
+            if scenario.execution.dtype == "auto"
+            else scenario.execution.dtype,
+            "device": scenario.model.default_device
+            if scenario.execution.device == "auto"
+            else scenario.execution.device,
+            "compiled_targets": [] if scenario.mode == "eager" else ["ToyDenoiser"],
+            "model_setup_s": 0.1,
+            "compile_wrapper_setup_s": 0.0,
+            "compile_time_s": 0.0 if scenario.mode == "eager" else 0.5,
+            "first_request_s": 0.2,
+            "steady_state_samples_s": [0.3] * scenario.execution.repetitions,
+            "steady_state_median_s": 0.3,
+            "steady_state_mad_s": 0.0,
+            "setup_device_peak": {"allocated_bytes": None, "reserved_bytes": None},
+            "request_device_peak": {"allocated_bytes": None, "reserved_bytes": None},
+            "compiler_diagnostics": {
+                "compiler_times_s": {},
+                "unique_graphs": int(scenario.mode != "eager"),
+            },
+            "output_summary": {
+                "shape": [1],
+                "dtype": "torch.float32",
+                "sha256": "0" * 64,
+            },
+            "output_check": "not requested",
+        }
 
     def _mock_toy_loader(self, **kwargs):
         recipe = dataclasses.replace(
@@ -204,7 +247,6 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(second["input"], [1])
         self.assertEqual(first_value, second_value)
 
-    @skipIfWrappedByDynamo
     def test_device_initializes_before_setup_timing(self):
         scenario = self._scenario("toy")
         scenario = dataclasses.replace(
@@ -268,7 +310,142 @@ class TestDiffusionCompileBenchmark(TestCase):
                 self.assertIs(result, output)
                 self.assertEqual(mark.call_count, int(cudagraphs))
 
-    @skipIfWrappedByDynamo
+    @parametrize(
+        "failure",
+        ("failed", "timed_out", "killed", "crashed", "reported_then_killed", "missing"),
+    )
+    def test_worker_failure_stays_visible_alongside_success(self, failure):
+        signals = ("killed", "crashed", "reported_then_killed")
+        if failure in signals and IS_WINDOWS:
+            self.skipTest("POSIX signals are unavailable on Windows")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            success_path = root / "success.json"
+            eager, compiled = self._toy_scenarios(("eager", "full"))
+            success_value = self._success_result(eager)
+            success_code = (
+                "from pathlib import Path; "
+                f"Path({str(success_path)!r}).write_text({json.dumps(success_value)!r})"
+            )
+            success = benchmark.run_worker_process(
+                eager,
+                [sys.executable, "-c", success_code],
+                success_path,
+                root / "success.log",
+                10,
+            )
+
+            failure_path = root / "failure.json"
+            failure_value = {
+                "scenario_id": compiled.scenario_id,
+                "status": "failed",
+                "error": "intentional failure",
+                "mode": "eager",
+                "device": "wrong-device",
+                "dtype": "wrong-dtype",
+            }
+            report = (
+                "from pathlib import Path; "
+                f"Path({str(failure_path)!r}).write_text({json.dumps(failure_value)!r}); "
+            )
+            kill = "import os, signal; os.kill(os.getpid(), signal.{})"
+            code = {
+                "failed": report + "raise SystemExit(1)",
+                "timed_out": "import time; time.sleep(10)",
+                "killed": kill.format("SIGKILL"),
+                # A fatal signal without a core dump avoids host crash collectors.
+                "crashed": kill.format("SIGUSR1"),
+                "reported_then_killed": report + kill.format("SIGKILL"),
+                "missing": "pass",
+            }[failure]
+            timeout = 0.05 if failure == "timed_out" else 60
+            # A reused path must not hide a crash or supply stale timings.
+            failure_path.write_text(json.dumps(self._success_result(compiled)))
+            failed = benchmark.run_worker_process(
+                compiled,
+                [sys.executable, "-c", code],
+                failure_path,
+                root / f"{failure}.log",
+                timeout,
+            )
+        self.assertEqual(success["status"], "success")
+        # Only an external kill is "killed"; a crash or a worker's own report is not.
+        crashed = failure in ("crashed", "reported_then_killed")
+        self.assertEqual(failed["status"], "failed" if crashed else failure)
+        if failure in ("failed", "reported_then_killed"):
+            self.assertIn("intentional failure", failed["error"])
+            self.assertIn(f"log: {root / (failure + '.log')}", failed["error"])
+            self.assertGreater(failed["pid"], 0)
+        errors = benchmark.validate_scenario_results(
+            [eager.scenario_id, compiled.scenario_id], [success, failed]
+        )
+        self.assertIn(compiled.scenario_id, errors[0])
+        self.assertEqual(len(errors), 1)
+
+    def test_worker_keeps_result_if_log_replace_fails(self):
+        scenario = self._scenario("toy")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(Path, "replace", side_effect=PermissionError("busy")),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+        ):
+            root = Path(directory)
+            path = root / "result.json"
+            code = "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2]); print('finished')"
+            result = benchmark.run_worker_process(
+                scenario,
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(path),
+                    json.dumps(self._success_result(scenario)),
+                ],
+                path,
+                root / "worker.log",
+                30,
+            )
+            self.assertEqual(result["status"], "success")
+            (pending,) = root.glob("worker.*.pending.log")
+            self.assertEqual(pending.read_text().strip(), "finished")
+            self.assertIn(str(pending), stderr.getvalue())
+
+    def test_interruption_reaps_worker(self):
+        wait = benchmark.subprocess.Popen.wait
+        processes = []
+
+        def interrupt_wait(process, timeout=None):
+            if not processes:
+                processes.append(process)
+                raise KeyboardInterrupt("cancelled worker")
+            return wait(process, timeout)
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(benchmark.subprocess.Popen, "wait", interrupt_wait),
+            ):
+                root = Path(directory)
+                with self.assertRaisesRegex(KeyboardInterrupt, "cancelled worker"):
+                    benchmark.run_worker_process(
+                        self._scenario("toy"),
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        root / "result.json",
+                        root / "worker.log",
+                        30,
+                    )
+                self.assertEqual(len(processes), 1)
+                # The worker sleeps for 60s, so only a kill ends it this early.
+                if IS_WINDOWS:
+                    self.assertNotEqual(processes[0].returncode, 0)
+                else:
+                    self.assertEqual(processes[0].returncode, -benchmark.signal.SIGKILL)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    wait(process)
+
     def test_measured_outputs_are_released_between_requests(self):
         scenario = self._scenario("toy")
         scenario = dataclasses.replace(
@@ -296,7 +473,6 @@ class TestDiffusionCompileBenchmark(TestCase):
             benchmark.execute_scenario(scenario)
         self.assertEqual(len(outputs), 5)
 
-    @skipIfWrappedByDynamo
     @parametrize("mode", ("full", "regional", "hierarchical"))
     def test_compiled_toy_matches_eager(self, mode):
         scenario = self._scenario("toy")
@@ -319,7 +495,6 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertGreater(actual["compile_time_s"], 0)
         self.assertEqual(expected["compile_time_s"], 0)
 
-    @skipIfWrappedByDynamo
     def test_steady_state_recompilation_is_rejected(self):
         scenario = self._scenario("toy", "full")
         scenario = dataclasses.replace(
@@ -341,7 +516,6 @@ class TestDiffusionCompileBenchmark(TestCase):
         ):
             benchmark.execute_scenario(scenario)
 
-    @skipIfTorchDynamo("the test patches global Dynamo counters")
     @parametrize("case", ("captured", "empty", "skipped"))
     def test_cudagraph_diagnostics(self, case):
         from torch._dynamo.utils import counters
@@ -370,7 +544,6 @@ class TestDiffusionCompileBenchmark(TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     benchmark._compiler_diagnostics("full", "cuda:0", True)
 
-    @skipIfWrappedByDynamo
     def test_hierarchical_requires_nested_region_before_warmup(self):
         scenario = self._scenario("toy", "hierarchical")
         scenario = dataclasses.replace(
@@ -390,8 +563,6 @@ class TestDiffusionCompileBenchmark(TestCase):
             benchmark.execute_scenario(scenario)
         request.assert_called_once()
 
-    # Dynamo cannot trace the bytes buffer exported by Pillow to NumPy.
-    @xfailIfTorchDynamo
     def test_extract_tensor_handles_pipeline_outputs(self):
         import numpy as np
         from PIL import Image
@@ -641,6 +812,32 @@ class TestDiffusionCompileBenchmark(TestCase):
         second = image_factory()
         self.assertEqual(second.size, (720, 544))
         self.assertEqual(second.getpixel((0, 0)), (255, 0, 0))
+
+    def test_failed_worker_cleanup_preserves_interrupt(self):
+        process = mock.Mock(pid=123)
+        process.wait.side_effect = KeyboardInterrupt("stopped")
+        process.kill.side_effect = PermissionError("cannot kill")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(benchmark.subprocess, "Popen", return_value=process),
+            mock.patch.object(
+                benchmark.os,
+                "killpg",
+                side_effect=PermissionError("cannot kill"),
+                create=True,
+            ) as killpg,
+            self.assertRaisesRegex(KeyboardInterrupt, "stopped") as caught,
+        ):
+            root = Path(directory)
+            benchmark.run_worker_process(
+                self._scenario("toy"), [], root / "result.json", root / "worker.log", 30
+            )
+        self.assertIsInstance(caught.exception.__cause__, PermissionError)
+        process.wait.assert_called_once_with(timeout=30)
+        if IS_WINDOWS:
+            process.kill.assert_called_once_with()
+        else:
+            killpg.assert_called_once_with(123, benchmark.signal.SIGKILL)
 
 
 instantiate_parametrized_tests(TestDiffusionCompileBenchmark)
