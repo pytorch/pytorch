@@ -57,15 +57,11 @@ struct exp_functor {
 struct expm1_functor {
   template <typename T, enable_if_t<is_scalar_floating_point_v<T>, bool> = true>
   inline T operator()(const T x) {
-    if (::metal::fabs(x) < 1e-1f) {
-      return static_cast<T>(c10::metal::expm1f(static_cast<float>(x)));
-    } else {
-      return static_cast<T>(exp_(static_cast<float>(x)) - 1.0f);
-    }
+    return static_cast<T>(c10::metal::expm1f(static_cast<float>(x)));
   }
   template <typename T, enable_if_t<is_scalar_integral_v<T>, bool> = true>
   inline float operator()(const T x) {
-    return exp_(static_cast<float>(x)) - 1;
+    return c10::metal::expm1f(static_cast<float>(x));
   }
   template <typename T, enable_if_t<is_complex_v<T>, bool> = true>
   inline T operator()(const T x) {
@@ -783,9 +779,15 @@ struct bitwise_not_functor {
 
 struct round_decimals_functor {
   template <typename T>
-  inline T operator()(const T x, const long ndigits) {
-    return static_cast<T>(
-        rint(exp10(float(ndigits)) * x) * exp10(float(-ndigits)));
+  inline T operator()(const T x, const float ten_pow) {
+    return static_cast<T>(rint(float(x) * ten_pow) / ten_pow);
+  }
+};
+
+struct round_decimals_neg_functor {
+  template <typename T>
+  inline T operator()(const T x, const float ten_pow) {
+    return static_cast<T>(rint(float(x) / ten_pow) * ten_pow);
   }
 };
 
@@ -998,9 +1000,12 @@ INSTANTIATE_UNARY_KERNELS2(float, long);
 INSTANTIATE_UNARY_KERNELS_VEC2(half);
 INSTANTIATE_UNARY_KERNELS_VEC2(float);
 
-REGISTER_UNARY_ALPHA_OP(round_decimals, float, long, float);
-REGISTER_UNARY_ALPHA_OP(round_decimals, half, long, half);
-REGISTER_UNARY_ALPHA_OP(round_decimals, bfloat, long, bfloat);
+REGISTER_UNARY_ALPHA_OP(round_decimals, float, float, float);
+REGISTER_UNARY_ALPHA_OP(round_decimals, half, float, half);
+REGISTER_UNARY_ALPHA_OP(round_decimals, bfloat, float, bfloat);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, float, float, float);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, half, float, half);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, bfloat, float, bfloat);
 
 REGISTER_UNARY_ALPHA_OP(pow_scalar, float2, float2, float2);
 REGISTER_UNARY_ALPHA_OP(pow_scalar, half2, float2, half2);
