@@ -5,12 +5,14 @@ import itertools
 import math
 import unittest
 from itertools import product
+from typing import NamedTuple
 
 import torch
 import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch._C._dynamo.guards import assert_size_stride
+from torch._prims_common import suggest_memory_format
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -35,6 +37,47 @@ AMPERE_OR_ROCM = TEST_WITH_ROCM or torch.cuda.is_tf32_supported()
 if TEST_SCIPY:
     import scipy.ndimage
     import scipy.signal
+
+
+# Every operand of one conv call must be described to oneDNN the way it is
+# actually laid out. The shapes are degenerate on purpose: with unit spatial
+# extents or a single channel the contiguous and channels-last layouts address
+# the same memory, so only one operand still discriminates between them, which
+# is where a layout guessed from a memory format goes wrong.
+class ConvLayoutCase(NamedTuple):
+    op: str
+    x_shape: tuple[int, ...]
+    w_shape: tuple[int, ...]
+    stride: int = 1
+    padding: int = 0
+    groups: int = 1
+    x_kind: str = "plain"
+    w_kind: str = "plain"
+    g_kind: str = "plain"
+    bias: bool = False
+
+
+# fmt: off
+CONV_LAYOUT_CASES = {
+    "conv2d_forward": ConvLayoutCase("conv2d", (2, 1, 5, 5), (8, 1, 1, 1), w_kind="sliced"),
+    "conv3d_forward": ConvLayoutCase("conv3d", (2, 1, 5, 5, 5), (8, 1, 1, 1, 1), w_kind="sliced"),
+    "conv2d_grad_weight": ConvLayoutCase("conv2d", (8, 16, 1, 1), (16, 16, 3, 3), padding=1, w_kind="cl", bias=True),
+    "conv2d_grad_input": ConvLayoutCase("conv2d", (8, 16, 8, 8), (32, 16, 1, 1), stride=8, x_kind="cl"),
+    # the only buffer that discriminates is grad_output
+    "conv2d_grad_input_1x1": ConvLayoutCase("conv2d", (2, 1, 1, 1), (4, 1, 1, 1), padding=1, w_kind="sliced"),
+    "deconv2d_grad_input": ConvLayoutCase("conv_transpose2d", (8, 16, 3, 3), (16, 32, 1, 1), padding=1, x_kind="cl", bias=True),
+    # guards the 4D view that 1D convs are run on
+    "conv1d_channels_last": ConvLayoutCase("conv1d", (8, 16, 5), (32, 16, 3), padding=1, x_kind="cl"),
+    "deconv1d_channels_last": ConvLayoutCase("conv_transpose1d", (8, 16, 5), (16, 32, 3), padding=1, x_kind="cl"),
+    "conv2d_grouped": ConvLayoutCase("conv2d", (2, 8, 1, 1), (8, 2, 3, 3), padding=1, groups=4, w_kind="cl"),
+    # guards the (g, oc/g, ic/g, k...) view of the grouped deconv weight
+    "deconv2d_grouped": ConvLayoutCase("conv_transpose2d", (2, 8, 1, 1), (8, 2, 3, 3), padding=1, groups=4, w_kind="cl"),
+    "conv3d_channels_last": ConvLayoutCase("conv3d", (2, 4, 4, 4, 4), (8, 4, 1, 1, 1), stride=4, x_kind="cl"),
+    "deconv3d_channels_last": ConvLayoutCase("conv_transpose3d", (2, 4, 3, 3, 3), (4, 8, 1, 1, 1), padding=1, x_kind="cl"),
+    # grad_output already in the format the entry point picks, so it is not copied
+    "conv2d_cl_grad": ConvLayoutCase("conv2d", (2, 16, 4, 4), (32, 16, 3, 3), padding=1, x_kind="cl", g_kind="cl"),
+}
+# fmt: on
 
 
 class TestConvolutionNNDeviceType(NNTestCase):
@@ -1217,6 +1260,72 @@ class TestConvolutionNNDeviceType(NNTestCase):
         self.assertTrue(o.is_contiguous(memory_format=torch.channels_last))
         o.sum().backward()
 
+    def _conv_layout_variant(self, data, kind):
+        """Return a tensor holding data's values, laid out as kind asks."""
+        if kind == "plain":
+            return data.contiguous()
+        if kind == "cl" and data.dim() == 3:
+            # there is no channels-last format for 3D, but a permuted copy has
+            # the channels-last-like strides the entry point keys off
+            return data.transpose(1, 2).contiguous().transpose(1, 2)
+        cl = torch.channels_last if data.dim() == 4 else torch.channels_last_3d
+        if kind == "cl":
+            return data.clone().to(memory_format=cl)
+        if kind != "sliced" or data.dim() == 3:
+            raise ValueError(f"unsupported layout kind {kind} for {data.dim()}D")
+        # A channel slice of a wider channels-last tensor keeps channels-last
+        # like strides while being contiguous in neither format, so normalizing
+        # it changes its strides and can change its suggested memory format.
+        wide_shape = list(data.shape)
+        wide_shape[1] += 1
+        wide = data.new_zeros(wide_shape).to(memory_format=cl)
+        wide[:, : data.shape[1]] = data
+        return wide[:, : data.shape[1]]
+
+    @dtypes(torch.float, torch.double)
+    @parametrize_test("case", list(CONV_LAYOUT_CASES))
+    def test_conv_layout_agreement(self, device, dtype, case):
+        c = CONV_LAYOUT_CASES[case]
+        op = getattr(torch, c.op)
+        make = self._conv_layout_variant
+        x = make(torch.randn(c.x_shape, dtype=dtype, device=device), c.x_kind)
+        w = make(torch.randn(c.w_shape, dtype=dtype, device=device), c.w_kind)
+        # the discriminating operand must make the entry point pick channels-last
+        for t, kind in ((x, c.x_kind), (w, c.w_kind)):
+            if kind != "plain":
+                t4d = t.unsqueeze(2) if t.dim() == 3 else t
+                self.assertNotEqual(suggest_memory_format(t4d), torch.contiguous_format)
+        b = None
+        if c.bias:
+            out_channels = (
+                c.w_shape[1] * c.groups if "transpose" in c.op else c.w_shape[0]
+            )
+            b = torch.randn(out_channels, dtype=dtype, device=device)
+
+        def conv(x, w, b):
+            return op(x, w, b, stride=c.stride, padding=c.padding, groups=c.groups)
+
+        ref_x = x.contiguous().double().detach().requires_grad_()
+        ref_w = w.contiguous().double().detach().requires_grad_()
+        ref_b = None if b is None else b.double().detach().requires_grad_()
+        ref_out = conv(ref_x, ref_w, ref_b)
+        grad = torch.randn_like(ref_out)
+        ref_inputs = [ref_x, ref_w] + ([] if ref_b is None else [ref_b])
+        ref_grads = torch.autograd.grad(ref_out, ref_inputs, grad)
+
+        x = x.detach().requires_grad_()
+        w = w.detach().requires_grad_()
+        b = None if b is None else b.detach().requires_grad_()
+        out = conv(x, w, b)
+        inputs = [x, w] + ([] if b is None else [b])
+        grads = torch.autograd.grad(out, inputs, make(grad.to(dtype), c.g_kind))
+
+        self.assertEqual(out, ref_out, exact_dtype=False)
+        for name, got, expected in zip(
+            ("grad_input", "grad_weight", "grad_bias"), grads, ref_grads
+        ):
+            self.assertEqual(got, expected, exact_dtype=False, msg=name)
+
     @dtypes(torch.float)
     def test_conv2d_no_grad(self, device, dtype):
         for batch in [1, 2, 3]:
@@ -1417,6 +1526,184 @@ class TestConvolutionNNDeviceType(NNTestCase):
             enabled=None, deterministic=None, allow_tf32=True
         ):
             self.assertTrue(torch.backends.mkldnn.allow_tf32)
+
+    @dtypes(torch.float)
+    def test_conv_cow_input(self, device, dtype):
+        # 1D
+        x1 = torch.randn(2, 4, 16, device=device, dtype=dtype)
+        w1 = torch.randn(8, 4, 3, device=device, dtype=dtype)
+        b1 = torch.randn(8, device=device, dtype=dtype)
+        x1_cow = torch._lazy_clone(x1)
+        w1_cow = torch._lazy_clone(w1)
+        b1_cow = torch._lazy_clone(b1)
+        x1_copy, w1_copy, b1_copy = x1_cow.clone(), w1_cow.clone(), b1_cow.clone()
+        F.conv1d(x1_cow, w1_cow, b1_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x1_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w1_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b1_cow))
+        self.assertEqual(x1_cow, x1_copy)
+        self.assertEqual(w1_cow, w1_copy)
+        self.assertEqual(b1_cow, b1_copy)
+
+        # 2D
+        x2 = torch.randn(2, 4, 8, 8, device=device, dtype=dtype)
+        w2 = torch.randn(8, 4, 3, 3, device=device, dtype=dtype)
+        b2 = torch.randn(8, device=device, dtype=dtype)
+        x2_cow = torch._lazy_clone(x2)
+        w2_cow = torch._lazy_clone(w2)
+        b2_cow = torch._lazy_clone(b2)
+        x2_copy, w2_copy, b2_copy = x2_cow.clone(), w2_cow.clone(), b2_cow.clone()
+        F.conv2d(x2_cow, w2_cow, b2_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x2_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w2_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b2_cow))
+        self.assertEqual(x2_cow, x2_copy)
+        self.assertEqual(w2_cow, w2_copy)
+        self.assertEqual(b2_cow, b2_copy)
+
+        # 3D
+        x3 = torch.randn(2, 4, 4, 8, 8, device=device, dtype=dtype)
+        w3 = torch.randn(8, 4, 3, 3, 3, device=device, dtype=dtype)
+        b3 = torch.randn(8, device=device, dtype=dtype)
+        x3_cow = torch._lazy_clone(x3)
+        w3_cow = torch._lazy_clone(w3)
+        b3_cow = torch._lazy_clone(b3)
+        x3_copy, w3_copy, b3_copy = x3_cow.clone(), w3_cow.clone(), b3_cow.clone()
+        F.conv3d(x3_cow, w3_cow, b3_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x3_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w3_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b3_cow))
+        self.assertEqual(x3_cow, x3_copy)
+        self.assertEqual(w3_cow, w3_copy)
+        self.assertEqual(b3_cow, b3_copy)
+
+        # Without bias
+        x2_nobias = torch._lazy_clone(x2)
+        w2_nobias = torch._lazy_clone(w2)
+        x2_nobias_copy, w2_nobias_copy = x2_nobias.clone(), w2_nobias.clone()
+        F.conv2d(x2_nobias, w2_nobias, None)
+        self.assertTrue(torch._C._is_cow_tensor(x2_nobias))
+        self.assertTrue(torch._C._is_cow_tensor(w2_nobias))
+        self.assertEqual(x2_nobias, x2_nobias_copy)
+        self.assertEqual(w2_nobias, w2_nobias_copy)
+
+    @dtypes(torch.float)
+    def test_conv_backward_cow_input(self, device, dtype):
+        grad = torch.randn(2, 8, 6, 6, device=device, dtype=dtype)
+        x = torch.randn(2, 4, 8, 8, device=device, dtype=dtype)
+        w = torch.randn(8, 4, 3, 3, device=device, dtype=dtype)
+        grad_cow = torch._lazy_clone(grad)
+        x_cow = torch._lazy_clone(x)
+        w_cow = torch._lazy_clone(w)
+        grad_copy, x_copy, w_copy = grad_cow.clone(), x_cow.clone(), w_cow.clone()
+        dx, dw, db = torch.ops.aten.convolution_backward(
+            grad_cow,
+            x_cow,
+            w_cow,
+            [8],
+            [1, 1],
+            [0, 0],
+            [1, 1],
+            False,
+            [0, 0],
+            1,
+            [True, True, True],
+        )
+        self.assertTrue(torch._C._is_cow_tensor(grad_cow))
+        self.assertTrue(torch._C._is_cow_tensor(x_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w_cow))
+        self.assertEqual(grad_cow, grad_copy)
+        self.assertEqual(x_cow, x_copy)
+        self.assertEqual(w_cow, w_copy)
+
+    @dtypes(torch.float)
+    def test_deconv_cow_input(self, device, dtype):
+        # 1D
+        x1 = torch.randn(2, 8, 16, device=device, dtype=dtype)
+        w1 = torch.randn(8, 4, 3, device=device, dtype=dtype)
+        b1 = torch.randn(4, device=device, dtype=dtype)
+        x1_cow = torch._lazy_clone(x1)
+        w1_cow = torch._lazy_clone(w1)
+        b1_cow = torch._lazy_clone(b1)
+        x1_copy, w1_copy, b1_copy = x1_cow.clone(), w1_cow.clone(), b1_cow.clone()
+        F.conv_transpose1d(x1_cow, w1_cow, b1_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x1_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w1_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b1_cow))
+        self.assertEqual(x1_cow, x1_copy)
+        self.assertEqual(w1_cow, w1_copy)
+        self.assertEqual(b1_cow, b1_copy)
+
+        # 2D
+        x2 = torch.randn(2, 8, 8, 8, device=device, dtype=dtype)
+        w2 = torch.randn(8, 4, 3, 3, device=device, dtype=dtype)
+        b2 = torch.randn(4, device=device, dtype=dtype)
+        x2_cow = torch._lazy_clone(x2)
+        w2_cow = torch._lazy_clone(w2)
+        b2_cow = torch._lazy_clone(b2)
+        x2_copy, w2_copy, b2_copy = x2_cow.clone(), w2_cow.clone(), b2_cow.clone()
+        F.conv_transpose2d(x2_cow, w2_cow, b2_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x2_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w2_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b2_cow))
+        self.assertEqual(x2_cow, x2_copy)
+        self.assertEqual(w2_cow, w2_copy)
+        self.assertEqual(b2_cow, b2_copy)
+
+        # 3D
+        x3 = torch.randn(2, 8, 4, 8, 8, device=device, dtype=dtype)
+        w3 = torch.randn(8, 4, 3, 3, 3, device=device, dtype=dtype)
+        b3 = torch.randn(4, device=device, dtype=dtype)
+        x3_cow = torch._lazy_clone(x3)
+        w3_cow = torch._lazy_clone(w3)
+        b3_cow = torch._lazy_clone(b3)
+        x3_copy, w3_copy, b3_copy = x3_cow.clone(), w3_cow.clone(), b3_cow.clone()
+        F.conv_transpose3d(x3_cow, w3_cow, b3_cow)
+        self.assertTrue(torch._C._is_cow_tensor(x3_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w3_cow))
+        self.assertTrue(torch._C._is_cow_tensor(b3_cow))
+        self.assertEqual(x3_cow, x3_copy)
+        self.assertEqual(w3_cow, w3_copy)
+        self.assertEqual(b3_cow, b3_copy)
+
+        # Without bias
+        x2_nobias = torch._lazy_clone(x2)
+        w2_nobias = torch._lazy_clone(w2)
+        x2_nobias_copy, w2_nobias_copy = x2_nobias.clone(), w2_nobias.clone()
+        F.conv_transpose2d(x2_nobias, w2_nobias, None)
+        self.assertTrue(torch._C._is_cow_tensor(x2_nobias))
+        self.assertTrue(torch._C._is_cow_tensor(w2_nobias))
+        self.assertEqual(x2_nobias, x2_nobias_copy)
+        self.assertEqual(w2_nobias, w2_nobias_copy)
+
+    @dtypes(torch.float)
+    def test_deconv_backward_cow_input(self, device, dtype):
+        grad = torch.randn(2, 4, 10, 10, device=device, dtype=dtype)
+        x = torch.randn(2, 8, 8, 8, device=device, dtype=dtype)
+        w = torch.randn(8, 4, 3, 3, device=device, dtype=dtype)
+        grad_cow = torch._lazy_clone(grad)
+        x_cow = torch._lazy_clone(x)
+        w_cow = torch._lazy_clone(w)
+        grad_copy, x_copy, w_copy = grad_cow.clone(), x_cow.clone(), w_cow.clone()
+        dx, dw, db = torch.ops.aten.convolution_backward(
+            grad_cow,
+            x_cow,
+            w_cow,
+            [4],
+            [1, 1],
+            [0, 0],
+            [1, 1],
+            True,
+            [0, 0],
+            1,
+            [True, True, True],
+        )
+        self.assertTrue(torch._C._is_cow_tensor(grad_cow))
+        self.assertTrue(torch._C._is_cow_tensor(x_cow))
+        self.assertTrue(torch._C._is_cow_tensor(w_cow))
+        self.assertEqual(grad_cow, grad_copy)
+        self.assertEqual(x_cow, x_copy)
+        self.assertEqual(w_cow, w_copy)
 
 
 instantiate_device_type_tests(
