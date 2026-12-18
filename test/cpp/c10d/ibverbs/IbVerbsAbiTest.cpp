@@ -110,8 +110,14 @@ static_assert(
         offsetof(::mlx5dv_qp, comp_mask) + sizeof(::mlx5dv_qp::comp_mask),
     "mlx5dv_qp prefix size");
 SAME_MLX5_OFF(mlx5dv_qp, sq);
+SAME_MLX5_OFF(mlx5dv_qp, sq.wqe_cnt);
+SAME_MLX5_OFF(mlx5dv_qp, sq.stride);
 SAME_MLX5_OFF(mlx5dv_qp, rq);
+SAME_MLX5_OFF(mlx5dv_qp, rq.wqe_cnt);
+SAME_MLX5_OFF(mlx5dv_qp, rq.stride);
 SAME_MLX5_OFF(mlx5dv_qp, bf);
+SAME_MLX5_OFF(mlx5dv_qp, bf.reg);
+SAME_MLX5_OFF(mlx5dv_qp, bf.size);
 SAME_MLX5_OFF(mlx5dv_qp, dbrec);
 SAME_MLX5_OFF(mlx5dv_qp, comp_mask);
 static_assert(
@@ -139,13 +145,63 @@ static_assert(
     "mlx5dv_obj.cq size");
 
 static_assert(a::IBV_QPT_RC == IBV_QPT_RC);
-static_assert(a::IBV_QPS_RTS == IBV_QPS_RTS);
+static_assert(static_cast<int>(a::IBV_QPS_RESET) == IBV_QPS_RESET);
+static_assert(static_cast<int>(a::IBV_QPS_INIT) == IBV_QPS_INIT);
+static_assert(static_cast<int>(a::IBV_QPS_RTR) == IBV_QPS_RTR);
+static_assert(static_cast<int>(a::IBV_QPS_RTS) == IBV_QPS_RTS);
+static_assert(static_cast<int>(a::IBV_QPS_SQD) == IBV_QPS_SQD);
+static_assert(static_cast<int>(a::IBV_QPS_SQE) == IBV_QPS_SQE);
+static_assert(static_cast<int>(a::IBV_QPS_ERR) == IBV_QPS_ERR);
+static_assert(static_cast<int>(a::IBV_MTU_256) == IBV_MTU_256);
+static_assert(static_cast<int>(a::IBV_MTU_512) == IBV_MTU_512);
+static_assert(static_cast<int>(a::IBV_MTU_1024) == IBV_MTU_1024);
+static_assert(static_cast<int>(a::IBV_MTU_2048) == IBV_MTU_2048);
+static_assert(static_cast<int>(a::IBV_MTU_4096) == IBV_MTU_4096);
+static_assert(static_cast<int>(a::IBV_PORT_NOP) == IBV_PORT_NOP);
+static_assert(static_cast<int>(a::IBV_PORT_DOWN) == IBV_PORT_DOWN);
+static_assert(static_cast<int>(a::IBV_PORT_INIT) == IBV_PORT_INIT);
+static_assert(static_cast<int>(a::IBV_PORT_ARMED) == IBV_PORT_ARMED);
+static_assert(static_cast<int>(a::IBV_PORT_ACTIVE) == IBV_PORT_ACTIVE);
+static_assert(
+    static_cast<int>(a::IBV_PORT_ACTIVE_DEFER) == IBV_PORT_ACTIVE_DEFER);
+static_assert(
+    static_cast<int>(a::IBV_LINK_LAYER_UNSPECIFIED) ==
+    IBV_LINK_LAYER_UNSPECIFIED);
+static_assert(
+    static_cast<int>(a::IBV_LINK_LAYER_INFINIBAND) ==
+    IBV_LINK_LAYER_INFINIBAND);
+static_assert(
+    static_cast<int>(a::IBV_LINK_LAYER_ETHERNET) == IBV_LINK_LAYER_ETHERNET);
+static_assert(static_cast<int>(a::IBV_WC_SUCCESS) == IBV_WC_SUCCESS);
+static_assert(
+    static_cast<int>(a::IBV_WC_TM_RNDV_INCOMPLETE) ==
+    IBV_WC_TM_RNDV_INCOMPLETE);
+static_assert(static_cast<int>(a::IBV_WC_SEND) == IBV_WC_SEND);
+static_assert(static_cast<int>(a::IBV_WC_FETCH_ADD) == IBV_WC_FETCH_ADD);
+static_assert(static_cast<int>(a::IBV_WC_RECV) == IBV_WC_RECV);
+static_assert(
+    static_cast<int>(a::IBV_WC_RECV_RDMA_WITH_IMM) ==
+    IBV_WC_RECV_RDMA_WITH_IMM);
 static_assert(a::IBV_QP_DEST_QPN == IBV_QP_DEST_QPN);
 static_assert(a::IBV_QP_MAX_DEST_RD_ATOMIC == IBV_QP_MAX_DEST_RD_ATOMIC);
 static_assert(a::IBV_WR_ATOMIC_FETCH_AND_ADD == IBV_WR_ATOMIC_FETCH_AND_ADD);
 static_assert(a::IBV_WR_RDMA_READ == IBV_WR_RDMA_READ);
 static_assert(a::IBV_SEND_SIGNALED == IBV_SEND_SIGNALED);
-static_assert(a::IBV_ACCESS_RELAXED_ORDERING == IBV_ACCESS_RELAXED_ORDERING);
+static_assert(
+    static_cast<unsigned int>(a::IBV_ACCESS_LOCAL_WRITE) ==
+    IBV_ACCESS_LOCAL_WRITE);
+static_assert(
+    static_cast<unsigned int>(a::IBV_ACCESS_REMOTE_WRITE) ==
+    IBV_ACCESS_REMOTE_WRITE);
+static_assert(
+    static_cast<unsigned int>(a::IBV_ACCESS_REMOTE_READ) ==
+    IBV_ACCESS_REMOTE_READ);
+static_assert(
+    static_cast<unsigned int>(a::IBV_ACCESS_REMOTE_ATOMIC) ==
+    IBV_ACCESS_REMOTE_ATOMIC);
+static_assert(
+    static_cast<unsigned int>(a::IBV_ACCESS_RELAXED_ORDERING) ==
+    IBV_ACCESS_RELAXED_ORDERING);
 static_assert(m::MLX5DV_OBJ_QP == MLX5DV_OBJ_QP);
 static_assert(m::MLX5DV_OBJ_CQ == MLX5DV_OBJ_CQ);
 static_assert(m::MLX5_SND_DBR == MLX5_SND_DBR);

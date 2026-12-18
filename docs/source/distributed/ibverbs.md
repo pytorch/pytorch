@@ -1,12 +1,17 @@
 # torch.distributed._ibverbs
 
+```{note}
+`torch.distributed._ibverbs` is experimental and subject to change.
+```
+
 `torch.distributed._ibverbs` provides low-level Python and C++ bindings to Linux
 `libibverbs` (`libibverbs.so.1`) and `libmlx5` (`libmlx5.so.1`) for RDMA
 communication and GPU-initiated queue driving.
 
 Both shared libraries are loaded lazily at runtime with `dlopen` using versioned
 symbols, so PyTorch has no build-time dependency on `rdma-core` and importing
-this module is safe on non-Linux hosts or machines without RDMA hardware. Call
+this module (in non-Windows builds with `USE_DISTRIBUTED=1`) is safe on machines
+without RDMA hardware. Call
 {func}`~torch.distributed._ibverbs.is_available` (and
 {func}`~torch.distributed._ibverbs.mlx5.is_available` for mlx5 direct verbs) to
 check runtime availability, or
@@ -26,7 +31,7 @@ the `with` context-manager protocol:
 - Destructors release the GIL before invoking `libibverbs` teardown functions.
 - Failed verbs calls raise {exc}`~torch.distributed._ibverbs.IbVerbsError`,
   which inherits both `OSError` (preserving `errno`) and
-  `torch.distributed.DistNetworkError`.
+  `torch.distributed.DistNetworkError` (a `RuntimeError` subclass).
 - Memory registrations do not retain the backing Python buffer or tensor; keep
   the buffer alive until the {class}`~torch.distributed._ibverbs.MemoryRegion`
   is closed and peers have stopped accessing it. Always pass `mr.iova` (rather
@@ -46,7 +51,9 @@ import torch
 from torch.distributed import _ibverbs as ibverbs
 
 assert ibverbs.is_available(), ibverbs.unavailable_reason()
-dev_name = ibverbs.get_device_list()[0].name
+devices = ibverbs.get_device_list()
+assert devices, "no RDMA devices found"
+dev_name = devices[0].name
 port = 1
 
 with ibverbs.open_device(dev_name) as ctx:
@@ -62,7 +69,8 @@ with ibverbs.open_device(dev_name) as ctx:
         ):
             qp_a.to_init(port)
             qp_b.to_init(port)
-            # Exchange QPInfo.to_bytes() out-of-band across ranks in multi-node setups.
+            # In multi-node setups, exchange QPInfo.to_bytes() plus remote MR
+            # iova/rkey out-of-band across ranks.
             info_a = ibverbs.QPInfo.from_bytes(qp_a.local_info(port, gid_index).to_bytes())
             info_b = ibverbs.QPInfo.from_bytes(qp_b.local_info(port, gid_index).to_bytes())
             qp_a.to_rtr(info_b, gid_index)
@@ -116,18 +124,25 @@ with ibverbs.open_device(dev_name) as ctx:
 
 .. autoclass:: AccessFlags
    :members:
+   :undoc-members:
 .. autoclass:: QPState
    :members:
+   :undoc-members:
 .. autoclass:: MTU
    :members:
+   :undoc-members:
 .. autoclass:: PortState
    :members:
+   :undoc-members:
 .. autoclass:: LinkLayer
    :members:
+   :undoc-members:
 .. autoclass:: WCStatus
    :members:
+   :undoc-members:
 .. autoclass:: WCOpcode
    :members:
+   :undoc-members:
 
 .. autoclass:: Device
    :members:
@@ -178,12 +193,15 @@ doorbell, and poll CQEs directly without host involvement.
 from torch.distributed import _ibverbs as ibverbs
 from torch.distributed._ibverbs import mlx5
 
-dev_name = ibverbs.get_device_list()[0].name
+assert ibverbs.is_available() and mlx5.is_available(), mlx5.unavailable_reason()
+devices = ibverbs.get_device_list()
+assert devices, "no RDMA devices found"
+dev_name = devices[0].name
 port = 1
 
 with ibverbs.open_device(dev_name) as ctx:
-    assert mlx5.is_available() and mlx5.is_supported(ctx)
-    with ctx.alloc_pd() as pd, ctx.create_cq(16) as cq, pd.create_qp(cq, cq) as qp:
+    assert mlx5.is_supported(ctx)
+    with ctx.alloc_pd() as pd, ctx.create_cq(512) as cq, pd.create_qp(cq, cq) as qp:
         qp.to_init(port)
         # Transition qp through to_rtr / to_rts before or after map_queues().
         with mlx5.map_queues([qp], device=0) as gpu:
@@ -208,6 +226,6 @@ with ibverbs.open_device(dev_name) as ctx:
    :members:
 .. autoclass:: GpuQueue
    :members:
-.. autoclass:: GpuQueues
+.. autoclass:: GpuQueues()
    :members:
 ```
