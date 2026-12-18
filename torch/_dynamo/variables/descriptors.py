@@ -1191,6 +1191,19 @@ class MemberDescriptorVariable(DescriptorVariable):
             result = entry.getter(obj, tx)
             if result is not None:
                 return result
+        # PyMember_GetOne formats the type with tp_name, and with %T since 3.13.
+        if sys.version_info >= (3, 13):
+            cls_name = obj.python_qualified_name()
+        else:
+            cls_name = obj.python_type_name()
+        missing_msg = f"'{cls_name}' object has no attribute '{attr_name}'"
+        # A slot written or deleted during tracing is only in side effects.
+        se = tx.output.side_effects
+        if se.has_pending_mutation_of_attr(obj, attr_name):
+            pending = se.load_attr(obj, attr_name, deleted_ok=True)
+            if isinstance(pending, variables.DeletedVariable):
+                raise_observed_exception(AttributeError, tx, args=[missing_msg])
+            return pending
         obj_value = obj.get_real_python_backed_value()
         if obj_value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(
@@ -1200,13 +1213,7 @@ class MemberDescriptorVariable(DescriptorVariable):
         try:
             resolved = self.descriptor.__get__(obj_value, type(obj_value))
         except (AttributeError, TypeError):
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                args=[
-                    f"'{type(obj_value).__name__}' object has no attribute '{attr_name}'"
-                ],
-            )
+            raise_observed_exception(AttributeError, tx, args=[missing_msg])
         result_source = obj.source and AttrSource(obj.source, attr_name)
         return VariableTracker.build(tx, resolved, result_source)
 
