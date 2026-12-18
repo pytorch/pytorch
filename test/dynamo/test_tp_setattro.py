@@ -704,16 +704,19 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3), _slot_target)
 
-    @unittest.expectedFailure
     def test_immutable_type_setattr(self):
-        # object_generic_setattr_str has no immutable-type check; eager raises
-        # "cannot set 'x' attribute of immutable type 'int'".
         def fn(x):
+            msgs = []
+            for cls in (int, object, type(None), collections.OrderedDict):
+                try:
+                    cls.x = 1
+                except TypeError as e:
+                    msgs.append(str(e))
             try:
-                int.x = 1
+                del int.real
             except TypeError as e:
-                return type(e).__name__
-            return "no error"
+                msgs.append(str(e))
+            return msgs
 
         self._check(fn, torch.ones(3))
 
