@@ -1,5 +1,6 @@
 # Owner(s): ["module: nn"]
 # ruff: noqa: F841
+# CI timing experiment 20261218-r1-test-pull; not for landing.
 
 import contextlib
 import ctypes
