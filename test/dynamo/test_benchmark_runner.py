@@ -76,7 +76,8 @@ class BenchmarkRunnerTests(TestCase):
 class TestHuggingFaceLLMPerformance(TestCase):
     @skipIfTorchDynamo("benchmark runner changes the compiler stance")
     @parametrize("training", [False, True])
-    def test_compilation_latency_uses_matched_work(self, training) -> None:
+    @parametrize("device", ["cpu", "cuda"])
+    def test_compilation_latency_uses_matched_work(self, training, device) -> None:
         calls = collections.Counter()
         clock = [0.0]
         optimized = []
@@ -139,8 +140,13 @@ class TestHuggingFaceLLMPerformance(TestCase):
         def get_dynamo_stats():
             return collections.Counter(calls_captured=calls["compiled"])
 
+        process = mock.Mock()
+        process.memory_info.side_effect = lambda: types.SimpleNamespace(
+            rss=get_peak_memory() * 10**9
+        )
         with (
-            mock.patch.object(common, "current_device", "cuda"),
+            mock.patch.object(common, "current_device", device),
+            mock.patch.object(common.psutil, "Process", return_value=process),
             mock.patch.object(common, "empty_gpu_cache"),
             mock.patch.object(common, "get_dynamo_stats", side_effect=get_dynamo_stats),
             mock.patch.object(common, "get_peak_memory", side_effect=get_peak_memory),
@@ -175,6 +181,50 @@ class TestHuggingFaceLLMPerformance(TestCase):
         self.assertEqual(result["hf_llm"], not training)
         self.assertTrue(runner.hf_llm)
 
+    @skipIfTorchDynamo("benchmark runner changes the compiler stance")
+    def test_dynamic_training_times_matching_batches(self):
+        args = common.parse_args(
+            [
+                "-dcpu",
+                "--backend=eager",
+                "--performance",
+                "--training",
+                "--only=model",
+                "--repeat=2",
+                "--iterations-per-run=4",
+            ]
+        )
+        batches = []
+
+        def step(model, inputs, collect_outputs):
+            self.assertEqual(inputs["input_ids"], inputs["labels"])
+            batches.append(inputs["input_ids"].size(0))
+
+        tokens = torch.arange(30).view(10, 3)
+        with (
+            mock.patch.object(common, "patch_torch_manual_seed"),
+            mock.patch.object(common, "reset_rng_state"),
+            mock.patch.object(common, "output_filename", "results.csv"),
+            mock.patch.object(common, "write_outputs"),
+            mock.patch.object(common, "output_signpost"),
+            mock.patch.object(torch._dynamo, "run", return_value=step),
+            torch._dynamo.config.patch(repro_tolerance=1e-4),
+        ):
+            common.speedup_experiment(
+                args,
+                step,
+                torch.nn.Identity(),
+                {"input_ids": tokens, "labels": tokens.clone()},
+                hf_llm=False,
+                batch_size=10,
+            )
+        self.assertEqual(len(batches), 16)
+        for start in (0, 8):
+            eager = batches[start : start + 4]
+            compiled = batches[start + 4 : start + 8]
+            self.assertEqual(eager, compiled)
+            self.assertGreater(len(set(eager)), 1)
+
 
 class TestHuggingFaceLLMTraining(TestCase):
     def setUp(self):
@@ -191,21 +241,58 @@ class TestHuggingFaceLLMTraining(TestCase):
         self.addCleanup(sys.modules.pop, module_name, None)
         self.addCleanup(torch._dynamo.reset)
 
-        llm_models = types.ModuleType("benchmarks.dynamo.huggingface_llm_models")
-        llm_models.HF_LLM_MODELS = {}
+        self.transformers = mock.Mock()
         with (
-            mock.patch.dict(
-                sys.modules,
-                {
-                    "transformers": mock.Mock(),
-                    "benchmarks.dynamo.huggingface_llm_models": llm_models,
-                },
+            mock.patch.dict(sys.modules, {"transformers": self.transformers}),
+            mock.patch.object(
+                sys.modules["benchmarks.dynamo"],
+                "huggingface_llm_models",
+                None,
+                create=True,
             ),
             mock.patch.dict(os.environ, {"TORCHBENCH_ONLY_MODELS": ""}),
             torch._inductor.config.patch(fx_graph_cache=True),
             torch._functorch.config.patch(enable_autograd_cache=True),
         ):
+            sys.modules.pop("benchmarks.dynamo.huggingface_llm_models", None)
             spec.loader.exec_module(self.huggingface)
+
+    @parametrize("batch_size", [None, 3])
+    @parametrize("training", [False, True])
+    def test_text_batch_size(self, device, batch_size, training):
+        self.transformers.AutoTokenizer.from_pretrained.return_value.vocab_size = 64
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = types.SimpleNamespace(
+            training=training,
+            use_eval_mode=False,
+            enable_activation_checkpointing=False,
+            accuracy=False,
+        )
+        with mock.patch.object(runner, "validate_model"):
+            _, _, _, inputs, reported = runner.load_model(
+                device, "Qwen/Qwen3-0.6B", batch_size=batch_size
+            )
+        self.assertEqual(reported, 1 if batch_size is None else batch_size)
+        self.assertEqual(inputs["input_ids"].size(0), reported)
+        if training:
+            self.assertEqual(inputs["labels"], inputs["input_ids"])
+        else:
+            self.assertNotIn("labels", inputs)
+
+    def test_whisper_batch_size(self, device):
+        processor = self.transformers.WhisperProcessor.from_pretrained.return_value
+        processor.return_value = {"input_features": torch.ones(2, 80, 10)}
+        model_cls = self.transformers.WhisperForConditionalGeneration
+        model = model_cls.from_pretrained.return_value.to.return_value
+        model.config.decoder_start_token_id = 7
+        adapter = self.huggingface.HF_LLM_MODELS["openai/whisper-tiny"]
+        _, inputs = adapter.get_model_and_inputs(
+            "openai/whisper-tiny", device, batch_size=2
+        )
+        self.assertEqual(len(processor.call_args.args[0]), 2)
+        self.assertEqual(
+            inputs["decoder_input_ids"], torch.full((2, 1), 7, device=device)
+        )
 
     def _load_model(self, device, inputs, *, training=True, nested_config=False):
         output_type = collections.namedtuple("Output", ["logits"])
@@ -234,7 +321,7 @@ class TestHuggingFaceLLMTraining(TestCase):
 
         class Adapter:
             @staticmethod
-            def get_model_and_inputs(model_name, device):
+            def get_model_and_inputs(model_name, device, *, batch_size):
                 return Model(), {key: value.clone() for key, value in inputs.items()}
 
         runner = self.huggingface.HuggingfaceRunner()
