@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from functools import partial
-from itertools import islice, product, zip_longest
+from itertools import product
 from typing import Any, TypeVar
 
 import torch
@@ -31,13 +31,11 @@ from torch.testing._internal.common_dtype import (
 )
 from torch.testing._internal.common_utils import (
     extract_test_fn,
-    INDUCTOR_MAX_INPUTS,
     IS_FBCODE,
     is_iterable_of_tensors,
     noncontiguous_like,
     OPINFO_SAMPLE_INPUT_INDEX,
     TEST_WITH_ROCM,
-    TEST_WITH_TORCHINDUCTOR,
     torch_to_numpy_dtype_dict,
     TrackedInputIter,
     USE_PYTEST,
@@ -1395,24 +1393,17 @@ def test_foo(self, device, dtype, op):
         conj_samples = list(samples)
 
         def conjugate(tensor):
-            # Detach so a tensor that requires grad stays a leaf, which gradient checks need.
-            return tensor.detach().conj().requires_grad_(tensor.requires_grad)
+            _requires_grad = tensor.requires_grad
+            tensor = tensor.conj()
+            return tensor.requires_grad_(_requires_grad)
 
-        for sample in conj_samples:
-            # Only tensors and sequences of tensors are conjugated: other inputs (e.g. the int in eye) are left as is
+        for i, sample in enumerate(samples):
+            sample = conj_samples[i]
+            # Note: it is assumed that the input here is either a tensor or tensorlist
             if isinstance(sample.input, torch.Tensor):
                 sample.input = conjugate(sample.input)
-            elif isinstance(sample.input, (tuple, list)):
-                # Build a new sequence: generators may share one list across samples.
-                if sample.input and isinstance(sample.input[0], torch.Tensor):
-                    first, *rest = sample.input
-                    sample.input = type(sample.input)([conjugate(first), *rest])
-            elif not isinstance(
-                sample.input, (bool, int, float, complex, str, type(None))
-            ):
-                raise AssertionError(
-                    f"unexpected sample input type {type(sample.input)}"
-                )
+            else:
+                sample.input[0] = conjugate(sample.input[0])
 
         return TrackedInputIter(
             iter(conj_samples),
@@ -1437,9 +1428,6 @@ def test_foo(self, device, dtype, op):
             conj_samples = self.conjugate_sample_inputs(
                 device, dtype, requires_grad, **kwargs
             )
-            if TEST_WITH_TORCHINDUCTOR:
-                # Leave room for the conjugates within TrackedInputIter's cap.
-                samples = islice(samples, INDUCTOR_MAX_INPUTS // 2)
             samples_list = list(samples)
             samples_list.extend(conj_samples)
             samples = tuple(samples_list)
@@ -1815,36 +1803,15 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs):
         "generate_args_kwargs", lambda *args, **kwargs: (yield (), {})
     )
 
-    def samples(t):
-        # Round-robin over the args variants of each dim/keepdim configuration, so that
-        # every configuration comes before the second variant of any of them.
-        variants = [
-            [
-                (args, {**kwargs, **reduction_kwargs})
-                for args, kwargs in generate_args_kwargs(t, **reduction_kwargs)
-            ]
-            for reduction_kwargs in _generate_reduction_kwargs(
-                t.ndim, supports_multiple_dims
-            )
-        ]
-        for round_ in zip_longest(*variants):
-            for variant in round_:
-                if variant is None:
-                    continue
-                args, kwargs = variant
+    for t in _generate_reduction_inputs(device, dtype, requires_grad):
+        for reduction_kwargs in _generate_reduction_kwargs(
+            t.ndim, supports_multiple_dims
+        ):
+            for args, kwargs in generate_args_kwargs(t, **reduction_kwargs):
+                kwargs.update(reduction_kwargs)
                 yield SampleInput(
                     t.detach().requires_grad_(requires_grad), args=args, kwargs=kwargs
                 )
-
-    # Interleave the inputs, 0-d first and then the highest rank first, so that every input is
-    # within the first INDUCTOR_MAX_INPUTS samples instead of only the first inputs' many
-    # dim/keepdim variants.
-    inputs = sorted(
-        _generate_reduction_inputs(device, dtype, requires_grad),
-        key=lambda t: (t.ndim != 0, -t.ndim),
-    )
-    for row in zip_longest(*(samples(t) for t in inputs)):
-        yield from (sample for sample in row if sample is not None)
 
 
 # NOTE [Reductions]:
@@ -3322,9 +3289,7 @@ def gradcheck_wrapper_masked_operation(op, input, *args, **kwargs):
     output = op(input, *args, **kwargs)
     mask = kwargs.get("mask")
     if mask is not None:
-        # _output_mask identifies the operation by its function's name.
-        fn = op.get_op() if isinstance(op, OpInfo) else op
-        output_mask = torch.masked._output_mask(fn, input, *args, **kwargs)
+        output_mask = torch.masked._output_mask(op, input, *args, **kwargs)
         output = torch.where(output_mask, output, output.new_zeros([]))
     return output
 

@@ -639,10 +639,43 @@ def _make_inplace(fn):
 
 @_make_elementwise_unary_reference(
     ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT,
-    exact_dtype=True,
+    aten_op=None,  # Register the public abs below so it validates out before resizing.
 )
-def abs(a):
+def _abs(a):
     return prims.abs(a)
+
+
+@register_decomposition(aten.abs)
+def abs(a: TensorLikeType, *, out: TensorLikeType | None = None) -> TensorLikeType:
+    if out is not None and isinstance(a, TensorLike) and out.dtype != a.dtype:
+        if not a.dtype.is_complex or out.dtype.is_complex:
+            raise RuntimeError(
+                f"Found dtype {_scalar_type_name(out.dtype)} "
+                f"but expected {_scalar_type_name(a.dtype)}"
+            )
+        if not out.dtype.is_floating_point:
+            real_dtype = utils.corresponding_real_dtype(a.dtype)
+            torch._check(
+                torch.can_cast(real_dtype, out.dtype),
+                lambda: f"result type {_scalar_type_name(real_dtype)} can't be cast "
+                f"to the desired output type {_scalar_type_name(out.dtype)}",
+            )
+            # Shell dtypes can pass can_cast while lacking a supported copy.
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {a.dtype} but got {out.dtype} instead"
+            )
+    return _abs(a, out=out)
+
+
+@wraps(abs)  # _make_inplace uses the function name to register aten.abs_.
+def _abs_inplace(a, *args, **kwargs):
+    # abs(z, out=z) is valid for complex z, so abs's out= check cannot reject
+    # the in-place variant, which eager does not support for complex tensors.
+    torch._check(
+        not utils.is_complex_dtype(a.dtype),
+        lambda: "In-place abs is not supported for complex tensors.",
+    )
+    return abs(a, *args, **kwargs)
 
 
 @_make_elementwise_unary_reference(ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
@@ -5613,30 +5646,10 @@ def empty_like(
             memory_format=memory_format,
         )
 
+    # memory_format == torch.preserve_format
     logical_to_physical_perm, _ = (
         utils.compute_elementwise_output_logical_to_physical_perm(a)
     )
-    if utils.is_non_overlapping_and_dense_or_false(a):
-        from torch.fx.experimental.symbolic_shapes import guard_or_false
-
-        # Like eager, copy a dense input's strides exactly. The permutation
-        # ignores size-1 dims, so only use empty_strided when that differs.
-        permuted_strides = utils.make_contiguous_strides_for(
-            utils.apply_perm(a.shape, logical_to_physical_perm)
-        )
-        strides = utils.apply_perm(
-            permuted_strides, utils.invert_perm(logical_to_physical_perm)
-        )
-        if builtins.any(guard_or_false(x != y) for x, y in zip(strides, a.stride())):
-            return torch.empty_strided(
-                a.shape,
-                a.stride(),
-                dtype=dtype,
-                layout=layout,
-                device=device,
-                pin_memory=pin_memory,
-                requires_grad=requires_grad,
-            )
     # identity perm is [2, 1, 0]
     return torch.empty_permuted(
         a.shape,
@@ -7101,7 +7114,7 @@ def select_scatter(x: TensorLikeType, src: TensorLikeType, dim: int, index: int)
 
 
 # inplace
-abs_ = _make_inplace(abs)
+abs_ = _make_inplace(_abs_inplace)
 acos_ = _make_inplace(acos)
 acosh_ = _make_inplace(acosh)
 add_ = _make_inplace(add)
