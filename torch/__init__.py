@@ -3656,6 +3656,14 @@ def _is_device_backend_autoload_enabled() -> builtins.bool:
     return os.getenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "1") == "1"
 
 
+_as_tensor_fullprec_default_factory = torch.as_tensor
+_try_fullprec_float_tensor = getattr(
+    getattr(getattr(_C, "_dynamo", None), "guards", None),
+    "_try_fullprec_float_tensor",
+    None,
+)
+
+
 def _as_tensor_fullprec(t: object) -> "torch.Tensor":
     """
     Like torch.as_tensor, but when given Python data types it will keep
@@ -3665,6 +3673,13 @@ def _as_tensor_fullprec(t: object) -> "torch.Tensor":
     """
     ty = type(t)
     if ty is builtins.float:
+        if (
+            _try_fullprec_float_tensor is not None
+            and torch.as_tensor is _as_tensor_fullprec_default_factory
+        ):
+            fast = _try_fullprec_float_tensor(t)
+            if fast is not None:
+                return fast
         return torch.as_tensor(t, dtype=torch.float64, device="cpu")
     elif ty is builtins.int:
         return torch.as_tensor(t, dtype=torch.int64, device="cpu")

@@ -1,8 +1,11 @@
 #include <ATen/PythonTorchFunctionTLS.h>
+#include <ATen/ScalarOps.h>
+#include <ATen/record_function.h>
 #include <ATen/SavedTensorHooks.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/core/functional.h>
 #include <c10/core/SafePyObject.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/impl/PyInterpreter.h>
 #include <c10/util/Exception.h>
 #include <c10/util/ScopeExit.h>
@@ -8792,6 +8795,25 @@ bool root_guard_manager_has_no_guards(void* root) {
   return ((RootGuardManager*)root)->has_no_guards();
 }
 
+// Used only for Dynamo's private exact-float boxing convention.
+// Preserve the normal Python factory under custom modes, transforms
+// or profiling, where construction itself may be observable.
+static PyObject* try_fullprec_float_tensor(PyObject*, PyObject* value) {
+  HANDLE_TH_ERRORS
+  const auto tls = c10::impl::tls_local_dispatch_key_set();
+  if (!PyFloat_CheckExact(value) ||
+      tls.included_ != c10::default_included_set ||
+      tls.excluded_ != c10::default_excluded_set ||
+      at::impl::torch_function_mode_enabled() ||
+      at::impl::PythonTorchFunctionTLS::peek_skip_next() ||
+      at::hasCallbacks()) {
+    Py_RETURN_NONE;
+  }
+  return THPVariable_Wrap(at::detail::scalar_tensor_static(
+      at::Scalar(PyFloat_AS_DOUBLE(value)), at::kDouble, at::kCPU));
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* torch_c_dynamo_guards_init() {
   // initialize TensorGuardsType
   TensorGuardsType.tp_name = "torch._C._dynamo.guards.TensorGuards";
@@ -8819,7 +8841,7 @@ PyObject* torch_c_dynamo_guards_init() {
   if (PyType_Ready(&GlobalStateGuardType) < 0)
     return nullptr;
 
-  static std::array<PyMethodDef, 16> _methods{
+  static std::array<PyMethodDef, 17> _methods{
       {{"check_type_id",
         castPyCFunctionFast(check_type_id),
         METH_FASTCALL,
@@ -8842,6 +8864,10 @@ PyObject* torch_c_dynamo_guards_init() {
         nullptr},
        {"copy_if_misaligned", copy_if_misaligned, METH_O, nullptr},
        {"dict_version", dict_version, METH_O, nullptr},
+       {"_try_fullprec_float_tensor",
+        try_fullprec_float_tensor,
+        METH_O,
+        nullptr},
        {"_empty_strided_cpu",
         castPyCFunctionFast(_empty_strided_cpu),
         METH_FASTCALL,
