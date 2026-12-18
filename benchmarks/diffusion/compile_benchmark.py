@@ -25,7 +25,6 @@ import itertools
 import json
 import math
 import os
-import pickle
 import platform
 import signal
 import statistics
@@ -36,6 +35,8 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
+
+import torch
 
 
 if TYPE_CHECKING:
@@ -68,7 +69,7 @@ class ModelArtifact:
 
     @property
     def key(self) -> str:
-        return f"{self.repo_type}:{self.repo_id}:{self.filename or ''}"
+        return f"{self.repo_type}:{self.repo_id}@{self.revision}:{self.filename or ''}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,12 +77,10 @@ class ModelConfig:
     name: str
     checkpoint: str
     revision: str
-    component: str
     component_attr: str
     repeated_block_classes: tuple[str, ...]
     default_device: str
     default_dtype: str
-    validation: str
     dependencies: tuple[str, ...]
     artifacts: tuple[ModelArtifact, ...]
 
@@ -118,9 +117,13 @@ class ExecutionConfig:
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
+    """A loader builds the pipeline from the scenario and prefetched artifact
+    paths on the requested device and dtype. Only the scenario crosses processes.
+    """
+
     model: ModelConfig
     workload: WorkloadConfig
-    loader: str
+    loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline]
     tunable_parameters: tuple[str, ...] = ()
     # Height and width must be multiples of this (VAE scale factor x patch size).
     size_multiple: int = 1
@@ -132,17 +135,21 @@ class Scenario:
     workload: WorkloadConfig
     execution: ExecutionConfig
     mode: str
-    loader: str
 
     @property
     def scenario_id(self) -> str:
         cg = "cudagraphs" if self.execution.cudagraphs else "no-cudagraphs"
         workload = _workload_label(self.workload.name, self.workload.overrides)
-        return f"{self.model.name}:{workload}:{self.mode}:{self.execution.backend}:{cg}"
+        device, dtype = _device_and_dtype_names(self)
+        return f"{self.model.name}:{workload}:{self.mode}:{self.execution.backend}:{cg}:{device}:{dtype}"
 
 
 @dataclasses.dataclass
 class LoadedPipeline:
+    """Each make_request call resets the scheduler and returns fresh inputs
+    and a generator seeded for the same request.
+    """
+
     pipeline: Any
     component: Any
     make_request: Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]
@@ -185,35 +192,40 @@ def _recipe(
     repeated_blocks: tuple[str, ...],
     parameters: dict[str, Any],
     output_boundary: str,
-    loader: str,
+    loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline],
     *,
     workload: str = "pipeline",
     component_attr: str = "transformer",
-    component: str | None = None,
     device: str = "cuda",
     dtype: str = "bfloat16",
     seed: int = 0,
-    validation: str = "not executed in this change",
     dependencies: tuple[str, ...] = COMMON_DEPENDENCIES,
-    artifacts: tuple[ModelArtifact, ...] | None = None,
+    ignore_patterns: tuple[str, ...] = (),
+    extra_artifacts: tuple[ModelArtifact, ...] = (),
+    allow_patterns: tuple[str, ...] = (),
     tunable_parameters: tuple[str, ...] = (),
     size_multiple: int = 1,
 ) -> Recipe:
+    artifacts: tuple[ModelArtifact, ...] = ()
+    if not checkpoint.startswith("builtin://"):
+        primary = _artifact(
+            checkpoint,
+            revision,
+            ignore_patterns=ignore_patterns,
+            allow_patterns=allow_patterns,
+        )
+        artifacts = (primary, *extra_artifacts)
     return Recipe(
         ModelConfig(
             name=name,
             checkpoint=checkpoint,
             revision=revision,
-            component=component or f"pipeline.{component_attr}",
             component_attr=component_attr,
             repeated_block_classes=repeated_blocks,
             default_device=device,
             default_dtype=dtype,
-            validation=validation,
             dependencies=dependencies,
-            artifacts=(
-                (_artifact(checkpoint, revision),) if artifacts is None else artifacts
-            ),
+            artifacts=artifacts,
         ),
         WorkloadConfig(workload, parameters, seed, output_boundary),
         loader,
@@ -230,7 +242,6 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
     pilot_revision = "c05d78754bd90a3ffea8fd3a0823ac17329cd1a6"
     sd35_repo = "stabilityai/stable-diffusion-3.5-medium"
     sd35_revision = "b940f670f0eda2d07fbb75229e779da1ad11eb80"
-    sd35_validation = "not executed in this change; checkpoint access is gated"
     sd35_request = {
         "height": 1024,
         "width": 1024,
@@ -254,12 +265,11 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "latent",
             },
             "latent",
-            "_load_tiny_stable_diffusion",
+            _load_tiny_stable_diffusion,
             component_attr="unet",
             device="cpu",
             dtype="float32",
             seed=1337,
-            validation="validated pilot",
         ),
         "auraflow": _recipe(
             "auraflow",
@@ -274,18 +284,14 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "pil",
             },
             "postprocessed_output",
-            "_load_auraflow",
+            _load_auraflow,
             dependencies=COMMON_DEPENDENCIES + ("gguf",),
-            artifacts=(
-                _artifact(
-                    "fal/AuraFlow-v0.3",
-                    "2cd8588f04c886002be4571697d84654a50e3af3",
-                    ignore_patterns=(
-                        "aura_flow_0.3.safetensors",
-                        "transformer/*.safetensors",
-                        "*.fp16.*",
-                    ),
-                ),
+            ignore_patterns=(
+                "aura_flow_0.3.safetensors",
+                "transformer/*.safetensors",
+                "*.fp16.*",
+            ),
+            extra_artifacts=(
                 _artifact(
                     "city96/AuraFlow-v0.3-gguf",
                     "f747743ef0dcc57229879fe54340dd20e907c456",
@@ -311,13 +317,10 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "np",
             },
             "postprocessed_output",
-            "_load_wan",
-            artifacts=(
-                _artifact(
-                    "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
-                    "b184e23a8a16b20f108f727c902e769e873ffc73",
-                    ignore_patterns=("assets/*", "examples/*"),
-                ),
+            _load_wan,
+            dependencies=COMMON_DEPENDENCIES + ("ftfy",),
+            ignore_patterns=("assets/*", "examples/*"),
+            extra_artifacts=(
                 _artifact(
                     "huggingface/documentation-images",
                     "541575dc4c26c063abbd2a259c740835e88a3e6d",
@@ -342,14 +345,9 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "latent",
             },
             "latent",
-            "_load_ltx",
-            artifacts=(
-                _artifact(
-                    "Lightricks/LTX-Video-0.9.7-dev",
-                    "2101082f5eb5540770a2df43747feadb6f69b889",
-                    ignore_patterns=("media/*",),
-                ),
-            ),
+            _load_ltx,
+            dependencies=COMMON_DEPENDENCIES + ("sentencepiece", "protobuf"),
+            ignore_patterns=("media/*",),
         ),
         "flux": _recipe(
             "flux",
@@ -366,15 +364,8 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "pil",
             },
             "postprocessed_output",
-            "_load_flux",
-            validation="not executed in this change; checkpoint access is gated",
-            artifacts=(
-                _artifact(
-                    "black-forest-labs/FLUX.1-dev",
-                    "3de623fc3c33e44ffbe2bad470d0f45bccf2eb21",
-                    ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
-                ),
-            ),
+            _load_flux,
+            ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
         ),
         "toy": _recipe(
             "toy",
@@ -383,14 +374,12 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
             ("ToyBlock",),
             {"num_inference_steps": 2, "output_type": "latent"},
             "latent",
-            "_load_toy",
+            _load_toy,
             component_attr="denoiser",
             device="cpu",
             dtype="float32",
             seed=11,
-            validation="download-free test workload",
             dependencies=("torch", "numpy"),
-            artifacts=(),
         ),
         "sd35_medium": _recipe(
             "sd35_medium",
@@ -403,18 +392,11 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "output_type": "latent",
             },
             "latent",
-            "_load_sd35_medium",
-            validation=sd35_validation,
-            artifacts=(
-                _artifact(
-                    sd35_repo,
-                    sd35_revision,
-                    ignore_patterns=(
-                        "sd3.5_medium.safetensors",
-                        "text_encoders/*",
-                        "*.fp16*",
-                    ),
-                ),
+            _load_sd35_medium,
+            ignore_patterns=(
+                "sd3.5_medium.safetensors",
+                "text_encoders/*",
+                "*.fp16*",
             ),
             tunable_parameters=SD3_TUNABLE_PARAMETERS,
             size_multiple=16,
@@ -428,21 +410,13 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
             ("JointTransformerBlock",),
             sd35_request,
             "denoiser_prediction",
-            "_load_sd35_medium_denoise_step",
+            _load_sd35_medium_denoise_step,
             workload="denoise_step",
-            component="transformer",
-            validation=sd35_validation,
-            artifacts=(
-                _artifact(
-                    sd35_repo,
-                    sd35_revision,
-                    allow_patterns=(
-                        "transformer/*",
-                        "scheduler/*",
-                        "tokenizer/*",
-                        "vae/config.json",
-                    ),
-                ),
+            allow_patterns=(
+                "transformer/*",
+                "scheduler/*",
+                "tokenizer/*",
+                "vae/config.json",
             ),
             tunable_parameters=SD3_TUNABLE_PARAMETERS,
             size_multiple=16,
@@ -461,15 +435,12 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
                 "max_sequence_length": 4,
             },
             "denoiser_prediction",
-            "_load_tiny_sd3_denoise_step",
+            _load_tiny_sd3_denoise_step,
             workload="denoise_step",
-            component="transformer",
             device="cpu",
             dtype="float32",
             seed=5,
-            validation="download-free test workload with random weights",
             dependencies=("torch", "diffusers"),
-            artifacts=(),
             tunable_parameters=SD3_TUNABLE_PARAMETERS,
             size_multiple=16,
         ),
@@ -477,12 +448,7 @@ def _recipes() -> dict[str, dict[str, Recipe]]:
     return {"pipeline": pipelines, "denoise_step": denoise_steps}
 
 
-RECIPES = _recipes()
-
-
-def _dtype_from_name(name: str) -> Any:
-    import torch
-
+def _dtype_from_name(name: str) -> torch.dtype:
     return {
         "float32": torch.float32,
         "float16": torch.float16,
@@ -497,14 +463,26 @@ def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     return device, dtype
 
 
-def _resolve_device_and_dtype(scenario: Scenario) -> tuple[str, str, Any]:
-    import torch
+def _validate_device(device: str) -> None:
+    try:
+        parsed = torch.device(device)
+    except RuntimeError as error:
+        raise ValueError(f"invalid device {device!r}: {error}") from error
+    # torch.device can truncate an out-of-range index to a signed byte.
+    if str(parsed) != device:
+        raise ValueError(f"invalid device index in {device!r}")
+    if parsed.type == "cpu":
+        return
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None or accelerator.type != parsed.type:
+        raise ValueError(f"device {device!r} is unavailable")
+    if parsed.index is not None and parsed.index >= torch.accelerator.device_count():
+        raise ValueError(f"device index out of range for {device!r}")
 
+
+def _resolve_device_and_dtype(scenario: Scenario) -> tuple[str, str, torch.dtype]:
     device, dtype_name = _device_and_dtype_names(scenario)
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(
-            f"{scenario.model.name} requires CUDA, but CUDA is unavailable"
-        )
+    _validate_device(device)
     return device, dtype_name, _dtype_from_name(dtype_name)
 
 
@@ -549,8 +527,6 @@ def _fresh_request(
     device: str,
     mutable_parameters: dict[str, Callable[[], Any]] | None = None,
 ) -> Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]:
-    import torch
-
     scheduler_class = type(pipeline.scheduler)
     scheduler_config = dict(pipeline.scheduler.config)
 
@@ -598,7 +574,7 @@ def _finish_loading(
 
 
 def _load_tiny_stable_diffusion(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import StableDiffusionPipeline
 
@@ -610,7 +586,7 @@ def _load_tiny_stable_diffusion(
 
 
 def _load_auraflow(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import (
         AuraFlowPipeline,
@@ -634,13 +610,11 @@ def _load_auraflow(
 
 
 def _load_wan(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
     from PIL import Image
     from transformers import CLIPVisionModel
-
-    import torch
 
     model, image_artifact = scenario.model.artifacts
     model_path = paths[model.key]
@@ -667,7 +641,7 @@ def _load_wan(
 
 
 def _load_ltx(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import LTXConditionPipeline
 
@@ -679,7 +653,7 @@ def _load_ltx(
 
 
 def _load_flux(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
     from diffusers import FluxPipeline
 
@@ -731,8 +705,6 @@ def _load_sd35_medium(
 
 
 def _reference_device(device: str) -> str:
-    import torch
-
     kind = torch.device(device).type
     if kind == "mps" or (
         kind == "xpu" and not torch.xpu.get_device_properties(device).has_fp64
@@ -751,8 +723,6 @@ def _sd3_denoise_step(
     vae_scale_factor: int,
     tokenizer_max_length: int,
 ) -> LoadedPipeline:
-    import torch
-
     parameters = scenario.workload.parameters
     config = transformer.config
     details = _sd3_request_details(parameters, tokenizer_max_length)
@@ -865,8 +835,6 @@ def _load_tiny_sd3_denoise_step(
 ) -> LoadedPipeline:
     from diffusers import FlowMatchEulerDiscreteScheduler, SD3Transformer2DModel
 
-    import torch
-
     torch.manual_seed(scenario.workload.seed)
     # Covers SD3.5's three JointTransformerBlock variants (dual attention, plain,
     # and the context_pre_only final block) with RMS QK norm. pos_embed_max_size
@@ -898,10 +866,8 @@ def _load_tiny_sd3_denoise_step(
 
 
 def _load_toy(
-    scenario: Scenario, paths: dict[str, str], device: str, dtype: Any
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
 ) -> LoadedPipeline:
-    import torch
-
     class ToyBlock(torch.nn.Module):
         def __init__(self, width: int) -> None:
             super().__init__()
@@ -952,6 +918,7 @@ def _load_toy(
             self.denoiser.to(device=target, dtype=dtype)
             return self
 
+        @torch.no_grad()
         def __call__(
             self,
             *,
@@ -967,6 +934,9 @@ def _load_toy(
 
     torch.manual_seed(scenario.workload.seed)
     return _finish_loading(ToyPipeline(), scenario, device)
+
+
+RECIPES = _recipes()
 
 
 def _matched_region_classes(
@@ -1017,8 +987,6 @@ def configure_compilation(
             "regional_entry_point": None,
         }
         return
-
-    import torch
 
     kwargs = _compile_kwargs(backend, cudagraphs)
     details = {
@@ -1071,15 +1039,11 @@ def configure_compilation(
 
 
 def _uses_accelerator(device: str) -> bool:
-    import torch
-
     accelerator = torch.accelerator.current_accelerator()
     return accelerator is not None and torch.device(device).type == accelerator.type
 
 
 def _synchronize(device: str) -> None:
-    import torch
-
     if _uses_accelerator(device):
         torch.accelerator.synchronize(device)
 
@@ -1087,8 +1051,6 @@ def _synchronize(device: str) -> None:
 def _timed_request(
     loaded: LoadedPipeline, device: str, *, cudagraphs: bool
 ) -> tuple[float, Any]:
-    import torch
-
     args, kwargs = loaded.make_request()
     _synchronize(device)
     if cudagraphs:
@@ -1101,8 +1063,6 @@ def _timed_request(
 
 def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
     import numpy as np
-
-    import torch
 
     for field in fields:
         if isinstance(value, dict) and field in value:
@@ -1125,8 +1085,6 @@ def _extract_tensor(value: Any, fields: tuple[str, ...]) -> Any:
 
 
 def _tensor_summary(tensor: Any) -> dict[str, Any]:
-    import torch
-
     contiguous = tensor.contiguous()
     byte_view = contiguous.view(dtype=torch.uint8)
     digest = hashlib.sha256(byte_view.numpy().tobytes()).hexdigest()
@@ -1134,8 +1092,6 @@ def _tensor_summary(tensor: Any) -> dict[str, Any]:
 
 
 def _device_memory(device: str) -> dict[str, int | None]:
-    import torch
-
     if not _uses_accelerator(device):
         return {"allocated_bytes": None, "reserved_bytes": None}
     return {
@@ -1145,14 +1101,11 @@ def _device_memory(device: str) -> dict[str, int | None]:
 
 
 def _reset_device_memory(device: str) -> None:
-    import torch
-
     if _uses_accelerator(device):
         torch.accelerator.reset_peak_memory_stats(device)
 
 
 def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str, Any]:
-    import torch
     from torch._dynamo.utils import compilation_time_metrics, counters
 
     counter_values = {
@@ -1216,8 +1169,6 @@ def _dependency_versions(names: tuple[str, ...]) -> dict[str, str]:
 
 
 def _hardware_info(device: str) -> dict[str, Any]:
-    import torch
-
     cpu_model = platform.processor()
     system_memory = None
     try:
@@ -1285,32 +1236,31 @@ def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
             f"invalid output boundary: {scenario.workload.output_boundary}"
         )
     if scenario.execution.warmups < 0:
-        raise ValueError("warmups must be non-negative")
+        raise ValueError("--warmups must be non-negative")
     if scenario.execution.repetitions < 1:
-        raise ValueError("repetitions must be positive")
+        raise ValueError("--repetitions must be positive")
     timeout = scenario.execution.timeout_s
     if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be finite and positive")
+        raise ValueError("--timeout must be finite and positive")
     if (
         scenario.execution.num_threads is not None
         and scenario.execution.num_threads < 1
     ):
-        raise ValueError("num_threads must be positive")
+        raise ValueError("--num-threads must be positive")
     if scenario.execution.cudagraphs:
         if scenario.mode == "eager":
             raise ValueError("CUDA graphs cannot be enabled for eager execution")
         if scenario.execution.backend != "inductor":
-            raise ValueError("CUDA graphs require the inductor backend")
+            raise ValueError("--cudagraphs requires --backend inductor")
         if not device.startswith("cuda"):
-            raise ValueError("CUDA graphs require a CUDA device")
+            raise ValueError(f"--cudagraphs requires a CUDA device, got {device}")
         if scenario.execution.warmups < 1:
-            raise ValueError("CUDA graphs require at least one warmup request")
+            raise ValueError("--cudagraphs requires at least one warmup request")
 
 
 def execute_scenario(
     scenario: Scenario, sample_path: str | None = None
 ) -> dict[str, Any]:
-    import torch
     from torch._dynamo.utils import (
         calculate_time_spent,
         compilation_time_metrics,
@@ -1332,8 +1282,9 @@ def execute_scenario(
     _synchronize(device)
     _reset_device_memory(device)
     setup_start = time.perf_counter()
-    loader = globals()[scenario.loader]
-    loaded = loader(scenario, paths, device, dtype)
+    loaded = RECIPES[scenario.workload.name][scenario.model.name].loader(
+        scenario, paths, device, dtype
+    )
     _synchronize(device)
     setup_s = time.perf_counter() - setup_start
     setup_memory = _device_memory(device)
@@ -1426,7 +1377,11 @@ def execute_scenario(
         "pid": os.getpid(),
         "device": device,
         "dtype": dtype_name,
-        "compiled_component": scenario.model.component
+        "compiled_component": (
+            f"pipeline.{scenario.model.component_attr}"
+            if scenario.workload.name == "pipeline"
+            else scenario.model.component_attr
+        )
         if scenario.mode != "eager"
         else None,
         "compiled_targets": compile_details["compiled_targets"],
@@ -1471,6 +1426,8 @@ def execute_scenario(
             "autotune_local": inductor_config.autotune_local_cache,
             "autotune_remote": inductor_config.autotune_remote_cache,
             "bundled_autotune_remote": inductor_config.bundled_autotune_remote_cache,
+            "gemm_autotune_remote": inductor_config.remote_gemm_autotune_cache,
+            "dynamo_pgo_local": torch._dynamo.config.automatic_dynamic_local_pgo,
             "dynamo_pgo_remote": torch._dynamo.config.automatic_dynamic_remote_pgo,
         },
     }
@@ -1499,7 +1456,6 @@ def _scenario_from_dict(value: dict[str, Any]) -> Scenario:
         workload=WorkloadConfig(**value["workload"]),
         execution=ExecutionConfig(**value["execution"]),
         mode=value["mode"],
-        loader=value["loader"],
     )
 
 
@@ -1566,6 +1522,14 @@ def _validate_worker_result(
             result.get(name), dict
         ):
             raise ValueError(f"malformed {name}: expected an object")
+    if "torch" in result:
+        info = result["torch"]
+        if (
+            not isinstance(info, dict)
+            or not isinstance(info.get("version"), str)
+            or not info["version"]
+        ):
+            raise ValueError("malformed torch metadata: expected a version string")
     if status != "success":
         if not isinstance(result.get("error"), str):
             raise ValueError("failed worker result is missing an error message")
@@ -1806,6 +1770,17 @@ def _check_pipeline_output(actual: Any, eager: Any) -> str:
     return f"unbounded: relative RMS difference vs eager {difference:.3g}"
 
 
+def _load_sample(path: Path) -> torch.Tensor:
+    try:
+        sample = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        # Truncated pickles can also raise IndexError or struct.error.
+        raise ValueError(f"could not read output: {error}") from error
+    if not isinstance(sample, torch.Tensor):
+        raise ValueError("output is not a tensor")
+    return sample
+
+
 def _reference_path(sample_path: str | Path) -> Path:
     return Path(sample_path).with_suffix(".reference.pt")
 
@@ -1863,8 +1838,6 @@ def _compare_outputs(
     results: list[dict[str, Any]],
     sample_paths: dict[str, Path],
 ) -> None:
-    import torch
-
     eager = next((scenario for scenario in scenarios if scenario.mode == "eager"), None)
     if eager is None:
         raise ValueError("--check-outputs requires an eager scenario")
@@ -1878,22 +1851,10 @@ def _compare_outputs(
     if eager_result.get("status") == "success":
         try:
             eager_path = sample_paths[eager.scenario_id]
-            reference = torch.load(eager_path, weights_only=True)
-            if not isinstance(reference, torch.Tensor):
-                raise ValueError("eager output is not a tensor")
+            reference = _load_sample(eager_path)
             if denoiser and reference_error is None:
-                high_precision = torch.load(
-                    _reference_path(eager_path), weights_only=True
-                )
-                if not isinstance(high_precision, torch.Tensor):
-                    raise ValueError("high-precision reference is not a tensor")
-        except (
-            OSError,
-            RuntimeError,
-            EOFError,
-            pickle.UnpicklingError,
-            ValueError,
-        ) as error:
+                high_precision = _load_sample(_reference_path(eager_path))
+        except ValueError as error:
             eager_result["status"] = "failed"
             eager_result["error"] = (
                 f"could not load eager output for comparison: {error}"
@@ -1949,21 +1910,12 @@ def _compare_outputs(
             )
             continue
         try:
-            actual = torch.load(sample_paths[scenario.scenario_id], weights_only=True)
-            if not isinstance(actual, torch.Tensor):
-                raise ValueError("compiled output is not a tensor")
+            actual = _load_sample(sample_paths[scenario.scenario_id])
             if denoiser:
                 check = _check_prediction(actual, reference, high_precision)
             else:
                 check = _check_pipeline_output(actual, reference)
-        except (
-            AssertionError,
-            OSError,
-            RuntimeError,
-            EOFError,
-            pickle.UnpicklingError,
-            ValueError,
-        ) as error:
+        except (AssertionError, RuntimeError, ValueError) as error:
             result["status"] = "failed"
             result["error"] = f"output sanity check failed: {error}"
             result["output_check"] = "failed"
@@ -2189,14 +2141,6 @@ def write_outputs(csv_path: str | Path, results: list[dict[str, Any]]) -> Path:
 
 
 def _execution_from_args(args: argparse.Namespace) -> ExecutionConfig:
-    if args.warmups < 0:
-        raise ValueError("--warmups must be non-negative")
-    if args.repetitions < 1:
-        raise ValueError("--repetitions must be positive")
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        raise ValueError("--timeout must be finite and positive")
-    if args.num_threads is not None and args.num_threads < 1:
-        raise ValueError("--num-threads must be positive")
     return ExecutionConfig(
         backend=args.backend,
         cudagraphs=args.cudagraphs,
@@ -2253,11 +2197,13 @@ def _selected_modes(values: list[str]) -> tuple[str, ...]:
 def _run_scenarios(
     scenarios: list[Scenario], output: Path, check_outputs: bool
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    import torch
-
-    log_dir = output.with_suffix("").with_name(output.stem + "_logs")
+    log_dir = output.with_name(output.stem + "_logs")
+    if log_dir.is_symlink():
+        raise ValueError(f"cannot write worker logs to {log_dir}")
     for stale in log_dir.glob("*.log"):
-        stale.unlink()
+        index_text, _, mode = stale.stem.partition("-")
+        if index_text.isdecimal() and mode in MODES and stale.is_file():
+            stale.unlink()
     results = []
     sample_paths: dict[str, Path] = {}
     try:
@@ -2317,30 +2263,43 @@ def _run_scenarios(
                     message = f"{error}; log: {log}"
                     result = _failure_result(scenario.scenario_id, "malformed", message)
                 device, dtype = _device_and_dtype_names(scenario)
-                result.setdefault("model", dataclasses.asdict(scenario.model))
-                result.setdefault("workload", dataclasses.asdict(scenario.workload))
-                result.setdefault("execution", dataclasses.asdict(scenario.execution))
-                result.setdefault("mode", scenario.mode)
-                result.setdefault("device", device)
-                result.setdefault("dtype", dtype)
+                # Failure reports may lack metadata or describe the wrong scenario.
+                result.update(
+                    model=dataclasses.asdict(scenario.model),
+                    workload=dataclasses.asdict(scenario.workload),
+                    execution=dataclasses.asdict(scenario.execution),
+                    mode=scenario.mode,
+                    device=device,
+                    dtype=dtype,
+                )
                 result.setdefault("torch", {"version": torch.__version__})
+                if result["status"] == "success":
+                    result["output_check"] = "not requested"
                 results.append(result)
                 print(f"{scenario.scenario_id}: {result['status']}")
             if check_outputs:
                 _compare_outputs(scenarios, results, sample_paths)
-    finally:
+    except BaseException as error:
+        reason = (
+            "run interrupted"
+            if isinstance(error, (KeyboardInterrupt, SystemExit))
+            else f"{type(error).__name__}: {error}"
+        )
         for result in results:
             if (
                 check_outputs
                 and result["status"] == "success"
-                and result.get("output_check") == "not requested"
+                and result["output_check"] == "not requested"
             ):
                 result.update(
                     status="failed",
-                    error="run interrupted before output comparison completed",
+                    error=f"output comparison not completed: {reason}",
                     output_check="not completed",
                 )
-        write_outputs(output, results)
+        raise
+    finally:
+        if results:
+            write_outputs(output, results)
     errors = validate_scenario_results(
         [scenario.scenario_id for scenario in scenarios], results
     )
@@ -2352,7 +2311,7 @@ def _parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     models = sorted({name for recipes in RECIPES.values() for name in recipes})
-    parser.add_argument("--model", choices=models)
+    parser.add_argument("--model", choices=models, required=True)
     parser.add_argument(
         "--workload",
         choices=WORKLOADS,
@@ -2363,6 +2322,7 @@ def _parser() -> argparse.ArgumentParser:
         "--mode",
         choices=(*MODES, "all"),
         action="append",
+        required=True,
         help="compilation strategy; repeat to run several, or pass all alone",
     )
     parser.add_argument("--backend", default="inductor", help="torch.compile backend")
@@ -2406,7 +2366,6 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_OUTPUT,
         help="CSV summary path; JSON records use the same stem with a .json suffix",
     )
-    parser.add_argument("--worker", help=argparse.SUPPRESS)
     return parser
 
 
@@ -2417,16 +2376,12 @@ def _exit_on_signal(signum: int, frame: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import torch
-    from torch._dynamo.backends.registry import lookup_backend
-    from torch._dynamo.exc import InvalidBackend
-
+    if argv is None:
+        argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "--worker":
+        return _worker_main(argv[1])
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.worker:
-        return _worker_main(args.worker)
-    if args.model is None or args.mode is None:
-        parser.error("--model and --mode are required")
     try:
         csv_output, json_output = _output_paths(args.output)
         modes = _selected_modes(args.mode)
@@ -2441,24 +2396,26 @@ def main(argv: list[str] | None = None) -> int:
         recipe = recipes[args.model]
         workload = _workload_from_args(args, recipe)
         execution = _execution_from_args(args)
-        device = args.device
-        if device == "auto":
-            device = recipe.model.default_device
-        try:
-            torch.device(device)
-            if any(mode != "eager" for mode in modes):
-                lookup_backend(execution.backend)
-        except (RuntimeError, InvalidBackend) as error:
-            raise ValueError(str(error)) from error
-        if execution.cudagraphs:
-            if modes == ("eager",):
-                raise ValueError("CUDA graphs require at least one compiled mode")
-            if execution.backend != "inductor":
-                raise ValueError("--cudagraphs requires --backend inductor")
-            if not device.startswith("cuda"):
-                raise ValueError(f"--cudagraphs requires a CUDA device, got {device}")
-            if execution.warmups < 1:
-                raise ValueError("--cudagraphs requires at least one warmup request")
+        if execution.cudagraphs and modes == ("eager",):
+            raise ValueError("CUDA graphs require at least one compiled mode")
+        if modes != ("eager",) and execution.backend not in torch._dynamo.list_backends(
+            exclude_tags=None
+        ):
+            raise ValueError(f"Invalid backend: {execution.backend!r}")
+        eager_execution = dataclasses.replace(execution, cudagraphs=False)
+        scenarios = [
+            Scenario(
+                recipe.model,
+                workload,
+                eager_execution if mode == "eager" else execution,
+                mode,
+            )
+            for mode in modes
+        ]
+        device, _ = _device_and_dtype_names(scenarios[0])
+        for scenario in scenarios:
+            _validate_worker_scenario(scenario, device)
+        _validate_device(device)
         # Fail before the first worker rather than losing every result at the end.
         try:
             csv_output.parent.mkdir(parents=True, exist_ok=True)
@@ -2468,19 +2425,20 @@ def main(argv: list[str] | None = None) -> int:
             target = path if path.exists() else path.parent
             if path.is_dir() or not os.access(target, os.W_OK):
                 raise ValueError(f"cannot write {path}")
-        eager_execution = dataclasses.replace(execution, cudagraphs=False)
-        scenarios = [
-            Scenario(
-                recipe.model,
-                workload,
-                eager_execution if mode == "eager" else execution,
-                mode,
-                recipe.loader,
-            )
-            for mode in modes
-        ]
+        log_dir = csv_output.with_name(csv_output.stem + "_logs")
+        if log_dir.is_symlink() or (
+            log_dir.exists()
+            and (not log_dir.is_dir() or not os.access(log_dir, os.W_OK | os.X_OK))
+        ):
+            raise ValueError(f"cannot write worker logs to {log_dir}")
+        for index, scenario in enumerate(scenarios):
+            log = log_dir / f"{index}-{scenario.mode}.log"
+            if log.is_symlink() or (log.exists() and not log.is_file()):
+                raise ValueError(f"cannot write worker log {log}")
     except ValueError as error:
         parser.error(str(error))
+    if "full" in modes and not execution.cudagraphs:
+        print("Full mode runs without CUDA graphs. Use --cudagraphs to enable them.")
     signals = [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
     previous = {signum: signal.signal(signum, _exit_on_signal) for signum in signals}
     try:
