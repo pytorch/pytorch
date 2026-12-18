@@ -4,10 +4,10 @@
 benchmarks. Each requested mode runs in a fresh process with a private Inductor
 cache directory, and with local and remote FX graph and AOT autograd caches,
 remote autotune caches, and remote Dynamo PGO caches disabled. Local autotune
-caching stays enabled by default inside that private directory. This isolates
-compilation work rather than reproducing every default cold-start cache cost;
-the worker records each cache setting. Workers otherwise inherit the caller's
-environment. CSV provenance records only these tuning variables when set:
+and local Dynamo PGO caches stay enabled by default inside the private directory.
+The CSV records these settings, including the remote GEMM autotune flag.
+Workers otherwise inherit the caller's environment. CSV provenance includes
+only the following tuning variables when set.
 `CUDA_VISIBLE_DEVICES`, `MKL_NUM_THREADS`, `OMP_NUM_THREADS`,
 `PYTORCH_ALLOC_CONF`, `PYTORCH_CUDA_ALLOC_CONF`,
 `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`, `TORCHINDUCTOR_COMPILE_THREADS`,
@@ -29,11 +29,28 @@ revision, and torch version) and, for failures, only the status; the CSV
 `provenance` column and the worker logs keep full provenance and error details.
 
 `--output` names the CSV file, `diffusion_benchmark.csv` in the current
-directory by default; JSON records use the same path with a `.json` suffix, and
-worker logs go to a sibling `<stem>_logs` directory, whose old logs are removed at
-the start of a run. Output paths with a `.json`
-suffix (case-insensitive), and paths that cannot be written, are rejected before
-workers start.
+directory by default. JSON records use the same path with a `.json` suffix, and
+worker logs go to a sibling `<stem>_logs` directory. A new run removes old
+`<index>-<mode>.log` worker logs and leaves unrelated logs alone. Before any
+worker starts, the runner checks the device and its index, the registered backend
+name for compiled modes, and the summary and log destinations. It rejects CSV
+paths ending in `.json` (case-insensitive) and symlinked log directories.
+If no scenario returns a result, the previous CSV and JSON stay intact.
+The command exits with status 1 if any scenario fails.
+
+## Setup
+
+Install the pipeline dependencies in your PyTorch environment.
+
+```bash
+python -m pip install diffusers transformers accelerate huggingface-hub safetensors numpy pillow
+python -m pip install ftfy                      # Wan prompt cleaning
+python -m pip install sentencepiece protobuf    # LTX tokenizer conversion
+python -m pip install gguf                      # AuraFlow quantized weights
+```
+
+The `toy` recipe runs without model downloads. To run the tiny Stable Diffusion
+checkpoint with output checks, use the following command.
 
 ```bash
 python benchmarks/diffusion/compile_benchmark.py \
@@ -51,12 +68,13 @@ granularity and requires `--backend inductor`, a CUDA device, at least one
 warmup request, and at least one compiled mode; these are checked before any
 worker starts. Eager scenarios keep CUDA graphs disabled, allowing
 `--mode all --cudagraphs --check-outputs` to compare compiled execution against
-an eager reference on the same CUDA device. `--timeout` applies to each
-scenario and includes checkpoint downloads, which can be long on a cold Hugging
+an eager reference on the same CUDA device. The default timeout of 3600 seconds
+per scenario includes checkpoint downloads, which can be long on a cold Hugging
 Face cache. Interrupting or terminating the runner (SIGINT, SIGTERM, or SIGHUP)
 kills the running worker and saves completed results. If interruption prevents
 output comparison, completed timings remain in the CSV, with the unchecked
-scenarios marked failed and `output_check="not completed"`.
+scenarios marked failed and `output_check="not completed"`. For other exceptions
+the error column identifies the exception that prevented comparison.
 
 ## Measurement boundaries
 
@@ -114,10 +132,10 @@ the named transformer component is compiled.
 | Recipe | Checkpoint | Output | Validation and known limitations |
 | --- | --- | --- | --- |
 | `tiny_stable_diffusion` | `diffusers/tiny-stable-diffusion-torch@c05d78754bd90a3ffea8fd3a0823ac17329cd1a6` | latent | Validated CPU pilot. The repository is ungated and only publishes pickle-format weights; the exact revision is pinned. It is a functional integration workload, not a representative performance model. |
-| `auraflow` | `fal/AuraFlow-v0.3@2cd8588f04c886002be4571697d84654a50e3af3` plus `city96/AuraFlow-v0.3-gguf@f747743ef0dcc57229879fe54340dd20e907c456` | postprocessed image | Not executed here; requires CUDA and the optional GGUF dependency. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
-| `wan` | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers@b184e23a8a16b20f108f727c902e769e873ffc73` | postprocessed video | Not executed here; the 14B pipeline requires suitable CUDA memory. The input image is pinned separately. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
-| `ltx` | `Lightricks/LTX-Video-0.9.7-dev@2101082f5eb5540770a2df43747feadb6f69b889` | latent | Not executed here; requires CUDA. VAE decode is excluded. |
-| `flux` | `black-forest-labs/FLUX.1-dev@3de623fc3c33e44ffbe2bad470d0f45bccf2eb21` | postprocessed image | Not executed here; gated checkpoint access and suitable CUDA memory are required. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
+| `auraflow` | `fal/AuraFlow-v0.3@2cd8588f04c886002be4571697d84654a50e3af3` plus `city96/AuraFlow-v0.3-gguf@f747743ef0dcc57229879fe54340dd20e907c456` | postprocessed image | Requires CUDA and the optional GGUF dependency. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
+| `wan` | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers@b184e23a8a16b20f108f727c902e769e873ffc73` | postprocessed video | The 14B pipeline needs sufficient CUDA memory and `ftfy` for prompt cleaning. The input image is pinned separately. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
+| `ltx` | `Lightricks/LTX-Video-0.9.7-dev@2101082f5eb5540770a2df43747feadb6f69b889` | latent | Requires CUDA, `sentencepiece` and `protobuf`. VAE decode is excluded. |
+| `flux` | `black-forest-labs/FLUX.1-dev@3de623fc3c33e44ffbe2bad470d0f45bccf2eb21` | postprocessed image | Gated checkpoint access and sufficient CUDA memory are required. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
 
 The former script timed one one-step warmup request followed by one 50-step
 request, so its output was neither a compile-time measurement nor repeated
