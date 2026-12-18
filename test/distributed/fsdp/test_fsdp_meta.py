@@ -76,7 +76,7 @@ class MyLinear(nn.Linear):
 
 
 class MyBuffer(nn.Module):
-    def __init__(self, device: torch.device):
+    def __init__(self, device: str):
         super().__init__()
         self.buf = torch.nn.Buffer(torch.empty((3, 3), device=device))
 
@@ -87,7 +87,7 @@ class MyBuffer(nn.Module):
 
 
 class MyModel(nn.Module):
-    def __init__(self, device: torch.device):
+    def __init__(self, device: str):
         super().__init__()
         self.lin1 = MyLinear(2, 2, bias=False, device=device)
         self.lin2 = MyLinear(2, 2, bias=False, device=device)
@@ -110,7 +110,7 @@ class NestedModel(nn.Module):
         return self.l3(self.lin2(self.lin1(x)))
 
 
-def _init_with_reset_params(module: nn.Module, *, device: torch.device):
+def _init_with_reset_params(module: nn.Module, *, device: str):
     """
     to_empty + reset_parameters() init function example for modules
     initialized with device="meta"
@@ -216,7 +216,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_reset_params(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return MyModel(device="meta")
@@ -228,7 +228,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_default_init(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return MyModel(device="meta")
@@ -242,7 +242,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_simple_model_with_torchdistX_default_init(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return deferred_init.deferred_init(MyModel, device=device)
@@ -256,7 +256,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_simple_model_with_torchdistX_init_fn(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return deferred_init.deferred_init(MyModel, device=device)
@@ -321,7 +321,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_reset_params(self, device, auto_wrap):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return NestedModel(device="meta")
@@ -337,7 +337,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_default_init(self, device, auto_wrap):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return NestedModel(device="meta")
@@ -356,7 +356,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     )
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_torchdistX_default_init(self, device, auto_wrap):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return deferred_init.deferred_init(NestedModel, device=device)
@@ -373,7 +373,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     )
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_torchdistX_init_fn(self, device, auto_wrap):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return deferred_init.deferred_init(NestedModel, device=device)
@@ -397,7 +397,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_bad_arg_torchdistx(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def meta_module_fn():
             return deferred_init.deferred_init(NestedModel, device)
@@ -425,7 +425,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         specifying mixed precision with ``param_dtype=torch.float32``.
         """
 
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         class FakeLinear(nn.Module):
             def __init__(
@@ -472,7 +472,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
                 param_dtype=torch.float32, reduce_dtype=torch.float16
             ),
             param_init_fn=_param_init_fn,
-            device_id=device,
+            device_id=torch.accelerator.current_device_index(),
         )
 
 
