@@ -24,7 +24,6 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
-    skipIfXpu,
     TestCase,
 )
 from torch.testing._internal.dynamo_pytree_test_utils import PytreeRegisteringTestCase
@@ -500,6 +499,36 @@ class GraphModule(torch.nn.Module):
         compiled_out = compiled_f(x, buf_compiled)
         self.assertEqual(compiled_out, eager_out)
         self.assertEqual(buf_compiled, buf_eager)
+
+
+@skipIfTorchDynamo("leaf_function tests manage their own compilation")
+class TestLeafFunctionEagerForward(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_forward_drops_fake_key(self):
+        # Include keys captured while tracing under a C++ fake mode contain
+        # Fake; the leaf function runs with the captured include set without
+        # Fake, and with the captured exclude set.
+        from torch._higher_order_ops.invoke_leaf_function import _make_forward
+
+        fake = torch._C.DispatchKey.Fake
+        seen = []
+
+        def fn(x):
+            seen_include = torch._C._dispatch_tls_local_include_set()
+            seen.append((seen_include, torch._C._dispatch_tls_local_exclude_set()))
+            return (x * 2,)
+
+        # Captured sets that differ from the ambient ones (the default include
+        # set also has ADInplaceOrView), so that forcing them is observable
+        include = torch._C.DispatchKeySet(torch._C.DispatchKey.BackendSelect)
+        snapshot = torch._C.DispatchKeySet(torch._C.DispatchKey.PythonTLSSnapshot)
+        exclude = torch._C._dispatch_tls_local_exclude_set() | snapshot
+        forward, _ = _make_forward(fn, include | torch._C.DispatchKeySet(fake), exclude)
+        x = torch.randn(3, requires_grad=True)
+        (out,) = forward(x)
+        self.assertEqual(seen, [(include, exclude)])
+        self.assertEqual(out, x * 2)
 
 
 @skipIfTorchDynamo("leaf_function tests manage their own compilation")
@@ -1221,7 +1250,6 @@ class GraphModule(torch.nn.Module):
 
         self.assertEqual(counter.frame_count, 1)
 
-    @skipIfXpu(msg="https://github.com/pytorch/pytorch/issues/180662")
     def test_leaf_function_closure_constants_without_grad(self):
         closure_scale = 2.0
         closure_tensor = torch.tensor([1.0, 2.0, 3.0])

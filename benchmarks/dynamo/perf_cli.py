@@ -308,16 +308,21 @@ def get_run_jobs(run_id: int, attempt: int | None = None) -> list[dict]:
         ".jobs[] | {id, run_attempt, name, conclusion, started_at}",
     )
     jobs = sorted(map(json.loads, output.splitlines()), key=lambda j: j["run_attempt"])
-    # A copied job keeps the start time of the execution it was copied from.
+    if attempt is None:
+        attempt = max((job["run_attempt"] for job in jobs), default=1)
+    elif attempt < 1 or not any(job["run_attempt"] == attempt for job in jobs):
+        raise SystemExit(f"Run {run_id} has no attempt {attempt}")
+
+    # A copied job keeps its start time. Unstarted jobs have no such identity.
     executions = {}
+    selected = []
     for job in jobs:
-        executions.setdefault((job["name"], job["started_at"]), job)
-    attempt = attempt or max((job["run_attempt"] for job in jobs), default=1)
-    return [
-        executions[job["name"], job["started_at"]]
-        for job in jobs
-        if job["run_attempt"] == attempt
-    ]
+        execution = job
+        if job["started_at"] is not None:
+            execution = executions.setdefault((job["name"], job["started_at"]), job)
+        if job["run_attempt"] == attempt:
+            selected.append(execution)
+    return selected
 
 
 def get_perf_jobs(jobs: list[dict]) -> list[dict]:
@@ -911,7 +916,7 @@ def resolve_runs(branch: str, devices: list[str]) -> dict[str, int]:
     return result
 
 
-def resolve_baseline(head_run_id: int) -> int:
+def resolve_baseline(head_run_id: int, attempt: int | None = None) -> int:
     """Find a main run with successful matching perf jobs, skipping the head."""
     run_data = gh(
         "run",
@@ -931,7 +936,7 @@ def resolve_baseline(head_run_id: int) -> int:
         nightly_id = run_data["workflowDatabaseId"]
         tp_jobs = {
             (job["config"], job["runner"])
-            for job in get_perf_jobs(get_run_jobs(head_run_id))
+            for job in get_perf_jobs(get_run_jobs(head_run_id, attempt))
             if job["config"] == TP_PERF_CONFIG
         }
     if nightly_id is None:
@@ -1369,7 +1374,7 @@ def cmd_summary(args):
 
         for device, head_run_id in head_run_ids.items():
             if args.baseline == "latest":
-                baseline_id = resolve_baseline(head_run_id)
+                baseline_id = resolve_baseline(head_run_id, attempt)
             else:
                 try:
                     baseline_id = int(args.baseline)
