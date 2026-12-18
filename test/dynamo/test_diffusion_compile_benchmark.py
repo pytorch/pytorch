@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import dataclasses
+import importlib.metadata
 import json
 import sys
 from fnmatch import fnmatchcase
@@ -14,6 +15,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfTorchDynamo,
     subtest,
     TestCase,
 )
@@ -25,6 +27,10 @@ try:
     from benchmarks.diffusion import compile_benchmark as benchmark
 finally:
     sys.path.remove(REPO_ROOT)
+
+# The runner compiles and counts graphs itself; wrapping tests in Dynamo makes
+# its steady-state checks see the test's own compilation.
+skipIfWrappedByDynamo = skipIfTorchDynamo("the benchmark runner manages compilation")
 
 
 class TestDiffusionCompileBenchmark(TestCase):
@@ -44,6 +50,121 @@ class TestDiffusionCompileBenchmark(TestCase):
         )
         return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
 
+    def test_invalid_mode_and_missing_region(self):
+        model = torch.nn.Linear(2, 2)
+        with self.assertRaisesRegex(ValueError, "invalid compilation mode"):
+            with benchmark.configure_compilation(
+                model, "invalid", ("Linear",), "eager", False
+            ):
+                pass
+        with self.assertRaisesRegex(ValueError, "no repeated compilation targets"):
+            with benchmark.configure_compilation(
+                model, "regional", ("MissingBlock",), "eager", False
+            ):
+                pass
+        with self.assertRaisesRegex(ValueError, "CUDA graphs require the inductor"):
+            benchmark._compile_kwargs("eager", True)
+
+        scenario = self._scenario("toy")
+        invalid_workload = dataclasses.replace(
+            scenario.workload, output_boundary="unspecified"
+        )
+        with self.assertRaisesRegex(ValueError, "invalid output boundary"):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, workload=invalid_workload), "cpu"
+            )
+
+    def test_unknown_model_and_conflicting_cudagraph_setting(self):
+        scenario = self._scenario("toy", "full")
+        invalid = dataclasses.replace(scenario.model, name="missing_model")
+        with self.assertRaisesRegex(ValueError, "unknown model .*missing_model.*toy"):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, model=invalid), "cpu"
+            )
+        execution = dataclasses.replace(
+            scenario.execution, backend="inductor", cudagraphs=True, warmups=1
+        )
+        with (
+            mock.patch.dict("os.environ", TORCHINDUCTOR_CUDAGRAPH_OR_ERROR="0"),
+            self.assertRaisesRegex(ValueError, "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR"),
+        ):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, execution=execution), "cuda:0"
+            )
+        options = benchmark._compile_kwargs("inductor", True)["options"]
+        self.assertFalse(options["graph_partition"])
+        self.assertTrue(options["triton.cudagraphs"])
+        self.assertTrue(options["triton.cudagraph_or_error"])
+
+    def test_regional_prefers_model_entry_point(self):
+        class Block(torch.nn.Module):
+            def forward(self, value):
+                return value + 1
+
+        class Model(torch.nn.Module):
+            _repeated_blocks = ("Block",)
+
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                self.called = False
+
+            def compile_repeated_blocks(self, **kwargs):
+                self.called = True
+
+        model = Model()
+        with benchmark.configure_compilation(
+            model, "regional", ("Block",), "eager", False
+        ) as details:
+            self.assertTrue(model.called)
+            self.assertEqual(
+                details["regional_entry_point"], "model.compile_repeated_blocks"
+            )
+
+    def test_regional_falls_back_to_explicit_classes(self):
+        class Block(torch.nn.Module):
+            def forward(self, value):
+                return value + 1
+
+        class Mismatched(torch.nn.Sequential):
+            _repeated_blocks = ("Other",)
+
+            def compile_repeated_blocks(self, **kwargs):
+                raise AssertionError("mismatched entry point must not be used")
+
+        model = torch.nn.Sequential(Block(), Block())
+        with mock.patch.object(torch.nn.Module, "compile") as compile_module:
+            with benchmark.configure_compilation(
+                model, "regional", ("Block",), "eager", False
+            ) as details:
+                pass
+        self.assertEqual(details["regional_entry_point"], "explicit class selection")
+        self.assertEqual(compile_module.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "do not match recipe"):
+            with benchmark.configure_compilation(
+                Mismatched(Block()), "regional", ("Block",), "eager", False
+            ):
+                pass
+
+    def test_hierarchical_marking_is_idempotent_and_restored(self):
+        class Block(torch.nn.Module):
+            def forward(self, value):
+                return value + 1
+
+        model = torch.nn.Sequential(Block(), Block())
+        original = Block.forward
+        with benchmark.configure_compilation(
+            model, "hierarchical", ("Block",), "eager", False
+        ):
+            marked = Block.forward
+            self.assertTrue(hasattr(marked, "__marked_compile_region_fn__"))
+            with benchmark.configure_compilation(
+                model, "hierarchical", ("Block",), "eager", False
+            ):
+                self.assertIs(Block.forward, marked)
+            self.assertIs(Block.forward, marked)
+        self.assertIs(Block.forward, original)
+
     def test_request_state_is_reconstructed(self):
         class Scheduler:
             config = {"value": 1}
@@ -60,9 +181,10 @@ class TestDiffusionCompileBenchmark(TestCase):
 
         pipeline = Pipeline()
         make_request = benchmark._fresh_request(
-            pipeline, {}, 7, "cpu", mutable_parameters={"input": lambda: [1]}
+            pipeline, {}, 7, mutable_parameters={"input": lambda: [1]}
         )
         _, first = make_request()
+        self.assertEqual(first["generator"].device.type, "cpu")
         first["input"].append(2)
         first_value = torch.rand(2, generator=first["generator"])
         first_scheduler = pipeline.scheduler
@@ -74,6 +196,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(second["input"], [1])
         self.assertEqual(first_value, second_value)
 
+    # Dynamo cannot trace the bytes buffer exported by Pillow to NumPy.
     # File names from the pinned revisions; "unused" files must not be downloaded.
     @parametrize(
         "name,needed,unused",
@@ -156,7 +279,11 @@ class TestDiffusionCompileBenchmark(TestCase):
     def test_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
-        self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
+        restored = benchmark._scenario_from_dict(serialized)
+        self.assertEqual(restored, scenario)
+        self.assertEqual(hash(restored), hash(scenario))
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            scenario.workload.parameters["width"] = 1
         other = dataclasses.replace(scenario.execution, dtype="float16")
         self.assertNotEqual(
             scenario.scenario_id,
@@ -204,10 +331,21 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
-    def test_video_dependencies(self):
-        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
-        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
-        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+    @parametrize(
+        "name,missing",
+        (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
+    )
+    def test_video_dependencies(self, name, missing):
+        def version(package):
+            if package == missing:
+                raise importlib.metadata.PackageNotFoundError(package)
+            return "installed"
+
+        with (
+            mock.patch.object(importlib.metadata, "version", side_effect=version),
+            self.assertRaisesRegex(ImportError, f"Install {missing}"),
+        ):
+            benchmark._dependency_versions(benchmark.RECIPES[name].model.dependencies)
 
     def test_auraflow_uses_prefetched_config(self):
         recipe = benchmark.RECIPES["auraflow"]
