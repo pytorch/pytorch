@@ -494,6 +494,15 @@ class SideEffects:
             raise AssertionError(
                 f"Expected attribute mutation for {item} in store_attr"
             )
+        # Replay pushes a non-literal name (setattr keeps a str subclass as the
+        # __dict__ key) from the VT tracking it.
+        if (
+            not variables.ConstantVariable.is_literal(name)
+            and id(name) not in self.id_to_variable
+        ):
+            from .variables.dicts import unimplemented_non_literal_dict_key
+
+            unimplemented_non_literal_dict_key(name)
         # For constant attribute mutations on outer-scope objects, defer
         # the side-effect check and validate after tracing that the
         # mutation was nullified (value restored to original).
@@ -996,10 +1005,12 @@ class SideEffects:
             # to be another one. The new value is in store_attr_mutations.
             # Also recurse through the new value to detect alive AttributeMutationNew.
             if var in self.store_attr_mutations:
-                VariableTracker.visit(
-                    visit,  # noqa: F821
-                    self.store_attr_mutations[var],
-                )
+                attrs = self.store_attr_mutations[var]
+                VariableTracker.visit(visit, attrs)  # noqa: F821
+                # Keep the VT of a non-literal name alive for replay.
+                for name in attrs:
+                    if not variables.ConstantVariable.is_literal(name):
+                        visit(self.id_to_variable[id(name)])  # noqa: F821
 
         def is_live(var: VariableTracker) -> bool:
             if isinstance(var.mutation_type, AttributeMutationNew):
@@ -1837,6 +1848,12 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     side_effect_occurred = False
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
+        # store_attr checked that a non-literal name is tracked.
+        name_vt = (
+            variables.ConstantVariable.create(name)
+            if variables.ConstantVariable.is_literal(name)
+            else side_effects.id_to_variable[id(name)]
+        )
         if isinstance(var, variables.NewGlobalVariable):
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(
@@ -1889,7 +1906,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                         )
                     )
                     cg(var.source)  # type: ignore[attr-defined]
-                    cg(variables.ConstantVariable.create(name))
+                    cg(name_vt)
                     ctx.suffixes.append(
                         [
                             *create_call_function(2, False),
@@ -1907,7 +1924,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                 cg.load_import_from("builtins", "type")
                 cg.load_method("__delattr__")
                 cg(var)
-                cg(variables.ConstantVariable.create(name))
+                cg(name_vt)
                 ctx.suffixes.append(
                     [*create_call_method(2), create_instruction("POP_TOP")]
                 )
@@ -1935,7 +1952,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                 )
             )
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append(
                 [
@@ -1953,7 +1970,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "object")
             cg.load_method("__setattr__")
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
             side_effect_occurred = True
@@ -1964,7 +1981,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "type")
             cg.load_method("__setattr__")
             cg(var)
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
             side_effect_occurred = True
