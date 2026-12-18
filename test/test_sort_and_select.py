@@ -17,7 +17,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
-    onlyCUDA,
 )
 from torch.testing._internal.common_dtype import (
     all_types,
@@ -1396,10 +1395,9 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             device=device,
             dtype=dtype,
         )
-        # Construct explicit +NaN and -NaN bit patterns to exercise both
-        # +NaN-only (has_leading_nan == False), radix-sort +/-NaN (M > 128,
-        # leading -NaN and trailing +NaN), and warp-merge/bitonic +/-NaN
-        # (M <= 128, all NaNs at the tail) layouts.
+        # Construct explicit +NaN and -NaN bit patterns to exercise
+        # +NaN-only (trailing NaNs only), all-NaN, radix-sort +/-NaN (leading
+        # -NaN and trailing +NaN), and small-sort (M <= 128) +/-NaN layouts.
         nan_bits = {
             torch.float16: (torch.int16, 0x7E00, -0x0200),
             torch.bfloat16: (torch.int16, 0x7FC0, -0x0040),
@@ -1416,7 +1414,8 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
         )
         matched = [True, False, True, True, True, False, True, False, True]
         cases = [
-            # +NaN-only cases (trailing NaNs only, has_leading_nan == False)
+            # +NaN-only cases (mixed with non-NaN: trailing NaNs only,
+            # has_leading_nan == False; all-NaN: has_leading_nan == True)
             (torch.cat([pos_nan, vals]), matched),
             (torch.cat([pos_nan.repeat(200), vals]), matched),
             (pos_nan.repeat(200), [False] * elements.numel()),
@@ -1435,8 +1434,8 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             actual = self._run_isin(path, elements, test_elements, invert=invert)
             self.assertEqual(actual, expected)
 
-        # Cover warp-merge / bitonic sort (M <= 128, all NaNs placed at the tail
-        # even when -NaN is present) reaching isin_sorted_bsearch_kernel
+        # Cover small-M sorting (M <= 128, e.g. warp-merge/bitonic tail-NaN
+        # ordering where enabled) reaching isin_sorted_bsearch_kernel
         # (requires N * M > 32e6 so LDS scan is bypassed).
         if path == "sorting":
             n_rep = 60000
@@ -1472,36 +1471,6 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             out = out_full[::2]
             torch.isin(e, t, invert=invert, out=out)
             self.assertEqual(out, ref)
-
-    @onlyCUDA
-    @parametrize("invert", [False, True])
-    def test_isin_dtype_fallbacks(self, device, invert):
-        # Unsigned types not supported by CUDA sort must still work for both
-        # small M (LDS scan) and mid-size inputs (N >= 4096, 256 < M < 6e6 / N)
-        # via the broadcast fallback.
-        for udt in (torch.uint16, torch.uint32, torch.uint64):
-            for n_elem, n_test in ((64, 16), (5000, 300)):
-                e = torch.randint(0, 500, (n_elem,), device=device).to(udt)
-                t = torch.randint(0, 500, (n_test,), device=device).to(udt)
-                ref = (
-                    (e.unsqueeze(-1) != t).all(-1)
-                    if invert
-                    else (e.unsqueeze(-1) == t).any(-1)
-                )
-                self.assertEqual(torch.isin(e, t, invert=invert), ref)
-
-        # Dtypes outside the fused scan dispatch (e.g. Float8, ComplexHalf)
-        # must keep working for small test_elements via the broadcast path.
-        for dt in (torch.float8_e4m3fn, torch.complex32):
-            for n_test in (1, 4):
-                e = torch.arange(32, device=device, dtype=torch.float32).to(dt)
-                t = torch.arange(n_test, device=device, dtype=torch.float32).to(dt)
-                ref = (
-                    (e.unsqueeze(-1) != t).all(-1)
-                    if invert
-                    else (e.unsqueeze(-1) == t).any(-1)
-                )
-                self.assertEqual(torch.isin(e, t, invert=invert), ref)
 
     @parametrize("path", ["default", "sorting"])
     def test_isin_different_dtypes(self, device, path):
@@ -1606,6 +1575,35 @@ class TestSortAndSelectCPU(SortTestHelpers, TestCase):
 
 class TestSortAndSelectCUDA(SortTestHelpers, TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    @parametrize("invert", [False, True])
+    def test_isin_dtype_fallbacks(self, device, invert):
+        # Unsigned types not supported by CUDA sort must still work for both
+        # small M (LDS scan) and mid-size inputs (N >= 4096, 256 < M < 6e6 / N)
+        # via the broadcast fallback.
+        for udt in (torch.uint16, torch.uint32, torch.uint64):
+            for n_elem, n_test in ((64, 16), (5000, 300)):
+                e = torch.randint(0, 500, (n_elem,), device=device).to(udt)
+                t = torch.randint(0, 500, (n_test,), device=device).to(udt)
+                ref = (
+                    (e.unsqueeze(-1) != t).all(-1)
+                    if invert
+                    else (e.unsqueeze(-1) == t).any(-1)
+                )
+                self.assertEqual(torch.isin(e, t, invert=invert), ref)
+
+        # Dtypes outside the fused scan dispatch (e.g. Float8, ComplexHalf)
+        # must keep working for small test_elements via the broadcast path.
+        for dt in (torch.float8_e4m3fn, torch.complex32):
+            for n_test in (1, 4):
+                e = torch.arange(32, device=device, dtype=torch.float32).to(dt)
+                t = torch.arange(n_test, device=device, dtype=torch.float32).to(dt)
+                ref = (
+                    (e.unsqueeze(-1) != t).all(-1)
+                    if invert
+                    else (e.unsqueeze(-1) == t).any(-1)
+                )
+                self.assertEqual(torch.isin(e, t, invert=invert), ref)
 
     def test_topk_noncontiguous_gpu(self, device):
         # test different topk paths on cuda

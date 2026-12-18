@@ -215,9 +215,10 @@ __global__ void isin_sorted_bsearch_kernel(
   constexpr bool is_float = std::is_floating_point_v<scalar_t> ||
       std::is_same_v<scalar_t, c10::Half> ||
       std::is_same_v<scalar_t, c10::BFloat16>;
-  // Bitonic / warp-merge sort (M <= 128) places all NaNs at the tail;
-  // radix sort (M > 128) places negative NaNs at the head and positive NaNs
-  // at the tail. Reading sorted_test[0] once lets binary search step past
+  // Comparison-based small sorts (bitonic / warp-merge) place all NaNs at the
+  // tail, whereas radix sort places negative NaNs at the head and positive
+  // NaNs at the tail. Reading sorted_test[0] once handles both layouts at
+  // runtime without an extra NaN-replacement pass.
   // leading -NaNs and trailing +NaNs without an extra NaN-replacement pass.
   bool has_leading_nan = false;
   if constexpr (is_float) {

@@ -16,9 +16,9 @@ namespace at::native {
 //   alias the input tensors.
 // - For `isin_lds_scan_cuda`, `test_elements.numel() * sizeof(scalar_t)` must
 //   fit in dynamic shared memory.
-// - `isin_sorted_bsearch_cuda` supports the CUDA-sortable dtypes
-//   (AT_ALL_TYPES + Half + BFloat16); `isin_lds_scan_cuda` additionally
-//   supports AT_BAREBONES_UNSIGNED_TYPES.
+// - `isin_sorted_bsearch_cuda` supports the isin-allowed CUDA-sortable dtypes
+//   (AT_ALL_TYPES + Half + BFloat16; Bool is rejected by isin's meta check);
+//   `isin_lds_scan_cuda` additionally supports AT_BAREBONES_UNSIGNED_TYPES.
 void isin_lds_scan_cuda(
     const TensorBase& elements,
     const TensorBase& test_elements,
