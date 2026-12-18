@@ -4987,9 +4987,18 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
                 admitted = _xpu_bmm_descriptor_row_major(kernel_inputs) is not None
             else:
                 admitted = False
-            if admitted:
-                # A call-time keyword overrides the partial's configs=self.mm_configs.
-                kwargs["configs"] = self.xpu_template_companion_configs
+            if admitted and isinstance(kernel_inputs, MMKernelInputs):
+                _, _, k = kernel_inputs.mnk_symbolic()
+                min_block_k = min(
+                    c.block_k
+                    for c in (
+                        *self.xpu_persistent_configs,
+                        *self.xpu_non_persistent_configs,
+                    )
+                )
+                if _tdm_descriptor_block_fits_k(k, min_block_k):
+                    # A call-time keyword overrides the partial's configs=self.mm_configs.
+                    kwargs["configs"] = self.xpu_template_companion_configs
         yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
 
@@ -5273,7 +5282,8 @@ def _xpu_bmm_descriptor_row_major(
 
 
 class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
-    """Kwargs shared by the XPU bmm descriptor templates; subclasses set NUM_SMS.
+    """Kwargs shared by the XPU bmm descriptor templates (defaults NUM_SMS to
+    ``get_num_sms()``; non-persistent overrides ``_num_sms()``).
 
     Unlike the mm templates there is no split-K yet.
     """
