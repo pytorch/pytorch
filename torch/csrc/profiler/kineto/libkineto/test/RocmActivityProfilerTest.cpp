@@ -1114,8 +1114,7 @@ TEST_F(RocmActivityProfilerTest, GpuNCCLCollectiveTest) {
   EXPECT_EQ(2, countSubstrings(jsonString, "_allgather_base"));
   EXPECT_EQ(2, countSubstrings(jsonString, kProcessGroupName));
   EXPECT_EQ(
-      2,
-      countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
+      2, countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
   EXPECT_EQ(2, countSubstrings(jsonString, kProcessGroupDesc));
   EXPECT_EQ(2, countSubstrings(jsonString, "test_purpose"));
   EXPECT_EQ(2, countSubstrings(jsonString, kGroupRanks));
