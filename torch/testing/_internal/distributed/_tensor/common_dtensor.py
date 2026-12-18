@@ -902,11 +902,8 @@ def with_comms(
 
             self.init_pg(eager_init, backend)
 
-            # Don't destroy the process group if the test fails: it blocks
-            # while peer ranks are in a collective, hiding the original error
-            # until the test times out. The failing rank exits instead and
-            # the parent terminates the others (multi-process harnesses).
-            # Skips are not failures, so they still tear down.
+            # Don't destroy the PG on failure: it blocks while peers wait in a
+            # collective. The failing rank exits and the parent kills the rest.
             try:
                 func(self, *args, **kwargs)  # type: ignore[misc]
             except unittest.SkipTest:
