@@ -129,7 +129,7 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # (CSEVariable.index_dtype_derived), and the flag is propagated through
 # _INDEX_DTYPE_AGNOSTIC_OPS, which cover the common index arithmetic. If a flagged value
 # reaches any other op, or the body depends on the index dtype in another way, the
-# int64 version generates its own body; body_not_reusable_for_int64_reason says why.
+# int64 version generates its own body; SIMDKernel.is_generated_body_reusable logs why.
 
 
 if TYPE_CHECKING:
@@ -160,6 +160,16 @@ def _is_prefix_size_symbol(symbol: sympy.Symbol) -> bool:
 def get_max_tiles(default: int = 2) -> int:
     max_tiles = torch._inductor.config.triton.max_tiles
     return max_tiles if max_tiles is not None else default
+
+
+def _log_body_not_reusable(reason: str) -> None:
+    """Log why the int64 kernel of a dual kernel does not reuse the body generated for
+    the int32 kernel, and count it in
+    counters["inductor"]["dual_index_dtype_separate_body"]."""
+    counters["inductor"]["dual_index_dtype_separate_body"] += 1
+    log.debug(
+        "dual_index_dtype_kernels: body not reusable for the int64 kernel: %s", reason
+    )
 
 
 def apply_grid_split_kernel_kwargs(
@@ -1021,25 +1031,23 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         clone.optimization_hint_overrides = optimization_hint_overrides
         return clone
 
-    def body_not_reusable_for_int64_reason(self) -> str | None:
-        """Why the int64 version of this int32 kernel cannot reuse its body, or None
-        if it can, which means the only parts of the body that depend on the index
-        dtype are the placeholders."""
+    def is_generated_body_reusable(self) -> bool:
+        """Whether the int64 kernel can reuse the body generated for this kernel, that
+        is, the only parts of the body that depend on the index dtype are the
+        placeholders. If the body was generated with placeholders but cannot be
+        reused, this logs the reason and counts it in
+        counters["inductor"]["dual_index_dtype_separate_body"]."""
         if not self.write_index_dtype_as_placeholder:
-            return "not generated for sharing"
-        if self._body_not_reusable_for_int64_reason is not None:
-            return self._body_not_reusable_for_int64_reason
-        if (attribute := self._find_attribute_unsafe_to_copy()) is not None:
-            return (
+            return False
+        reason = self._body_not_reusable_for_int64_reason
+        if reason is None and (attribute := self._find_attribute_unsafe_to_copy()):
+            reason = (
                 f"attribute {attribute} that make_version_from_shared_body cannot copy"
             )
-        if self.cooperative_reduction:
-            return "a cooperative reduction"
-        if self.mix_order_reduction:
-            return "a mix-order reduction"
-        if self.features.get_grid_split() is not None:
-            return "a split reduction"
-        return None
+        if reason is None:
+            return True
+        _log_body_not_reusable(reason)
+        return False
 
     def mix_order_splits(self) -> sympy.Expr:
         """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
@@ -5446,12 +5454,7 @@ class SIMDScheduling(BaseScheduling):
             )
             share_body = self._can_share_index_dtype_body(kernel_features)
             kernel = build(torch.int32, write_index_dtype_as_placeholder=share_body)
-            separate_reason = (
-                kernel.body_not_reusable_for_int64_reason()
-                if isinstance(kernel, SIMDKernel)
-                else "a multi-kernel"
-            )
-            if isinstance(kernel, SIMDKernel) and separate_reason is None:
+            if isinstance(kernel, SIMDKernel) and kernel.is_generated_body_reusable():
                 # Both versions are copies of the kernel whose body was generated once.
                 int32_kernel = kernel.make_version_from_shared_body(torch.int32, None)
                 int64_kernel = kernel.make_version_from_shared_body(
@@ -5459,11 +5462,8 @@ class SIMDScheduling(BaseScheduling):
                 )
             else:
                 if share_body:
-                    counters["inductor"]["dual_index_dtype_separate_body"] += 1
-                    log.debug(
-                        "dual_index_dtype_kernels: body not reusable for the int64 version: %s",
-                        separate_reason,
-                    )
+                    if not isinstance(kernel, SIMDKernel):
+                        _log_body_not_reusable("a multi-kernel")
                     # The body generated with placeholders need not be the flag-off
                     # kernel's, so the int32 version is generated again without them.
                     # A discarded build is not a generated kernel.
