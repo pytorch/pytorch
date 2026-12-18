@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 MODES = ("eager", "full", "regional", "hierarchical")
 OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
 STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
+BENCHMARK_NAME = "PyTorch diffusion pipeline benchmark"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1429,6 +1431,318 @@ def validate_scenario_results(
     for scenario_id in sorted(unexpected):
         errors.append(f"unexpected result for {scenario_id}")
     return errors
+
+
+def _pipeline_output_checker(eager: torch.Tensor) -> Callable[[torch.Tensor], str]:
+    # Share one float64 conversion and norm across all compiled modes. A single
+    # postprocessed video can be hundreds of MB.
+    dtype = eager.dtype
+    expected = eager.double()
+    norm = expected.norm()
+
+    def check(actual: torch.Tensor) -> str:
+        if actual.shape != expected.shape or actual.dtype != dtype:
+            raise AssertionError(
+                f"output {actual.dtype}{list(actual.shape)} does not match "
+                f"eager {dtype}{list(expected.shape)}"
+            )
+        if not actual.isfinite().all():
+            raise AssertionError("output contains non-finite values")
+        if not actual.any():
+            raise AssertionError("output is all zeros")
+        # Rounding differences compound over low-precision denoising steps.
+        # Report the difference without applying a fixed tolerance.
+        difference = ((actual.double() - expected).norm() / norm).item()
+        if not math.isfinite(difference):
+            raise ValueError("non-finite relative RMS difference")
+        return f"unbounded: relative RMS difference vs eager {difference:.3g}"
+
+    return check
+
+
+def _load_sample(path: Path) -> torch.Tensor:
+    try:
+        sample = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        # Truncated pickles can also raise IndexError or struct.error.
+        raise ValueError(f"could not read output: {error}") from error
+    if not isinstance(sample, torch.Tensor):
+        raise ValueError("output is not a tensor")
+    if (
+        sample.device.type != "cpu"
+        or sample.layout != torch.strided
+        or sample.is_quantized
+        or sample.is_nested
+        or sample.dtype
+        not in (
+            torch.uint8,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        )
+    ):
+        raise ValueError(
+            "expected a dense CPU tensor with an image or prediction dtype"
+        )
+    return sample
+
+
+def _compare_outputs(
+    scenarios: list[Scenario],
+    results: list[dict[str, Any]],
+    sample_paths: dict[str, Path],
+) -> None:
+    references = [scenario for scenario in scenarios if scenario.mode == "eager"]
+    if len(references) != 1:
+        raise ValueError(
+            "--check-outputs requires an eager scenario and only one reference"
+        )
+    eager = references[0]
+    for scenario in scenarios:
+        if (
+            scenario.model != eager.model
+            or scenario.workload != eager.workload
+            or _device_and_dtype_names(scenario) != _device_and_dtype_names(eager)
+        ):
+            raise ValueError(
+                "output comparison requires matching model, workload, device and dtype"
+            )
+    by_id = {result["scenario_id"]: result for result in results}
+    # Missing results are accounted for by validate_scenario_results.
+    eager_result = by_id.get(eager.scenario_id, {})
+    check_output = None
+    if eager_result.get("status") == "success":
+        try:
+            reference = _load_sample(sample_paths[eager.scenario_id])
+        except (KeyError, ValueError) as error:
+            eager_result["status"] = "failed"
+            eager_result["error"] = (
+                f"could not load eager output for comparison: {error}"
+            )
+            eager_result["output_check"] = "failed"
+        else:
+            # A NaN-filled latent decodes to an all-zero image, so both mark a
+            # broken eager run rather than a usable reference.
+            if not reference.isfinite().all():
+                problem = "eager output contains non-finite values"
+            elif not reference.any():
+                problem = "eager output is all zeros"
+            else:
+                problem = None
+            if problem is None:
+                eager_result["output_check"] = "reference"
+                if len(scenarios) > 1:
+                    check_output = _pipeline_output_checker(reference)
+                del reference
+            else:
+                eager_result.update(status="failed", error=problem)
+                eager_result["output_check"] = "failed"
+    for scenario in scenarios:
+        if scenario.mode == "eager":
+            continue
+        result = by_id.get(scenario.scenario_id, {})
+        if result.get("status") != "success":
+            continue
+        if check_output is None:
+            result.update(
+                status="failed",
+                error="output comparison requires a successful eager reference",
+                output_check="reference unavailable",
+            )
+            continue
+        try:
+            actual = _load_sample(sample_paths[scenario.scenario_id])
+            check = check_output(actual)
+        except (AssertionError, KeyError, RuntimeError, ValueError) as error:
+            result["status"] = "failed"
+            result["error"] = f"output sanity check failed: {error}"
+            result["output_check"] = "failed"
+        else:
+            result["output_check"] = check
+
+
+def _provenance(result: dict[str, Any]) -> dict[str, Any]:
+    excluded = {
+        "status",
+        "error",
+        "traceback",
+        "model_setup_s",
+        "compile_wrapper_setup_s",
+        "compile_time_s",
+        "first_request_s",
+        "steady_state_samples_s",
+        "steady_state_median_s",
+        "steady_state_mad_s",
+        "setup_device_peak",
+        "request_device_peak",
+    }
+    return {name: value for name, value in result.items() if name not in excluded}
+
+
+def _dashboard_backend(result: dict[str, Any]) -> str:
+    execution = result.get("execution", {})
+    mode = result.get("mode", "unknown")
+    if mode == "eager":
+        return "eager"
+    graphs = "cudagraphs" if execution.get("cudagraphs") else "no_cudagraphs"
+    return f"{execution.get('backend', 'unknown')}_{mode}_{graphs}"
+
+
+def dashboard_records(result: dict[str, Any]) -> list[dict[str, Any]]:
+    model = result.get("model", {})
+    # Records are published, so they carry identifying scalars only; full
+    # provenance, including local paths and errors, stays in the CSV and logs.
+    extra_info = {
+        "device": result.get("device"),
+        "mode": result.get("mode"),
+        "cudagraphs": result.get("execution", {}).get("cudagraphs"),
+        "output_boundary": result.get("workload", {}).get("output_boundary"),
+        "checkpoint_revision": model.get("revision"),
+        "torch_version": result.get("torch", {}).get("version"),
+    }
+    benchmark = {
+        "name": BENCHMARK_NAME,
+        "mode": "inference",
+        "dtype": result.get("dtype", "unknown"),
+        "extra_info": extra_info,
+    }
+    model_record = {
+        "name": model.get("name", result["scenario_id"].split(":", 1)[0]),
+        "type": "micro-benchmark" if model.get("name") == "toy" else "OSS model",
+        "backend": _dashboard_backend(result),
+        "origins": ["pytorch"] if model.get("name") == "toy" else ["huggingface"],
+    }
+    if result.get("status") != "success":
+        status = result.get("status", "malformed")
+        return [
+            {
+                "benchmark": benchmark,
+                "model": model_record,
+                "metric": {
+                    "name": "scenario_status",
+                    "extra_info": {"benchmark_values": [status]},
+                },
+            }
+        ]
+
+    # Per-phase compiler timings are keyed by internal function names, so only
+    # their total is published; the CSV keeps the breakdown.
+    metrics: list[tuple[str, list[float]]] = [
+        ("model_setup_s", [result["model_setup_s"]]),
+        ("compile_wrapper_setup_s", [result["compile_wrapper_setup_s"]]),
+        ("compile_time_s", [result["compile_time_s"]]),
+        ("first_request_s", [result["first_request_s"]]),
+        ("steady_state_latency_s", result["steady_state_samples_s"]),
+        ("steady_state_median_s", [result["steady_state_median_s"]]),
+        ("steady_state_mad_s", [result["steady_state_mad_s"]]),
+    ]
+    for phase in ("setup", "request"):
+        memory = result[f"{phase}_device_peak"]
+        for kind in ("allocated_bytes", "reserved_bytes"):
+            if memory[kind] is not None:
+                metrics.append((f"{phase}_peak_{kind}", [memory[kind]]))
+    return [
+        {
+            "benchmark": benchmark,
+            "model": model_record,
+            "metric": {"name": name, "benchmark_values": values},
+        }
+        for name, values in metrics
+    ]
+
+
+def _csv_value(value: Any) -> Any:
+    return f"{value:.6f}" if isinstance(value, float) else value
+
+
+def _output_paths(csv_path: str | Path) -> tuple[Path, Path]:
+    csv_output = Path(csv_path)
+    json_output = csv_output.with_suffix(".json")
+    if csv_output.suffix.lower() == ".json":
+        raise ValueError("CSV output path must not end in .json")
+    return csv_output, json_output
+
+
+def write_outputs(csv_path: str | Path, results: list[dict[str, Any]]) -> Path:
+    csv_output, json_output = _output_paths(csv_path)
+    csv_output.parent.mkdir(parents=True, exist_ok=True)
+    headers = [
+        "scenario_id",
+        "status",
+        "error",
+        "model",
+        "mode",
+        "backend",
+        "device",
+        "dtype",
+        "output_boundary",
+        "compiled_component",
+        "compiled_targets",
+        "model_setup_s",
+        "compile_wrapper_setup_s",
+        "compile_time_s",
+        "first_request_s",
+        "steady_state_median_s",
+        "steady_state_mad_s",
+        "steady_state_samples_s",
+        "setup_peak_allocated_bytes",
+        "setup_peak_reserved_bytes",
+        "request_peak_allocated_bytes",
+        "request_peak_reserved_bytes",
+        "compiler_times_s",
+        "provenance",
+    ]
+    with csv_output.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=headers, lineterminator="\n")
+        writer.writeheader()
+        for result in results:
+            model = result.get("model", {})
+            workload = result.get("workload", {})
+            setup_memory = result.get("setup_device_peak", {})
+            request_memory = result.get("request_device_peak", {})
+            compiler = result.get("compiler_diagnostics", {})
+            writer.writerow(
+                {
+                    "scenario_id": result.get("scenario_id"),
+                    "status": result.get("status"),
+                    "error": result.get("error"),
+                    "model": model.get("name"),
+                    "mode": result.get("mode"),
+                    "backend": _dashboard_backend(result),
+                    "device": result.get("device"),
+                    "dtype": result.get("dtype"),
+                    "output_boundary": workload.get("output_boundary"),
+                    "compiled_component": result.get("compiled_component"),
+                    "compiled_targets": json.dumps(result.get("compiled_targets")),
+                    "model_setup_s": _csv_value(result.get("model_setup_s")),
+                    "compile_wrapper_setup_s": _csv_value(
+                        result.get("compile_wrapper_setup_s")
+                    ),
+                    "compile_time_s": _csv_value(result.get("compile_time_s")),
+                    "first_request_s": _csv_value(result.get("first_request_s")),
+                    "steady_state_median_s": _csv_value(
+                        result.get("steady_state_median_s")
+                    ),
+                    "steady_state_mad_s": _csv_value(result.get("steady_state_mad_s")),
+                    "steady_state_samples_s": json.dumps(
+                        result.get("steady_state_samples_s")
+                    ),
+                    "setup_peak_allocated_bytes": setup_memory.get("allocated_bytes"),
+                    "setup_peak_reserved_bytes": setup_memory.get("reserved_bytes"),
+                    "request_peak_allocated_bytes": request_memory.get(
+                        "allocated_bytes"
+                    ),
+                    "request_peak_reserved_bytes": request_memory.get("reserved_bytes"),
+                    "compiler_times_s": json.dumps(compiler.get("compiler_times_s")),
+                    "provenance": json.dumps(_provenance(result)),
+                }
+            )
+    with json_output.open("w", encoding="utf-8") as file:
+        for result in results:
+            for record in dashboard_records(result):
+                print(json.dumps(record), file=file)
+    return json_output
 
 
 # The legacy CLI below is retained until the worker and reporting paths are wired up.
