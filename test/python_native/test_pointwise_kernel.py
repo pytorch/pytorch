@@ -357,9 +357,7 @@ class TestPointwiseKernel(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     @parametrize("destination", ("cow", "conj", "neg", "real_to_conj"))
-    def test_copy_cow_preserves_base(
-        self, device: str, destination: str
-    ) -> None:
+    def test_copy_cow_preserves_base(self, device: str, destination: str) -> None:
         from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
         from torch.profiler import profile, ProfilerActivity
 
