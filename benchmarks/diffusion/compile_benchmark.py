@@ -13,7 +13,7 @@ Example:
     python compile_benchmark.py --model auraflow --mode full
     python compile_benchmark.py --model flux --mode full --backend eager
 
-For Wan, install ftfy. For LTX, install sentencepiece and protobuf.
+Install gguf for AuraFlow, ftfy for Wan, and sentencepiece and protobuf for LTX.
 If you see issues downloading models, try running pip uninstall hf_xet.
 """
 
