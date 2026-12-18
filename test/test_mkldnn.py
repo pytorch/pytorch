@@ -3,6 +3,9 @@
 import copy
 import itertools
 import functools
+import os
+import subprocess
+import sys
 import unittest
 import warnings
 from contextlib import nullcontext
@@ -1288,6 +1291,26 @@ class TestMkldnn(TestCase):
             self.assertEqual(
                 linear(x),
                 mkldnn_linear(x.to_mkldnn()).to_dense())
+
+    def test_lru_cache_capacity_env(self):
+        # The capacity is read once per thread, so each value needs a fresh process.
+        # Transposed conv goes through the cache on every platform (conv bypasses it on aarch64).
+        script = (
+            "import torch; "
+            "torch.ops.mkldnn._convolution_transpose_pointwise("
+            "torch.randn(1, 3, 8, 8), torch.randn(3, 4, 3, 3), "
+            "None, [0, 0], [0, 0], [1, 1], [1, 1], 1, 'none', [], None)"
+        )
+        for value, valid in [("1", True), ("0", False), ("-1", False), ("abc", False), ("12abc", False),
+                             ("2147483648", False)]:
+            with self.subTest(value=value):
+                env = dict(os.environ, LRU_CACHE_CAPACITY=value)
+                r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+                if valid:
+                    self.assertEqual(r.returncode, 0, msg=r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 1, msg=r.stderr)
+                    self.assertIn("LRU_CACHE_CAPACITY must be a positive integer", r.stderr)
 
 
     def test_linear_backward(self):

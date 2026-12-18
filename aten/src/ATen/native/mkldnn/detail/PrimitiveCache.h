@@ -4,12 +4,16 @@
 
 #if AT_MKLDNN_ENABLED()
 
+#include <c10/util/Exception.h>
+#include <c10/util/env.h>
 #include <dnnl.hpp>
 
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <list>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -156,19 +160,27 @@ class computation_cache {
   static inline lru_cache<key_t, value_t>& t_store() {
     static thread_local lru_cache<key_t, value_t> t_store_(capacity);
     // Only read for its initializer, which applies LRU_CACHE_CAPACITY once.
-    [[maybe_unused]] static thread_local int new_capacity = [&](const char* pt) {
-      if (pt != NULL) {
-#ifndef NDEBUG
-        dnnl::error::wrap_c_api(
-            std::atoi(pt) > 0 ? dnnl_success : dnnl_invalid_arguments,
-            "The LRU_CACHE_CAPACITY should be positive");
-#endif
-        t_store_.resize(std::atoi(pt));
-        return std::atoi(pt);
-      } else {
-        return 0;
-      }
-    }(std::getenv("LRU_CACHE_CAPACITY"));
+    [[maybe_unused]] static thread_local int new_capacity =
+        [&](const std::optional<std::string>& pt) {
+          if (pt.has_value()) {
+            int value = 0;
+            size_t pos = 0;
+            try {
+              value = std::stoi(*pt, &pos);
+            } catch (const std::exception&) {
+            }
+            // 0 would evict each new entry before fetch_or_create returns it.
+            TORCH_CHECK(
+                pos == pt->size() && value > 0,
+                "LRU_CACHE_CAPACITY must be a positive integer, got '",
+                *pt,
+                "'");
+            t_store_.resize(value);
+            return value;
+          } else {
+            return 0;
+          }
+        }(c10::utils::get_env("LRU_CACHE_CAPACITY"));
     return t_store_;
   }
 };
