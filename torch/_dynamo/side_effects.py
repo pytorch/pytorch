@@ -989,6 +989,14 @@ class SideEffects:
             ):
                 self.track_object_existing(other_item, other_variable)
 
+    def attr_name_vt(self, name: str) -> VariableTracker:
+        """The VT replay pushes for an attribute name: the literal, or for a
+        str subclass name (which setattr keeps as the __dict__ key) the VT
+        tracking it, which store_attr checked exists."""
+        if variables.ConstantVariable.is_literal(name):
+            return variables.ConstantVariable.create(name)
+        return self.id_to_variable[id(name)]
+
     def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
@@ -1273,7 +1281,7 @@ class SideEffects:
                         cg.load_import_from("builtins", "object")
                         cg.load_method("__setattr__")
                         cg(var.source)
-                        cg(variables.ConstantVariable.create(name))
+                        cg(self.attr_name_vt(name))
                         cg(value)
                         cg.extend_output(
                             [*create_call_method(3), create_instruction("POP_TOP")]
@@ -1848,12 +1856,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     side_effect_occurred = False
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
-        # store_attr checked that a non-literal name is tracked.
-        name_vt = (
-            variables.ConstantVariable.create(name)
-            if variables.ConstantVariable.is_literal(name)
-            else side_effects.id_to_variable[id(name)]
-        )
+        name_vt = side_effects.attr_name_vt(name)
         if isinstance(var, variables.NewGlobalVariable):
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(

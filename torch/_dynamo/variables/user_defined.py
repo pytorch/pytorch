@@ -4048,7 +4048,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         )
 
     def _class_vt(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.source:
+        # type(obj); obj.__class__ names it only when __class__ is object's getset.
+        if self.source and self._class_is_object_getset():
             cls_source: Source | None = AttrSource(self.source, "__class__")
         else:
             # An instance built during tracing has no source of its own, but its

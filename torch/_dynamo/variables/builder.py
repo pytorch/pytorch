@@ -2164,6 +2164,15 @@ class VariableBuilder:
             frame_locals = frame.f_locals
             closure = tuple(types.CellType(frame_locals[n]) for n in code.co_freevars)
             fn = types.FunctionType(code, frame.f_globals, closure=closure)
+            # The generator's names may differ from co_name/co_qualname (its
+            # function was renamed before creating it, or it was renamed).
+            fn.__name__, fn.__qualname__ = value.__name__, value.__qualname__
+            for attr in ("__name__", "__qualname__"):
+                install_guard(
+                    AttrSource(self.source, attr).make_guard(
+                        GuardBuilder.CONSTANT_MATCH
+                    )
+                )
             args = [
                 VariableTracker.build(self.tx, frame_locals[n])
                 for n in code.co_varnames[: code.co_argcount]
@@ -5775,14 +5784,15 @@ class SourcelessBuilder:
             )
         elif isinstance(value, types.MethodType):
             if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod. A non-function __func__ (e.g. a
-                # functools.partial) has no __name__ to look it up by.
+                # value is a classmethod, looked up again on its class by
+                # name. A non-function __func__ may have no __name__ (e.g. a
+                # functools.partial) or one naming another attribute (e.g.
+                # classmethod(len)); both reach the unsupported graph break.
                 func_name = getattr(value.__func__, "__name__", None)
-                if func_name is not None:
-                    if getattr(value.__self__, func_name) != value:
-                        raise AssertionError(
-                            f"Classmethod lookup mismatch: {func_name} on {value.__self__}"
-                        )
+                if (
+                    func_name is not None
+                    and getattr(value.__self__, func_name, None) == value
+                ):
                     cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
                     try:
                         # pyrefly: ignore[bad-argument-type]

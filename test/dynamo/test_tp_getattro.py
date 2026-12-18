@@ -2809,6 +2809,10 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             def prop(self):
                 return type(self).__name__
 
+            @classmethod
+            def owner(cls):
+                return cls
+
         def fn(x, p):
             local = Proxy(Target)
             return (
@@ -2818,13 +2822,18 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
                 object.__getattribute__(p, "__class__"),
                 type(p),
                 p.prop,
+                p.owner(),
             )
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
         x = torch.ones(1)
-        # A proxy claiming int is still built from its real type.
+        # A descriptor's owner is type(p), not p.__class__, and a proxy
+        # claiming int is still built from its real type.
         for p in (Proxy(Target), Proxy(int), Proxy(Target)):
             self.assertEqual(opt_fn(x, p), fn(x, p))
+        # p.__class__ is guarded per proxied class; Proxy(Target) reuses the first entry.
+        self.assertEqual(cnt.frame_count, 2)
 
 
 instantiate_parametrized_tests(TpGetattroTests)
