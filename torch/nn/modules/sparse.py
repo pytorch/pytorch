@@ -43,6 +43,12 @@ class Embedding(Module):
         - Output: :math:`(*, H)`, where `*` is the input shape and :math:`H=\text{embedding\_dim}`
 
     .. note::
+        Indices must be in the range ``[0, num_embeddings - 1]``. On CUDA and MPS, an
+        out-of-range index is only detected on the device (on CUDA, as a device-side assert),
+        so the error may be reported by a later operation. To find the failing call, run on
+        CPU, where it raises an ``IndexError``, or on CUDA with ``CUDA_LAUNCH_BLOCKING=1``.
+
+    .. note::
         Keep in mind that only a limited number of optimizers support
         sparse gradients: currently it's :class:`optim.SGD` (`CUDA` and `CPU`),
         :class:`optim.SparseAdam` (`CUDA` and `CPU`) and :class:`optim.Adagrad` (`CPU`)
