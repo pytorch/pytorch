@@ -366,6 +366,23 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
 
 
 class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
+    def test_cli_modes_match_phases(self):
+        self.assertEqual(
+            set(common.HF_INFERENCE_MODES),
+            {"generate", *self.huggingface.INFERENCE_PHASES},
+        )
+
+    @parametrize(
+        "length, extra_requests", [(1, 4), (2, 2), (3, 1), (4, 1), (5, 0), (128, 0)]
+    )
+    def test_decode_warmup(self, length, extra_requests):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args(mode="decode")
+        inputs = {"decode_ids": torch.zeros(2, length, dtype=torch.long)}
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertEqual(workload.measure_iters, 1)
+        self.assertEqual(workload.stabilization_iters, extra_requests)
+
     @torch._dynamo.config.patch(repro_tolerance=1e-4)
     @parametrize("mode", ("generate", "prefill", "decode"))
     def test_timing_units_setup_and_csv_columns(self, mode):
@@ -673,6 +690,19 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             _, _, _, inputs, _ = runner.load_model("cpu", name, batch_size=2)
         self.assertEqual(inputs["decode_ids"].shape, (2, 5))
 
+    def test_generate_workload_after_load(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = common.parse_args(["-dcpu", "--performance", "--inference"])
+        runner.model_iter_fn = runner.forward_pass
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, model, inputs, _ = runner.load_model("cpu", "Qwen/Qwen3-0.6B")
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertTrue(workload.compile_forward)
+        with mock.patch.object(model, "generate") as generate:
+            workload.iter_fn(model, inputs)
+        generate.assert_called_once_with(**inputs)
+        self.assertEqual(runner.get_workload(inputs).iter_fn, runner.forward_pass)
+
     def test_prompt_must_fit_generation_context(self):
         runner = self.huggingface.HuggingfaceRunner()
         name = "Qwen/Qwen3-0.6B"
@@ -796,7 +826,9 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             with open(os.path.join(tmp, f"speedup_eager_{mode}.csv")) as f:
                 (row,) = csv.DictReader(f)
         # validate_model, eager and compiled warmup, timed runs, and profiled runs.
-        self.assertEqual(cache_lengths, [(0, 7) if mode == "prefill" else (7, 10)] * 15)
+        # Three decode steps per request need only one extra warmup request.
+        expected = [(0, 7)] * 15 if mode == "prefill" else [(7, 10)] * 12
+        self.assertEqual(cache_lengths, expected)
         self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
         self.assertEqual(int(row["batch_size"]), 2)
         self.assertGreater(float(row["eager_latency"]), 0)
