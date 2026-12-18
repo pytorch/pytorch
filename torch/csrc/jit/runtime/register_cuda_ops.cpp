@@ -5,6 +5,8 @@
 #include <torch/csrc/jit/runtime/custom_operator.h>
 #include <torch/csrc/jit/runtime/operator.h>
 
+#include <c10/cuda/CUDAGuard.h>
+
 namespace torch::jit {
 
 namespace {
@@ -17,19 +19,8 @@ void _device_synchronize(int64_t device_index) {
   // This is a helper API which synchronizes the device identified
   // by the device index. The device index of the device is passed as an
   // argument to this API.
-  auto current_device_index = c10::cuda::current_device();
-  // If the current_device and the device to synchronize are not
-  // the same, set the device to the device_index of the device
-  // to synchronize.
-  if (current_device_index != device_index) {
-    c10::cuda::set_device(device_index);
-  }
+  c10::cuda::CUDAGuard guard(device_index);
   c10::cuda::device_synchronize();
-
-  // Reset the device to current_device before synchronizing.
-  if (current_device_index != device_index) {
-    c10::cuda::set_device(current_device_index);
-  }
 }
 
 RegisterOperators const reg({
