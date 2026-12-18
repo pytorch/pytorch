@@ -193,6 +193,28 @@ else:
     del _rocm_init
 
 
+def _check_vc_redist() -> None:
+    import sysconfig
+
+    # DLLs must match Python, not the host CPU (e.g. x64 Python on Arm64).
+    is_arm64 = sysconfig.get_platform().lower() == "win-arm64"
+    try:
+        ctypes.CDLL("vcruntime140.dll")
+        ctypes.CDLL("msvcp140.dll")
+        if not is_arm64:
+            ctypes.CDLL("vcruntime140_1.dll")
+    except OSError:
+        arch = "arm64" if is_arm64 else "x64"
+        print(
+            textwrap.dedent(
+                f"""
+                Microsoft Visual C++ Redistributable is not installed, this may lead to the DLL load failure.
+                It can be downloaded at https://aka.ms/vs/17/release/vc_redist.{arch}.exe
+                """
+            ).strip()
+        )
+
+
 if sys.platform == "win32":
 
     def _load_dll_libraries() -> None:
@@ -307,20 +329,7 @@ if sys.platform == "win32":
         for dll_path in dll_paths:
             os.add_dll_directory(dll_path)
 
-        try:
-            ctypes.CDLL("vcruntime140.dll")
-            ctypes.CDLL("msvcp140.dll")
-            if platform.machine() != "ARM64":
-                ctypes.CDLL("vcruntime140_1.dll")
-        except OSError:
-            print(
-                textwrap.dedent(
-                    """
-                    Microsoft Visual C++ Redistributable is not installed, this may lead to the DLL load failure.
-                    It can be downloaded at https://aka.ms/vs/17/release/vc_redist.x64.exe
-                    """
-                ).strip()
-            )
+        _check_vc_redist()
 
         # cudnn64_9.dll loads its sub-libraries (cudnn_graph64_9.dll, ...) by bare
         # name on first use, which searches PATH. Preload them from the directory

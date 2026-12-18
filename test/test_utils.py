@@ -37,7 +37,9 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_FBCODE,
     IS_SANDCASTLE,
     IS_WINDOWS,
+    instantiate_parametrized_tests,
     load_tests,
+    parametrize,
     skipIfTorchDynamo,
     TEST_WITH_ASAN,
 )
@@ -1195,7 +1197,39 @@ class TestDeviceUtils(TestCase):
 instantiate_device_type_tests(TestDeviceUtils, globals(), allow_xpu=True)
 
 
+@instantiate_parametrized_tests
 class TestTorchPathResolution(TestCase):
+    @parametrize(
+        "python_platform,host,missing,installer",
+        [
+            ("win-arm64", "AMD64", "vcruntime140_1.dll", None),
+            ("win-amd64", "ARM64", "vcruntime140_1.dll", "x64"),
+            ("win-arm64", "ARM64", "msvcp140.dll", "arm64"),
+            ("win-arm64", "ARM64", "vcruntime140.dll", "arm64"),
+        ],
+    )
+    def test_vc_redist(self, python_platform, host, missing, installer):
+        def load(dll):
+            if dll == missing:
+                raise OSError("DLL load failed")
+
+        with (
+            mock.patch("sysconfig.get_platform", return_value=python_platform),
+            mock.patch("platform.machine", return_value=host),
+            mock.patch("ctypes.CDLL", side_effect=load),
+            mock.patch("builtins.print") as output,
+        ):
+            torch._check_vc_redist()
+
+        if installer is None:
+            output.assert_not_called()
+        else:
+            output.assert_called_once_with(
+                "Microsoft Visual C++ Redistributable is not installed, "
+                "this may lead to the DLL load failure.\n"
+                f"It can be downloaded at https://aka.ms/vs/17/release/vc_redist.{installer}.exe"
+            )
+
     @unittest.skipIf(IS_FBCODE, "fbcode lays torch out differently")
     def test_torch_parent_follows_the_extension_module(self):
         spec = importlib.util.find_spec("torch._C")
