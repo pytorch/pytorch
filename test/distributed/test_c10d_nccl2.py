@@ -2104,6 +2104,11 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
                 time.sleep(0.5)
         self.fail(f"no trace written to {path}")
 
+    def _assert_peer_dump(self, path, expected_count=1):
+        sizes = [e["input_sizes"] for e in self._load_dump(path)["entries"]]
+        self.assertEqual(sizes.count([[4]]), expected_count)
+        self.assertNotIn([[1024]], sizes)
+
     def _abort_timed_out_group(self, pg) -> None:
         # Rank 0's communicator is aborted after its timeout. A graceful
         # destroy on the other ranks would wait for it forever at NCCL 2.31+'s
@@ -2375,10 +2380,7 @@ class ProcessGroupNCCL2DumpOnTimeoutTest(_ProcessGroupNCCL2SubgroupTest):
             else:
                 # Rank 1 saw no failure -- it never issued the collective, the
                 # usual culprit of a real hang -- and dumps on rank 0's signal.
-                dump = self._load_dump(path)
-                sizes = [e["input_sizes"] for e in dump["entries"]]
-                self.assertIn([[4]], sizes)
-                self.assertNotIn([[1024]], sizes)
+                self._assert_peer_dump(path)
             self._wait_for_rank_zero(pg)
 
         dist.destroy_process_group(gloo_pg)
@@ -2422,7 +2424,7 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
                 self.assertEqual(len(hung), 1)
                 self.assertEqual(hung[0]["profiling_name"], "nccl2:all_reduce")
             else:
-                self._load_dump(path)
+                self._assert_peer_dump(path)
             self._wait_for_rank_zero(pg)
 
         self._abort_timed_out_group(pg)
@@ -2485,9 +2487,7 @@ class ProcessGroupNCCL2DumpAfterReconfigureTest(_ProcessGroupNCCL2SubgroupTest):
                     del work
                     dist.set_timeout(timedelta(seconds=5), group=pg)
                 else:
-                    sizes = [e["input_sizes"] for e in self._load_dump(path)["entries"]]
-                    self.assertNotIn([[1024]], sizes)
-                    self.assertEqual(sizes.count([[4]]), attempt + 1)
+                    self._assert_peer_dump(path, attempt + 1)
                 os.remove(path)
                 store.set(f"dumped_{attempt}_{self.rank}", "1")
                 store.wait(
