@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import nullcontext
 from typing import Annotated, Any, TYPE_CHECKING
 
@@ -158,6 +159,25 @@ class TestPointwiseIndexing(TestCase):
         self.assertIs(result, value)
         self.assertEqual(value, expected)
 
+    @skipIfNoCuteDSL
+    @parametrize("dtype", (torch.float64, torch.complex128))
+    def test_transpose_word_span_uses_wide_indices(self, dtype: torch.dtype) -> None:
+        from torch._native.ops.pointwise.transpose_copy import indexing_supported
+
+        source = torch.empty((4096, 4096, 64), dtype=dtype, device="meta").transpose(
+            0, 1
+        )
+        target = torch.empty(source.shape, dtype=dtype, device="meta")
+        spec = (1, 4096, 1, 4096, 64, source.element_size())
+        self.assertTrue(indexing_supported(source, target, spec))
+        self.assertTrue(indexing_supported(source, None, spec))
+        overflow = torch.empty((2**31,), dtype=dtype, device="meta")
+        self.assertFalse(
+            indexing_supported(
+                overflow, None, (1, 2**31, 1, 1, 1, overflow.element_size())
+            )
+        )
+
 
 class TestPointwiseKernel(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -194,28 +214,6 @@ class TestPointwiseKernel(TestCase):
             inputs,
             out_dtypes,
             **kwargs,
-        )
-
-    @onlyCUDA
-    @skipIfNoCuteDSL
-    @parametrize("dtype", (torch.float64, torch.complex128))
-    def test_transpose_word_span_uses_wide_indices(
-        self, device: str, dtype: torch.dtype
-    ) -> None:
-        from torch._native.ops.pointwise.transpose_copy import indexing_supported
-
-        source = torch.empty((4096, 4096, 64), dtype=dtype, device="meta").transpose(
-            0, 1
-        )
-        target = torch.empty(source.shape, dtype=dtype, device="meta")
-        spec = (1, 4096, 1, 4096, 64, source.element_size())
-        self.assertTrue(indexing_supported(source, target, spec))
-        self.assertTrue(indexing_supported(source, None, spec))
-        overflow = torch.empty((2**31,), dtype=dtype, device="meta")
-        self.assertFalse(
-            indexing_supported(
-                overflow, None, (1, 2**31, 1, 1, 1, overflow.element_size())
-            )
         )
 
     @onlyCUDA
@@ -305,29 +303,46 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_copy_cow_preserves_base(self, device: str) -> None:
+    @parametrize("destination", ("cow", "conj", "neg", "real_to_conj"))
+    def test_copy_cow_preserves_base(
+        self, device: str, destination: str
+    ) -> None:
         from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
+        from torch.profiler import profile, ProfilerActivity
 
-        src = torch.arange(120, device=device).to(torch.complex64)
-        src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
-        base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
-        out = base._lazy_clone()
-        self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertEqual(
-            _copy_cond(out, src),
-            torch.cuda.get_device_capability(device)
-            in _CFG.POINTWISE_OVERRIDE_CAPABILITIES,
-        )
-        self.assertTrue(torch._C._is_cow_tensor(out))
-        _copy_impl(out, src)
-        self.assertEqual(out, src)
-        self.assertEqual(base, torch.full_like(base, 7))
+        with torch.backends.python_native.cutedsl.disabled():
+            src = torch.arange(120, device=device).to(torch.complex64) * (1 + 2j)
+            src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
+            if destination != "cow":
+                src = torch.randn(64, 64, dtype=torch.complex64, device=device).t()
+            if destination == "real_to_conj":
+                src = src.real
+            base = torch.full(src.shape, 7, dtype=torch.complex64, device=device)
+            expected_base = base.clone()
+            view = {
+                "cow": torch.Tensor._lazy_clone,
+                "conj": torch.Tensor.conj,
+                "real_to_conj": torch.Tensor.conj,
+                "neg": torch._neg_view,
+            }[destination]
+            out, expected = view(base), view(expected_base)
+            expected.copy_(src)
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
+        self.assertTrue(_copy_cond(out, src))
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            self.assertIs(_copy_impl(out, src), out)
+            torch.cuda.synchronize()
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertEqual(base.view(torch.uint8), expected_base.view(torch.uint8))
+        if destination != "cow":
+            self.assertTrue(any("Elementwise" in e.name for e in prof.events()))
 
     @onlyCUDA
     @skipIfNoCuteDSL
     @parametrize(
         "case",
-        ("empty_complex", "zero_complex", "zero_self", "zero_shape", "zero_overlap"),
+        ("empty_complex", "zero_complex", "zero_shape", "zero_overlap"),
     )
     @dtypes(torch.float32, torch.bool)
     def test_copy_special_inputs(
@@ -348,14 +363,35 @@ class TestPointwiseKernel(TestCase):
                 if not size
                 else torch._efficientzerotensor((4,), dtype=dtype, device=device)
             )
-            if case == "zero_self":
-                out = src
-        if case == "zero_self":
-            with self.assertRaisesRegex(RuntimeError, "ZeroTensors are immutable"):
-                out.copy_(src)
+        self.assertNotWarn(lambda: overrides._copy_impl(out, src))
+        self.assertEqual(out, torch.zeros_like(out), atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @parametrize("case", ("immutable", "neg_bool", "neg_uint16", "neg_conj_real"))
+    def test_copy_declines_native_errors(self, device: str, case: str) -> None:
+        from torch._native.ops.pointwise.overrides import _copy_cond
+
+        if case == "immutable":
+            out = src = torch._efficientzerotensor((4,), device=device)
         else:
-            self.assertNotWarn(lambda: overrides._copy_impl(out, src))
-            self.assertEqual(out, torch.zeros_like(out), atol=0, rtol=0)
+            src = torch._neg_view(torch.ones(4, device=device))
+            dtype = {
+                "neg_bool": torch.bool,
+                "neg_uint16": torch.uint16,
+                "neg_conj_real": torch.complex64,
+            }[case]
+            out = torch.empty(4, dtype=dtype, device=device)
+            if case == "neg_conj_real":
+                out = out.conj()
+        with (
+            torch.backends.python_native.cutedsl.disabled(),
+            self.assertRaises(RuntimeError) as native,
+        ):
+            out.copy_(src)
+        self.assertFalse(_copy_cond(out, src))
+        with self.assertRaisesRegex(RuntimeError, re.escape(str(native.exception))):
+            out.copy_(src)
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -496,6 +532,10 @@ class TestPointwiseKernel(TestCase):
             for dtype in (torch.float32, torch.float64, torch.bool)
         ]
         + [
+            (dtype, torch.uint16, (-1.0, 0.0, 7.5, 65504.0, 65536.0))
+            for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        ]
+        + [
             subtest(
                 (torch.uint8, torch.uint8, None),
                 name="int32_limit",
@@ -514,9 +554,8 @@ class TestPointwiseKernel(TestCase):
         from torch._native.ops.pointwise import overrides
 
         with torch.backends.python_native.cutedsl.disabled():
-            indices: slice | torch.Tensor = slice(None)
             if values is None:
-                source = torch.ones(2**31 - 1, device=device, dtype=source_dtype)
+                source = torch.ones(2**31 + 1, device=device, dtype=source_dtype)
                 indices = torch.tensor(
                     [0, source.numel() // 2, source.numel() - 1], device=device
                 )
@@ -542,9 +581,12 @@ class TestPointwiseKernel(TestCase):
                 )
             )
         with torch.backends.python_native.cutedsl.disabled():
-            self.assertEqual(
-                actual[indices].view(torch.uint8), expected[indices].view(torch.uint8)
-            )
+            for got, want in zip(
+                actual.view(torch.uint8).split(2**24),
+                expected.view(torch.uint8).split(2**24),
+                strict=True,
+            ):
+                self.assertEqual(got, want)
 
     @onlyCUDA
     @skipIfNoCuteDSL

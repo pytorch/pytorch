@@ -621,21 +621,6 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
     return x
 
 
-@cute.jit
-def _copy_float32(x: StorageScalar) -> ComputeScalar:
-    return _math.round_float32(x, round_to_odd=const_expr(x.__class__ is Float64))
-
-
-@cute.jit
-def _copy_negative(x: StorageScalar, negate: Int32) -> StorageScalar:
-    return -x if negate else x
-
-
-@cute.jit
-def _copy_bits(x: StorageScalar, mask: StorageScalar) -> StorageScalar:
-    return x ^ mask
-
-
 class _CopyValue:
     __name__ = "copy_value"
     output: type[cutlass.Numeric]
@@ -692,13 +677,12 @@ class _CopyComponent(_CopyValue):
         input_flags: Int32,
         negative_out: Int32,
         zero: Int32,
-        conjugate: Int32,
         imaginary_zero: Int32,
     ) -> StorageScalar:
         return self.convert(
             x,
             input_flags,
-            Int32((negative_out != 0) != ((conjugate != 0) and (index % 2 != 0))),
+            Int32((negative_out != 0) != ((input_flags & 2 != 0) and (index % 2 != 0))),
             Int32((zero != 0) or ((imaginary_zero != 0) and (index % 2 != 0))),
         )
 
@@ -743,12 +727,6 @@ def _linspace(
     fwd = start + step * f
     bwd = end - step * (last - ind).to(start.__class__)
     return fwd if ind < halfway else bwd
-
-
-@cute.jit
-def _to_bool(x: ComputeScalar) -> ComputeScalar:
-    # Truncating numeric casts would discard nonzero fractional values.
-    return x.__class__(0) if x == x.__class__(0) else x.__class__(1)
 
 
 @cute.jit

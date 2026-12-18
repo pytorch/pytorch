@@ -794,6 +794,27 @@ class TestRegistryRuntime(TestCase):
             self._saved["override_libs"].pop(key, None)
             self._saved["graphs"].pop(key, None)
 
+    @parametrize("bit", ("is_neg", "is_conj", "_is_zerotensor"))
+    def test_override_receives_lazy_clone_operand(self, bit: str) -> None:
+        x = torch.tensor(2 + 3j)
+        source = {
+            "is_neg": torch._neg_view(x),
+            "is_conj": x.conj(),
+            "_is_zerotensor": torch._efficientzerotensor((), dtype=x.dtype),
+        }[bit]
+
+        def lazy(t: torch.Tensor) -> bool:
+            return getattr(t, bit)()
+
+        def impl(t: torch.Tensor) -> torch.Tensor:
+            return torch.tensor(int(lazy(t)), dtype=t.dtype)
+
+        self.registry.register_op_override(
+            "test_dsl", "aten", "clone", "CPU", lazy, impl
+        )
+        self._install("clone", "CPU")
+        self.assertEqual(source.clone().item(), 1)
+
     def test_cond_false_falls_through_to_native(self):
         """cond=False must transparently invoke the captured native kernel."""
         sentinel_called = [False]
