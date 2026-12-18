@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ATen/BlasBackend.h>
+#include <ATen/BlasBackendType.h>
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/DeviceAccelerator.h>
 #include <ATen/LinalgBackend.h>
