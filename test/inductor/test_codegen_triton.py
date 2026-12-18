@@ -352,12 +352,12 @@ class TestCodegenTriton(InductorTestCase):
         from torch._inductor.codegen.simd import SIMDKernel
 
         found = []
-        reason = SIMDKernel.body_not_reusable_for_int64_reason
+        is_reusable = SIMDKernel.is_generated_body_reusable
 
         def record(self):
             if self.write_index_dtype_as_placeholder:
                 found.append(self._find_attribute_unsafe_to_copy())
-            return reason(self)
+            return is_reusable(self)
 
         def fn(x):
             return torch.softmax(x, -1) + torch.cat([x, x], 0)[: x.shape[0]]
@@ -365,7 +365,7 @@ class TestCodegenTriton(InductorTestCase):
         torch._dynamo.reset()
         with (
             inductor_config.patch(dual_index_dtype_kernels=True),
-            patch.object(SIMDKernel, "body_not_reusable_for_int64_reason", record),
+            patch.object(SIMDKernel, "is_generated_body_reusable", record),
         ):
             torch.compile(fn, dynamic=True)(torch.randn(64, 512, device=GPU_TYPE))
         self.assertTrue(found)
