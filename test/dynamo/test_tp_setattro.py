@@ -3,6 +3,8 @@
 __setattr__/__delattr__ slots."""
 
 import collections
+import ctypes
+import enum
 import functools
 import sys
 import unittest
@@ -112,6 +114,10 @@ class _WithMeta(metaclass=_Meta):
 
 
 _Point = collections.namedtuple("_Point", ["a", "b"])
+
+
+class _Color(enum.Enum):
+    RED = 1
 
 
 def _slot_target(a, b=1, *, c=2):
@@ -794,10 +800,7 @@ class TpSetattroTests(TestCase):
         self.assertEqual(obj.x, 500)
         self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.expectedFailure
     def test_metaclass_setattr(self):
-        # UserDefinedClassVariable.tp_setattro_impl goes straight to
-        # object_generic_setattr and never consults type(cls).__setattr__.
         def fn(x):
             _WithMeta.attr = 1
             return _WithMeta.attr, x + 1
@@ -806,6 +809,80 @@ class TpSetattroTests(TestCase):
             self._check(fn, torch.ones(3))
         finally:
             type.__delattr__(_WithMeta, "attr")
+
+    def test_metaclass_setattr_delattr_hooks(self):
+        log = []
+
+        class Meta(type):
+            def __setattr__(cls, name, value):
+                if name == "frozen":
+                    raise AttributeError("cannot reassign frozen")
+                log.append(("set", name))
+                super().__setattr__(name, value)
+
+            def __delattr__(cls, name):
+                if name == "frozen":
+                    raise AttributeError("cannot delete frozen")
+                log.append(("del", name))
+                super().__delattr__(name)
+
+        class C(metaclass=Meta):
+            frozen = 1
+            a = 1
+
+        def fn(x):
+            errors = []
+            try:
+                C.frozen = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                del C.frozen
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                _Color.RED = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            C.b = 2
+            C.a = 3
+            del C.a
+            # Added and deleted inside the region: nothing to replay.
+            C.tmp = 4
+            del C.tmp
+            _Color.tmp = 5
+            del _Color.tmp
+            return x + 1, errors
+
+        _, errors = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(3))
+        self.assertEqual(
+            errors,
+            [
+                "cannot reassign frozen",
+                "cannot delete frozen",
+                "cannot reassign member 'RED'",
+            ],
+        )
+        # Each hook runs once, during tracing; the replay must not rerun it.
+        expected_log = [("set", "b"), ("set", "a"), ("del", "a")]
+        self.assertEqual(log, expected_log + [("set", "tmp"), ("del", "tmp")])
+        self.assertEqual((C.frozen, C.b, hasattr(C, "a")), (1, 2, False))
+        self.assertFalse(hasattr(C, "tmp") or hasattr(_Color, "tmp"))
+        self.assertEqual(_Color.RED.value, 1)
+
+    def test_c_metaclass_setattr_replays(self):
+        # PyCStructType implements tp_setattro in C, so the write is stored
+        # generically and the hook runs when it is replayed.
+        class S(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int)]
+
+        def fn(x):
+            S.tag = 3
+            return x + S.tag
+
+        result = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+        self.assertEqual(result, torch.full((1,), 4.0))
+        self.assertEqual(S.tag, 3)
 
     @unittest.expectedFailure
     def test_tensor_delete_missing_attribute(self):
