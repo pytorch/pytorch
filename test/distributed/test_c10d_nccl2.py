@@ -2783,10 +2783,6 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for NCCL_WIN_ENABLE")
-    @unittest.skipIf(
-        torch.version.hip is not None,
-        "RCCL window registration succeeds with NCCL_WIN_ENABLE=0",
-    )
     @skip_if_lt_x_gpu(2)
     def test_register_mem_pool_symmetric_later_allocation_raises(self) -> None:
         dist.all_reduce(torch.zeros(1, device=self.device))
