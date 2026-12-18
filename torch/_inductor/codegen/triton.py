@@ -28,6 +28,7 @@ import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
 from torch._prims_common import is_integer_dtype, type_to_dtype
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
@@ -632,8 +633,17 @@ class BlockDescriptorOptions:
 
         sizevars = V.graph.sizevars
 
+        input_symbols = V.graph.input_symbols
+
         def lookup_size(exprs: Iterable[sympy.Expr]) -> list[sympy.Expr]:
-            return [sizevars.lookup_precomputed_size(expr) for expr in exprs]
+            # Template-fusion benchmarking renders before scheduler codegen; a psN
+            # over a graph-op unbacked symbol would be emitted before its uN.
+            return [
+                expr
+                if any(s not in input_symbols for s in free_unbacked_symbols(expr))
+                else sizevars.lookup_precomputed_size(expr)
+                for expr in exprs
+            ]
 
         # Look up precomputed sizes
         params.shape = lookup_size(params.shape)
@@ -3838,6 +3848,12 @@ PLAIN_REDUCTION_TYPES = ("sum", "prod", "max", "min", "xor_sum")
 def _max_autotune_reduction() -> bool:
     if config.max_autotune_reduction is not None:
         return config.max_autotune_reduction
+    return config.max_autotune_pointwise
+
+
+def _max_autotune_foreach() -> bool:
+    if config.max_autotune_foreach is not None:
+        return config.max_autotune_foreach
     return config.max_autotune_pointwise
 
 
@@ -8480,7 +8496,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         kernel_meta: dict[str, Any],
     ) -> None:
         """Ask V.choices for extra configs and pass them to the runtime heuristic
-        as plain Triton kwargs in inductor_meta["extra_autotune_configs"]."""
+        as plain Triton kwargs in inductor_meta["extra_autotune_configs"], plus
+        "replace": True for configs that set replace."""
         kind = {
             "pointwise": KernelKind.POINTWISE,
             "reduction": KernelKind.REDUCTION,
@@ -8519,9 +8536,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             blocks = {
                 f"{prefix.upper()}BLOCK": size for prefix, size in c.block.items()
             }
-            configs.append(
-                {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
-            )
+            kwargs = {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
+            if c.waves_per_eu is not None:
+                kwargs["waves_per_eu"] = c.waves_per_eu
+            if c.replace:
+                kwargs["replace"] = True
+            configs.append(kwargs)
         if configs:
             self.inductor_meta["extra_autotune_configs"] = configs
 
@@ -8601,6 +8621,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "max_autotune": config.max_autotune,
             "max_autotune_pointwise": config.max_autotune_pointwise,
             "max_autotune_reduction": _max_autotune_reduction(),
+            "max_autotune_foreach": _max_autotune_foreach(),
             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
             "spill_threshold": config.triton.spill_threshold,
             "store_cubin": config.triton.store_cubin,
