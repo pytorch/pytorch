@@ -3535,6 +3535,11 @@ def _codegen_compiled_backward(
             buf.writeline(
                 "_saved = (*_ctx_.saved_tensors, *_ctx_._tensors_no_vc_check)"
             )
+            buf.writeline(
+                "if not torch._C._autograd._get_current_graph_task_keep_graph():"
+            )
+            with buf.indent():
+                buf.writeline("_ctx_._tensors_no_vc_check = None")
         else:
             buf.writeline("_saved = _ctx_.saved_tensors")
 
