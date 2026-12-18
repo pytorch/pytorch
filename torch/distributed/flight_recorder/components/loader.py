@@ -59,6 +59,8 @@ def _determine_prefix(files: list[str]) -> str:
     """
     possible_prefixes: defaultdict[str, set[int]] = defaultdict(set)
     for f in files:
+        if f.startswith("."):
+            continue
         m = exp.search(f)
         if m:
             p, r = m.groups()
@@ -95,6 +97,12 @@ def read_dir(args: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], str]:
         if not os.path.isdir(args.trace_dir):
             raise AssertionError(f"folder {args.trace_dir} does not exist")
         for root, _, files in os.walk(args.trace_dir):
+            allow_dot = bool(prefix and prefix.startswith("."))
+            files = [
+                f
+                for f in files
+                if not f.endswith(".tmp") and (allow_dot or not f.startswith("."))
+            ]
             if prefix is None:
                 prefix = _determine_prefix(files)
             for f in files:
