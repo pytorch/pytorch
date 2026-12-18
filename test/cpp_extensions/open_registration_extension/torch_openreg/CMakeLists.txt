@@ -10,6 +10,7 @@ set(CMAKE_C_STANDARD 17)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
+  # Kineto's public headers include fmt, which requires /utf-8 on MSVC.
   add_compile_options(/utf-8)
 endif()
 
