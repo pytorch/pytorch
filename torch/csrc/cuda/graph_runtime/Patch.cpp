@@ -255,7 +255,7 @@ bool HostTraceVariant::preflight_argument_copies(const Frame& frame) {
   return true;
 }
 
-void HostTraceVariant::patch_and_replay(Frame& frame) {
+void HostTraceVariant::patch_and_replay(Frame& frame, bool python_replay) {
   const int64_t* v = frame.values.data();
   const int64_t* bases = frame.bases.data();
   auto* driver = c10::cuda::DriverAPI::get();
@@ -431,7 +431,7 @@ void HostTraceVariant::patch_and_replay(Frame& frame) {
     at::getHostAllocator(at::kCUDA)->record_event(
         ptr, ctx, at::cuda::getCurrentCUDAStream(device_));
   }
-  if (observed()) {
+  if (python_replay) {
     if (PyErr_Occurred()) {
       throw py::error_already_set();
     }

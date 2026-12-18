@@ -11,7 +11,6 @@
 #include <torch/csrc/utils/object_ptr.h>
 
 #include <algorithm>
-#include <mutex>
 
 namespace torch::cuda::graph_runtime {
 
@@ -111,7 +110,6 @@ Outcome HostTraceVariant::commit(Frame& frame, PyObject** result) {
   for (size_t i = 0; i <= steps_.size(); ++i) {
     const StepMemory& memory = memory_[i];
     const bool run = i < steps_.size() && steps_[i].replay;
-    std::unique_lock<std::recursive_mutex> hold;
     // the arguments the run's order frees that only the call holds: their
     // Python objects are dropped now, as a finalizer may run Python, and
     // their storages at their frees, under the allocator's lock
@@ -139,13 +137,43 @@ Outcome HostTraceVariant::commit(Frame& frame, PyObject** result) {
         took = true;
       }
     }
-    at::Tensor scratch = allocate(memory, run, frame, hold, freed);
+    // Replay hooks can run arbitrary Python. Keep their scratch live instead
+    // of freeing it in the schedule before the graph is queued.
+    const bool python_replay = run && observed();
+    const bool scheduled = !memory.order.empty() && !python_replay;
+    at::Tensor scratch;
     bool misaligned = false;
-    for (int64_t k : memory.tensors) {
-      misaligned |= frame.bases[k] % kAlignment != 0;
-    }
-    for (const Temporary& tmp : memory.temporaries) {
-      misaligned |= frame.bases[tmp.alloc] % kAlignment != 0;
+    auto allocate_and_launch = [&] {
+      scratch = allocate(memory, scheduled, frame, freed);
+      for (int64_t k : memory.tensors) {
+        misaligned |= frame.bases[k] % kAlignment != 0;
+      }
+      for (const Temporary& tmp : memory.temporaries) {
+        misaligned |= frame.bases[tmp.alloc] % kAlignment != 0;
+      }
+      if (run && !misaligned) {
+        patch_and_replay(frame, python_replay);
+      }
+    };
+    try {
+      if (scheduled) {
+        // Prevent another thread from reusing or reclaiming scheduled frees
+        // until the graph has been enqueued on their stream.
+        using c10::cuda::CUDACachingAllocator::GraphReplayAccess;
+        GraphReplayAccess::withDeviceAllocatorLock(
+            device_, allocate_and_launch);
+      } else {
+        allocate_and_launch();
+      }
+    } catch (const MemoryKindMismatch&) {
+      if (!ran && !took) {
+        return Outcome::MemoryKind;
+      }
+      PyErr_SetString(
+          disagreement_.ptr(),
+          ran ? "cudagraph_runtime: a memcpy node of a later step refused its operand's kind of memory"
+              : "cudagraph_runtime: a memcpy node refused its operand's kind of memory after the replay freed a boxed argument");
+      throw py::error_already_set();
     }
     if (misaligned) {
       // a step that took arguments cannot hand the call back
@@ -159,22 +187,8 @@ Outcome HostTraceVariant::commit(Frame& frame, PyObject** result) {
       throw py::error_already_set();
     }
     if (i < steps_.size()) {
-      const Step& step = steps_[i];
-      if (step.replay) {
-        try {
-          patch_and_replay(frame);
-        } catch (const MemoryKindMismatch&) {
-          if (!ran && !took) {
-            return Outcome::MemoryKind;
-          }
-          PyErr_SetString(
-              disagreement_.ptr(),
-              ran ? "cudagraph_runtime: a memcpy node of a later step refused its operand's kind of memory"
-                  : "cudagraph_runtime: a memcpy node refused its operand's kind of memory after the replay freed a boxed argument");
-          throw py::error_already_set();
-        }
-      } else {
-        run_eager(eager_[step.eager], args, frame);
+      if (!run) {
+        run_eager(eager_[steps_[i].eager], args, frame);
       }
       ran = true;
     }
@@ -186,10 +200,6 @@ Outcome HostTraceVariant::commit(Frame& frame, PyObject** result) {
       frame.tensors[b].reset();
     }
     if (frame.owned && !memory.arguments.empty()) {
-      // a tensor's finalizer may run Python
-      if (hold.owns_lock()) {
-        hold.unlock();
-      }
       for (int64_t a : memory.arguments) {
         PyObject* arg = PyTuple_GET_ITEM(frame.owned, a);
         PyTuple_SET_ITEM(frame.owned, a, Py_NewRef(Py_None));
