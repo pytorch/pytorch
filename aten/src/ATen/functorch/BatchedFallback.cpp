@@ -64,12 +64,14 @@ static bool areAllReturnsTensors(const at::FunctionSchema& schema) {
 }
 
 static bool areAnyArgumentsTensorList(const at::FunctionSchema& schema) {
+  static const auto optionalTensorList = OptionalType::create(ListType::ofTensors());
   return std::any_of(
       schema.arguments().begin(),
       schema.arguments().end(),
       [] (const Argument& arg) {
         return arg.type()->isSubtypeOf(ListType::ofTensors()) ||
-          arg.type()->isSubtypeOf(ListType::ofOptionalTensors());
+          arg.type()->isSubtypeOf(ListType::ofOptionalTensors()) ||
+          arg.type()->isSubtypeOf(optionalTensorList);
       });
 }
 
