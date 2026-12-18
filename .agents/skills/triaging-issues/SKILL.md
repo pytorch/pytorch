@@ -247,9 +247,9 @@ module signals, mislabel traps).
 1. Apply exactly one sub-queue; the apply step adds `oncall: distributed`:
    - `oncall: distributed checkpointing`: DCP, distributed state_dict save/load, async checkpointing.
    - `oncall: distributed infra`: c10d, process groups, collectives, NCCL/Gloo/MPI backends,
-     elastic/torchrun, RPC, stores, DeviceMesh, symmetric memory, flight recorder.
-   - `oncall: distributed parallelisms`: FSDP, DDP, DTensor, tensor/async/context/pipeline
-     parallel, distributed memory/runtime tools (`torch.distributed._tools`). Default when unsure.
+     elastic/torchrun, RPC, stores, DeviceMesh, symmetric memory, distributed tools.
+   - `oncall: distributed parallelisms`: FSDP (incl. `FSDPMemTracker`), DDP, DTensor,
+     tensor/async/context/pipeline parallel. This is the default when unsure.
 2. For `infra` or `checkpointing`, add a distributed `module:` label only when the component is clear
    (e.g., `module: c10d`, `module: nccl`, `module: elastic`, `module: symm_mem`, `module: DeviceMesh`).
 3. For `parallelisms`, add one or more distributed `module:` labels (e.g., `module: fsdp`,
