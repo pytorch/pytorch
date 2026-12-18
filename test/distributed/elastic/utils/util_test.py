@@ -109,6 +109,32 @@ class StoreUtilTest(TestCase):
             ],
         )
 
+    def test_store_timeout_restores_on_exception(self) -> None:
+        store = dist.HashStore()
+        original = datetime.timedelta(seconds=300)
+        store.set_timeout(original)
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with store_util.store_timeout(store, 1):
+                self.assertEqual(store.timeout, datetime.timedelta(seconds=1))
+                raise RuntimeError("boom")
+
+        self.assertEqual(store.timeout, original)
+
+    def test_barrier_restores_timeout_on_failure(self) -> None:
+        store = dist.HashStore()
+        original = datetime.timedelta(seconds=300)
+        store.set_timeout(original)
+
+        # world_size is 2 but only one participant checks in, so the wait
+        # inside the barrier times out.
+        with self.assertRaises(store_util.DistStoreError):
+            store_util.barrier(
+                store, world_size=2, key_prefix="test/store", barrier_timeout=0.1
+            )
+
+        self.assertEqual(store.timeout, original)
+
     def test_synchronize_hash_store(self) -> None:
         N = 4
 
@@ -207,6 +233,8 @@ class StoreUtilTest(TestCase):
                     ("set", "test/store0/TRACE", "<val_ignored>"),
                     # wait for each rank is mocked
                     ("set", "test/store/TRACING_GATE", "<val_ignored>"),
+                    # the original timeout is restored even though barrier raised
+                    ("set_timeout", datetime.timedelta(seconds=store._TEST_TIMEOUT)),
                 ],
             )
 
@@ -239,6 +267,7 @@ class StoreUtilTest(TestCase):
                     ("set", "test/store/last_member", "<val_ignored>"),
                     ("set", "test/store1/TRACE", "<val_ignored>"),
                     # wait for gate is mocked
+                    ("set_timeout", datetime.timedelta(seconds=store._TEST_TIMEOUT)),
                 ],
             )
 

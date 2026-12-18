@@ -52,8 +52,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn, Protocol, TypeVar
-from typing_extensions import Self, TypeIs
+from typing import Any, NoReturn, Protocol, Self, TypeVar
+from typing_extensions import TypeIs
 
 import torch
 import torch._guards
@@ -81,6 +81,7 @@ from torch.fx.traceback import preserve_node_meta
 from torch.utils._ordered_set import OrderedSet
 
 from .._functorch import config as functorch_config
+from .._functorch._aot_autograd.utils import disable_compiled_graph_wrapper
 from .._functorch.aot_autograd import aot_function, make_boxed_func
 from .._functorch.partitioners import default_partition
 from .._subclasses import FakeTensorMode
@@ -1461,6 +1462,8 @@ class PatternPrettyPrinter:
             return _tensor_constant_repr(obj)
         if hasattr(obj, "pretty_print"):
             return obj.pretty_print(self)
+        if isinstance(obj, list):
+            return f"[{', '.join(self.pretty_print(x) for x in obj)}]"
 
         return repr(obj)
 
@@ -1767,9 +1770,13 @@ class ReplacementPatternEntry(PatternEntry):
                 for user in old_uses:
                     idx = maybe_getitem(user)
                     if idx is None:
-                        # Output is used directly
+                        # Output is used directly and `new` is a tuple of Nodes.
+                        # replace_all_uses_with crashes on `replace_with.name`
+                        # when _replace_hooks exist; _replace_input_with rewrites
+                        # only this user's input (bypassing _replace_hooks), and
+                        # _transfer_meta copies provenance metadata.
                         # pyrefly: ignore [bad-argument-type]
-                        old.replace_all_uses_with(new)
+                        user._replace_input_with(old, new)
                     else:
                         replace(user, new[idx])
                 graph.erase_node(old)
@@ -3242,8 +3249,12 @@ def joint_fwd_bwd(
     from torch.compiler import config as compiler_config
 
     # Keep compile-on-one-rank device handling out of pattern tracing (see fwd_only).
-    # pyrefly: ignore [missing-attribute]
-    with torch._guards.tracing(None), compiler_config.patch(compile_on_one_rank=False):
+    with (
+        torch._guards.tracing(None),
+        # pyrefly: ignore[missing-attribute]
+        compiler_config.patch(compile_on_one_rank=False),
+        disable_compiled_graph_wrapper(),
+    ):
         aot_function(
             fn,
             # pyrefly: ignore[bad-argument-type]
