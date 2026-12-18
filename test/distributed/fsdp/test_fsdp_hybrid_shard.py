@@ -110,9 +110,6 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             )
         super().setUpClass()
 
-    def _rank_device(self, device):
-        return torch.device(torch.device(device).type, self.rank)
-
     @property
     def world_size(self):
         return max(torch.accelerator.device_count(), 2)
@@ -123,7 +120,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_raises_manual_wrap_hybrid_shard_when_none_policy(self, device):
-        model = MyModel().to(self._rank_device(device))
+        model = MyModel().to(torch.device(device).type)
         err_ctx = self.assertRaisesRegex(
             ValueError,
             "requires explicit specification of process group or device_mesh.",
@@ -137,7 +134,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     def test_hsdp_save_load_state_dict(self, device):
-        device = self._rank_device(device)
+        device = torch.device(device).type
         model = MyModel().to(device)
         num_node_devices = torch.accelerator.device_count()
         shard_rank_lists = (
@@ -195,7 +192,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     def test_hsdp_sync_module_state(self, device):
-        model = MyModel().to(self._rank_device(device))
+        model = MyModel().to(torch.device(device).type)
         num_node_devices = torch.accelerator.device_count()
         shard_rank_lists = (
             list(range(num_node_devices // 2)),
@@ -239,7 +236,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_invalid_pg_specification_raises(self, device):
         pol = ModuleWrapPolicy({nn.Linear})
-        model = MyModel().to(self._rank_device(device))
+        model = MyModel().to(torch.device(device).type)
         with self.assertRaisesRegex(
             ValueError, "Expected process_group to be passed in"
         ):
@@ -264,8 +261,8 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         # The workers are reused for every test in this class, and each new mesh
         # adds NCCL communicators that hold /dev/shm until the workers exit, so
         # build the mesh once rather than once per subtest.
-        device = self._rank_device(device)
-        device_mesh = init_device_mesh(device.type, (1, self.world_size))
+        device = torch.device(device).type
+        device_mesh = init_device_mesh(device, (1, self.world_size))
         self.run_subtests(
             {
                 "hsdp_sharding_strategy": [
@@ -284,7 +281,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     def _test_fsdp_hybrid_shard_basic_setup(
         self,
-        device: torch.device,
+        device: str,
         device_mesh: DeviceMesh,
         hsdp_sharding_strategy: ShardingStrategy,
         sharding_strategy_mode: ShardingStrategyMode,
@@ -292,7 +289,6 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         use_device_mesh: bool,
     ):
         hsdp_model = self._init_hsdp_model(
-            device,
             hsdp_sharding_strategy,
             sharding_strategy_mode,
             use_orig_params,
@@ -383,21 +379,20 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 "use_orig_params": [False, True],
             },
             partial(
-                self._test_fsdp_hybrid_shard_parity, self._rank_device(device), hsdp_pgs
+                self._test_fsdp_hybrid_shard_parity, torch.device(device).type, hsdp_pgs
             ),
         )
 
     def _test_fsdp_hybrid_shard_parity(
         self,
-        device: torch.device,
+        device: str,
         hsdp_pgs: tuple[dist.ProcessGroup, dist.ProcessGroup],
         hsdp_sharding_strategy: ShardingStrategy,
         use_orig_params: bool,
     ):
-        fsdp_model = self._init_fsdp_model(device, use_orig_params)
+        fsdp_model = self._init_fsdp_model(use_orig_params)
         global_pg = dist.distributed_c10d._get_default_group()
         hsdp_model = self._init_hsdp_model(
-            device,
             hsdp_sharding_strategy,
             ShardingStrategyMode.ALL_HYBRID_SHARD,
             use_orig_params,
@@ -419,15 +414,13 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 optim.step()
             self.assertEqual(losses[0], losses[1])
 
-    def _init_fsdp_model(
-        self, device: torch.device, use_orig_params: bool
-    ) -> nn.Module:
+    def _init_fsdp_model(self, use_orig_params: bool) -> nn.Module:
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer},
         )
         hsdp_kwargs = {
             "auto_wrap_policy": auto_wrap_policy,
-            "device_id": device,
+            "device_id": torch.accelerator.current_device_index(),
             "use_orig_params": use_orig_params,
         }
         fsdp_model = TransformerWithSharedParams.init(
@@ -441,7 +434,6 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     def _init_hsdp_model(
         self,
-        device: torch.device,
         hsdp_sharding_strategy: ShardingStrategy,
         sharding_strategy_mode: str,
         use_orig_params: bool,
@@ -456,7 +448,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             {TransformerEncoderLayer, TransformerDecoderLayer},
         )
         hsdp_kwargs = {
-            "device_id": device,
+            "device_id": torch.accelerator.current_device_index(),
             "auto_wrap_policy": auto_wrap_policy,
             "sharding_strategy": hsdp_sharding_strategy,
             "use_orig_params": use_orig_params,
@@ -483,7 +475,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             # Use `FULL_SHARD` for the embedding and output projection
             hsdp_model = FSDP(
                 model,
-                device_id=device,
+                device_id=torch.accelerator.current_device_index(),
                 sharding_strategy=ShardingStrategy.FULL_SHARD,
                 use_orig_params=use_orig_params,
             )
