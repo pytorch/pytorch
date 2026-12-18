@@ -109,30 +109,49 @@ UpdateMomentsVec(
   AddMomentsVec(m0, m1_vec, m2_vec, m0_stk0, m1_stk0, m2_stk0);
 }
 
-// Loads kParityVecSize<T> scalars widened to acc_t as two MomentsVec<acc_t>:
-// the first holds scalars [0, kParityVecSize<T> / 2), the second the rest.
+// Number of MomentsVec<acc_t> that one parity step of T widens into.
+template <typename T, typename acc_t>
+constexpr int64_t kAccVecsPerStep = kParityVecSize<T> / MomentsVec<acc_t>::size();
+
+// Widens a MomentsVec<float> to two MomentsVec<acc_t>, the lower half first.
+template <typename acc_t>
+inline std::array<MomentsVec<acc_t>, 2> WidenMomentsVec(const MomentsVec<float>& x) {
+  using Vec1 = vec::VectorizedN<float, 1>;
+  if constexpr (kParityVecRegs == 1) {
+    const auto wide{vec::convert<acc_t, 2, float, 1>(Vec1{x})};
+    return {wide[0], wide[1]};
+  } else {
+    return {vec::convert<acc_t, 2, float, 1>(Vec1{x[0]}), vec::convert<acc_t, 2, float, 1>(Vec1{x[1]})};
+  }
+}
+
+// Loads kParityVecSize<T> scalars widened to acc_t, in order, as kAccVecsPerStep vectors.
 template <typename T, typename acc_t = opmath_t<T>>
-inline std::tuple<MomentsVec<acc_t>, MomentsVec<acc_t>> LoadMomentsVec(const T* ptr) {
+inline std::array<MomentsVec<acc_t>, kAccVecsPerStep<T, acc_t>> LoadMomentsVec(const T* ptr) {
   using Vec = vec::Vectorized<T>;
+
   if constexpr (std::is_same_v<T, float> && std::is_same_v<acc_t, double>) {
-    using Vec1 = vec::VectorizedN<float, 1>;
-    if constexpr (kParityVecRegs == 1) {
-      const auto wide{vec::convert<double, 2, float, 1>(Vec1{Vec::loadu(ptr)})};
-      return {wide[0], wide[1]};
-    } else {
-      return {vec::convert<double, 2, float, 1>(Vec1{Vec::loadu(ptr)}),
-              vec::convert<double, 2, float, 1>(Vec1{Vec::loadu(ptr + Vec::size())})};
-    }
+    return WidenMomentsVec<acc_t>(MomentsVec<float>::loadu(ptr));
+  } else if constexpr (std::is_same_v<acc_t, double>) {
+    // bfloat16/half -> float is exact.
+    const auto [x0, x1] = LoadMomentsVec<T, float>(ptr);
+    const auto [d0, d1] = WidenMomentsVec<acc_t>(x0);
+    const auto [d2, d3] = WidenMomentsVec<acc_t>(x1);
+
+    return {d0, d1, d2, d3};
   } else if constexpr (kParityVecRegs == 1) {
-    return convert_to_float<T>(Vec::loadu(ptr));
+    const auto [x0, x1] = convert_to_float<T>(Vec::loadu(ptr));
+
+    return {x0, x1};
   } else {
     auto [x0, x1] = convert_to_float<T>(Vec::loadu(ptr));
     auto [x2, x3] = convert_to_float<T>(Vec::loadu(ptr + Vec::size()));
+
     return {MomentsVec<T>(x0, x1), MomentsVec<T>(x2, x3)};
   }
 }
 
-// Vectors of T will be widened into two acc_t vectors,
+// Vectors of T will be widened into kAccVecsPerStep acc_t vectors,
 // and accumulated successively on m1_stk0/m2_stk0.
 template <typename T, typename acc_t = opmath_t<T>>
 inline std::enable_if_t<!std::is_same_v<T, acc_t>, void>
@@ -144,23 +163,29 @@ UpdateMomentsVec(
     MomentsVec<acc_t>& m1_stk0,
     MomentsVec<acc_t>& m2_stk0) {
   using fVec = MomentsVec<acc_t>;
-  static_assert(kParityVecSize<T> == 2 * fVec::size());
-  fVec m1_fvec0(0), m1_fvec1(0);
-  fVec m2_fvec0(0), m2_fvec1(0);
+  constexpr int64_t kVecs = kAccVecsPerStep<T, acc_t>;
+
+  std::array<fVec, kVecs> m1_fvec;
+  std::array<fVec, kVecs> m2_fvec;
+
+  m1_fvec.fill(fVec(0));
+  m2_fvec.fill(fVec(0));
+
   for (const auto j : c10::irange(m0)) {
     const fVec tmpVec = c_vecs[j];
-    auto [x_fvec0, x_fvec1] = LoadMomentsVec<T, acc_t>(X_ptr + j * kParityVecSize<T>);
-    const fVec delta_fvec0 = x_fvec0 - m1_fvec0;
-    const fVec delta_fvec1 = x_fvec1 - m1_fvec1;
-    m1_fvec0 = fmadd(delta_fvec0, tmpVec, m1_fvec0);
-    m1_fvec1 = fmadd(delta_fvec1, tmpVec, m1_fvec1);
-    const fVec delta_fvec2 = x_fvec0 - m1_fvec0;
-    const fVec delta_fvec3 = x_fvec1 - m1_fvec1;
-    m2_fvec0 = fmadd(delta_fvec0, delta_fvec2, m2_fvec0);
-    m2_fvec1 = fmadd(delta_fvec1, delta_fvec3, m2_fvec1);
+    const auto x_fvec = LoadMomentsVec<T, acc_t>(X_ptr + j * kParityVecSize<T>);
+
+    for (const auto k : c10::irange(kVecs)) {
+      const fVec delta_fvec = x_fvec[k] - m1_fvec[k];
+
+      m1_fvec[k] = fmadd(delta_fvec, tmpVec, m1_fvec[k]);
+      m2_fvec[k] = fmadd(delta_fvec, x_fvec[k] - m1_fvec[k], m2_fvec[k]);
+    }
   }
-  AddMomentsVec(m0, m1_fvec0, m2_fvec0, m0_stk0, m1_stk0, m2_stk0);
-  AddMomentsVec(m0, m1_fvec1, m2_fvec1, m0_stk0, m1_stk0, m2_stk0);
+
+  for (const auto k : c10::irange(kVecs)) {
+    AddMomentsVec(m0, m1_fvec[k], m2_fvec[k], m0_stk0, m1_stk0, m2_stk0);
+  }
 }
 
 // Compute rowwise moments by Welford algorithm and cascade sum to improve
@@ -234,7 +259,7 @@ std::pair<acc_t, acc_t> RowwiseMomentsImpl(const T* X, int64_t N) {
     m1 += delta / static_cast<acc_t>(m0);
     m2 += delta * (x - m1);
   }
-  // When T is widened to acc_t, each lane in m1_arr/m2_arr holds 2*n accumulated results
+  // When T is widened to acc_t, each lane in m1_arr/m2_arr holds kAccVecsPerStep * n accumulated results
   const int64_t m0_add{n * kVecSize / kAccVecSize};
   for (const auto i : c10::irange(kAccVecSize)) {
     AddMoments(m0_add, m1_arr[i], m2_arr[i], m0, m1, m2);
