@@ -421,11 +421,11 @@ kernel void gemv_rows(device const DT* A [[buffer(0)]],
     Vec xv[RN];
 #pragma unroll
     for (int t = 0; t < RN; ++t) {
-      xv[t] = *reinterpret_cast<const device Vec*>(xrow[t] + k);
+      xv[t] = load_x<DT, VEC, true>(xrow[t], k, 1);
     }
 #pragma unroll
     for (int c = 0; c < cols; ++c) {
-      const Vec av = *reinterpret_cast<const device Vec*>(arow[c] + k);
+      const Vec av = load_matrix<DT, VEC, false>(arow[c], k, 1);
 #pragma unroll
       for (int t = 0; t < RN; ++t) {
 #pragma unroll
