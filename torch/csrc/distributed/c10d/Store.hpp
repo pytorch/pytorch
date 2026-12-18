@@ -146,7 +146,8 @@ class TORCH_API Store : public torch::CustomClassHolder {
     const int64_t previous = std::stoll(std::string(data, value.size()));
     if ((delta > 0 && previous > std::numeric_limits<int64_t>::max() - delta) ||
         (delta < 0 && previous < std::numeric_limits<int64_t>::min() - delta)) {
-      C10_THROW_ERROR(DistStoreError, "Store::add result is outside int64 range");
+      C10_THROW_ERROR(
+          DistStoreError, "Store::add result is outside int64 range");
     }
     return previous + delta;
   }
