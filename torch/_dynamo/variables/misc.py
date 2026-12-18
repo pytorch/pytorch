@@ -94,6 +94,7 @@ from .functions import (
 from .object_protocol import mro_attr_source, python_constant_repr_impl
 from .user_defined import (
     call_random_fn,
+    is_standard_delattr,
     is_standard_setattr,
     RandomCallOnSource,
     UserDefinedObjectVariable,
@@ -416,6 +417,13 @@ class SuperVariable(VariableTracker):
 
             no_keywords(tx, "wrapper __setattr__", kwargs)
             return object_generic_setattr(tx, self.objvar, *args)
+        elif is_standard_delattr(inner_fn) and isinstance(
+            self.objvar, UserDefinedObjectVariable
+        ):
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __delattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, args[0], None)
         elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
             inner_fn == type.__setattr__.__get__(self.objvar.value)
             or inner_fn == type.__delattr__.__get__(self.objvar.value)
