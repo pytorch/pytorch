@@ -285,8 +285,10 @@ class OptimizerVariable(UserDefinedObjectVariable):
         state_source = self.source and AttrSource(self.source, "state")
         if state_source is None:
             raise AssertionError("state_source must not be None")
-        # A later _init_group may still populate the state or its empty
-        # entries. Guard the dict without snapshotting incomplete contents.
+        # Realize the state dict when initialization looks complete: we just
+        # initialized the only group, or every parameter with a gradient has
+        # nonempty state. Otherwise, a later _init_group may still add entries,
+        # so guard the dict's type without snapshotting its contents yet.
         if len(self.value.param_groups) == 1 or all(
             p.grad is None or self.value.state.get(p)
             for group in self.value.param_groups
