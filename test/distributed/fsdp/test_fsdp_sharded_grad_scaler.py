@@ -409,7 +409,6 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
 
     def _build_model_and_optim(
         self,
-        device,
         cpu_offload: CPUOffload = CPUOffload(offload_params=False),
         use_orig_params: bool = False,
     ):
@@ -419,10 +418,7 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
             DEVICEInitMode.DEVICE_BEFORE,
             deterministic=True,
         )
-        ref_model = DDP(
-            copy.deepcopy(model),
-            device_ids=[device],
-        )
+        ref_model = DDP(copy.deepcopy(model))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         fsdp_kwargs = {
             "use_orig_params": use_orig_params,
@@ -433,7 +429,6 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
                     TransformerDecoderLayer,
                 },
             ),
-            "device_id": device,
         }
         model = FSDP(model, **fsdp_kwargs)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
@@ -451,7 +446,7 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
                 ],
             },
             self._test_sharded_grad_scaler_found_inf,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
     def _test_sharded_grad_scaler_found_inf(
@@ -461,12 +456,11 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
         cpu_offload: CPUOffload,
     ):
         model, optim, ref_model, ref_optim = self._build_model_and_optim(
-            device,
             cpu_offload=cpu_offload,
             use_orig_params=use_orig_params,
         )
-        grad_scaler = ShardedGradScaler(device=device.type, init_scale=2.0)
-        ref_grad_scaler = torch.amp.GradScaler(device=device.type, init_scale=2.0)
+        grad_scaler = ShardedGradScaler(device=device, init_scale=2.0)
+        ref_grad_scaler = torch.amp.GradScaler(device=device, init_scale=2.0)
         scaled_losses: list[torch.Tensor] = []
         torch.manual_seed(42 + self.rank + 1)
 
