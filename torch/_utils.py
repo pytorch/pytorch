@@ -19,6 +19,15 @@ from typing_extensions import deprecated, ParamSpec
 import torch
 
 
+IS_WINDOWS = sys.platform == "win32"
+
+
+def normalize_path_separator(orig_path: str) -> str:
+    if IS_WINDOWS:
+        return orig_path.replace(os.sep, "/")
+    return orig_path
+
+
 def _type(self, dtype=None, non_blocking=False, **kwargs):
     """Returns the type if `dtype` is not provided, else casts this object to
     the specified type.
