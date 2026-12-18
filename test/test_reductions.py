@@ -157,9 +157,9 @@ class TestReductionsDevice(TestCase):
         sparse = dense.to_sparse()
         with self.assertRaisesRegex(RuntimeError, "Expected reduction dim"):
             torch.hash_tensor(sparse)
-        self.assertEqual(
-            torch.hash_tensor(sparse, (0, 1)), torch.hash_tensor(dense, (0, 1))
-        )
+        for tensor in (dense, sparse):
+            with self.assertRaisesRegex(IndexError, "to have non-zero size"):
+                torch.hash_tensor(tensor, (0, 1))
 
     @skipMPS
     @skipXPU
