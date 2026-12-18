@@ -3,6 +3,7 @@
 __setattr__/__delattr__ slots."""
 
 import collections
+import enum
 import functools
 import sys
 import unittest
@@ -703,16 +704,19 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3), _slot_target)
 
-    @unittest.expectedFailure
     def test_immutable_type_setattr(self):
-        # object_generic_setattr_str has no immutable-type check; eager raises
-        # "cannot set 'x' attribute of immutable type 'int'".
         def fn(x):
+            msgs = []
+            for cls in (int, object, type(None), collections.OrderedDict):
+                try:
+                    cls.x = 1
+                except TypeError as e:
+                    msgs.append(str(e))
             try:
-                int.x = 1
+                del int.real
             except TypeError as e:
-                return type(e).__name__
-            return "no error"
+                msgs.append(str(e))
+            return msgs
 
         self._check(fn, torch.ones(3))
 
@@ -742,19 +746,34 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3))
 
-    @unittest.expectedFailure
     def test_delete_unset_slot(self):
-        # MemberDescriptorVariable.tp_descr_set_impl stores DeletedVariable
-        # without checking that the slot holds a value.
-        def fn(x):
-            obj = _SlottedUnset()
+        def fn(x, obj):
+            out = []
+            for o in (_SlottedUnset(), obj):
+                try:
+                    del o.a
+                except AttributeError as e:
+                    out.append(repr(e))
+            return out
+
+        self._check(fn, torch.ones(3), _SlottedUnset())
+
+    def test_delete_slot_guards_input_state(self):
+        def fn(x, obj):
             try:
                 del obj.a
-            except AttributeError as e:
-                return type(e).__name__
-            return "no error"
+            except AttributeError:
+                return x - 1
+            return x + 1
 
-        self._check(fn, torch.ones(3))
+        cnt = CompileCounter()
+        opt = torch.compile(fn, backend=cnt, fullgraph=True)
+        unset, filled = _SlottedUnset(), _SlottedUnset()
+        filled.a = 1
+        self.assertEqual(opt(torch.zeros(1), unset), torch.full((1,), -1.0))
+        self.assertEqual(opt(torch.zeros(1), filled), torch.ones(1))
+        self.assertFalse(hasattr(filled, "a"))
+        self.assertEqual(cnt.frame_count, 2)
 
     @unittest.expectedFailure
     def test_module_delete_missing_attribute(self):
@@ -794,10 +813,7 @@ class TpSetattroTests(TestCase):
         self.assertEqual(obj.x, 500)
         self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.expectedFailure
     def test_metaclass_setattr(self):
-        # UserDefinedClassVariable.tp_setattro_impl goes straight to
-        # object_generic_setattr and never consults type(cls).__setattr__.
         def fn(x):
             _WithMeta.attr = 1
             return _WithMeta.attr, x + 1
@@ -806,6 +822,62 @@ class TpSetattroTests(TestCase):
             self._check(fn, torch.ones(3))
         finally:
             type.__delattr__(_WithMeta, "attr")
+
+    def test_metaclass_setattr_delattr_hooks(self):
+        log = []
+
+        class Meta(type):
+            def __setattr__(cls, name, value):
+                if name == "frozen":
+                    raise AttributeError("cannot reassign frozen")
+                log.append(("set", name))
+                super().__setattr__(name, value)
+
+            def __delattr__(cls, name):
+                if name == "frozen":
+                    raise AttributeError("cannot delete frozen")
+                log.append(("del", name))
+                super().__delattr__(name)
+
+        class C(metaclass=Meta):
+            frozen = 1
+            a = 1
+
+        class Color(enum.Enum):
+            RED = 1
+
+        def fn(x):
+            errors = []
+            try:
+                C.frozen = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                del C.frozen
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                Color.RED = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            C.b = 2
+            C.a = 3
+            del C.a
+            return x + 1, errors
+
+        _, errors = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(3))
+        self.assertEqual(
+            errors,
+            [
+                "cannot reassign frozen",
+                "cannot delete frozen",
+                "cannot reassign member 'RED'",
+            ],
+        )
+        # Each hook runs once, during tracing; the replay must not rerun it.
+        self.assertEqual(log, [("set", "b"), ("set", "a"), ("del", "a")])
+        self.assertEqual((C.frozen, C.b, hasattr(C, "a")), (1, 2, False))
+        self.assertEqual(Color.RED.value, 1)
 
     @unittest.expectedFailure
     def test_tensor_delete_missing_attribute(self):
