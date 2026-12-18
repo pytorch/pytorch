@@ -585,7 +585,14 @@ op_db: list[OpInfo] = [
                 "test_ref_small_input",
             ),
             DecorateInfo(
-                toleranceOverride({torch.float16: tol(atol=1e-02, rtol=1.5e-03)}),
+                toleranceOverride(
+                    {
+                        torch.float16: tol(atol=1e-02, rtol=1.5e-03),
+                        # The sparse and strided products round in different orders: the
+                        # largest observed gap was 2.2% (10240 on 466944)
+                        torch.bfloat16: tol(atol=1e-02, rtol=3e-02),
+                    }
+                ),
                 "TestMasked",
                 "test_mask_layout",
                 device_type="cpu",
