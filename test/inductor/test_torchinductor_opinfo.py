@@ -212,8 +212,6 @@ inductor_skips["cpu"] = {
     "nn.functional.cosine_embedding_loss": {b8},  # flaky
     ("index_reduce", "prod"): {f16},  # flaky
     ("index_reduce", "mean"): {f16},  # flaky
-    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
-    ("cdist", "euclid_mm"): {f16},
     # torch._C._linalg.linalg_polar graph-breaks on some CPU runners but
     # succeeds on others, so a strict xfail causes XPASS failures.
     "linalg.polar": {f32, f64},
@@ -243,8 +241,6 @@ inductor_skips["cuda"] = {
     "native_batch_norm": {f16, f32, f64},
     "_native_batch_norm_legit": {f16, f32, f64},
     "_batch_norm_with_update": {f16, f32, f64},
-    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
-    ("cdist", "euclid_mm"): {f16},
     "multinomial": {f16, f32, f64},  # stochastic op, output comparison not meaningful
 }
 
@@ -252,8 +248,6 @@ if not SM80OrLater:
     inductor_skips["cuda"]["bfloat16"] = {b8, f16, f32, f64, i32, i64}
 
 inductor_skips["xpu"] = {
-    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
-    ("cdist", "euclid_mm"): {f16},
     "multinomial": {f16, f32, f64},  # stochastic op, output comparison not meaningful
 }
 
@@ -461,6 +455,7 @@ inductor_override_kwargs["cpu"] = {
     # High atol due to precision loss
     ("nn.functional.interpolate.bicubic", f32): {"atol": 5e-3, "rtol": 0},
     ("add", f16): {"atol": 2e-3, "rtol": 0.002},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("_softmax_backward_data", f16): {
         "reference_in_float": False,
         "atol": 0.008,
@@ -498,6 +493,7 @@ inductor_override_kwargs["cuda"] = {
     ("asin", f16): {"reference_in_float": True},
     ("atanh", f16): {"reference_in_float": True},
     "cauchy": {"reference_in_float": True},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("cummax", f16): {"atol": 5e-4, "rtol": 0.002},
     ("cumsum", f16): {"reference_in_float": True},
     "cumprod": {"reference_in_float": True, "atol": 7e-5, "rtol": 0.002},
@@ -637,6 +633,7 @@ inductor_override_kwargs["xpu"] = {
     ("asin", f32): {"reference_in_float": True, "atol": 1e-4, "rtol": 1e-4},
     ("atanh", f16): {"reference_in_float": True},
     "cauchy": {"reference_in_float": True},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("cummax", f16): {"atol": 5e-4, "rtol": 0.002},
     ("cumsum", f16): {"reference_in_float": True},
     "cumprod": {"reference_in_float": True, "atol": 7e-5, "rtol": 0.002},

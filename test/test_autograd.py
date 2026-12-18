@@ -14534,22 +14534,39 @@ class TestAutogradDeviceType(TestCase):
 
     @dtypes(torch.double)
     def test_cdist_euclidean_dist_forward_ad(self, device, dtype):
-        # Coincident points must produce a zero tangent without poisoning
-        # another pair's reverse-over-forward gradient with NaN.
+        # Coincident and near-coincident points whose squared-norm distance
+        # clamps to 0 must produce a zero tangent without poisoning
+        # reverse-over-forward gradients. (1 + 2**-30)**2 rounds to
+        # 1 + 2**-29 in float64, so primal[0, 1] == 0 while unmasked
+        # num[0, 1] == -2**-29.
         x1 = torch.tensor([[1.0, 0.0]], device=device, dtype=dtype)
-        x2 = x1.new_tensor([[1.0, 0.0], [3.0, 0.0]])
+        x2 = x1.new_tensor([[1.0, 0.0], [1.0 + 2.0**-30, 0.0], [3.0, 0.0]])
         t1 = torch.ones_like(x1, requires_grad=True)
+        t2 = x2.new_tensor(
+            [[-1.0, 0.0], [-1.0, 0.0], [0.0, 0.0]], requires_grad=True
+        )
         with fwAD.dual_level():
             out = torch.cdist(
                 fwAD.make_dual(x1, t1),
-                x2,
+                fwAD.make_dual(x2, t2),
                 2.0,
                 compute_mode="use_mm_for_euclid_dist",
             )
-            tangent = fwAD.unpack_dual(out).tangent
-            self.assertEqual(tangent, x1.new_tensor([[0.0, -1.0]]))
-            (grad_t1,) = torch.autograd.grad(tangent[0, 1], t1)
-            self.assertEqual(grad_t1, x1.new_tensor([[-1.0, 0.0]]))
+            primal, tangent = fwAD.unpack_dual(out)
+            self.assertEqual(primal[0, :2], x1.new_zeros(2), atol=0, rtol=0)
+            self.assertEqual(
+                tangent, x1.new_tensor([[0.0, 0.0, -1.0]]), atol=0, rtol=0
+            )
+            grad_t1, grad_t2 = torch.autograd.grad(tangent.sum(), (t1, t2))
+            self.assertEqual(
+                grad_t1, x1.new_tensor([[-1.0, 0.0]]), atol=0, rtol=0
+            )
+            self.assertEqual(
+                grad_t2,
+                x2.new_tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]]),
+                atol=0,
+                rtol=0,
+            )
 
         # The use case from the issue: forward-over-reverse Hessian with
         # default compute_mode (P > 25 or R > 25 routes through _euclidean_dist).
