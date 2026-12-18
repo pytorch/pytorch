@@ -129,25 +129,16 @@ void HostTraceVariant::allocate_tensor(int64_t k, Frame& frame) const {
 
 at::Tensor HostTraceVariant::allocate(
     const StepMemory& memory,
-    bool replay,
+    bool scheduled,
     Frame& frame,
-    std::unique_lock<std::recursive_mutex>& hold,
     c10::SmallVector<c10::Storage, 4>& freed) const {
-  auto* allocator = at::cuda::getCUDADeviceAllocator();
-  // Eager order frees a temporary before its run's graph is queued, so the
-  // allocator stays locked until the launch: another thread's allocation on
-  // the stream would take a freed temporary's bytes and queue its kernels
-  // ahead of the graph. A segment released meanwhile (our own allocation's
-  // OOM retry or garbage collection) may have taken them too, and replay
-  // hooks run Python before the launch: then the temporaries go in a run
-  // buffer while output tensors keep their scheduled addresses.
-  if (memory.order.empty() || (replay && observed())) {
+  if (!scheduled) {
     for (int64_t k : memory.tensors) {
       allocate_tensor(k, frame);
     }
     return run_buffer(memory, frame);
   }
-  hold = c10::cuda::CUDACachingAllocator::lockDeviceAllocator(device_);
+  auto* allocator = at::cuda::getCUDADeviceAllocator();
   const size_t releases =
       c10::cuda::CUDACachingAllocator::getSegmentReleaseCount();
   c10::SmallVector<c10::DataPtr, 16> blocks;
