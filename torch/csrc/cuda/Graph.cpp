@@ -27,6 +27,10 @@ void THCPGraph_init(PyObject* module) {
 #if !defined(USE_ROCM)
   torch_C_m.attr("_cuda_graph_fill_block_size") =
       ::at::cuda::kGraphFillBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_block_size") =
+      ::at::cuda::kGraphMemcpyBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_bulk_shift") =
+      ::at::cuda::kGraphMemcpyBulkShift;
 #endif
   torch_C_m.def(
       "_cuda_get_graph_fill_kernel",
@@ -38,6 +42,26 @@ void THCPGraph_init(PyObject* module) {
         TORCH_CHECK(
             false,
             "_cuda_get_graph_fill_kernel is only supported on Nvidia CUDA");
+#endif
+      },
+      py::arg("device"),
+      py::call_guard<py::gil_scoped_release>());
+  torch_C_m.def(
+      "_cuda_get_graph_memcpy_kernels",
+      [](c10::DeviceIndex device)
+          -> std::tuple<uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t> {
+#if !defined(USE_ROCM)
+        auto k = ::at::cuda::get_graph_memcpy_kernels(device);
+        return std::make_tuple(
+            reinterpret_cast<uintptr_t>(k.small_1b),
+            reinterpret_cast<uintptr_t>(k.small_4b),
+            reinterpret_cast<uintptr_t>(k.small_16b),
+            reinterpret_cast<uintptr_t>(k.aligned_128b),
+            reinterpret_cast<uintptr_t>(k.misaligned_128b));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_memcpy_kernels is only supported on Nvidia CUDA");
 #endif
       },
       py::arg("device"),
