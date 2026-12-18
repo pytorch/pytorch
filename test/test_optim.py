@@ -52,7 +52,6 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
-from torch.utils._foreach_utils import _device_has_foreach_support
 from torch.utils._pytree import tree_leaves, tree_map_only
 
 
@@ -219,12 +218,19 @@ class TestOptimRenewed(TestCase):
         if optim_cls.__name__ == "Muon" and len(shape) != 2:
             self.skipTest("Muon only supports 2D parameters")
 
-        foreach_options = [None]
-        if "foreach" in optim_info.supported_impls and _device_has_foreach_support(
-            torch.device(device)
+        optim_kwargs = [
+            optim_input.kwargs
+            for optim_input in _get_optim_inputs_including_global_cliquey_kwargs(
+                device, dtype, optim_info, skip=("differentiable",)
+            )
+        ]
+        if (
+            _get_device_type(device) == "cpu"
+            and "foreach" in optim_info.supported_impls
         ):
-            foreach_options = [False, True]
-        for foreach in foreach_options:
+            # The helper only includes devices with foreach kernels.
+            optim_kwargs.append({"foreach": True})
+        for kwargs in optim_kwargs:
             params = [Parameter(torch.empty(shape, device=device, dtype=dtype))]
             if with_nonempty:
                 params.append(Parameter(torch.ones(2, 3, device=device, dtype=dtype)))
@@ -233,7 +239,6 @@ class TestOptimRenewed(TestCase):
                 p.grad = (
                     grad.to_sparse() if optim_info.only_supports_sparse_grads else grad
                 )
-            kwargs = {} if foreach is None else {"foreach": foreach}
             loss = torch.zeros((), device=device, dtype=dtype)
             optim_cls(params, **kwargs).step(lambda: loss)
 

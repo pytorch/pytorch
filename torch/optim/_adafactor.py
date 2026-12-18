@@ -431,18 +431,9 @@ def _group_tensors_by_device_dtype_and_is_multidim(
     tuple[torch.device | None, torch.dtype | None, bool],
     list[list[Tensor | None]],
 ]:
-    """Groups nonempty tensors by device, dtype, AND multidimensionality -- whether the tensor
+    """Groups tensors by device, dtype, AND multidimensionality -- whether the tensor
     has multiple dims or just one dim (is a vector). This allows the foreach impl of
     Adafactor to assume that every group of params will either be factored or not."""
-    nonempty_indices = []
-    for i, tensor in enumerate(tensorlists[1]):
-        if tensor is None:
-            raise AssertionError("grad should not be None")
-        if tensor.numel() != 0:
-            nonempty_indices.append(i)
-    if not nonempty_indices:
-        return {}
-    tensorlists = [[ts[i] for i in nonempty_indices] for ts in tensorlists]
     grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(tensorlists)
     ultra_grouped_tensors: dict[
         tuple[torch.device | None, torch.dtype | None, bool],
@@ -500,13 +491,23 @@ def _multi_tensor_adafactor(
 
     lr = _to_scalar(lr)
 
+    nonempty_indices = []
     for i, param in enumerate(params):
         if param.numel() == 0:
             state_steps[i] += 1
+        else:
+            nonempty_indices.append(i)
+    if not nonempty_indices:
+        return
 
-    grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(
-        [params, grads, row_vars, col_vars, variances, state_steps]  # type: ignore[list-item]
+    tensorlists = cast(
+        TensorListList, [params, grads, row_vars, col_vars, variances, state_steps]
     )
+    if len(nonempty_indices) != len(params):
+        tensorlists = [
+            [tensors[i] for i in nonempty_indices] for tensors in tensorlists
+        ]
+    grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(tensorlists)
     for (_, dtype, is_multidim), (
         (
             device_params_,
