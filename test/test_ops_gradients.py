@@ -15,7 +15,6 @@ from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
     run_tests,
-    skipIfTorchInductor,
     TestCase,
     TestGradients,
     unMarkDynamoStrictTest,
@@ -84,7 +83,7 @@ class TestBwdGradients(TestGradients):
         if dtype not in op.supported_backward_dtypes(torch.device(device).type):
             self.skipTest("Skipped! Dtype is not in supported backward dtypes!")
         else:
-            self._grad_test_helper(device, dtype, op, op)
+            self._grad_test_helper(device, dtype, op, op.get_op())
 
     # Method grad (and gradgrad, see below) tests are disabled since they're
     #   costly and redundant with function grad (and gradgad) tests
@@ -143,7 +142,6 @@ class TestBwdGradients(TestGradients):
     @_gradcheck_ops(
         [op for op in op_db + hop_db + custom_op_db if op.supports_gradgrad]
     )
-    @skipIfTorchInductor("torch.compile doesn't support double backward")
     def test_fn_gradgrad(self, device, dtype, op):
         self._skip_helper(op, device, dtype)
         if not op.supports_gradgrad:
@@ -156,7 +154,6 @@ class TestBwdGradients(TestGradients):
     # Test that gradients of gradients are properly raising
     @skipOps(_bwd_grad_all | {skip("sparse.mm", variant_name="reduce")})
     @_gradcheck_ops([op for op in op_db + custom_op_db if not op.supports_gradgrad])
-    @skipIfTorchInductor("torch.compile doesn't support double backward")
     def test_fn_fail_gradgrad(self, device, dtype, op):
         self._skip_helper(op, device, dtype)
         if op.supports_gradgrad:
@@ -183,7 +180,6 @@ class TestBwdGradients(TestGradients):
     @_gradcheck_ops(
         [op for op in op_db if op.inplace_variant and op.supports_inplace_autograd]
     )
-    @skipIfTorchInductor("torch.compile doesn't support double backward")
     def test_inplace_gradgrad(self, device, dtype, op):
         self._skip_helper(op, device, dtype)
         if not op.inplace_variant or not op.supports_inplace_autograd:
