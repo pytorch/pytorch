@@ -111,13 +111,16 @@ class DTensorTestBaseWithCommsTest(TestCase):
     A failing rank under with_comms must fail the run promptly, not hang
     peers in a collective until the distributed test timeout. The failing
     test must also keep its error message in the output. A second test in
-    the same run must still execute and pass after the first one fails.
+    the same run must still execute and pass after the first one fails, and
+    a skipped test must still be reported as skipped.
     """
 
     @skip_if_lt_x_gpu(2)
     def test_with_comms_rank0_failure_fails_fast(self):
         script = textwrap.dedent(
             """
+            import unittest
+
             import torch.distributed as dist
             from torch.testing._internal.common_utils import run_tests
             from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -140,6 +143,10 @@ class DTensorTestBaseWithCommsTest(TestCase):
                 def test_2_runs_after_failure(self) -> None:
                     dist.barrier()
 
+                @with_comms
+                def test_3_skipped(self) -> None:
+                    raise unittest.SkipTest("skipped on purpose")
+
             if __name__ == "__main__":
                 run_tests()
             """
@@ -161,8 +168,8 @@ class DTensorTestBaseWithCommsTest(TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AssertionError: rank 0 failed", output)
         self.assertNotIn("terminated or timed out", output)
-        self.assertIn("Ran 2 tests", output)
-        self.assertIn("FAILED (errors=1)", output)
+        self.assertIn("Ran 3 tests", output)
+        self.assertIn("FAILED (errors=1, skipped=1)", output)
 
 
 if __name__ == "__main__":
