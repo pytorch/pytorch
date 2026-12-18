@@ -3,6 +3,8 @@
 #if AT_HIPDNN_ENABLED()
 
 #include <ATen/ExpandUtils.h>
+#include <c10/core/DispatchKeySet.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Exception.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -106,6 +108,20 @@ Graphs describe_mha(
   TORCH_CHECK(
       query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
       "hipDNN SDPA expects 4-D query, key and value");
+  // Scratch meta tensors exist only to describe sizes and strides to hipDNN;
+  // bypass Python dispatch modes (e.g. SchemaCheckMode, FakeTensorMode),
+  // autograd, functorch, autocast and tracing so internal ops dispatch straight
+  // to Meta.
+  const c10::impl::ExcludeDispatchKeyGuard no_mode_guard(
+      c10::python_ks |
+      c10::DispatchKeySet(
+          {c10::DispatchKey::PythonDispatcher,
+           c10::DispatchKey::PreDispatch,
+           c10::DispatchKey::Functionalize,
+           c10::DispatchKey::Tracer,
+           c10::DispatchKey::Fake}) |
+      c10::functorch_transforms_ks | c10::autocast_dispatch_keyset |
+      c10::autograd_dispatch_keyset_with_ADInplaceOrView);
   const Tensor q = as_meta(query);
   const Tensor k = as_meta(key);
   const Tensor v = as_meta(value);

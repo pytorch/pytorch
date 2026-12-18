@@ -154,11 +154,11 @@ def _cudnn_supports_d192_attention():
     return is_sm90_or_sm10x and cudnn_version >= 91100
 
 
-def _hipdnn_serves(query, key, value):
+def _hipdnn_serves(query, key, value, is_causal=False):
     # On ROCm, PyTorch asks hipDNN whether an engine serves the forward graph, and the
     # backward graph for inputs that require grad, before selecting CUDNN_ATTENTION.
     return TEST_WITH_ROCM and torch.backends.cuda.can_use_cudnn_attention(
-        SDPAParams(query, key, value, None, 0.0, False, False)
+        SDPAParams(query, key, value, None, 0.0, is_causal, False)
     )
 
 
@@ -5072,6 +5072,9 @@ class TestSDPAAccelerator(NNTestCase):
         q_bc = torch.as_strided(q, size=q.shape, stride=(0, 0, E, 1))
         k_bc = torch.as_strided(k, size=k.shape, stride=(0, 0, E, 1))
         v_bc = torch.as_strided(v, size=v.shape, stride=(0, 0, Ev, 1))
+
+        if TEST_WITH_ROCM and not _hipdnn_serves(q_bc, k_bc, v_bc, is_causal=True):
+            self.skipTest("hipDNN has no engine for zero-stride broadcast Q/K/V")
 
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             out = F.scaled_dot_product_attention(q_bc, k_bc, v_bc, is_causal=True)

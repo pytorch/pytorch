@@ -3,6 +3,7 @@ import contextlib
 import copy
 import functools
 import math
+import os
 import re
 import unittest
 from importlib import import_module
@@ -34,6 +35,7 @@ from torch._higher_order_ops.wrap import tag_activation_checkpoint
 from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing._internal.common_cuda import (
+    evaluate_gfx_arch_within,
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
@@ -51,6 +53,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     skipIfXpu,
     TEST_CUDA,
+    TEST_WITH_ROCM,
     TEST_XPU,
 )
 from torch.testing._internal.inductor_utils import HAS_TRITON, requires_triton
@@ -1858,8 +1861,18 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         cudnn_version = (
             torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else 0
         )
-        prefer_cudnn = cudnn_version > 91500 and dprops.major in (9, 10)
-        if prefer_cudnn and torch.version.cuda and TEST_CUDA:
+        prefer_cudnn = (
+            cudnn_version > 91500
+            and dprops.major in (9, 10)
+            and bool(torch.version.cuda)
+        )
+        if TEST_WITH_ROCM:
+            prefer_cudnn = (
+                PLATFORM_SUPPORTS_CUDNN_ATTENTION
+                and os.environ.get("TORCH_CUDNN_SDPA_DEPRIORITIZED", "0") != "1"
+                and evaluate_gfx_arch_within(["gfx950", "gfx11"])
+            )
+        if prefer_cudnn and TEST_CUDA:
             sdpa_op = torch.ops.aten._scaled_dot_product_cudnn_attention.default
         elif torch.version.xpu and TEST_XPU:
             sdpa_op = (
