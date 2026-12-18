@@ -168,6 +168,8 @@ class XpuProfilerTest(TestCase):
                     capture_output=True,
                     text=True,
                     env={**os.environ, **env},
+                    # A hung child must fail this test, not the whole shard.
+                    timeout=300,
                 )
                 log = ""
                 if os.path.exists(log_path):
