@@ -9133,19 +9133,16 @@ register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
 @register_lowering(aten.addcmul, broadcast=True)
 def addcmul(self, tensor1, tensor2, *, value=1):
     """
-    Computes self + value * tensor1 * tensor2 using FMA for better precision.
+    Computes self + value * tensor1 * tensor2 using FMA to match eager rounding.
 
-    Matches eager CUDA kernel order: self + value * (tensor1 * tensor2)
-    This is computed as: fma(value, tensor1 * tensor2, self)
+    Uses a single FMA for value=1 (CPU/CUDA/XPU) and value=-1 (CPU/CUDA), and
+    fma(value, tensor1 * tensor2, self) otherwise for supported floating-point
+    dtypes (half/bfloat16/float32/float64 on CPU; all floating-point on CUDA/XPU).
+    Integer types fall back to regular arithmetic.
 
-    Note: FMA is used for floating-point types on CUDA and ROCm (via tl.fma). For
-    integer types we fall back to regular arithmetic since FMA doesn't support integers.
-
-    For floating-point types, we use mul_rn (round-to-nearest multiplication)
-    to force rounding of the product before the FMA. This prevents Triton's
-    compiler from fusing the multiplication with the FMA, matching eager's
-    rounding behavior. On ROCm, mul_rn falls back to regular multiplication since
-    libdevice.mul_rn is not available; the FMA itself (tl.fma) is still used.
+    For general values, mul_rn forces rounding of tensor1 * tensor2 before the
+    FMA on Triton/CUDA (falling back to regular multiply on ROCm and C++, which
+    compiles with -ffp-contract=off).
     """
     dtype = get_promoted_dtype(
         self,
@@ -9159,19 +9156,17 @@ def addcmul(self, tensor1, tensor2, *, value=1):
     t2_loader = tensor2.make_loader()
 
     device = self.get_device()
-    use_fma = (
-        dtype.is_floating_point
-        and device is not None
-        and device.type in ["cuda", "xpu"]
-    )
+    use_fma = inductor_prims.addcmul_uses_fma(device, dtype)
+    use_single_fma = inductor_prims.addcmul_uses_single_fma(device, dtype, value)
 
     def inner_fn(idx):
         self_val = self_loader(idx)
         t1_val = t1_loader(idx)
         t2_val = t2_loader(idx)
 
-        if value == 1 and use_fma:
-            return ops.fma(t1_val, t2_val, self_val)
+        if use_single_fma:
+            t1_arg = ops.neg(t1_val) if value == -1 else t1_val
+            return ops.fma(t1_arg, t2_val, self_val)
 
         # Match eager order: self + value * (tensor1 * tensor2)
         # Compute tensor1 * tensor2 first
