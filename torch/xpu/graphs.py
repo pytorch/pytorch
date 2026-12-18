@@ -64,11 +64,13 @@ class XPUGraph(_XPUGraph):
             ``replay`` if ``instantiate`` was not already called. Calling
             ``instantiate`` manually before ``replay`` is recommended to
             prevent increased latency on the first call to ``replay``.
+        num_rng_states (int, optional): Requested number of RNG states to
+            preallocate before capture. Currently ignored. Default: ``8``.
 
     """
 
-    def __new__(cls, keep_graph: bool = False) -> Self:
-        return super().__new__(cls, keep_graph)
+    def __new__(cls, keep_graph: bool = False, num_rng_states: int = 8) -> Self:
+        return super().__new__(cls, keep_graph, num_rng_states)
 
     def capture_begin(self, pool: _POOL_HANDLE | None = None) -> None:
         r"""Begin capturing XPU work on the current xpu stream.
