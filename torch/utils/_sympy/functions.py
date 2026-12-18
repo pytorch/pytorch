@@ -3,6 +3,7 @@ import math
 import operator
 import sys
 from collections.abc import Callable
+from fractions import Fraction
 from typing import SupportsFloat, TYPE_CHECKING, TypeVar
 from typing_extensions import TypeVarTuple, Unpack
 
@@ -48,6 +49,32 @@ def safe_gcd(a: sympy.Basic, b: sympy.Basic) -> sympy.Basic:
     if _is_wide_add(a) or _is_wide_add(b):
         return simple_floordiv_gcd(a, b)
     return sympy.gcd(a, b)
+
+
+def _divide_out(expr: sympy.Expr, factor: sympy.Expr) -> sympy.Expr:
+    """Divide out a factor that divides expr exactly.
+
+    Divides term by term so that the result keeps the structure of expr (e.g.
+    factored products), and falls back to sympy.cancel for a polynomial factor
+    from sympy.gcd that does not divide each term syntactically. Avoids
+    sympy.simplify, which recurses into the arguments of every nested function
+    and is exponential in the nesting depth of shape expressions (#206153).
+
+    Like sympy.simplify, pulls common factors out of a sum (s*x + x -> x*(s + 1)),
+    because later divisibility checks such as the period check in
+    ModularIndexing only recognize multiples in factored form. gcd_terms only
+    looks at the top-level terms, so this stays cheap. It gets the list of
+    quotient terms rather than their sum, because sympy.Add would flatten a term
+    like (b + 1) into the sum and hide the common factor in a*(b + 1) + (b + 1).
+    """
+    terms = [term / factor for term in sympy.Add.make_args(expr)]
+    if not all(sympy.fraction(term)[1] == 1 for term in terms):
+        terms = list(sympy.Add.make_args(sympy.cancel(expr / factor)))
+    if len(terms) == 1:
+        return terms[0]
+    factored = sympy.gcd_terms(terms, clear=False, fraction=False)
+    # Re-evaluate so that a pure numeric content distributes again (2*x + 2).
+    return sympy.Mul(*factored.args) if isinstance(factored, sympy.Mul) else factored
 
 
 # Portions of this file are adapted from the Sympy codebase, which was
@@ -337,9 +364,7 @@ class FloorDiv(sympy.Function):
             if equal_valued(gcd, 1) and isinstance(divisor, sympy.Add):
                 gcd = safe_gcd(base, divisor)
             if not equal_valued(gcd, 1):
-                return FloorDiv(
-                    sympy.simplify(base / gcd), sympy.simplify(divisor / gcd)
-                )
+                return FloorDiv(_divide_out(base, gcd), _divide_out(divisor, gcd))
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
 
@@ -379,9 +404,7 @@ class ModularIndexing(sympy.Function):
                 gcd = safe_gcd(base, divisor)
                 if gcd != 1:
                     return ModularIndexing(
-                        sympy.simplify(base / gcd),
-                        sympy.simplify(divisor / gcd),
-                        modulus,
+                        _divide_out(base, gcd), _divide_out(divisor, gcd), modulus
                     )
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
@@ -605,6 +628,8 @@ class CeilToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
+        if isinstance(number, sympy.Rational):
+            return number.ceiling()
         if _is_integer_check_safe(number):
             return number
         if isinstance(number, sympy.Number):
@@ -625,6 +650,8 @@ class FloorToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
+        if isinstance(number, sympy.Rational):
+            return number.floor()
         if _is_integer_check_safe(number):
             return number
         if isinstance(number, sympy.Number):
@@ -1365,6 +1392,8 @@ class TruncToInt(sympy.Function):
                 return base
             if divisor == -1:
                 return -base
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(int(number))
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.trunc(float(number)))
         return None
@@ -1386,6 +1415,8 @@ class RoundToInt(sympy.Function):
             return int_oo
         if number is -sympy.oo:
             return -int_oo
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(round(Fraction(number.p, number.q)))
         if isinstance(number, sympy.Number):
             return sympy.Integer(round(float(number), 0))
         return None

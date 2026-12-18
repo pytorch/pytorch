@@ -21,7 +21,7 @@ from c10d_backend_common import (
 )
 
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import get_cycles_per_ms, run_tests
 
 
 ASYNC_OPS = (False, True)
@@ -605,8 +605,11 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
                 # Only wait() orders the current stream after side-stream ops.
                 # Check before the peers run, so a wrong wait can never clear,
                 # and poll: the backend may have just recorded an event on the
-                # current stream.
-                if stream is not None:
+                # current stream. Skipped on ROCm: HIP multiplexes streams onto
+                # a few hardware queues (GPU_MAX_HW_QUEUES), so that event on
+                # the null stream can queue behind a window kernel that waits
+                # for the peers, and query() stays False until they run.
+                if stream is not None and not torch.version.hip:
                     deadline = time.monotonic() + 1
                     while not current.query() and time.monotonic() < deadline:
                         pass
@@ -771,7 +774,9 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
                 f"{self.backend_name} host-block test requires an accelerator"
             )
         stream = torch.accelerator.current_stream()
-        torch.get_device_module(self.device_type)._sleep(1_000_000_000)
+        torch.get_device_module(self.device_type)._sleep(
+            int(1000 * get_cycles_per_ms(self.device_type))
+        )
         self.assertFalse(
             stream.query(), "precondition: enqueued work should leave stream busy"
         )
@@ -903,6 +908,9 @@ class AbstractIsolatedCollectivesTest(CollectivesTestMixin, C10dBackendTest):
                 "does not support gather_single|gather_into_tensor_' is not currently implemented",
             ):
                 self._test_gather_single(4, torch.float32, False)
+            # Gloo's connecting side counts as connected before its peer accepts, so
+            # exiting with no collective can close the socket under a peer still in init.
+            dist.barrier()
             return
         self._test_transport_matrix(self._test_gather_single)
 
