@@ -11605,13 +11605,7 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 class TestLinalgMPS(TestCaseMPS):
     _has_mpp = torch.backends.mps.is_available() and torch.backends.mps.is_mpp_available()
-    if _has_mpp and os.getenv("PYTORCH_MPS_PREFER_METAL") != "1":
-        @serialTest()
-        def test_mpp_gemm(self):
-            # The dispatcher caches the flag on first use. Run the MPP tests in a fresh process.
-            env = {**os.environ, "PYTORCH_MPS_PREFER_METAL": "1"}
-            subprocess.check_call([sys.executable, __file__, type(self).__name__, "-k", "test_mpp_"], env=env)
-    elif _has_mpp:
+    if _has_mpp:
         # The 17xN and Mx17 cases target 16x32 and 32x16 tiles across GPU core counts.
         # K >= 2*N keeps addbmm on the partial reduction path.
         @dtypes(torch.float32, torch.float16, torch.bfloat16)

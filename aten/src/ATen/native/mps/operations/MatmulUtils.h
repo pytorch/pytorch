@@ -8,9 +8,6 @@
 
 namespace at::native::mps {
 
-// out = a * b for float32, float16 and bfloat16. out must not overlap a or b.
-void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out);
-
 // Raises NotImplementedError for dtypes that have no matmul kernel on MPS
 // (bool and the barebones unsigned types), instead of failing the kernel
 // lookup.
@@ -20,7 +17,15 @@ template <typename idx_t>
 MatmulParams<idx_t> matmul_params(
     const Tensor& a,
     const Tensor& b,
-    const Tensor& out) {
+    const Tensor& out,
+    const Tensor& bias = {},
+    float alpha = 1,
+    float beta = 0) {
+  const auto stride = [](const Tensor& t, int d) {
+    return t.defined() && t.dim() >= -d && t.size(d) > 1
+        ? c10::safe_conv<idx_t>(t.stride(d))
+        : idx_t{0};
+  };
   return {
       .m = c10::safe_conv<uint32_t>(a.size(-2), "left matrix row count"),
       .n = c10::safe_conv<uint32_t>(b.size(-1), "right matrix column count"),
@@ -32,6 +37,14 @@ MatmulParams<idx_t> matmul_params(
       .b_stride_n = static_cast<idx_t>(b.stride(-1)),
       .out_stride_m = static_cast<idx_t>(out.stride(-2)),
       .out_stride_n = static_cast<idx_t>(out.stride(-1)),
+      .bias_stride_m = stride(bias, -2),
+      .bias_stride_n = stride(bias, -1),
+      .a_batch = stride(a, -3),
+      .b_batch = stride(b, -3),
+      .out_batch = stride(out, -3),
+      .bias_batch = stride(bias, -3),
+      .alpha = alpha,
+      .beta = beta,
   };
 }
 
