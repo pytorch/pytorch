@@ -892,8 +892,11 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     # After we have computed a DispatchKey to dispatch on, we query the C++
     # Dispatcher for the kernel to be dispatched on. If the kernel is a Python
     # kernel, then we directly pass the PyObject args to the Python kernel.
-    # if the kernel is a C++ kernel, then we perform a C++ Dispatcher redispatch
-    # (which ends up doing the expensive at::Tensor copies).
+    # If the kernel is a C++ kernel, then we convert the args to IValues and
+    # call it through the C++ Dispatcher (callBoxed, which recomputes the key
+    # set, and ends up doing the expensive at::Tensor copies). A redispatch
+    # (OpOverload.redispatch), and a call whose key set has the Python key, go
+    # through redispatch_boxed instead.
     dispatch: Callable[_P, _T]
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
 
@@ -1062,21 +1065,12 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def _is_pyobj_dispatcher_enabled(self) -> bool:
         return self._pyobj_dispatcher is not None
 
-    def _can_enable_pyobj_dispatch(self) -> bool:
-        # TODO(#187974): Support non-Tensor returns by normalizing Python kernel
-        # returns against the operator schema in the PyObject fast path.
-        return all(
-            isinstance(ret.type, torch.TensorType) for ret in self._schema.returns
-        )
-
     def _enable_pyobj_dispatch(self, enabled: bool = True) -> None:
         if self._is_pyobj_dispatcher_enabled() == enabled:
             return
         if not enabled:
             self._pyobj_dispatcher = None
             self._op = self._cpp_dispatch_handle
-            return
-        if not self._can_enable_pyobj_dispatch():
             return
         dispatch, redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
             self._handle,
