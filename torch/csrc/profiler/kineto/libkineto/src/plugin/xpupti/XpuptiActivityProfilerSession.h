@@ -190,7 +190,6 @@ class XpuptiActivityProfilerSession
     DroppedRecords warmup;
     DroppedRecords misplaced;
   };
-  WindowCounts windowCounts_;
   // Dropped device work is sorted by its launch, which may come later in the
   // trace, so it waits for reportErrors().
   struct DroppedDeviceWork {
@@ -199,11 +198,19 @@ class XpuptiActivityProfilerSession
     int64_t end;
     bool startedBeforeWindow;
   };
-  std::vector<DroppedDeviceWork> droppedDeviceWork_;
-  // Launch records outside the window: correlation id -> started before it.
-  // The launches kept inside it are in traceBuffer_.
-  std::unordered_map<int64_t, bool> droppedLaunches_;
-  size_t traceFirstError_ = 0;
+  // What processTrace() gathers for the report of one trace.
+  struct TraceReport {
+    WindowCounts counts;
+    std::vector<DroppedDeviceWork> droppedDeviceWork;
+    // Launch records outside the window: correlation id -> started before it.
+    // The launches kept inside it are in traceBuffer_.
+    std::unordered_map<int64_t, bool> droppedLaunches;
+    // Device work counted as warmup only by its device time: no launch record
+    // says where it was launched.
+    int64_t unlaunchedWarmup = 0;
+    size_t firstError = 0;
+  };
+  TraceReport report_;
 
   libkineto::getLinkedActivityCallback cpuActivity_;
 

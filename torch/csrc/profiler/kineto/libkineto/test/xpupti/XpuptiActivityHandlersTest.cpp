@@ -881,7 +881,24 @@ TEST_F(XpuptiActivityHandlersTest, WarmupRecordsAreOnlyADebugNote) {
 }
 
 // With no launch record, device work is placed by where its device time starts.
-TEST_F(XpuptiActivityHandlersTest, DeviceWorkOnlyInWarmupIsNotAnError) {
+TEST_F(XpuptiActivityHandlersTest, UnlaunchedWarmupLeavingSomeIsADebugNote) {
+  auto early = kernelRecord(10, 20, 1);
+  auto inside = kernelRecord(150, 200, 2);
+  mockApi_.records = {&early._view_kind, &inside._view_kind};
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_EQ(session->getTraceBuffer()->activities.size(), 1);
+  for (auto level : {LoggerOutputType::WARNING, LoggerOutputType::ERROR}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+  }
+  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "from warmup").size(), 1);
+}
+
+// A device clock behind the host's also puts device work before the window, so
+// warmup no launch record confirms must not take the last device work quietly.
+TEST_F(XpuptiActivityHandlersTest, UnlaunchedWarmupLeavingNoneWarns) {
   auto first = kernelRecord(10, 20, 1);
   auto second = kernelRecord(30, 40, 2);
   mockApi_.records = {&first._view_kind, &second._view_kind};
@@ -890,13 +907,23 @@ TEST_F(XpuptiActivityHandlersTest, DeviceWorkOnlyInWarmupIsNotAnError) {
   auto session = processAndGetSession(100, 500);
 
   EXPECT_EQ(session->getTraceBuffer()->activities.size(), 0);
-  for (auto level : {LoggerOutputType::WARNING, LoggerOutputType::ERROR}) {
-    EXPECT_TRUE(log.messages(level, "profiling window").empty());
-  }
-  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "from warmup").size(), 1);
+  EXPECT_TRUE(log.messages(LoggerOutputType::VERBOSE, "from warmup").empty());
+  EXPECT_TRUE(
+      log.messages(LoggerOutputType::ERROR, "profiling window").empty());
+  const auto warnings = log.messages(LoggerOutputType::WARNING, "from warmup");
+  ASSERT_EQ(warnings.size(), 1);
+  EXPECT_NE(
+      warnings[0].find("2 of 2 XPU trace records (2 of 2 kernels"),
+      std::string::npos)
+      << warnings[0];
+  EXPECT_NE(
+      warnings[0].find("No launch record confirms that 2 of them came from "
+                       "warmup, and the trace has no XPU kernels"),
+      std::string::npos)
+      << warnings[0];
 }
 
-TEST_F(XpuptiActivityHandlersTest, LateRecordsWarnOncePerTrace) {
+TEST_F(XpuptiActivityHandlersTest, LateRecordsWarnOnce) {
   auto inside = kernelRecord(150, 200, 1);
   auto acrossEnd = kernelRecord(450, 600, 2);
   auto after = kernelRecord(600, 700, 3);
@@ -1096,6 +1123,23 @@ TEST_P(LaunchOrderTest, WorkLaunchedBeforeWindowIsWarmup) {
       notes[0].find("4 of 5 XPU trace records (2 of 3 kernels"),
       std::string::npos)
       << notes[0];
+}
+
+// Here a launch record shows the work came from warmup, so leaving no device
+// work is no reason to warn: the profiled steps ran none.
+TEST_P(LaunchOrderTest, LaunchedWarmupLeavingNoneIsADebugNote) {
+  auto launch = runtimeRecord(50, 55, 1);
+  auto early = kernelRecord(60, 70, 1);
+  addLaunchAndWork(launch, early);
+
+  LogCapture log;
+  auto session = processAndGetSession(100, 500);
+
+  EXPECT_EQ(session->getTraceBuffer()->activities.size(), 0);
+  for (auto level : {LoggerOutputType::WARNING, LoggerOutputType::ERROR}) {
+    EXPECT_TRUE(log.messages(level, "profiling window").empty());
+  }
+  EXPECT_EQ(log.messages(LoggerOutputType::VERBOSE, "from warmup").size(), 1);
 }
 
 TEST_P(LaunchOrderTest, LevelZeroOnlyLaunchPlacesWork) {

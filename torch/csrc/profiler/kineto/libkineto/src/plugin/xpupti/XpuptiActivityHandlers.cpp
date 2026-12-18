@@ -41,7 +41,9 @@ namespace XpuFields = libkineto::XpuMetadataFields;
 namespace {
 
 // The records this plugin makes for work on the device. Synchronization and
-// collective records are host-side, and overhead records are PTI's own.
+// collective records are host-side, and overhead records are PTI's own. GPU
+// barriers are left out on purpose, even though gpuOpCount counts them: the
+// plugin places their records on a host row.
 constexpr bool isDeviceWork(ActivityType type) {
   return type == ActivityType::CONCURRENT_KERNEL ||
       type == ActivityType::GPU_MEMCPY || type == ActivityType::GPU_MEMSET;
@@ -89,20 +91,20 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
   if (act->type() != ActivityType::OVERHEAD) {
     const bool deviceWork = isDeviceWork(act->type());
-    auto& counts = windowCounts_;
+    auto& counts = report_.counts;
     counts.records++;
     counts.deviceWork += deviceWork;
     if (outOfRange) {
       const bool beforeWindow = act->timestamp() < captureWindowStartTime_;
       const auto end = act->timestamp() + act->duration();
       if (deviceWork) {
-        droppedDeviceWork_.push_back(
+        report_.droppedDeviceWork.push_back(
             {act->correlationId(), act->timestamp(), end, beforeWindow});
       } else {
         (beforeWindow ? counts.warmup : counts.misplaced)
             .add(act->timestamp(), end, false);
         if (isLaunch(act->type())) {
-          droppedLaunches_.emplace(act->correlationId(), beforeWindow);
+          report_.droppedLaunches.emplace(act->correlationId(), beforeWindow);
         }
       }
     }

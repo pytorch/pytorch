@@ -109,23 +109,38 @@ class XpuProfilerTest(TestCase):
         # PTI already records during warmup, and Kineto drops those records as
         # outside the profiling window. That is expected: it is only a debug
         # note, never a warning or an error. Kineto logs to stderr, so the
-        # trace is taken in a subprocess.
+        # trace is taken in a subprocess whose stderr goes to a file.
         script = textwrap.dedent(
             """
+            import os
             import sys
             import time
 
+            log_path = sys.argv[1]
+            with open(log_path, "w") as log:
+                os.dup2(log.fileno(), 2)
+
             import torch
+
+
+            def logged(text):
+                with open(log_path) as log:
+                    return text in log.read()
+
 
             t = torch.empty(1000, dtype=torch.int, device="xpu")
             xpu_events = []
-            if sys.argv[1:] == ["init-first"]:
+            if sys.argv[2:] == ["wait-for-config"]:
                 # Kineto applies the config file on a thread it starts with the
-                # first profile; give it time before the trace that matters.
+                # first profile, and says so in the log once it has.
                 xpu_only = [torch.profiler.ProfilerActivity.XPU]
                 with torch.profiler.profile(activities=xpu_only):
                     pass
-                time.sleep(1)
+                deadline = time.monotonic() + 120
+                while not logged("Detected base config change"):
+                    if time.monotonic() > deadline:
+                        sys.exit("Kineto did not apply KINETO_CONFIG")
+                    time.sleep(0.05)
 
             def ready(p):
                 xpu = torch.profiler.DeviceType.XPU
@@ -146,18 +161,25 @@ class XpuProfilerTest(TestCase):
         )
 
         def run(*args, **env):
-            result = subprocess.run(
-                [sys.executable, "-c", script, *args],
-                capture_output=True,
-                text=True,
-                env={**os.environ, **env},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = os.path.join(tmp, "stderr.log")
+                result = subprocess.run(
+                    [sys.executable, "-c", script, log_path, *args],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, **env},
+                )
+                log = ""
+                if os.path.exists(log_path):
+                    with open(log_path) as f:
+                        log = f.read()
+            self.assertEqual(result.returncode, 0, result.stderr + log)
             self.assertGreater(int(result.stdout.split()[-1]), 0)
+            # The plugin's report on records outside the window.
             return [
                 line
-                for line in result.stderr.splitlines()
-                if "the profiling window" in line
+                for line in log.splitlines()
+                if "XPU trace records" in line and "profiling window" in line
             ]
 
         reports = run(KINETO_LOG_LEVEL="1")
@@ -167,9 +189,11 @@ class XpuProfilerTest(TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".conf") as config:
             config.write("VERBOSE_LOG_LEVEL=0\n")
             config.flush()
-            reports = run("init-first", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config.name)
+            reports = run(
+                "wait-for-config", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config.name
+            )
         self.assertEqual(len(reports), 1, reports)
-        self.assertIn("from warmup", reports[0])
+        self.assertIn("came from warmup", reports[0])
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):
