@@ -50,26 +50,28 @@ def _skip_discovery_path(path: str) -> bool:
 
 
 def _load_license_audit_tables() -> tuple[
-    frozenset[str], dict[str, frozenset[str]], dict[str, str]
+    frozenset[str], dict[tuple[str, str], frozenset[str]], dict[str, str]
 ]:
     raw = tomllib.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     ex = raw.get("excluded")
     if not isinstance(ex, list) or not all(isinstance(x, str) for x in ex):
         raise ValueError(f"{_MANIFEST_PATH.name}: 'excluded' must be a list of strings")
-    build_installed: dict[str, frozenset[str]] = {}
+    build_installed: dict[tuple[str, str], frozenset[str]] = {}
     for i, row in enumerate(raw.get("build_installed", [])):
-        module = row.get("module") if isinstance(row, dict) else None
-        paths = row.get("paths") if isinstance(row, dict) else None
+        row = row if isinstance(row, dict) else {}
+        kinds = [k for k in ("module", "check") if k in row]
+        paths = row.get("paths")
         if (
-            not isinstance(module, str)
+            len(kinds) != 1
+            or not isinstance(row[kinds[0]], str)
             or not isinstance(paths, list)
             or not all(isinstance(p, str) for p in paths)
         ):
             raise ValueError(
-                f"{_MANIFEST_PATH.name}: build_installed[{i}] must have a string "
-                "'module' and a list of strings 'paths'"
+                f"{_MANIFEST_PATH.name}: build_installed[{i}] must have one string "
+                "'module' or 'check' and a list of strings 'paths'"
             )
-        build_installed[module] = frozenset(paths)
+        build_installed[(kinds[0], row[kinds[0]])] = frozenset(paths)
     rows = raw.get("spdx")
     if not isinstance(rows, list):
         raise ValueError(f"{_MANIFEST_PATH.name}: 'spdx' must be an array of tables")
@@ -90,9 +92,10 @@ def _load_license_audit_tables() -> tuple[
     return frozenset(ex), build_installed, spdx
 
 
-def load_build_installed() -> dict[str, frozenset[str]]:
-    """License paths CMake installs into .dist-info/licenses/, keyed by the module
-    that exists iff that feature was built."""
+def load_build_installed() -> dict[tuple[str, str], frozenset[str]]:
+    """License paths CMake installs into .dist-info/licenses/, keyed by
+    ("module", name) for a module that exists iff that feature was built, or
+    ("check", name) for a function that returns True iff it was built."""
     return _load_license_audit_tables()[1]
 
 
