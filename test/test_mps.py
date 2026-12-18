@@ -11615,7 +11615,7 @@ class TestLinalgMPS(TestCaseMPS):
         # The 17xN and Mx17 cases target 16x32 and 32x16 tiles across GPU core counts.
         # K >= 2*N keeps addbmm on the partial reduction path.
         @dtypes(torch.float32, torch.float16, torch.bfloat16)
-        @parametrize("k", [32, 65])
+        @parametrize("k", [1, 32, 65])
         @parametrize("layout", ["nn", "nt", "tn", "tt"])
         @parametrize("op,m,n", [
             (torch.addbmm, 8, 15), (torch.mm, 15, 8), (torch.bmm, 17, 19), (torch.baddbmm, 17, 256),
