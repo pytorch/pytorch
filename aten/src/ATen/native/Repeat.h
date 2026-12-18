@@ -3,6 +3,8 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/TensorOperators.h>
 
+#include <type_traits>
+
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #else
@@ -32,9 +34,19 @@ static inline Tensor repeat_interleave_common(
   }
   Tensor repeats_ = repeats.contiguous();
   Tensor cumsum = repeats.cumsum(0);
+  const int64_t size = repeats.size(0);
+  const index_t* repeat_ptr = repeats_.const_data_ptr<index_t>();
+  const int64_t* cumsum_ptr = cumsum.const_data_ptr<int64_t>();
   int64_t total = 0;
   if (output_size.has_value()) {
     total = output_size.value();
+  } else if (repeats.is_cpu()) {
+    total = cumsum_ptr[size - 1];
+    if constexpr (std::is_signed_v<index_t>) {
+      for (int64_t i = 0; i < size; ++i) {
+        TORCH_CHECK(repeat_ptr[i] >= 0, "repeats can not be negative");
+      }
+    }
   } else {
     total = cumsum[-1].item<int64_t>();
     TORCH_CHECK(
@@ -42,10 +54,8 @@ static inline Tensor repeat_interleave_common(
   }
 
   Tensor result = at::empty({total}, repeats.options());
-  const index_t* repeat_ptr = repeats_.const_data_ptr<index_t>();
-  const int64_t* cumsum_ptr = cumsum.const_data_ptr<int64_t>();
   index_t* result_ptr = result.data_ptr<index_t>();
-  compute(repeat_ptr, cumsum_ptr, result_ptr, repeats.size(0), total);
+  compute(repeat_ptr, cumsum_ptr, result_ptr, size, total);
   return result;
 }
 
