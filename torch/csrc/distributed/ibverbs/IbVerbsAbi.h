@@ -373,4 +373,20 @@ enum ibv_wc_opcode : int {
   IBV_WC_RECV_RDMA_WITH_IMM = (1 << 7) + 1,
 };
 
+#if defined(__LP64__)
+static_assert(sizeof(ibv_device_attr) == 232);
+static_assert(sizeof(ibv_port_attr) == 56);
+static_assert(sizeof(ibv_wc) == 48);
+static_assert(sizeof(ibv_mr) == 48);
+static_assert(sizeof(ibv_qp_init_attr) == 64);
+static_assert(sizeof(ibv_qp_attr) == 144);
+static_assert(sizeof(ibv_send_wr) == 128);
+static_assert(sizeof(ibv_recv_wr) == 32);
+static_assert(sizeof(ibv_context_ops) == 256);
+static_assert(offsetof(ibv_context, ops) == 8);
+static_assert(offsetof(ibv_context_ops, poll_cq) == 88);
+static_assert(offsetof(ibv_context_ops, post_send) == 200);
+static_assert(offsetof(ibv_context_ops, post_recv) == 208);
+#endif
+
 } // namespace torch::distributed::ibverbs::abi
