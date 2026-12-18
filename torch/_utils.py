@@ -1073,27 +1073,64 @@ def _dummy_type(name: str) -> type:
     )
 
 
+_LazyCallStack = list[tuple[str, int, str]]
+_LazyCall = tuple[Callable[[], None], _LazyCallStack]
+
+
+def _get_lazy_call_stack() -> _LazyCallStack:
+    # Source lookup can call module loaders while an initialization lock is held.
+    limit = getattr(sys, "tracebacklimit", None)
+    if issubclass(type(limit), int):
+        limit = int.__int__(cast(int, limit))
+    stack: _LazyCallStack = []
+    frame = sys._getframe(1)
+    while frame is not None and (limit is None or len(stack) < limit):
+        code = frame.f_code
+        # Bypass user-defined string hooks on code object metadata.
+        filename = str.__str__(code.co_filename)
+        name = str.__str__(code.co_name)
+        stack.append((filename, frame.f_lineno, name))
+        frame = frame.f_back
+    stack.reverse()
+    return stack
+
+
+def _format_lazy_call_stack(stack: _LazyCallStack) -> str:
+    return "".join(
+        f'  File "{filename}", line {lineno}, in {name}\n'
+        for filename, lineno, name in stack
+    )
+
+
 class _LazySeedTracker:
     # Since seeding is memory-less, only track the latest seed.
     # Note: `manual_seed_all` followed by `manual_seed` overwrites
     # the seed on current device. We track the order of **latest**
     # calls between these two API.
     def __init__(self):
-        self.manual_seed_all_cb = None
-        self.manual_seed_cb = None
-        self.call_order = []
+        self.manual_seed_all_cb: _LazyCall | None = None
+        self.manual_seed_cb: _LazyCall | None = None
+        self.call_order: list[_LazyCall] = []
 
-    def queue_seed_all(self, cb, traceback):
-        self.manual_seed_all_cb = (cb, traceback)  # pyrefly: ignore [bad-assignment]
+    def queue_seed_all(self, cb: Callable[[], None], stack: _LazyCallStack):
+        self.manual_seed_all_cb = (cb, stack)
         # update seed_all to be latest
-        self.call_order = [self.manual_seed_cb, self.manual_seed_all_cb]
+        self.call_order = [
+            call
+            for call in (self.manual_seed_cb, self.manual_seed_all_cb)
+            if call is not None
+        ]
 
-    def queue_seed(self, cb, traceback):
-        self.manual_seed_cb = (cb, traceback)  # pyrefly: ignore [bad-assignment]
+    def queue_seed(self, cb: Callable[[], None], stack: _LazyCallStack):
+        self.manual_seed_cb = (cb, stack)
         # update seed to be latest
-        self.call_order = [self.manual_seed_all_cb, self.manual_seed_cb]
+        self.call_order = [
+            call
+            for call in (self.manual_seed_all_cb, self.manual_seed_cb)
+            if call is not None
+        ]
 
-    def get_calls(self) -> list:
+    def get_calls(self) -> list[_LazyCall]:
         return self.call_order
 
 

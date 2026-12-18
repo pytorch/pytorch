@@ -4,14 +4,18 @@ This package enables an interface for accessing MTIA backend in python
 """
 
 import threading
-import traceback
 from collections.abc import Callable
 from typing import Any
 
 import torch
 from torch import Tensor
 from torch._environment import is_fbcode, is_prod
-from torch._utils import _LazySeedTracker
+from torch._utils import (
+    _format_lazy_call_stack,
+    _get_lazy_call_stack,
+    _LazyCall,
+    _LazySeedTracker,
+)
 from torch.types import Device
 
 from ._utils import _get_device_index
@@ -26,9 +30,7 @@ default_generators: tuple[torch._C.Generator, ...] = ()  # type: ignore[assignme
 
 
 _initialized = False
-_queued_calls: list[
-    tuple[Callable[[], None], list[str]]
-] = []  # don't invoke these until initialization occurs
+_queued_calls: list[_LazyCall] = []  # don't invoke these until initialization occurs
 _tls = threading.local()
 _initialization_lock = threading.Lock()
 _lazy_seed_tracker = _LazySeedTracker()
@@ -69,12 +71,13 @@ def _lazy_call(callable, **kwargs):
             return callable()
         else:
             global _lazy_seed_tracker
+            orig_traceback = _get_lazy_call_stack()
             if kwargs.get("seed_all", False):
-                _lazy_seed_tracker.queue_seed_all(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed_all(callable, orig_traceback)
             elif kwargs.get("seed", False):
-                _lazy_seed_tracker.queue_seed(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed(callable, orig_traceback)
             else:
-                _queued_calls.append((callable, traceback.format_stack()))
+                _queued_calls.append((callable, orig_traceback))
 
 
 def _is_in_bad_fork() -> bool:
@@ -126,7 +129,7 @@ def _lazy_init() -> None:
         # However, we must not let any *other* threads in!
         _tls.is_initializing = True
 
-        _queued_calls.extend(calls for calls in _lazy_seed_tracker.get_calls() if calls)
+        _queued_calls.extend(_lazy_seed_tracker.get_calls())
 
         try:
             for queued_call, orig_traceback in _queued_calls:
@@ -135,7 +138,7 @@ def _lazy_init() -> None:
                 except Exception as e:
                     msg = (
                         f"MTIA call failed lazily at initialization with error: {str(e)}\n\n"
-                        f"MTIA call was originally invoked at:\n\n{''.join(orig_traceback)}"
+                        f"MTIA call was originally invoked at:\n\n{_format_lazy_call_stack(orig_traceback)}"
                     )
                     raise DeferredMtiaCallError(msg) from e
         finally:
