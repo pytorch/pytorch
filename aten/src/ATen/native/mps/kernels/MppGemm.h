@@ -90,6 +90,9 @@ C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
 C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4; // steps between paces
 C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32; // shortest K step built
+C10_METAL_CONSTEXPR int32_t kMppGemmMinChunk = 4 * kMppGemmMinStep;
+// Share inputs across four blocks in a row or a 2x2 tile.
+C10_METAL_CONSTEXPR int32_t kMppGemmReuseGroups = 4;
 // Most units of K a K group of a thin product steps by.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinStepUnits = 4;
 // Simdgroups along the long side of a shorter thin product.
@@ -394,7 +397,9 @@ inline void reduce_groups(
       auto other = make_acc();
       other.load(partial(s));
       for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
+        // Skip masking if the block fills every lane exactly.
+        if (acc.get_capacity() * simdgroup_size == block_floats ||
+            acc.is_valid_element(i)) {
           acc[i] += other[i];
         }
       }
@@ -506,15 +511,16 @@ inline void store_block(
     return;
   }
   device T* plane = C + blk.batch * p.c_plane;
+  const bool full = res.get_capacity() * simdgroup_size == R * TN;
   if (p.beta != 0.0f) {
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (res.is_valid_element(i)) {
+      if (full || res.is_valid_element(i)) {
         res[i] = T(p.alpha * acc[i] + p.beta * float(res[i]));
       }
     }
   } else {
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (res.is_valid_element(i)) {
+      if (full || res.is_valid_element(i)) {
         res[i] = T(p.alpha * acc[i]);
       }
     }
@@ -700,7 +706,8 @@ kernel void mpp_gemm_stepped(
   };
   auto acc = make_acc();
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) {
+    if (acc.get_capacity() * simdgroup_size == TM * TN ||
+        acc.is_valid_element(i)) {
       acc[i] = 0.0f;
     }
   }
