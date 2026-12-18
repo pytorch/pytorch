@@ -1822,6 +1822,15 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
                     raise AssertionError("backward_state_indices must not be None")
                 if num_symints_saved_for_bw is None:
                     raise AssertionError("num_symints_saved_for_bw must not be None")
+                if fw_debug_lines is None or bw_debug_lines is None:
+                    raise AssertionError("debug lines must not be None")
+
+                # Nearly all backward lines repeat the forward's. Sharing the
+                # string objects lets pickle store each of them once, saving
+                # cache space on disk.
+                shared_lines = {line: line for line in fw_debug_lines}
+                bw_debug_lines[:] = [shared_lines.get(x, x) for x in bw_debug_lines]
+
                 compiled_backward = CompiledBackward(
                     fx_graph_cache_info=(bw_key, bw_debug_lines),
                     fx_graph_guard_expr=getattr(compiled_bw_func, "guards_expr", None),
