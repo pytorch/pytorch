@@ -29,6 +29,20 @@ __all__ = [
 ]
 
 
+class _ReferenceMinority(NamedTuple):
+    outliers: list[int]
+    majority: list[int]
+    error_kinds: dict[int, str]
+
+
+class _NoMajority(NamedTuple):
+    agreeing: list[int]
+    differing: list[int]
+
+
+_CulpritAttribution = _ReferenceMinority | _NoMajority
+
+
 logger: FlightRecorderLogger = FlightRecorderLogger()
 
 T = TypeVar("T", bound=NamedTuple)
@@ -95,6 +109,21 @@ class MatchInfo:
         return self._state
 
 
+def _partition_errors(
+    errors: set[tuple[int, MatchInfo]],
+) -> tuple[list[tuple[int, MatchInfo]], list[tuple[int, MatchInfo]]]:
+    """Partition a collective's errors into non-state mismatches and state-only
+    differences, each sorted by rank."""
+    ordered = sorted(errors, key=lambda e: (e[0], e[1].state.value))
+    non_state = [
+        e for e in ordered if e[1].state != MatchState.COLLECTIVE_STATE_MISMATCH
+    ]
+    state_only = [
+        e for e in ordered if e[1].state == MatchState.COLLECTIVE_STATE_MISMATCH
+    ]
+    return non_state, state_only
+
+
 """
 Schema for flat DB
 
@@ -151,6 +180,7 @@ class Collective(NamedTuple):
     input_numel: int | None = None
     output_numel: int | None = None
     missing_ranks: set[int] | None = None
+    # Ranks differing from the reference rank (see _attribute_culprits).
     mismatch_collectives: dict[int, "Collective"] | None = None
     type_of_mismatch: MatchInfo | None = None
 
@@ -243,6 +273,28 @@ P2P = {
 }
 
 
+def _fmt_op_fields(
+    name: Any,
+    input_sizes: Any,
+    input_dtypes: Any,
+    output_sizes: Any,
+    output_dtypes: Any,
+) -> str:
+    return (
+        f"'{name}' in={input_sizes}({input_dtypes}) out={output_sizes}({output_dtypes})"
+    )
+
+
+def _fmt_op(entry: dict[str, Any]) -> str:
+    return _fmt_op_fields(
+        entry.get("profiling_name"),
+        entry.get("input_sizes"),
+        entry.get("input_dtypes"),
+        entry.get("output_sizes"),
+        entry.get("output_dtypes"),
+    )
+
+
 class EntryState:
     """
     Util class to keep track of the state of an entry and standardize the way we
@@ -261,6 +313,8 @@ class EntryState:
         self.record_id = entry["record_id"]
         self.input_sizes = entry["input_sizes"]
         self.output_sizes = entry["output_sizes"]
+        self.input_dtypes = entry.get("input_dtypes")
+        self.output_dtypes = entry.get("output_dtypes")
         self.collective_state = entry["state"]
         self.collective_frames = entry.get("frames", [])
         self.expected_ranks = expected_ranks
@@ -277,11 +331,16 @@ class EntryState:
         total_numel: tuple[int, int] | None = None,
         errors: set[tuple[int, MatchInfo]] | None = None,
         missing_ranks: set[int] | None = None,
+        reference_rank: int | None = None,
+        culprit_entries: dict[int, dict[str, Any]] | None = None,
+        attribution: _CulpritAttribution | None = None,
     ) -> None:
         logger.info(
             logger_msg,
             self.collective_seq_id,
         )
+        if reference_rank is not None:
+            logger.info("reference rank: %s", reference_rank)
         logger.info("internal record id: %s", self.record_id)
         logger.info("group info: %s", self.pg_desc)
         logger.info("collective: %s", self.profiling_name)
@@ -298,15 +357,123 @@ class EntryState:
         logger.info("world size: %d", len(self.expected_ranks))
         logger.info("expected ranks: %s", self.expected_ranks)
         logger.info("collective state: %s", self.collective_state)
+        state_only: list[tuple[int, MatchInfo]] = []
+        is_ref_minority = isinstance(attribution, _ReferenceMinority)
+        is_no_majority = isinstance(attribution, _NoMajority)
         if errors:
             self.errors = errors
-            error_msg = ", ".join(
-                f"Culprit rank {error[0]}; {str(error[1])}" for error in errors
+            non_state, state_only = _partition_errors(errors)
+            culprits, state_only = (
+                (non_state, state_only) if non_state else (state_only, [])
             )
+            ref_op = _fmt_op_fields(
+                self.profiling_name,
+                self.input_sizes,
+                self.input_dtypes,
+                self.output_sizes,
+                self.output_dtypes,
+            )
+            if isinstance(attribution, _ReferenceMinority):
+                majority = attribution.majority
+                entries = culprit_entries or {}
+                major = entries.get(majority[0], {})
+                error_msg = ", ".join(
+                    f"Culprit rank {r}; Error type: {attribution.error_kinds[r]}, "
+                    f"the majority of readable dumps (ranks {majority}) recorded "
+                    f"{_fmt_op(major)}, this rank recorded "
+                    f"{_fmt_op(entries[r]) if r in entries else ref_op}"
+                    for r in attribution.outliers
+                )
+            elif isinstance(attribution, _NoMajority):
+                entries = culprit_entries or {}
+                differing_ranks = set(attribution.differing)
+                differing = "; ".join(
+                    f"rank {r} recorded {_fmt_op(entries.get(r, {}))} ({info})"
+                    for r, info in culprits
+                    if r in differing_ranks
+                )
+                more = (
+                    "; dumps from more ranks would decide it"
+                    if len(attribution.agreeing) + len(attribution.differing)
+                    < len(self.expected_ranks)
+                    else ""
+                )
+                error_msg = (
+                    "No culprit named: the readable dumps disagree without a majority. "
+                    f"Ranks {attribution.agreeing} recorded {ref_op}; {differing}. "
+                    f"Either side may have diverged{more}."
+                )
+            else:
+                error_msg = ", ".join(
+                    f"Culprit rank {error[0]}; {str(error[1])}" for error in culprits
+                )
             logger.info("error msg: %s", error_msg)
+            if state_only and not is_ref_minority:
+                logger.info(
+                    "state differs only (likely a consequence of the mismatch above): %s",
+                    ", ".join(f"rank {r}; {str(info)}" for r, info in state_only),
+                )
         logger.info(
-            "collective stack trace: \n %s", frame_formatter(self.collective_frames)
+            "collective stack trace%s: \n %s",
+            f" (reference rank {reference_rank})" if reference_rank is not None else "",
+            frame_formatter(self.collective_frames),
         )
+        if errors and culprit_entries:
+            majority_ranks = (
+                set(attribution.majority)
+                if isinstance(attribution, _ReferenceMinority)
+                else set()
+            )
+            state_only_ranks = set() if is_ref_minority else {r for r, _ in state_only}
+            groups: dict[tuple[Any, ...], tuple[dict[str, Any], list[int]]] = {}
+            for rank in sorted(culprit_entries):
+                if rank in state_only_ranks:
+                    continue
+                entry = culprit_entries[rank]
+                frames = entry.get("frames") or []
+                sig = (
+                    entry.get("profiling_name"),
+                    entry.get("state"),
+                    repr(entry.get("input_sizes")),
+                    repr(entry.get("output_sizes")),
+                    repr(entry.get("input_dtypes")),
+                    repr(entry.get("output_dtypes")),
+                    tuple(
+                        (f.get("name"), f.get("filename"), f.get("line"))
+                        for f in frames
+                    ),
+                )
+                groups.setdefault(sig, (entry, []))[1].append(rank)
+            for entry, group_ranks in groups.values():
+                rank, others = group_ranks[0], group_ranks[1:]
+                label = (
+                    "majority"
+                    if rank in majority_ranks
+                    else ("differing" if is_no_majority else "culprit")
+                )
+                also = (
+                    f" (same on {len(others)} other rank(s): "
+                    f"{others[:8]}{'...' if len(others) > 8 else ''})"
+                    if others
+                    else ""
+                )
+                logger.info(
+                    "%s rank %s entry: %s, state %s, input sizes %s, output sizes %s%s",
+                    label,
+                    rank,
+                    entry.get("profiling_name"),
+                    entry.get("state"),
+                    entry.get("input_sizes"),
+                    entry.get("output_sizes"),
+                    also,
+                )
+                logger.info(
+                    "%s rank %s stack trace: \n %s",
+                    label,
+                    rank,
+                    frame_formatter(entry.get("frames") or [])
+                    or "<no frames recorded>",
+                )
 
     def to_collective(
         self,

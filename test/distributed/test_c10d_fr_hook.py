@@ -10,11 +10,13 @@
 import json
 import os
 import pickle
+import stat
 import sys
 import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -1283,6 +1285,83 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
     globals()[f"{backend_name.capitalize()}FlightRecorderHookTest"] = (
         _make_fr_hook_test_class(backend_name, device_type)
     )
+
+
+class DebugInfoWriterFileTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 1
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TORCH_FR_BUFFER_SIZE": "2000",
+                "TORCH_FR_DUMP_TEMP_FILE": os.path.join(self.tempdir.name, "trace_"),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("TORCH_FR_DUMP_DYNAMIC_FILE_NAME", None)
+        self._spawn_processes()
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _init_fake_hook(self):
+        dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
+        hook = FlightRecorderHook.attach(dist.group.WORLD, [0])
+        self.addCleanup(hook.remove)
+        return hook
+
+    def test_atomic_replace(self):
+        self._init_fake_hook()
+        t = torch.ones(4)
+        dist.all_reduce(t)
+        dump = torch._C._distributed_c10d._dump_fr_trace_file
+        path = os.environ["TORCH_FR_DUMP_TEMP_FILE"] + "0"
+        dirname, basename = os.path.split(path)
+
+        dump(0, backend="fake")
+        ino_before = os.stat(path).st_ino
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+        dist.broadcast(t, src=0)
+        dump(0, backend="fake")
+        if os.name == "posix":
+            st = os.stat(path)
+            self.assertNotEqual(st.st_ino, ino_before)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        with open(path, "rb") as f:
+            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+        self.assertIn("fake:broadcast", names)
+        self.assertEqual(
+            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
+        )
+
+        # Non-regular targets (e.g. symlink) take the direct-write path and stay intact.
+        if os.name == "posix":
+            real_target = os.path.join(dirname, "real_trace_0")
+            os.remove(path)
+            open(real_target, "wb").close()
+            os.symlink(real_target, path)
+            dist.all_reduce(t)
+            dump(0, backend="fake")
+            self.assertTrue(os.path.islink(path))
+            with open(real_target, "rb") as f:
+                self.assertIn(
+                    "fake:all_reduce",
+                    [e["profiling_name"] for e in pickle.load(f)["entries"]],
+                )
 
 
 class _NoResultWork(dist.Work):

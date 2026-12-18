@@ -182,9 +182,11 @@ def build_collectives(
     # once we find one mismatch, we stop pairing up collectives since the pairing is possibly incorrect
     # instead, just record the remaining ops as NCCLCalls
     mismatch = {_groups[g].id: 0 for g in _groups}
+    missing_dump_counts = dict.fromkeys(_groups, 0)
 
     # For best effort partial analysis.
     dumps_ranks = {int(key) for key in all_entries}
+    missing_by_pg = {pg: ranks - dumps_ranks for pg, ranks in _memberships.items()}
     """
     - it doesn't matter what order I put collectives/ncclops into their table. we can later on re-sort it by start time
     - there could be multiple options for the "first" collective to pair up (rank 0,1 might do a bcast while rank 2,3 do a bcast)
@@ -211,6 +213,7 @@ def build_collectives(
         original_pg_name = current_entry["process_group"][0]
         pg_name = _pg_guids[(original_pg_name, first_rank)]
         expected_ranks = set(_memberships[pg_name])
+        missing_ranks = missing_by_pg[pg_name]
         entry_state = EntryState(current_entry, expected_ranks)
         match_record = MatchStateRecord(
             expected_ranks=expected_ranks,
@@ -233,7 +236,8 @@ def build_collectives(
             pg_name, entries, _pg_guids, first_rank
         )
         if len(maybe_coalesced_group) > 1:
-            num_coalesced_entries = len(maybe_coalesced_group)
+            missing_count_before = missing_dump_counts[pg_name]
+            mismatch_count_before = mismatch[pg_name]
             # We need a copy of the original expected ranks to avoid modifying it.
             candidate_ranks = copy.deepcopy(expected_ranks)
             done_ranks = set()
@@ -272,6 +276,8 @@ def build_collectives(
                     groups=_groups,
                     memberships=_memberships,
                     _pg_guids=_pg_guids,
+                    dumps_ranks=dumps_ranks,
+                    missing_dump_counts=missing_dump_counts,
                 )
             else:
                 match = match_coalesced_groups_with_non_p2p(
@@ -286,15 +292,21 @@ def build_collectives(
                     version=version,
                     collectives=collectives,
                     match_record=match_record,
+                    missing_dump_counts=missing_dump_counts,
                 )
 
+            # Skip collective_id after an earlier PG mismatch.
+            collective_id = None
             if match and mismatch[pg_name] == 0:
                 # We treat coalesced collectives as a single collective.
                 # TODO: we need to surface a merged collective info like input/output sizes to users.
                 collectives.append(
                     match_record.entry_state.to_collective(len(collectives))
                 )
-            else:
+                collective_id = collectives[-1].id
+            elif missing_dump_counts[pg_name] == missing_count_before and (
+                not missing_ranks or mismatch[pg_name] == mismatch_count_before
+            ):
                 mismatch[pg_name] += 1
             for r in all_coalesced_entries:
                 idx_map = {r: i for i, _ in reversed(all_coalesced_entries[r])}  # noqa: B035
@@ -304,19 +316,14 @@ def build_collectives(
                             all_entries,
                             idx_map,
                             len(nccl_calls),
-                            collectives[-1].id if match else None,
+                            collective_id,
                         )
                     )
                 )
                 # This extra cleanup is needed because we need to pop all collectives within a coalesced collective.
-                for i, k in idx_map.items():
-                    for _ in range(1, num_coalesced_entries):
-                        try:
-                            all_entries[i].pop(k)
-                        except IndexError:
-                            # In the case of a missing rank symptom that a rank didn't schedule the coalesced collective,
-                            # we should not fail the analysis script here.
-                            pass
+                for i in idx_map:
+                    for entry_idx, _ in reversed(all_coalesced_entries[i][1:]):
+                        all_entries[i].pop(entry_idx - 1)
         else:
             # Iterate through all the ranks and check if there is a mismatch for the current entry.
             check_current_entry_match(
@@ -339,6 +346,7 @@ def build_collectives(
                 mismatch,
                 get_version_detail(version),
                 pg_name,
+                missing_dump_counts,
             )
 
             # at this point there are 3 possibilities
@@ -368,14 +376,18 @@ def build_collectives(
                     r: match_record.candidate_idx[r] if r != first_rank else 0
                     for r in match_record.candidate_ranks
                 }
-                collectives.append(
-                    match_record.entry_state.to_collective(
-                        len(collectives),
-                        errors=match_record.errors,
-                        idx_map=idx_map,
-                        all_entries=all_entries,
-                    )
+                collective = match_record.entry_state.to_collective(
+                    len(collectives),
+                    errors=match_record.errors,
+                    idx_map=idx_map,
+                    all_entries=all_entries,
                 )
+                if missing_ranks:
+                    collective = collective._replace(
+                        pass_check=False,
+                        missing_ranks=expected_ranks - match_record.candidate_ranks,
+                    )
+                collectives.append(collective)
                 nccl_calls.extend(
                     match_record.entry_state.to_nccl_call(
                         all_entries, idx_map, len(nccl_calls), None
@@ -388,6 +400,15 @@ def build_collectives(
             )
             break
 
+    for pg_name, count in missing_dump_counts.items():
+        if count:
+            logger.info(
+                "Incomplete dump matching: %s entries or batches in process group %s "
+                "could not be decided because ranks %s have no readable dump.",
+                count,
+                _groups[pg_name].desc,
+                sorted(missing_by_pg[pg_name]),
+            )
     return tracebacks, collectives, nccl_calls
 
 
@@ -408,7 +429,10 @@ def transform_ft(
 
 
 def build_db(
-    details: dict[str, dict[str, Any]], args: argparse.Namespace, version: str
+    details: dict[str, dict[str, Any]],
+    args: argparse.Namespace,
+    version: str,
+    skipped_dump_files: list[str] | None = None,
 ) -> Database:
     if args.verbose:
         os.environ["FR_TRACE_VERBOSE_OUTPUT"] = "1"
@@ -442,7 +466,7 @@ def build_db(
         sys.exit(0)
 
     if not args.allow_incomplete_ranks:
-        check_no_missing_dump_files(entries, memberships)
+        check_no_missing_dump_files(entries, memberships, skipped_dump_files)
 
     tracebacks, collectives, nccl_calls = build_collectives(
         entries, _groups, _memberships, _pg_guids, version, args.mismatch_cap

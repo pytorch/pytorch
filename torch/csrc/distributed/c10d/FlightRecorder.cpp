@@ -1,8 +1,157 @@
 #include <c10/util/FileSystem.h>
+#include <c10/util/error.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <fstream>
+#include <vector>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace c10d {
+
+namespace {
+namespace fs = c10::filesystem;
+
+// Intentionally leaked: background dumps may hold a reference across teardown
+// or writer rotation.
+struct DefaultWriterState {
+  std::mutex mutex;
+  DebugInfoWriter* active = nullptr;
+  std::vector<DebugInfoWriter*> retired;
+};
+
+DefaultWriterState& defaultWriterState() {
+  static auto& state = *new DefaultWriterState();
+  return state;
+}
+
+bool writeTraceFile(const std::string& path, const std::string& trace) {
+  std::ofstream file(path, std::ios::binary);
+  if (!file.is_open()) {
+    LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
+               << path;
+    return false;
+  }
+  file.write(trace.data(), static_cast<std::streamsize>(trace.size()));
+  file.close();
+  if (file.fail()) {
+    LOG(ERROR) << "Error writing Flight Recorder debug info to file: " << path;
+    return false;
+  }
+  return true;
+}
+
+bool writeAllFd(int fd, const std::string& data) {
+  for (size_t off = 0; off < data.size();) {
+#ifdef _WIN32
+    const auto n = _write(
+        fd,
+        data.data() + off,
+        static_cast<unsigned int>(
+            std::min<size_t>(data.size() - off, 1u << 30)));
+#else
+    const auto n = ::write(fd, data.data() + off, data.size() - off);
+#endif
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n == 0) {
+        errno = EIO;
+      }
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool writeUniqueTempFile(
+    const fs::path& target,
+    const std::string& trace,
+    std::string& out_tmp,
+    bool& created,
+    int existing_mode = -1) {
+  static std::atomic<uint64_t> tmp_count{0};
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = ::getpid();
+#endif
+  const uint64_t nonce =
+      static_cast<uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count()) ^
+      (static_cast<uint64_t>(pid) << 32);
+  const auto dir = target.parent_path();
+  const auto base = target.filename().string();
+  int fd = -1;
+  for (int i = 0; i < 8; ++i) {
+    out_tmp =
+        (dir /
+         c10::str(".", base, ".", pid, ".", nonce ^ (tmp_count++ + i), ".tmp"))
+            .string();
+#ifdef _WIN32
+    (void)existing_mode;
+    fd = _open(
+        out_tmp.c_str(),
+        _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+        _S_IREAD | _S_IWRITE);
+#else
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const mode_t create_mode =
+        existing_mode >= 0 ? static_cast<mode_t>(existing_mode & 0777) : 0666;
+    fd = ::open(out_tmp.c_str(), flags, create_mode);
+#endif
+    if (fd >= 0) {
+      created = true;
+#ifndef _WIN32
+      if (existing_mode >= 0) {
+        // Restore exact permission bits of an existing target despite umask.
+        (void)::fchmod(fd, create_mode);
+      }
+#endif
+      break;
+    }
+    if (errno != EEXIST) {
+      break;
+    }
+  }
+  if (fd < 0) {
+    LOG(WARNING) << "Error creating temp file for Flight Recorder debug info "
+                 << target.string() << ": " << c10::utils::str_error(errno);
+    return false;
+  }
+  const bool wrote = writeAllFd(fd, trace);
+  const int write_err = wrote ? 0 : errno;
+#ifdef _WIN32
+  const int close_rc = _close(fd);
+#else
+  const int close_rc = ::close(fd);
+#endif
+  if (!wrote || close_rc != 0) {
+    LOG(WARNING) << "Error writing temp Flight Recorder debug info for "
+                 << target.string() << ": "
+                 << c10::utils::str_error(wrote ? errno : write_err);
+    return false;
+  }
+  return true;
+}
+} // namespace
 
 void DebugInfoWriter::write(const std::string& trace) {
   std::string filename = filename_;
@@ -12,36 +161,57 @@ void DebugInfoWriter::write(const std::string& trace) {
   } else {
     LOG(INFO) << "Writing Flight Recorder debug info to a static file name";
   }
-  // Open a file for writing. The ios::binary flag is used to write data as
-  // binary.
-  std::ofstream file(filename, std::ios::binary);
-
-  // Check if the file was opened successfully.
-  if (!file.is_open()) {
-    LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
-               << filename;
+  if (filename.empty()) {
+    LOG(ERROR)
+        << "Error opening file for writing Flight Recorder debug info: empty filename";
     return;
   }
-
-  if (!file.write(trace.data(), static_cast<std::streamsize>(trace.size()))) {
-    const auto bad = file.bad();
-    LOG(ERROR) << "Error writing Flight Recorder debug info to file: "
-               << filename << " bad bit: " << bad;
+  // Atomic replace for regular files; write non-regular paths directly.
+  const fs::path target(filename);
+  std::error_code ec;
+  const auto status = fs::symlink_status(target, ec);
+  if (fs::exists(status) && !fs::is_regular_file(status)) {
+    if (writeTraceFile(filename, trace)) {
+      LOG(INFO) << "Finished writing Flight Recorder debug info to "
+                << filename;
+    }
     return;
   }
-
-  // Flush the buffer to ensure data is written to the file
-  file.flush();
-  if (file.bad()) {
-    LOG(ERROR) << "Error flushing Flight Recorder debug info: " << filename;
-    return;
+  int existing_mode = -1;
+#ifndef _WIN32
+  if (fs::is_regular_file(status) &&
+      status.permissions() != fs::perms::unknown) {
+    existing_mode = static_cast<int>(status.permissions() & fs::perms::all);
   }
-
-  LOG(INFO) << "Finished writing Flight Recorder debug info to " << filename;
+#endif
+  std::string tmp;
+  bool created = false;
+  bool ok = writeUniqueTempFile(target, trace, tmp, created, existing_mode);
+  if (ok) {
+    fs::rename(tmp, target, ec);
+    if (ec) {
+      LOG(WARNING) << "Error renaming Flight Recorder debug info " << tmp
+                   << " to " << filename << ": " << ec.message();
+      ok = false;
+    }
+  }
+  if (!ok) {
+    if (created) {
+      fs::remove(tmp, ec);
+    }
+    LOG(WARNING) << "Atomic write of Flight Recorder debug info to " << filename
+                 << " failed; falling back to direct write";
+    ok = writeTraceFile(filename, trace);
+  }
+  if (ok) {
+    LOG(INFO) << "Finished writing Flight Recorder debug info to " << filename;
+  }
 }
 
 DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
-  if (writer_ == nullptr) {
+  auto& state = defaultWriterState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.active == nullptr) {
 // Attempt to write to running user's HOME directory cache folder - if it
 // exists.
 #ifdef _WIN32
@@ -56,7 +226,7 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
     } else {
       cacheRoot = getCvarString({"HOME"}, "/tmp") + "/.cache";
     }
-    auto cacheDirPath = std::filesystem::path(cacheRoot + "/torch");
+    auto cacheDirPath = c10::filesystem::path(cacheRoot + "/torch");
     // Create the .cache directory if it doesn't exist
     c10::filesystem::create_directories(cacheDirPath);
     auto defaultLocation = cacheDirPath / "comm_lib_trace_rank_";
@@ -67,16 +237,16 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
         defaultLocation.string().c_str());
     bool useDynamicFileName =
         getCvarBool({"TORCH_FR_DUMP_DYNAMIC_FILE_NAME"}, false);
-    // Using std::unique_ptr here to auto-delete the writer object
-    // when the pointer itself is destroyed.
-    std::unique_ptr<DebugInfoWriter> writerPtr(
-        new DebugInfoWriter(fileNamePrefix, rank, useDynamicFileName));
-    DebugInfoWriter::registerWriter(std::move(writerPtr));
+    state.active =
+        new DebugInfoWriter(fileNamePrefix, rank, useDynamicFileName);
+    hasWriterRegistered_.store(true);
   }
-  return *writer_;
+  return *state.active;
 }
 
 void DebugInfoWriter::registerWriter(std::unique_ptr<DebugInfoWriter> writer) {
+  auto& state = defaultWriterState();
+  std::lock_guard<std::mutex> lock(state.mutex);
   if (hasWriterRegistered_.load()) {
     TORCH_WARN_ONCE(
         "DebugInfoWriter has already been registered, and since we need the writer to stay "
@@ -84,10 +254,12 @@ void DebugInfoWriter::registerWriter(std::unique_ptr<DebugInfoWriter> writer) {
         "And we will only use the last registered writer.");
   }
   hasWriterRegistered_.store(true);
-  writer_ = std::move(writer);
+  if (state.active != nullptr) {
+    state.retired.push_back(state.active);
+  }
+  state.active = writer.release();
 }
 
-std::unique_ptr<DebugInfoWriter> DebugInfoWriter::writer_ = nullptr;
 std::atomic<bool> DebugInfoWriter::hasWriterRegistered_(false);
 
 template <>
@@ -109,8 +281,10 @@ FlightRecorder<c10::Event>* getFlightRecorder(const std::string& backend) {
   if (backend.empty() || backend == kDefaultFRBackend) {
     return FlightRecorder<c10::Event>::get();
   }
-  static std::mutex mutex;
-  static std::unordered_map<std::string, FlightRecorder<c10::Event>*> registry;
+  // Intentionally leaked: background dumps may run during static teardown.
+  static auto& mutex = *new std::mutex();
+  static auto& registry =
+      *new std::unordered_map<std::string, FlightRecorder<c10::Event>*>();
   std::lock_guard<std::mutex> lock(mutex);
   auto& instance = registry[backend];
   if (instance == nullptr) {
@@ -160,7 +334,8 @@ void dump_fr_trace_file(
   // Serialize writes so concurrent dumps cannot interleave into the same
   // file, but take the trace before locking: dump() can block on device APIs
   // and must not hold up an unrelated caller.
-  static std::mutex writeDebugInfoMutex;
+  // Intentionally leaked: background dumps may run during static teardown.
+  static auto& writeDebugInfoMutex = *new std::mutex();
   auto trace = dump_fr_trace(
       includeCollectives, includeStackTraces, onlyActive, backend);
   std::lock_guard<std::mutex> lock(writeDebugInfoMutex);

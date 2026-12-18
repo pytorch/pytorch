@@ -70,6 +70,8 @@ class TORCH_API DebugInfoWriter {
   virtual ~DebugInfoWriter() = default;
   virtual void write(const std::string& trace);
   static DebugInfoWriter& getWriter(int rank);
+  // Registered writers are retained for process lifetime (background dumps may
+  // run during static teardown) and must not rely on destructors for flushing.
   static void registerWriter(std::unique_ptr<DebugInfoWriter> writer);
   virtual std::string getWriterTarget() {
     return filename_;
@@ -89,7 +91,6 @@ class TORCH_API DebugInfoWriter {
   bool enable_dynamic_filename_;
 
  private:
-  static std::unique_ptr<DebugInfoWriter> writer_;
   static std::atomic<bool> hasWriterRegistered_;
 };
 
