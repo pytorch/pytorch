@@ -62,7 +62,39 @@ permissions:
   contents: read
 
 jobs:
+  wait-for-ghcr:
+    # The image build pushes the private tag first and the public copy after.
+    # The test image is pulled before any step, so wait here, in a separate job.
+    if: ${{ inputs.DOCKER_IMAGE_REGISTRY_HOST != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - name: Wait for the public GHCR builder tag
+        env:
+          IMAGE: ${{ inputs.DOCKER_IMAGE }}
+          TAG: ${{ inputs.DOCKER_IMAGE_TAG_PREFIX }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="${IMAGE}-${TAG}"
+          echo "Waiting for ghcr.io/pytorch/ci-image:${name}"
+          deadline=$((SECONDS + 60 * 60))
+          until token="$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:pytorch/ci-image:pull" | jq -r .token)" \
+              && curl -fsS -o /dev/null \
+                -H "Authorization: Bearer ${token}" \
+                -H "Accept: application/vnd.oci.image.index.v1+json" \
+                "https://ghcr.io/v2/pytorch/ci-image/manifests/${name}"; do
+            if (( SECONDS > deadline )); then
+              echo "ERROR: timed out waiting for ghcr.io/pytorch/ci-image:${name}" >&2
+              exit 1
+            fi
+            echo "  not on GHCR yet; retrying in 5 min..."
+            sleep 300
+          done
+
   test:
+    needs: wait-for-ghcr
+    if: ${{ always() && (needs.wait-for-ghcr.result == 'success' || needs.wait-for-ghcr.result == 'skipped') }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     container:
