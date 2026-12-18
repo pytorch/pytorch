@@ -25,15 +25,17 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/disable_torch_function.h>
+#include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/tensor_new.h>
 
 #include <c10/util/Synchronized.h>
 #include <c10/util/flat_hash_map.h>
+#include <c10/util/irange.h>
 #include <torch/csrc/inductor/aoti_eager/kernel_holder.h>
 #include <torch/csrc/utils/python_raii.h>
 
-#include <c10/util/irange.h>
+#include <array>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -303,6 +305,9 @@ struct PyObjectRedispatchFunc {
   PyObjectDispatchSchema* schema_info;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
+  // Redispatch below Autograd: mask the key set with after_autograd_keyset
+  // and exclude the Autograd keys for the call.
+  bool below_autograd;
 };
 
 // ORs the dispatch keys from `obj` into key_set
@@ -1285,30 +1290,36 @@ static PyObject* pyobject_redispatch_vectorcall(
   auto* self = reinterpret_cast<PyObjectRedispatchFunc*>(callable);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
+  const char* name =
+      self->below_autograd ? "redispatch_below_autograd" : "redispatch";
+  if (nargs == 0) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "%s() expected %s(keyset, *args, **kwargs)",
+        name,
+        name);
+    return nullptr;
+  }
+  if (!py::isinstance<c10::DispatchKeySet>(args[0])) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "%s() expected a DispatchKeySet as its first argument",
+        name);
+    return nullptr;
+  }
+  auto key_set = py::handle(args[0]).cast<c10::DispatchKeySet>();
+  std::optional<at::AutoDispatchBelowAutograd> below_autograd_guard;
+  if (self->below_autograd) {
+    below_autograd_guard.emplace();
+    key_set = key_set & c10::after_autograd_keyset;
+  }
   bool skip_torch_function = torch::peek_should_skip_torch_function();
   if (!skip_torch_function &&
       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1))
       [[unlikely]] {
-    return PyObject_Vectorcall(
-        self->cpp_redispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+    return pyobject_dispatch_call_redispatch_cpp(
+        self->cpp_redispatch_fn, key_set, args, nargs, nkwargs, kwnames, 1);
   }
-  if (nargs == 0) {
-    PyErr_SetString(
-        PyExc_TypeError,
-        "redispatch() expected redispatch(keyset, *args, **kwargs)");
-    return nullptr;
-  }
-
-  PyObject* raw_key_set = PyObject_CallMethod(args[0], "raw_repr", nullptr);
-  if (raw_key_set == nullptr) {
-    return nullptr;
-  }
-  auto raw_repr = PyLong_AsUnsignedLongLong(raw_key_set);
-  Py_DECREF(raw_key_set);
-  if (PyErr_Occurred()) {
-    return nullptr;
-  }
-  auto key_set = c10::DispatchKeySet::from_raw_repr(raw_repr);
   if (skip_torch_function) [[unlikely]] {
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
@@ -1370,7 +1381,8 @@ static PyObject* make_pyobject_dispatch_func(
 static PyObject* make_pyobject_redispatch_func(
     const c10::OperatorHandle& handle,
     PyObject* cpp_redispatch_fn,
-    vectorcallfunc vectorcall) {
+    vectorcallfunc vectorcall,
+    bool below_autograd) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
   auto schema_info =
       make_pyobject_dispatch_schema(handle.schema(), /*include_args=*/false);
@@ -1383,6 +1395,7 @@ static PyObject* make_pyobject_redispatch_func(
   result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
+  result->below_autograd = below_autograd;
   return reinterpret_cast<PyObject*>(result);
 }
 
@@ -1402,11 +1415,82 @@ static py::tuple make_pyobj_dispatch_fns(
       cpp_dispatch_fn.ptr(),
       cpp_redispatch_fn.ptr(),
       pyobject_dispatch_vectorcall));
-  auto redispatch =
-      py::reinterpret_steal<py::object>(make_pyobject_redispatch_func(
-          handle, cpp_redispatch_fn.ptr(), pyobject_redispatch_vectorcall));
-  return py::make_tuple(std::move(dispatch), std::move(redispatch));
+  auto make_redispatch = [&](bool below_autograd) {
+    return py::reinterpret_steal<py::object>(make_pyobject_redispatch_func(
+        handle,
+        cpp_redispatch_fn.ptr(),
+        pyobject_redispatch_vectorcall,
+        below_autograd));
+  };
+  return py::make_tuple(
+      std::move(dispatch), make_redispatch(false), make_redispatch(true));
 }
+
+// _AutoDispatchBelowAutograd, as a plain extension type: it's entered on hot
+// paths (custom op and higher-order op autograd), and a pybind11 class costs
+// several times as much to create, enter and exit. Like the
+// py_context_manager_DEPRECATED binding it replaces, it takes the guard when
+// created and releases it on __exit__ or when destroyed.
+using AutoDispatchBelowAutogradGuard =
+    std::optional<at::AutoDispatchBelowAutograd>;
+
+struct PyAutoDispatchBelowAutograd {
+  PyObject_HEAD
+  // Constructed in auto_dispatch_below_autograd_new; tp_alloc doesn't run C++
+  // constructors.
+  AutoDispatchBelowAutogradGuard guard;
+};
+
+static PyObject* auto_dispatch_below_autograd_new(
+    PyTypeObject* type,
+    PyObject* args,
+    PyObject* kwargs) {
+  if (PyTuple_GET_SIZE(args) != 0 ||
+      (kwargs != nullptr && PyDict_GET_SIZE(kwargs) != 0)) {
+    PyErr_SetString(
+        PyExc_TypeError, "_AutoDispatchBelowAutograd() takes no arguments");
+    return nullptr;
+  }
+  PyObject* self = type->tp_alloc(type, 0);
+  if (self != nullptr) {
+    new (&reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)->guard)
+        AutoDispatchBelowAutogradGuard(std::in_place);
+  }
+  return self;
+}
+
+static void auto_dispatch_below_autograd_dealloc(PyObject* self) {
+  reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)
+      ->guard.~AutoDispatchBelowAutogradGuard();
+  Py_TYPE(self)->tp_free(self);
+}
+
+static PyObject* auto_dispatch_below_autograd_enter(
+    PyObject* /*self*/,
+    PyObject* /*unused*/) {
+  Py_RETURN_NONE;
+}
+
+static PyObject* auto_dispatch_below_autograd_exit(
+    PyObject* self,
+    PyObject* const* /*args*/,
+    Py_ssize_t /*nargs*/) {
+  reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)->guard.reset();
+  Py_RETURN_NONE;
+}
+
+static std::array<PyMethodDef, 3> auto_dispatch_below_autograd_methods = {{
+    {"__enter__", auto_dispatch_below_autograd_enter, METH_NOARGS, nullptr},
+    {"__exit__",
+     castPyCFunctionFast(auto_dispatch_below_autograd_exit),
+     METH_FASTCALL,
+     nullptr},
+    {nullptr, nullptr, 0, nullptr},
+}};
+
+static PyTypeObject PyAutoDispatchBelowAutogradType = {
+    PyVarObject_HEAD_INIT(nullptr, 0)
+};
 
 // A small RAII guard that lets you explicitly *remove* a key from the TLS
 // exclude set.
@@ -1492,6 +1576,19 @@ void initDispatchBindings(PyObject* module) {
   PyObjectRedispatchFuncType.tp_vectorcall_offset =
       offsetof(PyObjectRedispatchFunc, vectorcall);
   TORCH_CHECK_PYTHON(PyType_Ready(&PyObjectRedispatchFuncType) >= 0);
+
+  PyAutoDispatchBelowAutogradType.tp_name =
+      "torch._C._AutoDispatchBelowAutograd";
+  PyAutoDispatchBelowAutogradType.tp_basicsize =
+      sizeof(PyAutoDispatchBelowAutograd);
+  PyAutoDispatchBelowAutogradType.tp_flags = Py_TPFLAGS_DEFAULT;
+  PyAutoDispatchBelowAutogradType.tp_new = auto_dispatch_below_autograd_new;
+  PyAutoDispatchBelowAutogradType.tp_dealloc =
+      auto_dispatch_below_autograd_dealloc;
+  PyAutoDispatchBelowAutogradType.tp_methods =
+      auto_dispatch_below_autograd_methods.data();
+  TORCH_CHECK_PYTHON(
+      PyModule_AddType(module, &PyAutoDispatchBelowAutogradType) >= 0);
 
   py::class_<c10::OperatorHandle>(m, "_DispatchOperatorHandle")
       .def("schema", &c10::OperatorHandle::schema)
@@ -2209,8 +2306,6 @@ void initDispatchBindings(PyObject* module) {
   py_context_manager<SetExcludeDispatchKeyGuard, c10::DispatchKey, bool>(
       m, "_SetExcludeDispatchKeyGuard");
 
-  py_context_manager_DEPRECATED<at::AutoDispatchBelowAutograd>(
-      m, "_AutoDispatchBelowAutograd");
   py_context_manager<at::AutoDispatchBelowADInplaceOrView>(
       m, "_AutoDispatchBelowADInplaceOrView");
 
