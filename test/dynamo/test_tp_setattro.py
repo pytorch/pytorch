@@ -795,11 +795,41 @@ class TpSetattroTests(TestCase):
         self.assertEqual(opt(torch.ones(3), compiled_obj), fn(torch.ones(3), eager_obj))
         self.assertFalse(hasattr(compiled_obj, "a"))
 
-    @unittest.expectedFailure
+    def test_super_delattr_uses_generic_delete(self):
+        log = []
+
+        class D:
+            def __delattr__(self, name):
+                log.append(name)
+                super().__delattr__(name)
+
+            @property
+            def p(self):
+                return 1
+
+            @p.deleter
+            def p(self):
+                log.append("deleter")
+
+        def fn(x, obj):
+            out = []
+            for name in ("a", "a", "missing", "p"):
+                try:
+                    delattr(obj, name)
+                    out.append("deleted")
+                except AttributeError as e:
+                    out.append(repr(e))
+            return out
+
+        eager_obj, compiled_obj = D(), D()
+        eager_obj.a = compiled_obj.a = 1
+        expected = fn(torch.ones(3), eager_obj), list(log)
+        log.clear()
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual((opt(torch.ones(3), compiled_obj), log), expected)
+        self.assertFalse(hasattr(compiled_obj, "a"))
+
     def test_module_delete_missing_attribute(self):
-        # nn.Module.__delattr__ ends in super().__delattr__, which still takes
-        # the legacy object.__delattr__ branch in SuperVariable with no
-        # existence check.
         def fn(x, mod):
             try:
                 del mod.zzz
