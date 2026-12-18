@@ -886,6 +886,33 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
         self.assertEqual(opt_fn(x), ref)
 
+    def test_classmethod_of_nameless_callable(self):
+        # The bound method of classmethod(<callable without __name__>), e.g.
+        # a partial, raises AttributeError on .__name__.
+        class Callable:
+            def __call__(self, *args, **kwargs):
+                return args, kwargs
+
+        class A:
+            cmeth = classmethod(functools.partial(capture_args, 1))
+
+        def fn(x):
+            return x + 1, A.cmeth(2, b=3)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+        def fn_local_class(x):
+            class B:
+                cmeth = classmethod(Callable())
+
+            (cls, *args), kwargs = B.cmeth(2, b=3)
+            return x + 1, cls.__name__, args, kwargs
+
+        self.assertEqual(
+            torch.compile(fn_local_class, backend="eager")(x), fn_local_class(x)
+        )
+
     @make_test
     def test_itertools_product(a, b):
         v = a
