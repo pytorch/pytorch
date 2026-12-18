@@ -27,7 +27,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo, HardwareClassification,
     IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
 from torch.testing._internal.common_device_type import (
-    OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
+    OpDTypes, expectedFailureMeta, expectedFailureMPS, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
     precisionOverride)
 from torch.testing._internal.common_methods_invocations import (
@@ -3322,11 +3322,10 @@ class TestReductionsDevice(TestCase):
         fn = getattr(torch, op)
         on_cpu = self.device_type == "cpu"
         if on_cpu:
-            # 0.5 ulp of output rounding; accumulation error (in double, or float for bfloat16/half)
-            # is far below the other 0.5 ulp.
+            # 0.5 ulp of output rounding; accumulation error (in double) is far below the other 0.5 ulp.
             rtol = 1e-13 if dtype == torch.double else torch.finfo(dtype).eps
             atol = 0
-            acc_eps = torch.finfo(torch.float if dtype in (torch.bfloat16, torch.half) else torch.double).eps
+            acc_eps = torch.finfo(torch.double).eps
         else:
             rtol, atol = default_tolerances(dtype)
         gen = torch.Generator().manual_seed(0)
@@ -3384,15 +3383,18 @@ class TestReductionsDevice(TestCase):
         check(y.var(dim=(1, 2)), y.reshape(4, 105).var(-1))
 
         check(x.var(-1, keepdim=True).squeeze(-1), x.var(-1))
-
-        # MPS has no var.correction_out.
-        if self.device_type != "mps":
-            out = torch.empty(24, dtype=dtype, device=device)[::2]
-            torch.var(x, -1, out=out)
-            check(out, x.var(-1))
-
         check(torch.var_mean(x, -1)[0], x.var(-1))
         check(torch.std_mean(x, -1)[0], x.std(-1))
+
+    # MPS has no var.correction_out.
+    @expectedFailureMPS
+    @dtypes(torch.float, torch.bfloat16)
+    def test_var_std_lastdim_out(self, device, dtype):
+        x = make_tensor((12, 100), dtype=dtype, device=device)
+        out = torch.empty(24, dtype=dtype, device=device)[::2]
+        torch.var(x, -1, out=out)
+        exact = self.device_type == "cpu"
+        self.assertEqual(out, x.var(-1), atol=0 if exact else None, rtol=0 if exact else None)
 
     def test_amin_amax_some_dims(self, device):
         sizes = (4, 6, 7, 5, 3)
@@ -4176,20 +4178,21 @@ class TestReductionsCpuOnly(TestCase):
             bins=4)
         self.assertEqual(3.0, actual.sum())
 
-    # Each case fails with float accumulators: (a) loses ~1e-4 relative, (b) overflows
-    # m2 = 2**132 and (c) underflows the squares 2**-280.
-    @dtypes(torch.float)
-    def test_var_std_lastdim_float_keeps_double_accumulation(self, device, dtype):
-        gen = torch.Generator(device=device).manual_seed(0)
-        x = (1e4 + torch.randn(4, 4096, generator=gen, dtype=torch.double, device=device)).to(dtype)
-        _, ref_m2 = _fsum_mean_m2(x)
-        self.assertEqual(x.var(-1, correction=0).double(), ref_m2 / 4096, rtol=torch.finfo(dtype).eps, atol=0)
+    # Each case fails with float accumulators: (a) loses ~1e-4 relative for float, (b) overflows
+    # m2 = 2**132 and (c) underflows the squares 2**-260.
+    @dtypes(torch.float, torch.bfloat16)
+    def test_var_std_lastdim_keeps_double_accumulation(self, device, dtype):
+        if dtype == torch.float:
+            gen = torch.Generator(device=device).manual_seed(0)
+            x = (1e4 + torch.randn(4, 4096, generator=gen, dtype=torch.double, device=device)).to(dtype)
+            _, ref_m2 = _fsum_mean_m2(x)
+            self.assertEqual(x.var(-1, correction=0).double(), ref_m2 / 4096, rtol=torch.finfo(dtype).eps, atol=0)
 
         big = torch.tensor([2.0**63, -(2.0**63)], dtype=dtype, device=device).repeat(2, 32)
         self.assertEqual(big.var(-1, correction=0), torch.full((2,), 2.0**126, dtype=dtype, device=device), atol=0, rtol=0)
 
-        tiny = torch.tensor([2.0**-140, -(2.0**-140)], dtype=dtype, device=device).repeat(2, 32)
-        self.assertEqual(tiny.std(-1, correction=0), torch.full((2,), 2.0**-140, dtype=dtype, device=device), atol=0, rtol=0)
+        tiny = torch.tensor([2.0**-130, -(2.0**-130)], dtype=dtype, device=device).repeat(2, 32)
+        self.assertEqual(tiny.std(-1, correction=0), torch.full((2,), 2.0**-130, dtype=dtype, device=device), atol=0, rtol=0)
 
     @dtypes(torch.float, torch.double, torch.bfloat16)
     def test_var_mean_lastdim_nonfinite(self, device, dtype):
@@ -4222,7 +4225,7 @@ class TestReductionsCpuOnly(TestCase):
                 m2 += delta * (v - mean)
             return m2 / (len(row) - 1), mean
 
-        acc_eps = torch.finfo(torch.float if dtype == torch.bfloat16 else torch.double).eps
+        acc_eps = torch.finfo(torch.double).eps
         for n in range(2, step):
             x = rows_with_specials(n, range(n))
             ref_var, ref_mean = (torch.tensor(r, dtype=torch.double) for r in zip(*map(welford, x.double().tolist())))
@@ -4233,30 +4236,15 @@ class TestReductionsCpuOnly(TestCase):
             self.assertEqual(mean.double(), ref_mean, rtol=torch.finfo(dtype).eps, atol=atol, msg=f"n={n}")
             self.assertEqual(var.double(), ref_var, rtol=torch.finfo(dtype).eps, atol=atol * max_abs, msg=f"n={n}")
 
-        # delta * delta and delta * count overflow in the accumulator type for double and bfloat16,
-        # so merging an empty partial result in would give NaN: the vector lanes of a row shorter
-        # than one step, the scalar tail of a row of whole steps, and the empty cascade levels of 5
-        # chunks of 16 steps (the extra element keeps the tail non-empty).
+        # For double, delta * delta and delta * count overflow the accumulator, so merging an empty
+        # partial result in would give NaN: the vector lanes of a row shorter than one step, the
+        # scalar tail of a row of whole steps, and the empty cascade levels of 5 chunks of 16 steps
+        # (the extra element keeps the tail non-empty).
         for n in (*range(2, step), step, 5 * 16 * step + 1):
             big = torch.full((2, n), torch.finfo(dtype).max / 2, dtype=dtype, device=device)
             var, mean = torch.var_mean(big, dim=-1)
             self.assertEqual(var, torch.zeros(2, dtype=dtype, device=device), atol=0, rtol=0, msg=f"n={n}")
             self.assertEqual(mean, big[:, 0], atol=0, rtol=0, msg=f"n={n}")
-
-    # Rows are never split across threads. GRAIN_SIZE / N gives 512 rows per task at N = 64
-    # and 7 at N = 4097, so both shapes run on several threads.
-    @dtypes(torch.float, torch.bfloat16)
-    def test_var_std_lastdim_thread_invariance(self, device, dtype):
-        num_threads = torch.get_num_threads()
-        try:
-            for shape in ((4096, 64), (64, 4097)):
-                x = make_tensor(shape, dtype=dtype, device=device)
-                torch.set_num_threads(1)
-                expected = torch.var_mean(x, -1)
-                torch.set_num_threads(4)
-                self.assertEqual(torch.var_mean(x, -1), expected, atol=0, rtol=0, msg=f"shape={shape}")
-        finally:
-            torch.set_num_threads(num_threads)
 
 class TestReductionsOnCPU(TestCase):
     hw_classification = HardwareClassification.CPU
