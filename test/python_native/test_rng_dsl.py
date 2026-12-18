@@ -115,7 +115,16 @@ class TestCuTeDSLRng(TestCase):
                         generator=self.gen if case.explicit_generator else None,
                     )
                 kwargs = {"generator": self.gen} if case.explicit_generator else {}
-                result = getattr(out, case.kind + "_")(*case.bounds, **kwargs)
+                if case.entrypoint == "redispatch":
+                    op = getattr(torch.ops.aten, case.kind + "_").default
+                    result = op.redispatch(
+                        torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA),
+                        out,
+                        *case.bounds,
+                        **kwargs,
+                    )
+                else:
+                    result = getattr(out, case.kind + "_")(*case.bounds, **kwargs)
                 self.assertIs(result, out)
                 return result
 
@@ -139,7 +148,11 @@ class TestCuTeDSLRng(TestCase):
             draw = graph.replay if graph is not None else fill
             values = []
             for i in range(case.draws):
-                if i == 0 and not native and case.entrypoint == "registered":
+                if (
+                    i == 0
+                    and not native
+                    and case.entrypoint in ("registered", "redispatch")
+                ):
                     with profile(activities=[ProfilerActivity.CUDA]) as prof:
                         draw()
                         torch.cuda.synchronize()
