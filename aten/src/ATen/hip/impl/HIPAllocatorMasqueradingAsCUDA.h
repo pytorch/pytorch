@@ -171,8 +171,12 @@ public:
     return allocator_->checkPoolLiveAllocations(device, mempool_id, expected_live_allocations, include_in_flight);
   }
 
+  HIPCachingAllocator::ShareableHandle getShareIpcHandle(void* ptr) override {
+    return allocator_->getShareIpcHandle(ptr);
+  }
+
   HIPCachingAllocator::ShareableHandle shareIpcHandle(void* ptr) override {
-    return allocator_->shareIpcHandle(ptr);
+    return getShareIpcHandle(ptr);
   }
 
   std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
