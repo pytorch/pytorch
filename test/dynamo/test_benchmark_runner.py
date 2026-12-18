@@ -233,6 +233,24 @@ class BenchmarkRunnerTests(TestCase):
         with self.assertRaisesRegex(ValueError, "requires the huggingface suite"):
             common.BenchmarkRunner().validate_args(args)
 
+    @parametrize("stream", ("stdout", "stderr"))
+    def test_fatal_worker_exit_survives_flush_failure(self, stream):
+        args = types.SimpleNamespace(tp_size=1)
+        with (
+            mock.patch.object(common, "sys") as streams,
+            mock.patch.object(common, "log"),
+            mock.patch.object(os, "_exit", side_effect=SystemExit(1)) as exit_worker,
+        ):
+            output = getattr(streams, stream)
+            output.flush.side_effect = BrokenPipeError
+            common.exit_on_tensor_parallel_error(args)
+            exit_worker.assert_not_called()
+            args.tp_size = 2
+            with self.assertRaisesRegex(SystemExit, "1"):
+                common.exit_on_tensor_parallel_error(args)
+            output.flush.assert_called_once()
+            exit_worker.assert_called_once_with(1)
+
     @skipIfTorchDynamo("parse_args is slow to trace")
     @parametrize("rank, signposts", ((0, 1), (1, 0)))
     def test_tp_signposts_come_from_rank_zero(self, rank, signposts):
@@ -530,6 +548,23 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
 
 
 class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
+    def test_cli_modes_match_phases(self):
+        self.assertEqual(
+            set(common.HF_INFERENCE_MODES),
+            {"generate", *self.huggingface.INFERENCE_PHASES},
+        )
+
+    @parametrize(
+        "length, extra_requests", [(1, 4), (2, 2), (3, 1), (4, 1), (5, 0), (128, 0)]
+    )
+    def test_decode_warmup(self, length, extra_requests):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args(mode="decode")
+        inputs = {"decode_ids": torch.zeros(2, length, dtype=torch.long)}
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertEqual(workload.measure_iters, 1)
+        self.assertEqual(workload.stabilization_iters, extra_requests)
+
     @torch._dynamo.config.patch(repro_tolerance=1e-4)
     @parametrize("mode", ("generate", "prefill", "decode"))
     def test_timing_units_setup_and_csv_columns(self, mode):
@@ -890,6 +925,19 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             result = runner.check_accuracy("tiny", model, inputs, optimize, None, None)
         self.assertEqual(result, status)
 
+    def test_generate_workload_after_load(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = common.parse_args(["-dcpu", "--performance", "--inference"])
+        runner.model_iter_fn = runner.forward_pass
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, model, inputs, _ = runner.load_model("cpu", "Qwen/Qwen3-0.6B")
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertTrue(workload.compile_forward)
+        with mock.patch.object(model, "generate") as generate:
+            workload.iter_fn(model, inputs)
+        generate.assert_called_once_with(**inputs)
+        self.assertEqual(runner.get_workload(inputs).iter_fn, runner.forward_pass)
+
     def test_prompt_must_fit_generation_context(self):
         runner = self.huggingface.HuggingfaceRunner()
         name = "Qwen/Qwen3-0.6B"
@@ -1015,7 +1063,9 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             with open(os.path.join(tmp, f"speedup_eager_{mode}.json")) as f:
                 records = [json.loads(line) for line in f]
         # validate_model, eager and compiled warmup, timed runs, and profiled runs.
-        self.assertEqual(cache_lengths, [(0, 7) if mode == "prefill" else (7, 10)] * 15)
+        # Three decode steps per request need only one extra warmup request.
+        expected = [(0, 7)] * 15 if mode == "prefill" else [(7, 10)] * 12
+        self.assertEqual(cache_lengths, expected)
         self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
         self.assertEqual(int(row["batch_size"]), 2)
         for record in records:
@@ -1266,6 +1316,16 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         ):
             llm.load_tensor_parallel_model("Qwen/Qwen3.5-0.8B", torch.bfloat16, 4)
         load.assert_not_called()
+
+    @parametrize("mode", ("prefill", "decode"))
+    def test_driver_uses_per_model_defaults(self, mode):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._tp_args(mode=mode)
+        benchmark = types.SimpleNamespace(INPUT_LENGTH=5, DECODE_LENGTH=7)
+        with mock.patch.dict(self.huggingface.HF_LLM_MODELS, {"tiny": benchmark}):
+            metadata = runner.get_requested_metadata("tiny")
+        self.assertEqual(metadata["prompt_length"], 5)
+        self.assertEqual(metadata["decode_length"], 7 if mode == "decode" else 0)
 
     @parametrize("accuracy", (False, True))
     def test_driver_launches_one_worker_group_per_model(self, accuracy):
@@ -1769,7 +1829,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             if self.rank == 0:
                 shutil.rmtree(path)
 
-    def _load(self, path, device, mode):
+    def _load(self, path, device, mode, *, batch_size=2):
         from benchmarks.dynamo import huggingface_llm_models as llm
 
         tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
@@ -1779,7 +1839,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             return llm.TextGenerationBenchmark.get_model_and_inputs(
                 path,
                 device,
-                batch_size=2,
+                batch_size=batch_size,
                 prompt_length=4,
                 inference_mode=mode,
                 decode_length=3,
@@ -1798,6 +1858,13 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
         with mock.patch.object(torch.distributed, "all_reduce", counted):
             yield counts
+
+    def _gather(self, tensor):
+        # NCCL requires contiguous buffers on both sides of the collective.
+        buffer = tensor.contiguous()
+        gathered = [torch.empty_like(buffer) for _ in range(self.world_size)]
+        torch.distributed.all_gather(gathered, buffer)
+        return gathered
 
     def _check_sharding(self, model, reference):
         layer_types = getattr(model.model.config, "layer_types", None) or [
@@ -1821,9 +1888,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             self.assertEqual(list(local(name).shape), expected, msg=name)
         # Each rank holds a different shard, so this is not replicated execution.
         weight = local(sharded[0][0])
-        shards = [torch.empty_like(weight) for _ in range(2)]
-        torch.distributed.all_gather(shards, weight.contiguous())
-        self.assertNotEqual(shards[0], shards[1])
+        self.assertNotEqual(*self._gather(weight))
 
     def _check_cache_shapes(self, model):
         config = model.model.config
@@ -1853,9 +1918,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             torch.manual_seed(self.rank)
             model, inputs = self._load(path, device, "decode")
             for tensor in inputs.values():
-                gathered = [torch.empty_like(tensor) for _ in range(2)]
-                torch.distributed.all_gather(gathered, tensor)
-                self.assertEqual(gathered[0], gathered[1])
+                self.assertEqual(*self._gather(tensor))
             reference_model = AutoModelForCausalLM.from_pretrained(
                 path, dtype=torch.float32
             )
@@ -1917,6 +1980,16 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             # The compiled copy has its own cache and leaves the eager model's alone.
             self.assertIsNot(compiled.cache, model.cache)
 
+    def test_tp_broadcast_padded_decode_ids(self, device):
+        device = self._init_process_group(device)
+        with self._checkpoint("Llama") as path:
+            torch.manual_seed(self.rank)
+            _, inputs = self._load(path, device, "decode", batch_size=3)
+        tokens = inputs["decode_ids"]
+        self.assertEqual(tokens.shape, (3, 3))
+        self.assertEqual(tokens.stride(), (1, 4))
+        self.assertEqual(*self._gather(tokens))
+
     def test_tp_accuracy_outcomes_agree(self, device):
         device = self._init_process_group(device)
         runner = _import_huggingface().HuggingfaceRunner()
@@ -1976,19 +2049,30 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
 @skipIfTorchDynamo("checks benchmark result files")
 class TestTensorParallelResults(TestCase):
-    @parametrize("stream", ("stdout", "stderr"))
-    def test_fatal_worker_exit_survives_flush_failure(self, stream):
-        args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
+    def test_single_worker_timeout(self):
+        args = common.parse_args(
+            ["--performance", "--inference", "--timeout=10", "--diff-branch=other"]
+        )
         with (
-            mock.patch.object(common.log, "exception"),
-            mock.patch.object(common.sys, stream) as output,
-            mock.patch.object(os, "_exit", side_effect=SystemExit(1)) as exit_worker,
+            mock.patch.object(
+                subprocess,
+                "check_call",
+                side_effect=subprocess.TimeoutExpired("run", 20),
+            ) as launch,
+            mock.patch.object(common, "write_csv_when_exception") as failure,
+            mock.patch.object(common, "output_signpost") as signpost,
         ):
-            output.flush.side_effect = BrokenPipeError("closed output")
-            with self.assertRaises(SystemExit) as raised:
-                common.exit_on_tensor_parallel_error(args)
-        self.assertEqual(raised.exception.code, 1)
-        exit_worker.assert_called_once_with(1)
+            script_args = ["benchmark.py", "--only=model"]
+            self.assertFalse(
+                common.run_model_subprocess("model", script_args, args, {}, "test")
+            )
+        launch.assert_called_once_with(
+            [sys.executable, *script_args], timeout=20, env={}
+        )
+        failure.assert_called_once_with(args, "model", "timeout")
+        signpost.assert_called_once_with(
+            {"name": "model"}, args, "test", error="timeout"
+        )
 
     @parametrize("metric", ("speedup", "abs_latency"))
     @parametrize("value", (0, -1, "invalid", "", float("nan"), float("inf")))
@@ -2014,7 +2098,9 @@ class TestTensorParallelResults(TestCase):
             mock.patch.object(common, "run_tp_worker_group", side_effect=worker),
             mock.patch.object(common, "output_signpost") as signpost,
         ):
-            succeeded = common.run_tp_model("model", [], args, {}, "huggingface")
+            succeeded = common.run_model_subprocess(
+                "model", [], args, {}, "huggingface"
+            )
             self.assertFalse(succeeded)
             with open(common.output_filename) as f:
                 (row,) = csv.DictReader(f)
@@ -2222,7 +2308,9 @@ class TestTensorParallelResults(TestCase):
             mock.patch.object(common, "run_tp_worker_group", side_effect=worker),
         ):
             expected = case == "pass" or (accuracy and case == "reported_failure")
-            succeeded = common.run_tp_model("model", [], args, {}, "huggingface")
+            succeeded = common.run_model_subprocess(
+                "model", [], args, {}, "huggingface"
+            )
             self.assertEqual(succeeded, expected)
             if expected:
                 signpost.assert_not_called()
@@ -2296,6 +2384,15 @@ class TestTensorParallelLaunch(TestCase):
             f.write(textwrap.dedent(source))
         return path
 
+    def _wait_for_workers(self, tmp, driver):
+        paths = [Path(tmp) / f"pid{rank}" for rank in range(2)]
+        deadline = time.monotonic() + 60
+        while not all(path.exists() and path.read_text().strip() for path in paths):
+            self.assertIsNone(driver.poll(), "driver exited before workers started")
+            self.assertLess(time.monotonic(), deadline, "workers did not start")
+            time.sleep(0.1)
+        return [int(path.read_text()) for path in paths]
+
     def _wait_until_dead(self, pid):
         for _ in range(100):
             try:
@@ -2319,17 +2416,27 @@ class TestTensorParallelLaunch(TestCase):
                 time.sleep(600)
                 """,
             )
-            # The 30 s timeout leaves time for both workers to write their pids on
-            # a loaded runner.
-            with self.assertRaises(subprocess.TimeoutExpired):
-                common.run_tp_worker_group(
-                    [sys.executable, script], 2, 30, os.environ.copy()
-                )
-            for rank in range(2):
-                with open(os.path.join(tmp, f"pid{rank}")) as f:
-                    self._wait_until_dead(int(f.read()))
+            # Start the timeout once both workers are ready, even on a busy runner.
+            wait = subprocess.Popen.wait
+            pids = []
 
-    def test_driver_interrupt_stops_workers(self):
+            def wait_after_start(proc, timeout=None):
+                if timeout == 1:
+                    pids.extend(self._wait_for_workers(tmp, proc))
+                return wait(proc, timeout=timeout)
+
+            env = dict(os.environ, TORCH_ELASTIC_SHUTDOWN_TIMEOUT="120")
+            with (
+                mock.patch.object(subprocess.Popen, "wait", wait_after_start),
+                self.assertRaisesRegex(subprocess.TimeoutExpired, "timed out"),
+            ):
+                common.run_tp_worker_group([script], 2, 1, env)
+            self.assertEqual(len(pids), 2)
+            for pid in pids:
+                self._wait_until_dead(pid)
+
+    @parametrize("signum", (signal.SIGINT, signal.SIGTERM))
+    def test_driver_interrupt_stops_workers(self, signum):
         with self._worker_directory() as tmp, tempfile.TemporaryFile() as log:
             script = self._write_script(
                 tmp,
@@ -2347,11 +2454,15 @@ class TestTensorParallelLaunch(TestCase):
                     sys.modules["benchmarks"] = benchmarks
                     from benchmarks.dynamo import common
 
+                    import signal
+                    previous = signal.getsignal(signal.SIGTERM)
                     try:
                         common.run_tp_worker_group(
-                            [sys.executable, __file__, "worker"], 2, 300, os.environ.copy()
+                            [__file__, "worker"], 2, 300, os.environ.copy()
                         )
-                    except KeyboardInterrupt:
+                    except (KeyboardInterrupt, SystemExit):
+                        if signal.getsignal(signal.SIGTERM) != previous:
+                            raise RuntimeError("SIGTERM handler was not restored")
                         print("DRIVER_INTERRUPTED", flush=True)
                 """,
             )
@@ -2362,21 +2473,16 @@ class TestTensorParallelLaunch(TestCase):
                 start_new_session=True,
             )
             try:
-                paths = [Path(tmp) / f"pid{rank}" for rank in range(2)]
-                deadline = time.monotonic() + 60
-                while not all(path.exists() and path.read_text() for path in paths):
-                    self.assertIsNone(driver.poll(), "driver exited before startup")
-                    self.assertLess(time.monotonic(), deadline, "workers did not start")
-                    time.sleep(0.1)
+                pids = self._wait_for_workers(tmp, driver)
                 # Signal only the driver; it must stop the separate worker sessions.
-                driver.send_signal(signal.SIGINT)
+                driver.send_signal(signum)
                 driver.wait(timeout=90)
                 log.seek(0)
                 output = log.read()
                 self.assertEqual(driver.returncode, 0, output.decode())
                 self.assertIn(b"DRIVER_INTERRUPTED", output)
-                for path in paths:
-                    self._wait_until_dead(int(path.read_text()))
+                for pid in pids:
+                    self._wait_until_dead(pid)
             finally:
                 try:
                     os.killpg(driver.pid, signal.SIGKILL)
@@ -2404,9 +2510,7 @@ class TestTensorParallelLaunch(TestCase):
             # Rank 0 cannot exit on a closed Gloo connection; unless torchrun stops
             # it, the group times out instead of failing.
             with self.assertRaisesRegex(subprocess.CalledProcessError, "exit status"):
-                common.run_tp_worker_group(
-                    [sys.executable, script], 2, 120, os.environ.copy()
-                )
+                common.run_tp_worker_group([script], 2, 120, os.environ.copy())
             with open(os.path.join(tmp, "pid0")) as f:
                 self._wait_until_dead(int(f.read()))
 
@@ -2497,9 +2601,8 @@ class TestTensorParallelLaunch(TestCase):
                     common.tensor_parallel_entry(Runner(), None, args)
                 """,
             )
-            cmd = [sys.executable, script]
             with self.assertRaisesRegex(subprocess.CalledProcessError, "exit status"):
-                common.run_tp_worker_group(cmd, 2, 300, os.environ.copy())
+                common.run_tp_worker_group([script], 2, 300, os.environ.copy())
             with open(os.path.join(tmp, "failure_stage")) as f:
                 self.assertEqual(f.read(), stage)
             for rank in range(2):
