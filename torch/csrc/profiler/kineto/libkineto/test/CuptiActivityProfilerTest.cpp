@@ -1012,8 +1012,7 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   EXPECT_EQ(3, countSubstrings(jsonString, "_allgather_base"));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupName));
   EXPECT_EQ(
-      3,
-      countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
+      3, countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupDesc));
   EXPECT_EQ(3, countSubstrings(jsonString, "test_purpose"));
   EXPECT_EQ(3, countSubstrings(jsonString, kGroupRanks));
