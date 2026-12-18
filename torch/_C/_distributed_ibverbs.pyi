@@ -1,13 +1,41 @@
 # Defined in torch/csrc/distributed/ibverbs/init.cpp
 
+from enum import IntEnum, IntFlag
 from typing import Self
 
 from torch._C import _DistNetworkError
 
-DEFAULT_QP_ACCESS: int
-DEFAULT_MR_ACCESS: int
-
 class IbVerbsError(OSError, _DistNetworkError): ...
+
+class AccessFlags(IntFlag):
+    LOCAL_WRITE = 1 << 0
+    REMOTE_WRITE = 1 << 1
+    REMOTE_READ = 1 << 2
+    REMOTE_ATOMIC = 1 << 3
+    RELAXED_ORDERING = 1 << 20
+
+DEFAULT_QP_ACCESS: AccessFlags
+DEFAULT_MR_ACCESS: AccessFlags
+
+class MTU(IntEnum):
+    MTU_256 = 1
+    MTU_512 = 2
+    MTU_1024 = 3
+    MTU_2048 = 4
+    MTU_4096 = 5
+
+class PortState(IntEnum):
+    NOP = 0
+    DOWN = 1
+    INIT = 2
+    ARMED = 3
+    ACTIVE = 4
+    ACTIVE_DEFER = 5
+
+class LinkLayer(IntEnum):
+    UNSPECIFIED = 0
+    INFINIBAND = 1
+    ETHERNET = 2
 
 def is_available() -> bool: ...
 def unavailable_reason() -> str: ...
