@@ -274,13 +274,18 @@ bool dispatch_gemv_rows(const Tensor& A,
   TORCH_INTERNAL_ASSERT(!has_bias || bias.has_value());
   const auto dt = out.scalar_type();
   const auto rows = A.size(0), K = A.size(1), N = out.size(1);
-  const int nsimd = K >= gemv_tuning(dt, true).rows_sk_min_k ? kGemvRowsSimdgroups : 1;
-  auto kernel = fmt::format("gemv_rows_{}_{}_{}_{}",
-                            scalarToMetalTypeString(dt),
-                            nsimd,
-                            std::bit_ceil(static_cast<uint64_t>(rows)),
-                            has_bias ? "ab"sv : "none"sv);
-  const auto launch = prepare_gemv_launch(std::move(kernel), nsimd, N, kGemvRowsCols);
+  // KQ equals the vector width, so the t2d group covers one column per lane.
+  const auto kq = kGemvWideLoadBytes / out.itemsize();
+  const int nsimd = !matrix.transposed           ? kGemvT2dSimdgroups
+      : K >= gemv_tuning(dt, true).rows_sk_min_k ? kGemvRowsSimdgroups
+                                                 : 1;
+  const int64_t cols = matrix.transposed ? kGemvRowsCols : c10::metal::simdgroup_size;
+  const auto epilogue = has_bias ? "ab"sv : "none"sv;
+  const auto rn = std::bit_ceil(static_cast<uint64_t>(rows));
+  auto kernel = matrix.transposed
+      ? fmt::format("gemv_rows_{}_{}_{}_{}", scalarToMetalTypeString(dt), nsimd, rn, epilogue)
+      : fmt::format("gemv_t2d_{}_{}_{}_{}_r{}", scalarToMetalTypeString(dt), nsimd, kq, epilogue, rn);
+  const auto launch = prepare_gemv_launch(std::move(kernel), nsimd, N, cols);
   if (!launch) {
     return false;
   }
@@ -288,6 +293,7 @@ bool dispatch_gemv_rows(const Tensor& A,
   const GemvDims dims{.n = N,
                       .K = K,
                       .ld = matrix.ld,
+                      .xs = A.stride(1),
                       .bias_r = has_bias ? expanded_bias.stride(0) : 0,
                       .bias_c = has_bias ? expanded_bias.stride(1) : 0,
                       .rows = rows,
@@ -299,7 +305,7 @@ bool dispatch_gemv_rows(const Tensor& A,
 
 // GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1) and
 // unit-stride along its length, or when 2 to kGemvRowsMax rows multiply a
-// column-major B, otherwise return false to fall back. A=(M,K), B=(K,N).
+// suitably aligned B. A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
                   const Tensor& B,
                   const Tensor& out,
@@ -333,9 +339,14 @@ bool try_mps_gemv(const Tensor& A,
   const bool bias_fits = !bias.has_value() || offsetsFitIn<int32_t>(*bias);
   const bool idx64 = !(k_fits && bias_fits && offsetsFitIn<int32_t>(A, B, out));
   if (few_rows) {
-    const bool b_aligned = matrix.transposed && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
+    const bool b_aligned = matrix.stride == 1 && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
     const bool a_aligned = A.stride(1) == 1 && wide_load_aligned(dtype, A.stride(0) | A.storage_offset());
-    return b_aligned && a_aligned && !idx64 && dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
+    // On wide grids, prefer GEMM if t2d cannot fill a threadgroup along K.
+    static const auto cores = at::mps::MPSDevice::getInstance()->getCoreCount();
+    const auto full_k = kGemvT2dSimdgroups * kGemvWideLoadBytes / A.element_size();
+    const bool t2d = K >= full_k || (K >= kGemvT2dSimdgroups && N <= cores * c10::metal::simdgroup_size);
+    return b_aligned && (matrix.transposed ? a_aligned : t2d) && !idx64 &&
+        dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
   }
   const GemvPolicy policy = GemvPolicy::current();
   return dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
@@ -719,16 +730,21 @@ std::optional<GemmOperand> resolve_gemm_operand(const Tensor& t) {
 
 enum class GemmSplit { None, Batch, M, N, K };
 
-// MPP uses int32 offsets even for the last, possibly incomplete, block.
+// Check MPP's stride and offset limits, ignoring unused singleton strides.
 GemmSplit gemm_split(const Tensor& A,
                      const Tensor& B,
                      const Tensor& out,
                      const Tensor& bias,
                      bool trans_a,
                      bool trans_b) {
-  const bool a_fits = canUse32BitIndexMath(A, kMppGemmMaxOffset);
-  const bool b_fits = canUse32BitIndexMath(B, kMppGemmMaxOffset);
-  const bool out_fits = canUse32BitIndexMath(out, kMppGemmMaxOffset) && canUse32BitIndexMath(bias, kMppGemmMaxOffset);
+  // macOS 26 uses signed byte offsets. Allow for fp32 partials on output.
+  const auto fits = [](const Tensor& t, bool output = false) {
+    const int64_t bytes = output ? sizeof(float) : t.itemsize();
+    const auto limit = kMppGemmRowStrideLimit / bytes;
+    return (t.size(-2) == 1 || t.stride(-2) < limit) && (t.size(-1) == 1 || t.stride(-1) < limit) &&
+        canUse32BitIndexMath(t, INT32_MAX / bytes - kMppGemmMaxOvershoot);
+  };
+  const bool a_fits = fits(A), b_fits = fits(B), out_fits = fits(out, true) && fits(bias);
   if (a_fits && b_fits && out_fits) {
     return GemmSplit::None;
   }
@@ -1544,6 +1560,16 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
+  // With a full row tile per core, long dots amortize a separate GEMV launch per matrix.
+  static const auto cores = at::mps::MPSDevice::getInstance()->getCoreCount();
+  if (always_use_metal() && batch2.size(2) == 1 && batch1.is_contiguous() && supportedFloatingType(batch1) &&
+      batch1.size(1) >= cores * kMppGemmUnit && batch1.size(2) >= gemm_tuning(batch1.scalar_type()).thin_long_side) {
+    for (const auto i : c10::irange(batch1.size(0))) {
+      auto out = result[i];
+      mm_out_mps_impl(batch1[i], batch2[i], out);
+    }
+    return result;
+  }
   if (always_use_metal() && try_mpp_gemm(batch1, batch2, result)) {
     return result;
   }

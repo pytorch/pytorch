@@ -11620,6 +11620,7 @@ class TestLinalgMPS(TestCaseMPS):
         @parametrize("op,m,n", [
             (torch.addbmm, 8, 15), (torch.mm, 15, 8), (torch.bmm, 17, 19), (torch.baddbmm, 17, 256),
             (torch.baddbmm, 17, 1280), (torch.addmm, 256, 17), (torch.addmm, 1280, 17),
+            (torch.mm, 2, 64), (torch.addmm, 3, 256),
             (torch.bmm, 32768, 8), (torch.bmm, 32768, 16), (torch.bmm, 2048, 512),
         ])
         def test_mpp_gemm_layouts(self, device, dtype, op, m, k, n, layout):
@@ -11635,6 +11636,16 @@ class TestLinalgMPS(TestCaseMPS):
                 args = (torch.randint(-2, 3, (n,), dtype=torch.float32), *args)
             actual = op(*(x.to(device, dtype) for x in args))
             self.assertEqual(actual.cpu(), op(*args).to(dtype), atol=0, rtol=0)
+
+        @serialTest()
+        @largeTensorTest(512 << 20)
+        def test_mpp_mm_large_stride(self, device):
+            # A row stride of 256 MiB wraps to zero on macOS 27.
+            a = torch.ones(64, 32, device=device)
+            b = torch.empty_strided((2, 32), (1 << 26, 1), device=device)
+            b[0].fill_(1)
+            b[1].fill_(2)
+            self.assertEqual(a @ b.mT, torch.tensor([32., 64.], device=device).expand(64, -1))
 
         @serialTest()
         @largeTensorTest("1GB")
