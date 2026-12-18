@@ -11066,6 +11066,27 @@ def forward(self, primals_1, tangents_1):
         self.assertIn("_tensors_no_vc_check", source)
         self.assertEqual(x.grad, 2 * x)
 
+    @parametrize("retain_graph", [False, True])
+    def test_compiled_backward_frees_no_vc_check_tensors(self, retain_graph):
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(x):
+                return x.sin()
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.mm = inputs[0] @ inputs[0]
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * ctx.mm
+
+        x = torch.randn(4, 4, requires_grad=True)
+        out = torch.compile(Fn.apply, backend="aot_eager")(x)
+        ref = weakref.ref(out.grad_fn._tensors_no_vc_check[0])
+        out.sum().backward(retain_graph=retain_graph)
+        self.assertEqual(ref() is not None, retain_graph)
+
     def test_compiled_backward_double_backward(self):
         @torch.compile(backend="aot_eager")
         def f(x):
