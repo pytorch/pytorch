@@ -3065,6 +3065,12 @@ class _AutogradBackwardCompiler:
                     self.aot_config,
                 )
 
+        # Only bw_module is still needed, by compiled autograd. The rest pins the
+        # fake mode and ShapeEnv, and with freezing the model's parameters.
+        self.try_save_cache_entry = None
+        self.lazy_backward_info.placeholder_list = []
+        self.lazy_backward_info.saved_context = None
+        self.lazy_backward_info.saved_compile_context = None
         return self.compiled_bw
 
     def _prepare_lazy_backward_context(self, saved_tensors_use_once: bool) -> None:
