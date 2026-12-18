@@ -2396,7 +2396,7 @@ class CppKernel(Kernel):
             if self.call_ranges is None:
                 raise AssertionError("expected self.call_ranges is not None")
             reduction_size = functools.reduce(
-                operator.mul, self.call_ranges[self.reduction_depth :], 1
+                operator.mul, self.call_ranges[self.reduction_depth :]
             )
 
             # chunk size to balance accuracy and performance
@@ -2512,7 +2512,7 @@ class CppKernel(Kernel):
         if self.need_use_acc_helper(reduction_type, dtype, True):
             # use cascade_helper for vec kernel
             reduction_size = functools.reduce(
-                operator.mul, self.ranges[self.reduction_depth :], 1
+                operator.mul, self.ranges[self.reduction_depth :]
             )
             # use welford_helper/cascade_helper for vec kernel
             if reduction_type == "welford_reduce":
@@ -2542,7 +2542,7 @@ class CppKernel(Kernel):
             else:
                 if self.reduction_depth is None:
                     raise AssertionError("expected self.reduction_depth is not None")
-                index = (self.itervars[self.reduction_depth:] or [sympy.S.Zero])[0]
+                index = self.itervars[self.reduction_depth]
                 for i in range(self.reduction_depth + 1, len(self.itervars)):
                     index = index * self.ranges[i] + self.itervars[i]
             self.stores.writeline(
@@ -2713,17 +2713,7 @@ class CppKernel(Kernel):
                 in_reduction: bool = False,
             ):
                 if _loop_nest.loops is None or depth == len(_loop_nest.loops):  # type: ignore[arg-type]
-                kernel = _loop_nest.get_kernel()
-                singleton_reduction = isinstance(kernel, CppKernelProxy) and not any(
-                    loop.is_reduction for loop in (_loop_nest.loops or [])
-                )
-                if singleton_reduction:
-                    code.splice(get_reduction_prefix_suffix(kernel))
                 gen_kernel(_loop_nest)
-                if singleton_reduction:
-                    code.splice(
-                        get_reduction_prefix_suffix(kernel, is_suffix=True)
-                    )
                 else:
                     gen_loop_with_reduction(_loop_nest, depth, in_reduction)
 
@@ -3348,7 +3338,7 @@ class CppVecKernel(CppKernel):
             if self.reduction_depth is None:
                 raise AssertionError("expected self.reduction_depth is not None")
             reduction_size = functools.reduce(
-                operator.mul, self.ranges[self.reduction_depth :], 1
+                operator.mul, self.ranges[self.reduction_depth :]
             )
             if reduction_type == "welford_reduce":
                 helper_val = self.welford_helper_cse.generate(
@@ -3417,7 +3407,7 @@ class CppVecKernel(CppKernel):
             else:
                 if self.reduction_depth is None:
                     raise AssertionError("expected self.reduction_depth is not None")
-                index = (self.itervars[self.reduction_depth:] or [sympy.S.Zero])[0]
+                index = self.itervars[self.reduction_depth]
                 for i in range(self.reduction_depth + 1, len(self.itervars)):
                     index = index * self.ranges[i] + self.itervars[i]
                 index_horizontal_reduction = horizontal_reduction
@@ -4712,13 +4702,23 @@ class CppKernelProxy(CppKernel):
             if not body.is_memory_copy():
                 self.legalize_lowp_fp_dtype_loopbody(body)
 
-    def codegen_functions(self, fn_list, var_sizes_list):
+    def codegen_functions(self, fn_list, var_sizes_list, is_reduction_list=None):
         """Generate scalar and vectorized C++ kernels with tiling for the given functions."""
         if len(fn_list) != len(var_sizes_list):
             raise AssertionError("expected len(fn_list) == len(var_sizes_list)")
         kernel_group = self.kernel_group
         group, reduction_group = max(var_sizes_list, key=lambda sizes: len(sizes[1]))
-
+        if is_reduction_list is None:
+            is_reduction_list = [False] * len(fn_list)
+        # A reduction whose ranges all simplify to 1 arrives here with an
+        # empty reduction_group. Keep a single size-1 reduction loop so the
+        # accumulator init/store in the loop prefix/suffix and the reduction
+        # codegen work unchanged, instead of special-casing empty ranges in
+        # each of them. The loop variable is not passed to the loop bodies
+        # below, whose var_ranges no longer contain it.
+        singleton_reduction = not reduction_group and any(is_reduction_list)
+        if singleton_reduction:
+            reduction_group = (sympy.S.One,)
         self.set_ranges(group, reduction_group)
 
         def codegen_kernel(cls, *args):
@@ -4734,8 +4734,27 @@ class CppKernelProxy(CppKernel):
         def run(kernel):
             vars, reduction_vars = kernel.set_ranges(group, reduction_group)
             in_suffix = False
-            for fn, var_sizes in zip(fn_list, var_sizes_list):
-                if var_sizes in [
+            seen_reduction = False
+            for fn, var_sizes, is_reduction in zip(
+                fn_list, var_sizes_list, is_reduction_list
+            ):
+                if singleton_reduction and var_sizes == (group, ()):
+                    # The size-1 loop variable is not part of the loop
+                    # body, so pass no reduction vars. Pointwise nodes
+                    # fused after the reduction are its suffix; ones fused
+                    # before it run inside the loop.
+                    if is_reduction:
+                        if in_suffix:
+                            raise AssertionError("expected not in_suffix")
+                        seen_reduction = True
+                        fn(vars, ())
+                    elif seen_reduction:
+                        in_suffix = True
+                        with kernel.write_to_suffix():
+                            fn(vars, ())
+                    else:
+                        fn(vars, ())
+                elif var_sizes in [
                     (group, reduction_group),
                     (tuple(itertools.chain(group, reduction_group)), ()),
                 ]:
@@ -4763,7 +4782,13 @@ class CppKernelProxy(CppKernel):
         V.graph.inplaced_to_remove |= scalar_kernel.inplaced_to_remove
         self.loop_nest = LoopNest.build(scalar_kernel)
 
-        if not self.picked_vec_isa or not self.itervars:
+        if (
+            not self.picked_vec_isa
+            or not self.itervars
+            # Tiling would pick the size-1 reduction loop itself when
+            # there is no outer loop to tile.
+            or (singleton_reduction and not group)
+        ):
             self.kernels = [scalar_kernel]
             self.aggregate_reduction_buffers(False, None)
             self.loop_nest.set_kernel(self)
@@ -4976,7 +5001,9 @@ class CppKernelProxy(CppKernel):
             fn_list = [wrap_fn(fn) for fn in fn_list]
 
         var_sizes_list = [node.group[1] for node in nodes]
-        self.codegen_functions(fn_list, var_sizes_list)
+        self.codegen_functions(
+            fn_list, var_sizes_list, [node.is_reduction() for node in nodes]
+        )
 
     def codegen_loops(self, code, worksharing):
         self.codegen_loops_impl(self.loop_nest, code, worksharing)
