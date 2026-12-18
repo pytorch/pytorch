@@ -291,6 +291,9 @@ def _validate(d, path: str, label: str) -> None:
     if not hasattr(d, "ARCHS"):
         raise RuntimeError(f"{path}: {label} missing required constant ARCHS")
 
+    if not isinstance(getattr(d, "SPLITS_INPUTS", False), bool):
+        raise RuntimeError(f"{path}: {label} SPLITS_INPUTS must be a bool")
+
     for name, arity in _REQUIRED_FNS.items():
         if not callable(getattr(d, name, None)):
             raise RuntimeError(f"{path}: {label} missing required function {name}()")

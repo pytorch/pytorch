@@ -161,14 +161,14 @@ class TestDeclarationParsing(unittest.TestCase):
             (m,) = native_aot.parse_native_aot_manifests(d).values()
             self.assertTrue(m.unconditional)
 
-    def test_non_bool_unconditional_rejected(self) -> None:
-        # Truthiness would accept "false" or 0/1 as True.
-        with tempfile.TemporaryDirectory() as d:
-            _write_declaration(
-                d, "embfoo", _MIN_DECL.format(op="embfoo") + 'UNCONDITIONAL = "yes"\n'
-            )
-            with self.assertRaisesRegex(RuntimeError, "UNCONDITIONAL must be a bool"):
-                native_aot.parse_native_aot_manifests(d)
+    def test_non_bool_flags_rejected(self) -> None:
+        for flag in ("UNCONDITIONAL", "SPLITS_INPUTS"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as d:
+                _write_declaration(
+                    d, "embfoo", _MIN_DECL.format(op="embfoo") + f'{flag} = "yes"\n'
+                )
+                with self.assertRaisesRegex(RuntimeError, f"{flag} must be a bool"):
+                    native_aot.parse_native_aot_manifests(d)
 
     def test_spec_arity_convention_enforced(self) -> None:
         # cpp_dispatch is called once per spec point, so it must take one.

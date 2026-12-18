@@ -74,6 +74,8 @@ Optional exports:
                               Inplace hooks receive and return self as aot_result.
   EXACT: bool                Match one exact functional name even when a bare
                               name also has structured overloads, e.g. round.
+  SPLITS_INPUTS: bool         Default False. True bypasses the whole-input int32 gate
+                              and requires preflighting every chunk before launching.
   cpp_includes() -> str      Additional per-declaration C++ includes.
   cpp_dispatch_prelude() -> str | None
                               shared front half of the dispatch chain:
