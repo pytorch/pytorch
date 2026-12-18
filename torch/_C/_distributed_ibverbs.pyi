@@ -8,11 +8,11 @@ from torch._C import _DistNetworkError
 class IbVerbsError(OSError, _DistNetworkError): ...
 
 class AccessFlags(IntFlag):
-    LOCAL_WRITE = 1 << 0
-    REMOTE_WRITE = 1 << 1
-    REMOTE_READ = 1 << 2
-    REMOTE_ATOMIC = 1 << 3
-    RELAXED_ORDERING = 1 << 20
+    LOCAL_WRITE = 1
+    REMOTE_WRITE = 2
+    REMOTE_READ = 4
+    REMOTE_ATOMIC = 8
+    RELAXED_ORDERING = 1048576
 
 DEFAULT_QP_ACCESS: AccessFlags
 DEFAULT_MR_ACCESS: AccessFlags
@@ -78,8 +78,8 @@ class WCOpcode(IntEnum):
     RDMA_READ = 2
     COMP_SWAP = 3
     FETCH_ADD = 4
-    RECV = 1 << 7
-    RECV_RDMA_WITH_IMM = (1 << 7) + 1
+    RECV = 128
+    RECV_RDMA_WITH_IMM = 129
 
 def is_available() -> bool: ...
 def unavailable_reason() -> str: ...
