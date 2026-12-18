@@ -988,6 +988,117 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.tensor(0)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_itertools_product_lazy(self):
+        def fn(x):
+            pool = [x, x + 1]
+            it = itertools.product(pool, repeat=2)
+            pool.clear()
+            a, b = next(it)
+            return a + b
+
+        x = torch.tensor(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with patch("torch._dynamo.variables.iter.MAX_ITERATOR_LIMIT", 1):
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_itertools_product_large_next(self):
+        def fn(x):
+            a, b, c = next(itertools.product(range(2000), repeat=3))
+            return x + a + b + c
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("n", (2, 3))
+    def test_itertools_product_unpack_limit(self, n):
+        def fn(x):
+            return x + len(tuple(itertools.product(range(n), repeat=2)))
+
+        x = torch.tensor(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with patch("torch._dynamo.variables.iter.MAX_ITERATOR_LIMIT", 4):
+            if n == 2:
+                self.assertEqual(compiled(x), fn(x))
+            else:
+                with self.assertRaisesRegex(Unsupported, "iterator limit exceeded"):
+                    compiled(x)
+
+    def test_itertools_product_partial_unpack(self):
+        def fn(x):
+            it = itertools.product(range(2), repeat=2)
+            match = {(0, 1)}.isdisjoint(it)
+            return x + match, tuple(it), list(it)
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_itertools_product_reconstruct(self):
+        def fn(x):
+            it = itertools.product([x, x + 1], [2, 3], repeat=2)
+            return next(it), it
+
+        x = torch.tensor(1)
+        first, it = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected_first, expected_it = fn(x)
+        self.assertEqual(first, expected_first)
+        self.assertIs(type(it), itertools.product)
+        remaining = list(it)
+        self.assertIs(remaining[0][0], x)
+        self.assertEqual(remaining, list(expected_it))
+
+    def test_itertools_product_graph_break(self):
+        def fn(x):
+            it = itertools.product([1, 2], [3, 4])
+            first = next(it)
+            y = x + first[1]
+            torch._dynamo.graph_break()
+            second = next(it)
+            return y + second[1], first, second, list(it)
+
+        x = torch.tensor(1)
+        cnt = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=cnt)(x), fn(x))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_itertools_product_comparisons(self):
+        def fn(x):
+            it = itertools.product([x])
+            other = itertools.product([x])
+            return (
+                x + 1,
+                iter(it) is it,
+                it is not other,
+                it == it,
+                it != other,
+                it == None,  # noqa: E711
+            )
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_itertools_product_zero_repeat_generator(self):
+        def fn(x):
+            gen = (i for i in range(3))
+            it = itertools.product(gen, repeat=0)
+            return x + 1, list(it), list(gen)
+
+        x = torch.tensor(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), (x + 1, [()], [0, 1, 2]))
+
+    @parametrize("n", (0, 1))
+    def test_itertools_product_exhausted(self, n):
+        def fn(x):
+            it = itertools.product(range(n), repeat=2)
+            return x + 1, list(it), next(it, None), it
+
+        x = torch.tensor(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        result, items, default, it = compiled(x)
+        self.assertEqual((result, items, default), fn(x)[:3])
+        self.assertIs(type(it), itertools.product)
+        self.assertEqual(list(it), [])
+
     def test_itertools_permutations_basic(self):
         def fn():
             return torch.tensor(list(itertools.permutations([1, 2, 3], 2)))

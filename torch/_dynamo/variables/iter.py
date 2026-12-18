@@ -16,12 +16,14 @@ handling of iterator operations during code transformation and optimization.
 import collections
 import inspect
 import itertools
+import math
 import operator
 import sys
 from typing import Any, TYPE_CHECKING
 
 from .. import config, graph_break_hints, polyfills, variables
 from ..bytecode_transformation import (
+    create_build_tuple,
     create_call_function,
     create_call_function_ex,
     create_instruction,
@@ -208,17 +210,10 @@ class ItertoolsVariable(VariableTracker):
                 if r < 0:
                     msg = "repeat argument cannot be negative"
                     raise_observed_exception(ValueError, tx, args=[msg])
-            seqs: list[list[VariableTracker]] = (
-                [] if r == 0 else [unpack_iterable(tx, arg) for arg in args]
+            pools = (
+                () if r == 0 else tuple(tuple(unpack_iterable(tx, arg)) for arg in args)
             )
-            items = [
-                variables.TupleVariable(list(item))
-                for item in itertools.product(*seqs, repeat=r)
-            ]
-            return variables.ListIteratorVariable(
-                items,  # type: ignore[arg-type]
-                mutation_type=ValueMutationNew(),
-            )
+            return ProductVariable.create(pools, repeat=r)
         elif self.value is itertools.groupby:
             if any(kw != "key" for kw in kwargs):
                 unimplemented(
@@ -443,6 +438,81 @@ class ChainVariable(IteratorVariable):
         codegen.extend_output(create_call_function(1, False))
         n_args = (1 if self.current is not None else 0) + 1
         codegen.extend_output(create_call_function(n_args, False))
+
+
+def _rebuild_product(
+    pools: tuple[tuple[Any, ...], ...], repeat: int, consumed: int
+) -> itertools.product:
+    it = itertools.product(*pools, repeat=repeat)
+    if consumed:
+        # Skip the consumed prefix without fetching the next tuple.
+        next(itertools.islice(it, consumed, consumed), None)
+    return it
+
+
+class ProductVariable(IteratorVariable):
+    _cpython_type = itertools.product
+
+    _nonvar_fields = {
+        "repeat",
+        "total",
+        "consumed",
+        *IteratorVariable._nonvar_fields,
+    }
+
+    def __init__(
+        self,
+        pools: tuple[tuple[VariableTracker, ...], ...],
+        repeat: int,
+        total: int | None = None,
+        consumed: int = 0,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.pools = pools
+        self.repeat = repeat
+        self.consumed = consumed
+        # Rebuild the cursor so clones can advance independently.
+        self.value = _rebuild_product(pools, repeat, consumed)
+        self.total = math.prod(map(len, pools)) ** repeat if total is None else total
+
+    @staticmethod
+    def create(
+        pools: tuple[tuple[VariableTracker, ...], ...], *, repeat: int
+    ) -> "ProductVariable":
+        return ProductVariable(pools, repeat=repeat, mutation_type=ValueMutationNew())
+
+    def python_type(self) -> type:
+        return itertools.product
+
+    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if not self.is_mutable():
+            raise AssertionError("ProductVariable must be mutable for next()")
+        if self.consumed >= self.total:
+            raise_observed_exception(StopIteration, tx)
+        if self.consumed >= MAX_ITERATOR_LIMIT:
+            unimplemented(
+                gb_type="itertools.product iterator limit exceeded",
+                context=f"next({self})",
+                explanation=f"Dynamo reached its limit of {MAX_ITERATOR_LIMIT} tuples.",
+                hints=["Consume fewer tuples inside the compiled function."],
+            )
+        tx.output.side_effects.mutation(self)
+        item = next(self.value)
+        self.consumed += 1
+        return variables.TupleVariable(list(item))
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(__name__, "_rebuild_product")
+        )
+        for pool in self.pools:
+            codegen.foreach(pool)
+            codegen.append_output(create_build_tuple(len(pool)))
+        codegen.append_output(create_build_tuple(len(self.pools)))
+        codegen.append_output(codegen.create_load_const(self.repeat))
+        codegen.append_output(codegen.create_load_const(self.consumed))
+        codegen.call_function(3, False)
 
 
 class RepeatIteratorVariable(IteratorVariable):
