@@ -24,15 +24,22 @@ import contextlib
 import dataclasses
 import hashlib
 import importlib.metadata
+import json
 import math
 import os
 import platform
+import signal
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch.fx.immutable_collections import immutable_dict
 
 
 if TYPE_CHECKING:
@@ -41,6 +48,7 @@ if TYPE_CHECKING:
 
 MODES = ("eager", "full", "regional", "hierarchical")
 OUTPUT_BOUNDARIES = ("latent", "postprocessed_output")
+STATUS_VALUES = ("success", "failed", "timed_out", "killed", "missing", "malformed")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +82,10 @@ class WorkloadConfig:
     parameters: dict[str, Any]
     seed: int
     output_boundary: str
+
+    def __post_init__(self) -> None:
+        # Recipes share their workload across scenarios. Parameters are JSON scalars.
+        object.__setattr__(self, "parameters", immutable_dict(self.parameters))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,7 +166,6 @@ def _recipe(
     revision: str,
     repeated_blocks: tuple[str, ...],
     parameters: dict[str, Any],
-    output_boundary: str,
     loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline],
     *,
     component_attr: str = "transformer",
@@ -165,6 +176,9 @@ def _recipe(
     ignore_patterns: tuple[str, ...] = (),
     extra_artifacts: tuple[ModelArtifact, ...] = (),
 ) -> Recipe:
+    output_boundary = (
+        "latent" if parameters["output_type"] == "latent" else "postprocessed_output"
+    )
     artifacts: tuple[ModelArtifact, ...] = ()
     if not checkpoint.startswith("builtin://"):
         primary = _artifact(checkpoint, revision, ignore_patterns=ignore_patterns)
@@ -203,7 +217,6 @@ def _recipes() -> dict[str, Recipe]:
                 "guidance_scale": 1.0,
                 "output_type": "latent",
             },
-            "latent",
             _load_tiny_stable_diffusion,
             component_attr="unet",
             device="cpu",
@@ -222,7 +235,6 @@ def _recipes() -> dict[str, Recipe]:
                 "num_inference_steps": 50,
                 "output_type": "pil",
             },
-            "postprocessed_output",
             _load_auraflow,
             dependencies=COMMON_DEPENDENCIES + ("gguf",),
             ignore_patterns=(
@@ -255,7 +267,6 @@ def _recipes() -> dict[str, Recipe]:
                 "guidance_scale": 5.0,
                 "output_type": "np",
             },
-            "postprocessed_output",
             _load_wan,
             dependencies=COMMON_DEPENDENCIES + ("ftfy",),
             ignore_patterns=("assets/*", "examples/*"),
@@ -283,7 +294,6 @@ def _recipes() -> dict[str, Recipe]:
                 "num_inference_steps": 50,
                 "output_type": "latent",
             },
-            "latent",
             _load_ltx,
             dependencies=COMMON_DEPENDENCIES + ("sentencepiece", "protobuf"),
             ignore_patterns=("media/*",),
@@ -302,7 +312,6 @@ def _recipes() -> dict[str, Recipe]:
                 "max_sequence_length": 512,
                 "output_type": "pil",
             },
-            "postprocessed_output",
             _load_flux,
             ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
         ),
@@ -312,7 +321,6 @@ def _recipes() -> dict[str, Recipe]:
             "1",
             ("ToyBlock",),
             {"num_inference_steps": 2, "output_type": "latent"},
-            "latent",
             _load_toy,
             component_attr="denoiser",
             device="cpu",
@@ -377,7 +385,6 @@ def _fresh_request(
     pipeline: Any,
     parameters: dict[str, Any],
     seed: int,
-    device: str,
     mutable_parameters: dict[str, Callable[[], Any]] | None = None,
 ) -> Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]:
     scheduler_class = type(pipeline.scheduler)
@@ -387,7 +394,9 @@ def _fresh_request(
         pipeline.scheduler = scheduler_class.from_config(scheduler_config)
         torch.manual_seed(seed)
         kwargs = dict(parameters)
-        kwargs["generator"] = torch.Generator(device=device).manual_seed(seed)
+        # Diffusers draws noise on the generator's device before transferring it.
+        # CPU generators keep the inputs independent of the accelerator model.
+        kwargs["generator"] = torch.Generator().manual_seed(seed)
         if mutable_parameters:
             kwargs.update(
                 {name: factory() for name, factory in mutable_parameters.items()}
@@ -417,7 +426,6 @@ def _finish_loading(
             pipeline,
             scenario.workload.parameters,
             scenario.workload.seed,
-            device,
             mutable_parameters,
         ),
         output_fields=output_fields,
@@ -574,7 +582,9 @@ def _load_toy(
             output_type: str,
             generator: Any,
         ) -> dict[str, Any]:
-            value = torch.randn(1, 8, generator=generator, device=device, dtype=dtype)
+            value = torch.randn(
+                1, 8, generator=generator, device="cpu", dtype=dtype
+            ).to(device)
             for step in range(num_inference_steps):
                 timestep = torch.tensor(float(step), device=device, dtype=dtype)
                 value = self.scheduler.step(self.denoiser(value, timestep))
@@ -709,6 +719,8 @@ def _timed_request(
     args, kwargs = loaded.make_request()
     _synchronize(device)
     if cudagraphs:
+        # Outputs may remain live across denoiser calls in a single request.
+        # Keep those calls in one generation, even when this records extra nodes.
         torch.compiler.cudagraph_mark_step_begin()
     start = time.perf_counter()
     output = loaded.pipeline(*args, **kwargs)
@@ -784,10 +796,6 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
         raise RuntimeError("torch.compile produced no compiled graphs")
     if mode == "eager" and unique_graphs != 0:
         raise RuntimeError("eager scenario unexpectedly compiled a graph")
-    # Without a traced nested region, hierarchical mode is just full compilation.
-    nested = "invoke_subgraph_trace" in compilation_time_metrics
-    if mode == "hierarchical" and not nested:
-        raise RuntimeError("hierarchical compilation produced no nested region")
     if cudagraphs:
         from torch._inductor.cudagraph_trees import get_manager
 
@@ -796,7 +804,7 @@ def _compiler_diagnostics(mode: str, device: str, cudagraphs: bool) -> dict[str,
         if skips:
             raise RuntimeError(
                 f"CUDA graphs were requested, but Inductor skipped them {skips} "
-                "time(s); the worker log has the reasons"
+                "time(s). Check stderr for any Inductor skip warnings."
             )
         index = torch.device(device).index
         manager = get_manager(index, create_if_none_exists=False)
@@ -821,6 +829,10 @@ def _dependency_versions(names: tuple[str, ...]) -> dict[str, str]:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
+            # Diffusers can import successfully without a recipe-specific extra
+            # and fail much later during tokenization or the first request.
+            if name not in COMMON_DEPENDENCIES:
+                raise ImportError(f"Install {name} to run this recipe") from None
             versions[name] = "not installed"
     return versions
 
@@ -852,7 +864,9 @@ def _hardware_info(device: str) -> dict[str, Any]:
     info["accelerator"] = device_type
     if device_type in ("cuda", "xpu"):
         props = getattr(torch, device_type).get_device_properties(device)
-        info.update(accelerator=props.name, accelerator_memory_bytes=props.total_memory)
+        info.update(
+            accelerator_name=props.name, accelerator_memory_bytes=props.total_memory
+        )
     if device_type == "cuda":
         info.update(
             {
@@ -875,6 +889,7 @@ def _relevant_environment() -> dict[str, str]:
         "PYTORCH_CUDA_ALLOC_CONF",
         "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
         "TORCHINDUCTOR_COMPILE_THREADS",
+        "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR",
         "TORCHINDUCTOR_FX_GRAPH_CACHE",
         "TORCHINDUCTOR_MAX_AUTOTUNE",
         "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM",
@@ -886,6 +901,10 @@ def _relevant_environment() -> dict[str, str]:
 def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
     if scenario.mode not in MODES:
         raise ValueError(f"invalid compilation mode: {scenario.mode}")
+    if scenario.model.name not in RECIPES:
+        raise ValueError(
+            f"unknown model {scenario.model.name!r}. Available recipes: {sorted(RECIPES)}"
+        )
     if scenario.workload.output_boundary not in OUTPUT_BOUNDARIES:
         raise ValueError(
             f"invalid output boundary: {scenario.workload.output_boundary}"
@@ -903,6 +922,8 @@ def _validate_worker_scenario(scenario: Scenario, device: str) -> None:
     ):
         raise ValueError("num_threads must be positive")
     if scenario.execution.cudagraphs:
+        if os.environ.get("TORCHINDUCTOR_CUDAGRAPH_OR_ERROR", "1") != "1":
+            raise ValueError("Unset TORCHINDUCTOR_CUDAGRAPH_OR_ERROR or set it to 1")
         if scenario.mode == "eager":
             raise ValueError("CUDA graphs cannot be enabled for eager execution")
         if scenario.execution.backend != "inductor":
@@ -931,6 +952,7 @@ def execute_scenario(
         torch.set_num_threads(scenario.execution.num_threads)
 
     loader = RECIPES[scenario.model.name].loader
+    dependencies = _dependency_versions(scenario.model.dependencies)
     paths = _prefetch(scenario.model.artifacts)
     # Start the device runtime outside the setup timer; synchronizing and
     # resetting peaks are no-ops on an uninitialized indexed device ("cuda:0").
@@ -963,6 +985,11 @@ def execute_scenario(
             )
             if scenario.mode != "eager" and counters["stats"]["unique_graphs"] == 0:
                 raise RuntimeError("first request completed without compiling a graph")
+            if (
+                scenario.mode == "hierarchical"
+                and "invoke_subgraph_trace" not in compilation_time_metrics
+            ):
+                raise RuntimeError("hierarchical compilation produced no nested region")
             del output
             for _ in range(scenario.execution.warmups):
                 _, output = _timed_request(loaded, device, cudagraphs=cudagraphs)
@@ -1023,6 +1050,7 @@ def execute_scenario(
         "matched_module_count": compile_details["matched_module_count"],
         "regional_entry_point": compile_details["regional_entry_point"],
         "effective_compile_options": compile_options,
+        "cudagraph_iteration": "one generation per request" if cudagraphs else None,
         "model_setup_s": setup_s,
         "compile_wrapper_setup_s": compile_setup_s,
         "compile_time_s": compile_time_s,
@@ -1045,7 +1073,7 @@ def execute_scenario(
         "compiler_diagnostics": diagnostics,
         "output_summary": output_summary,
         "output_check": "not requested",
-        "dependencies": _dependency_versions(scenario.model.dependencies),
+        "dependencies": dependencies,
         "torch": {
             "version": torch.__version__,
             "git_version": torch.version.git_version,
@@ -1091,6 +1119,319 @@ def _scenario_from_dict(value: dict[str, Any]) -> Scenario:
     )
 
 
+def _write_json(path: str | Path, value: Any) -> None:
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(value, file, indent=2)
+    temporary.replace(output)
+
+
+def _worker_main(config_path: str) -> int:
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    scenario = _scenario_from_dict(config["scenario"])
+    result_path = config["result_path"]
+    try:
+        result = execute_scenario(scenario, config.get("sample_path"))
+    except BaseException as error:
+        result = _failure_result(scenario, "failed", f"{type(error).__name__}: {error}")
+        result["pid"] = os.getpid()
+        _write_json(result_path, result)
+        traceback.print_exc()
+        return 1
+    _write_json(result_path, result)
+    return 0
+
+
+def _failure_result(scenario: Scenario, status: str, error: str) -> dict[str, Any]:
+    # A failed attempt must use the same dashboard series as a successful one.
+    device, dtype = _device_and_dtype_names(scenario)
+    return {
+        **_scenario_to_dict(scenario),
+        "scenario_id": scenario.scenario_id,
+        "status": status,
+        "error": error,
+        "device": device,
+        "dtype": dtype,
+        "torch": {"version": torch.__version__},
+    }
+
+
+def _validate_worker_result(
+    result: Any, scenario_id: str, scenario: Scenario | None = None
+) -> None:
+    if not isinstance(result, dict) or result.get("scenario_id") != scenario_id:
+        raise ValueError("worker result has the wrong scenario id")
+    status = result.get("status")
+    if status not in STATUS_VALUES:
+        raise ValueError(f"malformed status: {status!r}")
+    for name in (
+        "model",
+        "workload",
+        "execution",
+        "compiler_diagnostics",
+        "setup_device_peak",
+        "request_device_peak",
+        "output_summary",
+    ):
+        if (status == "success" or name in result) and not isinstance(
+            result.get(name), dict
+        ):
+            raise ValueError(f"malformed {name}: expected an object")
+    if "torch" in result:
+        info = result["torch"]
+        if (
+            not isinstance(info, dict)
+            or not isinstance(info.get("version"), str)
+            or not info["version"]
+        ):
+            raise ValueError("malformed torch metadata: expected a version string")
+    if status != "success":
+        if not isinstance(result.get("error"), str):
+            raise ValueError("failed worker result is missing an error message")
+        return
+
+    if result.get("mode") not in MODES:
+        raise ValueError(f"malformed mode: {result.get('mode')!r}")
+    for name, value in (
+        ("model.name", result["model"].get("name")),
+        ("execution.backend", result["execution"].get("backend")),
+        ("execution.dtype", result["execution"].get("dtype")),
+        ("dtype", result.get("dtype")),
+        ("device", result.get("device")),
+    ):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"malformed {name}: expected a nonempty string")
+    if result["workload"].get("output_boundary") not in OUTPUT_BOUNDARIES:
+        raise ValueError("malformed output boundary")
+    targets = result.get("compiled_targets", [])
+    if not isinstance(targets, list) or any(
+        not isinstance(target, str) for target in targets
+    ):
+        raise ValueError("malformed compiled targets")
+    if result["mode"] != "eager" and not targets:
+        raise ValueError("missing compiled targets")
+    graphs = result["compiler_diagnostics"].get("unique_graphs")
+    eager = result["mode"] == "eager"
+    if type(graphs) is not int or graphs < 0 or (graphs == 0) != eager:
+        raise ValueError("missing or inconsistent compiled graph count")
+    summary = result["output_summary"]
+    if (
+        not isinstance(summary.get("shape"), list)
+        or not isinstance(summary.get("dtype"), str)
+        or not isinstance(summary.get("sha256"), str)
+    ):
+        raise ValueError("missing output summary fields")
+    if scenario is not None:
+        declared = _scenario_to_dict(scenario)
+        for name in ("model", "workload", "execution", "mode"):
+            actual = json.dumps(result.get(name), sort_keys=True)
+            if actual != json.dumps(declared[name], sort_keys=True):
+                raise ValueError(f"worker result does not match requested {name}")
+        expected = dict(zip(("device", "dtype"), _device_and_dtype_names(scenario)))
+        for name, value in expected.items():
+            if result[name] != value:
+                raise ValueError(f"worker result has unexpected {name}: {result[name]}")
+
+    timings = {
+        name: [result.get(name)]
+        for name in (
+            "model_setup_s",
+            "compile_wrapper_setup_s",
+            "compile_time_s",
+            "first_request_s",
+            "steady_state_median_s",
+            "steady_state_mad_s",
+        )
+    }
+    samples = result.get("steady_state_samples_s")
+    repetitions = result["execution"].get("repetitions")
+    if (
+        type(repetitions) is not int
+        or repetitions < 1
+        or not isinstance(samples, list)
+        or len(samples) != repetitions
+    ):
+        raise ValueError("missing or wrong number of steady-state samples")
+    timings["steady_state_samples_s"] = samples
+    compiler_times = result["compiler_diagnostics"].get("compiler_times_s")
+    if not isinstance(compiler_times, dict):
+        raise ValueError("malformed compiler_times_s: expected an object")
+    timings.update(
+        {f"compiler_times_s.{name}": values for name, values in compiler_times.items()}
+    )
+    for name, values in timings.items():
+        if not isinstance(values, list) or any(
+            type(value) not in (int, float)
+            or value < 0
+            or (isinstance(value, float) and not math.isfinite(value))
+            for value in values
+        ):
+            raise ValueError(f"malformed {name}: expected finite non-negative values")
+    for phase in ("setup", "request"):
+        memory = result[f"{phase}_device_peak"]
+        for kind in ("allocated_bytes", "reserved_bytes"):
+            if kind not in memory:
+                raise ValueError(f"missing {phase} {kind}")
+            value = memory[kind]
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"malformed {phase} {kind}: {value!r}")
+
+
+def run_worker_process(
+    scenario: Scenario,
+    command: list[str],
+    result_path: str | Path,
+    log_path: str | Path,
+    timeout_s: float,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    log = Path(log_path)
+    result_file = Path(result_path)
+    pending_log = None
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        result_file.unlink(missing_ok=True)
+        # Keep both this worker's output and the previous log on interruption.
+        # A unique file also avoids following an existing symlink.
+        with tempfile.NamedTemporaryFile(
+            dir=log.parent, prefix=f"{log.stem}.", suffix=".pending.log", delete=False
+        ) as log_file:
+            pending_log = Path(log_file.name)
+            process = subprocess.Popen(
+                command,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=sys.platform != "win32",
+            )
+    except OSError as error:
+        if pending_log is not None:
+            with contextlib.suppress(OSError):
+                pending_log.unlink()
+        return _failure_result(scenario, "failed", f"could not start worker: {error}")
+    timed_out = False
+    try:
+        process.wait(timeout=timeout_s)
+    except BaseException as error:
+        error.add_note(f"Worker log: {pending_log}")
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                if sys.platform == "win32":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+            error.add_note(f"could not reap worker {process.pid}: {cleanup_error}")
+            raise error from cleanup_error
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+        timed_out = True
+    try:
+        pending_log.replace(log)
+    except OSError as error:
+        print(
+            f"Could not replace {log}: {error}. Worker log: {pending_log}",
+            file=sys.stderr,
+        )
+        log = pending_log
+    if timed_out:
+        return _failure_result(
+            scenario,
+            "timed_out",
+            f"worker exceeded {timeout_s:g}s; log: {log}",
+        )
+    # A worker that wrote its own result reports it, even if it then crashed.
+    if not result_file.exists() and process.returncode < 0:
+        signum = -process.returncode
+        status = "killed" if signum in (signal.SIGKILL, signal.SIGTERM) else "failed"
+        return _failure_result(
+            scenario,
+            status,
+            f"worker terminated by signal {signum}; log: {log}",
+        )
+    if not result_file.exists():
+        return _failure_result(
+            scenario,
+            "missing",
+            f"worker exited {process.returncode} without a result; log: {log}",
+        )
+    try:
+        result = json.loads(result_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"could not read worker result: {error}; log: {log}",
+        )
+    try:
+        _validate_worker_result(result, scenario.scenario_id, scenario)
+    except ValueError as error:
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"{error}; log: {log}",
+        )
+    if process.returncode and result.get("status") == "success":
+        return _failure_result(
+            scenario,
+            "malformed",
+            f"worker exited {process.returncode} but reported success; log: {log}",
+        )
+    if result["status"] != "success":
+        failure = _failure_result(
+            scenario, result["status"], f"{result['error']}; log: {log}"
+        )
+        failure["pid"] = process.pid
+        return failure
+    result.setdefault("torch", {"version": torch.__version__})
+    result["output_check"] = "not requested"
+    return result
+
+
+def validate_scenario_results(
+    declared_scenario_ids: list[str], results: list[dict[str, Any]]
+) -> list[str]:
+    errors = []
+    if len(declared_scenario_ids) != len(set(declared_scenario_ids)):
+        errors.append("declared scenario ids contain duplicates")
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for result in results:
+        scenario_id = result.get("scenario_id") if isinstance(result, dict) else None
+        if not isinstance(scenario_id, str):
+            errors.append("malformed result without a string scenario_id")
+            continue
+        by_id.setdefault(scenario_id, []).append(result)
+    for scenario_id in declared_scenario_ids:
+        matches = by_id.get(scenario_id, [])
+        if not matches:
+            errors.append(f"missing result for {scenario_id}")
+            continue
+        if len(matches) > 1:
+            errors.append(f"duplicate results for {scenario_id}")
+            continue
+        result = matches[0]
+        try:
+            _validate_worker_result(result, scenario_id)
+        except ValueError as error:
+            errors.append(f"malformed result for {scenario_id}: {error}")
+            continue
+        status = result["status"]
+        if status != "success":
+            errors.append(
+                f"{scenario_id} {status}: {result.get('error', 'unknown error')}"
+            )
+            continue
+    unexpected = set(by_id) - set(declared_scenario_ids)
+    for scenario_id in sorted(unexpected):
+        errors.append(f"unexpected result for {scenario_id}")
+    return errors
+
+
+# The legacy CLI below is retained until the worker and reporting paths are wired up.
 def compile_model(model, mode, block_types, backend="inductor"):
     from torch._higher_order_ops.invoke_subgraph import mark_compile_region
 
