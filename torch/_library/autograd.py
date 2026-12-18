@@ -25,19 +25,17 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
     name: str = f"GeneratedBackwardFor_{op._namespace}_{op._opname}_{op._overloadname}"
 
     schema = op._schema
-    is_out_op = utils.is_out(op)
-    has_kwarg_only_args = utils.has_kwarg_only_args(op._schema)
-    num_positional_args = sum(not a.kwarg_only for a in schema.arguments)
-    has_tensorlist_like_args = any(
-        utils.is_tensorlist_like_type(a.type)
-        for a in (*schema.arguments, *schema.returns)
-    )
-    # What utils.fill_defaults would add, computed once: schema.arguments
-    # builds new Argument objects on every access. A list default is mutable,
-    # so each call must get its own, and schemas with one use fill_defaults.
+    # Cache schema.arguments once: each access builds new Argument objects.
     arguments = schema.arguments
+    is_out_op = utils.is_out(op)
     positional_defaults = tuple(a.default_value for a in arguments if not a.kwarg_only)
     kwarg_only_defaults = {a.name: a.default_value for a in arguments if a.kwarg_only}
+    num_positional_args = len(positional_defaults)
+    has_kwarg_only_args = bool(kwarg_only_defaults)
+    has_tensorlist_like_args = any(
+        utils.is_tensorlist_like_type(a.type) for a in (*arguments, *schema.returns)
+    )
+    # A list default is mutable, so each call must get its own via fill_defaults.
     has_list_default = any(
         isinstance(d, list)
         for d in (*positional_defaults, *kwarg_only_defaults.values())

@@ -8127,7 +8127,12 @@ class ShapeEnv:
             if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
                 b = next(iter(tgt.free_symbols))
                 # Try to invert the equality
-                r = try_solve(sympy.Eq(a, tgt), b, floordiv_inequality=False)
+                r = try_solve(
+                    sympy.Eq(a, tgt),
+                    b,
+                    floordiv_inequality=False,
+                    bounds=self.bound_sympy,
+                )
                 if r is not None:
                     self.log.debug(
                         "set_replacement: solve for %s in %s == %s gives %s",
@@ -8380,7 +8385,12 @@ class ShapeEnv:
                 elif trivial_solve(rhs, lhs):
                     self._set_replacement(rhs, self._find(lhs), "trivial_rhs")
                 else:
-                    r = try_solve(expr, free[0], floordiv_inequality=False)
+                    r = try_solve(
+                        expr,
+                        free[0],
+                        floordiv_inequality=False,
+                        bounds=self.bound_sympy,
+                    )
                     if r is not None and all(
                         t.is_integer for t in sympy.preorder_traversal(r[1])
                     ):
@@ -9320,7 +9330,7 @@ class ShapeEnv:
                 # for jagged layout NestedTensors today
                 continue
 
-            r = try_solve(expr, symbol)
+            r = try_solve(expr, symbol, bounds=self.bound_sympy)
 
             if r is None or not (symbol.is_integer and r[1].is_integer):
                 # Range refinement only supports integer symbols for now.

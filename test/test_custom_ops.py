@@ -1597,7 +1597,10 @@ class TestCustomOp(CustomOpTestCaseBase):
             with self.assertRaisesRegex(TypeError, usage):
                 fn()
             for keyset in (1, None):
-                msg = f"{name}\\(\\) expected a DispatchKeySet"
+                msg = (
+                    f"{name}\\(\\) expected a DispatchKeySet as its first "
+                    f"argument, but got {type(keyset).__name__}"
+                )
                 with self.assertRaisesRegex(TypeError, msg):
                     fn(keyset, torch.ones(2))
 
@@ -1657,6 +1660,37 @@ class TestCustomOp(CustomOpTestCaseBase):
                 torch._C.DispatchKey.AutogradOther
             )
         )
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
+    def test_register_autograd_redispatch_no_grad(self):
+        # lib.define + register_autograd has no skip_if_no_grad, so a non-grad
+        # call goes through autograd_impl's redispatch_no_grad path.
+        lib = self.lib()
+        lib.define("register_autograd_redispatch_no_grad(Tensor x) -> Tensor")
+        autograd_excluded = []
+
+        def cpu_impl(x):
+            autograd_excluded.append(
+                torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    torch._C.DispatchKey.AutogradOther
+                )
+            )
+            return x + 1
+
+        lib.impl("register_autograd_redispatch_no_grad", cpu_impl, "CPU")
+        torch.library.register_autograd(
+            f"{self.test_ns}::register_autograd_redispatch_no_grad",
+            lambda ctx, grad: grad,
+            lib=lib,
+        )
+        op = self.ns().register_autograd_redispatch_no_grad.default
+        x = torch.ones(2)
+        for enabled in (False, True):
+            autograd_excluded.clear()
+            op._enable_pyobj_dispatch(enabled)
+            self.assertEqual(op(x), torch.full((2,), 2.0))
+            self.assertEqual(autograd_excluded, [True])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_custom_op_autograd_defaults(self):
@@ -6769,6 +6803,21 @@ Please use `add.register_fake` to add an fake impl.""",
         with self.assertRaisesRegex(RuntimeError, "may not alias"):
             numpy_sin_inplace(x)
 
+        @torch.library.custom_op("_torch_testing::f_list", mutates_args=())
+        def f_list(x: Tensor) -> list[Tensor]:
+            return [x.clone(), x.view(-1)]
+
+        with self.assertRaisesRegex(RuntimeError, "may not alias"):
+            f_list(x)
+
+        @torch.library.custom_op("_torch_testing::f_tuple", mutates_args=())
+        def f_tuple(x: Tensor) -> tuple[Tensor, Tensor]:
+            y = x.clone()
+            return y, y.view(-1)
+
+        with self.assertRaisesRegex(RuntimeError, "may not alias"):
+            f_tuple(x)
+
     def test_triton_op_function_is_the_users(self):
         def f(x: Tensor) -> Tensor:
             return x.clone()
@@ -7216,10 +7265,11 @@ Please use `add.register_fake` to add an fake impl.""",
     @skipIfTorchDynamo("Skip due to sys.refcount")
     def test_any_output_is_alias_to_input_or_output(self):
         test_fn = torch._C._any_output_is_alias_to_input_or_output
-        # Regression test on not leaking kwargs
+        # Regression test on not leaking kwargs (non-empty output ensures
+        # inps_kwargs is actually walked).
         t = torch.randn(2, 2)
         t_refcount = sys.getrefcount(t)
-        test_fn((t,), {"a": t}, ())
+        test_fn((t,), {"a": t}, (torch.randn(2, 2),))
         if sys.getrefcount(t) != t_refcount:
             raise AssertionError(f"refcount leak: {sys.getrefcount(t)} != {t_refcount}")
 
@@ -7311,7 +7361,7 @@ Please use `add.register_fake` to add an fake impl.""",
         # Outputs may not alias each other.
         self.assertTrue(test_fn((x,), {}, (y, y.view(-1))))
         self.assertTrue(test_fn((x,), {}, ([y, y.t()],)))
-        # Not next to each other in the outputs, nor (probably) by address.
+        # Outputs must be sorted before adjacent_find catches non-adjacent aliases.
         self.assertTrue(test_fn((x,), {}, (y, x + 1, y.view(-1))))
         xs = [torch.randn(1) for _ in range(100)]
         ys = [torch.randn(1) for _ in range(100)]
@@ -7319,6 +7369,9 @@ Please use `add.register_fake` to add an fake impl.""",
         self.assertTrue(test_fn((xs,), {}, (ys + [xs[57].view(-1)],)))
         # Reversed, so that the check can't rely on allocation order.
         self.assertTrue(test_fn((xs[::-1],), {}, (ys + [xs[57].view(-1)],)))
+        self.assertTrue(test_fn((xs,), {}, (ys[::-1] + [ys[17].view(-1)],)))
+        with self.assertRaisesRegex(TypeError, "takes 3 arguments"):
+            test_fn((), {})
 
     def test_library_get_kernel(self):
         """Test registering a custom kernel, using it, then deregistering and verifying error."""
