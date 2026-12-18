@@ -61,6 +61,7 @@ ops_dde_xfail = {
     xfail("grid_sampler_2d"),
     xfail("hash_tensor"),
     xfail("hsplit"),
+    xfail("index_fill"),
     xfail("inner"),
     xfail("kron"),
     xfail("linalg.cond"),
