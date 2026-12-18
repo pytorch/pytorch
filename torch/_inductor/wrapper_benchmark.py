@@ -151,6 +151,10 @@ def benchmark_all_kernels(
         if benchmark_all_configs:
             if not hasattr(kernel_mod, "benchmark_all_configs"):
                 raise AssertionError("kernel_mod is missing benchmark_all_configs")
+            if not triton_kernel.launchers:
+                # The int64 version of a dual kernel is built without compiling, and
+                # benchmark_all_configs benchmarks its launchers.
+                triton_kernel.precompile()
             bench_result = kernel_mod.benchmark_all_configs(args)
             print(kernel_desc)
             for launcher, ms in bench_result.items():
