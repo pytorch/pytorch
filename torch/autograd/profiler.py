@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import copy
 import logging
+import os
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
@@ -23,6 +24,7 @@ from torch.autograd import (
     _kineto_step,
     _prepare_profiler,
     _ProfilerResult,
+    _stop_profiler_collection,
     _supported_activities,
     _toggle_collection_dynamic,
     DeviceType,
@@ -419,6 +421,11 @@ class profile:
         self._stats.profiler_enable_call_duration_us = int((t1 - t0) / 1000)
         self.profiling_start_time_ns = t1
 
+    def _stop_collection(self) -> None:
+        self.profiling_end_time_ns = perf_counter_ns()
+        _stop_profiler_collection()
+        _run_on_profiler_stop()
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.enabled:
             return
@@ -437,7 +444,9 @@ class profile:
         self.kineto_results = _disable_profiler()
         t1 = perf_counter_ns()
         self._stats.profiler_disable_call_duration_us = int((t1 - t0) / 1000)
-        self.profiling_end_time_ns = t0
+        # A window that _stop_collection() ended keeps its end.
+        if self.profiling_end_time_ns <= self.profiling_start_time_ns:
+            self.profiling_end_time_ns = t0
 
         _run_on_profiler_stop()
 
@@ -570,6 +579,29 @@ class profile:
             return self._function_events.export_chrome_trace(path)  # type: ignore[union-attr]
 
     export_chrome_trace.__doc__ = EventList.export_chrome_trace.__doc__
+
+    def export_perfetto_trace(self, path):
+        """
+        Exports the collected trace in Perfetto native protobuf (.pftrace) format.
+        Writes directly to ``path`` without compression.
+        """
+        if not kineto_available():
+            raise RuntimeError(
+                "export_perfetto_trace() requires PyTorch built with Kineto support"
+            )
+        kineto_results = getattr(self, "kineto_results", None)
+        if kineto_results is None:
+            raise RuntimeError(
+                "Profiler must be exited before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if path.endswith((".gz", ".zst")):
+            raise ValueError(
+                "Compressed output (.gz/.zst) is not supported by "
+                "torch.autograd.profiler.profile.export_perfetto_trace(); "
+                "use torch.profiler.profile.export_perfetto_trace() instead"
+            )
+        kineto_results.save_perfetto(path)
 
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()
