@@ -4,6 +4,7 @@ import dataclasses
 import importlib.metadata
 import json
 import sys
+import weakref
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     subtest,
     TestCase,
+    xfailIfTorchDynamo,
 )
 
 
@@ -49,6 +51,12 @@ class TestDiffusionCompileBenchmark(TestCase):
             num_threads=1,
         )
         return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
+
+    def _mock_toy_loader(self, **kwargs):
+        recipe = dataclasses.replace(
+            benchmark.RECIPES["toy"], loader=mock.Mock(**kwargs)
+        )
+        return mock.patch.dict(benchmark.RECIPES, toy=recipe)
 
     def test_invalid_mode_and_missing_region(self):
         model = torch.nn.Linear(2, 2)
@@ -196,7 +204,211 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(second["input"], [1])
         self.assertEqual(first_value, second_value)
 
+    @skipIfWrappedByDynamo
+    def test_device_initializes_before_setup_timing(self):
+        scenario = self._scenario("toy")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, device="cuda:0", num_threads=None
+            ),
+        )
+        calls = []
+        resolved = ("cuda:0", "float32", torch.float32)
+
+        def record(name):
+            return lambda device: calls.append((name, device))
+
+        with (
+            mock.patch.object(
+                benchmark, "_resolve_device_and_dtype", return_value=resolved
+            ),
+            mock.patch.object(
+                torch, "empty", side_effect=lambda size, device: record("init")(device)
+            ),
+            mock.patch.object(benchmark, "_synchronize", side_effect=record("sync")),
+            mock.patch.object(
+                benchmark, "_reset_device_memory", side_effect=record("reset")
+            ),
+            mock.patch.object(benchmark, "time") as timer,
+            self._mock_toy_loader(side_effect=RuntimeError("reached model setup")),
+            self.assertRaisesRegex(RuntimeError, "reached model setup"),
+        ):
+            timer.perf_counter.side_effect = lambda: calls.append(("timer", None))
+            benchmark.execute_scenario(scenario)
+        # Synchronizing and resetting peaks do not start the runtime of an indexed
+        # device, so without the explicit initialization setup would include it.
+        expected = [
+            ("init", "cuda:0"),
+            ("sync", "cuda:0"),
+            ("reset", "cuda:0"),
+            ("timer", None),
+        ]
+        self.assertEqual(calls, expected)
+
+    @parametrize("cudagraphs", (True, False))
+    def test_timed_request_cudagraph_boundary(self, cudagraphs):
+        output = object()
+
+        def make_request():
+            mark.assert_not_called()
+            return (), {}
+
+        def pipeline():
+            self.assertEqual(mark.call_count, int(cudagraphs))
+            return output
+
+        loaded = benchmark.LoadedPipeline(pipeline, None, make_request, ())
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin") as mark:
+            for _ in range(3):
+                mark.reset_mock()
+                _, result = benchmark._timed_request(
+                    loaded, "cpu", cudagraphs=cudagraphs
+                )
+                self.assertIs(result, output)
+                self.assertEqual(mark.call_count, int(cudagraphs))
+
+    @skipIfWrappedByDynamo
+    def test_measured_outputs_are_released_between_requests(self):
+        scenario = self._scenario("toy")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, warmups=1, repetitions=3, num_threads=None
+            ),
+        )
+        outputs = []
+
+        def pipeline():
+            if outputs:
+                self.assertIsNone(outputs[-1]())
+            value = torch.ones(1)
+            outputs.append(weakref.ref(value))
+            return {"images": value}
+
+        loaded = benchmark.LoadedPipeline(
+            pipeline, torch.nn.Identity(), lambda: ((), {}), ("images",)
+        )
+        with (
+            self._mock_toy_loader(return_value=loaded),
+            torch.random.fork_rng(devices=[]),
+        ):
+            benchmark.execute_scenario(scenario)
+        self.assertEqual(len(outputs), 5)
+
+    @skipIfWrappedByDynamo
+    @parametrize("mode", ("full", "regional", "hierarchical"))
+    def test_compiled_toy_matches_eager(self, mode):
+        scenario = self._scenario("toy")
+        execution = dataclasses.replace(
+            scenario.execution, num_threads=None, repetitions=2
+        )
+        eager = dataclasses.replace(scenario, execution=execution)
+        with torch.random.fork_rng(devices=[]):
+            expected = benchmark.execute_scenario(eager)
+            actual = benchmark.execute_scenario(dataclasses.replace(eager, mode=mode))
+        self.assertEqual(actual["output_summary"], expected["output_summary"])
+        self.assertEqual(len(actual["steady_state_samples_s"]), 2)
+        targets, entry_point = {
+            "full": (["ToyDenoiser"], None),
+            "regional": (["ToyBlock"], "model.compile_repeated_blocks"),
+            "hierarchical": (["ToyBlock"], "torch.compiler.nested_compile_region"),
+        }[mode]
+        self.assertEqual(actual["compiled_targets"], targets)
+        self.assertEqual(actual["regional_entry_point"], entry_point)
+        self.assertGreater(actual["compile_time_s"], 0)
+        self.assertEqual(expected["compile_time_s"], 0)
+
+    @skipIfWrappedByDynamo
+    def test_steady_state_recompilation_is_rejected(self):
+        scenario = self._scenario("toy", "full")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, repetitions=2, num_threads=None
+            ),
+        )
+        model = torch.nn.Linear(4, 4)
+        rows = iter((1, 2, 3))
+
+        def make_request():
+            return (torch.randn(next(rows), 4),), {}
+
+        loaded = benchmark.LoadedPipeline(model, model, make_request, ())
+        with (
+            self._mock_toy_loader(return_value=loaded),
+            self.assertRaisesRegex(RuntimeError, "during steady-state measurement"),
+        ):
+            benchmark.execute_scenario(scenario)
+
+    @skipIfTorchDynamo("the test patches global Dynamo counters")
+    @parametrize("case", ("captured", "empty", "skipped"))
+    def test_cudagraph_diagnostics(self, case):
+        from torch._dynamo.utils import counters
+
+        captured = case != "empty"
+        leaf = SimpleNamespace(graph=object() if captured else None, children={})
+        child = SimpleNamespace(
+            graph=object() if captured else None, children={1: [leaf]}
+        )
+        root = SimpleNamespace(graph=None, children={0: [child]})
+        manager = SimpleNamespace(get_roots=lambda: iter([root]))
+        module = SimpleNamespace(get_manager=lambda *args, **kwargs: manager)
+        values = {
+            "stats": {"unique_graphs": 1},
+            "inductor": {"cudagraph_skips": int(case == "skipped")},
+        }
+        with (
+            mock.patch.dict(counters, values, clear=True),
+            mock.patch.dict(sys.modules, {"torch._inductor.cudagraph_trees": module}),
+        ):
+            if case == "captured":
+                diagnostics = benchmark._compiler_diagnostics("full", "cuda:0", True)
+                self.assertEqual(diagnostics["cudagraph_capture_count"], 2)
+            else:
+                message = "skipped them 1 time" if captured else "no graph capture"
+                with self.assertRaisesRegex(RuntimeError, message):
+                    benchmark._compiler_diagnostics("full", "cuda:0", True)
+
+    @skipIfWrappedByDynamo
+    def test_hierarchical_requires_nested_region_before_warmup(self):
+        scenario = self._scenario("toy", "hierarchical")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, warmups=1, num_threads=None
+            ),
+        )
+        with (
+            torch.random.fork_rng(devices=[]),
+            mock.patch.object(torch.compiler, "nested_compile_region", lambda fn: fn),
+            mock.patch.object(
+                benchmark, "_timed_request", wraps=benchmark._timed_request
+            ) as request,
+            self.assertRaisesRegex(RuntimeError, "no nested region"),
+        ):
+            benchmark.execute_scenario(scenario)
+        request.assert_called_once()
+
     # Dynamo cannot trace the bytes buffer exported by Pillow to NumPy.
+    @xfailIfTorchDynamo
+    def test_extract_tensor_handles_pipeline_outputs(self):
+        import numpy as np
+        from PIL import Image
+
+        pixels = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
+        expected = torch.from_numpy(pixels).expand(2, 2, 2, 3)
+        fields = ("images", "frames")
+        for output in (
+            {"images": [Image.fromarray(pixels)] * 2},
+            SimpleNamespace(frames=np.stack([pixels, pixels])),
+        ):
+            self.assertEqual(benchmark._extract_tensor(output, fields), expected)
+        stacked = benchmark._extract_tensor((torch.ones(3), torch.ones(3)), fields)
+        self.assertEqual(stacked, torch.ones(2, 3))
+        with self.assertRaisesRegex(TypeError, "cannot extract a tensor"):
+            benchmark._extract_tensor(object(), fields)
+
     # File names from the pinned revisions; "unused" files must not be downloaded.
     @parametrize(
         "name,needed,unused",
@@ -335,17 +547,24 @@ class TestDiffusionCompileBenchmark(TestCase):
         "name,missing",
         (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
     )
-    def test_video_dependencies(self, name, missing):
+    def test_video_dependencies_checked_before_download(self, name, missing):
         def version(package):
             if package == missing:
                 raise importlib.metadata.PackageNotFoundError(package)
             return "installed"
 
+        scenario = self._scenario(name)
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(scenario.execution, num_threads=None),
+        )
         with (
             mock.patch.object(importlib.metadata, "version", side_effect=version),
+            mock.patch.object(benchmark, "_prefetch") as prefetch,
             self.assertRaisesRegex(ImportError, f"Install {missing}"),
         ):
-            benchmark._dependency_versions(benchmark.RECIPES[name].model.dependencies)
+            benchmark.execute_scenario(scenario)
+        prefetch.assert_not_called()
 
     def test_auraflow_uses_prefetched_config(self):
         recipe = benchmark.RECIPES["auraflow"]
