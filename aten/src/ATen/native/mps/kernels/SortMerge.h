@@ -176,6 +176,142 @@ inline T sort_shuffle_xor(T v, ushort delta) {
   return as_type<T>(ulong(lo) | (ulong(hi) << 32));
 }
 
+// Order-preserving bijection between narrow integer types (<= 2 bytes) and
+// ushort so (key, ushort idx) packs into a single 32-bit uint for bitonic sort.
+template <typename T, ::metal::enable_if_t<::metal::is_same_v<T, bool>, bool> = true>
+inline ushort to_order_key16(T v, bool desc) {
+  return ushort(v) ^ ushort(desc ? 1u : 0u);
+}
+
+template <typename T, ::metal::enable_if_t<::metal::is_same_v<T, bool>, bool> = true>
+inline T from_order_key16(ushort k, bool desc) {
+  return bool(k ^ ushort(desc ? 1u : 0u));
+}
+
+template <typename T,
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && !::metal::is_same_v<T, bool> && sizeof(T) <= 2,
+                               bool> = true>
+inline ushort to_order_key16(T v, bool desc) {
+  using U = ::metal::conditional_t<sizeof(T) == 1, uchar, ushort>;
+  constexpr U sign_bit = U(1u << (sizeof(T) * 8 - 1));
+  U u = as_type<U>(v);
+  if (::metal::is_signed_v<T>) {
+    u ^= sign_bit;
+  }
+  if (desc) {
+    u = U(~u);
+  }
+  return ushort(u);
+}
+
+template <typename T,
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && !::metal::is_same_v<T, bool> && sizeof(T) <= 2,
+                               bool> = true>
+inline T from_order_key16(ushort k, bool desc) {
+  using U = ::metal::conditional_t<sizeof(T) == 1, uchar, ushort>;
+  constexpr U sign_bit = U(1u << (sizeof(T) * 8 - 1));
+  U u = U(k);
+  if (desc) {
+    u = U(~u);
+  }
+  if (::metal::is_signed_v<T>) {
+    u ^= sign_bit;
+  }
+  return as_type<T>(u);
+}
+
+inline void cas_packed32_local(thread uint& a, thread uint& b) {
+  const uint lo = ::metal::min(a, b);
+  const uint hi = ::metal::max(a, b);
+  a = lo;
+  b = hi;
+}
+
+template <ushort LANE_MASK>
+inline void cas_packed32_lane(thread uint (&kv)[4], bool is_low) {
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    const uint a = kv[i];
+    const uint b = simd_shuffle_xor(a, LANE_MASK);
+    kv[i] = is_low ? ::metal::min(a, b) : ::metal::max(a, b);
+  }
+}
+
+inline void cond_reverse4_u32(thread uint (&kv)[4], bool rev) {
+  if (rev) {
+    uint t = kv[0];
+    kv[0] = kv[3];
+    kv[3] = t;
+    t = kv[1];
+    kv[1] = kv[2];
+    kv[2] = t;
+  }
+}
+
+inline void local_merge4_packed32(thread uint (&kv)[4]) {
+  cas_packed32_local(kv[0], kv[2]);
+  cas_packed32_local(kv[1], kv[3]);
+  cas_packed32_local(kv[0], kv[1]);
+  cas_packed32_local(kv[2], kv[3]);
+}
+
+template <ushort LANE_OFF, ::metal::enable_if_t<(LANE_OFF == 0), bool> = true>
+inline void symxor_packed32_submerge(thread uint (& /*kv*/)[4], uint /*lane*/) {}
+
+template <ushort LANE_OFF, ::metal::enable_if_t<(LANE_OFF > 0), bool> = true>
+inline void symxor_packed32_submerge(thread uint (&kv)[4], uint lane) {
+  cas_packed32_lane<LANE_OFF>(kv, (lane & uint(LANE_OFF)) == 0);
+  symxor_packed32_submerge<LANE_OFF / 2>(kv, lane);
+}
+
+template <ushort LANE_K>
+inline void symxor_packed32_stage(thread uint (&kv)[4], uint lane) {
+  constexpr ushort HALF_K = LANE_K / 2;
+  const bool is_low = (lane & uint(HALF_K)) == 0;
+  cond_reverse4_u32(kv, !is_low);
+  cas_packed32_lane<ushort(LANE_K - 1)>(kv, is_low);
+  cond_reverse4_u32(kv, !is_low);
+  symxor_packed32_submerge<HALF_K / 2>(kv, lane);
+  local_merge4_packed32(kv);
+}
+
+// Fast path for <= 2-byte integer types (including keyed half/bfloat) with
+// ushort indices: pack (order_key16(v) << 16) | idx into a single uint32.
+// Halves simd_shuffle_xor ops and turns every comparator into hardware
+// umin/umax; automatically stable and padding-safe because padding's extremum
+// key paired with sentinel idx ~ushort(0) strictly exceeds every real pair.
+template <typename T,
+          typename IdxT,
+          bool STABLE,
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && sizeof(T) <= 2 && sizeof(IdxT) == 2, bool> = true>
+inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
+  static_assert(!::metal::is_signed_v<IdxT>, "IdxT must be unsigned");
+  uint kv[4];
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    kv[i] = (uint(to_order_key16(v[i], desc)) << 16) | uint(idx[i]);
+  }
+
+  // Optimal 5-comparator in-register ascending sort.
+  cas_packed32_local(kv[0], kv[1]);
+  cas_packed32_local(kv[2], kv[3]);
+  cas_packed32_local(kv[0], kv[2]);
+  cas_packed32_local(kv[1], kv[3]);
+  cas_packed32_local(kv[1], kv[2]);
+
+  symxor_packed32_stage<2>(kv, lane);
+  symxor_packed32_stage<4>(kv, lane);
+  symxor_packed32_stage<8>(kv, lane);
+  symxor_packed32_stage<16>(kv, lane);
+  symxor_packed32_stage<32>(kv, lane);
+
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    v[i] = from_order_key16<T>(ushort(kv[i] >> 16), desc);
+    idx[i] = IdxT(kv[i] & 0xFFFFu);
+  }
+}
+
 template <typename T, typename IdxT, bool STABLE>
 inline void bitonic_cas_local(thread T& lo_v, thread IdxT& lo_i, thread T& hi_v, thread IdxT& hi_i, bool desc) {
   const bool do_swap = bitonic_should_swap<STABLE>(lo_v, lo_i, hi_v, hi_i, desc);
@@ -223,7 +359,27 @@ inline void cond_reverse4(thread T (&v)[4], thread IdxT (&idx)[4], bool rev) {
   }
 }
 
-template <typename T, typename IdxT, bool STABLE>
+// General cross-lane CAS: pack 4 ushort indices into 2 uint32 shuffles when
+// sizeof(IdxT) == 2 to halve index shuffle instructions.
+template <typename T, typename IdxT, bool STABLE, ::metal::enable_if_t<sizeof(IdxT) == 2, bool> = true>
+inline void bitonic_cas_lane(thread T (&v)[4], thread IdxT (&idx)[4], bool is_low, ushort lane_mask, bool desc) {
+  static_assert(!::metal::is_signed_v<IdxT>, "IdxT must be unsigned");
+  const uint ip01 = simd_shuffle_xor(uint(idx[0]) | (uint(idx[1]) << 16), lane_mask);
+  const uint ip23 = simd_shuffle_xor(uint(idx[2]) | (uint(idx[3]) << 16), lane_mask);
+  const IdxT ip[4] = {IdxT(ip01), IdxT(ip01 >> 16), IdxT(ip23), IdxT(ip23 >> 16)};
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    const T vi = v[i];
+    const IdxT ii = idx[i];
+    const T vp = sort_shuffle_xor(vi, lane_mask);
+    const bool take = is_low ? bitonic_should_swap<STABLE>(vi, ii, vp, ip[i], desc)
+                             : bitonic_should_swap<STABLE>(vp, ip[i], vi, ii, desc);
+    v[i] = take ? vp : vi;
+    idx[i] = take ? ip[i] : ii;
+  }
+}
+
+template <typename T, typename IdxT, bool STABLE, ::metal::enable_if_t<sizeof(IdxT) != 2, bool> = true>
 inline void bitonic_cas_lane(thread T (&v)[4], thread IdxT (&idx)[4], bool is_low, ushort lane_mask, bool desc) {
 #pragma unroll
   for (short i = 0; i < 4; ++i) {
@@ -274,13 +430,15 @@ inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lan
   symxor_gen_stage<T, IdxT, 32, STABLE>(v, idx, lane, desc);
 }
 
-// Loop-rolled SymXOR fallback for non-32-bit keys: bounds register pressure so
-// maxTotalThreadsPerThreadgroup stays 1024 across all TPTG=1024 instantiations
-// (e.g. mb_sort_block_bfloat_tptg1024).
+// Loop-rolled SymXOR fallback for 64-bit keys and narrow keys with uint32
+// indices: bounds register pressure so maxTotalThreadsPerThreadgroup stays 1024
+// across all TPTG=1024 instantiations (e.g. mb_sort_block_bfloat_tptg1024).
 template <typename T,
           typename IdxT,
           bool STABLE,
-          ::metal::enable_if_t<!(sizeof(T) == 4 && sizeof(IdxT) <= 4), bool> = true>
+          ::metal::enable_if_t<!(!::metal::is_floating_point_v<T> && sizeof(T) <= 2 && sizeof(IdxT) == 2) &&
+                                   !(sizeof(T) == 4 && sizeof(IdxT) <= 4),
+                               bool> = true>
 inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
   bitonic_local_sort4<T, IdxT, STABLE>(v, idx, desc);
 
