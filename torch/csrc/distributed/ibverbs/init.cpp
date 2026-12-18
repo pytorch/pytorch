@@ -16,6 +16,13 @@ namespace {
 using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
+constexpr unsigned int kQpAccess = abi::IBV_ACCESS_LOCAL_WRITE |
+    abi::IBV_ACCESS_REMOTE_WRITE | abi::IBV_ACCESS_REMOTE_READ |
+    abi::IBV_ACCESS_REMOTE_ATOMIC;
+// Without relaxed ordering, NIC writes into GPU memory on GB200 can stall
+// behind each other and overflow the RoCE receive buffer.
+constexpr unsigned int kMrAccess = kQpAccess | abi::IBV_ACCESS_RELAXED_ORDERING;
+
 py::handle ibverbsErrorType;
 
 py::bytes gidBytes(const Gid& gid) {
@@ -84,6 +91,19 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
     }
   });
 
+  auto pyAccessFlags = bindEnum<abi::ibv_access_flags>(
+      m,
+      "IntFlag",
+      "AccessFlags",
+      R"(Memory region and queue pair access flags (``ibv_access_flags``).)",
+      {{"LOCAL_WRITE", abi::IBV_ACCESS_LOCAL_WRITE},
+       {"REMOTE_WRITE", abi::IBV_ACCESS_REMOTE_WRITE},
+       {"REMOTE_READ", abi::IBV_ACCESS_REMOTE_READ},
+       {"REMOTE_ATOMIC", abi::IBV_ACCESS_REMOTE_ATOMIC},
+       {"RELAXED_ORDERING", abi::IBV_ACCESS_RELAXED_ORDERING}});
+  m.attr("DEFAULT_QP_ACCESS") = pyAccessFlags(kQpAccess);
+  m.attr("DEFAULT_MR_ACCESS") = pyAccessFlags(kMrAccess);
+
   bindEnum<abi::ibv_mtu>(
       m,
       "IntEnum",
@@ -134,6 +154,23 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
 Supports the context-manager protocol (``with open_device(...) as ctx:``).
 Child resources hold a reference to their parent context; :meth:`close` raises
 ``RuntimeError`` while any child resource remains open.)");
+  auto pyPd = py::class_<
+      ProtectionDomain,
+      IntrusivePtrNoGilDestructor<ProtectionDomain>>(
+      m,
+      "ProtectionDomain",
+      R"(RDMA protection domain (``ibv_pd``) scoping memory regions and queue pairs.
+
+Supports the context-manager protocol. :meth:`close` raises ``RuntimeError``
+while any child memory region or queue pair remains open.)");
+  auto pyMr =
+      py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
+          m,
+          "MemoryRegion",
+          R"(Registered RDMA memory region (``ibv_mr``).
+
+Supports the context-manager protocol. Keep the underlying buffer alive
+until :meth:`close` completes and peers have stopped accessing it.)");
 
   m.def(
        "is_available",
@@ -367,6 +404,13 @@ Returns:
           &Context::queryDevice,
           NoGil(),
           R"(Query device capabilities (``ibv_query_device``) and return a :class:`DeviceAttr`.)")
+      .def(
+          "alloc_pd",
+          [](Context& c) {
+            return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
+          },
+          NoGil(),
+          R"(Allocate a :class:`ProtectionDomain` (``ibv_alloc_pd``) on this context.)")
       .def("__enter__", [](py::object self) { return self; })
       .def(
           "__exit__",
@@ -376,6 +420,132 @@ Returns:
           })
       .def("__repr__", [](Context& c) {
         return "Context(name='" + c.name() + "')";
+      });
+
+  pyPd.def_property_readonly(
+          "context",
+          [](const ProtectionDomain& pd) {
+            return IntrusivePtrNoGilDestructor<Context>(pd.context());
+          },
+          R"(Parent :class:`Context` of this protection domain.)")
+      .def_property_readonly(
+          "closed",
+          py::cpp_function(&ProtectionDomain::closed, NoGil()),
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &ProtectionDomain::close,
+          NoGil(),
+          R"(Deallocate the ``ibv_pd``. Idempotent.
+
+Raises:
+    RuntimeError: If any child memory region or queue pair is still open.
+    IbVerbsError: If ``ibv_dealloc_pd`` fails.)")
+      .def(
+          "reg_mr",
+          [](ProtectionDomain& pd,
+             uint64_t addr,
+             size_t length,
+             unsigned int access) {
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
+                pd.regMr(addr, length, access));
+          },
+          py::arg("addr"),
+          py::arg("length"),
+          py::arg("access") = kMrAccess,
+          NoGil(),
+          R"(
+Register a host virtual address range with the NIC (``ibv_reg_mr``).
+
+The caller must keep the backing memory alive until the returned
+:class:`MemoryRegion` is closed.
+
+Args:
+    addr (int): Start host virtual address (e.g. ``tensor.data_ptr()``).
+    length (int): Positive length in bytes.
+    access (int): Bitmask of :class:`AccessFlags` (default: ``DEFAULT_MR_ACCESS``).
+
+Returns:
+    MemoryRegion: Registered memory region.
+)")
+      .def(
+          "reg_dmabuf_mr",
+          [](ProtectionDomain& pd,
+             uint64_t offset,
+             size_t length,
+             uint64_t iova,
+             int fd,
+             unsigned int access) {
+            return IntrusivePtrNoGilDestructor<MemoryRegion>(
+                pd.regDmabufMr(offset, length, iova, fd, access));
+          },
+          py::arg("offset"),
+          py::arg("length"),
+          py::arg("iova"),
+          py::arg("fd"),
+          py::kw_only(),
+          py::arg("access") = kMrAccess,
+          NoGil(),
+          R"(
+Register a DMA-BUF file descriptor range (``ibv_reg_dmabuf_mr``).
+
+Requires ``libibverbs`` with ``ibv_reg_dmabuf_mr@IBVERBS_1.12`` (check symbol
+availability with :func:`has_dmabuf`) as well as kernel and provider DMA-BUF
+support. Does not take ownership of ``fd``; close ``fd`` after registration
+returns. Pass ``mr.iova`` (not ``mr.addr``) in work requests.
+
+Args:
+    offset (int): Byte offset within the DMA-BUF.
+    length (int): Positive length in bytes.
+    iova (int): I/O virtual address used by the NIC in work requests.
+    fd (int): Non-negative DMA-BUF file descriptor.
+    access (int): Bitmask of :class:`AccessFlags` (default: ``DEFAULT_MR_ACCESS``).
+
+Returns:
+    MemoryRegion: Registered DMA-BUF memory region.
+)")
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](ProtectionDomain& pd, py::args) {
+        py::gil_scoped_release release;
+        pd.close();
+      });
+
+  pyMr.def_property_readonly(
+          "closed",
+          py::cpp_function(&MemoryRegion::closed, NoGil()),
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &MemoryRegion::close,
+          NoGil(),
+          R"(Deregister the ``ibv_mr`` (``ibv_dereg_mr``). Idempotent.)")
+      .def_property_readonly(
+          "iova",
+          py::cpp_function(&MemoryRegion::iova, NoGil()),
+          R"(I/O virtual address to pass in work requests (local and remote).
+
+Prefer ``iova`` over ``addr``: for DMA-BUF registrations, ``libibverbs``
+stores the DMA-BUF offset in ``addr`` instead of the virtual address.)")
+      .def_property_readonly(
+          "addr",
+          py::cpp_function(&MemoryRegion::addr, NoGil()),
+          R"(Raw ``ibv_mr.addr`` value (host address for ``reg_mr``, DMA-BUF offset for ``reg_dmabuf_mr``).)")
+      .def_property_readonly(
+          "length",
+          py::cpp_function(&MemoryRegion::length, NoGil()),
+          R"(Registered length in bytes.)")
+      .def_property_readonly(
+          "lkey",
+          py::cpp_function(&MemoryRegion::lkey, NoGil()),
+          R"(32-bit local memory key for local scatter/gather entries.)")
+      .def_property_readonly(
+          "rkey",
+          py::cpp_function(&MemoryRegion::rkey, NoGil()),
+          R"(32-bit remote memory key to share with peers for RDMA read/write/atomic ops.)")
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](MemoryRegion& mr, py::args) {
+        py::gil_scoped_release release;
+        mr.close();
       });
 
   initialized = true;
