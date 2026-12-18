@@ -28,6 +28,7 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCUDA,
     OpDTypes,
     ops,
     precisionOverride,
@@ -70,6 +71,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     TEST_SCIPY,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
@@ -1409,10 +1411,13 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertEqual(actual, expect)
 
     @dtypes(torch.bfloat16, torch.half, torch.float32, torch.float64)
-    def test_divide_by_zero_rounding(self, device, dtype):
+    @parametrize("rounding_mode", (None, "floor", "trunc"))
+    @parametrize("denominator", ("scalar", "cpu_tensor", "device_tensor"))
+    def test_divide_by_zero_rounding(self, device, dtype, rounding_mode, denominator):
         a = torch.tensor(
             [1.0, -1.0, 0, 0.1, -0.1, np.pi, -np.pi, np.inf, -np.inf, np.nan],
             dtype=dtype,
+            device=device,
         )
         exact_dtype = dtype != torch.bfloat16
         if exact_dtype:
@@ -1420,17 +1425,16 @@ class TestBinaryUfuncsDevice(TestCase):
         else:
             an = a.float().cpu().numpy()
 
-        zero = torch.zeros_like(a)
-
-        # NOTE: NumPy's floor_divide rounding changed in 1.20.0 to be consistent with divide
+        zero = (
+            0
+            if denominator == "scalar"
+            else torch.tensor(0.0, dtype=dtype)
+            if denominator == "cpu_tensor"
+            else torch.zeros_like(a)
+        )
         expect = np.divide(an, 0)
-        for rounding_mode in (None, "floor"):
-            # CPU scalar
-            actual = torch.divide(a, 0, rounding_mode=rounding_mode)
-            self.assertEqual(actual, expect, exact_dtype=exact_dtype)
-            # Device tensor
-            actual = torch.divide(a, zero, rounding_mode=rounding_mode)
-            self.assertEqual(actual, expect, exact_dtype=exact_dtype)
+        actual = torch.divide(a, zero, rounding_mode=rounding_mode)
+        self.assertEqual(actual, expect, exact_dtype=exact_dtype)
 
     @dtypes(*all_types_and(torch.half))
     @dtypesIfXPU(*all_types())
@@ -1518,13 +1522,45 @@ class TestBinaryUfuncsDevice(TestCase):
 
     @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16)
-    def test_division_by_scalar(self, device, dtype):
+    @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @parametrize("host", (False, subtest(True, decorators=[onlyCUDA])))
+    @parametrize("explicit_mode", (False, True))
+    @parametrize("edges", (False, subtest(True, decorators=[onlyCUDA])))
+    def test_division_by_scalar(
+        self,
+        device: str,
+        dtype: torch.dtype,
+        host: bool,
+        explicit_mode: bool,
+        edges: bool,
+    ) -> None:
         num = torch.rand(1024, device=device, dtype=dtype)
-        denom = torch.logspace(-4, 4, steps=20)
-        denom = [d.item() for d in denom]
-        res = [num / d for d in denom]
-        ref = [num * (1 / d) for d in denom]
+        denom = [d.item() for d in torch.logspace(-4, 4, steps=20)]
+        if edges:
+            denom = [1.0001234, 16777217, 0.0, -0.0, math.inf, -math.inf, math.nan]
+        divide = (
+            partial(torch.div, rounding_mode=None)
+            if explicit_mode
+            else operator.truediv
+        )
+        res = [
+            divide(
+                num,
+                torch.tensor(
+                    d, dtype=torch.int64 if isinstance(d, int) else torch.float64
+                )
+                if host
+                else d,
+            )
+            for d in denom
+        ]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ref = [num * np.divide(1.0, d).item() for d in denom]
         self.assertEqual(res, ref, atol=0, rtol=0)
+        self.assertEqual(
+            [torch.signbit(r.nan_to_num()) for r in res],
+            [torch.signbit(r.nan_to_num()) for r in ref],
+        )
 
     # Tests that trying to add, inplace, a device tensor to a CPU tensor
     #   throws the correct error message

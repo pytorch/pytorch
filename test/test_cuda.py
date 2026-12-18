@@ -4728,6 +4728,8 @@ torch.cuda.synchronize()
             raise unittest.SkipTest(
                 f"{name} needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
             ) from None
+        # Capture native memory nodes for the rewrite hooks.
+        self.enterContext(torch.backends.python_native.cutedsl.disabled())
 
     def _graph_node_neighbours(self, node):
         from cuda.bindings import driver as drv
