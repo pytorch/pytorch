@@ -1699,6 +1699,7 @@ class Reduction(Loops):
         warp. Targeting 28 one-warp CTAs per SM and rounding down to an eight-way
         split quantum reproduces the useful measured split band without a split
         sweep. The result is also bounded by FP32 workspace traffic and capacity.
+        Static depths that are multiples of 512 keep >= 128 rows (>= 8 splits).
         """
         first_stage_xblock = 128
         target_ctas_per_sm = 28
@@ -1714,7 +1715,7 @@ class Reduction(Loops):
         # the BF16 input's 2*R*X bytes, S <= R/64 keeps this below 6.25%.
         # When R/64 is itself a legal split, it leaves 64 rows per split and the
         # first stage becomes a slower persistent reduction, so keep at least
-        # 128 rows; depths of 1024-2047 still split eight ways.
+        # 128 rows (e.g. 1024 and 1536 split eight ways, 1088 sixteen).
         rows_per_split_aligned = (
             reduction_numel_is_static
             and reduction_numel_hint % (64 * split_quantum) == 0
@@ -1739,7 +1740,8 @@ class Reduction(Loops):
         numel_hint: int,
         split: int,
         reduction_numel_is_static: bool = True,
-        num_sm: int | None = None,
+        *,
+        num_sm: int,
     ) -> bool:
         """Whether a split of ``split`` beats the one-pass plan for this shape.
 
@@ -1753,11 +1755,8 @@ class Reduction(Loops):
         symbolic depth cannot be known to be aligned at runtime, so it is
         treated as having a tail instead of deciding from its hint.
         """
-        few_outputs = (
-            num_sm is not None
-            and Reduction._is_experimental_large_output_outer_few_outputs(
-                reduction_numel_hint, numel_hint, num_sm
-            )
+        few_outputs = Reduction._is_experimental_large_output_outer_few_outputs(
+            reduction_numel_hint, numel_hint, num_sm
         )
         return (
             (
@@ -1778,9 +1777,16 @@ class Reduction(Loops):
     def _is_experimental_large_output_outer_few_outputs(
         reduction_numel_hint: int, numel_hint: int, num_sm: int
     ) -> bool:
-        """Under two 128-wide one-pass CTAs per SM: the one-pass plan is
-        latency-bound, so a split wins at any depth of at least 1024."""
+        """Under two 128-wide (first-stage XBLOCK) one-pass CTAs per SM the
+        one-pass plan is latency-bound, so a split wins at any depth >= 1024."""
         return reduction_numel_hint >= 1024 and numel_hint < 2 * 128 * num_sm
+
+    @staticmethod
+    def _is_experimental_large_output_outer_default_mode_outputs(
+        numel_hint: int, num_sm: int
+    ) -> bool:
+        """Default-mode band: under 3/4 of one 128-wide one-pass CTA per SM."""
+        return 4 * numel_hint < 3 * 128 * num_sm
 
     @staticmethod
     def num_splits(
@@ -1909,7 +1915,8 @@ class Reduction(Loops):
             numel, numel_hint
         )
         structural_plan_allowed = (
-            should_split
+            config.triton.enable_experimental_large_output_outer_reductions
+            and should_split
             and (
                 not config.triton.autotune_experimental_large_output_outer_reductions
                 or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
@@ -1918,6 +1925,16 @@ class Reduction(Loops):
             and not config.batch_invariant
             and not torch.are_deterministic_algorithms_enabled()
         )
+        if not config.max_autotune:
+            # Measured devices and band only; static outputs bound the workspace.
+            structural_plan_allowed = (
+                structural_plan_allowed
+                and props.cc in (100, 103)
+                and numel_static
+                and Reduction._is_experimental_large_output_outer_default_mode_outputs(
+                    numel_hint, num_sm
+                )
+            )
         preserve_large_outer_hint = (
             (config.max_autotune or structural_plan_allowed)
             and reduction_type == "sum"
@@ -2147,6 +2164,9 @@ class Reduction(Loops):
                         num_sm=num_sm,
                     ):
                         return ReductionHint.OUTER, split
+                # Keep DEFAULT's configs and tiling for sums that do not split.
+                if not config.max_autotune:
+                    return ReductionHint.DEFAULT, 1
                 return ReductionHint.OUTER_NO_SPLIT, 1
             return ReductionHint.OUTER, outer_reduction_splits(
                 reduction_numel_hint, numel_hint

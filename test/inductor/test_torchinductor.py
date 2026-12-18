@@ -21471,17 +21471,18 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
         self.assertGreaterEqual(code.count("ReductionHint.OUTER"), 2)
         # Check the device-dependent split extents instead of a wrapper
-        # allocation's exact textual shape.
-        from torch._inductor.ir import Reduction
+        # allocation's exact textual shape (literal only for static sizes).
+        if not is_dynamic_shape_enabled():
+            from torch._inductor.ir import Reduction
 
-        split = Reduction._experimental_large_output_outer_split_factor(
-            5247,
-            32768,
-            torch.cuda.get_device_properties(self.device).multi_processor_count,
-        )
-        self.assertGreater(split, 1)
-        self.assertIn(f"r0_numel = {math.ceil(5247 / split)}", code)
-        self.assertIn(f"r0_numel = {split}", code)
+            split = Reduction._experimental_large_output_outer_split_factor(
+                5247,
+                32768,
+                torch.cuda.get_device_properties(self.device).multi_processor_count,
+            )
+            self.assertGreater(split, 1)
+            self.assertIn(f"r0_numel = {math.ceil(5247 / split)}", code)
+            self.assertIn(f"r0_numel = {split}", code)
 
         def simple(x):
             return x.float().sum(dim=0)
@@ -21532,43 +21533,69 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         }
     )
     @skipIfRocm
-    @skipIfXpu
-    @xfail_if_mps
     def test_experimental_large_outer_reduction_plan_without_max_autotune(self):
-        if self.device == "cpu":
-            self.skipTest("Skip for CPU device")
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("experimental large OUTER plan is restricted to SM100+")
+        if self.device != "cuda":
+            self.skipTest("the large OUTER plan is CUDA-only")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("without max-autotune the plan is limited to SM 10.0/10.3")
         num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
-        if 16384 >= 2 * 128 * num_sm:
-            self.skipTest("needs fewer than two 128-wide one-pass CTAs per SM")
+        from torch._inductor.ir import Reduction
 
-        # Few outputs at an aligned depth, tiled in 2D (no broadcast read).
-        x, y, z, w = (
-            torch.randn(2048, 16384, device=self.device, dtype=torch.bfloat16)
-            for _ in range(4)
-        )
+        in_band = Reduction._is_experimental_large_output_outer_default_mode_outputs
+        if not in_band(12288, num_sm) or in_band(16384, num_sm):
+            self.skipTest(
+                "needs 12288 outputs inside the default-mode band, 16384 outside"
+            )
 
         def f(x, y, z, w):
             return (x.float() * y.float() + z.float() * w.float()).sum(dim=0)
 
-        expected = f(x, y, z, w)
-        actual, source_codes = run_and_get_code(
-            torch.compile(f, fullgraph=True), x, y, z, w
-        )
-        self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
-        code = source_codes[0]
-        from torch._inductor.ir import Reduction
+        def num_reductions(code):
+            return code.count("@triton_heuristics.reduction(") + code.count(
+                "@triton_heuristics.persistent_reduction("
+            )
 
-        split = Reduction._experimental_large_output_outer_split_factor(
-            2048, 16384, num_sm
-        )
-        self.assertGreater(split, 1)
-        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
-        self.assertIn(f"r0_numel = {2048 // split}", code)
-        self.assertIn(f"r0_numel = {split}", code)
+        # Few outputs, tiled in 2D (no broadcast read): depth 2048 and depth
+        # 1536 (below the 2048 depth floor, so only the few-outputs rule admits it).
+        for depth in (2048, 1536):
+            torch._dynamo.reset()
+            x, y, z, w = (
+                torch.randn(depth, 12288, device=self.device, dtype=torch.bfloat16)
+                for _ in range(4)
+            )
+            expected = f(x, y, z, w)
+            actual, source_codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), x, y, z, w
+            )
+            self.assertEqual(expected, actual, atol=1e-2, rtol=1e-3)
+            code = source_codes[0]
+            self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", code)
+            if is_dynamic_shape_enabled():
+                # A symbolic output count has no compile-time workspace bound, so
+                # without max-autotune the sum stays one-pass.
+                self.assertEqual(num_reductions(code), 1)
+                continue
+            split = Reduction._experimental_large_output_outer_split_factor(
+                depth, 12288, num_sm
+            )
+            self.assertGreater(split, 1)
+            self.assertIn(f"r0_numel = {depth // split}", code)
+            self.assertIn(f"r0_numel = {split}", code)
 
-        # A cheap producer keeps the one-pass reduction.
+        # Outside the default-mode output band the sum stays one-pass.
+        torch._dynamo.reset()
+        wide = tuple(
+            torch.randn(2048, 16384, device=self.device, dtype=torch.bfloat16)
+            for _ in range(4)
+        )
+        actual_wide, wide_source_codes = run_and_get_code(
+            torch.compile(f, fullgraph=True), *wide
+        )
+        self.assertEqual(f(*wide), actual_wide, atol=1e-2, rtol=1e-3)
+        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", wide_source_codes[0])
+        self.assertEqual(num_reductions(wide_source_codes[0]), 1)
+
+        # A cheap producer keeps the one-pass reduction and its DEFAULT hint.
         def simple(x):
             return x.float().sum(dim=0)
 
@@ -21577,10 +21604,23 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         self.assertEqual(simple(x), actual_simple, atol=1e-2, rtol=1e-3)
         simple_code = simple_source_codes[0]
-        self.assertIn("ReductionHint.OUTER_NO_SPLIT", simple_code)
-        self.assertEqual(simple_code.count("@triton_heuristics.reduction("), 1)
+        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", simple_code)
+        self.assertEqual(num_reductions(simple_code), 1)
+
+        # The off switch keeps the one-pass reduction.
+        torch._dynamo.reset()
+        with config.patch(
+            {"triton.enable_experimental_large_output_outer_reductions": False}
+        ):
+            actual_off, off_source_codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), x, y, z, w
+            )
+        self.assertEqual(expected, actual_off, atol=1e-2, rtol=1e-3)
+        self.assertEqual(num_reductions(off_source_codes[0]), 1)
 
         # Autotune mode benchmarks the plan against one-pass at first use.
+        if is_dynamic_shape_enabled():
+            return
         torch._dynamo.reset()
         with config.patch(
             {"triton.autotune_experimental_large_output_outer_reductions": True}

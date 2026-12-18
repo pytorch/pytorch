@@ -407,7 +407,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 extra_configs.append(make_config(8, 128, num_warps=8))
             elif reduction_hint == ReductionHint.OUTER:
                 extra_configs.append(make_config(32, 32, num_warps=2))
-            elif reduction_hint == ReductionHint.DEFAULT:
+            elif config_reduction_hint == ReductionHint.DEFAULT:
                 extra_configs.append(make_config(8, 256, num_warps=2))
 
         tiny_config = make_config(
@@ -495,7 +495,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         # dimension here.
         large_output_outer_configs = (
             [make_config(128, 8, num_warps=1, min_num_warps=1)]
-            if not inductor_meta.get("deterministic")
+            if not is_deterministic_mode(inductor_meta)
             and reduction_hint == ReductionHint.OUTER
             and triton_meta["device"].type == "cuda"
             and torch.version.hip is None
@@ -522,10 +522,14 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 inner_configs.append(sm103_config)
             return configs + inner_configs + extra_configs
         elif reduction_hint == ReductionHint.OUTER:
-            # Without max-autotune, benchmark X128/R8 only where it can win: at
-            # least 512 one-warp CTAs, and not a single-load reduction of <=128 rows.
+            # Without max-autotune, X128/R8 only where it can win; x >= 65536 covers
+            # every plan first stage (>= 8192 outputs x 8 splits).
             short_single_load = inductor_meta.get("num_load", 0) == 1 and rnumel <= 128
-            if size_hints["x"] < 65536 or short_single_load:
+            if (
+                size_hints["x"] < 65536
+                or short_single_load
+                or triton_meta["device"].cc not in (100, 103)
+            ):
                 return configs + [outer_config] + extra_configs
             return configs + [outer_config] + extra_configs + large_output_outer_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
@@ -560,7 +564,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         ):
             result_configs.append(make_config(64, 128, num_warps=16))
 
-        result_configs += large_output_outer_configs
+        if inductor_meta.get("max_autotune"):
+            result_configs += large_output_outer_configs
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, inductor_meta

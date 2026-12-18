@@ -939,28 +939,26 @@ class TestTritonHeuristics(TestCase):
         self.assertTrue(should_use(2048, 16384, 16, num_sm=148))
         self.assertTrue(should_use(13184, 13312, 16, num_sm=148))
         self.assertTrue(should_use(1024, 16384, 16, num_sm=148))
-        self.assertFalse(should_use(2048, 16384, 16))
         self.assertFalse(should_use(1023, 16384, 16, num_sm=148))
+        self.assertTrue(should_use(2048, 37760, 16, num_sm=148))
         self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
         self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
-        # The plan's X128/R8/one-warp first stage (CUDA only) is offered
-        # without max-autotune too, but only where it can win.
-        if torch.version.hip is not None:
-            return
-        sm100 = DeviceProperties(
-            type="cuda",
-            index=0,
-            multi_processor_count=148,
-            cc=100,
-            major=10,
-            regs_per_multiprocessor=65536,
-            max_threads_per_multi_processor=2048,
-            max_threads_per_block=1024,
-            warp_size=32,
+        # Without max-autotune the plan is taken only under three quarters of
+        # one 128-wide one-pass CTA per SM.
+        in_band = Reduction._is_experimental_large_output_outer_default_mode_outputs
+        self.assertTrue(in_band(14207, 148))
+        self.assertFalse(in_band(14208, 148))
+
+    @skipIfRocm
+    def test_large_output_outer_first_stage_config(self):
+        # The plan's X128/R8/one-warp first stage is offered without
+        # max-autotune too, but only on measured devices and where it can win.
+        sm100 = self._fake_cuda_device_properties()._replace(
+            major=10, cc=100, multi_processor_count=148
         )
 
-        def outer_configs(max_autotune, x=262144, r=512, num_load=2):
+        def outer_configs(max_autotune, x=262144, r=512, num_load=2, device=sm100):
             return {
                 (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
                 for c in _reduction_configs(
@@ -970,15 +968,17 @@ class TestTritonHeuristics(TestCase):
                         "reduction_hint": ReductionHint.OUTER,
                         "num_load": num_load,
                     },
-                    triton_meta={"device": sm100},
+                    triton_meta={"device": device},
                 )
             }
 
         self.assertIn((128, 8, 1), outer_configs(max_autotune=False))
         self.assertIn((128, 8, 1), outer_configs(max_autotune=True))
-        self.assertNotIn((128, 8, 1), outer_configs(False, x=16384))
+        self.assertNotIn((128, 8, 1), outer_configs(False, x=32768))
         self.assertNotIn((128, 8, 1), outer_configs(False, r=128, num_load=1))
         self.assertIn((128, 8, 1), outer_configs(True, x=16384))
+        sm120 = sm100._replace(major=12, cc=120)
+        self.assertNotIn((128, 8, 1), outer_configs(False, device=sm120))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
