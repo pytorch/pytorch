@@ -32,6 +32,11 @@ C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4;
 // if its elements are not 4 adjacent ones of a row, it tries 2, then 1.
 C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
+// Reuse a strip of B across four rows without spilling fp32 accumulators.
+C10_METAL_CONSTEXPR int32_t kMppGemmSmallKRows = 4;
+// Up to four outer products are cheaper than setting up matmul2d on Apple7-9.
+C10_METAL_CONSTEXPR int32_t kMppGemmSmallKMax = 4;
+
 // Operand a simdgroup loads to registers before each step.
 enum class MppGemmStage : int32_t { None, A, B };
 
@@ -928,7 +933,6 @@ kernel void mpp_gemm_reduce(
   using namespace mpp_gemm;
   constexpr int strip = kMppGemmRowStoreBytes / sizeof(T);
   constexpr int packed_floats = kMppGemmRowStoreBytes / sizeof(float);
-  using Row = ::c10::metal::aligned_vector<T, strip>;
   using Packed = metal::packed_vec<float, packed_floats>;
   const int n0 = gid.x * strip, m = gid.y, batch = gid.z;
   if (n0 >= p.N || m >= p.M) {
@@ -953,6 +957,20 @@ kernel void mpp_gemm_reduce(
       }
     }
   }
+  mpp_gemm_store_row(v, C, bias, p, m, n0, cols, batch);
+}
+
+template <typename T, int strip>
+inline void mpp_gemm_store_row(
+    thread float (&v)[strip],
+    device T* C,
+    device const T* bias,
+    constant MppGemmParams& p,
+    int m,
+    int n0,
+    int cols,
+    int batch) {
+  using Row = ::c10::metal::aligned_vector<T, strip>;
   for (int j = 0; j < strip; ++j) {
     v[j] *= p.alpha;
   }
@@ -974,6 +992,43 @@ kernel void mpp_gemm_reduce(
     for (int j = 0; j < cols; ++j) {
       dst[j] = out.v[j];
     }
+  }
+}
+
+// For a short K, each thread accumulates a few outer products in registers,
+// reusing a strip of B across rows of C.
+template <typename T, bool TA, bool TB>
+kernel void mpp_gemm_small_k(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    constant MppGemmParams& p [[buffer(4)]],
+    device const T* bias [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  constexpr int rows = kMppGemmSmallKRows;
+  constexpr int strip = kMppGemmRowStoreBytes / sizeof(T);
+  const int m = gid.y * rows, n = gid.x * strip;
+  const int cols = min(strip, p.N - n);
+  A += int64_t(gid.z) * p.a_plane_rows * p.lda;
+  B += int64_t(gid.z) * p.b_plane_rows * p.ldb;
+  float acc[rows][strip] = {};
+  for (int k = 0; k < p.K; ++k) {
+    float b[strip];
+    for (int j = 0; j < strip; ++j) {
+      b[j] =
+          j < cols ? float(B[TB ? (n + j) * p.ldb + k : k * p.ldb + n + j]) : 0;
+    }
+    for (int i = 0; i < rows; ++i) {
+      const float a = m + i < p.M
+          ? float(A[TA ? k * p.lda + m + i : (m + i) * p.lda + k])
+          : 0;
+      for (int j = 0; j < strip; ++j) {
+        acc[i][j] += a * b[j];
+      }
+    }
+  }
+  for (int i = 0; i < rows && m + i < p.M; ++i) {
+    mpp_gemm_store_row(acc[i], C, bias, p, m + i, n, cols, gid.z);
   }
 }
 
@@ -1008,7 +1063,12 @@ REGISTER_MPP_GEMM(1, 0, mpp_gemm_staged, float, 64, 128, 32)
 #define INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, TM, TN, KC) \
   MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_stepped, DT, TM, TN, KC)
 
+#define REGISTER_SMALL_K(TA, TB, T)                                     \
+  template [[host_name("mpp_gemm_small_k_" #T "_" #TA #TB)]] [[kernel]] \
+  decltype(mpp_gemm_small_k<T, TA, TB>) mpp_gemm_small_k<T, TA, TB>;
+
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                \
+  MPP_GEMM_LAYOUTS(REGISTER_SMALL_K, DT)               \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 32)  \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, 32)  \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, 32) \

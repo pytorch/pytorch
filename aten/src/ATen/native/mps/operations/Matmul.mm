@@ -991,12 +991,20 @@ bool try_mpp_gemm(const Tensor& A,
 
   const auto type = scalarToMetalTypeString(dt);
   using namespace std::string_view_literals;
+  // Apple10 tensor units take over sooner when there are several row groups.
+  static const bool apple10 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
+  const int64_t strip = kMppGemmRowStoreBytes / out.itemsize();
+  const auto bytes = apple10 && M > kMppGemmSmallKRows ? kMppGemmRunStoreBytes : kMppGemmRowStoreBytes;
+  const auto max_k = apple10 || !p.c_aligned ? bytes / strip : kMppGemmSmallKMax;
+  const bool small_k = !p.partials && planes == batch && K <= max_k;
   const auto op = plan.staged ? "staged"sv : "stepped"sv;
-  const auto name =
-      fmt::format("mpp_gemm_{}_{}_{:d}{:d}_{}_{}_{}", op, type, a->trans, b->trans, plan.tm, plan.tn, plan.kc);
-  const auto pso = lib.getPipelineStateForFunc(name, plan.constants);
+  const auto name = small_k
+      ? fmt::format("mpp_gemm_small_k_{}_{:d}{:d}", type, a->trans, b->trans)
+      : fmt::format("mpp_gemm_{}_{}_{:d}{:d}_{}_{}_{}", op, type, a->trans, b->trans, plan.tm, plan.tn, plan.kc);
+  const auto pso = small_k ? lib.getPipelineStateForFunc(name) : lib.getPipelineStateForFunc(name, plan.constants);
   const int64_t max_threads = pso.maxTotalThreadsPerThreadgroup;
-  TORCH_INTERNAL_ASSERT(plan.threads <= max_threads, name, " plans ", plan.threads, " threads, over its ", max_threads);
+  TORCH_INTERNAL_ASSERT(
+      small_k || plan.threads <= max_threads, name, " plans ", plan.threads, " threads, over its ", max_threads);
   auto partial = workspace;
   if (!partial.defined()) {
     partial = p.partials ? out.new_empty({planes * p.splits, M, N}, kFloat) : out;
@@ -1007,11 +1015,16 @@ bool try_mpp_gemm(const Tensor& A,
       auto enc = stream->commandEncoder();
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, A, B, out, partial, p, expanded_bias);
-      if (plan.tgmem_bytes) {
-        [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
+      if (small_k) {
+        [enc dispatchThreads:MTLSizeMake(at::ceil_div(N, strip), at::ceil_div<int64_t>(M, kMppGemmSmallKRows), batch)
+            threadsPerThreadgroup:MTLSizeMake(c10::metal::simdgroup_size, kMppGemmSmallKRows, 1)];
+      } else {
+        if (plan.tgmem_bytes) {
+          [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(plan.grid[0], plan.grid[1], plan.grid[2])
+            threadsPerThreadgroup:MTLSizeMake(plan.threads, 1, 1)];
       }
-      [enc dispatchThreadgroups:MTLSizeMake(plan.grid[0], plan.grid[1], plan.grid[2])
-          threadsPerThreadgroup:MTLSizeMake(plan.threads, 1, 1)];
       if (p.partials) {
         reduce(enc, partial, p, sum_batches ? planes * p.splits : p.splits);
       }
