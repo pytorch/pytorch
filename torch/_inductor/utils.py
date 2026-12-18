@@ -1,3 +1,4 @@
+# CI timing experiment 20261218-r1-inductor-pull; not for landing.
 from __future__ import annotations
 
 import collections
