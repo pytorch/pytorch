@@ -413,18 +413,79 @@ def _inplace_view_op_targets_input(tx, tensor_var) -> bool:
     return False
 
 
-def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs) -> None:
+def _shape_result_rank(op, args, kwargs):
+    """Rank a shape-setting inplace op installs on ``self``, or None.
+
+    ``None`` also covers the ``inplace_view`` ops that keep (``transpose_``,
+    ``t_``, ``swapaxes_``, ``swapdims_``, ``detach_``) or lower (``squeeze_``)
+    the operand's rank.
+    """
+    name = op.name()
+    if name in ("aten::set_", "aten::set_.source_Storage"):
+        # set_() and set_(storage) install a one-dimensional size. The no-arg
+        # overload is named ``aten::set_`` (``default`` is dropped from the
+        # printed name).
+        return 1
+    if name == "aten::set_.source_Tensor":
+        index, key = 1, "source"
+    elif name == "aten::resize_as_":
+        index, key = 1, "the_template"
+    elif name in ("aten::resize_", "aten::as_strided_"):
+        index, key = 1, "size"
+    elif name in (
+        "aten::set_.source_Storage_storage_offset",
+        "aten::set_.source_Tensor_storage_offset",
+    ):
+        index, key = 3, "size"
+    else:
+        return None
+    arg = args[index] if len(args) > index else kwargs.get(key)
+    if arg is None:
+        return None
+    # A size list is a ListVariable/TupleVariable with a static length; a
+    # source/template tensor is a TensorVariable with an ndim.
+    items = getattr(arg, "items", None)
+    if items is not None:
+        return len(items)
+    return getattr(arg, "ndim", None)
+
+
+def _inplace_view_raises_rank(op, tensor_var, args, kwargs) -> bool:
+    """Whether an inplace view op would raise its operand's rank.
+
+    Guard creation indexes the input's original shape, so a rank increase is
+    the case that fails with ``IndexError``; rank-preserving or shrinking
+    views are safe to trace.
+    """
+    if tensor_var.ndim is None:
+        return True
+    if op.name() == "aten::unsqueeze_":
+        return True
+    rank = _shape_result_rank(op, args, kwargs)
+    return rank is not None and rank > tensor_var.ndim
+
+
+def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs, *, via_ops_api) -> None:
     """Graph-break when an inplace view op is applied to a graph input.
 
     A traced inplace view mutates the graph input's fake tensor, and guard
     creation later indexes the input's original rank and raises IndexError.
-    Shared by the tensor-method path (``torch.Tensor.unsqueeze_(x, 0)``) and
-    the ``torch.ops`` path (``torch.ops.aten.unsqueeze_(x, 0)``).
+    Shared by the tensor-method descriptor path (``torch.Tensor.unsqueeze_(x,
+    0)``) and the ``torch.ops`` path (``torch.ops.aten.unsqueeze_(x, 0)``).
+    The descriptor path keeps the source-based ``#198103`` break for every
+    tagged op; the ops path only breaks when the op raises the input's rank,
+    which is the case that actually breaks guard creation.
     """
     from .tensor import TensorVariable
 
     if not isinstance(tensor_var, TensorVariable):
         return
+    if via_ops_api:
+        if not _inplace_view_op_targets_input(tx, tensor_var):
+            return
+    elif tensor_var.graph_input_source(tx) is None:
+        return
+
     if isinstance(op, torch._ops.OpOverload):
         if torch.Tag.inplace_view not in op.tags:
             return
@@ -438,28 +499,22 @@ def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs) -> None:
         ]
         if not any(tagged):
             return
-        if not all(tagged):
-            # Mixed tags: only the selected overload is an inplace view. aten
-            # packets tag every overload uniformly; custom ops may tag only
-            # some of them, and a call to an untagged overload must be traced.
-            from .._pt2_compliant_ops import resolve_op_overload
+        from .._pt2_compliant_ops import resolve_op_overload
 
-            proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
-            op = resolve_op_overload(tx.output, op, proxy_args, proxy_kwargs)
-            if torch.Tag.inplace_view not in op.tags:
-                return
+        proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
+        op = resolve_op_overload(tx.output, op, proxy_args, proxy_kwargs)
+        if torch.Tag.inplace_view not in op.tags:
+            # A custom packet whose selected overload is data-only must trace.
+            return
     else:
         return
-    if (
-        (op is torch.ops.aten.t_ or op is torch.ops.aten.t_.default)
-        and tensor_var.ndim is not None
-        and tensor_var.ndim < 2
-    ):
-        # ``t_`` on a tensor with fewer than 2 dims is ``transpose_(0, 0)`` in
-        # eager, i.e. a no-op that leaves the metadata unchanged.
+
+    if via_ops_api and not _inplace_view_raises_rank(op, tensor_var, args, kwargs):
+        # Only a rank-raising inplace view breaks guard creation. Tracing
+        # same-rank or shrinking views also keeps a later graph break from
+        # reloading an earlier sourced-view mutation with its original shape.
         return
-    if not _inplace_view_op_targets_input(tx, tensor_var):
-        return
+
     unimplemented(
         gb_type="Inplace op on input tensor",
         context=str(op),
@@ -4060,7 +4115,12 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             # Guard against inplace view op on input tensor (not supported)
             if args and name.endswith("_") and hasattr(torch.ops.aten, name):
                 _inplace_view_op_on_input(
-                    tx, getattr(torch.ops.aten, name), args[0], args, kwargs
+                    tx,
+                    getattr(torch.ops.aten, name),
+                    args[0],
+                    args,
+                    kwargs,
+                    via_ops_api=False,
                 )
             # call_tensor_method records `x.<name>(...)`, which resolves on
             # type(x) when the graph runs. If a tensor subclass overrides the
@@ -4088,7 +4148,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             # arrives with empty args.
             tensor_var = args[0] if args else kwargs.get("self")
             if tensor_var is not None:
-                _inplace_view_op_on_input(tx, self.value, tensor_var, args, kwargs)
+                _inplace_view_op_on_input(
+                    tx, self.value, tensor_var, args, kwargs, via_ops_api=True
+                )
 
         special_handler = self._get_handlers().get(self.value)
         if special_handler:
