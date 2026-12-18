@@ -17796,6 +17796,7 @@ op_db: list[OpInfo] = [
         if not PLATFORM_SUPPORTS_BF16
         else custom_types(torch.float16, torch.bfloat16),
         dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
+        backward_dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
         supports_out=False,
         has_nondeterministic_output=True,
         supports_autograd=True,
