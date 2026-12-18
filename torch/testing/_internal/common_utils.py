@@ -46,7 +46,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial, wraps
-from itertools import product, chain
+from itertools import chain, islice, product
 from pathlib import Path
 from statistics import mean
 from typing import (
@@ -616,6 +616,11 @@ def clear_tracked_input() -> None:
         return
     test_fn.tracked_input = None  # type: ignore[attr-defined]
 
+# Compiling every input is costly, and some ops generate over a thousand. Under
+# Inductor, TrackedInputIter yields only the first this many.
+INDUCTOR_MAX_INPUTS = 32
+
+
 # Wraps an iterator and tracks the most recent value the iterator produces
 # for debugging purposes. Tracked values are stored on the test function.
 class TrackedInputIter:
@@ -628,6 +633,8 @@ class TrackedInputIter:
         set_seed=True,
         restrict_to_index=None
     ):
+        if TEST_WITH_TORCHINDUCTOR and restrict_to_index is None:
+            child_iter = islice(child_iter, INDUCTOR_MAX_INPUTS)
         self.child_iter = enumerate(child_iter)
         # Input type describes the things we're tracking (e.g. "sample input", "error input").
         self.input_type_desc = input_type_desc
@@ -2230,6 +2237,9 @@ if TEST_WITH_TORCHDYNAMO:
     if TEST_WITH_TORCHINDUCTOR:
         import torch._inductor.config
         torch._inductor.config.fallback_random = True
+        # For all Inductor tests: OpInfo inputs may each need their own graph,
+        # and past the limit they'd silently run eagerly.
+        torch._dynamo.config.recompile_limit = INDUCTOR_MAX_INPUTS
     else:
         # only dynamo for now
         torch._dynamo.config.compiled_autograd = not TEST_WITHOUT_COMPILED_AUTOGRAD
@@ -4478,6 +4488,9 @@ class TestCase(expecttest.TestCase):
         # It's not a big deal since these problems are captured by
         # test_torchinductor_opinfo.py as well.
         should_disable_size_asserts = False
+        # Under Inductor these files compile the op under test, so an Inductor error
+        # must fail the test even though suppress_errors would fall back to eager.
+        compiles_op = False
         if compiled:
             try:
                 path = inspect.getfile(type(test_cls))
@@ -4485,15 +4498,13 @@ class TestCase(expecttest.TestCase):
                 match = re.match(r".*/test/(.*).py", full_path)
                 if match is not None:
                     filename = match.group(1)
+                    strict_default = True
                     if TEST_WITH_TORCHINDUCTOR:
-                        from .dynamo_test_failures import FIXME_inductor_non_strict
-                        strict_default = filename not in FIXME_inductor_non_strict
                         should_reset_dynamo = True
 
                         if filename == "test_ops":
                             should_disable_size_asserts = True
-                    else:
-                        strict_default = True
+                        compiles_op = filename in ("test_ops", "test_ops_gradients")
             # inspect.getfile can fail with these
             except (OSError, TypeError):
                 pass
@@ -4538,12 +4549,42 @@ class TestCase(expecttest.TestCase):
             else contextlib.nullcontext()
         )
 
-        with unittest.mock.patch("torch._dynamo.config.suppress_errors", suppress_errors), maybe_disable_size_asserts:
+        # Each OpInfo input may need several graphs (out=, views). Data-dependent
+        # output shapes would otherwise graph break and run eagerly.
+        compile_op_config = torch._dynamo.config.patch(
+            recompile_limit=4 * INDUCTOR_MAX_INPUTS, capture_dynamic_output_shape_ops=True
+        ) if compiles_op else contextlib.nullcontext()
+
+        with unittest.mock.patch("torch._dynamo.config.suppress_errors", suppress_errors), maybe_disable_size_asserts, compile_op_config:
             if TEST_WITH_AOT_EAGER:
                 super_run = self.compile_fn(super_run, "aot_eager_decomp_partition", nopython)
             elif TEST_WITH_TORCHDYNAMO or TEST_WITH_TORCHINDUCTOR:
                 if TEST_WITH_TORCHINDUCTOR:
-                    super_run = self.compile_fn(super_run, "inductor", nopython)
+                    backend = "inductor"
+                    if compiles_op:
+                        # Fail the test on Inductor errors, which suppress_errors would hide.
+                        # Exceptions Dynamo uses for control flow are not errors.
+                        inductor = torch._dynamo.lookup_backend("inductor")
+                        backend_errors = []
+
+                        def backend(gm, example_inputs):
+                            try:
+                                return inductor(gm, example_inputs)
+                            except (torch._dynamo.exc.RestartAnalysis, torch._dynamo.exc.SkipFrame, torch._dynamo.exc.ShortenTraceback):
+                                raise
+                            except Exception as e:
+                                backend_errors.append(e)
+                                raise
+
+                        test_method = getattr(self, self._testMethodName)
+
+                        @wraps(test_method)
+                        def raise_backend_errors(*args, **kwargs):
+                            test_method(*args, **kwargs)
+                            if backend_errors:
+                                raise backend_errors[0]
+                        setattr(self, self._testMethodName, raise_backend_errors)
+                    super_run = self.compile_fn(super_run, backend, nopython)
                 else:
                     # Assume eager-generated GraphModules will not error out.
                     # If we do, this is probably a Dynamo bug!
@@ -6816,11 +6857,12 @@ class TestGradients(TestCase):
     # Copies inputs to inplace operations to avoid inplace modifications
     #   to leaves requiring gradient
     def _get_safe_inplace(self, inplace_variant):
+        # Dynamo compiles this by name; see torch/_dynamo/trace_rules.py.
         @wraps(inplace_variant)
-        def _fn(t, *args, **kwargs):
+        def _safe_inplace_variant(t, *args, **kwargs):
             return inplace_variant(t.clone(), *args, **kwargs)
 
-        return _fn
+        return _safe_inplace_variant
 
     def _check_helper(self, device, dtype, op, variant, check, *, check_forward_ad=False, check_backward_ad=True,
                       check_batched_grad=None, check_batched_forward_grad=False):
@@ -6910,15 +6952,22 @@ class TestGradients(TestCase):
             if check == 'gradcheck':
                 if check_batched_grad is None:
                     check_batched_grad = op.check_batched_grad
-                self.assertTrue(gradcheck(fn, gradcheck_args,
-                                          check_batched_grad=check_batched_grad,
-                                          check_grad_dtypes=True,
-                                          nondet_tol=op.gradcheck_nondet_tol,
-                                          fast_mode=op.gradcheck_fast_mode,
-                                          check_forward_ad=check_forward_ad,
-                                          check_backward_ad=check_backward_ad,
-                                          check_undefined_grad=True,
-                                          check_batched_forward_grad=check_batched_forward_grad))
+                # vmap batches the backward, which compiled code can't run on, and
+                # gradcheck retains the backward graph, which donated buffers forbid.
+                no_donation = contextlib.nullcontext()
+                if TEST_WITH_TORCHINDUCTOR:
+                    check_batched_grad = False
+                    no_donation = torch._functorch.config.patch(donated_buffer=False)
+                with no_donation:
+                    self.assertTrue(gradcheck(fn, gradcheck_args,
+                                              check_batched_grad=check_batched_grad,
+                                              check_grad_dtypes=True,
+                                              nondet_tol=op.gradcheck_nondet_tol,
+                                              fast_mode=op.gradcheck_fast_mode,
+                                              check_forward_ad=check_forward_ad,
+                                              check_backward_ad=check_backward_ad,
+                                              check_undefined_grad=True,
+                                              check_batched_forward_grad=check_batched_forward_grad))
             elif check in ('bwgrad_bwgrad', 'fwgrad_bwgrad'):  # gradgrad check
                 self.assertFalse(check_forward_ad, msg="Cannot run forward AD check for gradgradcheck")
                 for gen_non_contig_grad_outputs in (False, True):

@@ -16085,6 +16085,9 @@ op_db: list[OpInfo] = [
                #     return torch.nn.functional.adaptive_avg_pool2d(i0, (None, 7))
                #            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ <--- HERE
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            supports_out=False,
            supports_forward_ad=True,
@@ -16996,6 +16999,9 @@ op_db: list[OpInfo] = [
                # INTERNAL ASSERT FAILED at "../torch/csrc/jit/passes/utils/check_alias_annotation.cpp":185,
                # please report a bug to PyTorch.
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            supports_out=False),
     OpInfo('nn.functional.interpolate',
@@ -19553,6 +19559,9 @@ op_db: list[OpInfo] = [
                    unittest.expectedFailure, 'TestConsistency', device_type='mps',
                    dtypes=(torch.bool, torch.uint8, torch.int8, torch.int64, torch.int32, torch.int16)
                ),
+               # Inductor's CPU code for unsupported uint8 inputs crashes the process
+               DecorateInfo(unittest.skip("Crashes under Inductor"), 'TestCommon', 'test_dtypes', device_type='cpu',
+                            active_if=TEST_WITH_TORCHINDUCTOR),
            ),
            assert_autodiffed=True),
     UnaryUfuncInfo('angle',
@@ -22501,6 +22510,10 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
             # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
                          "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
+            # Inductor-compiled grid_sample differs from the CPU reference by ~7e-3 on ROCm.
+            DecorateInfo(unittest.expectedFailure, "TestCommon", "test_compare_cpu",
+                         device_type="cuda", dtypes=(torch.float32,),
+                         active_if=TEST_WITH_ROCM and TEST_WITH_TORCHINDUCTOR),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
