@@ -54,7 +54,7 @@ from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_
     dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
-    expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
+    expectedFailureMPS, expectedFailureXPU, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
 
@@ -15105,6 +15105,38 @@ class TestNNDeviceType(NNTestCase):
         x = torch.randn((1, 6), device=device).expand((6, 6))
         F.threshold(x, 0.5, 0.5, inplace=True)
         F.threshold_(x, 0.5, 0.5)
+
+    @expectedFailureMPS  # MPS rounds the threshold to the input dtype
+    @expectedFailureXPU  # torch-xpu-ops rounds the threshold to the input dtype
+    @dtypes(torch.bfloat16, torch.half)
+    def test_threshold_unrepresentable_threshold(self, device, dtype):
+        from torch._decomp.decompositions import threshold_backward as threshold_backward_decomp
+        from torch._refs.nn.functional import threshold as threshold_decomp
+
+        # 0.3 is not representable in bf16/fp16; dtype(0.3) > 0.3, so an input
+        # equal to dtype(0.3) must be kept, as in the fp32/fp64 computation.
+        threshold = 0.3
+        tie = torch.tensor(threshold, dtype=dtype).item()
+        values = [tie, 0.25, 0.5, -1.0]
+
+        x_ref = torch.tensor(values, dtype=torch.double)
+        keep = x_ref > threshold
+        expected_out = torch.where(keep, x_ref, 2.0).to(dtype)
+        expected_grad = keep.to(dtype)
+
+        # Check the decompositions first: they don't use the threshold kernel, so
+        # they still run on devices where the kernel checks below are xfailed.
+        x = torch.tensor(values, dtype=dtype, device=device)
+        out_decomp = threshold_decomp(x, threshold, 2.0)
+        grad_decomp = threshold_backward_decomp(torch.ones_like(x), x, threshold)
+        self.assertEqual(out_decomp.cpu(), expected_out, atol=0, rtol=0)
+        self.assertEqual(grad_decomp.cpu(), expected_grad, atol=0, rtol=0)
+
+        x.requires_grad_()
+        out = F.threshold(x, threshold, 2.0)
+        out.backward(torch.ones_like(out))
+        self.assertEqual(out.detach().cpu(), expected_out, atol=0, rtol=0)
+        self.assertEqual(x.grad.cpu(), expected_grad, atol=0, rtol=0)
 
     @expectedFailureMPS  # Double is unsupported
     @onlyNativeDeviceTypes
