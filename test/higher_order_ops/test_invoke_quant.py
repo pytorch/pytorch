@@ -49,9 +49,7 @@ class TestInvokeQuant(TestCase):
             return (torch.mul(x, y) + y,)
 
         def fn(x, y):
-            return invoke_quant_tracer(
-                gn, x, y, scheme="nf4", quant_options=invoke_quant_tracer
-            )[0]
+            return invoke_quant_tracer(gn, x, y, scheme="nf4")[0]
 
         x = torch.randn(8, requires_grad=False)
         y = torch.randn(8, requires_grad=False)
@@ -216,12 +214,7 @@ class TestInvokeQuantInductorDevice(TestCase):
             return torch.mul(x, y) + (y - 1)
 
         def fn(x, y, z):
-            return (
-                invoke_quant_tracer(
-                    gn, x, y, scheme="nf4", quant_options=invoke_quant_tracer
-                )
-                @ z
-            )
+            return invoke_quant_tracer(gn, x, y, scheme="nf4") @ z
 
         x = torch.randn(64, 64, requires_grad=False, device=device, dtype=torch.float16)
         # make this a no-op to ensure equivalent numerics

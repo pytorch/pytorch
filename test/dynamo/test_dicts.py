@@ -146,13 +146,50 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), expected)
         torch._dynamo.reset()
         Mapping.__iter__, mapping.calls = original_iter, 0
-        message = (
-            "iteration slot mutation"
-            if case == "pending"
-            else "Duplicate keyword mapping key"
-        )
-        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if case == "pending":
+            message = "iteration slot mutation"
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
+                compiled(x, mapping)
+        else:
+            self.assertEqual(compiled(x, mapping), expected)
+
+    def test_keyword_mapping_duplicate_key_type_error(self):
+        def target(**kwargs):
+            return kwargs
+
+        class C:
+            def method(self, **kwargs):
+                return kwargs
+
+        x, first, second = torch.ones(1), {"a": 1}, {"a": 2}
+        cases = {
+            "two_mappings": lambda: target(**first, **second),
+            "keyword_then_mapping": lambda: target(a=1, **second),
+            "method": lambda: C().method(**first, **second),
+            "builtin": lambda: dict(**first, **second),
+            "torch_function": lambda: torch.add(x, 1, **first, **second),
+            "non_str_key": lambda: target(**{1: 1}, **{1: 2}),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled(x), fn(x))
+
+        # The dict display merges with DICT_UPDATE, which lets later keys win.
+        def display(x):
+            return {**first, **second}
+
+        opt = torch.compile(display, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), {"a": 2})
 
     hw_classification = HardwareClassification.GENERIC
 

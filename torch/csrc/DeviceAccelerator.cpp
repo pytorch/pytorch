@@ -1,3 +1,4 @@
+#include <ATen/DeviceIPC.h>
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/DeviceAccelerator.h>
 #include <torch/csrc/Exceptions.h>
@@ -94,12 +95,20 @@ void initModule(PyObject* module) {
     return at::accelerator::maybeExchangeDevice(device_index);
   });
 
+  m.def("_accelerator_init", []() {
+    const auto device_type = at::accelerator::getAccelerator(true).value();
+    torch::utils::maybe_initialize_device(device_type);
+  });
+
   m.def("_accelerator_isAllocatorInitialized", []() {
     const auto device_type = at::accelerator::getAccelerator(true).value();
     return at::getDeviceAllocator(device_type)->initialized();
   });
 
-  m.def("_accelerator_emptyCache", []() { at::accelerator::emptyCache(); });
+  m.def(
+      "_accelerator_emptyCache",
+      []() { at::accelerator::emptyCache(); },
+      py::call_guard<py::gil_scoped_release>());
 
   m.def("_accelerator_emptyHostCache", []() {
     const auto device_type = at::accelerator::getAccelerator(true).value();
@@ -172,6 +181,12 @@ void initModule(PyObject* module) {
     torch::utils::maybe_initialize_device(device_type);
     py::gil_scoped_release no_gil;
     return at::accelerator::getMemoryInfo(device_index);
+  });
+
+  m.def("_accelerator_ipcCollect", []() {
+    const auto device_type = at::accelerator::getAccelerator(true).value();
+    torch::utils::maybe_initialize_device(device_type);
+    at::detail::IPCCollect();
   });
 
   m.def("_accelerator_getAllocatorSettings", []() {
