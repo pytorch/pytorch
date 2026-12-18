@@ -125,6 +125,42 @@
   - Lint
   - pull
 
+- name: Build system
+  patterns:
+  - CMakeLists.txt
+  - '**/CMakeLists.txt'
+  - '-.ci/**'
+  - '-.github/**'
+  - CMakePresets.json
+  - cmake/**
+  - pyproject.toml
+  - requirements-build.txt
+  - setup.py
+  - tools/build_libtorch.py
+  - tools/build_with_debinfo.py
+  - tools/generate_torch_version.py
+  - tools/metadata/**
+  - tools/native_aot/**
+  - tools/optional_submodules.py
+  - tools/setup_helpers/**
+  - tools/test/test_build_config_settings.py
+  - tools/test/test_build_libtorch.py
+  - tools/test/test_build_with_debinfo.py
+  - tools/test/test_env_var_forwarding.py
+  - tools/test/test_native_aot_tools.py
+  - tools/test/test_optional_submodules.py
+  - tools/test/test_runtime_dependencies.py
+  - tools/test/test_variant_backends.py
+  approved_by:
+  - atalman
+  - huydhn
+  - malfet
+  - zklaus
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+
 - name: OSS CI / Actions
   patterns:
   - .github/actions/**
@@ -676,7 +712,13 @@
   - aten/src/ATen/native/quantized/cpu/**
   - aten/src/ATen/native/Convolution*.cpp
   - aten/src/ATen/native/mkldnn/**
+  - aten/src/ATen/test/vec_test_all_types.*
   - test/test_mkl*.py
+  - test/inductor/test_cpu_repro.py
+  - test/test_nn.py
+  - test/nn/test_pooling.py
+  - test/nn/test_convolution.py
+  - test/test_linalg.py
   approved_by:
   - mingfeima
   - XiaobingSuper

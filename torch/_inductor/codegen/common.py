@@ -184,6 +184,27 @@ class WorkspaceArg(CodegenSymbol):
         return f"{prefix}{next(V.graph.workspace_id)}"
 
     @staticmethod
+    def shared_name(tag: str, device: torch.device) -> str:
+        """A stable, device-scoped name shared by every workspace of one kind.
+
+        `unique_name` gives every workspace a fresh name, which forces one
+        allocation and one zero-fill per call site.  That is required for
+        ZERO_ON_CALL, where a kernel may leave the buffer dirty, but it defeats
+        sharing for ZERO_PER_GRAPH: those kernels re-zero the buffer before
+        returning, so one buffer can serve all of them.  Because
+        `PythonWrapperCodegen.generate_workspace_allocation` merges same-named
+        ZERO_PER_GRAPH workspaces through `WorkspaceArg.maximum`, handing out a
+        stable name turns N per-call-site allocations plus N zero-fills into a
+        single allocation plus a single zero-fill per graph.  The device is part
+        of the name because the merge only happens within one device.
+        """
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        # Rank-independent under compile-on-one-rank, as in `semaphores`.
+        suffix = "" if _coor_enabled() or device.index is None else f"_{device.index}"
+        return f"workspace_{tag}_{device.type}{suffix}"
+
+    @staticmethod
     def can_join(a: WorkspaceArg, b: WorkspaceArg) -> bool:
         return (
             a.inner_name == b.inner_name and a.dtype == b.dtype and a.device == b.device
@@ -1000,6 +1021,8 @@ def deduce_output_dtype_by_name(
         return V.graph.get_dtype(buf_name)  # type: ignore[arg-type]
     elif op_name == "to_dtype_bitcast":
         return kwargs["dtype"] if "dtype" in kwargs else args[-2]
+    elif op_name == "to_dtype_rounded":
+        return kwargs["dtype"] if "dtype" in kwargs else args[-3]
     return None
 
 
@@ -1309,6 +1332,8 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
+    """Defaults shared by the code-generating backends' op overrides."""
+
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1467,6 +1492,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
     def dot(self, x: OpVarT, y: OpVarT) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: dot only implemented for Triton backend"
+        )
+
+    def to_dtype_rounded(
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> OpVarT:
+        raise NotImplementedError(
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
         )
 
     def inline_asm_elementwise(

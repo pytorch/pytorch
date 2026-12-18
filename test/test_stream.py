@@ -7,7 +7,6 @@ import unittest
 import torch
 from torch.testing._internal.common_device_type import (
     expectedFailureCUDA,
-    expectedFailureMPS,
     expectedFailureXPU,
     instantiate_device_type_tests,
     skipXPUIf,
@@ -124,7 +123,6 @@ class TestStream(TestCase):
         self.assertTrue(f"torch.{self.device_type}.Stream" in str(s))
 
     # torch.mps.Event.__repr__ does not produce the correct output
-    @expectedFailureMPS
     def test_stream_event_repr(self, device):
         m = torch.get_device_module(device)
         e = m.Event()

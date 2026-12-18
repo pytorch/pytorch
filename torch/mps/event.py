@@ -55,3 +55,9 @@ class Event(torch._C.Event):
         recorded and before the end_event was recorded.
         """
         return super().elapsed_time(end_event)
+
+    def __repr__(self) -> str:
+        if self.event_id:
+            return f"<torch.mps.Event {self.event_id}>"
+        else:
+            return "<torch.mps.Event uninitialized>"

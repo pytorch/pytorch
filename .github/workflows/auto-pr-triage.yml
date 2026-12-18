@@ -156,6 +156,7 @@ jobs:
       needs.analyze.outputs.action-plan-json != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: ${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}
     permissions:
       contents: read
       pull-requests: write
@@ -166,9 +167,25 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
 
+      - name: Mint triage apply app token
+        id: app-token
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.TRIAGE_APPLY_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APPLY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
+      - name: Fall back to GITHUB_TOKEN
+        if: github.ref == 'refs/heads/main' && steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage apply app token; this job uses GITHUB_TOKEN."
+
       - name: Apply Auto PR Triage plan
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPOSITORY: ${{ github.repository }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -193,12 +210,29 @@ jobs:
         needs.apply.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    environment: ${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}
     permissions:
       pull-requests: write
     steps:
+      - name: Mint triage apply app token
+        id: app-token
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.TRIAGE_APPLY_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APPLY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
+      - name: Fall back to GITHUB_TOKEN
+        if: github.ref == 'refs/heads/main' && steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage apply app token; this job uses GITHUB_TOKEN."
+
       - name: Record unexpected Auto PR Triage failure
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPOSITORY: ${{ github.repository }}
         run: |
