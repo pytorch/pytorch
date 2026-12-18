@@ -305,7 +305,7 @@ void binary_kernel_reduce_lastdim(TensorIteratorBase& iter, reduce_func_t reduce
 
     for (int64_t i = 0; i < size1; ++i) {
       reduce_op(ptrs.data(), dim_size);
-      
+
       for (const auto t : c10::irange(ntensors)) {
         ptrs[t] += strides[ntensors + t];
       }
