@@ -1204,6 +1204,8 @@ inline Vectorized<T> operator^(const Vectorized<T>& a, const Vectorized<T>& b) {
 
 #endif // defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)
 
+#undef int_vector
+
 VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_OP(&)
 VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_OP(|)
 VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_OP(^)
