@@ -164,6 +164,10 @@ class TcclTestBase(TestCase):
     it down at the end. A barrier between tests keeps the ranks in lockstep."""
 
     timeout = timedelta(seconds=120)
+    # One TCPStore per test process, shared by every class through a PrefixStore.
+    # A store per class on the same port let a rank that finished a class early
+    # connect to rank 0's previous server while rank 0 was still closing it.
+    _store = None
 
     @classmethod
     def setUpClass(cls):
@@ -183,16 +187,17 @@ class TcclTestBase(TestCase):
 
         cls.rank, cls.world_size, master_addr, master_port = env
         cls.device = torch.device("mps", 0)  # one MPS device per machine (not mps:rank)
-        store = c10d.TCPStore(
-            host_name=master_addr,
-            port=master_port,
-            world_size=cls.world_size,
-            is_master=(cls.rank == 0),
-            timeout=cls.timeout,
-        )
+        if TcclTestBase._store is None:
+            TcclTestBase._store = c10d.TCPStore(
+                host_name=master_addr,
+                port=master_port,
+                world_size=cls.world_size,
+                is_master=(cls.rank == 0),
+                timeout=cls.timeout,
+            )
         c10d.init_process_group(
             backend="tccl",
-            store=store,
+            store=c10d.PrefixStore(cls.__name__, TcclTestBase._store),
             rank=cls.rank,
             world_size=cls.world_size,
             device_id=cls.device,

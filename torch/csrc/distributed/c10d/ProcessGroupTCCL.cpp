@@ -177,7 +177,7 @@ void checkReduce(const char* op, at::ScalarType st, const ReduceOp& reduceOp) {
 }
 
 // Ring-vs-mesh selection for all_reduce (N>2): bf16 -> ring at any size,
-// fp32/fp16 -> ring only >=8MB. TCCL_FORCE_ALGO=ring|mesh overrides per-call.
+// fp32/fp16 -> ring only >=1MB. TCCL_FORCE_ALGO=ring|mesh overrides per-call.
 inline bool tcclUseRing(
     int worldSize,
     bool autoEnable,

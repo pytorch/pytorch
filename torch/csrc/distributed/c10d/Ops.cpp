@@ -803,7 +803,7 @@ namespace {
   REGISTER_C10D_OP1(FUNC, XPU)         \
   REGISTER_C10D_OP1(FUNC, MPS)
 
-// Now we start to register ops with the four device keys
+// Now we start to register ops with the five device keys
 
 REGISTER_C10D_OP(send)
 REGISTER_C10D_OP(recv_)

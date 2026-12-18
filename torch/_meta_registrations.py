@@ -818,6 +818,14 @@ def meta_philox_normal_tensor_(self, key, mean, std):
     return self
 
 
+@register_meta(aten._philox_dropout.default)
+def meta_philox_dropout(self, key, p):
+    result = torch.empty_like(self)
+    _check_philox_distribution_args("_philox_dropout", result, key)
+    torch._check(0 <= p <= 1, lambda: f"_philox_dropout: p must be in [0, 1], got {p}")
+    return result
+
+
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
 @out_wrapper()
 def meta_fft_c2r(self: Tensor, dim: list[int], normalization: int, lastdim: int):
@@ -7750,6 +7758,7 @@ def meta_quantize_tensor(
         swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
         False,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -7782,7 +7791,13 @@ def meta_quantize_tensor_dual(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
     return infer_blockscaled_tma_outputs(
-        input, axes, False, True, True, quant_block_size=quant_block_size
+        input,
+        axes,
+        scaling_type_use_square_block_size,
+        True,
+        True,
+        quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
