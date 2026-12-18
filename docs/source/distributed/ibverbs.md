@@ -61,14 +61,15 @@ with ibverbs.open_device(dev_name) as ctx:
     with ctx.alloc_pd() as pd, ctx.create_cq(16) as cq:
         src = torch.arange(16, dtype=torch.int32)
         dst = torch.zeros_like(src)
+        rw = ibverbs.AccessFlags.LOCAL_WRITE | ibverbs.AccessFlags.REMOTE_WRITE
         with (
-            pd.reg_mr(src.data_ptr(), src.nbytes) as src_mr,
-            pd.reg_mr(dst.data_ptr(), dst.nbytes) as dst_mr,
-            pd.create_qp(cq, cq) as qp_a,
-            pd.create_qp(cq, cq) as qp_b,
+            pd.reg_mr(src.data_ptr(), src.nbytes, ibverbs.AccessFlags.LOCAL_WRITE) as src_mr,
+            pd.reg_mr(dst.data_ptr(), dst.nbytes, rw) as dst_mr,
+            pd.create_qp(cq, cq, max_send_wr=16, max_recv_wr=16) as qp_a,
+            pd.create_qp(cq, cq, max_send_wr=16, max_recv_wr=16) as qp_b,
         ):
-            qp_a.to_init(port)
-            qp_b.to_init(port)
+            qp_a.to_init(port, access=rw)
+            qp_b.to_init(port, access=rw)
             # In multi-node setups, exchange QPInfo.to_bytes() plus remote MR
             # iova/rkey out-of-band across ranks.
             info_a = ibverbs.QPInfo.from_bytes(qp_a.local_info(port, gid_index).to_bytes())
@@ -110,13 +111,13 @@ with ibverbs.open_device(dev_name) as ctx:
 .. autoexception:: IbVerbsError
 
 .. py:data:: DEFAULT_QP_ACCESS
-   :type: int
+   :type: AccessFlags
 
    Default :class:`AccessFlags` bitmask for :meth:`QueuePair.to_init`
    (``LOCAL_WRITE | REMOTE_WRITE | REMOTE_READ | REMOTE_ATOMIC``).
 
 .. py:data:: DEFAULT_MR_ACCESS
-   :type: int
+   :type: AccessFlags
 
    Default :class:`AccessFlags` bitmask for :meth:`ProtectionDomain.reg_mr`
    and :meth:`ProtectionDomain.reg_dmabuf_mr`
@@ -181,15 +182,21 @@ doorbell, and poll CQEs directly without host involvement.
   and its CQs cannot be shared with any other queue pair. Host `post_*` / `poll`
   calls on the exported QP and its CQs raise `RuntimeError` (including after
   `ExportedQueue.close()`), and `qp.close()` fails until the export closes.
-- {func}`~torch.distributed._ibverbs.mlx5.map_queues` exports a batch of queue
+- {func}`~torch.distributed._ibverbs.mlx5.map_queues` requires the
+  `cuda.bindings` package (from `cuda-python`). It exports a batch of queue
   pairs on a context, registers their queue/doorbell pages and UAR doorbell
   registers with CUDA, initializes CQE owner bits, and pre-posts receive WQEs.
   Map all queue pairs of a context in a single call (doorbell records share
   pages, and CUDA registers each page only once). Keep the returned
   {class}`~torch.distributed._ibverbs.mlx5.GpuQueues` alive and synchronize any
   CUDA streams using the queues before calling `GpuQueues.close()`.
+- `libmlx5` alternates between two BlueFlame buffers per doorbell (`bf_reg` /
+  `bf_size`); set `MLX5_SHUT_UP_BF=1` before opening the device if host-driven
+  and GPU-driven queue pairs share a UAR on the same context so both sides use
+  the 8-byte doorbell register.
 
 ```python
+import torch
 from torch.distributed import _ibverbs as ibverbs
 from torch.distributed._ibverbs import mlx5
 
@@ -203,10 +210,14 @@ with ibverbs.open_device(dev_name) as ctx:
     assert mlx5.is_supported(ctx)
     with ctx.alloc_pd() as pd, ctx.create_cq(512) as cq, pd.create_qp(cq, cq) as qp:
         qp.to_init(port)
-        # Transition qp through to_rtr / to_rts before or after map_queues().
+        # Call map_queues() before to_rtr() / to_rts() when peers may begin
+        # sending immediately.
         with mlx5.map_queues([qp], device=0) as gpu:
             q = gpu.queues[0]
-            # Pass q.sq_buf, q.sq_dbrec, q.bf_reg, q.send_cq.buf, etc. to a GPU kernel.
+            # Transition qp through to_rtr / to_rts, pass q.sq_buf, q.sq_dbrec,
+            # q.bf_reg, q.send_cq.buf, etc. to a GPU kernel, and synchronize
+            # before exiting the context manager.
+            torch.cuda.synchronize()
 ```
 
 ```{eval-rst}

@@ -90,6 +90,7 @@ from ..source import (
 )
 from ..utils import (
     _is_tensorify_enabled,
+    check_constant_args,
     check_positional,
     check_unspec_or_constant_args,
     fqn,
@@ -591,6 +592,16 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             else:
                 return GradModeVariable.create(tx, False)
         elif self.value is torch.cuda.use_mem_pool:
+            no_grow = kwargs.pop("no_grow", None)
+            if no_grow is not None and not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
             if unexpected_kwargs:
                 raise_type_error(
@@ -3346,6 +3357,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
+            device_module = torch.get_device_module(device_type)
+            prior_device = device_module.current_device()
             prev = fn(arg)
             tx.output.create_node(
                 "call_function",
@@ -3353,8 +3366,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            device_module = torch.get_device_module(device_type)
-            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
+            tx.output.add_cleanup_hook(
+                lambda: device_module._maybe_exchange_device(prior_device)
+            )
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
@@ -3929,9 +3943,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     ],
                 )
 
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             # constant fold functions need to be guarded.
             if self.value in constant_fold_functions_need_guards:
                 if self.source is None:
@@ -4433,7 +4445,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             torch._dynamo.exc.Unsupported,
             # From `flat_apply` assert on output type.
             torch._dynamo.exc.TorchRuntimeError,
-            # From fake tensor eval in _get_fake_value_impl.
+            # From fake tensor eval in get_fake_value.
             torch._dynamo.exc.FakeTensorObservedException,
         ):
             unimplemented(
