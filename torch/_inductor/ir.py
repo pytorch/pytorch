@@ -2655,14 +2655,16 @@ class Reduction(Loops):
                 )
             )
         intermediate.realize()
-        if grid_split is not None:
-            stage1_buf = V.graph.name_to_buffer.get(intermediate.get_name())
-            if not isinstance(stage1_buf, ComputedBuffer):
-                raise AssertionError(
-                    "split-as-grid stage-1 must realize to a ComputedBuffer, got "
-                    f"{type(stage1_buf).__name__}"
-                )
-            stage1_buf._grid_split_factor = grid_split
+        stage1_buf = V.graph.name_to_buffer.get(intermediate.get_name())
+        if isinstance(stage1_buf, ComputedBuffer):
+            stage1_buf._is_split_reduction_stage1 = True
+            if grid_split is not None:
+                stage1_buf._grid_split_factor = grid_split
+        elif grid_split is not None:
+            raise AssertionError(
+                "split-as-grid stage-1 must realize to a ComputedBuffer, got "
+                f"{type(stage1_buf).__name__}"
+            )
         intermediate_loader = intermediate.make_loader()
 
         def intermediate_fn(
@@ -6370,6 +6372,7 @@ class ComputedBuffer(OperationBuffer):
     _force_realize: ClassVar[bool] = False
 
     # fields for split reduction
+    _is_split_reduction_stage1: bool = False
     _split_size: int | None = None
     _original_inner_fn: Callable[..., Any] | None = None
     _original_ranges: Sequence[_IntLike] | None = None

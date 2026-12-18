@@ -3052,6 +3052,314 @@ def helper(x):
             )
 
 
+class TestSplitColumnReductionGridDims(InductorTestCase):
+    def test_grid_only_reduction_heuristic_matches_1d(self):
+        from torch._inductor.heuristics.registry import get_codegen_heuristic
+        from torch._inductor.runtime.hints import ReductionHint
+
+        heuristic = get_codegen_heuristic("reduction", "cuda")
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=148,
+            cc=100,
+            major=10,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        triton_meta = {"signature": {"in_ptr0": "*fp32"}, "device": device}
+        meta_1d = {
+            "reduction_hint": ReductionHint.OUTER,
+            "num_load": 5,
+            "num_reduction": 2,
+            "deterministic": False,
+        }
+        meta_2d = {
+            **meta_1d,
+            "grid_only_dims": ("y",),
+            "grid_only_total_x_hint": 262144,
+        }
+        cfgs_1d = heuristic.get_configs(
+            size_hints={"x": 262144, "r0_": 128},
+            inductor_meta=meta_1d,
+            triton_meta=triton_meta,
+        )
+        cfgs_2d = heuristic.get_configs(
+            size_hints={"y": 2048, "x": 128, "r0_": 128},
+            inductor_meta=meta_2d,
+            triton_meta=triton_meta,
+        )
+        self.assertEqual(
+            [(c.kwargs, c.num_warps, c.num_stages) for c in cfgs_1d],
+            [(c.kwargs, c.num_warps, c.num_stages) for c in cfgs_2d],
+        )
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+        }
+    )
+    def test_split_column_reduction_2d_codegen_and_correctness(self):
+        def fn(dy, x, mean, rstd):
+            xhat = (x - mean) * rstd
+            return (dy * xhat).sum(dim=0), dy.sum(dim=0)
+
+        torch.manual_seed(0)
+        dy = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        mean = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+        rstd = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+        expected = fn(dy, x, mean, rstd)
+
+        compiled = torch.compile(fn, fullgraph=True)
+        out, codes = run_and_get_code(compiled, dy, x, mean, rstd)
+        for o, e in zip(out, expected):
+            torch.testing.assert_close(o, e, atol=1e-3, rtol=1e-3)
+
+        code = "\n".join(codes)
+        self.assertIn("'grid_only_dims': ('y',)", code)
+        self.assertIn("tl.program_id(1)", code)
+        red_blocks = [
+            b for b in code.split("# kernel path:")[1:] if "def triton_red_" in b
+        ]
+        self.assertGreaterEqual(len(red_blocks), 1)
+        self.assertNotIn("xindex %", red_blocks[0])
+        self.assertNotIn("xindex //", red_blocks[0])
+        self.assertIn("xmask = xindex < xnumel", red_blocks[0])
+
+    def test_grid_only_blocks_are_fixed(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            _add_extra_autotune_configs,
+        )
+
+        kernel = Mock(grid_only_dims=("y", "z0_"), persistent_reduction=False)
+        self.assertEqual(
+            TritonKernel.body_fixed_blocks(kernel, OrderedSet()),
+            {"YBLOCK": 1, "Z0_BLOCK": 1},
+        )
+        extra = {
+            "XBLOCK": 32,
+            "YBLOCK": 2,
+            "Z0_BLOCK": 4,
+            "R0_BLOCK": 16,
+            "num_warps": 4,
+            "num_stages": 1,
+        }
+        configs = _add_extra_autotune_configs(
+            [],
+            {"x": 128, "y": 16, "z0_": 8, "r0_": 128},
+            {
+                "grid_only_dims": kernel.grid_only_dims,
+                "extra_autotune_configs": [extra, {**extra, "YBLOCK": 1}],
+            },
+        )
+        self.assertEqual([c.kwargs for c in configs], [{"XBLOCK": 32, "R0_BLOCK": 16}])
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "fx_graph_cache": False,
+        }
+    )
+    def test_split_column_reduction_3d_multihead_non_divisible_r(self):
+        def fn(x):
+            return x.sum(dim=1)
+
+        torch.manual_seed(0)
+        # [H, R, C] with non-divisible R=3077 keeps H, split, and C distinct.
+        x = torch.randn(8, 3077, 128, device=GPU_TYPE, dtype=torch.float32)
+        expected = fn(x)
+        compiled = torch.compile(fn, fullgraph=True)
+        out, codes = run_and_get_code(compiled, x)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+        code = "\n".join(codes)
+        self.assertIn("'grid_only_dims': ('y', 'z0_')", code)
+        self.assertIn("tl.program_id(2)", code)
+        red_blocks = [
+            b for b in code.split("# kernel path:")[1:] if "def triton_red_" in b
+        ]
+        self.assertGreaterEqual(len(red_blocks), 1)
+        self.assertNotIn("xindex %", red_blocks[0])
+        self.assertNotIn("xindex //", red_blocks[0])
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+        }
+    )
+    def test_split_column_reduction_non_divisible_col(self):
+        def fn(x):
+            return x.sum(dim=0)
+
+        torch.manual_seed(0)
+        x = torch.randn(3072, 1003, device=GPU_TYPE, dtype=torch.float32)
+        expected = fn(x)
+        compiled = torch.compile(fn, fullgraph=True)
+        out, codes = run_and_get_code(compiled, x)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+        code = "\n".join(codes)
+        red_blocks = [
+            b for b in code.split("# kernel path:")[1:] if "def triton_red_" in b
+        ]
+        self.assertGreaterEqual(len(red_blocks), 1)
+        self.assertIn("tl.program_id(1)", red_blocks[0])
+        self.assertNotIn("xindex %", red_blocks[0])
+        self.assertIn("xmask = xindex < xnumel", red_blocks[0])
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+        }
+    )
+    def test_split_column_reduction_dynamic_shape(self):
+        def fn(x):
+            return x.sum(dim=0)
+
+        torch.manual_seed(0)
+        x = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        torch._dynamo.mark_dynamic(x, 0)
+        compiled = torch.compile(fn, fullgraph=True)
+        out0, codes = run_and_get_code(compiled, x)
+        torch.testing.assert_close(out0, fn(x), atol=1e-3, rtol=1e-3)
+        code = "\n".join(codes)
+        self.assertIn("tl.program_id(1)", code)
+
+        for rows in (2048, 3075, 4096):
+            xr = torch.randn(rows, 512, device=GPU_TYPE, dtype=torch.float32)
+            torch.testing.assert_close(compiled(xr), fn(xr), atol=1e-3, rtol=1e-3)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+        }
+    )
+    def test_split_column_reduction_grid_limit_overflow_and_3d_fallback(self):
+        def fn_2d(x):
+            return x.sum(dim=0)
+
+        def fn_3d(x):
+            return x.sum(dim=1)
+
+        torch.manual_seed(0)
+        x2 = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        x3 = torch.randn(8, 3077, 128, device=GPU_TYPE, dtype=torch.float32)
+        with (
+            patch("torch._inductor.codegen.simd.get_max_y_grid", return_value=4),
+            patch("torch._inductor.codegen.triton.get_max_y_grid", return_value=4),
+            patch(
+                "torch._inductor.runtime.triton_heuristics.get_max_y_grid",
+                return_value=4,
+            ),
+        ):
+            torch._dynamo.reset()
+            out2, codes2 = run_and_get_code(torch.compile(fn_2d, fullgraph=True), x2)
+            torch.testing.assert_close(out2, fn_2d(x2), atol=1e-3, rtol=1e-3)
+            c2 = "\n".join(codes2)
+            self.assertIn("Grid2DWithYZOverflow", c2)
+            self.assertIn("ymask = yindex < ynumel", c2)
+
+            torch._dynamo.reset()
+            out3, codes3 = run_and_get_code(torch.compile(fn_3d, fullgraph=True), x3)
+            torch.testing.assert_close(out3, fn_3d(x3), atol=1e-3, rtol=1e-3)
+            c3 = "\n".join(codes3)
+            # 3D exceeds max_grid=4 so it falls back to 2D with YZ overflow.
+            self.assertIn("'grid_only_dims': ('y',)", c3)
+            self.assertIn("Grid2DWithYZOverflow", c3)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+        }
+    )
+    def test_split_column_reduction_narrow_col_stays_1d(self):
+        def fn(x):
+            return x.sum(dim=0)
+
+        torch.manual_seed(0)
+        x = torch.randn(8192, 8, device=GPU_TYPE, dtype=torch.float32)
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        torch.testing.assert_close(out, fn(x), atol=1e-3, rtol=1e-3)
+        self.assertNotIn("grid_only_dims", "\n".join(codes))
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.coalesce_tiling_analysis": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "deterministic": True,
+            "fx_graph_cache": False,
+        }
+    )
+    def test_split_column_reduction_strict_reduction_bitwise(self):
+        def fn(dy, x, mean, rstd):
+            xhat = (x - mean) * rstd
+            return (dy * xhat).sum(dim=0), dy.sum(dim=0)
+
+        torch.manual_seed(0)
+        dy = torch.randn(3072, 1003, device=GPU_TYPE, dtype=torch.float32)
+        x = torch.randn(3072, 1003, device=GPU_TYPE, dtype=torch.float32)
+        mean = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+        rstd = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+
+        with patch.object(
+            SIMDKernelFeatures, "strict_reduction_rblock", return_value=1
+        ):
+            torch._dynamo.reset()
+            with patch.object(TritonKernel, "supports_grid_only_dims", False):
+                ref, _ = run_and_get_code(
+                    torch.compile(fn, fullgraph=True), dy, x, mean, rstd
+                )
+            torch._dynamo.reset()
+            out, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), dy, x, mean, rstd
+            )
+            self.assertIn("'grid_only_dims': ('y',)", "\n".join(codes))
+            for a, b in zip(ref, out):
+                self.assertTrue(
+                    torch.equal(
+                        a.contiguous().view(torch.uint8),
+                        b.contiguous().view(torch.uint8),
+                    )
+                )
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 

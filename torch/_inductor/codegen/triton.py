@@ -664,19 +664,14 @@ class BlockDescriptorOptions:
         params = params.remove_dims(singleton_dims)
 
         # Compute the final shape, adjusting for special kernel types.
-        final_shape = [TritonSymbols.get_block_size(tree) for tree in range_trees]
-        if V.kernel.no_x_dim:
-            # x carries no tensor dim. It is not necessarily first: a split-as-grid
-            # kernel keeps y/z tensor dims for the dims it did not reduce.
-            x_positions = [
-                idx for idx, tree in enumerate(range_trees) if tree.prefix == "x"
-            ]
-            if len(x_positions) != 1:
-                raise AssertionError(
-                    f"expected exactly one 'x' range tree, got "
-                    f"{[tree.prefix for tree in range_trees]}"
-                )
-            final_shape.pop(x_positions[0])
+        final_shape = [
+            TritonSymbols.get_block_size(tree)
+            for tree in range_trees
+            if not (
+                (tree.prefix == "x" and V.kernel.no_x_dim)
+                or tree.prefix in V.kernel.grid_only_dims
+            )
+        ]
 
         # Check to see which of the final shape dimensions are included in this parameter
         # e.g. if block shape is [XBLOCK // 2, XBLOCK % 2], but the kernel shape
@@ -3761,17 +3756,17 @@ class TMACompatibilityChecker:
                     )
                     return False
 
-                # When no_x_dim is True, XBLOCK is fixed at 1. TMA cannot
-                # be used if the innermost block is XBLOCK and the minimum
-                # required size exceeds 1.
+                # When a pointwise axis is grid-only (no_x_dim or grid_only_dims),
+                # its block size is fixed at 1. TMA cannot be used if that axis is
+                # innermost and the minimum required size exceeds 1.
                 if (
-                    self.kernel.no_x_dim
-                    and innermost_prefix == "x"
-                    and min_block_size > 1
-                ):
+                    (self.kernel.no_x_dim and innermost_prefix == "x")
+                    or innermost_prefix in self.kernel.grid_only_dims
+                ) and min_block_size > 1:
                     log.debug(
-                        "%s no_x_dim kernel has XBLOCK fixed at 1 but TMA requires min block size %d",
+                        "%s grid-only %s axis has block fixed at 1 but TMA requires min block size %d",
                         self.failed_debug_prefix,
+                        innermost_prefix,
                         min_block_size,
                     )
                     return False
@@ -3956,6 +3951,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     helper_functions: HelperFunctions
     kexpr: Callable[[sympy.Expr], str] = texpr
     allow_block_ptr = True
+    supports_grid_only_dims = True
     tma_compatibility_checker_cls = TMACompatibilityChecker
     block_ptr_options_cls: type[BlockPtrOptions] = BlockPtrOptions
     tensor_descriptor_options_cls: type[TensorDescriptorOptions] = (
@@ -8828,6 +8824,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["asserts_need_real_inputs"] = True
         if self.tiling_scores:
             out["tiling_scores"] = self.tiling_scores
+        if self.grid_only_dims:
+            out["grid_only_dims"] = tuple(sorted(self.grid_only_dims))
+            out["grid_only_total_x_hint"] = next_power_of_2(
+                V.graph.sizevars.optimization_hint(self.features.numel, fallback=1)
+            )
         if self.min_xblock is not None:
             out["min_xblock"] = self.min_xblock
         if self.min_rblock is not None:
@@ -8861,7 +8862,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def body_fixed_blocks(self, sig_arg_names: OrderedSet[str]) -> dict[str, int]:
         """Blocks defined in the kernel body rather than passed as a kernel arg."""
-        fixed_blocks: dict[str, int] = {}
+        fixed_blocks: dict[str, int] = {
+            f"{prefix.upper()}BLOCK": 1 for prefix in self.grid_only_dims
+        }
         if self.persistent_reduction:
             for rt in self.range_trees:
                 if rt.is_reduction:
@@ -9379,8 +9382,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
                 code.writeline(f"{tree.prefix.upper()}BLOCK: tl.constexpr = {val}")
 
-            if tree.prefix == "x" and self.no_x_dim:
-                code.writeline("XBLOCK: tl.constexpr = 1")
+            if tree.tensor_dim is None and tree.grid_dim is not None:
+                code.writeline(f"{tree.prefix.upper()}BLOCK: tl.constexpr = 1")
 
     def _get_grid_type(self) -> type[triton_heuristics.GridExpr]:
         n = sum([int(not tree.is_reduction) for tree in self.range_trees])
@@ -9584,7 +9587,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             warp_size = get_warp_size(device)
             if isinstance(max_block, int) and max_block < warp_size:
                 return False
-        elif tree.prefix == "x" and self.no_x_dim:
+        elif tree.tensor_dim is None and tree.grid_dim is not None:
             max_block = 1
         else:
             max_block = self.max_block(tree.prefix)
