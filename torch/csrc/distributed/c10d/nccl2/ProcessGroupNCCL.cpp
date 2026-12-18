@@ -214,6 +214,7 @@ ncclResult_t NCCLException::getResult() const noexcept {
 }
 
 ProcessGroupNCCL::~ProcessGroupNCCL() {
+  closeCoalescing();
   if (init_state_ == InitializationState::INITIALIZED) {
     TC_LOG(WARNING, this)
         << "ProcessGroupNCCL " << name_
@@ -250,7 +251,7 @@ void ProcessGroupNCCL::init(at::Device device) {
       "ProcessGroupNCCL already finalized");
 
   if (!nccl_api_) {
-    nccl_api_ = std::make_unique<DefaultNcclApi>();
+    nccl_api_ = makeNcclApi();
   }
 
   // If deterministic mode is enabled, disable the NVLS algorithm in NCCL
@@ -357,7 +358,7 @@ void ProcessGroupNCCL::initFromComm(
     at::Device device,
     std::shared_ptr<NcclApi> nccl_api) {
   device_ = device;
-  nccl_api_ = std::move(nccl_api);
+  nccl_api_ = wrapNcclApi(std::move(nccl_api));
   nccl_comm_ = comm;
   initNcclResources();
   init_state_ = InitializationState::INITIALIZED;
@@ -388,6 +389,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
     const c10::intrusive_ptr<::c10d::Store>& store,
     const std::vector<int>& ranks,
     const c10::intrusive_ptr<::c10d::Backend::Options>& opts) {
+  checkNoCoalescingWindow("split the communicator");
   // Validate the requested ranks (in range, no duplicates). Port of the
   // validation in TorchCommNCCL::split.
   std::unordered_set<int> seen;
@@ -542,6 +544,7 @@ void ProcessGroupNCCL::abort() {
 }
 
 void ProcessGroupNCCL::suspend() {
+  checkNoCoalescingWindow("suspend the communicator");
   checkInitialized();
   c10::cuda::CUDAGuard gpuGuard(device_);
   NCCL_CHECK(
@@ -552,6 +555,7 @@ void ProcessGroupNCCL::suspend() {
 }
 
 void ProcessGroupNCCL::resume() {
+  checkNoCoalescingWindow("resume the communicator");
   checkInitialized();
   c10::cuda::CUDAGuard gpuGuard(device_);
   NCCL_CHECK(
@@ -605,6 +609,7 @@ void ProcessGroupNCCL::finalize() {
   // timeout, which is a teardown result to report to the caller, not a reason
   // to terminate the process.
   stopWatchdog();
+  closeCoalescing();
   drainRetiredGraphWork();
 
   // Wait for all pending work objects to complete and get final status
@@ -809,6 +814,10 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
     bool async_op,
     std::chrono::milliseconds timeout) {
   checkInitialized();
+  TORCH_CHECK_VALUE(
+      dst >= 0 && dst < comm_size_,
+      "NCCL send: invalid destination rank ",
+      dst);
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
@@ -824,34 +833,19 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   // Record start event before NCCL operation
   work->recordStart("send", tensor);
 
-  // Wrap in ncclGroupStart/End so the kernel is enqueued on the stream before
-  // we record the end event. Without the group wrapper, a non-blocking NCCL
-  // comm may defer the kernel launch past the end-event record, so the event
-  // can fire before the transfer completes and work.wait() returns with
-  // stale/partial data. Matches batch_op_issue and stock
-  // ProcessGroupNCCL::pointToPoint. (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->send(
-            tensor.data_ptr(),
-            tensor.numel(),
-            getNcclDataType(tensor),
-            dst,
-            nccl_comm_,
-            stream),
-        "NCCL Send failed");
-  } catch (...) {
-    // Close the group even on failure so the comm is not left mid-group for
-    // subsequent operations on this thread. groupEnd's own error is only logged
-    // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  auto group = ncclGroup(timeout);
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->send(
+          tensor.data_ptr(),
+          tensor.numel(),
+          getNcclDataType(tensor),
+          dst,
+          nccl_comm_,
+          stream),
+      "NCCL Send failed");
+  group.end();
 
   // Record end event after NCCL operation
   work->recordEnd();
@@ -868,6 +862,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
     bool async_op,
     std::chrono::milliseconds timeout) {
   checkInitialized();
+  TORCH_CHECK_VALUE(
+      src >= 0 && src < comm_size_, "NCCL recv: invalid source rank ", src);
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
@@ -882,126 +878,21 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
   // Record start event before NCCL operation
   work->recordStart("recv", tensor);
 
-  // Wrap in ncclGroupStart/End -- see sendImpl comment for rationale.
-  // (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->recv(
-            tensor.data_ptr(),
-            tensor.numel(),
-            getNcclDataType(tensor),
-            src,
-            nccl_comm_,
-            stream),
-        "NCCL Recv failed");
-  } catch (...) {
-    // Close the group even on failure so the comm is not left mid-group for
-    // subsequent operations on this thread. groupEnd's own error is only logged
-    // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  auto group = ncclGroup(timeout);
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->recv(
+          tensor.data_ptr(),
+          tensor.numel(),
+          getNcclDataType(tensor),
+          src,
+          nccl_comm_,
+          stream),
+      "NCCL Recv failed");
+  group.end();
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
-
-  return work;
-}
-
-// Batch P2P Operations
-c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
-    const std::vector<BatchSendRecv::P2POp>& ops,
-    bool async_op,
-    std::chrono::milliseconds timeout) {
-  checkInitialized();
-  checkAndAbortIfTimedOutOrError();
-  TORCH_CHECK(!ops.empty(), "Cannot issue empty batch operation");
-
-  // Collect input and output tensors for work tracking
-  std::vector<at::Tensor> input_tensors;
-  std::vector<at::Tensor> output_tensors;
-
-  for (const auto& op : ops) {
-    checkTensorDevice(op.tensor);
-    if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      input_tensors.push_back(tensor);
-    } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      output_tensors.push_back(tensor);
-    } else {
-      TORCH_CHECK(false, "Unknown op type");
-    }
-  }
-
-  TracingGuard tracingGuard(
-      name_,
-      comm_size_,
-      "batch_op_issue",
-      rank_,
-      sequence_number_,
-      input_tensors,
-      output_tensors);
-
-  c10::cuda::CUDAGuard device_guard(device_);
-  cudaStream_t stream = getOperationStream(async_op);
-  auto work = createWork(stream, timeout, input_tensors);
-
-  // Record start event before NCCL operations
-  work->recordStart("batch_op_issue");
-
-  // Start NCCL group for batched operations
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    // Issue each operation individually
-    for (const auto& op : ops) {
-      if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->send(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Send failed in batch operation");
-      } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->recv(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Recv failed in batch operation");
-      }
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-
-  // End NCCL group
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-
-  // Record end event after NCCL operations
   work->recordEnd();
 
   // Enqueue the work after events have been recorded
@@ -1215,38 +1106,30 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_gather(
   work->recordStart("all_gather", tensor);
 
   // Use multiple broadcast operations for all_gather
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    for (int i = 0; i < comm_size_; ++i) {
-      const auto& input = i == rank_ ? tensor : local_outputs[i];
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->broadcast(
-              input.data_ptr(),
-              local_outputs[i].data_ptr(),
-              local_outputs[i].numel(),
-              getNcclDataType(local_outputs[i]),
-              i,
-              nccl_comm_,
-              stream,
-              native_config),
-          "NCCL Broadcast failed in all_gather");
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
+  auto group = ncclGroup(timeout);
+  for (int i = 0; i < comm_size_; ++i) {
+    const auto& input = i == rank_ ? tensor : local_outputs[i];
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->broadcast(
+            input.data_ptr(),
+            local_outputs[i].data_ptr(),
+            local_outputs[i].numel(),
+            getNcclDataType(local_outputs[i]),
+            i,
+            nccl_comm_,
+            stream,
+            native_config),
+        "NCCL Broadcast failed in all_gather");
   }
-
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  group.end();
 
   if (needs_staging) {
     at::cuda::CUDAStreamGuard stream_guard(operation_stream);
     for (size_t i = 0; i < tensor_list.size(); ++i) {
       if (local_outputs[i].device() != tensor_list[i].device()) {
-        tensor_list[i].copy_(local_outputs[i], true);
+        work->copyOutput(tensor_list[i], local_outputs[i]);
       }
     }
   }
@@ -1357,52 +1240,44 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduce_scatter(
   work->recordStart("reduce_scatter", input_list);
 
   // Use multiple reduce operations for reduce_scatter
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    for (int i = 0; i < comm_size_; ++i) {
-      const auto dataType = getNcclDataType(input_list[i]);
-      if (i == rank_) {
-        // This rank receives the reduced result
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->reduce(
-                input_list[i].data_ptr(),
-                output.data_ptr(),
-                output.numel(),
-                dataType,
-                getNcclReduceOp(op, nccl_comm_, input_list[i]),
-                i,
-                nccl_comm_,
-                stream,
-                native_config),
-            "NCCL Reduce failed in reduce_scatter");
-      } else {
-        // Other ranks contribute to the reduction
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->reduce(
-                input_list[i].data_ptr(),
-                nullptr, // Non-root ranks don't receive
-                input_list[i].numel(),
-                dataType,
-                getNcclReduceOp(op, nccl_comm_, input_list[i]),
-                i,
-                nccl_comm_,
-                stream,
-                native_config),
-            "NCCL Reduce failed in reduce_scatter");
-      }
+  auto group = ncclGroup(timeout);
+  for (int i = 0; i < comm_size_; ++i) {
+    const auto dataType = getNcclDataType(input_list[i]);
+    if (i == rank_) {
+      // This rank receives the reduced result
+      NCCL_CHECK_NONBLOCKING(
+          nccl_api_,
+          nccl_comm_,
+          nccl_api_->reduce(
+              input_list[i].data_ptr(),
+              output.data_ptr(),
+              output.numel(),
+              dataType,
+              getNcclReduceOp(op, nccl_comm_, input_list[i]),
+              i,
+              nccl_comm_,
+              stream,
+              native_config),
+          "NCCL Reduce failed in reduce_scatter");
+    } else {
+      // Other ranks contribute to the reduction
+      NCCL_CHECK_NONBLOCKING(
+          nccl_api_,
+          nccl_comm_,
+          nccl_api_->reduce(
+              input_list[i].data_ptr(),
+              nullptr, // Non-root ranks don't receive
+              input_list[i].numel(),
+              dataType,
+              getNcclReduceOp(op, nccl_comm_, input_list[i]),
+              i,
+              nccl_comm_,
+              stream,
+              native_config),
+          "NCCL Reduce failed in reduce_scatter");
     }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
   }
-
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  group.end();
 
   work->recordEnd();
 
@@ -1529,33 +1404,25 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allToAllSingleImpl(
   size_t offset = chunk_size * wordSize(data_type);
   char* sptr = static_cast<char*>(input.data_ptr());
   char* rptr = static_cast<char*>(output.data_ptr());
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  auto group = ncclGroup(timeout);
+  for (int i = 0; i < comm_size_; ++i) {
+    // Send to rank i
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->send(
+            sptr + i * offset, chunk_size, data_type, i, nccl_comm_, stream),
+        "NCCL Send failed in allToAllSingleImpl");
 
-  try {
-    for (int i = 0; i < comm_size_; ++i) {
-      // Send to rank i
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->send(
-              sptr + i * offset, chunk_size, data_type, i, nccl_comm_, stream),
-          "NCCL Send failed in allToAllSingleImpl");
-
-      // Receive from rank i
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->recv(
-              rptr + i * offset, chunk_size, data_type, i, nccl_comm_, stream),
-          "NCCL Recv failed in allToAllSingleImpl");
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
+    // Receive from rank i
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->recv(
+            rptr + i * offset, chunk_size, data_type, i, nccl_comm_, stream),
+        "NCCL Recv failed in allToAllSingleImpl");
   }
-
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  group.end();
 #endif
 
   // Record end event after NCCL operation
@@ -1655,40 +1522,32 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all_v_single(
   char* sptr = static_cast<char*>(input.data_ptr());
   char* rptr = static_cast<char*>(output.data_ptr());
 
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    for (int i = 0; i < comm_size_; ++i) {
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->send(
-              sptr + senddispls[i] * type_size,
-              sendcounts[i],
-              data_type,
-              i,
-              nccl_comm_,
-              stream),
-          "NCCL Send failed in all_to_all_v_single");
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->recv(
-              rptr + recvdispls[i] * type_size,
-              recvcounts[i],
-              data_type,
-              i,
-              nccl_comm_,
-              stream),
-          "NCCL Recv failed in all_to_all_v_single");
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
+  auto group = ncclGroup(timeout);
+  for (int i = 0; i < comm_size_; ++i) {
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->send(
+            sptr + senddispls[i] * type_size,
+            sendcounts[i],
+            data_type,
+            i,
+            nccl_comm_,
+            stream),
+        "NCCL Send failed in all_to_all_v_single");
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->recv(
+            rptr + recvdispls[i] * type_size,
+            recvcounts[i],
+            data_type,
+            i,
+            nccl_comm_,
+            stream),
+        "NCCL Recv failed in all_to_all_v_single");
   }
-
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  group.end();
 
   // Record end event after NCCL operation
   work->recordEnd();
@@ -1738,43 +1597,35 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all(
   // Record start event before NCCL operations
   work->recordStart("all_to_all", input_tensor_list);
 
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  auto group = ncclGroup(timeout);
+  for (int i = 0; i < comm_size_; ++i) {
+    // Send to rank i
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->send(
+            input_tensor_list[i].data_ptr(),
+            input_tensor_list[i].numel(),
+            getNcclDataType(input_tensor_list[i]),
+            i,
+            nccl_comm_,
+            stream),
+        "NCCL Send failed in all_to_all");
 
-  try {
-    for (int i = 0; i < comm_size_; ++i) {
-      // Send to rank i
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->send(
-              input_tensor_list[i].data_ptr(),
-              input_tensor_list[i].numel(),
-              getNcclDataType(input_tensor_list[i]),
-              i,
-              nccl_comm_,
-              stream),
-          "NCCL Send failed in all_to_all");
-
-      // Receive from rank i
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->recv(
-              output_tensor_list[i].data_ptr(),
-              output_tensor_list[i].numel(),
-              getNcclDataType(output_tensor_list[i]),
-              i,
-              nccl_comm_,
-              stream),
-          "NCCL Recv failed in all_to_all");
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
+    // Receive from rank i
+    NCCL_CHECK_NONBLOCKING(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->recv(
+            output_tensor_list[i].data_ptr(),
+            output_tensor_list[i].numel(),
+            getNcclDataType(output_tensor_list[i]),
+            i,
+            nccl_comm_,
+            stream),
+        "NCCL Recv failed in all_to_all");
   }
-
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  group.end();
 
   // Record end event after NCCL operations
   work->recordEnd();
@@ -1879,7 +1730,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
   std::vector<at::Tensor> input_tensors;
-  if (async_op && rank_ == root) {
+  if ((async_op || coalescing_active_) && rank_ == root) {
     input_tensors = input_tensor_list;
   }
   auto work = createWork(stream, timeout, input_tensors);
@@ -1891,64 +1742,42 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
   // Implement scatter using point-to-point operations
   if (rank_ == root) {
     // Root sends to all ranks (except itself)
-    NCCL_CHECK(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    try {
-      for (int i = 0; i < comm_size_; ++i) {
-        if (i != root) {
-          NCCL_CHECK_NONBLOCKING(
-              nccl_api_,
-              nccl_comm_,
-              nccl_api_->send(
-                  input_tensor_list[i].data_ptr(),
-                  input_tensor_list[i].numel(),
-                  getNcclDataType(input_tensor_list[i]),
-                  i,
-                  nccl_comm_,
-                  stream),
-              "NCCL Send failed in scatter");
-        }
+    auto group = ncclGroup(timeout);
+    for (int i = 0; i < comm_size_; ++i) {
+      if (i != root) {
+        NCCL_CHECK_NONBLOCKING(
+            nccl_api_,
+            nccl_comm_,
+            nccl_api_->send(
+                input_tensor_list[i].data_ptr(),
+                input_tensor_list[i].numel(),
+                getNcclDataType(input_tensor_list[i]),
+                i,
+                nccl_comm_,
+                stream),
+            "NCCL Send failed in scatter");
       }
-    } catch (...) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-      throw;
     }
-    waitForNcclOperation(
-        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+    group.end();
 
     at::cuda::CUDAStreamGuard stream_guard(
         at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor.copy_(input_tensor_list[root], true);
+    work->copyOutput(output_tensor, input_tensor_list[root]);
   } else {
     // Non-root ranks receive from root
-    NCCL_CHECK(
+    auto group = ncclGroup(timeout);
+    NCCL_CHECK_NONBLOCKING(
         nccl_api_,
         nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    try {
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->recv(
-              output_tensor.data_ptr(),
-              output_tensor.numel(),
-              getNcclDataType(output_tensor),
-              root,
-              nccl_comm_,
-              stream),
-          "NCCL Recv failed in scatter");
-    } catch (...) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-      throw;
-    }
-    waitForNcclOperation(
-        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+        nccl_api_->recv(
+            output_tensor.data_ptr(),
+            output_tensor.numel(),
+            getNcclDataType(output_tensor),
+            root,
+            nccl_comm_,
+            stream),
+        "NCCL Recv failed in scatter");
+    group.end();
   }
 
   // Record end event after NCCL operations
@@ -2036,64 +1865,42 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
 
   if (rank_ == root) {
     // Root receives from all ranks (except itself)
-    NCCL_CHECK(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    try {
-      for (int i = 0; i < comm_size_; ++i) {
-        if (i != root) {
-          NCCL_CHECK_NONBLOCKING(
-              nccl_api_,
-              nccl_comm_,
-              nccl_api_->recv(
-                  output_tensor_list[i].data_ptr(),
-                  output_tensor_list[i].numel(),
-                  getNcclDataType(output_tensor_list[i]),
-                  i,
-                  nccl_comm_,
-                  stream),
-              "NCCL Recv failed in gather");
-        }
+    auto group = ncclGroup(timeout);
+    for (int i = 0; i < comm_size_; ++i) {
+      if (i != root) {
+        NCCL_CHECK_NONBLOCKING(
+            nccl_api_,
+            nccl_comm_,
+            nccl_api_->recv(
+                output_tensor_list[i].data_ptr(),
+                output_tensor_list[i].numel(),
+                getNcclDataType(output_tensor_list[i]),
+                i,
+                nccl_comm_,
+                stream),
+            "NCCL Recv failed in gather");
       }
-    } catch (...) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-      throw;
     }
-    waitForNcclOperation(
-        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+    group.end();
 
     at::cuda::CUDAStreamGuard stream_guard(
         at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor_list[root].copy_(input_tensor, true);
+    work->copyOutput(output_tensor_list[root], input_tensor);
   } else {
     // Non-root ranks send to root
-    NCCL_CHECK(
+    auto group = ncclGroup(timeout);
+    NCCL_CHECK_NONBLOCKING(
         nccl_api_,
         nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    try {
-      NCCL_CHECK_NONBLOCKING(
-          nccl_api_,
-          nccl_comm_,
-          nccl_api_->send(
-              input_tensor.data_ptr(),
-              input_tensor.numel(),
-              getNcclDataType(input_tensor),
-              root,
-              nccl_comm_,
-              stream),
-          "NCCL Send failed in gather");
-    } catch (...) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-      throw;
-    }
-    waitForNcclOperation(
-        nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+        nccl_api_->send(
+            input_tensor.data_ptr(),
+            input_tensor.numel(),
+            getNcclDataType(input_tensor),
+            root,
+            nccl_comm_,
+            stream),
+        "NCCL Send failed in gather");
+    group.end();
   }
 
   // Record end event after NCCL operations

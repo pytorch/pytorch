@@ -611,6 +611,10 @@ c10::intrusive_ptr<Work> ProcessGroupWrapper::endCoalescing() {
   return backend_->endCoalescing();
 }
 
+void ProcessGroupWrapper::cancelCoalescing() noexcept {
+  backend_->cancelCoalescing();
+}
+
 bool ProcessGroupWrapper::supportsSplitting() const {
   return backend_->supportsSplitting();
 }

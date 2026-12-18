@@ -106,6 +106,7 @@ class RecordingBackend(dist.BackendBase):
         self.reconfigure_opts = None
         self.start_coalescing_count = 0
         self.end_coalescing_count = 0
+        self.cancel_coalescing_count = 0
         self.time_estimate_started = False
         self.sequence_number = 0
         self.registered_hook = None
@@ -200,6 +201,9 @@ class RecordingBackend(dist.BackendBase):
     def end_coalescing(self):
         self.end_coalescing_count += 1
         return self._new_work([])
+
+    def cancel_coalescing(self):
+        self.cancel_coalescing_count += 1
 
     def broadcast(self, tensor_list, opts):
         self.calls.append(("broadcast", opts))
@@ -790,11 +794,22 @@ class TestPyBackend(TestCase):
         group._end_coalescing(torch.device("cpu")).wait()
         self.assertEqual(backend.start_coalescing_count, 1)
         self.assertEqual(backend.end_coalescing_count, 1)
+        group._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(backend.cancel_coalescing_count, 0)
+        # Cancelling discards through the hook; it never ends the window.
+        group._start_coalescing(torch.device("cpu"))
+        group._cancel_coalescing(torch.device("cpu"))
+        self.assertEqual(backend.cancel_coalescing_count, 1)
+        self.assertEqual(backend.end_coalescing_count, 1)
 
         with dist._time_estimator(group, torch.device("cpu")) as estimator:
             self.assertTrue(backend.time_estimate_started)
         self.assertFalse(backend.time_estimate_started)
         self.assertEqual(estimator.estimated_time, 1.25)
+        with self.assertRaisesRegex(ValueError, "body failed"):
+            with dist._time_estimator(group, torch.device("cpu")):
+                raise ValueError("body failed")
+        self.assertFalse(backend.time_estimate_started)
 
         backend._set_sequence_number_for_group()
         self.assertEqual(backend._get_sequence_number_for_group(), 123)

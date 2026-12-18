@@ -1160,6 +1160,11 @@ TORCH_API intrusive_ptr<ivalue::Future> collectAll(
   };
 
   auto ctx = std::make_shared<Ctx>(srcs);
+  ctx->dstFuture->setWaitGuard([srcs] {
+    for (const auto i : c10::irange(srcs.size())) {
+      srcs.get(i)->checkWaitGuard();
+    }
+  });
   if (ctx->srcFutures.empty()) {
     ctx->dstFuture->markCompleted(ctx->asIvalue);
   } else {
@@ -1234,6 +1239,18 @@ TORCH_API intrusive_ptr<ivalue::Future> collectAny(
     intrusive_ptr<ivalue::Future> dstFuture;
   };
   auto ctx = std::make_shared<Ctx>(srcs, typePtr, devices);
+  ctx->dstFuture->setWaitGuard([srcs] {
+    std::exception_ptr first;
+    for (const auto i : c10::irange(srcs.size())) {
+      try {
+        srcs.get(i)->checkWaitGuard();
+        return;
+      } catch (...) {
+        first = first ? first : std::current_exception();
+      }
+    }
+    std::rethrow_exception(first);
+  });
   std::function<void(ivalue::Future&)> func = [ctx](ivalue::Future& src) {
     if (!ctx->done.exchange(true)) {
       intrusive_ptr<ivalue::Future> dst = ctx->dstFuture;
