@@ -76,6 +76,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             "error": None,
             "model": dataclasses.asdict(scenario.model),
             "workload": dataclasses.asdict(scenario.workload),
+            "workload_details": {},
             "execution": dataclasses.asdict(scenario.execution),
             "mode": scenario.mode,
             "dtype": scenario.model.default_dtype
@@ -794,6 +795,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "device",
             "dtype",
             "output_summary",
+            "workload_details",
+            "workload_name",
             "unique_graphs",
             "requested_mode",
             "requested_model",
@@ -843,6 +846,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 **parameters,
                 "num_inference_steps": 1,
             }
+        elif field == "workload_name":
+            malformed["workload"]["name"] = "invalid"
         elif field == "requested_repetitions":
             malformed["execution"]["repetitions"] = 1
             malformed["steady_state_samples_s"] = [0.3]
@@ -1428,7 +1433,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         snapshot = mock.Mock(return_value="snapshot")
         download = mock.Mock(return_value="file")
         hub = SimpleNamespace(snapshot_download=snapshot, hf_hub_download=download)
-        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+        errors = SimpleNamespace(
+            GatedRepoError=type("GatedRepoError", (Exception,), {})
+        )
+        with mock.patch.dict(
+            sys.modules, {"huggingface_hub": hub, "huggingface_hub.utils": errors}
+        ):
             benchmark._prefetch(artifacts)
         self.assertEqual(snapshot.call_args.kwargs["repo_id"], artifacts[0].repo_id)
         self.assertEqual(snapshot.call_args.kwargs["revision"], artifacts[0].revision)
@@ -1456,7 +1466,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         other = dataclasses.replace(base, revision="another-revision")
         self.assertNotEqual(base.key, other.key)
 
-    def test_scenario_round_trip(self):
+    def test_pipeline_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
         restored = benchmark._scenario_from_dict(serialized)
@@ -1609,6 +1619,203 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         second = image_factory()
         self.assertEqual(second.size, (720, 544))
         self.assertEqual(second.getpixel((0, 0)), (255, 0, 0))
+
+    @parametrize(
+        "model,loader",
+        (("toy", "_load_toy"), ("sd35_medium", "_load_sd35_medium")),
+    )
+    def test_workload_dispatch(self, model, loader):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                benchmark, "_run_scenarios", return_value=([], [])
+            ) as run_scenarios,
+            mock.patch("sys.stderr"),
+        ):
+            args = [
+                "--model",
+                model,
+                "--mode",
+                "eager",
+                "--mode",
+                "regional",
+                "--device",
+                "cpu",
+            ]
+            args += ["--output", str(Path(directory) / "results.csv")]
+            self.assertEqual(benchmark.main(args), 0)
+        scenarios = run_scenarios.call_args.args[0]
+        self.assertEqual(
+            [scenario.mode for scenario in scenarios], ["eager", "regional"]
+        )
+        for scenario in scenarios:
+            self.assertEqual(scenario.workload.name, "pipeline")
+            recipe = benchmark.RECIPES[scenario.model.name]
+            self.assertEqual(recipe.loader.__name__, loader)
+            self.assertIn(f":{scenario.workload.name}:", scenario.scenario_id)
+
+    @parametrize(
+        "flags,expected,label",
+        (
+            subtest(
+                (
+                    ("--batch-size", "3"),
+                    {"num_images_per_prompt": 3},
+                    "pipeline[num_images_per_prompt=3]",
+                ),
+                name="pipeline_batch",
+            ),
+            subtest(
+                (
+                    ("--guidance-scale", "1", "--height", "512", "--width", "768"),
+                    {"guidance_scale": 1.0, "height": 512, "width": 768},
+                    "pipeline[guidance_scale=1.0,height=512,width=768]",
+                ),
+                name="pipeline_shape_and_cfg",
+            ),
+            subtest(
+                (("--height", "1024", "--guidance-scale", "4.5"), {}, "pipeline"),
+                name="recipe_defaults",
+            ),
+            subtest(
+                (
+                    ("--guidance-scale", "0.5"),
+                    {"guidance_scale": 1.0},
+                    "pipeline[guidance_scale=1.0]",
+                ),
+                name="pipeline_no_cfg",
+            ),
+            subtest(
+                (
+                    ("--guidance-scale", "7"),
+                    {"guidance_scale": 7.0},
+                    "pipeline[guidance_scale=7.0]",
+                ),
+                name="pipeline_cfg",
+            ),
+        ),
+    )
+    def test_workload_overrides(self, flags, expected, label):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                benchmark, "_run_scenarios", return_value=([], [])
+            ) as run_scenarios,
+        ):
+            args = [
+                "--model",
+                "sd35_medium",
+                "--mode",
+                "eager",
+                "--device",
+                "cpu",
+                *flags,
+            ]
+            args += ["--output", str(Path(directory) / "results.csv")]
+            self.assertEqual(benchmark.main(args), 0)
+        scenario = run_scenarios.call_args.args[0][0]
+        workload = scenario.workload
+        recipe = benchmark.RECIPES["sd35_medium"]
+        self.assertEqual(
+            workload.parameters, {**recipe.workload.parameters, **expected}
+        )
+        self.assertEqual(workload.overrides, expected)
+        self.assertTrue(scenario.scenario_id.startswith(f"sd35_medium:{label}:"))
+        record = benchmark.dashboard_records(self._success_result(scenario))[0]
+        self.assertEqual(record["model"]["name"], f"sd35_medium:{label}")
+
+    @parametrize(
+        "flags,message",
+        (
+            subtest((("--batch-size", "0"), "--batch-size must be"), name="zero_batch"),
+            subtest((("--guidance-scale", "nan"), "must be finite"), name="nan_cfg"),
+            subtest((("--guidance-scale", "-1"), "must be finite"), name="negative"),
+            subtest((("--height", "1000"), "multiples of 16"), name="height"),
+            subtest(
+                (("--model", "toy", "--batch-size", "2"), "not supported for toy"),
+                name="fixed_recipe",
+            ),
+        ),
+    )
+    def test_workload_arguments_rejected_before_workers(self, flags, message):
+        args = ["--model", "sd35_medium", "--mode", "eager", "--device", "cpu", *flags]
+        with mock.patch.object(benchmark, "_run_scenarios") as run_scenarios:
+            self.assertIn(message, self._main_error(args))
+        run_scenarios.assert_not_called()
+
+    def test_csv_falls_back_to_workload_parameters(self):
+        scenario = self._scenario("flux", "full")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "results.csv"
+            benchmark.write_outputs(output, [self._success_result(scenario)])
+            with output.open(newline="") as file:
+                (row,) = csv.DictReader(file)
+        dimensions = (row["height"], row["width"], row["guidance_scale"])
+        self.assertEqual(dimensions, ("1024", "1024", "3.5"))
+        self.assertEqual(row["effective_batch_size"], "")
+
+    def test_sd35_artifacts_and_gated_access(self):
+        (pipeline,) = self._scenario("sd35_medium").model.artifacts
+        files = {
+            "transformer/diffusion_pytorch_model.safetensors": True,
+            "transformer/config.json": True,
+            "scheduler/scheduler_config.json": True,
+            "tokenizer/vocab.json": True,
+            "tokenizer/tokenizer_config.json": True,
+            "vae/config.json": True,
+            "vae/diffusion_pytorch_model.safetensors": True,
+            "text_encoder_3/model-00001-of-00002.safetensors": True,
+            "text_encoder_3/model.fp16-00001-of-00002.safetensors": False,
+            "text_encoder/model.fp16.safetensors": False,
+            "text_encoders/t5xxl_fp16.safetensors": False,
+            "sd3.5_medium.safetensors": False,
+        }
+        for filename, expected in files.items():
+            ignored = any(fnmatchcase(filename, p) for p in pipeline.ignore_patterns)
+            self.assertEqual(not ignored, expected, filename)
+
+        gated = type("GatedRepoError", (Exception,), {})
+        snapshot = mock.Mock(side_effect=gated("401"))
+        hub = SimpleNamespace(snapshot_download=snapshot, hf_hub_download=mock.Mock())
+        errors = SimpleNamespace(GatedRepoError=gated)
+        with (
+            mock.patch.dict(
+                sys.modules, {"huggingface_hub": hub, "huggingface_hub.utils": errors}
+            ),
+            self.assertRaisesRegex(RuntimeError, "is gated: accept its license"),
+        ):
+            benchmark._prefetch((pipeline,))
+        self.assertEqual(
+            snapshot.call_args.kwargs["ignore_patterns"], list(pipeline.ignore_patterns)
+        )
+
+    def test_sd35_pipeline_contract(self):
+        scenario = self._scenario("sd35_medium")
+        self.assertEqual(
+            scenario.model.repeated_block_classes, ("JointTransformerBlock",)
+        )
+        self.assertEqual(scenario.workload.output_boundary, "latent")
+        self.assertEqual(scenario.workload.parameters["output_type"], "latent")
+        diffusers = SimpleNamespace(StableDiffusion3Pipeline=mock.Mock())
+        pipeline = diffusers.StableDiffusion3Pipeline.from_pretrained.return_value
+        pipeline.tokenizer_max_length = 77
+        (artifact,) = scenario.model.artifacts
+        with (
+            mock.patch.dict(sys.modules, {"diffusers": diffusers}),
+            mock.patch.object(benchmark, "_finish_loading") as finish,
+        ):
+            benchmark._load_sd35_medium(
+                scenario, {artifact.key: "snapshot"}, "cpu", torch.bfloat16
+            )
+        diffusers.StableDiffusion3Pipeline.from_pretrained.assert_called_once_with(
+            "snapshot", torch_dtype=torch.bfloat16
+        )
+        kwargs = finish.call_args.kwargs
+        self.assertEqual(kwargs["output_fields"], ("images",))
+        details = kwargs["workload_details"]
+        self.assertEqual(details["requested_batch_size"], 1)
+        self.assertEqual(details["effective_batch_size"], 2)
+        self.assertEqual(details["conditioning_length"], 77 + 256)
 
 
 def _toy_inductor_scenario(mode, device, cudagraphs):

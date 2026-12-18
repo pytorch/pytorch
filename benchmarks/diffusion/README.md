@@ -24,8 +24,13 @@ records for the PyTorch OSS benchmark database, and one log per worker.
 
 Dashboard backends include compilation mode and CUDA graph configuration, for
 example `inductor_regional_no_cudagraphs`; the eager baseline uses `eager`. The
-CSV `backend` column uses the same names. Dashboard records carry only
-identifying fields (device, mode, CUDA graphs, output boundary, checkpoint
+CSV `backend` column uses the same names. Dashboard model names include the
+workload, for example `sd35_medium:pipeline`. Scenario IDs have the form
+`model:workload:mode:backend:cudagraphs:device:dtype`. Both names include
+workload overrides sorted by parameter name. For example, passing
+`--height 512 --batch-size 2` gives
+`sd35_medium:pipeline[height=512,num_images_per_prompt=2]`.
+Dashboard records carry only identifying fields (device, mode, CUDA graphs, output boundary, checkpoint
 revision, and torch version) and, for failures, only the status; the CSV
 `provenance` column and the worker logs keep full provenance and error details.
 
@@ -82,6 +87,28 @@ kills the running worker and saves completed results. If interruption prevents
 output comparison, completed timings remain in the CSV, with the unchecked
 scenarios marked failed and `output_check="not completed"`. For other exceptions
 the error column identifies the exception that prevented comparison.
+
+## SD3.5 Medium
+
+The `sd35_medium` pipeline runs on CUDA in bfloat16 by default. Accept the
+checkpoint's license and authenticate with Hugging Face before running it.
+
+```bash
+python benchmarks/diffusion/compile_benchmark.py \
+  --model sd35_medium --mode all --cudagraphs --check-outputs \
+  --height 512 --width 512 --batch-size 2 --output sd35_pipeline.csv
+```
+
+A request includes CLIP and T5 text encoding, latent preparation, all 40
+scheduler steps, and classifier-free guidance (CFG) when enabled. The pipeline
+returns latents before VAE decoding. Only `pipeline.transformer` is compiled.
+
+`--height` and `--width` must be positive multiples of 16, the VAE scale factor
+times the patch size. `--batch-size` sets the number of images per prompt. The
+CSV records both this batch size and the effective transformer batch, which
+doubles when `--guidance-scale` exceeds 1. Values from 0 through 1 disable
+CFG and share the scenario identity of `--guidance-scale 1`. Overrides equal
+to the recipe defaults are omitted from scenario IDs and dashboard names.
 
 ## Measurement boundaries
 
@@ -145,6 +172,7 @@ the named transformer component is compiled.
 | `wan` | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers@b184e23a8a16b20f108f727c902e769e873ffc73` | postprocessed video | Not run end to end. The 14B pipeline needs sufficient CUDA memory and `ftfy` for prompt cleaning. The input image is pinned separately. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
 | `ltx` | `Lightricks/LTX-Video-0.9.7-dev@2101082f5eb5540770a2df43747feadb6f69b889` | latent | Not run end to end. Requires CUDA, `sentencepiece` and `protobuf`. VAE decode is excluded. |
 | `flux` | `black-forest-labs/FLUX.1-dev@3de623fc3c33e44ffbe2bad470d0f45bccf2eb21` | postprocessed image | Not run end to end. Gated checkpoint access and sufficient CUDA memory are required. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
+| `sd35_medium` (`pipeline`) | `stabilityai/stable-diffusion-3.5-medium@b940f670f0eda2d07fbb75229e779da1ad11eb80` | latent | The gated checkpoint has not been run end to end. Accept the Stability AI Community License on Hugging Face and authenticate with `HF_TOKEN` or `hf auth login`. Defaults are 1024x1024, one image per prompt, guidance 4.5, and 256 T5 tokens. The loader downloads transformer, VAE and text encoder weights and skips the single-file, ComfyUI and fp16 variants. Regional and hierarchical modes target the dual-attention, plain and final `context_pre_only` variants of `JointTransformerBlock`. |
 
 The former script timed one one-step warmup request followed by one 50-step
 request, so its output was neither a compile-time measurement nor repeated
