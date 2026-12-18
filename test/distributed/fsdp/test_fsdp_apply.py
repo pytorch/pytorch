@@ -6,10 +6,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyAccelerator,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
@@ -52,12 +49,6 @@ class TestApply(FSDPTestContinuous):
                 return gpu_cnt
         return 2
 
-    def setUp(self) -> None:
-        # The parent setup spawns workers before method-level skips run.
-        if self.device_type == "cpu":
-            self.skipTest("FSDP apply tests require an accelerator")
-        super().setUp()
-
     @torch.no_grad()
     def _init_linear_weights(self, m):
         if type(m) is nn.Linear:
@@ -87,7 +78,6 @@ class TestApply(FSDPTestContinuous):
             fsdp, lambda param: torch.empty_like(param).fill_(1.0), self.assertEqual
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_nested_module_apply(self, device):
         """Tests that ``apply()`` modifies parameter values in-place on a
@@ -101,7 +91,6 @@ class TestApply(FSDPTestContinuous):
         )
         self._check_apply(nested_wrapped_module)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_transformer_module_apply(self, device):
         """Tests that ``apply()`` modifies parameter values in-place on an
@@ -115,7 +104,6 @@ class TestApply(FSDPTestContinuous):
         )
         self._check_apply(transformer)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_apply_in_summon_raises_error(self, device):
         """Tests that calling ``apply()`` on an FSDP instance inside the
@@ -132,6 +120,6 @@ class TestApply(FSDPTestContinuous):
                 transformer.apply(self._init_linear_weights)
 
 
-instantiate_device_type_tests(TestApply, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestApply, globals(), except_for=("cpu",), allow_xpu=True)
 if __name__ == "__main__":
     run_tests()
