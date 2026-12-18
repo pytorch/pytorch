@@ -23,6 +23,7 @@ import functools
 import inspect
 import itertools
 import logging
+import operator
 import traceback
 import types
 import warnings
@@ -53,7 +54,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils import _pytree as pytree
 from torch.utils._ordered_set import OrderedSet
 
-from .. import graph_break_hints, variables
+from .. import compiled_autograd, graph_break_hints, variables
 from ..exc import (
     FakeTensorObservedException,
     ObservedException,
@@ -5156,6 +5157,7 @@ class TraceWrappedHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable):
     ) -> VariableTracker:
         kwargs = dict(kwargs)
         fn = kwargs.pop("fn")
+        kwargs.pop("output_templates", None)
         return fn.call_function(tx, args, kwargs)
 
 
@@ -5418,22 +5420,50 @@ class AutogradFunctionApplyVariable(VariableTracker):
             self.trace_forward_graph(tx, ctx, fwd_tracer, args, kwargs)
         )
 
-        bwd_args, bwd_out, bwd_graph, bwd_freevars, bwd_graph_output_vts = (
-            self.trace_backward_graph(tx, ctx, fwd_tracer, fwd_out, fwd_fn)
-        )
+        compiled_autograd_fallback = False
+        try:
+            bwd_args, bwd_out, bwd_graph, bwd_freevars, bwd_graph_output_vts = (
+                self.trace_backward_graph(tx, ctx, fwd_tracer, fwd_out, fwd_fn)
+            )
+        except Unsupported as exc:
+            if not (
+                compiled_autograd.compiled_autograd_enabled
+                and not tx.output.export
+                and tx.output.current_tracer is tx.output.root_tracer
+                and tx.strict_checks_fn is None
+                and self.valid_output_grad_dtypes(ctx, fwd_out)
+            ):
+                raise
+            try:
+                fwd_graph, bwd_graph, saved_for_backward_idx = (
+                    self.make_compiled_autograd_fallback_graphs(
+                        tx,
+                        ctx,
+                        fwd_tracer,
+                        fwd_out,
+                        fwd_graph,
+                        fwd_freevars,
+                        fwd_graph_output_vts,
+                        args,
+                    )
+                )
+            except Unsupported:
+                raise exc from None
+            compiled_autograd_fallback = True
 
-        self.rewire_bwd_graph_outputs(
-            fwd_freevars, bwd_out, bwd_graph, bwd_freevars, args
-        )
+        if not compiled_autograd_fallback:
+            self.rewire_bwd_graph_outputs(
+                fwd_freevars, bwd_out, bwd_graph, bwd_freevars, args
+            )
 
-        fwd_graph, bwd_graph = self.handle_saved_tensors_wiring(
-            fwd_out,
-            fwd_graph,
-            fwd_freevars,
-            fwd_graph_output_vts,  # type: ignore[arg-type]
-            bwd_graph,
-            bwd_freevars,
-        )
+            fwd_graph, bwd_graph = self.handle_saved_tensors_wiring(
+                fwd_out,
+                fwd_graph,
+                fwd_freevars,
+                fwd_graph_output_vts,  # type: ignore[arg-type]
+                bwd_graph,
+                bwd_freevars,
+            )
 
         # If users call ctx.mark_non_differentiable, we should capture these output tensors who
         # are marked as non-differentiable and pass them to ApplyTemplate
@@ -5482,8 +5512,13 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # Compute which tensors in bwd_freevars came from ctx.save_for_backward.
         # This allows AOT autograd to distinguish between tensors saved via
         # save_for_backward vs those stashed directly on ctx (e.g., ctx.x = x).
-        saved_for_backward_idx = []
-        if ctx.saved_tensors is not None and len(ctx.saved_tensors.tensors) > 0:
+        if not compiled_autograd_fallback:
+            saved_for_backward_idx = []
+        if (
+            not compiled_autograd_fallback
+            and ctx.saved_tensors is not None
+            and len(ctx.saved_tensors.tensors) > 0
+        ):
             # Build a set of proxies that were passed to save_for_backward
             saved_tensor_proxies = OrderedSet()
             for tensor_vt in ctx.saved_tensors.tensors:
@@ -5558,6 +5593,219 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # type: ignore[arg-type]
         overwrite_tensor_vt_requires_grad(fwd_graph_output_vts, flat_variable)
         return fwd_out
+
+    def valid_output_grad_dtypes(
+        self, ctx: "AutogradFunctionContextVariable", fwd_out: VariableTracker
+    ) -> bool:
+        if ctx.output_grad_dtypes is None:
+            return True
+        outputs = (
+            fwd_out.items
+            if isinstance(fwd_out, variables.BaseListVariable)
+            else [fwd_out]
+        )
+        return len(ctx.output_grad_dtypes) == len(outputs) and all(
+            grad_dtype is None or output.is_tensor()
+            for output, grad_dtype in zip(outputs, ctx.output_grad_dtypes)
+        )
+
+    def make_compiled_autograd_fallback_graphs(
+        self,
+        tx: "InstructionTranslatorBase",
+        ctx: "AutogradFunctionContextVariable",
+        fwd_tracer: "SubgraphTracer",
+        fwd_out: VariableTracker,
+        fwd_graph: torch.fx.Graph,
+        fwd_freevars: dict[Proxy, Proxy],
+        fwd_graph_output_vts: VariableTracker | tuple[VariableTracker, ...],
+        orig_fwd_args: list[VariableTracker],
+    ) -> tuple[torch.fx.Graph, torch.fx.Graph, list[int]]:
+        from .._trace_wrapped_higher_order_op import trace_wrapped
+        from ..external_utils import (
+            call_autograd_function_backward_from_backward_state,
+        )
+
+        if ctx.saved_tensors is None:
+            unimplemented(
+                gb_type="autograd.Function.apply: missing saved_tensors",
+                context="",
+                explanation="Compiled autograd requires a reconstructible context.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+
+        graph_output_vts = (
+            list(fwd_graph_output_vts)
+            if isinstance(fwd_graph_output_vts, (list, tuple))
+            else [fwd_graph_output_vts]
+        )
+        fwd_outputs = (
+            fwd_out.items
+            if isinstance(fwd_out, variables.BaseListVariable)
+            else [fwd_out]
+        )
+        grad_output_indices: list[int | None] = []
+        for output in fwd_outputs:
+            if not output.is_tensor():
+                grad_output_indices.append(None)
+                continue
+            index = next(
+                (
+                    i
+                    for i, graph_output in enumerate(graph_output_vts)
+                    if graph_output is output
+                ),
+                None,
+            )
+            if index is None:
+                unimplemented(
+                    gb_type="autograd.Function.apply: unsupported fallback output",
+                    context=str(output),
+                    explanation="Compiled autograd could not map a forward output.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            grad_output_indices.append(index)
+
+        needs_input_grad = tuple(
+            arg.is_tensor() and arg.requires_grad for arg in orig_fwd_args
+        )
+        arg_proxy_to_index = {
+            arg.as_proxy(): i for i, arg in enumerate(orig_fwd_args) if arg.is_tensor()
+        }
+        original_fwd_proxies = list(fwd_freevars)
+        grad_input_indices = tuple(
+            arg_proxy_to_index.get(proxy) for proxy in original_fwd_proxies
+        )
+
+        saved_values: list[torch.fx.Node] = []
+        saved_for_backward_idx: list[int] = []
+        saved_value_indices: dict[torch.fx.Node, int] = {}
+
+        def save_tensor(vt: VariableTracker) -> int:
+            if not vt.is_tensor():
+                unimplemented(
+                    gb_type="autograd.Function.apply: non-tensor saved value",
+                    context=str(vt),
+                    explanation="Compiled autograd only supports tensor context saves.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            proxy = vt.as_proxy()
+            node = fwd_freevars.get(proxy, proxy).node
+            if node not in saved_value_indices:
+                saved_value_indices[node] = len(saved_values)
+                saved_values.append(node)
+            return saved_value_indices[node]
+
+        saved_tensor_indices = []
+        for saved_tensor in ctx.saved_tensors.tensors:
+            index = save_tensor(saved_tensor)
+            saved_tensor_indices.append(index)
+            saved_for_backward_idx.append(index)
+
+        ctx_mutations = tx.output.side_effects.store_attr_mutations.get(ctx, {})
+        tensor_attr_names: list[str] = []
+        tensor_attr_indices: list[int] = []
+        non_tensor_attrs: dict[str, VariableTracker] = {}
+        for name, value in ctx_mutations.items():
+            if name == "_materialize_non_diff_grads":
+                unimplemented(
+                    gb_type="autograd.Function.apply: materialize_grads fallback",
+                    context="",
+                    explanation="Compiled autograd cannot reconstruct "
+                    "materialize_grads.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            if value.is_tensor():
+                tensor_attr_names.append(name)
+                tensor_attr_indices.append(save_tensor(value))
+            else:
+                non_tensor_attrs[name] = value
+
+        template_indices: list[int | None] = []
+        for proxy in original_fwd_proxies:
+            input_index = arg_proxy_to_index.get(proxy)
+            if input_index is None or not needs_input_grad[input_index]:
+                template_indices.append(None)
+            else:
+                node = fwd_freevars[proxy].node
+                if node not in saved_value_indices:
+                    saved_value_indices[node] = len(saved_values)
+                    saved_values.append(node)
+                template_indices.append(saved_value_indices[node])
+
+        bwd_fn_vt, _ = self.prepare_fn_vt(tx, ctx, "backward", [])
+        bwd_fn_name, bw_state_proxy = tx.output.add_backward_state_hook(
+            bwd_fn_vt, "bwd_fn"
+        )
+        ctx_attr_names = {}
+        for name, value in non_tensor_attrs.items():
+            state_name, _ = tx.output.add_backward_state_hook(value, "ctx_attr")
+            ctx_attr_names[name] = state_name
+        bw_state_added = bw_state_proxy not in fwd_freevars
+        bw_state_inner_proxy = fwd_tracer.maybe_lift_tracked_freevar_to_input(
+            bw_state_proxy
+        )
+        saved_values.append(bw_state_inner_proxy.node)
+
+        fwd_output_nodes: Any = None
+        for node in fwd_graph.find_nodes(op="output"):
+            fwd_output_nodes = node.args[0]
+            fwd_graph.erase_node(node)
+            break
+        if fwd_output_nodes is None:
+            raise AssertionError("Expected forward graph output")
+        fwd_graph.output((fwd_output_nodes, tuple(saved_values)))
+        fwd_graph.lint()
+
+        bwd_graph = torch.fx.Graph()
+        grad_nodes = [
+            bwd_graph.placeholder(f"grad_{i}") for i in range(len(graph_output_vts))
+        ]
+        saved_nodes = []
+        for i, node in enumerate(saved_values):
+            placeholder = bwd_graph.placeholder(f"saved_{i}")
+            placeholder.meta = copy.copy(node.meta)
+            saved_nodes.append(placeholder)
+        num_saved_tensors = len(ctx.saved_tensors.tensors)
+        saved_tensor_nodes = [saved_nodes[index] for index in saved_tensor_indices]
+        tensor_attr_nodes = [saved_nodes[index] for index in tensor_attr_indices]
+        extra_bw_state_slot = (None,) if bw_state_added else ()
+        output_templates = (
+            tuple(
+                None if index is None else saved_nodes[index]
+                for index in template_indices
+            )
+            + extra_bw_state_slot
+        )
+        trace_backward = functools.partial(
+            trace_wrapped,
+            fn=call_autograd_function_backward_from_backward_state,
+            bwd_fn_name=bwd_fn_name,
+            ctx_attr_names=ctx_attr_names,
+            tensor_attr_names=tuple(tensor_attr_names),
+            num_grad_outputs=len(grad_nodes),
+            num_saved_tensors=num_saved_tensors,
+            grad_output_indices=tuple(grad_output_indices),
+            grad_input_indices=grad_input_indices + extra_bw_state_slot,
+            needs_input_grad=needs_input_grad,
+            materialize_grads=True,
+        )
+        trace_backward.__name__ = "trace_autograd_function_backward"
+        wrapped = bwd_graph.call_function(
+            trace_backward,
+            args=tuple(grad_nodes + saved_tensor_nodes + tensor_attr_nodes),
+            kwargs={
+                "bw_state": saved_nodes[-1],
+                "output_templates": output_templates,
+            },
+        )
+        bwd_graph.output(
+            tuple(
+                bwd_graph.call_function(operator.getitem, (wrapped, i))
+                for i in range(len(fwd_freevars))
+            )
+        )
+        bwd_graph.lint()
+        return fwd_graph, bwd_graph, saved_for_backward_idx
 
     def remap_output_grad_dtypes(
         self,
@@ -5767,7 +6015,15 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # create a new proxy. Also, it will always INSERT a tensor placeholder
         # as input, even though it might not be used in the graph. This allows
         # us to make a mapping for the backward graph.
+        @contextlib.contextmanager
+        def restore_side_effects() -> Any:
+            try:
+                yield
+            finally:
+                tx.output.side_effects = prev_side_effects
+
         with (
+            restore_side_effects(),
             tx.output.subtracer(fwd_fn, fwd_tracer),  # type: ignore[arg-type]
             tx.strict_translation_mode(is_strict_for),
         ):
@@ -5838,6 +6094,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
                             bwd_args,
                             {},
                             self._HOP_NAME,
+                            # TODO - revisit if we need enable_grad
                             enable_grad=False,
                             set_subgraph_inputs="automatic_with_forced_inputs",
                             allow_side_effects=False,
@@ -5847,9 +6104,6 @@ class AutogradFunctionApplyVariable(VariableTracker):
                             overridden_bwd_args_dtypes=overridden_bwd_args_dtypes,
                         )
                     )
-
-        # Restore the side effects
-        tx.output.side_effects = prev_side_effects
 
         return bwd_args, bwd_out, bwd_graph, bwd_freevars, bwd_graph_output_vts
 
