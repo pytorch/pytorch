@@ -54,7 +54,8 @@ class _QPInfo:
 
 
 class _CQ:
-    def __init__(self) -> None:
+    def __init__(self, depth: int = 128) -> None:
+        self.depth = depth
         self.closed = False
 
     def close(self) -> None:
@@ -64,10 +65,11 @@ class _CQ:
 class _QP:
     _next_qp = itertools.count(1)
 
-    def __init__(self, cq: _CQ, ib: _FakeIBVerbs) -> None:
+    def __init__(self, cq: _CQ, ib: _FakeIBVerbs, *, max_send_wr: int = 128) -> None:
         self.qp_num = next(_QP._next_qp)
         self.cq = cq
         self._ib = ib
+        self.max_send_wr = max_send_wr
         self.remote_qp_num: int | None = None
         self.rtr_kwargs: dict[str, Any] = {}
         self.rts_kwargs: dict[str, Any] = {}
@@ -99,7 +101,7 @@ class _PD:
         self.closed = False
 
     def create_qp(self, init: SimpleNamespace) -> _QP:
-        qp = _QP(init.send_cq, self._ib)
+        qp = _QP(init.send_cq, self._ib, max_send_wr=init.max_send_wr)
         self.created_qps.append(qp)
         return qp
 
@@ -114,10 +116,12 @@ class _Context:
         *,
         max_qp_rd_atom: int = 16,
         max_cqe: int = 4096,
+        max_msg_sz: int = 1 << 30,
     ) -> None:
         self._ib = ib
         self._max_qp_rd_atom = max_qp_rd_atom
         self._max_cqe = max_cqe
+        self._max_msg_sz = max_msg_sz
         self.closed = False
 
     def alloc_pd(self) -> _PD:
@@ -132,14 +136,14 @@ class _Context:
 
     def query_port(self, port: int) -> SimpleNamespace:
         return SimpleNamespace(
-            lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=1 << 30, state=4
+            lid=1, active_mtu=4, gid_tbl_len=2, max_msg_sz=self._max_msg_sz, state=4
         )
 
     def query_gid(self, port: int, index: int) -> SimpleNamespace:
         return SimpleNamespace(raw=bytes(16) if index == 0 else b"\x01" * 16)
 
     def create_cq(self, depth: int) -> _CQ:
-        return _CQ()
+        return _CQ(depth)
 
     def close(self) -> None:
         self.closed = True
@@ -153,17 +157,20 @@ class _Device:
         *,
         max_qp_rd_atom: int = 16,
         max_cqe: int = 4096,
+        max_msg_sz: int = 1 << 30,
     ) -> None:
         self.name = name
         self._ib = ib
         self._max_qp_rd_atom = max_qp_rd_atom
         self._max_cqe = max_cqe
+        self._max_msg_sz = max_msg_sz
 
     def open(self) -> _Context:
         return _Context(
             self._ib,
             max_qp_rd_atom=self._max_qp_rd_atom,
             max_cqe=self._max_cqe,
+            max_msg_sz=self._max_msg_sz,
         )
 
 
@@ -174,9 +181,19 @@ class _FakeIBVerbs:
     QPState = SimpleNamespace(ERR=6)
     QPInfo = _QPInfo
 
-    def __init__(self, *, max_qp_rd_atom: int = 16, max_cqe: int = 4096) -> None:
+    def __init__(
+        self,
+        *,
+        max_qp_rd_atom: int = 16,
+        max_cqe: int = 4096,
+        max_msg_sz: int = 1 << 30,
+    ) -> None:
         self.device = _Device(
-            "fake_hca0", self, max_qp_rd_atom=max_qp_rd_atom, max_cqe=max_cqe
+            "fake_hca0",
+            self,
+            max_qp_rd_atom=max_qp_rd_atom,
+            max_cqe=max_cqe,
+            max_msg_sz=max_msg_sz,
         )
 
     def QPInitAttr(self, **kwargs: Any) -> SimpleNamespace:
@@ -195,6 +212,7 @@ class TestIBVerbsConnection(TestCase):
         *,
         host: str = "127.0.0.1",
         timeout: float = 10.0,
+        num_qps: int = 4,
     ) -> _connection._ConnectionManager:
         ib = _FakeIBVerbs() if ib is None else ib
         ctx = ib.device.open()
@@ -214,6 +232,7 @@ class TestIBVerbsConnection(TestCase):
             host=host,
             timeout=timeout,
             access_flags=access,
+            num_qps=num_qps,
         )
         self.addCleanup(mgr.close)
         return mgr
@@ -308,7 +327,7 @@ class TestIBVerbsConnection(TestCase):
             )
             self.assertEqual(caps.max_rd_atomic, 4)
             self.assertEqual(caps.queue_depth, 32)
-            self.assertEqual(caps.cq_depth, 32)
+            self.assertEqual(caps.max_cqe, 32)
             with self.assertRaisesRegex(ValueError, "queue_depth"):
                 _device._query_capabilities(
                     small_ctx, "mlx5_0", 1, None, 0, sysfs_root=root
@@ -360,32 +379,61 @@ class TestIBVerbsConnection(TestCase):
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
             reg.ensure_active()
 
-    def test_self_connect_multi_peer_and_max_rd_atomic(self) -> None:
-        first = self._make_manager()
-        second = self._make_manager(_FakeIBVerbs(max_qp_rd_atom=4))
-        third = self._make_manager()
+    def test_self_connect_multi_peer_and_negotiation(self) -> None:
+        first = self._make_manager(num_qps=4)
+        second = self._make_manager(
+            _FakeIBVerbs(max_qp_rd_atom=4, max_msg_sz=65536), num_qps=2
+        )
+        third = self._make_manager(num_qps=4)
 
         url = first.bind()
         self.assertEqual(first.bind(), url)
         self.assertEqual(first.connect(url), 0)
         self.assertEqual(first.connect(second.bind()), 0)
-        self.assertEqual(first.connect(third.bind()), 0)
+        # Also test reverse asymmetry: dialer(2) -> listener(4).
+        self.assertEqual(second.connect(third.bind()), 0)
         self.assertTrue(first.has_peers())
         peer_self = first.get_peer(first._engine_id)
-        peer_third = first.get_peer(third._engine_id)
-        if peer_self is None or peer_third is None:
-            raise AssertionError("expected self and third peers")
-        self.assertEqual(peer_self.qp.remote_qp_num, peer_self.qp.qp_num)
+        peer_rev_s = second.get_peer(third._engine_id)
+        peer_rev_t = third.get_peer(second._engine_id)
+        if peer_self is None or peer_rev_s is None or peer_rev_t is None:
+            raise AssertionError("expected self and negotiated peers")
+        self.assertEqual(len(peer_self.qps), 4)
+        for qp in peer_self.qps:
+            self.assertEqual(qp.remote_qp_num, qp.qp_num)
+        self.assertEqual(len(peer_rev_s.qps), 2)
+        self.assertEqual(len(peer_rev_t.qps), 2)
+        self.assertEqual(peer_rev_s.max_msg_sz, 65536)
+        self.assertEqual(peer_rev_t.max_msg_sz, 65536)
 
+        # Asymmetric num_qps negotiates min(4, 2) = 2, closes excess dialer QPs,
+        # and clamps max_msg_sz and max_rd_atomic to min(local, remote).
         peer_second = first.get_peer(second._engine_id)
         peer_first = second.get_peer(first._engine_id)
-        self.assertIsNotNone(peer_second)
-        self.assertIsNotNone(peer_first)
         if peer_second is None or peer_first is None:
             raise AssertionError("expected connected peers")
-        self.assertEqual(peer_second.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
-        self.assertEqual(peer_second.qp.rts_kwargs["max_rd_atomic"], 4)
-        self.assertEqual(peer_first.qp.rtr_kwargs["max_dest_rd_atomic"], 4)
+        self.assertEqual(len(peer_second.qps), 2)
+        self.assertEqual(len(peer_first.qps), 2)
+        self.assertEqual(peer_second.max_msg_sz, 65536)
+        self.assertEqual(peer_first.max_msg_sz, 65536)
+        for qp_a, qp_b in zip(peer_second.qps, peer_first.qps):
+            self.assertEqual(qp_a.remote_qp_num, qp_b.qp_num)
+            self.assertEqual(qp_b.remote_qp_num, qp_a.qp_num)
+            self.assertEqual(qp_a.rtr_kwargs["max_dest_rd_atomic"], 4)
+            self.assertEqual(qp_a.rts_kwargs["max_rd_atomic"], 4)
+            self.assertEqual(qp_b.rtr_kwargs["max_dest_rd_atomic"], 4)
+        closed_excess = [qp for qp in first._pd.created_qps if qp.closed]
+        self.assertEqual(len(closed_excess), 2)
+
+        # Tight max_cqe clamps per-QP depth so num_qps * qp_depth <= cqe_depth.
+        tight = self._make_manager(_FakeIBVerbs(max_cqe=32), num_qps=4)
+        self.assertEqual(tight.connect(tight.bind()), 0)
+        tight_peer = tight.get_peer(tight._engine_id)
+        if tight_peer is None:
+            raise AssertionError("expected tight self peer")
+        self.assertEqual(tight_peer.queue_depth, 8)
+        self.assertEqual(tight_peer.send_cq.depth, 32)
+        self.assertTrue(all(qp.max_send_wr == 8 for qp in tight_peer.qps))
 
         fourth = self._make_manager()
         parsed = _memory._PeerUrl.deserialize(fourth.bind())
@@ -429,24 +477,55 @@ class TestIBVerbsConnection(TestCase):
             peer_b = second.get_peer(first._engine_id)
             if peer_a is None or peer_b is None:
                 raise AssertionError("expected mutually connected peers")
-            self.assertFalse(peer_a.qp.closed)
-            self.assertFalse(peer_b.qp.closed)
-            self.assertEqual(peer_a.qp.remote_qp_num, peer_b.qp.qp_num)
-            self.assertEqual(peer_b.qp.remote_qp_num, peer_a.qp.qp_num)
+            self.assertEqual(len(peer_a.qps), 4)
+            self.assertEqual(len(peer_b.qps), 4)
+            for qp_a, qp_b in zip(peer_a.qps, peer_b.qps):
+                self.assertFalse(qp_a.closed)
+                self.assertFalse(qp_b.closed)
+                self.assertEqual(qp_a.remote_qp_num, qp_b.qp_num)
+                self.assertEqual(qp_b.remote_qp_num, qp_a.qp_num)
             self.assertEqual(first.connect(url_b), 0)
             self.assertEqual(second.connect(url_a), 0)
 
     def test_peer_failure_and_stalled_connect_close(self) -> None:
-        first = self._make_manager()
-        second = self._make_manager()
+        first = self._make_manager(num_qps=4)
+        second = self._make_manager(num_qps=4)
         self.assertEqual(first.connect(second.bind()), 0)
         peer = first.get_peer(second._engine_id)
         if peer is None:
             raise AssertionError("expected peer")
         peer.mark_failed(RuntimeError("boom"), ib=first._ib)
-        self.assertEqual(peer.qp.state, first._ib.QPState.ERR)
+        self.assertEqual(len(peer.qps), 4)
+        for qp in peer.qps:
+            self.assertEqual(qp.state, first._ib.QPState.ERR)
         with self.assertRaisesRegex(RuntimeError, "failed"):
             peer.check_healthy()
+
+        # Partial close failure must mark peer closing so concurrent calls fail
+        # cleanly rather than indexing a shrunk qps list.
+        with mock.patch.object(
+            peer.qps[1], "close", side_effect=RuntimeError("busy qp")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "busy qp"):
+                peer.close()
+        self.assertTrue(peer.closing)
+        self.assertFalse(peer.closed)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            peer.check_healthy()
+        err, _, nothing_posted = peer.post_chunks(
+            [
+                (
+                    3,
+                    _connection._QueuedChunk(
+                        wrs=[SimpleNamespace(wr_id=1)], signaled_wr_id=1
+                    ),
+                )
+            ]
+        )
+        self.assertIsInstance(err, RuntimeError)
+        self.assertTrue(nothing_posted)
+        peer.close()
+        self.assertTrue(peer.closed)
 
         sock = mock.Mock()
         with self.assertRaisesRegex(TimeoutError, "timed out"):
@@ -528,11 +607,11 @@ class TestIBVerbsConnection(TestCase):
 
         deadline = time.monotonic() + 5.0
         while not (
-            len(second._pd.created_qps) == 1
+            len(second._pd.created_qps) == 4
             and all(qp.closed for qp in second._pd.created_qps)
         ):
             if time.monotonic() >= deadline:
-                raise AssertionError("inbound QP was not closed after failed commit")
+                raise AssertionError("inbound QPs were not closed after failed commit")
             time.sleep(0.005)
         self.assertIsNone(first.get_peer(second._engine_id))
         self.assertIsNone(second.get_peer(first._engine_id))
@@ -543,8 +622,11 @@ class TestIBVerbsConnection(TestCase):
         peer_b = second.get_peer(first._engine_id)
         if peer_a is None or peer_b is None:
             raise AssertionError("expected connected peers after retry")
-        self.assertEqual(peer_a.qp.remote_qp_num, peer_b.qp.qp_num)
-        self.assertEqual(peer_b.qp.remote_qp_num, peer_a.qp.qp_num)
+        self.assertEqual(len(peer_a.qps), 4)
+        self.assertEqual(len(peer_b.qps), 4)
+        for qp_a, qp_b in zip(peer_a.qps, peer_b.qps):
+            self.assertEqual(qp_a.remote_qp_num, qp_b.qp_num)
+            self.assertEqual(qp_b.remote_qp_num, qp_a.qp_num)
 
         # 2. If the dialer fails on "committed" (residual Two-Generals window),
         # retry must recover via already_connected -> replace_token.
@@ -562,8 +644,10 @@ class TestIBVerbsConnection(TestCase):
         before_qps = len(third._pd.created_qps)
         self.assertEqual(third.connect(url_d), 0)
         # First attempt gets already_connected(peer_token), second replaces it.
-        self.assertEqual(len(third._pd.created_qps) - before_qps, 2)
-        self.assertTrue(third._pd.created_qps[before_qps].closed)
+        self.assertEqual(len(third._pd.created_qps) - before_qps, 8)
+        self.assertTrue(
+            all(qp.closed for qp in third._pd.created_qps[before_qps : before_qps + 4])
+        )
         self.assertTrue(stale_peer.closed)
         self.assertTrue(fourth.has_peers())
         peer_c = third.get_peer(fourth._engine_id)
@@ -571,8 +655,9 @@ class TestIBVerbsConnection(TestCase):
         if peer_c is None or peer_d is None:
             raise AssertionError("expected peers after stale-peer replacement")
         self.assertIsNot(peer_d, stale_peer)
-        self.assertEqual(peer_c.qp.remote_qp_num, peer_d.qp.qp_num)
-        self.assertEqual(peer_d.qp.remote_qp_num, peer_c.qp.qp_num)
+        for qp_c, qp_d in zip(peer_c.qps, peer_d.qps):
+            self.assertEqual(qp_c.remote_qp_num, qp_d.qp_num)
+            self.assertEqual(qp_d.remote_qp_num, qp_c.qp_num)
 
         # 3. connect() must replace a failed peer cleanly (remote and self) and
         # has_peers() must exclude failed peers.
@@ -589,8 +674,9 @@ class TestIBVerbsConnection(TestCase):
             raise AssertionError("expected healthy peers after reconnect")
         self.assertFalse(new_c.failed)
         self.assertFalse(new_d.failed)
-        self.assertEqual(new_c.qp.remote_qp_num, new_d.qp.qp_num)
-        self.assertEqual(new_d.qp.remote_qp_num, new_c.qp.qp_num)
+        for qp_c, qp_d in zip(new_c.qps, new_d.qps):
+            self.assertEqual(qp_c.remote_qp_num, qp_d.qp_num)
+            self.assertEqual(qp_d.remote_qp_num, qp_c.qp_num)
 
         # A stale replace_token must not tear down a newer healthy peer.
         parsed_d = _memory._PeerUrl.deserialize(url_d)
@@ -603,9 +689,11 @@ class TestIBVerbsConnection(TestCase):
                     "v": 1,
                     "engine_id": third._engine_id,
                     "max_rd_atomic": 1,
-                    "qp": _connection.base64.b64encode(_QPInfo(999).to_bytes()).decode(
-                        "ascii"
-                    ),
+                    "qps": [
+                        _connection.base64.b64encode(_QPInfo(999).to_bytes()).decode(
+                            "ascii"
+                        )
+                    ],
                     "replace_token": stale_peer.token,
                 },
             )
@@ -626,22 +714,23 @@ class TestIBVerbsConnection(TestCase):
         new_self = third.get_peer(third._engine_id)
         if new_self is None or new_self.failed:
             raise AssertionError("expected healthy self peer after reconnect")
-        self.assertEqual(new_self.qp.remote_qp_num, new_self.qp.qp_num)
+        for qp in new_self.qps:
+            self.assertEqual(qp.remote_qp_num, qp.qp_num)
 
     def test_timeout_validation_lock_free_qp_create_and_accept_cap(self) -> None:
         for bad_timeout in (None, -1.0, float("nan"), float("inf"), True):
             with self.assertRaisesRegex(ValueError, "timeout"):
                 self._make_manager(timeout=bad_timeout)  # type: ignore[arg-type]
 
-        # _create_rc_qp must run without holding manager.lock on self, outbound,
+        # _create_qp_set must run without holding manager.lock on self, outbound,
         # and inbound paths.
         first, second = self._make_manager(), self._make_manager()
         url_a, url_b = first.bind(), second.bind()
         lock_by_pd = {first._pd: first.lock, second._pd: second.lock}
-        orig_create = _connection._create_rc_qp
+        orig_create = _connection._create_qp_set
         lock_free: list[bool] = []
 
-        def check_lock_free(ib: Any, ctx: Any, pd: Any, caps: Any) -> Any:
+        def check_lock_free(ib: Any, ctx: Any, pd: Any, caps: Any, num_qps: int) -> Any:
             lock = lock_by_pd[pd]
 
             def probe() -> None:
@@ -654,9 +743,9 @@ class TestIBVerbsConnection(TestCase):
             t.start()
             t.join(5)
             self.assertFalse(t.is_alive())
-            return orig_create(ib, ctx, pd, caps)
+            return orig_create(ib, ctx, pd, caps, num_qps)
 
-        with mock.patch.object(_connection, "_create_rc_qp", check_lock_free):
+        with mock.patch.object(_connection, "_create_qp_set", check_lock_free):
             self.assertEqual(first.connect(url_a), 0)
             self.assertEqual(first.connect(url_b), 0)
         self.assertEqual(lock_free, [True, True, True])
@@ -679,12 +768,12 @@ class TestIBVerbsConnection(TestCase):
             sel.select = tracked_select
             return sel
 
-        def hold_first(ib: Any, ctx: Any, pd: Any, caps: Any) -> Any:
+        def hold_first(ib: Any, ctx: Any, pd: Any, caps: Any, num_qps: int) -> Any:
             nonlocal held
             if pd is server._pd and not held:
                 held = True
                 release.wait(timeout=5)
-            return orig_create(ib, ctx, pd, caps)
+            return orig_create(ib, ctx, pd, caps, num_qps)
 
         peers = [self._make_manager(timeout=5.0) for _ in range(3)]
         errors: list[BaseException] = []
@@ -703,7 +792,7 @@ class TestIBVerbsConnection(TestCase):
             patch(
                 server, "_wake_accept_locked", wraps=server._wake_accept_locked
             ) as wake_spy,
-            patch(_connection, "_create_rc_qp", hold_first),
+            patch(_connection, "_create_qp_set", hold_first),
         ):
             url_s = server.bind()
             try:
@@ -724,7 +813,8 @@ class TestIBVerbsConnection(TestCase):
             s_peer = server.get_peer(p._engine_id)
             if p_peer is None or s_peer is None:
                 raise AssertionError("expected connected peer under accept cap")
-            self.assertEqual(p_peer.qp.remote_qp_num, s_peer.qp.qp_num)
+            for qp_p, qp_s in zip(p_peer.qps, s_peer.qps):
+                self.assertEqual(qp_p.remote_qp_num, qp_s.qp_num)
 
 
 if __name__ == "__main__":

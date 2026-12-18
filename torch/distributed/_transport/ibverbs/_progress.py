@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib
 import threading
-import time
 from concurrent.futures import Future as _ThreadFuture
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
@@ -13,7 +12,7 @@ from .._work import _FutureWork
 
 
 if TYPE_CHECKING:
-    from ._connection import _Peer
+    from ._connection import _Peer, _QueuedChunk
     from ._memory import _Registration
 
 
@@ -56,13 +55,16 @@ def _wc_error(peer_id: str, wc: Any) -> Exception:
 
 @dataclass(eq=False)
 class _InFlightTransfer:
-    wr_id: int
+    transfer_id: int
     future: _ThreadFuture[None]
     work: _FutureWork
     peer: _Peer
     registration: _Registration
     retained_view: Any
     cuda_device: int | None
+    remaining: int
+    wr_ids: set[int]
+    error: BaseException | None = None
 
 
 class _ProgressEngine:
@@ -76,13 +78,13 @@ class _ProgressEngine:
         self._ib = ib
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
-        self._slot_cv = threading.Condition(self._lock)
         self._transfers: dict[int, _InFlightTransfer] = {}
+        self._wr_map: dict[int, tuple[int, int, int]] = {}
         self._flushing: set[_InFlightTransfer] = set()
         self._peer_counts: dict[_Peer, int] = {}
+        self._next_transfer_id = 1
         self._next_wr_id = 1
         self._woken = False
-        self._closing = False
         self._stopped = False
         self._thread: threading.Thread | None = None
 
@@ -100,80 +102,91 @@ class _ProgressEngine:
             self._peer_counts.pop(peer, None)
         else:
             self._peer_counts[peer] = remaining
-        self._slot_cv.notify_all()
 
     def register_transfer(
         self,
         peer: _Peer,
+        chunks: list[tuple[int, _QueuedChunk]],
         registration: _Registration,
         view: Any,
         *,
         cuda_device: int | None,
         timeout: float | None,
-        queue_depth: int | None = None,
-    ) -> _InFlightTransfer | None:
+    ) -> _InFlightTransfer:
+        future: _ThreadFuture[None] = _ThreadFuture()
+        work = _FutureWork(future, timeout)
         with self._lock:
-            if self._stopped or self._closing:
+            if self._stopped:
                 raise RuntimeError("transport is closed")
-            if (
-                queue_depth is not None
-                and self._peer_counts.get(peer, 0) >= queue_depth
-            ):
-                return None
             self._ensure_started_locked()
-            future: _ThreadFuture[None] = _ThreadFuture()
-            wr_id = self._next_wr_id
-            self._next_wr_id += 1
+            transfer_id = self._next_transfer_id
+            self._next_transfer_id += 1
+            wr_ids: set[int] = set()
+            for qp_idx, chunk in chunks:
+                wr_id = self._next_wr_id
+                self._next_wr_id += 1
+                chunk.signaled_wr_id = wr_id
+                chunk.wrs[-1].wr_id = wr_id
+                wr_ids.add(wr_id)
+                self._wr_map[wr_id] = (transfer_id, qp_idx, len(chunk.wrs))
             transfer = _InFlightTransfer(
-                wr_id=wr_id,
+                transfer_id=transfer_id,
                 future=future,
-                work=_FutureWork(future, timeout),
+                work=work,
                 peer=peer,
                 registration=registration,
                 retained_view=view,
                 cuda_device=cuda_device,
+                remaining=len(chunks),
+                wr_ids=wr_ids,
             )
-            self._transfers[wr_id] = transfer
+            self._transfers[transfer_id] = transfer
             self._peer_counts[peer] = self._peer_counts.get(peer, 0) + 1
-            return transfer
-
-    def wait_for_slot(self, peer: _Peer, queue_depth: int, deadline: float) -> None:
-        with self._lock:
-            while (
-                not self._stopped
-                and not self._closing
-                and not peer.failed
-                and not peer.closed
-                and self._peer_counts.get(peer, 0) >= queue_depth
-            ):
-                if self._thread is threading.current_thread():
-                    raise RuntimeError(
-                        "cannot wait for send-queue slot from a completion callback"
-                    )
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("send queue full: transfer timed out")
-                self._slot_cv.wait(timeout=rem)
-
-    def begin_close(self) -> None:
-        with self._lock:
-            self._closing = True
-            self._slot_cv.notify_all()
+        return transfer
 
     def notify_posted(self) -> None:
         with self._lock:
             self._woken = True
             self._cv.notify()
 
-    def cancel_unposted(
-        self, transfer: _InFlightTransfer, error: BaseException
-    ) -> None:
+    def abort_unposted(
+        self,
+        transfer: _InFlightTransfer,
+        unposted_wr_ids: list[int],
+        error: BaseException,
+        *,
+        nothing_posted: bool,
+    ) -> bool:
+        """Clean up unposted chunks after a post_send failure.
+
+        Returns True when nothing was posted (caller re-raises ``error``), or
+        False when earlier lanes were already posted (``transfer.work`` settles
+        with ``error`` once those lanes complete).
+        """
+        settle_error: BaseException | None = None
         with self._lock:
-            claimed = self._transfers.pop(transfer.wr_id, None) is not None
-            if claimed:
-                self._dec_peer_locked(transfer.peer)
-        if claimed:
-            transfer.future.set_exception(error)
+            removed = 0
+            for wr_id in unposted_wr_ids:
+                self._wr_map.pop(wr_id, None)
+                if wr_id in transfer.wr_ids:
+                    transfer.wr_ids.remove(wr_id)
+                    removed += 1
+            if transfer.transfer_id in self._transfers:
+                if nothing_posted:
+                    del self._transfers[transfer.transfer_id]
+                    self._dec_peer_locked(transfer.peer)
+                    settle_error = error
+                else:
+                    if transfer.error is None:
+                        transfer.error = error
+                    transfer.remaining -= removed
+                    if transfer.remaining <= 0:
+                        del self._transfers[transfer.transfer_id]
+                        self._dec_peer_locked(transfer.peer)
+                        settle_error = transfer.error
+        if settle_error is not None:
+            transfer.future.set_exception(settle_error)
+        return nothing_posted
 
     def has_pending_for_registration(self, registration: _Registration) -> bool:
         with self._lock:
@@ -197,7 +210,7 @@ class _ProgressEngine:
         peer.mark_failed(error, ib=self._ib)
         with peer.lock:
             cq = peer.send_cq
-            if not peer.closed and cq is not None:
+            if not peer.closed and not peer.closing and cq is not None:
                 try:
                     while cq.poll(64):
                         pass
@@ -206,13 +219,15 @@ class _ProgressEngine:
         to_fail: list[_InFlightTransfer] = []
         with self._lock:
             self._peer_counts.pop(peer, None)
-            self._slot_cv.notify_all()
-            for wr_id, transfer in list(self._transfers.items()):
+            for tid, transfer in list(self._transfers.items()):
                 if transfer.peer is peer:
-                    del self._transfers[wr_id]
+                    for wr_id in transfer.wr_ids:
+                        self._wr_map.pop(wr_id, None)
+                    transfer.wr_ids.clear()
+                    del self._transfers[tid]
                     to_fail.append(transfer)
         for transfer in to_fail:
-            transfer.future.set_exception(error)
+            transfer.future.set_exception(transfer.error or error)
 
     def _handle_cqes(self, peer: _Peer, wcs: list[Any]) -> None:
         ok_ids: list[int] = []
@@ -226,25 +241,49 @@ class _ProgressEngine:
                 ok_ids.append(wr_id)
 
         ready: list[_InFlightTransfer] = []
+        failed_ready: list[_InFlightTransfer] = []
         cuda_reads: list[_InFlightTransfer] = []
+        sq_completions: dict[int, int] = {}
         if ok_ids:
             with self._lock:
-                claimed_count = 0
+                completed_count = 0
                 for wr_id in ok_ids:
-                    transfer = self._transfers.pop(wr_id, None)
+                    entry = self._wr_map.pop(wr_id, None)
+                    if entry is None:
+                        continue
+                    transfer_id, qp_idx, wr_count = entry
+                    sq_completions[qp_idx] = sq_completions.get(qp_idx, 0) + wr_count
+                    transfer = self._transfers.get(transfer_id)
                     if transfer is None:
                         continue
-                    claimed_count += 1
-                    if transfer.cuda_device is None:
-                        ready.append(transfer)
-                    else:
-                        self._flushing.add(transfer)
-                        cuda_reads.append(transfer)
-                if claimed_count:
-                    self._dec_peer_locked(peer, claimed_count)
+                    transfer.wr_ids.discard(wr_id)
+                    transfer.remaining -= 1
+                    if transfer.remaining <= 0:
+                        del self._transfers[transfer_id]
+                        completed_count += 1
+                        if transfer.error is not None:
+                            failed_ready.append(transfer)
+                        elif transfer.cuda_device is None:
+                            ready.append(transfer)
+                        else:
+                            self._flushing.add(transfer)
+                            cuda_reads.append(transfer)
+                if completed_count:
+                    self._dec_peer_locked(peer, completed_count)
+
+        if failed_wc is not None:
+            self._fail_peer(peer, _wc_error(peer.engine_id, failed_wc))
+        elif sq_completions:
+            try:
+                peer.on_sq_completions(sq_completions)
+            except Exception as drain_error:
+                self._fail_peer(peer, drain_error)
 
         for transfer in ready:
             transfer.future.set_result(None)
+        for transfer in failed_ready:
+            if transfer.error is not None:
+                transfer.future.set_exception(transfer.error)
 
         if cuda_reads:
             flush_errors: dict[int, Exception | None] = {}
@@ -268,9 +307,6 @@ class _ProgressEngine:
                     transfer.future.set_result(None)
                 else:
                     transfer.future.set_exception(err)
-
-        if failed_wc is not None:
-            self._fail_peer(peer, _wc_error(peer.engine_id, failed_wc))
 
     def _run(self) -> None:
         delay = 0.0
@@ -304,7 +340,7 @@ class _ProgressEngine:
                         poll_error = peer.error or RuntimeError(
                             f"peer {peer.engine_id} failed"
                         )
-                    elif peer.closed or cq is None:
+                    elif peer.closed or peer.closing or cq is None:
                         poll_error = RuntimeError(
                             f"peer {peer.engine_id} connection closed"
                         )
@@ -338,10 +374,8 @@ class _ProgressEngine:
                 raise RuntimeError(
                     "cannot close ibverbs transport from a completion callback"
                 )
-            self._closing = True
             self._stopped = True
             self._cv.notify_all()
-            self._slot_cv.notify_all()
             thread = self._thread
         if thread is not None:
             thread.join()
