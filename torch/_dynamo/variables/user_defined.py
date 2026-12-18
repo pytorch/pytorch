@@ -268,6 +268,10 @@ def is_standard_setattr(val: object) -> bool:
     return val in _STANDARD_SETATTRS
 
 
+def is_standard_delattr(val: object) -> bool:
+    return val in _STANDARD_DELATTRS
+
+
 def setattr_hackcheck(
     tx: "InstructionTranslatorBase", obj: VariableTracker, slot_wrapper: Any
 ) -> None:
