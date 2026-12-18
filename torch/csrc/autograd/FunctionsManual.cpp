@@ -322,7 +322,8 @@ Tensor _euclidean_dist_jvp(
         dx1.matmul(x2.mT()) - x1.matmul(dx2.mT());
   }
   auto is_zero = res == 0;
-  return num.masked_fill(is_zero, 0) / res.masked_fill(is_zero, 1);
+  return masked_fill_inplace_if_safe(num, is_zero, 0) /
+      res.masked_fill(is_zero, 1);
 }
 
 // Double backward for _cdist_backward, whose first backward is

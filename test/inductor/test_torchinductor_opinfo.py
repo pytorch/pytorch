@@ -212,6 +212,8 @@ inductor_skips["cpu"] = {
     "nn.functional.cosine_embedding_loss": {b8},  # flaky
     ("index_reduce", "prod"): {f16},  # flaky
     ("index_reduce", "mean"): {f16},  # flaky
+    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
+    ("cdist", "euclid_mm"): {f16},
     # torch._C._linalg.linalg_polar graph-breaks on some CPU runners but
     # succeeds on others, so a strict xfail causes XPASS failures.
     "linalg.polar": {f32, f64},
@@ -241,6 +243,8 @@ inductor_skips["cuda"] = {
     "native_batch_norm": {f16, f32, f64},
     "_native_batch_norm_legit": {f16, f32, f64},
     "_batch_norm_with_update": {f16, f32, f64},
+    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
+    ("cdist", "euclid_mm"): {f16},
     "multinomial": {f16, f32, f64},  # stochastic op, output comparison not meaningful
 }
 
@@ -248,6 +252,8 @@ if not SM80OrLater:
     inductor_skips["cuda"]["bfloat16"] = {b8, f16, f32, f64, i32, i64}
 
 inductor_skips["xpu"] = {
+    # fp16 matmul decomposition cancels squared norms; f32/f64 stay active
+    ("cdist", "euclid_mm"): {f16},
     "multinomial": {f16, f32, f64},  # stochastic op, output comparison not meaningful
 }
 
