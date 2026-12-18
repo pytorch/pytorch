@@ -937,17 +937,17 @@ def _create_unbacked_storage_offset(shape_env: ShapeEnv) -> torch.SymInt:
     unknown sign (see meta_select and slice_forward).
 
     A composite traced as one node may apply further steps to the view, so
-    the symbol never reaches the node's output in a bindable form. E.g.
-    Dynamo traces ``x[u0:, u1:]`` as one ``operator.getitem`` whose second
-    slice replaces the first one's offset. Mark it ignorable: it is bound if
-    found and otherwise stays unbound, which is fine because AOTAutograd
-    traces the composite op by op and binds a new symbol per slice/select.
+    the symbol need not reach the node's output as a bare symbol. E.g. Dynamo
+    traces ``x[u0:, u1:]`` as one ``operator.getitem``: the second slice
+    replaces the first one's offset (advanced indexing likewise drops it, and
+    a later static index folds it into ``u + c``). Mark it ignorable, so it
+    is bound if found and otherwise left unbound instead of raising
+    PendingUnbackedSymbolNotFound. Note that an unbound symbol folded into the
+    output's offset is still unsupported where Dynamo must lift it, e.g. when
+    such a view is passed to a higher-order op.
     """
     storage_offset = shape_env.create_unbacked_symint()
-    # Like create_unbacked_symint: under ignore_fresh_unbacked_symbols() the
-    # symbol is not pending, and marking it would leave a stale entry.
-    if not shape_env._ignore_fresh_unbacked_symbols_tls():
-        shape_env.ignorable_fresh_unbacked_symbols.append(storage_offset.node._expr)
+    shape_env.ignorable_fresh_unbacked_symbols.append(storage_offset.node._expr)
     return storage_offset
 
 

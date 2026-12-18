@@ -4303,8 +4303,8 @@ class TestGuardsExpressions(TestCase):
         # select/slice at a data-dependent index mark their fresh storage
         # offset ignorable (#207456). Like the pending list, the ignorable list
         # is per-op state that events don't record, so it must not break
-        # replay. Nothing may be marked under ignore_fresh_unbacked_symbols()
-        # (e.g. Dynamo's __setitem__): no binding step would ever clear it.
+        # replay, including when marked under ignore_fresh_unbacked_symbols()
+        # (e.g. Dynamo's __setitem__).
         from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.fx.experimental.recording import replay_shape_env_events
 
@@ -4315,13 +4315,12 @@ class TestGuardsExpressions(TestCase):
             with shape_env.ignore_fresh_unbacked_symbols():
                 x[u0] = 0
                 x[u0:, u0:] = 0
-            self.assertEqual(shape_env.ignorable_fresh_unbacked_symbols, [])
             shape_env.check_equal(replay_shape_env_events(shape_env.events))
 
             y = x[u0]
-            self.assertEqual(
+            self.assertIn(
+                y.storage_offset().node.expr,
                 shape_env.ignorable_fresh_unbacked_symbols,
-                [y.storage_offset().node.expr],
             )
             shape_env.check_equal(replay_shape_env_events(shape_env.events))
 
@@ -5572,6 +5571,7 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
         self.test_slice_with_tensor_indices()
 
     @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_slice_with_multiple_tensor_indices(self):
         # https://github.com/pytorch/pytorch/issues/207456
         # Dynamo traces x[i:, j:] as a single getitem node that runs one slice
@@ -5629,6 +5629,7 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
         )
 
     @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_getitem_multiple_unbacked_indices(self):
         # https://github.com/pytorch/pytorch/issues/207456
         # Like test_slice_with_multiple_tensor_indices, with selects and with
@@ -5644,7 +5645,8 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
             "select, static select": lambda x, i, j: x[i.item(), 1],
             "slice, static slice": lambda x, i, j: x[i.item() :, 1:],
             "slice, advanced index": lambda x, i, j: x[i.item() :, idx],
-            "advanced index, select": lambda x, i, j: x[idx, j.item()],
+            # select runs before advanced indexing, whatever the source order
+            "select, advanced index": lambda x, i, j: x[idx, j.item()],
         }
         x = torch.randn(4, 5)
         for name, f in cases.items():
