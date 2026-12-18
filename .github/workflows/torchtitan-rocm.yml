@@ -46,6 +46,7 @@ jobs:
       build-environment: linux-noble-rocm-py3.11-mi350-torchtitan
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       rocm-arch-list: gfx950
       build-additional-packages: "torchao"
       test-matrix: |
