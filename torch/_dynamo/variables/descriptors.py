@@ -1254,16 +1254,22 @@ class MemberDescriptorVariable(DescriptorVariable):
         obj_value = obj.get_real_python_backed_value()
         if obj_value is NO_SUCH_SUBOBJ:
             return True
+        cls = type(obj_value)
+        if obj.source and (
+            mro_lookup(cls, "__getattr__") is not NO_SUCH_SUBOBJ
+            or cls.__getattribute__ is not object.__getattribute__
+        ):
+            # The answer would rest on the input's slot state, but HASATTR can
+            # be answered by __getattr__/__getattribute__ for an empty slot, so
+            # it cannot guard it; record the deletion as before.
+            return True
         try:
-            self.descriptor.__get__(obj_value, type(obj_value))
+            self.descriptor.__get__(obj_value, cls)
             is_set = True
         except AttributeError:
             is_set = False
         if obj.source:
-            # The answer rests on the input's slot state, which HASATTR guards
-            # unless a __getattr__ answers for an empty slot.
-            if hasattr(obj_value, name) != is_set:
-                return True
+            # HASATTR here reads the slot itself, so it guards the answer.
             hasattr_guard = functools.partial(GuardBuilder.HASATTR, attr=name)
             install_guard(obj.source.make_guard(hasattr_guard))
         return is_set
