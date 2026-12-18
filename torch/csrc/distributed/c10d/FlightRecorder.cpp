@@ -325,12 +325,14 @@ std::string dump_fr_trace_json(
       onlyActive);
 }
 
-void dump_fr_trace_file(
+namespace detail {
+bool dump_fr_trace_file(
     int rank,
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
-    const std::string& backend) {
+    const std::string& backend,
+    const FrDumpOptions& options) {
   // Serialize writes so concurrent dumps cannot interleave into the same
   // file, but take the trace before locking: dump() can block on device APIs
   // and must not hold up an unrelated caller.
@@ -339,9 +341,45 @@ void dump_fr_trace_file(
   auto trace = dump_fr_trace(
       includeCollectives, includeStackTraces, onlyActive, backend);
   std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
+  if (options.shouldWrite && !options.shouldWrite()) {
+    LOG(INFO) << "Skipping stale Flight Recorder dump for " << backend;
+    return false;
+  }
   DebugInfoWriter& writer = DebugInfoWriter::getWriter(rank);
   LOG(INFO) << "Dumping Flight Recorder trace to " << writer.getWriterTarget();
   writer.write(trace);
+  return true;
+}
+
+bool try_dump_fr_trace_file(
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options) {
+  auto* recorder = getFlightRecorder(backend);
+  int rank = recorder->getRank();
+  if (!recorder->enabled_ || rank < 0) {
+    return false;
+  }
+  return dump_fr_trace_file(
+      rank,
+      includeCollectives,
+      includeStackTraces,
+      onlyActive,
+      backend,
+      options);
+}
+} // namespace detail
+
+void dump_fr_trace_file(
+    int rank,
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend) {
+  detail::dump_fr_trace_file(
+      rank, includeCollectives, includeStackTraces, onlyActive, backend, {});
 }
 
 bool try_dump_fr_trace_file(
@@ -349,14 +387,8 @@ bool try_dump_fr_trace_file(
     bool includeStackTraces,
     bool onlyActive,
     const std::string& backend) {
-  auto* recorder = getFlightRecorder(backend);
-  int rank = recorder->getRank();
-  if (!recorder->enabled_ || rank < 0) {
-    return false;
-  }
-  dump_fr_trace_file(
-      rank, includeCollectives, includeStackTraces, onlyActive, backend);
-  return true;
+  return detail::try_dump_fr_trace_file(
+      includeCollectives, includeStackTraces, onlyActive, backend, {});
 }
 
 void reset_fr_trace(const std::string& backend) {

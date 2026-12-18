@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 #include <memory>
 #include <mutex>
@@ -359,6 +360,11 @@ static std::vector<std::string> TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC = {
     "TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC",
     "TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC"};
 
+// How often to poll the store for another rank's dump signal.
+static std::vector<std::string> TORCH_FR_COORD_CHECK_MILSEC = {
+    "TORCH_FR_COORD_CHECK_MILSEC",
+    "TORCH_NCCL_COORD_CHECK_MILSEC"};
+
 // Backend name of the default FlightRecorder<c10::Event> instance, i.e. the
 // process-wide singleton FlightRecorder<c10::Event>::get() returns. That is
 // the instance gloo's ops are recorded into, so leaving the backend unnamed
@@ -435,4 +441,27 @@ TORCH_API bool try_dump_fr_trace_file(
 // caveat as try_dump_fr_trace_file: callers outside libtorch_cpu must go
 // through this instead of FlightRecorder<c10::Event>::get().
 TORCH_API void reset_fr_trace(const std::string& backend = kDefaultFRBackend);
+
+namespace detail {
+struct FrDumpOptions {
+  // Evaluated under the writer lock right before writing; returning false
+  // skips the write (e.g. a timed-out dump superseded by a rearm).
+  std::function<bool()> shouldWrite;
+};
+
+bool dump_fr_trace_file(
+    int rank,
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options);
+
+bool try_dump_fr_trace_file(
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const FrDumpOptions& options);
+} // namespace detail
 } // namespace c10d
