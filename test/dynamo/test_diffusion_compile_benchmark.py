@@ -18,6 +18,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     subtest,
     TestCase,
+    xfailIfTorchDynamo,
 )
 
 
@@ -33,7 +34,6 @@ finally:
 skipIfWrappedByDynamo = skipIfTorchDynamo("the benchmark runner manages compilation")
 
 
-@skipIfWrappedByDynamo
 class TestDiffusionCompileBenchmark(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -180,6 +180,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(second["input"], [1])
         self.assertEqual(first_value, second_value)
 
+    @skipIfWrappedByDynamo
     def test_device_initializes_before_setup_timing(self):
         scenario = self._scenario("toy")
         scenario = dataclasses.replace(
@@ -205,13 +206,20 @@ class TestDiffusionCompileBenchmark(TestCase):
             mock.patch.object(
                 benchmark, "_reset_device_memory", side_effect=record("reset")
             ),
+            mock.patch.object(benchmark, "time") as timer,
             self._mock_toy_loader(side_effect=RuntimeError("reached model setup")),
             self.assertRaisesRegex(RuntimeError, "reached model setup"),
         ):
+            timer.perf_counter.side_effect = lambda: calls.append(("timer", None))
             benchmark.execute_scenario(scenario)
         # Synchronizing and resetting peaks do not start the runtime of an indexed
         # device, so without the explicit initialization setup would include it.
-        expected = [("init", "cuda:0"), ("sync", "cuda:0"), ("reset", "cuda:0")]
+        expected = [
+            ("init", "cuda:0"),
+            ("sync", "cuda:0"),
+            ("reset", "cuda:0"),
+            ("timer", None),
+        ]
         self.assertEqual(calls, expected)
 
     @parametrize("cudagraphs", (True, False))
@@ -236,6 +244,7 @@ class TestDiffusionCompileBenchmark(TestCase):
                 self.assertIs(result, output)
                 self.assertEqual(mark.call_count, int(cudagraphs))
 
+    @skipIfWrappedByDynamo
     def test_measured_outputs_are_released_between_requests(self):
         scenario = self._scenario("toy")
         scenario = dataclasses.replace(
@@ -263,6 +272,23 @@ class TestDiffusionCompileBenchmark(TestCase):
             benchmark.execute_scenario(scenario)
         self.assertEqual(len(outputs), 5)
 
+    @skipIfWrappedByDynamo
+    @parametrize("mode", ("full", "regional", "hierarchical"))
+    def test_compiled_toy_matches_eager(self, mode):
+        scenario = self._scenario("toy")
+        execution = dataclasses.replace(
+            scenario.execution, num_threads=None, repetitions=2
+        )
+        eager = dataclasses.replace(scenario, execution=execution)
+        with torch.random.fork_rng(devices=[]):
+            expected = benchmark.execute_scenario(eager)
+            actual = benchmark.execute_scenario(dataclasses.replace(eager, mode=mode))
+        self.assertEqual(actual["output_summary"], expected["output_summary"])
+        self.assertEqual(len(actual["steady_state_samples_s"]), 2)
+        self.assertTrue(actual["compiled_targets"])
+        self.assertIn("Dynamo", actual["compile_time_definition"])
+
+    @skipIfWrappedByDynamo
     def test_steady_state_recompilation_is_rejected(self):
         scenario = self._scenario("toy", "full")
         scenario = dataclasses.replace(
@@ -284,6 +310,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         ):
             benchmark.execute_scenario(scenario)
 
+    @skipIfWrappedByDynamo
     @parametrize("case", ("captured", "empty", "skipped"))
     def test_cudagraph_diagnostics(self, case):
         from torch._dynamo.utils import counters
@@ -312,6 +339,7 @@ class TestDiffusionCompileBenchmark(TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     benchmark._compiler_diagnostics("full", "cuda:0", True)
 
+    @skipIfWrappedByDynamo
     def test_hierarchical_requires_nested_region(self):
         from torch._dynamo.utils import compilation_time_metrics, counters
 
@@ -324,6 +352,8 @@ class TestDiffusionCompileBenchmark(TestCase):
             compilation_time_metrics["invoke_subgraph_trace"] = [0.1]
             benchmark._compiler_diagnostics("hierarchical", "cpu", False)
 
+    # Dynamo cannot trace the bytes buffer exported by Pillow to NumPy.
+    @xfailIfTorchDynamo
     def test_extract_tensor_handles_pipeline_outputs(self):
         import numpy as np
         from PIL import Image
@@ -465,7 +495,10 @@ class TestDiffusionCompileBenchmark(TestCase):
         pipeline_cls.from_pretrained.assert_called_once_with(
             "snapshot", torch_dtype=torch.float32, **options
         )
-        self.assertIs(loaded.component, getattr(pipeline, recipe.model.component_attr))
+        expected = (
+            pipeline.unet if name == "tiny_stable_diffusion" else pipeline.transformer
+        )
+        self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
     def test_video_dependencies(self):
