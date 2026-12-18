@@ -9254,6 +9254,26 @@ for dtype, tol in {tols}.items():
         print(f"Recommended Max Memory : {max_memory / 1024 ** 3} GB")
         self.assertGreater(max_memory, 0)
 
+    def test_heap_respects_memory_fraction(self):
+        # Isolate the process-wide limit and start with an empty allocator cache.
+        code = """
+import torch
+mps = torch.mps
+mib = 1024 * 1024
+# With only 1 MiB of headroom, a second buffer can still reuse the heap.
+a = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+limit = mps.driver_allocated_memory() + mib
+mps.set_per_process_memory_fraction(limit / mps.recommended_max_memory())
+b = torch.empty_like(a)
+del a, b
+mps.empty_cache()
+limit = mps.driver_allocated_memory() + 200 * mib
+mps.set_per_process_memory_fraction(limit / mps.recommended_max_memory())
+x = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+print(mps.driver_allocated_memory() - limit)
+"""
+        self.assertLessEqual(int(subprocess.check_output([sys.executable, "-c", code])), 0)
+
     def test_large_alloc_threshold(self):
         def heap_growth(threshold_mb):
             torch._C._accelerator_setAllocatorSettings(f"mps_large_alloc_threshold_mb:{threshold_mb}")

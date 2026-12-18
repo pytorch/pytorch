@@ -190,7 +190,11 @@ struct HeapBlock {
     return options;
   }
 
-  static HeapBlock* createHeapBlock(AllocParams& params, id<MTLDevice> device, uint32_t usage) {
+  static HeapBlock* createHeapBlock(AllocParams& params,
+                                    id<MTLDevice> device,
+                                    uint32_t usage,
+                                    size_t allocated,
+                                    size_t remaining) {
     HeapBlock* heapBlock = nullptr;
     const size_t size = params.size();
     MTLHeapDescriptor* d = [MTLHeapDescriptor new];
@@ -203,11 +207,19 @@ struct HeapBlock {
           d.size = kLargeHeap;
           break;
         case HeapTier::XLARGE:
-          d.size = kXLargeHeap;
-          break;
+          // Avoid reserving unused space past the working set or the process limit.
+          if (kXLargeHeap <= remaining && allocated + kXLargeHeap <= [device recommendedMaxWorkingSetSize]) {
+            d.size = kXLargeHeap;
+            break;
+          }
+          [[fallthrough]];
         case HeapTier::OVERSIZE:
           d.size = kRoundLarge * ((size + kRoundLarge - 1) / kRoundLarge);
           break;
+      }
+      if (d.size > remaining) {
+        [d release];
+        return nullptr;
       }
       d.storageMode = (usage & UsageFlags::SHARED) ? MTLStorageModeShared : MTLStorageModePrivate;
       d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
