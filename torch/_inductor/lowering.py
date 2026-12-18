@@ -1011,7 +1011,9 @@ def make_foreach_pointwise(
     allow_alpha: bool = False,
     scalar_kwarg: str = "alpha",
 ) -> Callable[..., list[foreach_node_t]]:
-    def inner(*inputs: list[list[TensorBox]], alpha=1, value=1) -> list[foreach_node_t]:
+    def inner(
+        *inputs: list[list[TensorBox]], alpha=1, value=1, **kwargs: Any
+    ) -> list[foreach_node_t]:
         # For ops like addcmul/addcdiv, the scalar `value` arrives as a
         # positional arg (not keyword) due to the ATen schema. Extract it
         # from the end of inputs if present.
@@ -1056,9 +1058,9 @@ def make_foreach_pointwise(
 
         def apply_fn(args) -> foreach_node_t:
             if allow_alpha:
-                return pw_fn(*args, **{scalar_kwarg: scalar_val})
+                return pw_fn(*args, **{scalar_kwarg: scalar_val}, **kwargs)
             else:
-                return pw_fn(*args)
+                return pw_fn(*args, **kwargs)
 
         return foreach_group_loop(groups, len(a_list_input), apply_fn, realize_outputs)
 
