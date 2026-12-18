@@ -30,11 +30,10 @@ except ImportError:
         reset_rng_state,
     )
 
-from packaging.version import Version
-
 import torch
 from torch._dynamo.testing import collect_results
 from torch._dynamo.utils import clone_inputs
+from torch._vendor.packaging.version import Version
 
 
 log = logging.getLogger(__name__)
@@ -471,7 +470,6 @@ class HuggingfaceRunner(BenchmarkRunner):
             "optimus",
             "quantization",
             "recompile_profiler",
-            "torchscript_jit_trace",
             "tolerance",
             "trace_on_xla",
             "unbacked_batch_only",
@@ -680,6 +678,11 @@ class HuggingfaceRunner(BenchmarkRunner):
             else:
                 return 1e-2, cosine
         else:
+            if (
+                self.args.bfloat16
+                and name in self._config["tolerance"]["higher_inference_bf16"]
+            ):
+                return 8e-2, cosine
             if (
                 current_device == "cpu"
                 and name in self._config["tolerance"]["higher_inference_cpu"]

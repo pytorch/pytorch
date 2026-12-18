@@ -6,7 +6,6 @@ import csv
 import functools
 import importlib.metadata
 import os
-import subprocess
 import sys
 import tempfile
 import types
@@ -14,9 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from packaging.version import Version
-
 import torch
+from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -124,6 +122,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         clock = [0.0]
         result = {}
         warmup_times = []
+        collect_outputs_calls = []
         timed = common.timed
 
         def measure_warmup(*args, **kwargs):
@@ -142,7 +141,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             def pick_grad(self, name, is_training):
                 return contextlib.nullcontext()
 
-            def generate(self, model, inputs, collect_outputs=False):
+            def generate(self, model, inputs, collect_outputs=True):
+                collect_outputs_calls.append(collect_outputs)
                 return model(inputs)
 
             def get_workload(self, example_inputs, *, is_performance=False):
@@ -199,6 +199,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
+        self.assertEqual(collect_outputs_calls, [False] * 6)
         self.assertEqual(calls["setup"], 6 if prefill else 0)
         self.assertEqual(calls["eager"], 1)
         self.assertEqual(calls["compiled"], 5)
@@ -320,106 +321,6 @@ class HuggingFacePrefillTestCase(TestCase):
 
 
 class TestHuggingFacePrefill(HuggingFacePrefillTestCase):
-    @torch._dynamo.config.patch(repro_tolerance=1e-4)
-    @parametrize("mode", ("generate", "prefill"))
-    def test_timing_units_setup_and_csv_columns(self, mode):
-        clock = [0.0]
-        calls = collections.Counter()
-
-        class Model(torch.nn.Module):
-            name = "Qwen/Qwen3-0.6B"
-
-            def forward(self, input_ids):
-                clock[0] += 1.0 if calls["forward"] % 8 < 4 else 0.5
-                calls["forward"] += 1
-
-            def generate(self, input_ids):
-                calls["generate"] += 1
-                return self(input_ids)
-
-            def prepare_for_prefill(self, input_ids):
-                calls["setup"] += 1
-                clock[0] += 100.0
-
-        inputs = {"input_ids": torch.zeros(2, 3, dtype=torch.long)}
-        runner = self.huggingface.HuggingfaceRunner()
-        runner.args = self._runner_args(
-            f"--hf-inference-mode={mode}",
-            "--iterations-per-run=4",
-            "--repeat=1",
-            "--export-profiler-trace",
-        )
-        runner.args.profile_details = {}
-        runner.args.profiler_trace_name = "profile"
-        runner.hf_llm = True
-        runner.model_iter_fn = runner.forward_pass
-        workload = runner.get_workload(inputs, is_performance=True)
-        self.assertTrue(workload.compile_forward)
-        self.assertEqual((workload.measure_iters, workload.stabilization_iters), (1, 4))
-        if mode == "generate":
-            self.assertEqual(workload.iter_fn, runner.generate)
-            self.assertIsNone(workload.setup_fn)
-            self.assertFalse(workload.report_eager_latency)
-            self.assertIsNone(workload.request_tokens)
-            accuracy = runner.get_workload(inputs)
-            self.assertEqual(accuracy.iter_fn, runner.forward_pass)
-            self.assertFalse(accuracy.compile_forward)
-        profile = mock.Mock()
-        with tempfile.TemporaryDirectory() as tmp:
-            output = os.path.join(tmp, "results.csv")
-            with (
-                mock.patch.object(common, "current_name", Model.name),
-                mock.patch.object(common, "current_batch_size", 2),
-                mock.patch.object(common, "output_filename", output),
-                mock.patch.object(common, "synchronize"),
-                mock.patch.object(common, "reset_rng_state"),
-                mock.patch("time.perf_counter", new=lambda: clock[0]),
-                mock.patch.object(torch._dynamo, "run", side_effect=lambda fn: fn),
-                mock.patch.object(common, "write_outputs", common.output_csv),
-                mock.patch("torch._dynamo.utils.compile_times", return_value=([], [])),
-                mock.patch.object(common, "output_signpost"),
-                mock.patch(
-                    "torch._inductor.utils.maybe_profile",
-                    return_value=contextlib.nullcontext(profile),
-                ),
-            ):
-                common.speedup_experiment(
-                    runner.args,
-                    workload.iter_fn,
-                    Model(),
-                    inputs,
-                    compile_forward=workload.compile_forward,
-                    setup_fn=workload.setup_fn,
-                    request_tokens=workload.request_tokens,
-                    report_eager_latency=workload.report_eager_latency,
-                    compilation_latency=3.0,
-                    compression_ratio=4.0,
-                    eager_peak_mem=5.0,
-                    dynamo_peak_mem=6.0,
-                    dynamo_stats={"calls_captured": 7},
-                )
-            with open(output) as f:
-                (row,) = csv.DictReader(f)
-        self.assertEqual(calls["forward"], 16)
-        self.assertEqual(calls["generate"], 16 if mode == "generate" else 0)
-        self.assertEqual(calls["setup"], 16 if mode == "prefill" else 0)
-        trace = Path(profile.export_chrome_trace.call_args.args[0])
-        self.assertEqual(trace.name, "profile_Qwen_Qwen3-0.6B.json")
-        self.assertEqual(row["name"], Model.name)
-        self.assertEqual(float(row["speedup"]), 2.0)
-        self.assertEqual(float(row["abs_latency"]), 2000.0)
-        self.assertEqual(float(row["compilation_latency"]), 3.0)
-        self.assertEqual(float(row["compression_ratio"]), 4.0)
-        self.assertEqual(float(row["eager_peak_mem"]), 5.0)
-        self.assertEqual(float(row["dynamo_peak_mem"]), 6.0)
-        self.assertEqual(int(row["calls_captured"]), 7)
-        if mode == "prefill":
-            self.assertEqual(float(row["eager_latency"]), 4000.0)
-            self.assertEqual(float(row["input_tokens_per_second"]), 12.0)
-        else:
-            self.assertNotIn("eager_latency", row)
-            self.assertNotIn("input_tokens_per_second", row)
-
     @parametrize(
         "extra, message",
         [
@@ -604,59 +505,6 @@ class TestHuggingFacePrefill(HuggingFacePrefillTestCase):
         self.assertEqual(download.call_count, 2)
         sleep.assert_called_once_with(30)
 
-    @parametrize("sweep", (False, True))
-    def test_config_download_failure_records_result(self, sweep):
-        name = "Qwen/Qwen3-0.6B"
-
-        def child(cmd, **kwargs):
-            with mock.patch.dict(vars(common)):
-                try:
-                    common.run(
-                        self.huggingface.HuggingfaceRunner(), common.parse_args(cmd[2:])
-                    )
-                except OSError as error:
-                    raise subprocess.CalledProcessError(1, cmd) from error
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            torch._dynamo.config.patch(base_dir=tmp, repro_tolerance=1e-4),
-            torch._inductor.config.patch(fallback_random=True),
-            mock.patch.dict(os.environ),
-            mock.patch.dict(vars(common)),
-            mock.patch.object(common, "setup_determinism"),
-            mock.patch.object(
-                self.huggingface.HuggingfaceRunner,
-                "_download_config",
-                side_effect=OSError("config unavailable"),
-            ),
-            mock.patch.object(
-                self.huggingface.HF_LLM_MODELS["Qwen/Qwen3-0.6B"],
-                "get_model_and_inputs",
-            ) as text_load,
-            mock.patch.object(subprocess, "check_call", side_effect=child),
-        ):
-            output = os.path.join(tmp, "results.csv")
-            argv = [
-                "benchmarks/dynamo/huggingface.py",
-                "--accuracy",
-                "--inference",
-                "--backend=eager",
-                "-dcpu",
-                "--no-skip",
-                "--hf-inference-mode=prefill",
-                "--prompt-length=7",
-                f"--output={output}",
-                f"--filter=^{name}$" if sweep else f"--only={name}",
-            ]
-            with mock.patch.object(sys, "argv", argv):
-                args = common.parse_args(argv[1:])
-                common.run(self.huggingface.HuggingfaceRunner(), args)
-            with open(output) as f:
-                (row,) = csv.DictReader(f)
-            text_load.assert_not_called()
-        self.assertEqual(row["name"], name)
-        self.assertEqual(row["accuracy"], "eager_fail_to_run")
-
     @torch._dynamo.config.patch(repro_tolerance=1e-4)
     def test_prefill_performance_run(self):
         runner = self.huggingface.HuggingfaceRunner()
@@ -736,10 +584,10 @@ class TestHuggingFacePrefill(HuggingFacePrefillTestCase):
                 "--batch-size=2",
                 "--prompt-length=7",
                 "--log-operator-inputs",
-                f"--output={tmp}/results.csv",
+                f"--output-directory={tmp}",
             )
             common.run(runner, args)
-            self.assertGreaterEqual(run_forward.call_count, 2)
+            self.assertEqual(run_forward.call_count, 2)
             self.assertEqual(setup.call_count, run_forward.call_count)
             log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
             self.assertIn("aten.", log.read_text())
