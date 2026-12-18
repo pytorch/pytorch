@@ -66,7 +66,9 @@ static Tensor pixel_shuffle_helper(const Tensor& self, int64_t factor, bool upsc
   const int64_t z_dim = channel_major ? hd : channels;
   const std::array<uint32_t, 2> factor_zdim = {c10::safe_conv<uint32_t>(factor, "uint32_t"),
                                                c10::safe_conv<uint32_t>(z_dim, "uint32_t")};
-  const std::string kernel = "pixel_shuffle_" + std::to_string(input.element_size());
+  // 32-bit offsets only pay off for 1- and 2-byte elements; for fp32 they were slower on M1.
+  const bool use_u32 = input.element_size() <= 2 && offsetsFitIn<uint32_t>(input, output);
+  const auto kernel = fmt::format("pixel_shuffle_{}{}", input.element_size(), mtlIdxSuffix(use_u32));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
