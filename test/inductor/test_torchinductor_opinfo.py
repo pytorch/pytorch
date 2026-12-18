@@ -641,6 +641,9 @@ inductor_override_kwargs["xpu"] = {
         "grad_rtol": 0.001,
     },
     ("logcumsumexp", f16): {"grad_atol": 4e-3, "grad_rtol": 0.01},
+    # MXFP outputs require zero tolerance.
+    ("nn.functional.quantize_tensor.triton_xpu", f32): {"atol": 0.0, "rtol": 0.0},
+    ("nn.functional.quantize_tensor_dual.triton_xpu", f32): {"atol": 0.0, "rtol": 0.0},
     "exponential": {"reference_in_float": True},
     "geometric": {"reference_in_float": True},
     ("kron", f16): {"reference_in_float": True},
