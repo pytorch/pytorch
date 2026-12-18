@@ -1,9 +1,6 @@
 //  Copyright © 2022 Apple Inc.
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
-#include <ATen/ExpandUtils.h>
-#include <ATen/native/mps/MPSGraphSequoiaOps.h>
 #include <ATen/native/mps/OperationUtils.h>
-#include <ATen/ops/addmm.h>
 #include <ATen/ops/linear_backward_native.h>
 #include <ATen/ops/linear_native.h>
 #include <ATen/ops/mm.h>
@@ -14,23 +11,18 @@ namespace at::native {
 using namespace mps;
 
 Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::optional<Tensor>& bias_opt) {
-  // wT = transpose(weight);
-  // y=x*wT+b
-
   TORCH_CHECK(supportedFloatingOrComplexType(input), "MPS device does not support linear for non-float inputs");
-  TORCH_CHECK(input.is_mps(), "Tensor for argument input is on ", input.device(), " but expected on mps");
   TORCH_CHECK(supportedFloatingOrComplexType(weight_arg), "MPS device does not support linear for non-float weights");
-  TORCH_CHECK(weight_arg.is_mps(), "Tensor for argument weight is on ", weight_arg.device(), " but expected on mps");
   TORCH_CHECK(input.scalar_type() == weight_arg.scalar_type(),
               "input and weight must have the same dtype, but got ",
               input.scalar_type(),
               " and ",
               weight_arg.scalar_type());
 
-  const Tensor& bias = *(at::borrow_from_optional_tensor(bias_opt));
+  const auto maybe_bias = at::borrow_from_optional_tensor(bias_opt);
+  const Tensor& bias = *maybe_bias;
   const bool is_bias_defined = bias.defined();
   if (is_bias_defined) {
-    TORCH_CHECK(bias.is_mps(), "Tensor for argument bias is on ", bias.device(), " but expected on mps");
     TORCH_CHECK(supportedFloatingOrComplexType(bias), "MPS device does not support linear for non-float bias");
     TORCH_CHECK(input.scalar_type() == bias.scalar_type(),
                 "input and bias must have the same dtype, but got ",
@@ -40,66 +32,23 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   }
 
   auto weight = (weight_arg.dim() == 1) ? weight_arg.unsqueeze(0) : weight_arg;
-
-  auto input_size = input.sizes();
-  std::vector<int64_t> output_size(input_size.begin(), input_size.end() - 1);
-  output_size.push_back(weight.size(0));
-
-  TORCH_CHECK(input.size(-1) == weight_arg.size(-1),
-              "linear(): input and weight.T shapes cannot be multiplied (",
-              input.size(-2),
-              "x",
-              input.size(-1),
-              " and ",
-              weight_arg.size(-1),
-              "x",
-              weight_arg.size(-2),
-              ")");
-
-  if (is_bias_defined) {
-    // Check bias and output shapes compatibility only.
-    inferExpandGeometry_dimvector(bias.sizes(), bias.strides(), output_size);
+  // A higher-rank bias broadcasts against the unflattened result.
+  const bool add_bias = is_bias_defined && bias.dim() > 1;
+  // Keep bias fused for an unbatched transposed matrix.
+  const bool squeeze = input.dim() == 3 && input.size(0) == 1 && !input.is_contiguous();
+  auto result = at::native::linear(squeeze ? input[0] : input, weight, add_bias ? std::nullopt : bias_opt);
+  if (squeeze) {
+    result.unsqueeze_(0);
   }
-
-  if (c10::multiply_integers(output_size) == 0) {
-    Tensor output =
-        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
-    // Squeeze last dim of 1D linear
-    return weight_arg.dim() != 1 ? output : output.squeeze(-1);
-  }
-
-  // An empty reduction dimension (in_features == 0) makes the matmul term
-  // zero, so the result is just the broadcast bias.
-  if (input.size(-1) == 0) {
-    Tensor output =
-        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
-    if (is_bias_defined) {
-      output.copy_(bias.expand(output.sizes()));
-    } else {
-      output.zero_();
-    }
-    // Squeeze last dim of 1D linear
-    return weight_arg.dim() != 1 ? output : output.squeeze(-1);
-  }
-
-  // See pytorch/pytorch#177116. Delegating to addmm/mm reaches the metal kernels, which
-  // take the weight's real strides, so the transposed (column-major) operand costs nothing.
-  const auto input_2d = input.dim() != 2 ? input.reshape({-1, input.size(-1)}) : input;
-  // addmm fuses the bias and routes rank-1 shapes to the GEMV kernels. A multi-dim bias
-  // cannot broadcast against the 2D result, so it is added after the reshape instead.
-  const bool fuse_bias = is_bias_defined && bias.dim() <= 1;
-  auto result = (fuse_bias ? at::addmm(bias, input_2d, weight.t()) : at::mm(input_2d, weight.t())).view(output_size);
-  if (is_bias_defined && !fuse_bias) {
+  if (add_bias) {
     result.add_(bias);
   }
   result = result.contiguous(input.suggest_memory_format());
-  // Squeeze last dim of 1D linear
-  return weight_arg.dim() != 1 ? result : result.squeeze(-1);
+  return weight_arg.dim() != 1 ? std::move(result) : result.squeeze(-1);
 }
 
 static Tensor _mps_linear_backward_input(IntArrayRef input_size, const Tensor& grad_output, const Tensor& weight) {
-  TORCH_CHECK(grad_output.is_mps(), "mps_linear_backward: grad_output needs to be mps layout");
-  TORCH_CHECK(weight.device().is_mps() && supportedFloatingOrComplexType(weight),
+  TORCH_CHECK(supportedFloatingOrComplexType(weight),
               "mps_linear_backward: unsupported weights data type: ",
               weight.scalar_type());
   TORCH_CHECK(supportedFloatingOrComplexType(grad_output),
@@ -126,9 +75,6 @@ static std::tuple<Tensor, Tensor> _mps_linear_backward_weights(const Tensor& gra
                                                                const Tensor& input,
                                                                const Tensor& weight,
                                                                bool bias_defined) {
-  TORCH_CHECK(grad_output.is_mps() && input.is_mps(),
-              "_mps_linear_backward: grad_output and input needs to be mps layout");
-
   TORCH_CHECK(supportedFloatingOrComplexType(grad_output),
               "MPS device does not support linear backward for non-float inputs");
 
@@ -155,8 +101,6 @@ static std::tuple<Tensor, Tensor> _mps_linear_backward_weights(const Tensor& gra
   const auto grad_output_2d = grad_output.reshape({-1, out_features});
   const auto input_2d = input.dim() != 2 ? input.reshape({-1, input.size(-1)}) : input;
 
-  // Route through at::mm so the dispatcher can pick the Metal fallback for K-dim
-  // overflow on Apple7/8 (M1/M2). See pytorch/pytorch#177116.
   auto grad_weight = at::mm(grad_output_2d.t(), input_2d.contiguous().conj()).view(weight.sizes());
   // autocast promotes sum() to float32, but linear_backward's meta keeps grad_output's
   // dtype; cast back so inductor's baked-in dtype matches the runtime buffer.

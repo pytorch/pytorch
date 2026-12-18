@@ -3,7 +3,6 @@
 #include <ATen/native/RNN.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Rnn.h>
-#include <ATen/native/mps/operations/MatmulUtils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -29,20 +28,6 @@ static auto& lib = MetalShaderLibrary::getBundledLibrary();
 #else
 #include <ATen/native/mps/Rnn_metallib.h>
 #endif
-
-// MPSGraph rejects views whose storage past the offset exceeds INT32_MAX elements, such as one step of the states,
-// so those batches take the Metal kernels at any reduction size.
-void lstm_mm(Tensor& out, const Tensor& a, const Tensor& b) {
-  const bool batched = a.size(0) > 1;
-  const auto too_large = [&] {
-    return isTooLargeForMPSGraph(out) || isTooLargeForMPSGraph(a) || isTooLargeForMPSGraph(b);
-  };
-  if (batched && (a.size(1) <= kMetalMmMaxReduction || too_large())) {
-    metal_mm_out(a, b, out);
-  } else {
-    at::mm_out(out, a, b);
-  }
-}
 
 template <typename... Args>
 void lstm_cell(MTLComputePipelineState_t pso, const Tensor& cell, const Args&... args) {
@@ -108,14 +93,14 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _lstm_mps(const Tenso
       auto x = direction ? layer_input.flip({0}) : layer_input;
       auto z = gates[index], h = states[index][0], c = states[index][1];
       auto z_flat = z.view({seq_len * batch, gate_size});
-      lstm_mm(z_flat, x.reshape({seq_len * batch, x.size(2)}), params[param].t());
+      at::mm_out(z_flat, x.reshape({seq_len * batch, x.size(2)}), params[param].t());
       h[0].copy_(hx[0][index]);
       c[0].copy_(hx[1][index]);
       auto bias = has_biases ? params[param + 2].add(params[param + 3]).expand({gate_size}).contiguous()
                              : at::zeros({gate_size}, input.options());
       const auto recurrent_weight = params[param + 1].contiguous().t();
       for (const auto step : c10::irange(seq_len)) {
-        lstm_mm(recurrent_gates, h[step], recurrent_weight);
+        at::mm_out(recurrent_gates, h[step], recurrent_weight);
         lstm_cell(pso, c[step], z[step], recurrent_gates, c[step], c[step + 1], h[step + 1], bias);
       }
       hy[index].copy_(h[seq_len]);
@@ -186,17 +171,17 @@ std::tuple<Tensor, std::vector<Tensor>, std::vector<Tensor>> lstm_mps_backward(c
       const auto recurrent_weight = params[param + 1].contiguous();
       for (int64_t step = seq_len - 1; step >= 0; --step) {
         lstm_cell(pso, dc, gates[step], c[step], c[step + 1], dy[step], dh, dc, dg[step]);
-        lstm_mm(dh, dg[step], recurrent_weight);
+        at::mm_out(dh, dg[step], recurrent_weight);
       }
       auto dg_flat = dg.view({seq_len * batch, gate_size});
       const auto input_size = layer_input.size(2);
       grad_params[param + 1] = at::empty({gate_size, hidden}, input.options());
-      lstm_mm(grad_params[param + 1], dg_flat.t(), h.narrow(0, 0, seq_len).reshape({seq_len * batch, hidden}));
+      at::mm_out(grad_params[param + 1], dg_flat.t(), h.narrow(0, 0, seq_len).reshape({seq_len * batch, hidden}));
       if (direction) {
         dg_flat = dg.flip({0}).view({seq_len * batch, gate_size});
       }
       grad_params[param] = at::empty({gate_size, input_size}, input.options());
-      lstm_mm(grad_params[param], dg_flat.t(), layer_input.reshape({seq_len * batch, input_size}));
+      at::mm_out(grad_params[param], dg_flat.t(), layer_input.reshape({seq_len * batch, input_size}));
       auto grad_input_flat = grad_input.view({seq_len * batch, input_size});
       // grad_input starts at zero, so the first direction doesn't need to read it.
       const auto beta = direction ? 1 : 0;

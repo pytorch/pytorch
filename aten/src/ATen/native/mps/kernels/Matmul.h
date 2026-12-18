@@ -19,38 +19,21 @@ inline constexpr uint32_t matmul_simdgroups(
                                           : 2;
 }
 
-// Complex products with M, K and N up to this are faster on the naive
-// kernels than as a real GEMM.
-C10_METAL_CONSTEXPR uint32_t kMatmulComplexNaiveMaxDim = 16;
-// Rows of an expanded complex operand are padded to this.
-C10_METAL_CONSTEXPR uint32_t kMatmulComplexRowAlignBytes = 64;
-// The embed and interleave kernels run a thread per element.
-C10_METAL_CONSTEXPR uint32_t kMatmulComplexRowsPerThreadgroup = 4;
+// Four simdgroups keep the conversion grid busy on small matrices.
+C10_METAL_CONSTEXPR uint32_t kComplexGemmThreads =
+    4 * c10::metal::simdgroup_size;
+// Pad expanded complex rows for aligned real GEMM loads.
+C10_METAL_CONSTEXPR uint32_t kComplexGemmRowAlignBytes = 64;
 
-// A complex product runs as a real one of twice the size: one operand is
-// expanded by matmul_complex_embed, the other read through its real view.
-// blocks: element x of alpha X becomes [[re, im], [-im, re]] (second row
-// signed by sign_out); else re and im go to rows 2r and 2r + 1.
-struct MatmulComplexEmbedParams {
-  int64_t rows, cols; // of the complex operand
-  int64_t rs, cs, plane; // its strides, in complex elements
-  int64_t ld, out_plane; // of the expansion
-  float alpha_re, alpha_im;
-  float sign_in, sign_out; // of the imaginary part read and written
-  bool blocks;
+template <typename idx_t = int64_t>
+struct ComplexEmbedParams {
+  idx_t rs, cs, plane, ld;
+  float sign_in, sign_out;
+  bool left;
 };
-
-// matmul_complex_interleave gathers the real product F (re and im on row
-// pairs, and their partial products on column pairs) into complex C.
-struct MatmulComplexInterleaveParams {
-  int64_t M, N;
-  int64_t ldf, ldc; // of F (real elements) and C (complex elements)
-  int64_t f_plane, c_plane, bias_plane;
-  int64_t bias_rs, bias_cs; // in complex elements
-  float beta_re, beta_im; // zero: the bias is not read
-  float sign; // of B's imaginary part when F holds column pairs
-  bool column_pairs;
-};
+static_assert(
+    sizeof(ComplexEmbedParams<>) == 48,
+    "Unexpected ComplexEmbedParams layout");
 
 template <typename idx_t>
 struct MatmulParams {
@@ -63,8 +46,7 @@ struct MatmulParams {
   idx_t b_stride_n;
   idx_t out_stride_m;
   idx_t out_stride_n;
-  idx_t bias_stride_m;
-  idx_t bias_stride_n;
+  idx_t bias_stride_m, bias_stride_n;
   idx_t a_batch, b_batch, out_batch, bias_batch; // batch strides
   float alpha, beta; // beta == 0: bias is not read
 };
@@ -91,7 +73,7 @@ struct MatmulTile {
   uint32_t rows;
   uint32_t cols;
   uint32_t k;
-  device const T* bias;
+  device const T* bias = nullptr;
 };
 
 // simdgroup-matrix tile GEMM: out[:rows, :cols] = alpha * A[:rows, :k] *
@@ -223,10 +205,9 @@ inline void matmul_tile_gemm(
         if (tile_col < tile_cols) {
           float v = params.alpha * accum[i][j].thread_elements()[element];
           if (params.beta != 0) {
-            v += params.beta *
-                float(tile.bias
-                          [tile_row * params.bias_stride_m +
-                           tile_col * params.bias_stride_n]);
+            const auto offset = tile_row * params.bias_stride_m +
+                tile_col * params.bias_stride_n;
+            v += params.beta * float(tile.bias[offset]);
           }
           tile.out
               [tile_row * params.out_stride_m +
@@ -239,15 +220,13 @@ inline void matmul_tile_gemm(
 
 #if C10_METAL_HAS_MPP
 
-// matmul2d tile op with one matmul2d call for the whole tile: its simdgroups
-// cooperate on it and matmul2d runs the K loop (grouped mm's kernel).
-// TA/TB name the operand layouts ('t' = column-major); every
+// matmul2d tile op. TA/TB name the operand layouts ('t' = column-major); every
 // tensor is presented to matmul2d with a unit innermost stride and the matching
 // transpose flag, which matmul2d requires (it ignores layouts that contradict
 // the descriptor). half/bfloat multiply at relaxed precision; accumulation
 // stays fp32 via the destination cooperative tensor.
 template <typename T, int BM, int BN, bool TA, bool TB>
-inline void matmul_mpp_cooperative_gemm(
+inline void matmul_mpp_gemm(
     thread const MatmulTile<T>& tile,
     constant MatmulParams<uint64_t>& params) {
   constexpr int NSG = matmul_simdgroups(BM, BN);

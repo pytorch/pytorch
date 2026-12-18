@@ -15,7 +15,7 @@ using namespace metal;
 
 constant uint TILE_DIM = 16;
 
-template <typename T, int BM, int BN, typename idx_t>
+template <typename T, int BM, typename idx_t>
 inline MatmulTile<T> matmul_tile(
     device const T* a,
     device const T* b,
@@ -23,13 +23,14 @@ inline MatmulTile<T> matmul_tile(
     device const T* bias,
     constant MatmulParams<idx_t>& p,
     uint3 tgid) {
-  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * BN, z = tgid.z;
+  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * kMatmulTileN,
+              z = tgid.z;
   return {
       a + z * p.a_batch + row * p.a_stride_m,
       b + z * p.b_batch + col * p.b_stride_n,
       out + z * p.out_batch + row * p.out_stride_m + col * p.out_stride_n,
       uint32_t(min(idx_t(BM), idx_t(p.m) - row)),
-      uint32_t(min(idx_t(BN), idx_t(p.n) - col)),
+      uint32_t(min(idx_t(kMatmulTileN), idx_t(p.n) - col)),
       p.k,
       bias + z * p.bias_batch + row * p.bias_stride_m + col * p.bias_stride_n};
 }
@@ -48,7 +49,7 @@ kernel void matmul_simd(
     uint simd_lane [[thread_index_in_simdgroup]]) {
   threadgroup T a_tile[BM * (kMatmulTileK + kMatmulTilePad)];
   threadgroup T b_tile[kMatmulTileK * (kMatmulTileN + kMatmulTilePad)];
-  auto tile = matmul_tile<T, BM, kMatmulTileN>(a, b, out, bias, params, tgid);
+  auto tile = matmul_tile<T, BM>(a, b, out, bias, params, tgid);
   matmul_tile_gemm<T, BM>(tile, params, a_tile, b_tile, simd_group, simd_lane);
 }
 
@@ -77,81 +78,32 @@ INSTANTIATE_MATMUL_SIMD_DTYPE(float);
 INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
 
-// Grid (cols, rows, planes).
+// Multiply real/imaginary pairs by [[re, im], [-im, re]] on the right,
+// or its transpose on the left.
+// Fold conjugation of either operand into the signs of the expanded rows.
 template <typename T>
-kernel void matmul_complex_embed(
-    device const vec<T, 2>* X [[buffer(0)]],
-    device T* out [[buffer(1)]],
-    constant MatmulComplexEmbedParams& p [[buffer(2)]],
-    uint3 gid [[thread_position_in_grid]]) {
-  using T2 = vec<T, 2>;
+[[max_total_threads_per_threadgroup(kComplexGemmThreads)]]
+kernel void complex_embed(
+    device const vec<T, 2>* x [[buffer(0)]],
+    device vec<T, 2>* out [[buffer(1)]],
+    constant ComplexEmbedParams<>& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
   const long c = gid.x, r = gid.y;
-  if (c >= p.cols || r >= p.rows) {
-    return;
-  }
-  const float2 x = float2(X[gid.z * p.plane + r * p.rs + c * p.cs]);
-  const float xi = p.sign_in * x.y;
-  const float re = p.alpha_re * x.x - p.alpha_im * xi;
-  const float im = p.alpha_re * xi + p.alpha_im * x.x;
-  device T* o = out + gid.z * p.out_plane + 2 * r * p.ld;
-  if (p.blocks) {
-    *reinterpret_cast<device T2*>(o + 2 * c) = T2(re, im);
-    *reinterpret_cast<device T2*>(o + p.ld + 2 * c) =
-        T2(-p.sign_out * im, p.sign_out * re);
-  } else {
-    o[c] = T(re);
-    o[p.ld + c] = T(im);
-  }
+  const auto z = x[gid.z * p.plane + r * p.rs + c * p.cs];
+  const float im = p.sign_in * z.y;
+  const float neg_im = -p.sign_out * im;
+  out += 2 * (long(gid.z) * grid.y + r) * p.ld;
+  out[c] = vec<T, 2>(z.x, p.left ? neg_im : im);
+  out[c + p.ld] = vec<T, 2>(p.left ? im : neg_im, p.sign_out * z.x);
 }
 
-// Grid (N, M, planes).
-template <typename T>
-kernel void matmul_complex_interleave(
-    device const T* F [[buffer(0)]],
-    device vec<T, 2>* C [[buffer(1)]],
-    device const vec<T, 2>* bias [[buffer(2)]],
-    constant MatmulComplexInterleaveParams& p [[buffer(3)]],
-    uint3 gid [[thread_position_in_grid]]) {
-  using T2 = vec<T, 2>;
-  const long n = gid.x, m = gid.y;
-  if (n >= p.N || m >= p.M) {
-    return;
-  }
-  device const T* f = F + gid.z * p.f_plane + 2 * m * p.ldf;
-  float re = float(f[n]), im = float(f[p.ldf + n]);
-  if (p.column_pairs) {
-    const float2 top = float2(*reinterpret_cast<device const T2*>(f + 2 * n));
-    const float2 bottom =
-        float2(*reinterpret_cast<device const T2*>(f + p.ldf + 2 * n));
-    re = top.x - p.sign * bottom.y;
-    im = p.sign * top.y + bottom.x;
-  }
-  if (p.beta_re != 0.0f || p.beta_im != 0.0f) {
-    const float2 b =
-        float2(bias[gid.z * p.bias_plane + m * p.bias_rs + n * p.bias_cs]);
-    re += p.beta_re * b.x - p.beta_im * b.y;
-    im += p.beta_re * b.y + p.beta_im * b.x;
-  }
-  C[gid.z * p.c_plane + m * p.ldc + n] = T2(re, im);
-}
-
-#define INSTANTIATE_MATMUL_COMPLEX(T)                                 \
-  template [[host_name("matmul_complex_embed_" #T)]] kernel void      \
-  matmul_complex_embed<T>(                                            \
-      device const vec<T, 2>*,                                        \
-      device T*,                                                      \
-      constant MatmulComplexEmbedParams&,                             \
-      uint3);                                                         \
-  template [[host_name("matmul_complex_interleave_" #T)]] kernel void \
-  matmul_complex_interleave<T>(                                       \
-      device const T*,                                                \
-      device vec<T, 2>*,                                              \
-      device const vec<T, 2>*,                                        \
-      constant MatmulComplexInterleaveParams&,                        \
-      uint3)
-
-INSTANTIATE_MATMUL_COMPLEX(float);
-INSTANTIATE_MATMUL_COMPLEX(half);
+#define INSTANTIATE_COMPLEX_GEMM(T)                                            \
+  template                                                                     \
+      [[host_name("complex_embed_" #T)]] [[kernel]] decltype(complex_embed<T>) \
+          complex_embed<T>
+INSTANTIATE_COMPLEX_GEMM(float);
+INSTANTIATE_COMPLEX_GEMM(half);
 
 template <typename T1, typename T2, typename TA>
 inline TA matmul_inner(

@@ -8,27 +8,23 @@
 
 namespace at::native::mps {
 
-// out = a * b for float32, float16 and bfloat16. out must not overlap a or b.
-void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out);
-
 // Raises NotImplementedError for dtypes that have no matmul kernel on MPS
 // (bool and the barebones unsigned types), instead of failing the kernel
 // lookup.
 void check_matmul_dtype(ScalarType dtype, std::string_view op_name);
 
-// bias (out when undefined) has the shape of out; it is read only when
-// beta != 0.
 template <typename idx_t>
 MatmulParams<idx_t> matmul_params(
     const Tensor& a,
     const Tensor& b,
     const Tensor& out,
-    const Tensor& bias_ = {},
+    const Tensor& bias = {},
     float alpha = 1,
     float beta = 0) {
-  const auto& bias = bias_.defined() ? bias_ : out;
-  const auto batch_stride = [](const Tensor& t) {
-    return static_cast<idx_t>(t.dim() == 3 ? t.stride(0) : 0);
+  const auto stride = [](const Tensor& t, int d) {
+    return t.defined() && t.dim() >= -d && t.size(d) > 1
+        ? c10::safe_conv<idx_t>(t.stride(d))
+        : idx_t{0};
   };
   return {
       .m = c10::safe_conv<uint32_t>(a.size(-2), "left matrix row count"),
@@ -41,12 +37,12 @@ MatmulParams<idx_t> matmul_params(
       .b_stride_n = static_cast<idx_t>(b.stride(-1)),
       .out_stride_m = static_cast<idx_t>(out.stride(-2)),
       .out_stride_n = static_cast<idx_t>(out.stride(-1)),
-      .bias_stride_m = static_cast<idx_t>(bias.stride(-2)),
-      .bias_stride_n = static_cast<idx_t>(bias.stride(-1)),
-      .a_batch = batch_stride(a),
-      .b_batch = batch_stride(b),
-      .out_batch = batch_stride(out),
-      .bias_batch = batch_stride(bias),
+      .bias_stride_m = stride(bias, -2),
+      .bias_stride_n = stride(bias, -1),
+      .a_batch = stride(a, -3),
+      .b_batch = stride(b, -3),
+      .out_batch = stride(out, -3),
+      .bias_batch = stride(bias, -3),
       .alpha = alpha,
       .beta = beta,
   };
@@ -93,8 +89,7 @@ inline bool matmul_mpp_indices_fit(
   if (params.m > int_max || params.n > int_max || params.k > int_max ||
       params.a_stride_m > int_max || params.a_stride_k > int_max ||
       params.b_stride_k > int_max || params.b_stride_n > int_max ||
-      params.out_stride_m > int_max || params.out_stride_n > int_max ||
-      params.bias_stride_m > int_max || params.bias_stride_n > int_max) {
+      params.out_stride_m > int_max || params.out_stride_n > int_max) {
     return false;
   }
 
@@ -105,9 +100,7 @@ inline bool matmul_mpp_indices_fit(
       matmul_mpp_tensor_offsets_fit(
              params.k, params.b_stride_k, tile_cols, params.b_stride_n) &&
       matmul_mpp_tensor_offsets_fit(
-             tile_rows, params.out_stride_m, tile_cols, params.out_stride_n) &&
-      matmul_mpp_tensor_offsets_fit(
-             tile_rows, params.bias_stride_m, tile_cols, params.bias_stride_n);
+             tile_rows, params.out_stride_m, tile_cols, params.out_stride_n);
 }
 
 } // namespace at::native::mps

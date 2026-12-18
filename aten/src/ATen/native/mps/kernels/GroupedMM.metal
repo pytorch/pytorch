@@ -146,7 +146,6 @@ inline bool grouped_mm_tile(
   tile.b = mat_b + static_cast<idx_t>(col_start) * mm.b_stride_n;
   tile.out = output + static_cast<idx_t>(row_start) * mm.out_stride_m +
       static_cast<idx_t>(col_start) * mm.out_stride_n;
-  tile.bias = nullptr;
   return true;
 }
 
@@ -213,7 +212,7 @@ kernel void grouped_mm_mpp(
           mat_a, mat_b, offsets, output, params, tgid, tid, tile_info, tile)) {
     return;
   }
-  matmul_mpp_cooperative_gemm<T, BM, BN, TA, TB>(tile, params.mm);
+  matmul_mpp_gemm<T, BM, BN, TA, TB>(tile, params.mm);
 }
 
 #define INSTANTIATE_GROUPED_MM_MPP_MODE(DTYPE, BM, BN, TA, TB, LAYOUT, MODE) \
