@@ -2868,11 +2868,14 @@ class TestIndexingCUDA(TestCase):
         num_rows = int(index.max().item()) + 1
         # In bf16, 1.0 + 2^-8 == 1.0, so any bf16 running sum stalls even
         # inside an 8-way unrolled 512-row chunk (64 rows per partial lane),
-        # whereas fp32 accumulation preserves the 2^-8 increments.
-        row_values = torch.full(
-            (num_indices,), 1.0 / 256.0, device=device, dtype=torch.bfloat16
-        )
-        row_values[:8] = 1.0
+        # whereas fp32 accumulation gives 9.0 per 512-row chunk (exact in bf16)
+        # instead of 8.0. Set the 3 scalar-tail rows large enough that skipping
+        # the tail loop changes the bf16 output.
+        pos_in_chunk = torch.arange(num_indices, device=device) % 512
+        row_values = torch.zeros(num_indices, device=device, dtype=torch.bfloat16)
+        row_values[pos_in_chunk < 8] = 1.0
+        row_values[(pos_in_chunk >= 8) & (pos_in_chunk < 264)] = 1.0 / 256.0
+        row_values[-3:] = 64.0
         grad = row_values.unsqueeze(1).expand(num_indices, inner_size).contiguous()
         if grad_alignment == "misaligned":
             grad = self._misaligned_copy(grad)

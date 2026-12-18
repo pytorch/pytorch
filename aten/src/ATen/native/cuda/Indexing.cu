@@ -1076,11 +1076,10 @@ __global__ void index_add_sorted_long_final_pass_kernel(
           }
         }
         for (; current < chunk_count; current += num_lanes) {
-          const int64_t scratch_offset =
-              (first_chunk + current) * feature_count + local_feature;
 #pragma unroll
           for (int value = 0; value < values_per_thread; ++value) {
-            sums[value] += static_cast<acc_t>(scratch[scratch_offset + value]);
+            sums[value] += static_cast<acc_t>(
+                run_scratch[current * feature_count + value]);
           }
         }
       }
@@ -2075,7 +2074,9 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
 #if defined(USE_ROCM)
   // See Note [Sorted index_add_ OOM fallback invariant].
   // Note that catching OOM still incurs CUDACachingAllocator's OOM side
-  // effects (cache flush, num_ooms increment, OOM observers) on that call.
+  // effects (cache flush, num_ooms increment, OOM observers) on every
+  // subsequent eligible call that OOMs, and under CUDA graph capture any
+  // prep kernels launched before the failing allocation remain in the graph.
   try {
     if (index_add_sorted_rocm(result, dim, index, source, alpha)) {
       return;
@@ -2083,7 +2084,8 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
   } catch (const c10::OutOfMemoryError&) {
     TORCH_WARN_ONCE(
         "ROCm sorted index_add_ ran out of memory allocating temporaries; "
-        "falling back to stock index_add_ kernels.");
+        "falling back to a slower index_add_ implementation (also used by "
+        "index_select backward); free GPU memory to use the fast path.");
   }
 #endif
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
