@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from torch._native.cutedsl.config import POINTWISE_ARCH_MAJORS
+from torch._native.cutedsl import config as _CFG
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -18,6 +18,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoCuteDSL,
     TestCase,
 )
+from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 if TYPE_CHECKING:
@@ -29,7 +30,11 @@ class TestPointwiseTma(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        if torch.cuda.get_device_capability()[0] not in POINTWISE_ARCH_MAJORS:
+        enable_pointwise_test_device(self)
+        if (
+            torch.cuda.get_device_capability()
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        ):
             self.skipTest("TMA requires a supported CUDA architecture")
 
     def _run(
@@ -164,6 +169,38 @@ class TestPointwiseTma(TestCase):
         with torch.backends.python_native.cutedsl.disabled():
             expected = x + y
         actual = self._run([x, y], dtype=result)
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize(
+        "shape,eligible",
+        (
+            ((64, 96), True),
+            ((64, 128), False),
+            ((1024, 1024), True),
+            ((4096, 4096), True),
+        ),
+    )
+    def test_registered_padded_input_values(
+        self, device: str, dtype: torch.dtype, shape: tuple[int, int], eligible: bool
+    ) -> None:
+        from torch._native import cutedsl_utils as cu
+        from torch._native.ops.pointwise import kernel
+
+        if cu.check_native_jit_disabled() or not cu._version_is_ok():
+            self.skipTest("registered TMA tests require supported CuTeDSL JIT")
+        rows, cols = shape
+        x = torch.randn(rows, cols + 32, device=device, dtype=dtype)[:, :cols]
+        y = torch.randn(rows, cols + 64, device=device, dtype=dtype)[:, :cols]
+        self.assertEqual(
+            kernel.tma_eligible([x, y], shape, dtype) is not None, eligible
+        )
+        with torch.backends.python_native.cutedsl.disabled():
+            expected = x + y
+        actual = x + y
         with torch.backends.python_native.cutedsl.disabled():
             self.assertEqual(actual, expected, atol=0, rtol=0)
 
