@@ -58,9 +58,12 @@ def _capturing_into_breakable_graph() -> bool:
     # Identifies the capture, so this also works on forked side streams.
     if not _active_captures:
         return False
+    # Unlike the call below, this does not create a context on the device.
+    if not torch.cuda.is_current_stream_capturing():
+        return False
     try:
         graph = torch._C._CUDAGraph.get_currently_capturing_graph()
-    except RuntimeError:  # Not capturing, or not into a CUDAGraph.
+    except RuntimeError:  # Capture not started by a CUDAGraph.
         return False
     with _active_captures_lock:
         return any(c._current_graph is graph for c in _active_captures)
@@ -660,6 +663,8 @@ class breakable_graph:
             if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
             self._exit_graph_ctx(graph_ctx, g, None, None, None)
+            # The capture ended, so every fork was joined.
+            self._forked_stream_ids.clear()
             if g._tracker is not None:
                 self._liveness_outputs.update(g._tracker._internal_outputs)
             # The pool actually used: cudaMallocAsync ignores user-created pools.

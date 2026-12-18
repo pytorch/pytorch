@@ -142,9 +142,9 @@ used for their results.
 ### Breakable CUDA graphs (prototype)
 
 {class}`torch.cuda.BreakableCUDAGraph` captures a sequence of CUDA graphs separated
-by eager Python functions. Capture with {class}`torch.cuda.breakable_graph` and
+by eager Python functions. You can capture with {class}`torch.cuda.breakable_graph` and
 mark functions that must run eagerly with {func}`torch.cuda.no_graph`.
-`replay()` runs graph segments and eager functions in captured order.
+When `replay()` is called all graph segments and eager functions are executed in order.
 
 ```python
 @torch.cuda.no_graph
@@ -178,41 +178,36 @@ static_input.fill_(5)
 g.replay()
 ```
 
-As with {class}`torch.cuda.graph`, capture only records; nothing runs until
-`replay()`. Warm up eagerly first. Code around eager functions runs once, at
-capture.
+Like {class}`torch.cuda.graph`, capture only records and nothing runs until
+`replay()` is called.
 
-Eager functions must return `None` and write CUDA results into tensors allocated
-before the call, like `static_output` above. Replay passes their CUDA tensor
-arguments while alive, else non-owning plain-tensor aliases. So tensors created
-before the capture must keep their storage allocated and their metadata
-unchanged (no `resize_`, `set_`, `.data =`, `t_` or `requires_grad_`) while the
-graph may be replayed, and eager functions must not keep their arguments or rely on
-`record_stream` for them. Pytree containers are flattened at capture and rebuilt
-on each replay, so changes to them are lost; other objects are passed as is,
-unchecked. CUDA tensor arguments must be plain strided tensors or
-`nn.Parameter`, and in grad mode no argument may require grad. Replay runs eager
-functions under the grad, autocast and inference mode active at replay.
+Eager functions follow a few rules:
 
-With `enable_annotations`, annotation scopes must not span eager functions; with
-`check_input_liveness`, dispatch modes entered inside the capture must not span
-eager functions. `check_input_liveness` does not
-cover eager function arguments.
-
-Join side streams back into the capture stream before each eager function and
-before the capture ends, e.g. `torch.cuda.current_stream().wait_stream(side)`.
-This is a stream dependency, not a host synchronization. Call eager functions
-on the capture stream.
+- They must return `None` and write CUDA results into tensors that already
+  exist, like `static_output` above.
+- On replay, they receive the CUDA tensors recorded at capture. The graph does
+  not keep these alive, so their storage must stay allocated and their metadata
+  unchanged (no `resize_`, `set_`, `.data =`, `t_` or `requires_grad_`).
+- Lists, tuples and dicts passed to them are rebuilt on each replay, so changes
+  to the containers themselves are lost (changes to tensors inside them are not).
+- CUDA tensor arguments must be plain strided tensors or `nn.Parameter`. In
+  grad mode they must not require grad, since eager functions are not
+  differentiable.
+- On replay, they run on the current device and under the grad, autocast and
+  inference mode active at replay, not at capture. Make the capture device
+  current before replaying.
+- With `enable_annotations` or `check_input_liveness`, annotation scopes and
+  dispatch modes entered inside the capture must not stay open across them.
+  `check_input_liveness` does not check their arguments.
+- They must be called on the capture stream. Join side streams back into it
+  before each call and before the capture ends, e.g.
+  `torch.cuda.current_stream().wait_stream(side)`, and fork them again after
+  the call before using them.
 
 A capture belongs to the thread that entered it. If backward reaches an eager
 function, run it with `torch.autograd.set_multithreading_enabled(False)`. Under
 other captures, such as {class}`torch.cuda.graph`, eager functions are captured
 inline.
-
-All segments share one memory pool; pass `pool=other.pool()` to
-{class}`torch.cuda.breakable_graph` to share it with another capture. As with
-{class}`torch.cuda.CUDAGraph`, `replay()` and `pool()` need a successful
-capture, and capturing again needs `reset()` first.
 
 `no_graph(on_capture=...)` runs a hook eagerly at the break during capture only.
 Use it to set host state that captured code after the break reads:
@@ -231,9 +226,11 @@ def eager_attention(layer_id, out):
 {func}`torch.cuda.force_no_graph` inserts a break without eager work, e.g. to
 narrow down which part of a capture fails.
 
-`TORCH_LOGS="breakable_cuda_graphs"` logs capture steps and names unjoined
-streams forked from the capture stream in errors. It enables GPU tracing, which slows CUDA event and allocator
-calls for the rest of the process.
+For debugging, set `TORCH_LOGS="breakable_cuda_graphs"`. It logs each capture
+step, and if a side stream was not joined back, the error names that stream.
+Stream names are best effort: waits on external events count as joins. This
+setting turns on GPU tracing, which slows CUDA event and allocator calls for
+the rest of the process.
 
 ```{eval-rst}
 .. autosummary::

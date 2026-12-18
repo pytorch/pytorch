@@ -201,6 +201,15 @@ class TestBreakableGraphAPI(TestCase):
         finally:
             breakable_graphs._current_breakable_graph_ctx.reset(token)
 
+    def test_successful_segment_end_clears_forked_streams(self):
+        ctx = breakable_graph(BreakableCUDAGraph())
+        ctx._graph_ctx, ctx._current_graph = Mock(), Mock(_tracker=None)
+        ctx._graph_ctx.__exit__ = Mock()
+        ctx._forked_stream_ids = {5}
+        ctx._end_segment()
+        # The capture ended, so every fork was joined.
+        self.assertEqual(ctx._forked_stream_ids, set())
+
     def test_debug_nested_fork_tracking(self):
         ctx = breakable_graph(BreakableCUDAGraph())
         ctx._capture_stream_id = 1
@@ -759,6 +768,40 @@ class TestBreakableCUDAGraph(TestCase):
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 6))
 
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs 2 GPUs")
+    def test_break_from_other_thread_does_not_create_context(self, device):
+        # Subprocess, so that device 0 starts without a CUDA context.
+        script = textwrap.dedent(
+            """
+            import threading
+            import torch
+            from torch.cuda import BreakableCUDAGraph, breakable_graph, no_graph
+
+            torch.cuda.set_device(1)
+            x = torch.ones(8, device="cuda:1")
+
+            @no_graph
+            def eager():
+                pass
+
+            with breakable_graph(BreakableCUDAGraph()):
+                x.add_(1)
+                # A new thread starts on device 0, outside the capture.
+                thread = threading.Thread(target=eager)
+                thread.start()
+                thread.join()
+            print(torch._C._cuda_hasPrimaryContext(0))
+            """
+        )
+        proc = subprocess.run(
+            [sys.executable, "-W", "ignore", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(proc.stdout.strip(), "False", msg=proc.stderr)
+
+    @skipIfRocm(msg="ROCm uses user-created pools under cudaMallocAsync")
     def test_user_pool_under_cuda_malloc_async(self, device):
         # Subprocess, since the allocator backend is fixed at startup.
         script = textwrap.dedent(
@@ -766,14 +809,17 @@ class TestBreakableCUDAGraph(TestCase):
             import torch
             from torch.cuda import BreakableCUDAGraph, breakable_graph, force_no_graph
 
+            assert torch.cuda.get_allocator_backend() == "cudaMallocAsync"
             x = torch.ones(8, device="cuda")
             graph = BreakableCUDAGraph()
-            with breakable_graph(graph, pool=torch.cuda.graph_pool_handle()):
+            requested = torch.cuda.graph_pool_handle()
+            with breakable_graph(graph, pool=requested):
                 x.add_(1)
                 force_no_graph()
                 x.mul_(2)
             segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
-            print({g.pool() for g in segments} == {graph.pool()})
+            pools = {g.pool() for g in segments}
+            print(pools == {graph.pool()} and graph.pool() != requested)
             """
         )
         env = {**os.environ, "PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"}
