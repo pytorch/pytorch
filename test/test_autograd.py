@@ -8683,12 +8683,43 @@ Done""",
             self.assertEqual(primal, factor)
             self.assertIsNone(tangent)
 
+    @parametrize("with_tangent", [False, True])
+    @parametrize("with_user_alias", [False, True])
+    def test_selective_checkpointing_with_forward_ad(self, with_tangent, with_user_alias):
+        def run(use_checkpoint):
+            x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+            weight = torch.tensor([[1.0, -2.0], [1.0, 1.0]])
+
+            def fn(a):
+                if with_user_alias:
+                    a = torch.ops.aten.alias.default(a)
+                return a.mm(weight).sin()
+
+            with fwAD.dual_level():
+                value = fwAD.make_dual(x, torch.ones_like(x)) if with_tangent else x
+                if use_checkpoint:
+                    out = checkpoint(
+                        fn,
+                        value,
+                        use_reentrant=False,
+                        context_fn=partial(
+                            create_selective_checkpoint_contexts,
+                            [torch.ops.aten.mm.default, torch.ops.aten.alias.default],
+                        ),
+                    )
+                else:
+                    out = fn(value)
+                (grad,) = torch.autograd.grad(out.sum(), x)
+                return fwAD.unpack_dual(out), fwAD.unpack_dual(grad)
+
+        self.assertEqual(run(True), run(False))
+
     def test_saved_tensor_hooks_preserve_original_forward_grad(self):
         x = torch.arange(1.0, 5.0, requires_grad=True)
         dx = torch.arange(5.0, 9.0)
         with fwAD.dual_level():
             dual = fwAD.make_dual(x, dx)
-            with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, lambda x: x):
+            with torch.autograd.graph.saved_tensors_hooks(lambda x: x.detach(), lambda x: x):
                 out = dual.square().sum()
             (grad,) = torch.autograd.grad(out, x)
             self.assertEqual(fwAD.unpack_dual(grad).tangent, 2 * dx)
