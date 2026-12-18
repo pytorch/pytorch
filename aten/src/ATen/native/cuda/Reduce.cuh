@@ -12,6 +12,7 @@
 #include <c10/macros/Macros.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <iosfwd>
 #include <type_traits>
@@ -1248,6 +1249,7 @@ int get_output_vec_size(const TensorIterator &iter) {
 
 template<typename arg_t, typename scalar_t, int vt0, int input_vec_size=vt0, bool short_rows=false>
 ReduceConfig setReduceConfig(const TensorIterator& iter, bool vectorize_short_rows = true){
+  vectorize_short_rows &= std::getenv("REDUCE_BENCH_OLD") == nullptr;
   // Start by assuming that each thread handles a single output and all
   // the inputs for that output.
   int64_t num_outputs = iter.num_output_elements();
@@ -1316,8 +1318,10 @@ ReduceConfig setReduceConfig(const TensorIterator& iter, bool vectorize_short_ro
     // input_vectorized_thread_reduce_impl reduces the unaligned head and tail
     // of a row one element per lane, so a row needs at least input_vec_size
     // vectors.
-    constexpr int64_t min_vectorized_dim0 =
-        std::max<int64_t>(128, int64_t{input_vec_size} * input_vec_size);
+    const int64_t min_vectorized_dim0 =
+        std::getenv("REDUCE_BENCH_REORDERED") != nullptr
+        ? int64_t{input_vec_size} * input_vec_size
+        : std::max<int64_t>(128, int64_t{input_vec_size} * input_vec_size);
     if (reduction_on_fastest_striding_dimension &&
         dim0 >= min_vectorized_dim0 && iter.num_reduce_dims() == 1) {
       // Case 1: "vectorize along input"
