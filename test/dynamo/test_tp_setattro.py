@@ -746,19 +746,34 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3))
 
-    @unittest.expectedFailure
     def test_delete_unset_slot(self):
-        # MemberDescriptorVariable.tp_descr_set_impl stores DeletedVariable
-        # without checking that the slot holds a value.
-        def fn(x):
-            obj = _SlottedUnset()
+        def fn(x, obj):
+            out = []
+            for o in (_SlottedUnset(), obj):
+                try:
+                    del o.a
+                except AttributeError as e:
+                    out.append(repr(e))
+            return out
+
+        self._check(fn, torch.ones(3), _SlottedUnset())
+
+    def test_delete_slot_guards_input_state(self):
+        def fn(x, obj):
             try:
                 del obj.a
-            except AttributeError as e:
-                return type(e).__name__
-            return "no error"
+            except AttributeError:
+                return x - 1
+            return x + 1
 
-        self._check(fn, torch.ones(3))
+        cnt = CompileCounter()
+        opt = torch.compile(fn, backend=cnt, fullgraph=True)
+        unset, filled = _SlottedUnset(), _SlottedUnset()
+        filled.a = 1
+        self.assertEqual(opt(torch.zeros(1), unset), torch.full((1,), -1.0))
+        self.assertEqual(opt(torch.zeros(1), filled), torch.ones(1))
+        self.assertFalse(hasattr(filled, "a"))
+        self.assertEqual(cnt.frame_count, 2)
 
     @unittest.expectedFailure
     def test_module_delete_missing_attribute(self):
