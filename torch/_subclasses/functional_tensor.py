@@ -6,6 +6,7 @@ import warnings
 import weakref
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Any, cast, Self, TYPE_CHECKING
 
 
@@ -33,6 +34,101 @@ from torch.utils._python_dispatch import (
 
 
 not_implemented_log = torch._logging.getArtifactLogger(__name__, "not_implemented")
+
+
+@dataclass(frozen=True)
+class ViewReconstruction:
+    base: FunctionalTensor
+    fn: Any
+    sym_args: tuple[Any, ...]
+
+
+def _record_view_reconstruction(func, args, kwargs, out) -> None:
+    tensor_args = [
+        x
+        for x in pytree.tree_leaves((args, kwargs))
+        if isinstance(x, torch.Tensor)
+    ]
+    if (
+        not func._schema._is_view_op()
+        or func._schema.is_mutable
+        or not args
+        or not isinstance(args[0], FunctionalTensor)
+    ):
+        if func._schema.is_mutable and (
+            torch.Tag.inplace_view in func.tags
+            or func is torch.ops.aten.set_.source_Tensor
+        ):
+            for tensor in tensor_args:
+                if isinstance(tensor, FunctionalTensor):
+                    tensor._view_reconstruction = None
+        return
+
+    source = args[0]
+    if any(tensor is not source for tensor in tensor_args):
+        return
+
+    flat_out, _ = pytree.tree_flatten(out)
+    functional_outputs = [
+        (i, x) for i, x in enumerate(flat_out) if isinstance(x, FunctionalTensor)
+    ]
+    if not functional_outputs:
+        return
+    source_storage = source.elem.untyped_storage()._cdata
+    if any(
+        x.elem.untyped_storage()._cdata != source_storage
+        for _, x in functional_outputs
+    ):
+        return
+
+    previous = source._view_reconstruction
+    previous_count = 0 if previous is None else len(previous.sym_args)
+    flat_args, spec = pytree.tree_flatten((args, kwargs))
+    sym_types = (torch.SymInt, torch.SymBool, torch.SymFloat)
+    lifted = []
+    template = []
+    for value in flat_args:
+        if value is source:
+            template.append(("source", None))
+        elif isinstance(value, sym_types):
+            template.append(("sym", len(lifted)))
+            lifted.append(value)
+        else:
+            template.append(("value", value))
+
+    def reconstruct_all(base, *sym_args):
+        source_value = (
+            base
+            if previous is None
+            else previous.fn(base, *sym_args[:previous_count])
+        )
+        current_sym_args = sym_args[previous_count:]
+        values = [
+            source_value
+            if kind == "source"
+            else current_sym_args[value]
+            if kind == "sym"
+            else value
+            for kind, value in template
+        ]
+        call_args, call_kwargs = pytree.tree_unflatten(values, spec)
+        return func(*call_args, **call_kwargs)
+
+    base = source if previous is None else previous.base
+    previous_args = () if previous is None else previous.sym_args
+    all_sym_args = (*previous_args, *lifted)
+    for output_index, output in functional_outputs:
+        if len(flat_out) == 1:
+            reconstruct = reconstruct_all
+        else:
+
+            def reconstruct(base, *sym_args, output_index=output_index):
+                result = reconstruct_all(base, *sym_args)
+                return pytree.tree_leaves(result)[output_index]
+
+        output._view_reconstruction = ViewReconstruction(
+            base, reconstruct, all_sym_args
+        )
 
 
 def _has_unrecognized_tensor_types(types: Sequence[type]) -> bool:
@@ -170,6 +266,7 @@ class FunctionalTensor(torch.Tensor):
 
     # Used by auto_functionalize to determine base of tensors during inference mode.
     _inference_mode_base: FunctionalTensor | None = None
+    _view_reconstruction: ViewReconstruction | None = None
 
     def __new__(cls, elem: torch.Tensor, mode: FunctionalTensorMode) -> Self:
         if not torch._is_functional_tensor(elem):
@@ -227,6 +324,7 @@ class FunctionalTensor(torch.Tensor):
         )
         torch._C._set_throw_on_mutable_data_ptr(out)
         out.elem = elem
+        out._view_reconstruction = None
 
         if (
             torch._export.config.enable_auto_functionalized_v2_for_export
@@ -712,7 +810,9 @@ class FunctionalTensorMode(TorchDispatchMode):
         # inplace ops like `aten.add_()` are expected to return inputs **directly**, instead of creating fresh tensor objects.
         # Use this util to figure out the right thing to return.
         # If none of our inputs were wrapped, then we have no FunctionalTensor outputs that we need to fix up storages for.
-        return return_and_correct_aliasing(func, args, kwargs, outs_wrapped)
+        result = return_and_correct_aliasing(func, args, kwargs, outs_wrapped)
+        _record_view_reconstruction(func, args, kwargs, result)
+        return result
 
     def _sync_view_replay_annotations(
         self,
