@@ -4539,6 +4539,7 @@ class ShapeEnv:
             elif key in (
                 "symbol_guard_counter",
                 "pending_fresh_unbacked_symbols",
+                "ignorable_fresh_unbacked_symbols",
                 "fake_tensor_cache",
             ):
                 # Skip this for comparisons
