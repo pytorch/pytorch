@@ -75,6 +75,21 @@ C10_METAL_CONSTEXPR int kGemvRowsCols = 2; // gemv_rows output columns/TG
 C10_METAL_CONSTEXPR int kGemvRowsMax = 4; // most rows of x gemv_rows takes
 C10_METAL_CONSTEXPR int kGemvRowsSplitBytes = 1 << 18; // longest row split by K
 C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
+
+// Multi-row t2d tiles in increasing width. Halve the SIMD groups on the
+// widest tile to keep the four-row kernel's FP32 partials near 16 KiB.
+struct GemvT2dTile {
+  int cols;
+  int nsimd;
+};
+C10_METAL_CONSTEXPR GemvT2dTile kGemvT2dTiles[] = {
+    {32, kGemvT2dSimdgroups},
+    {64, kGemvT2dSimdgroups},
+    {128, 8}};
+// This empirical target keeps at least four 64-column or eight 128-column
+// threadgroups per core when widening the tile.
+C10_METAL_CONSTEXPR int kGemvT2dSimdgroupsPerCore = 64;
+
 // A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
 // unroll, at most one element per load byte); closer than that to INT32_MAX
 // the host dispatches the _i64 kernels.
