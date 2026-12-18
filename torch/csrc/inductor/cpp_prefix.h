@@ -2,7 +2,6 @@
 
 #include <omp.h>
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -163,64 +162,55 @@ inline uint64_t ceil_log2_u64(uint64_t n) {
 
 template <typename T, uint64_t kChunkSize>
 struct CascadeSumHelper {
-  // A data struct to help cascade summation:
-  T cur;
+  // slot i holds the sum of 2^i chunks and is live iff bit i of num_chunks is
+  // set. the current chunk's sum lives in the caller's accumulator.
+  static constexpr uint64_t kMaxDepth = 64;
+  // the union avoids zero-filling the stack for every helper.
   union Stack {
     Stack() {}
-    T& operator[](uint64_t i) {
-      return v[i];
-    }
-    std::array<T, 64> v;
+    T v[kMaxDepth];
   } sum_stk;
-  uint64_t depth{0}; // depth of sum_stk.
   uint64_t num_chunks{0}; // number of chunks stored in sum_stk.
-  uint64_t index{0}; // index of the current data.
-  CascadeSumHelper() : CascadeSumHelper(0) {}
-  CascadeSumHelper(uint64_t N) : cur(T(0)) {
-    const uint64_t m = (N + kChunkSize - 1) / kChunkSize; // div up
-    depth = ceil_log2_u64(m);
-    for (uint64_t i = 0; i < depth; ++i) {
-      sum_stk[i] = T(0);
-    }
-  }
+  uint64_t index{0};
 };
 
 template <typename T, uint64_t kChunkSize>
-inline T cascade_sum_end_chunk(CascadeSumHelper<T, kChunkSize>* c) {
+inline void cascade_sum_end_chunk(T& acc, CascadeSumHelper<T, kChunkSize>* c) {
+  uint64_t i = 0;
+  for (; (c->num_chunks >> i) & 1; ++i) {
+    acc = c->sum_stk.v[i] + acc;
+  }
+  new (&c->sum_stk.v[i]) T(acc);
   c->num_chunks += 1;
   c->index = 0;
-  c->sum_stk[0] = c->cur;
-  uint64_t mask = c->num_chunks;
-  uint64_t j = 1;
-  for (; j < c->depth && (mask & 1) == 0; ++j) {
-    c->sum_stk[j] = c->sum_stk[j] + c->sum_stk[j - 1];
-    c->sum_stk[j - 1] = T(0);
-    mask >>= 1;
-  }
-  c->cur = c->sum_stk[0];
-  return c->sum_stk[j - 1];
+  acc = T(0);
 }
 
-template <typename T, uint64_t kChunkSize = 0>
-inline T cascade_sum_combine(T& data, CascadeSumHelper<T, kChunkSize>* c) {
+template <typename T, uint64_t kChunkSize>
+inline T cascade_sum_combine(
+    const T& acc,
+    const T& data,
+    CascadeSumHelper<T, kChunkSize>* c) {
   // Note: In order to be consistent with other reductions in inductor,
   // the returned value may be wrong and cascade_sum_final must be executed to
   // get the final correct result. Inductor uses the reduction suffix to ensure
   // that cascade_sum_final is called in the end.
-  c->cur = c->cur + data;
+  T out = acc + data;
   // Use cascade summation to improve numerical stability.
   // https://en.wikipedia.org/wiki/Pairwise_summation
-  if (c->depth > 0 && ++c->index == kChunkSize) {
-    return cascade_sum_end_chunk(c);
+  if (C10_UNLIKELY(++c->index == kChunkSize)) {
+    cascade_sum_end_chunk(out, c);
   }
-  return c->cur;
+  return out;
 }
 
-template <typename T, uint64_t kChunkSize = 0>
-inline T cascade_sum_final(CascadeSumHelper<T, kChunkSize>* c) {
-  T result = c->cur;
-  for (const auto i : c10::irange(1, c->depth)) {
-    result = result + c->sum_stk[i];
+template <typename T, uint64_t kChunkSize>
+inline T cascade_sum_final(const T& acc, CascadeSumHelper<T, kChunkSize>* c) {
+  T result = acc;
+  for (uint64_t i = 0; (c->num_chunks >> i) != 0; ++i) {
+    if ((c->num_chunks >> i) & 1) {
+      result = result + c->sum_stk.v[i];
+    }
   }
   return result;
 }
@@ -374,17 +364,17 @@ INDUCTOR_WELFORD_INLINE Welford<T> welford_combine(
       out.index};
 }
 
-template <typename T, uint64_t kChunkSize = 0>
+template <typename T, uint64_t kChunkSize>
 inline T cascade_sum_combine(
-    T& data,
+    const T& acc,
+    const T& data,
     int64_t tail_size,
     CascadeSumHelper<T, kChunkSize>* c) {
-  auto out = c->cur + data;
-  c->cur = T::set(c->cur, out, tail_size);
-  if (c->depth > 0 && ++c->index == kChunkSize) {
-    return cascade_sum_end_chunk(c);
+  T out = T::set(acc, acc + data, tail_size);
+  if (C10_UNLIKELY(++c->index == kChunkSize)) {
+    cascade_sum_end_chunk(out, c);
   }
-  return c->cur;
+  return out;
 }
 
 template <typename T>

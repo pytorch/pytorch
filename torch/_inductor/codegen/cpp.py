@@ -219,7 +219,7 @@ def reduction_combine(
     is_bool = src_dtype == torch.bool
     if reduction_type == "sum":
         if helper_val:
-            return f"cascade_sum_combine({next_value}, &{helper_val})"
+            return f"cascade_sum_combine({var}, {next_value}, &{helper_val})"
         else:
             conjunction = "|" if is_bool else "+"
             return f"{var} {conjunction} {next_value}"
@@ -375,10 +375,10 @@ def replace_acc_name(buffer: IndentedBuffer, name: str, new_name: str):
 
 def replace_cascade_sum_with_add(buffer: IndentedBuffer):
     """
-    Replaces `acc = cascade_sum_combine(value, ...)` with `acc = acc + value;`
+    Replaces `acc = cascade_sum_combine(acc, value, ...)` with `acc = acc + value;`
     """
 
-    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(([^,]+),.*?\);"
+    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(\1, ([^,]+),.*?\);"
     for i, line in enumerate(buffer._lines):
         if not (
             isinstance(
@@ -2404,7 +2404,6 @@ class CppKernel(Kernel):
         # Check if we need accumulate helper for the reduction operation.
         # using accumulate helper generates the necessary code to improve precision for
         # sum and welford
-        # Note: using helper has non-negligible impact on performance
 
         if reduction_type == "welford_reduce":
             return True
@@ -2453,14 +2452,10 @@ class CppKernel(Kernel):
                 if hasattr(self, "_get_vec_type")
                 else DTYPE_TO_CPP[dtype]
             )
-        helper_init_line = (
-            f"{helper_type}<{h_type}, {chunk_size}> {helper_val}"
-            f"("
-            f"{num_range_thread_expr}"
-            f");"
-        )
+        helper_decl = f"{helper_type}<{h_type}, {chunk_size}> {helper_val}"
         if reduction_type == "sum":
-            return helper_init_line
+            return f"{helper_decl};"
+        helper_init_line = f"{helper_decl}({num_range_thread_expr});"
         if isinstance(num_chunks, sympy.Integer) and num_chunks <= 1:
             # When the number of chunks <= 1, there is no need to use cascade summation to improve
             # reduction accuracy. We can initialize a static WelfordHelper to improve performance.
@@ -2494,10 +2489,10 @@ class CppKernel(Kernel):
             )
         else:
             self.non_parallel_reduction_suffix.writeline(
-                f"{result} = cascade_sum_final(&{helper_val});"
+                f"{result} = cascade_sum_final({result}, &{helper_val});"
             )
             self.local_reduction_stores.writeline(
-                f"{result}_local = cascade_sum_final(&{helper_val});"
+                f"{result}_local = cascade_sum_final({result}_local, &{helper_val});"
             )
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
@@ -3704,9 +3699,9 @@ class CppVecKernel(CppKernel):
         elif reduction_type == "sum":
             if helper_val:
                 if self.tail_size:
-                    return f"cascade_sum_combine({next_value}, {cexpr_index(self.tail_size)}, &{helper_val})"
+                    return f"cascade_sum_combine({var}, {next_value}, {cexpr_index(self.tail_size)}, &{helper_val})"
                 else:
-                    return f"cascade_sum_combine({next_value}, &{helper_val})"
+                    return f"cascade_sum_combine({var}, {next_value}, &{helper_val})"
             else:
                 if self.tail_size:
                     return f"sum_masked_reduce({var}, {next_value}, {cexpr_index(self.tail_size)})"
