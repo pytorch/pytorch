@@ -3665,6 +3665,23 @@ class TestSDPACPU(NNTestCase):
             # Check that output contains NaN
             self.assertTrue(torch.isnan(out).all())
 
+    @parametrize("scale", [0.0, -0.5])
+    @parametrize("seq_len", [4, 600])
+    def test_cpu_flash_attn_causal_nonpositive_scale(self, device, scale, seq_len):
+        # https://github.com/pytorch/pytorch/issues/207054
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(1, 2, seq_len, 8, device=device, requires_grad=True) for _ in range(3))
+        q_ref, k_ref, v_ref = query_key_value_clones(q, k, v)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            out = scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
+        with sdpa_kernel(SDPBackend.MATH):
+            out_ref = scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=True, scale=scale)
+        grad_out = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (q, k, v), grad_out)
+        grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), grad_out)
+        self.assertEqual(out, out_ref)
+        self.assertEqual(grads, grads_ref)
+
     @parametrize("kernel", [SDPBackend.MATH])
     def test_scaled_dot_product_attention_math_with_negative_scale(self, device, kernel: SDPBackend):
         # https://github.com/pytorch/pytorch/issues/105190.
