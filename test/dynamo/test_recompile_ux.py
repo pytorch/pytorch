@@ -413,6 +413,55 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(res, inp + 3)
 
+    @parametrize("owner", ["class", "base", "metaclass"])
+    def test_class_hasattr_recompile_hint(self, owner):
+        class Meta(type):
+            pass
+
+        class Base:
+            pass
+
+        class Config(Base, metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + 1 if hasattr(Config, "flag") else x - 1
+
+        reasons = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(2)
+        compiled(x)
+        {"class": Config, "base": Base, "metaclass": Meta}[owner].flag = True
+        self.assertEqual(compiled(x), fn(x))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("not hasattr(", reasons[0])
+        self.assertIn(
+            "(HINT: Dynamo evaluated hasattr() for 'flag' on class Config while tracing and used the answer as a constant. Adding 'flag' to the class, one of its bases, or its metaclass recompiles.)",
+            reasons[0],
+        )
+
+    def test_class_hasattr_recompile_hint_skips_metaclass_name(self):
+        calls = []
+
+        class Meta(type):
+            @property
+            def __name__(cls):
+                calls.append(cls)
+                raise RuntimeError("metaclass __name__ must not run while tracing")
+
+        class Config(metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + 1 if hasattr(Config, "flag") else x - 1
+
+        x = torch.randn(2)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        self.assertEqual(calls, [])
+
 
 class RecompileLimitKwargTests(torch._dynamo.test_case.TestCase):
     @staticmethod
