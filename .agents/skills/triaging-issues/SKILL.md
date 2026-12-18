@@ -244,21 +244,17 @@ Route distributed issues to their sub-queue yourself. Read
 [distributed-triage-rubric.md](distributed-triage-rubric.md) (routing precedence, edge cases,
 module signals, mislabel traps).
 
-1. Apply exactly one sub-queue based on where the bug or feature lives; the apply step adds `oncall: distributed`:
+1. Apply exactly one sub-queue; the apply step adds `oncall: distributed`:
    - `oncall: distributed checkpointing`: DCP, distributed state_dict save/load, async checkpointing.
-   - `oncall: distributed parallelisms`: FSDP, DDP (including Inductor `ddp_fusion`), DTensor,
-     tensor/async/context/pipeline parallel (including `micro_pipeline_tp`), activation
-     checkpointing, and `torch.distributed._tools` (e.g., `FSDPMemTracker`, `MemTracker`,
-     `RuntimeEstimator`) — even when the issue involves collectives or `symm_mem`. Default when unsure.
    - `oncall: distributed infra`: c10d, process groups, collectives, NCCL/Gloo/MPI backends,
-     elastic/torchrun, RPC, stores, `flight_recorder`, and bugs in `DeviceMesh` or symmetric
-     memory themselves.
+     elastic/torchrun, RPC, stores, DeviceMesh, symmetric memory, flight recorder.
+   - `oncall: distributed parallelisms`: FSDP, DDP, DTensor, tensor/async/context/pipeline
+     parallel, distributed memory/runtime tools (`torch.distributed._tools`). Default when unsure.
 2. For `infra` or `checkpointing`, add a distributed `module:` label only when the component is clear
    (e.g., `module: c10d`, `module: nccl`, `module: elastic`, `module: symm_mem`, `module: DeviceMesh`).
-3. For `parallelisms`, add one or more distributed component labels (e.g., `module: fsdp`,
-   `module: dtensor`, `module: ddp`, `module: pipelining`, `module: context parallel`,
-   `module: distributed_tool`, `inductor: micro pipeline tp`), plus a type label when it is not a
-   bug. When the module is unclear, use `triage_review`; do not guess.
+3. For `parallelisms`, add one or more distributed `module:` labels (e.g., `module: fsdp`,
+   `module: dtensor`, `module: ddp`, `module: pipelining`, `module: context parallel`), plus a
+   type label when it is not a bug. When the module is unclear, use `triage_review`; do not guess.
 4. Use `decision: "label"`, not `redirect_oncall`, for a confident route; the apply step marks it
    `triaged`. Steps 1–1.6 (questions, reproduction) and 5 (high priority, release triage) still apply.
 5. For torch.compile + distributed issues, add `oncall: pt2` with its module labels and the sub-queue.
