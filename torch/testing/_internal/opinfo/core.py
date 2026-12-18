@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from functools import partial
-from itertools import islice, product
+from itertools import islice, product, zip_longest
 from typing import Any, TypeVar
 
 import torch
@@ -1816,11 +1816,22 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs):
     )
 
     for t in _generate_reduction_inputs(device, dtype, requires_grad):
-        for reduction_kwargs in _generate_reduction_kwargs(
-            t.ndim, supports_multiple_dims
-        ):
-            for args, kwargs in generate_args_kwargs(t, **reduction_kwargs):
-                kwargs.update(reduction_kwargs)
+        # Round-robin over the args variants of each dim/keepdim configuration, so that
+        # every configuration comes before the second variant of any of them.
+        variants = [
+            [
+                (args, {**kwargs, **reduction_kwargs})
+                for args, kwargs in generate_args_kwargs(t, **reduction_kwargs)
+            ]
+            for reduction_kwargs in _generate_reduction_kwargs(
+                t.ndim, supports_multiple_dims
+            )
+        ]
+        for round_ in zip_longest(*variants):
+            for variant in round_:
+                if variant is None:
+                    continue
+                args, kwargs = variant
                 yield SampleInput(
                     t.detach().requires_grad_(requires_grad), args=args, kwargs=kwargs
                 )
