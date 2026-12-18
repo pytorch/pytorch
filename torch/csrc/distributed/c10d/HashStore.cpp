@@ -1,4 +1,5 @@
 #include <torch/csrc/distributed/c10d/HashStore.hpp>
+#include <torch/csrc/distributed/c10d/StoreCounter.hpp>
 
 #include <cstdint>
 
@@ -82,7 +83,7 @@ void HashStore::waitLocked(
 
 int64_t HashStore::add(const std::string& key, int64_t i) {
   std::unique_lock<std::mutex> lock(m_);
-  const int64_t ti = checkedAddValue(map_[key], i);
+  const int64_t ti = detail::checkedAddValue(map_[key], i);
 
   auto str = std::to_string(ti);
   const uint8_t* strB = reinterpret_cast<const uint8_t*>(str.c_str());

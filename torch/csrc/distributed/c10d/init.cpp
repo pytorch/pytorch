@@ -2049,6 +2049,8 @@ Example::
 The first call to add for a given ``key`` creates a counter associated
 with ``key`` in the store, initialized to ``amount``. Subsequent calls to add
 with the same ``key`` increment the counter by the specified ``amount``.
+For :class:`torch.distributed.FileStore` and :class:`torch.distributed.HashStore`, an addition outside the signed
+64-bit range raises ``DistStoreError`` and preserves the counter.
 Calling :meth:`~torch.distributed.store.add` with a key that has already
 been set in the store by :meth:`~torch.distributed.store.set` will result
 in an exception.

@@ -1,5 +1,6 @@
 #include <c10/util/error.h>
 #include <torch/csrc/distributed/c10d/FileStore.hpp>
+#include <torch/csrc/distributed/c10d/StoreCounter.hpp>
 
 #include <fcntl.h>
 #include <cassert>
@@ -414,7 +415,7 @@ int64_t FileStore::addHelper(const std::string& key, int64_t i) {
   auto lock = file.lockExclusive();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
 
-  const int64_t ti = checkedAddValue(cache_[key], i);
+  const int64_t ti = detail::checkedAddValue(cache_[key], i);
   // Always seek to the end to write
   file.seek(0, SEEK_END);
   // File cursor is at the end of the file now, and we have an
