@@ -2615,6 +2615,17 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         result = torch.compile(f)(x, w)  # noqa: UNSPECIFIED_BACKEND
         self.assertIsInstance(result, torch.Tensor)
 
+    @parametrize("force_non_lazy", [False, True])
+    def test_backward_compile_state_freed(self, force_non_lazy):
+        with torch._functorch.config.patch(
+            force_non_lazy_backward_lowering=force_non_lazy
+        ):
+            x = torch.randn(3, requires_grad=True)
+            out = torch.compile(lambda x: x.sin(), backend="aot_eager")(x)
+        info = out.grad_fn._forward_cls._lazy_backward_info
+        out.sum().backward()
+        self.assertEqual((info.saved_context, info.placeholder_list), (None, []))
+
 
 class StorageOverlapAnalysisTests(torch._inductor.test_case.TestCase):
     # Kept out of AotAutogradFallbackTests, which test_dynamic_shapes.py clones:

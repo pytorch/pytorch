@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import functools
+import gc
 import importlib
 import itertools
 import os
@@ -15,9 +16,11 @@ import torch
 from torch import nn
 from torch._dynamo.utils import counters
 from torch._inductor import config
+from torch._inductor.codecache import PyCodeCache
 from torch._inductor.freezing_utils import is_frozen_param
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
+    fresh_cache,
     override_lowering,
     run_and_get_code,
     run_and_get_cpp_code,
@@ -1038,6 +1041,22 @@ class OptimizeForInferenceTemplate(TestCase):
 
         self.assertEqual(eager, compiled)
         self.assertTrue(weight_ref() is None)
+
+    def test_frozen_constants_freed_with_compiled_fn(self):
+        with fresh_cache(), torch.no_grad():
+            mod = torch.nn.Linear(16, 16).eval().to(self.device)
+            torch.compile(mod)(torch.rand(4, 16, device=self.device))
+            refs = [
+                weakref.ref(v)
+                for m in PyCodeCache.modules
+                for v in vars(m).values()
+                if isinstance(v, torch.Tensor)
+            ]
+            self.assertTrue(refs)
+            del mod
+            torch._dynamo.reset()
+            gc.collect()
+            self.assertEqual([r() for r in refs], [None] * len(refs))
 
     @torch._inductor.config.patch(layout_optimization=True)
     def test_conv_with_as_strided(self):
