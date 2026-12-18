@@ -3109,28 +3109,40 @@ class CSEProxy(DefaultHandler):
         self.parent_handler = parent_handler
 
     def _has_index_derived_input(self, inputs: Any) -> bool:
-        """Return whether any input follows the index dtype in a shared body."""
-        return self.kernel.write_index_dtype_as_placeholder and any(
+        """Return whether any input follows the index dtype."""
+        return any(
             isinstance(value, CSEVariable) and value.index_dtype_derived
             for value in pytree.tree_leaves(inputs)
         )
 
     def _disable_reuse_if_unsafe_index_derived_propagation(
         self, name: str, inputs: Any
-    ) -> None:
-        """Disable body reuse if an op outside _INDEX_DTYPE_AGNOSTIC_OPS takes an
-        index-derived input."""
-        if name not in _INDEX_DTYPE_AGNOSTIC_OPS and self._has_index_derived_input(
-            inputs
-        ):
-            self.kernel.mark_body_not_reusable_for_int64(
-                f"{name} reads a value computed from the index arithmetic"
-            )
+    ) -> bool:
+        """In a body that the int64 version reuses, disable that reuse if op name is
+        outside _INDEX_DTYPE_AGNOSTIC_OPS and one of inputs follows the index dtype.
+
+        Returns whether the op's int32 result follows the index dtype too: True only
+        for an op in _INDEX_DTYPE_AGNOSTIC_OPS with such an input. Only _default reads
+        it, to flag that result; the other callers produce no such value.
+        """
+        # Only such a body has values that follow the index dtype, so other kernels
+        # skip walking the inputs of every op.
+        if not self.kernel.write_index_dtype_as_placeholder:
+            return False
+        if not self._has_index_derived_input(inputs):
+            return False
+        if name in _INDEX_DTYPE_AGNOSTIC_OPS:
+            return True
+        self.kernel.mark_body_not_reusable_for_int64(
+            f"{name} reads a value computed from the index arithmetic"
+        )
+        return False
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         bounds = self._bound_variable(name, *args, **kwargs)
-        self._disable_reuse_if_unsafe_index_derived_propagation(name, (args, kwargs))
-        propagate_index_dtype = self._has_index_derived_input((args, kwargs))
+        propagate_index_dtype = self._disable_reuse_if_unsafe_index_derived_propagation(
+            name, (args, kwargs)
+        )
 
         value = getattr(self.parent_handler, name)(*args, **kwargs)
         dtype_handler = DtypePropagationOpsHandler()

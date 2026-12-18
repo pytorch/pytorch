@@ -5378,8 +5378,10 @@ def _load_with_compiled_kernels(
 
     async_compile = AsyncCompile()
 
+    # An entry saved before compile_on_first_launch was added has only two fields,
+    # and its kernel compiles here, as it did then.
     def compile_kernel(
-        subs_name: str, source: str, compile_on_first_launch: bool
+        subs_name: str, source: str, compile_on_first_launch: bool = False
     ) -> Any:
         # Compiling serially loads the kernel's own module in this process, and its
         # decorator must build the kernel rather than ask for it again.
