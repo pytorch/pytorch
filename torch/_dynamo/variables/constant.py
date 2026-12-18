@@ -20,10 +20,11 @@ from torch._dynamo.source import GetItemSource
 from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
-from ..exc import raise_observed_exception, unimplemented
+from ..exc import raise_observed_exception, raise_type_error, unimplemented
 from ..utils import common_constant_types, is_safe_constant, np, unpack_iterable
 from .base import (
     GetSet,
+    maybe_get_python_type,
     Member,
     Method,
     readonly_setter,
@@ -186,6 +187,33 @@ class ConstantVariable(VariableTracker):
             if not arg.is_python_constant():
                 return fallback(self, tx, arg)
             return ConstantVariable._fold(tx, slot, self, arg)
+
+        return impl
+
+    @staticmethod
+    def _subscript_slot(ty: type, type_error_fmt: str) -> SlotImpl:
+        # unicode_subscript / bytes_subscript: an __index__ key is converted
+        # with PyNumber_AsSsize_t(key, IndexError) and slice bounds with
+        # PySlice_Unpack, so user objects with __index__ are valid keys.
+        def impl(self, tx, key):  # type: ignore[no-untyped-def]
+            from .object_protocol import (
+                pyindex_check,
+                pynumber_as_ssize_t,
+                pyslice_check,
+            )
+
+            if key.is_python_constant():
+                return ConstantVariable._fold(tx, ty.__getitem__, self, key)
+            if pyindex_check(maybe_get_python_type(key)):
+                index = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
+            elif pyslice_check(key):
+                index = key.as_index_slice(tx)
+            else:
+                raise_type_error(tx, type_error_fmt.format(key.python_type_name()))
+            try:
+                return ConstantVariable.create(ty.__getitem__(self.value, index))
+            except (IndexError, ValueError) as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
 
         return impl
 
@@ -552,8 +580,8 @@ class StrConstantVariable(ConstantVariable):
     tp_repr_impl = ConstantVariable._unary_slot(str.__repr__)
     tp_richcompare_impl = ConstantVariable._richcompare_slot(str)
     nb_remainder_impl = ConstantVariable._binary_slot(str, "mod")
-    mp_subscript_impl = ConstantVariable._sequence_slot(
-        str.__getitem__, VariableTracker.mp_subscript_impl
+    mp_subscript_impl = ConstantVariable._subscript_slot(
+        str, "string indices must be integers, not '{}'"
     )
     sq_item_impl = ConstantVariable._sequence_slot(
         str.__getitem__, VariableTracker.sq_item_impl
@@ -614,8 +642,8 @@ class BytesConstantVariable(ConstantVariable):
     tp_repr_impl = ConstantVariable._unary_slot(bytes.__repr__)
     tp_richcompare_impl = ConstantVariable._richcompare_slot(bytes)
     nb_remainder_impl = ConstantVariable._binary_slot(bytes, "mod")
-    mp_subscript_impl = ConstantVariable._sequence_slot(
-        bytes.__getitem__, VariableTracker.mp_subscript_impl
+    mp_subscript_impl = ConstantVariable._subscript_slot(
+        bytes, "byte indices must be integers or slices, not {}"
     )
     sq_item_impl = ConstantVariable._sequence_slot(
         bytes.__getitem__, VariableTracker.sq_item_impl
