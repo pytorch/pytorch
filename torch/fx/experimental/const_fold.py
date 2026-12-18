@@ -4,9 +4,8 @@ from collections.abc import Callable
 from typing import Any
 
 import torch.fx
-from torch.fx.node import map_arg
+from torch.fx.node import _side_effectful_need_to_be_preserved_pre_dispatch, map_arg
 from torch.fx.passes.split_module import split_module
-
 
 __all__ = [
     "FoldedGraphModule",
@@ -219,6 +218,19 @@ def split_const_subgraphs(
     preserves nodes the caller considers impure beyond the default
     `Node.is_impure()` check (e.g. out-variant ops that write a pre-allocated
     buffer via an `out=` kwarg not declared mutable in their schema).
+
+    If `module` sets grad mode or autocast (`torch._C._set_grad_enabled`,
+    `torch.amp._enter_autocast`), `split_module` needs every folded node to come
+    before every other node, so a copy of the graph with them moved first is
+    split; `module` itself is not changed. Folding runs on the first call, under
+    the caller's grad and autocast mode rather than the graph's, so these are
+    not folded: nodes inside an autocast region; after a grad-mode change, nodes
+    whose result may require grad; and tensors that `requires_grad_()` changes
+    in place, with everything computed from them. Nothing is folded if an
+    autocast region is not exited in the graph. For these graphs,
+    `is_impure_node` (or DCE's default check, if it is None) is wrapped so that
+    DCE also keeps the `requires_grad_()` calls and the
+    `set_inplace_requires_grad_allowed` calls Dynamo puts around them.
     """
 
     import sympy
@@ -275,10 +287,38 @@ def split_const_subgraphs(
     # get_attrs, or have all get_attr or other constant node inputs.
     const_nodes: set[torch.fx.Node] = set()
     found_const_folding = False
-    for node in mod_traced.graph.nodes:
+    graph = mod_traced.graph
+    has_global_state = any(
+        graph.find_nodes(op="call_function", target=fn)
+        for fn in _side_effectful_need_to_be_preserved_pre_dispatch
+    )
+    open_autocasts: set[torch.fx.Node] = set()
+    grad_mode_changed = False
+    may_require_grad: set[torch.fx.Node] = set()
+    # `requires_grad_()` changes its input at run time, after folding. Dynamo
+    # wraps it in `set_inplace_requires_grad_allowed` calls.
+    set_inplace_allowed = torch._C._functorch.set_inplace_requires_grad_allowed
+    unfoldable: set[torch.fx.Node] = set()
+    if has_global_state:
+        calls = graph.find_nodes(op="call_method", target="requires_grad_")
+        inputs = [n.args[0] for n in calls if isinstance(n.args[0], torch.fx.Node)]
+        # Every read of an attribute that is changed in place.
+        attrs = {n.target for n in inputs if n.op == "get_attr"}
+        reads = [n for n in graph.find_nodes(op="get_attr") if n.target in attrs]
+        toggles = graph.find_nodes(op="call_function", target=set_inplace_allowed)
+        unfoldable = {*calls, *inputs, *reads, *toggles}
+    for node in graph.nodes:
+        target = node.target
+        if target is torch.amp._enter_autocast:
+            open_autocasts.add(node)
+        elif target is torch.amp._exit_autocast:
+            open_autocasts.discard(node.args[0])
+        elif target is torch._C._set_grad_enabled:
+            grad_mode_changed = True
+
         # Skip over placeholders/outputs because they can't be const folded and
         # we don't want to add tags to them.
-        if node.op in {"placeholder", "output"}:
+        if node.op in {"placeholder", "output"} or node in unfoldable:
             continue
 
         # If the node itself is constant, or all of its inputs are constant,
@@ -297,8 +337,29 @@ def split_const_subgraphs(
                 continue
             if isinstance(obj, (torch.nn.Module, types.ModuleType)):
                 continue
+            if isinstance(obj, torch.Tensor) and obj.requires_grad:
+                may_require_grad.add(node)
         elif not set(node.all_input_nodes).issubset(const_nodes):
             continue
+        elif open_autocasts:
+            # Autocast would change the dtype this node computes in.
+            continue
+        elif (
+            node.op == "call_module"
+            or node.target is torch.nn.Parameter
+            or node.kwargs.get("requires_grad")
+            or getattr(
+                node.meta.get("val", node.meta.get("example_value")),
+                "requires_grad",
+                False,
+            )
+            or not may_require_grad.isdisjoint(node.all_input_nodes)
+        ):
+            # Whether a folded result requires grad depends on the caller's grad
+            # mode when folding runs, not on the graph's.
+            may_require_grad.add(node)
+            if grad_mode_changed:
+                continue
 
         # If provided skip folding function says to skip, then skip. Also skip a
         # call_module node whose subgraph contains a node that should be skipped,
@@ -338,9 +399,39 @@ def split_const_subgraphs(
         if node.op != "get_attr":
             found_const_folding = True
 
-    # If we did not find any const folding then return early without a const fold subgraph.
-    if not found_const_folding:
+    # If we did not find any const folding then return early without a const fold
+    # subgraph. split_module rejects an autocast region that is not exited.
+    if not found_const_folding or open_autocasts:
         return FoldedGraphModule(mod_traced, mod_traced.graph)
+
+    if has_global_state:
+        # Split a copy with the constant nodes first, keeping the caller's module.
+        def position(n: torch.fx.Node) -> int:
+            return 0 if n.op == "placeholder" else 1 if n in const_nodes else 2
+
+        reordered = torch.fx.Graph()
+        env: dict[torch.fx.Node, torch.fx.Node] = {}
+        for node in sorted(graph.nodes, key=position):
+            env[node] = reordered.node_copy(node, env.__getitem__)
+        const_nodes = {env[n] for n in const_nodes}
+        mod_traced = torch.fx.GraphModule(mod_traced, reordered)
+
+        # DCE would drop these calls, whose results are unused. Otherwise use
+        # the caller's check, or the one `eliminate_dead_code` uses by default.
+        caller_is_impure = is_impure_node
+        impure_random = True
+        if torch._guards.TracingContext.try_get():
+            impure_random = torch._inductor.config.fallback_random
+        kept_targets = ("requires_grad_", set_inplace_allowed)
+
+        def keep_requires_grad_calls(n: torch.fx.Node) -> bool:
+            if n.target in kept_targets:
+                return True
+            if caller_is_impure is not None:
+                return caller_is_impure(n)
+            return n.is_impure(impure_random)
+
+        is_impure_node = keep_requires_grad_calls
 
     # Partition the module into two: submod_0 for constant folding subgraph, and
     # submod_1 for the rest.
