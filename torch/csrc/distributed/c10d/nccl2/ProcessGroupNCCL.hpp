@@ -45,6 +45,7 @@
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
 #include <torch/csrc/distributed/c10d/nccl2/Batch.hpp>
+#include <torch/csrc/distributed/c10d/nccl2/NCCLCachingAllocatorHook.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
@@ -350,18 +351,24 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void deregisterMemPool(at::cuda::MemPool* pool);
 
   // Caching-allocator segment registration (called by
-  // NCCLCachingAllocatorHook, potentially from allocator threads). `pool` is
-  // the segment's owning pool, passed only for a fresh SEGMENT_ALLOC: if it was
-  // registered with symm=True the segment is also window-registered, which is
-  // collective, so every rank must allocate the pool's segments in the same
-  // order (the same contract as the stock backend).
+  // NCCLCachingAllocatorHook, potentially from allocator threads). `pool`
+  // identifies the segment's owning MemPool so distinct pools sharing a segment
+  // base address are tracked independently. When `from_allocator_hook` is true
+  // (a fresh SEGMENT_ALLOC) and `pool` was registered with symm=True, the
+  // segment is also window-registered, which is collective, so every rank must
+  // allocate the pool's segments in the same order (the same contract as the
+  // stock backend).
   void register_address(
       void* addr,
       size_t len,
-      const std::optional<c10::MempoolId_t>& pool = std::nullopt);
+      c10::MempoolId_t pool,
+      bool from_allocator_hook = false);
   // from_allocator_hook only controls diagnostics: tearing a symmetric window
   // down from the hook is the uncollective path worth warning about.
-  void deregister_address(void* addr, bool from_allocator_hook = false);
+  void deregister_address(
+      void* addr,
+      c10::MempoolId_t pool,
+      bool from_allocator_hook = false);
   // Returns {window handle, byte offset of ptr within the segment}, or
   // {nullptr, 0} if ptr is not inside a window-registered segment.
   std::pair<ncclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
@@ -730,18 +737,23 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       c10::detail::getNonDeterministicRandom()};
 
   // Registration handle for a caching-allocator segment (and its symmetric
-  // window, once ensureSegmentWindow upgraded it). Sorted by base address so
-  // lookupSegmentWindow can find the containing segment via upper_bound.
+  // window, once ensureSegmentWindow upgraded it). Keyed by (addr, pool) so
+  // distinct pools sharing a segment base address track independent handles,
+  // and sorted by base address first so lookupSegmentWindow can scan containing
+  // segments via upper_bound.
   struct RegistrationHandle {
     void* regHandle{nullptr};
     ncclWindow_t winHandle{nullptr};
     size_t len{0};
   };
-  using RegistrationMap = std::map<void*, RegistrationHandle, std::less<>>;
+  using RegistrationMap =
+      std::map<SegmentKey, RegistrationHandle, SegmentKeyLess>;
   RegistrationMap memoryRegistrationHandles_;
   // Caller must hold memory_registration_mutex_. Returns end() when ptr is not
-  // inside a registered segment.
-  RegistrationMap::iterator findContainingRegistrationLocked(const void* ptr);
+  // inside a qualifying registered segment.
+  RegistrationMap::iterator findContainingRegistrationLocked(
+      const void* ptr,
+      bool require_window = false);
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
@@ -755,9 +767,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // (stock does the same via its global ncclCommMemPoolMap); register_address
   // uses the symm flag to window-register segments the pool allocates later.
   std::map<c10::cuda::MempoolId_t, bool> registeredMemPools_;
-  // Caller must hold memory_registration_mutex_ and have checked that `addr`
+  // Caller must hold memory_registration_mutex_ and have checked that `key`
   // is not already registered.
-  void registerAddressLocked(void* addr, size_t len);
+  RegistrationMap::iterator registerAddressLocked(
+      const SegmentKey& key,
+      size_t len);
 
   // Abort hooks (c10d::Backend API; storage was in torchcomms' TorchCommBackend
   // base, folded in here). Guarded because the watchdog thread fires them while

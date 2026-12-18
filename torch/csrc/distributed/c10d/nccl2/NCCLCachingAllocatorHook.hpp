@@ -14,15 +14,38 @@
 
 #ifdef USE_C10D_NCCL
 
+#include <functional>
+#include <map>
 #include <mutex>
 #include <set>
-#include <unordered_map>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 
 namespace c10d::nccl2 {
 
 class ProcessGroupNCCL;
+
+struct SegmentKey {
+  void* addr{nullptr};
+  c10::MempoolId_t pool{0, 0};
+};
+
+struct SegmentKeyLess {
+  using is_transparent = void;
+
+  bool operator()(const SegmentKey& a, const SegmentKey& b) const noexcept {
+    if (a.addr != b.addr) {
+      return std::less<const void*>{}(a.addr, b.addr);
+    }
+    return a.pool < b.pool;
+  }
+  bool operator()(const void* addr, const SegmentKey& b) const noexcept {
+    return std::less<const void*>{}(addr, b.addr);
+  }
+  bool operator()(const SegmentKey& a, const void* addr) const noexcept {
+    return std::less<const void*>{}(a.addr, addr);
+  }
+};
 
 class NCCLCachingAllocatorHook {
  public:
@@ -46,7 +69,7 @@ class NCCLCachingAllocatorHook {
   };
 
   std::mutex mutex_;
-  std::unordered_map<void*, MemInfo> registeredMemMap_;
+  std::map<SegmentKey, MemInfo, SegmentKeyLess> registeredMemMap_;
   std::set<ProcessGroupNCCL*> registeredComms_;
   bool register_default_pool_segments_;
 };

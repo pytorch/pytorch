@@ -673,7 +673,7 @@ void ProcessGroupNCCL::detachMemoryHook() {
   // rest with the communicator.
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ != nullptr) {
-    for (const auto& [addr, handle] : memoryRegistrationHandles_) {
+    for (const auto& [key, handle] : memoryRegistrationHandles_) {
       if (handle.winHandle != nullptr) {
         NCCL_CHECK_IGNORE(
             nccl_api_,
@@ -721,45 +721,45 @@ void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
       "NCCL Abort failed");
 }
 
-void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
+ProcessGroupNCCL::RegistrationMap::iterator ProcessGroupNCCL::
+    registerAddressLocked(const SegmentKey& key, size_t len) {
   void* handle = nullptr;
   NCCL_CHECK(
       nccl_api_,
       nccl_comm_,
-      nccl_api_->commRegister(nccl_comm_, addr, len, &handle),
+      nccl_api_->commRegister(nccl_comm_, key.addr, len, &handle),
       "Failed to register memory with NCCL");
   // The collective NCCL_WIN_COLL_SYMMETRIC upgrade, if any, happens in
-  // ensureSymmetricWindow(), keyed by the base recorded here.
-  memoryRegistrationHandles_.emplace(
-      addr, RegistrationHandle{handle, nullptr, len});
+  // ensureSymmetricWindow(), keyed by the (addr, pool) recorded here.
+  return memoryRegistrationHandles_
+      .emplace(key, RegistrationHandle{handle, nullptr, len})
+      .first;
 }
 
 void ProcessGroupNCCL::register_address(
     void* addr,
     size_t len,
-    const std::optional<c10::MempoolId_t>& pool) {
+    c10::MempoolId_t pool,
+    bool from_allocator_hook) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
+  const SegmentKey key{addr, pool};
   TORCH_CHECK(
-      !memoryRegistrationHandles_.count(addr),
+      !memoryRegistrationHandles_.count(key),
       "Memory already registered with NCCL");
-  registerAddressLocked(addr, len);
-  if (!pool) {
+  auto reg_it = registerAddressLocked(key, len);
+  if (!from_allocator_hook) {
     return;
   }
   // The hook passes every segment's owning pool (default pool, graph pools,
   // pools registered on other PGs); unregistered pools keep plain registration.
-  auto it = registeredMemPools_.find(*pool);
-  if (it == registeredMemPools_.end()) {
+  auto it = registeredMemPools_.find(pool);
+  if (it == registeredMemPools_.end() || !it->second) {
     return;
   }
-  const auto& [id, symm] = *it;
-  if (!symm) {
-    return;
-  }
-  auto rc = ensureSymmetricWindow(memoryRegistrationHandles_.find(addr));
+  auto rc = ensureSymmetricWindow(reg_it);
   TORCH_CHECK(
       rc != ncclInvalidUsage,
       "Cannot register segment ",
@@ -777,12 +777,13 @@ void ProcessGroupNCCL::register_address(
 
 void ProcessGroupNCCL::deregister_address(
     void* addr,
+    c10::MempoolId_t pool,
     bool from_allocator_hook) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  auto it = memoryRegistrationHandles_.find(addr);
+  auto it = memoryRegistrationHandles_.find(SegmentKey{addr, pool});
   if (it == memoryRegistrationHandles_.end()) {
     return;
   }
@@ -814,20 +815,42 @@ void ProcessGroupNCCL::deregister_address(
 }
 
 ProcessGroupNCCL::RegistrationMap::iterator ProcessGroupNCCL::
-    findContainingRegistrationLocked(const void* ptr) {
+    findContainingRegistrationLocked(const void* ptr, bool require_window) {
   const auto target = reinterpret_cast<uintptr_t>(ptr);
-  // memoryRegistrationHandles_ is sorted by base address. upper_bound + step
-  // back finds the segment whose base is less than or equal to target.
+  // memoryRegistrationHandles_ is sorted by (base address, pool id). Scan
+  // backward over all segments with base <= target so shorter sub-segments
+  // borrowed from an outer segment do not shadow the outer registration.
   auto it = memoryRegistrationHandles_.upper_bound(ptr);
-  if (it == memoryRegistrationHandles_.begin()) {
-    return memoryRegistrationHandles_.end();
+  auto candidate = memoryRegistrationHandles_.end();
+  bool candidate_is_nccl = false;
+  while (it != memoryRegistrationHandles_.begin()) {
+    --it;
+    const auto base = reinterpret_cast<uintptr_t>(it->first.addr);
+    if (target < base || target - base >= it->second.len) {
+      continue;
+    }
+    if (it->second.winHandle != nullptr) {
+      return it;
+    }
+    if (require_window) {
+      continue;
+    }
+#if defined(USE_ROCM)
+    const bool is_nccl = isNcclAllocatorSegment(it->first.addr, it->second.len);
+#else
+    const bool is_nccl = true;
+#endif
+    if (candidate_is_nccl && !is_nccl) {
+      continue;
+    }
+    if (candidate == memoryRegistrationHandles_.end() ||
+        (is_nccl && !candidate_is_nccl) ||
+        it->second.len >= candidate->second.len) {
+      candidate = it;
+      candidate_is_nccl = is_nccl;
+    }
   }
-  --it;
-  const auto base = reinterpret_cast<uintptr_t>(it->first);
-  if (target < base || target - base >= it->second.len) {
-    return memoryRegistrationHandles_.end();
-  }
-  return it;
+  return candidate;
 }
 
 std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
@@ -836,13 +859,12 @@ std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
   if (nccl_comm_ == nullptr) {
     return {nullptr, 0};
   }
-  auto it = findContainingRegistrationLocked(ptr);
-  if (it == memoryRegistrationHandles_.end() ||
-      it->second.winHandle == nullptr) {
+  auto it = findContainingRegistrationLocked(ptr, /*require_window=*/true);
+  if (it == memoryRegistrationHandles_.end()) {
     return {nullptr, 0};
   }
   const auto target = reinterpret_cast<uintptr_t>(ptr);
-  const auto base = reinterpret_cast<uintptr_t>(it->first);
+  const auto base = reinterpret_cast<uintptr_t>(it->first.addr);
   return {it->second.winHandle, target - base};
 }
 
@@ -866,7 +888,7 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
   // ncclInvalidArgument because registerMemPool reserves ncclInvalidUsage for
   // unavailable transports and keeps those segments registered as plain
   // buffers.
-  if (!isNcclAllocatorSegment(it->first, it->second.len)) {
+  if (!isNcclAllocatorSegment(it->first.addr, it->second.len)) {
     return ncclInvalidArgument;
   }
 #endif
@@ -875,7 +897,11 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
   }
   ncclWindow_t win = nullptr;
   auto rc = nccl_api_->commWindowRegister(
-      nccl_comm_, it->first, it->second.len, &win, NCCL_WIN_COLL_SYMMETRIC);
+      nccl_comm_,
+      it->first.addr,
+      it->second.len,
+      &win,
+      NCCL_WIN_COLL_SYMMETRIC);
   if (rc == ncclInProgress) {
     // NCCL retains &win in its async registration task, so keep this stack
     // frame alive until the task has populated the handle.
@@ -974,21 +1000,24 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
   for (const auto& segment : segments) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(segment.address);
+    const SegmentKey key{addr, pool->id()};
+    ncclResult_t rc = ncclSuccess;
     {
       std::lock_guard<std::mutex> lock(memory_registration_mutex_);
       // The allocator hook normally registered this segment already; only the
       // ones it could not reach (allocated while the comm was down, or
       // deregistered by an earlier deregisterMemPool) are left to do here.
-      if (!memoryRegistrationHandles_.count(addr)) {
-        registerAddressLocked(addr, segment.total_size);
+      auto it = memoryRegistrationHandles_.find(key);
+      if (it == memoryRegistrationHandles_.end()) {
+        it = registerAddressLocked(key, segment.total_size);
       }
+      if (!symm) {
+        continue;
+      }
+      // Segments allocated after this point are upgraded by register_address
+      // from the allocator hook.
+      rc = ensureSymmetricWindow(it);
     }
-    if (!symm) {
-      continue;
-    }
-    // Segments allocated after this point are upgraded by register_address
-    // from the allocator hook.
-    auto rc = ensureSegmentWindow(addr);
     if (rc == ncclInvalidUsage) {
       // No symmetric-memory-capable transport (or NCCL predates
       // ncclCommWindowRegister). The stock backend keeps the plain
@@ -1027,7 +1056,7 @@ void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
     // deregister_address tears the symmetric window down before the plain
     // registration and tolerates a segment that is not registered.
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    deregister_address(reinterpret_cast<void*>(segment.address));
+    deregister_address(reinterpret_cast<void*>(segment.address), pool->id());
   }
 }
 

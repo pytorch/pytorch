@@ -94,7 +94,8 @@ void NCCLCachingAllocatorHook::registerMemPreHook() {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(segmentInfo.address);
     registeredMemMap_.emplace(
-        addr, MemInfo{segmentInfo.total_size, segmentInfo.device});
+        SegmentKey{addr, segmentInfo.owner_private_pool_id},
+        MemInfo{segmentInfo.total_size, segmentInfo.device});
   }
 }
 
@@ -109,22 +110,25 @@ void NCCLCachingAllocatorHook::regDeregMem(
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
     size_t len = te.size_;
+    const SegmentKey key{addr, te.mempool_};
     TORCH_CHECK(
-        !registeredMemMap_.count(addr), "Memory already registered with NCCL");
-    registeredMemMap_.emplace(addr, MemInfo{len, te.device_});
+        !registeredMemMap_.count(key), "Memory already registered with NCCL");
+    registeredMemMap_.emplace(key, MemInfo{len, te.device_});
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->register_address(addr, len, te.mempool_);
+      comm->register_address(
+          addr, len, te.mempool_, /*from_allocator_hook=*/true);
     }
   } else if (
       te.action_ ==
       c10::cuda::CUDACachingAllocator::TraceEntry::Action::SEGMENT_FREE) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
+    const SegmentKey key{addr, te.mempool_};
     TORCH_CHECK(
-        registeredMemMap_.count(addr), "Memory not registered with NCCL");
-    registeredMemMap_.erase(addr);
+        registeredMemMap_.count(key), "Memory not registered with NCCL");
+    registeredMemMap_.erase(key);
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->deregister_address(addr, /*from_allocator_hook=*/true);
+      comm->deregister_address(addr, te.mempool_, /*from_allocator_hook=*/true);
     }
   }
 }
@@ -132,9 +136,9 @@ void NCCLCachingAllocatorHook::regDeregMem(
 void NCCLCachingAllocatorHook::registerComm(ProcessGroupNCCL* comm) {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(!registeredComms_.count(comm), "Communicator already registered");
-  for (const auto& [addr, mem_info] : registeredMemMap_) {
+  for (const auto& [key, mem_info] : registeredMemMap_) {
     if (mem_info.device == comm->getDevice().index()) {
-      comm->register_address(addr, mem_info.len);
+      comm->register_address(key.addr, mem_info.len, key.pool);
     }
   }
   registeredComms_.insert(comm);
@@ -145,9 +149,9 @@ void NCCLCachingAllocatorHook::deregisterComm(ProcessGroupNCCL* comm) {
   if (!registeredComms_.count(comm)) {
     return;
   }
-  for (const auto& [addr, mem_info] : registeredMemMap_) {
+  for (const auto& [key, mem_info] : registeredMemMap_) {
     if (mem_info.device == comm->getDevice().index()) {
-      comm->deregister_address(addr);
+      comm->deregister_address(key.addr, key.pool);
     }
   }
   registeredComms_.erase(comm);

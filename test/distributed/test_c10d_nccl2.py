@@ -2586,6 +2586,335 @@ else:
         )
 
 
+_CUSTOM_ALLOC_FN = ctypes.CFUNCTYPE(
+    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p
+)
+_CUSTOM_FREE_FN = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p
+)
+
+
+class _BumpArena:
+    """Bump CUDAPluggableAllocator over an existing VA range [base, base + size)."""
+
+    def __init__(self, base: int, size: int) -> None:
+        self.base = base
+        self.size = size
+        self.offset = 0
+        self._c_alloc = _CUSTOM_ALLOC_FN(self._alloc)
+        self._c_free = _CUSTOM_FREE_FN(self._free)
+        self.allocator = torch._C._cuda_customAllocator(
+            ctypes.cast(self._c_alloc, ctypes.c_void_p).value,
+            ctypes.cast(self._c_free, ctypes.c_void_p).value,
+        )
+
+    def reset(self, base: int | None = None, size: int | None = None) -> None:
+        if base is not None:
+            self.base = base
+        if size is not None:
+            self.size = size
+        self.offset = 0
+
+    def _alloc(self, size: int, device: int, stream: int) -> int:
+        aligned = (size + 511) // 512 * 512
+        if self.offset + aligned > self.size:
+            return 0
+        ptr = self.base + self.offset
+        self.offset += aligned
+        return ptr
+
+    def _free(self, ptr: int, size: int, device: int, stream: int) -> None:
+        pass
+
+
+def _largest_inactive_run(pool_id: tuple[int, int]) -> tuple[int, int, int]:
+    """Return (run_bytes, run_addr, seg_addr) for the largest free run in pool_id."""
+    best = (0, 0, 0)
+    sentinel = {"state": "end", "size": 0, "address": 0}
+    for seg in torch.cuda.memory_snapshot(pool_id):
+        run_addr, run_bytes = 0, 0
+        for block in seg["blocks"] + [sentinel]:
+            if block["state"] == "inactive":
+                if run_bytes == 0:
+                    run_addr = block["address"]
+                run_bytes += block["size"]
+            else:
+                if run_bytes > best[0]:
+                    best = (run_bytes, run_addr, seg["address"])
+                run_bytes = 0
+    return best
+
+
+@instantiate_parametrized_tests
+class ProcessGroupNCCL2OverlappingMemPoolTest(MultiProcContinuousTest):
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "nccl2"
+
+    @property
+    def device_type(self) -> str:
+        return "cuda"
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", self.rank)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        torch.cuda.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    def _check_all_reduce(
+        self, tensor: torch.Tensor, scale: float = 1.0, group=None
+    ) -> None:
+        expected = float(sum(r + 1 for r in range(self.world_size))) * scale
+        tensor.fill_(float(self.rank + 1) * scale)
+        dist.all_reduce(tensor, group=group or dist.group.WORLD)
+        torch.cuda.synchronize()
+        self.assertEqual(tensor, torch.full_like(tensor, expected))
+
+    def _capture_scratch_graph(
+        self,
+    ) -> tuple[
+        torch.cuda.CUDAGraph,
+        torch.cuda.Stream,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+        int,
+    ]:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        graph_in = torch.zeros(1024, dtype=torch.float32, device=self.device)
+        graph_out = torch.zeros(1024, dtype=torch.float32, device=self.device)
+        graph_pool = torch.cuda.graph_pool_handle()
+        graph = torch.cuda.CUDAGraph()
+        side = torch.cuda.Stream()
+        with (
+            torch.cuda.stream(side),
+            torch.cuda.graph(graph, pool=graph_pool, stream=side),
+        ):
+            scratch = torch.full(
+                ((64 << 20) // 4,), 3.5, dtype=torch.float32, device=self.device
+            )
+            graph_out.copy_(scratch[:1024] + graph_in)
+            del scratch
+        torch.cuda.synchronize()
+        nbytes, run_addr, seg_addr = _largest_inactive_run(graph_pool)
+        self.assertEqual(run_addr, seg_addr)
+        self.assertGreaterEqual(nbytes, 64 << 20)
+        return graph, side, graph_in, graph_out, seg_addr, nbytes
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(1)
+    def test_overlapping_mem_pool_at_graph_segment_base(self) -> None:
+        # Regression test for #209820: borrowing an inactive run at offset 0 of
+        # a CUDA-graph private-pool segment must register and deregister cleanly.
+        graph, side, graph_in, graph_out, seg_addr, nbytes = (
+            self._capture_scratch_graph()
+        )
+        arena = _BumpArena(seg_addr, nbytes)
+        numel = (nbytes - (16 << 20)) // 4
+
+        borrow_pool = torch.cuda.MemPool(arena.allocator)
+        with torch.cuda.use_mem_pool(borrow_pool):
+            borrowed = torch.empty(numel, dtype=torch.float32, device=self.device)
+        self.assertEqual(borrowed.data_ptr(), seg_addr)
+        self._check_all_reduce(borrowed)
+        del borrowed, borrow_pool
+        torch.cuda.synchronize()
+
+        arena.reset()
+        backend = dist.get_backend_impl(device=self.device)
+        borrow_pool_2 = torch.cuda.MemPool(arena.allocator)
+        with torch.cuda.use_mem_pool(borrow_pool_2):
+            borrowed_2 = torch.empty(numel, dtype=torch.float32, device=self.device)
+        self.assertEqual(borrowed_2.data_ptr(), seg_addr)
+        backend.register_mem_pool(borrow_pool_2)
+        backend.deregister_mem_pool(borrow_pool_2)
+        backend.register_mem_pool(borrow_pool_2)
+        try:
+            self._check_all_reduce(borrowed_2)
+        finally:
+            backend.deregister_mem_pool(borrow_pool_2)
+        del borrowed_2, borrow_pool_2
+        torch.cuda.synchronize()
+
+        for step in (1.0, 2.0):
+            with torch.cuda.stream(side):
+                graph_in.fill_(step)
+                graph_out.zero_()
+                graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(graph_out, torch.full_like(graph_out, 3.5 + step))
+
+        del graph, graph_in, graph_out
+        torch.cuda.empty_cache()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(1)
+    @parametrize("first_mib,second_mib", [(48, 16), (16, 48)])
+    def test_cobased_segments_teardown_and_subgroups(
+        self, first_mib: int, second_mib: int
+    ) -> None:
+        graph, side, graph_in, graph_out, seg_addr, _ = self._capture_scratch_graph()
+        split = min(first_mib, second_mib) << 20
+
+        for cycle in range(2):
+            arena_1 = _BumpArena(seg_addr, first_mib << 20)
+            arena_2 = _BumpArena(seg_addr, second_mib << 20)
+            pool_1 = torch.cuda.MemPool(arena_1.allocator)
+            pool_2 = torch.cuda.MemPool(arena_2.allocator)
+            p1_id = pool_1.id
+
+            # Seed both segments in (first_mib, second_mib) order, then place live
+            # tensors at non-overlapping offsets so allocated_blocks keys stay disjoint.
+            for pool, mib in ((pool_1, first_mib), (pool_2, second_mib)):
+                with torch.cuda.use_mem_pool(pool):
+                    seed = torch.empty(mib << 20, dtype=torch.uint8, device=self.device)
+                    del seed
+            pool_hi, pool_lo = (
+                (pool_1, pool_2) if first_mib > second_mib else (pool_2, pool_1)
+            )
+            with torch.cuda.use_mem_pool(pool_hi):
+                pad = torch.empty(split, dtype=torch.uint8, device=self.device)
+                t_hi = torch.empty(1 << 20, dtype=torch.float32, device=self.device)
+                del pad
+            with torch.cuda.use_mem_pool(pool_lo):
+                t_lo = torch.empty(1 << 20, dtype=torch.float32, device=self.device)
+            t1, t2 = (t_hi, t_lo) if first_mib > second_mib else (t_lo, t_hi)
+            del pool_hi, pool_lo, t_hi, t_lo
+
+            (seg_1,) = torch.cuda.memory_snapshot(pool_1.id)
+            (seg_2,) = torch.cuda.memory_snapshot(pool_2.id)
+            self.assertEqual(seg_1["address"], seg_addr)
+            self.assertEqual(seg_2["address"], seg_addr)
+            self.assertEqual(seg_1["total_size"], first_mib << 20)
+            self.assertEqual(seg_2["total_size"], second_mib << 20)
+
+            sub_pg = dist.new_group(backend=self.backend_str(self.device_type))
+            try:
+                self._check_all_reduce(t1, 1.0, group=sub_pg)
+                self._check_all_reduce(t2, 2.0, group=sub_pg)
+                if cycle == 0:
+                    dist.destroy_process_group(sub_pg)
+                    sub_pg = None
+                del t1, pool_1
+                torch.cuda.synchronize()
+                self.assertEqual(torch.cuda.memory_snapshot(p1_id), [])
+                if sub_pg is not None:
+                    self._check_all_reduce(t2, 3.0, group=sub_pg)
+                self._check_all_reduce(t2, 4.0)
+            finally:
+                if sub_pg is not None:
+                    dist.destroy_process_group(sub_pg)
+
+            del t2, pool_2
+            torch.cuda.synchronize()
+            with torch.cuda.stream(side):
+                graph_in.fill_(float(cycle + 1))
+                graph_out.zero_()
+                graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(
+                graph_out, torch.full_like(graph_out, 3.5 + float(cycle + 1))
+            )
+
+        del graph, graph_in, graph_out
+        torch.cuda.empty_cache()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(1)
+    def test_same_pool_duplicate_segment_base_raises(self) -> None:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        backing_pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(backing_pool):
+            seed = torch.empty(32 << 20, dtype=torch.uint8, device=self.device)
+            raw_ptr = seed.data_ptr()
+            del seed
+        try:
+            arena = _BumpArena(raw_ptr, 32 << 20)
+            pool = torch.cuda.MemPool(arena.allocator)
+            with torch.cuda.use_mem_pool(pool):
+                first = torch.empty(16 << 20, dtype=torch.uint8, device=self.device)
+            self.assertEqual(first.data_ptr(), raw_ptr)
+            arena.reset()
+            with self.assertRaisesRegex(
+                RuntimeError, "Memory already registered with NCCL"
+            ):
+                with torch.cuda.use_mem_pool(pool):
+                    torch.empty(16 << 20, dtype=torch.uint8, device=self.device)
+            del first, pool
+            torch.cuda.synchronize()
+        finally:
+            del backing_pool
+            torch.cuda.synchronize()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(1)
+    def test_window_lookup_with_overlapping_borrow_pool(self) -> None:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        backend = dist.get_backend_impl(device=self.device)
+        if not dist._supports_window() or not backend.supports_window:
+            self.skipTest("backend does not support windows")
+
+        arena_early = _BumpArena(0, 0)
+        borrow_early: torch.cuda.MemPool | None = torch.cuda.MemPool(
+            arena_early.allocator
+        )
+        early_id = borrow_early.id
+        symm_pool = torch.cuda.MemPool(backend.mem_allocator)
+        self.assertLess(early_id, symm_pool.id)
+
+        with torch.cuda.use_mem_pool(symm_pool):
+            seed = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
+            base = seed.data_ptr()
+            del seed
+
+        arena_early.reset(base, 16 << 20)
+        arena_nested = _BumpArena(base + (6 << 20), 16 << 20)
+        borrow_nested = torch.cuda.MemPool(arena_nested.allocator)
+        for pool, expected_ptr in (
+            (borrow_early, base),
+            (borrow_nested, base + (6 << 20)),
+        ):
+            with torch.cuda.use_mem_pool(pool):
+                warm = torch.empty(12 << 20, dtype=torch.uint8, device=self.device)
+                self.assertEqual(warm.data_ptr(), expected_ptr)
+                del warm
+            self.assertEqual(len(torch.cuda.memory_snapshot(pool.id)), 1)
+
+        with torch.cuda.use_mem_pool(symm_pool):
+            head = torch.ones((1 << 20,), dtype=torch.float32, device=self.device)
+            gap = torch.empty(28 << 20, dtype=torch.uint8, device=self.device)
+            tail = torch.ones((1 << 20,), dtype=torch.float32, device=self.device)
+            del gap
+        self.assertEqual(head.data_ptr(), base)
+        self.assertEqual(tail.data_ptr(), base + (32 << 20))
+
+        try:
+            win_head = dist._new_window()
+            try:
+                win_head.tensor_register(head)
+            except RuntimeError as e:
+                if "invalid argument" in str(e).lower():
+                    raise
+                self.skipTest(f"symmetric window registration unsupported: {e}")
+            try:
+                borrow_early = None
+                torch.cuda.synchronize()
+                self.assertEqual(torch.cuda.memory_snapshot(early_id), [])
+                win_tail = dist._new_window()
+                win_tail.tensor_register(tail)
+                win_tail.tensor_deregister()
+            finally:
+                win_head.tensor_deregister()
+        finally:
+            borrow_early = None
+            del borrow_nested, head, tail, symm_pool
+            torch.cuda.synchronize()
+
+
 class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     """register_mem_pool / deregister_mem_pool: the NCCL user-buffer path that
     Megatron's nccl_allocator drives (megatron/core/nccl_allocator.py)."""
