@@ -1961,9 +1961,9 @@ else:
         shared: an op outside _INDEX_DTYPE_AGNOSTIC_OPS on a value computed from the
         index arithmetic (here a cat's >=, with >= taken off the list), or a read of
         the index dtype outside the placeholders (here an argmax's index dtype, with
-        argmax let through to body generation), or kernel state of a type that
-        SIMDKernel.make_version_from_shared_body does not copy (here an object set on
-        the kernel after its body is generated). The int64 version builds its own
+        argmax let through to body generation), or a kernel attribute that
+        SIMDKernel.make_version_from_shared_body does not know how to copy (here an
+        object set on the kernel after its body is generated). The int64 version builds its own
         body, and both versions are right on their side of the lowered int32 limit."""
         import torch._inductor.codegen.common as common
         from torch._inductor.codegen.simd import SIMDScheduling
