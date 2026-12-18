@@ -1,4 +1,5 @@
 # GreenLight settings: https://github.com/pytorch/test-infra/blob/main/greenlight/REPOS.md
+# Every key is described in REPOS.md; omitted keys take the defaults listed there.
 status_comment: drci
 safety: pytorchbot
 eligibility: merge_rules
