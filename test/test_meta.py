@@ -1599,6 +1599,26 @@ class TestMeta(_TestMetaBase):
             self.assertEqual(res.device.type, 'meta')
             self.assertEqual(ref.shape, res.shape)
 
+    def test_ctc_loss_backward(self, device):
+        to_meta = MetaConverter()
+        T, N, C, S = 10, 2, 5, 3
+        log_probs = torch.randn(N, T, C, device=device).log_softmax(-1).transpose(0, 1)
+        targets = torch.randint(1, C, (N, S), device=device)
+        tensor_lengths = (torch.full((N,), T, device=device), torch.full((N,), S, device=device))
+        list_lengths = ([T] * N, [S] * N)
+        for overload, lengths in (
+            (aten._ctc_loss_backward.default, list_lengths),
+            (aten._ctc_loss_backward.Tensor, tensor_lengths),
+        ):
+            nll, log_alpha = aten._ctc_loss(log_probs, targets, *lengths)
+            args = (torch.ones_like(nll), log_probs, targets, *lengths, nll, log_alpha)
+            meta_args = tuple(to_meta(a) if isinstance(a, torch.Tensor) else a for a in args)
+            ref = overload(*args, 0)
+            res = overload(*meta_args, 0)
+            self.assertEqual(res.device.type, 'meta')
+            self.assertEqual(ref.shape, res.shape)
+            self.assertEqual(ref.stride(), res.stride())
+
 
 @unMarkDynamoStrictTest
 class TestMetaCudaRef(_TestMetaBase):
@@ -2532,6 +2552,63 @@ class TestMetaKernelRegistrations(TestCase):
             torch.ops.aten.aminmax.out(
                 inp, dim=-1, keepdim=False, min=out_min, max=out_max
             )
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("in_dtype", [torch.float32, torch.complex64, torch.complex128])
+    @parametrize(
+        "out_dtype",
+        [
+            torch.bool,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.complex128,
+        ],
+    )
+    def test_abs_out_dtype_matches_eager(self, in_dtype, out_dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/197112.
+        inp = torch.ones(3, dtype=in_dtype, device="cpu")
+        out = torch.empty(0, dtype=out_dtype, device="cpu")
+        meta_inp, meta_out = inp.to("meta"), out.to("meta")
+
+        if in_dtype == out_dtype or (
+            in_dtype.is_complex and out_dtype.is_floating_point
+        ):
+            expected = torch.abs(inp, out=out)
+            result = torch.abs(meta_inp, out=meta_out)
+            self.assertIs(result, meta_out)
+            self.assertEqual(result.dtype, expected.dtype)
+            self.assertEqual(result.shape, expected.shape)
+        else:
+            error = (
+                "result type .* can't be cast to the desired output type"
+                if in_dtype.is_complex and not out_dtype.is_complex
+                else "Found dtype .* but expected"
+            )
+            with self.assertRaisesRegex(RuntimeError, error) as eager_error:
+                torch.abs(inp, out=out)
+            message = str(eager_error.exception).splitlines()[0]
+            with self.assertRaisesRegex(RuntimeError, rf"^{re.escape(message)}(?:\n|$)"):
+                torch.abs(meta_inp, out=meta_out)
+            self.assertEqual(out.shape, (0,))
+            self.assertEqual(meta_out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_out_shell_dtype(self):
+        inp = torch.empty(3, dtype=torch.complex64, device="meta")
+        out = torch.empty(0, dtype=torch.bits8, device="meta")
+        with self.assertRaisesRegex(RuntimeError, r"but got torch\.bits8 instead"):
+            torch.abs(inp, out=out)
+        self.assertEqual(out.shape, (0,))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_abs_inplace_complex_raises(self):
+        inp = torch.ones(3, dtype=torch.complex64, device="meta")
+        with self.assertRaisesRegex(RuntimeError, "In-place abs is not supported"):
+            inp.abs_()
 
     def test_grid_sampler_2d_cpu_fallback_meta(self):
         # The meta kernels' whole contract is output metadata, so compare

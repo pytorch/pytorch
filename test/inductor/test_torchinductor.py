@@ -2190,6 +2190,13 @@ class CommonTemplate:
         y = torch.rand((), dtype=torch.complex64, device=self.device)
         self.common(fn, (x, y, 2))
 
+    def test_add_scalar_positional_alpha(self):
+        # add.Scalar's schema allows alpha to be passed positionally.
+        def fn(a):
+            return torch.ops.aten.add.Scalar(a, 2.0, 3.0)
+
+        self.common(fn, (torch.randn(8),))
+
     def test_concat_add_inplace(self):
         def fn(x, y, z):
             return torch.cat([x, y], dim=1).add_(z)
@@ -11413,6 +11420,59 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             rtol=1.3e-06,
         )
 
+    def test_grid_sampler_2d_nan_grid(self):
+        # https://github.com/pytorch/pytorch/issues/206899
+        def fn(a, b):
+            return tuple(
+                aten.grid_sampler_2d(a, b, interpolation, padding, align_corners)
+                for interpolation in (0, 1)  # bilinear, nearest
+                for padding in (1, 2)  # border, reflection
+                for align_corners in (False, True)
+            )
+
+        nan = float("nan")
+        inf = float("inf")
+        a = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+        b = torch.tensor(
+            [
+                [
+                    [
+                        [nan, nan],
+                        [nan, 0.3],
+                        [-0.5, nan],
+                        [0.25, -0.75],
+                        [2.5, -3.0],
+                        [inf, 0.3],
+                        [-inf, inf],
+                    ]
+                ]
+            ]
+        )
+        expected_pixels = (
+            [1, 9.4, 1.5, 3, 4, 12.4, 13],
+            [1, 8.8, 1.75, 4.375, 4, 11.8, 13],
+            [1, 9.4, 1.5, 3, 13.5, 9.4, 1],
+            [1, 8.8, 1.75, 4.375, 13.75, 8.8, 1],
+            [1, 9, 1, 3, 4, 12, 13],
+            [1, 9, 2, 3, 4, 12, 13],
+            [1, 9, 1, 3, 13, 9, 1],
+            [1, 9, 2, 3, 14, 9, 1],
+        )
+
+        def assert_expected(test, actual, eager, **kwargs):
+            test.assertEqual(len(actual), len(expected_pixels))
+            expected = tuple(
+                result.new_tensor(pixels).reshape(1, 1, 1, 7)
+                for result, pixels in zip(actual, expected_pixels)
+            )
+            test.assertEqual(actual, expected, **kwargs)
+            # ARM64/MPS propagate NaN; XPU scalar clipping maps it to size - 1.
+            device = actual[0].device.type
+            if device == "cuda" or (device == "cpu" and not IS_ARM64):
+                test.assertEqual(actual, eager, **kwargs)
+
+        self.common(fn, (a, b), assert_equal=assert_expected)
+
     @skip_if_device(
         lambda device: not device.startswith("cuda") and (not device.startswith("xpu")),
         "requires CUDA or XPU",
@@ -12928,17 +12988,13 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         def fn(x, idx):
             src = torch.ones(idx.size(0), device=x.device)
             x.index_put_((idx,), src)
-            return x
-
-        def returns_view(x, idx):
-            return fn(x, idx).expand((2, x.shape[0]))
+            return x.expand((2, x.shape[0]))
 
         a = torch.randn(1024)
         idx = torch.arange(10)
         torch._inductor.metrics.generated_kernel_count = 0
         self.common(fn, (a, idx))
         assertGeneratedKernelCountEqual(self, 1)
-        self.common(returns_view, (a, idx))
 
     def test_index_put_failed_reinplace(self):
         def fn(x, idx):
@@ -21449,7 +21505,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         if self.device == "cpu":
             self.skipTest("Skip for CPU device")
 
-        x = torch.randn(100000, 1, 256, device=self.device)
+        # Keep the output count small: Reduction.num_splits skips the
+        # INNER/OUTER vote once numel >= multi_processor_count * 64.
+        x = torch.randn(100000, 1, 64, device=self.device)
 
         @torch.compile
         def f(x):
@@ -24666,9 +24724,23 @@ if RUN_GPU:
         # layernorm backward.
         @torch._inductor.config.patch({"triton.mix_order_reduction": False})
         def test_donated_buffer_inplace(self):
+            from torch._inductor.runtime.hints import DeviceProperties
+
             batch_size = 32
             seq_length = 50
             hidden_size = 512 if torch.version.hip is not None else 256
+            # The in-place update needs a split weight/bias grad reduction.
+            # Keep the original size whenever Reduction.num_splits allows it.
+            props = DeviceProperties.create(torch.device(self.device))
+            split_cutoff = props.multi_processor_count * 64
+            if hidden_size >= split_cutoff and props.warp_size_or_default == 32:
+                # Both sizes exercise donation on wave32. At four CUs, 192
+                # is the largest multiple of 64 strictly below the cutoff.
+                hidden_size = 256 if split_cutoff > 256 else 192
+            if hidden_size >= split_cutoff:
+                self.skipTest(
+                    f"hidden_size {hidden_size} >= num_splits cutoff {split_cutoff}"
+                )
 
             inp = torch.randn(
                 batch_size,
@@ -25198,9 +25270,6 @@ if RUN_GPU:
                 self.assertEqual(result, f(x), atol=1e-4, rtol=1e-4)
                 self.assertEqual(" ".join(code).count("@triton.jit"), 1)
 
-        @unittest.skipIf(
-            not IS_BIG_GPU, "split heuristics depend on SM count; needs a big GPU"
-        )
         def test_small_strided_read_keeps_outer_reduction(self):
             # Only reads constant across the whole reduction abstain from the
             # INNER/OUTER vote; a transposed (strided) read still votes OUTER,
@@ -25209,10 +25278,9 @@ if RUN_GPU:
             def fn(x, mask):
                 return (x * mask.t()).sum(1)
 
-            # num_splits skips the vote when numel >= num_sm * 64; keep numel
-            # below that even on small MIG slices (14-16 SMs).
-            x = torch.randn(256, 1024, device=GPU_TYPE)
-            mask = torch.rand(1024, 256, device=GPU_TYPE) < 0.5
+            # 64 outputs stay below the num_splits vote cutoff with at least 2 SMs.
+            x = torch.randn(64, 1024, device=GPU_TYPE)
+            mask = torch.rand(1024, 64, device=GPU_TYPE) < 0.5
             result, code = run_and_get_code(torch.compile(fn), x, mask)
             self.assertEqual(result, fn(x, mask))
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
@@ -25237,12 +25305,15 @@ if RUN_GPU:
             # x.t() repeat-interleaved by 2 doesn't move at reduction step 1 but
             # jumps a full row every other step, so it must still vote OUTER
             # against the contiguous y.
+            # 64 outputs stay below the num_splits vote cutoff with at least 2 SMs.
+            outputs = 64
+
             def fn(y, x):
-                xt = x.t()[:, :, None].expand(256, 128, 2).reshape(256, 256)
+                xt = x.t()[:, :, None].expand(outputs, 128, 2).reshape(outputs, 256)
                 return (y * xt).sum(1)
 
-            y = torch.randn(256, 256, device=GPU_TYPE)
-            x = torch.randn(128, 256, device=GPU_TYPE)
+            y = torch.randn(outputs, 256, device=GPU_TYPE)
+            x = torch.randn(128, outputs, device=GPU_TYPE)
             result, code = run_and_get_code(torch.compile(fn), y, x)
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
