@@ -222,6 +222,17 @@ def type_is_immutable(obj_type: type, /) -> bool:
     )
 
 
+def raise_if_immutable_type(
+    tx: "InstructionTranslatorBase", obj_type: type, name: VariableTracker
+) -> None:
+    """type_setattro rejects any write or delete on an immutable type."""
+    if type_is_immutable(obj_type):
+        raise_type_error(
+            tx,
+            f"cannot set {name.as_python_constant()!r} attribute of immutable type '{get_type_tp_name(obj_type)}'",
+        )
+
+
 def type_disallows_instantiation(obj_type: type) -> bool:
     """Check whether obj_type's tp_new is NULL (see CPython's type_call)."""
     return bool(obj_type.__flags__ & Py_TPFLAGS_DISALLOW_INSTANTIATION)
