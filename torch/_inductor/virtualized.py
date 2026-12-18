@@ -207,10 +207,10 @@ class NullKernelHandler(NullHandler):
     def index_dtype_or_placeholder(self) -> str:
         return self.index_dtype
 
-    def index_expr_dtype(self):
-        return self.get_index_dtype_as_torch_dtype()
+    def _access_underlying_dtype_unsafe(self):
+        return self.get_index_dtype_and_disable_body_reuse()
 
-    def get_index_dtype_as_torch_dtype(self):
+    def get_index_dtype_and_disable_body_reuse(self):
         import torch
 
         if self.index_dtype == "tl.int64":
