@@ -165,7 +165,22 @@
 #define C10_LIBCUDA_DRIVER_API_12_9(_)
 #endif
 
+// Concrete capture snapshots CUDA graph nodes
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
+#define C10_LIBCUDA_DRIVER_API_GRAPH_CAPTURE(_) \
+  _(cuGraphGetNodes, 12000)                     \
+  _(cuGraphGetEdges, 12030)                     \
+  _(cuGraphNodeGetType, 12000)                  \
+  _(cuGraphKernelNodeGetParams, 12000)          \
+  _(cuGraphMemsetNodeGetParams, 12000)          \
+  _(cuFuncGetName, 12030)                       \
+  _(cuFuncGetParamInfo, 12040)
+#else
+#define C10_LIBCUDA_DRIVER_API_GRAPH_CAPTURE(_)
+#endif
+
 #define C10_LIBCUDA_DRIVER_API_OPTIONAL(_) \
+  C10_LIBCUDA_DRIVER_API_GRAPH_CAPTURE(_)  \
   C10_LIBCUDA_DRIVER_API_12_3(_)           \
   C10_LIBCUDA_DRIVER_API_12_8(_)           \
   C10_LIBCUDA_DRIVER_API_12_9(_)

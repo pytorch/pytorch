@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <array>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -73,6 +74,8 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   CUDAGraph& operator=(CUDAGraph&& other) = delete;
 
   void register_generator_state(c10::intrusive_ptr<at::CUDAGeneratorState> state);
+  // Seed address, offset address, and increment for each captured generator.
+  std::vector<std::array<uint64_t, 3>> rng_state_addresses() const;
   void capture_begin(
       MempoolId_t pool = {0, 0},
       cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeGlobal);
@@ -92,6 +95,8 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   }
   void replay();
   std::vector<at::Tensor> get_rng_state_buffers() const;
+  // The caller must relocate captured pointers before replaying again.
+  void release_pool_memory();
   // Native callers must wait for pending replays before reset or destruction.
   void reset();
   MempoolId_t pool();

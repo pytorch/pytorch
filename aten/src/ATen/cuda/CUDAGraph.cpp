@@ -108,6 +108,19 @@ at::CUDAGeneratorCaptureState* CUDAGraph::get_generator_capture_state(
       "CUDA graph RNG state limit exceeded. Increase num_rng_states when constructing CUDAGraph.");
 }
 
+std::vector<std::array<uint64_t, 3>> CUDAGraph::rng_state_addresses() const {
+  TORCH_CHECK(capture_ended_, "RNG state addresses require a completed capture");
+  std::vector<std::array<uint64_t, 3>> result;
+  for (const auto& captured : captured_generator_states_) {
+    auto* state = captured.capture_state.get();
+    result.push_back({
+        reinterpret_cast<uint64_t>(state->rng_state_seed_extragraph_.data_ptr()),
+        reinterpret_cast<uint64_t>(state->rng_state_offset_extragraph_.data_ptr()),
+        captured.wholegraph_increment});
+  }
+  return result;
+}
+
 bool CUDAGraph::has_retained_pool(MempoolId_t pool) const {
   for (const auto& retained_pool : retained_mempool_ids_) {
     if (retained_pool == pool) {
@@ -420,7 +433,6 @@ void CUDAGraph::replay() {
   TORCH_CHECK(has_graph_exec_,
               "Called CUDAGraph::replay before the graph was instantiated; "
               "call instantiate() first.");
-
   c10::OptionalDeviceGuard device_guard{capture_stream_.device()};
 
   for (auto& captured_state : captured_generator_states_) {
@@ -462,6 +474,19 @@ void CUDAGraph::set_raw_cuda_graph_exec(cudaGraphExec_t graph_exec) {
   TORCH_CHECK(has_graph_, "set_raw_cuda_graph_exec() requires a retained cudaGraph_t");
   graph_exec_ = graph_exec;
   has_graph_exec_ = graph_exec != nullptr;
+}
+
+void CUDAGraph::release_pool_memory() {
+  TORCH_CHECK(
+      capture_ended_ && has_graph_exec_,
+      "Releasing capture memory requires an instantiated graph");
+  TORCH_CHECK(!retained_mempool_ids_.empty(), "Capture pools already released");
+  clearCublasWorkspacesForStream(capture_stream_.stream());
+  for (const auto& pool : retained_mempool_ids_) {
+    c10::cuda::CUDACachingAllocator::releasePool(capture_dev_, pool);
+  }
+  retained_mempool_ids_.clear();
+  c10::cuda::CUDACachingAllocator::emptyCache(mempool_id_);
 }
 
 void CUDAGraph::reset() {
