@@ -229,6 +229,24 @@ class BenchmarkRunnerTests(TestCase):
         with self.assertRaisesRegex(ValueError, "requires the huggingface suite"):
             common.BenchmarkRunner().validate_args(args)
 
+    @parametrize("stream", ("stdout", "stderr"))
+    def test_fatal_worker_exit_survives_flush_failure(self, stream):
+        args = types.SimpleNamespace(tp_size=1)
+        with (
+            mock.patch.object(common, "sys") as streams,
+            mock.patch.object(common, "log"),
+            mock.patch.object(os, "_exit", side_effect=SystemExit(1)) as exit_worker,
+        ):
+            output = getattr(streams, stream)
+            output.flush.side_effect = BrokenPipeError
+            common.exit_on_tensor_parallel_error(args)
+            exit_worker.assert_not_called()
+            args.tp_size = 2
+            with self.assertRaisesRegex(SystemExit, "1"):
+                common.exit_on_tensor_parallel_error(args)
+            output.flush.assert_called_once()
+            exit_worker.assert_called_once_with(1)
+
     @skipIfTorchDynamo("parse_args is slow to trace")
     @parametrize("rank, signposts", ((0, 1), (1, 0)))
     def test_tp_signposts_come_from_rank_zero(self, rank, signposts):
@@ -526,6 +544,23 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
 
 
 class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
+    def test_cli_modes_match_phases(self):
+        self.assertEqual(
+            set(common.HF_INFERENCE_MODES),
+            {"generate", *self.huggingface.INFERENCE_PHASES},
+        )
+
+    @parametrize(
+        "length, extra_requests", [(1, 4), (2, 2), (3, 1), (4, 1), (5, 0), (128, 0)]
+    )
+    def test_decode_warmup(self, length, extra_requests):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args(mode="decode")
+        inputs = {"decode_ids": torch.zeros(2, length, dtype=torch.long)}
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertEqual(workload.measure_iters, 1)
+        self.assertEqual(workload.stabilization_iters, extra_requests)
+
     @torch._dynamo.config.patch(repro_tolerance=1e-4)
     @parametrize("mode", ("generate", "prefill", "decode"))
     def test_timing_units_setup_and_csv_columns(self, mode):
@@ -886,6 +921,19 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             result = runner.check_accuracy("tiny", model, inputs, optimize, None, None)
         self.assertEqual(result, status)
 
+    def test_generate_workload_after_load(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = common.parse_args(["-dcpu", "--performance", "--inference"])
+        runner.model_iter_fn = runner.forward_pass
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, model, inputs, _ = runner.load_model("cpu", "Qwen/Qwen3-0.6B")
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertTrue(workload.compile_forward)
+        with mock.patch.object(model, "generate") as generate:
+            workload.iter_fn(model, inputs)
+        generate.assert_called_once_with(**inputs)
+        self.assertEqual(runner.get_workload(inputs).iter_fn, runner.forward_pass)
+
     def test_prompt_must_fit_generation_context(self):
         runner = self.huggingface.HuggingfaceRunner()
         name = "Qwen/Qwen3-0.6B"
@@ -1011,7 +1059,9 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             with open(os.path.join(tmp, f"speedup_eager_{mode}.json")) as f:
                 records = [json.loads(line) for line in f]
         # validate_model, eager and compiled warmup, timed runs, and profiled runs.
-        self.assertEqual(cache_lengths, [(0, 7) if mode == "prefill" else (7, 10)] * 15)
+        # Three decode steps per request need only one extra warmup request.
+        expected = [(0, 7)] * 15 if mode == "prefill" else [(7, 10)] * 12
+        self.assertEqual(cache_lengths, expected)
         self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
         self.assertEqual(int(row["batch_size"]), 2)
         for record in records:
@@ -1645,7 +1695,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             if self.rank == 0:
                 shutil.rmtree(path)
 
-    def _load(self, path, device, mode):
+    def _load(self, path, device, mode, *, batch_size=2):
         from benchmarks.dynamo import huggingface_llm_models as llm
 
         tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
@@ -1655,7 +1705,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             return llm.TextGenerationBenchmark.get_model_and_inputs(
                 path,
                 device,
-                batch_size=2,
+                batch_size=batch_size,
                 prompt_length=4,
                 inference_mode=mode,
                 decode_length=3,
@@ -1674,6 +1724,13 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
         with mock.patch.object(torch.distributed, "all_reduce", counted):
             yield counts
+
+    def _gather(self, tensor):
+        # NCCL requires contiguous buffers on both sides of the collective.
+        buffer = tensor.contiguous()
+        gathered = [torch.empty_like(buffer) for _ in range(self.world_size)]
+        torch.distributed.all_gather(gathered, buffer)
+        return gathered
 
     def _check_sharding(self, model, reference):
         layer_types = getattr(model.model.config, "layer_types", None) or [
@@ -1697,9 +1754,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             self.assertEqual(list(local(name).shape), expected, msg=name)
         # Each rank holds a different shard, so this is not replicated execution.
         weight = local(sharded[0][0])
-        shards = [torch.empty_like(weight) for _ in range(2)]
-        torch.distributed.all_gather(shards, weight.contiguous())
-        self.assertNotEqual(shards[0], shards[1])
+        self.assertNotEqual(*self._gather(weight))
 
     def _check_cache_shapes(self, model):
         config = model.model.config
@@ -1729,9 +1784,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             torch.manual_seed(self.rank)
             model, inputs = self._load(path, device, "decode")
             for tensor in inputs.values():
-                gathered = [torch.empty_like(tensor) for _ in range(2)]
-                torch.distributed.all_gather(gathered, tensor)
-                self.assertEqual(gathered[0], gathered[1])
+                self.assertEqual(*self._gather(tensor))
             reference_model = AutoModelForCausalLM.from_pretrained(
                 path, dtype=torch.float32
             )
@@ -1792,6 +1845,16 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             self.assertIn("_c10d_functional.all_reduce", graph.code)
             # The compiled copy has its own cache and leaves the eager model's alone.
             self.assertIsNot(compiled.cache, model.cache)
+
+    def test_tp_broadcast_padded_decode_ids(self, device):
+        device = self._init_process_group(device)
+        with self._checkpoint("Llama") as path:
+            torch.manual_seed(self.rank)
+            _, inputs = self._load(path, device, "decode", batch_size=3)
+        tokens = inputs["decode_ids"]
+        self.assertEqual(tokens.shape, (3, 3))
+        self.assertEqual(tokens.stride(), (1, 4))
+        self.assertEqual(*self._gather(tokens))
 
     def test_tp_accuracy_outcomes_agree(self, device):
         device = self._init_process_group(device)

@@ -116,6 +116,7 @@ output_filename = None
 disable_output = False
 
 MAX_DOWNLOAD_ATTEMPTS = 5
+HF_INFERENCE_MODES = ("generate", "prefill", "decode")
 
 
 class CI(NamedTuple):
@@ -3591,7 +3592,7 @@ def parse_args(args=None):
     )
     parser.add_argument(
         "--hf-inference-mode",
-        choices=("generate", "prefill", "decode"),
+        choices=HF_INFERENCE_MODES,
         default="generate",
         help="Inference workload for registered Hugging Face generation models.",
     )
