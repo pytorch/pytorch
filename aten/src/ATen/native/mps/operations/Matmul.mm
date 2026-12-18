@@ -5,7 +5,6 @@
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/LinearAlgebra.h>
 #include <ATen/native/LinearAlgebraUtils.h>
-#include <ATen/native/mps/MPSGraphSequoiaOps.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/LinearAlgebra.h>
 #include <ATen/native/mps/operations/GemmHeuristics.h>
@@ -20,17 +19,19 @@
 #else
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/_int_mm_native.h>
+#include <ATen/ops/add.h>
 #include <ATen/ops/addbmm_native.h>
 #include <ATen/ops/addmm_native.h>
 #include <ATen/ops/baddbmm_native.h>
 #include <ATen/ops/bmm_native.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/mm_native.h>
 #include <ATen/ops/mul.h>
+#include <ATen/ops/view_as_real.h>
 #include <ATen/ops/zeros.h>
 #endif
 
 #include <c10/util/complex.h>
-#include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <algorithm>
 #include <bit>
@@ -637,43 +638,6 @@ Tensor& do_metal_addbmm_or_baddbmm(const Tensor& bias,
   return output;
 }
 
-std::tuple<MPSGraphTensor*, MPSGraphTensor*, MPSGraphTensor*> do_mm(MPSGraph* graph,
-                                                                    const Tensor& self,
-                                                                    const Tensor& other) {
-  if (self.numel() == 0 || other.numel() == 0) {
-    auto output = [graph constantWithScalar:0.0
-                                      shape:getMPSShape({self.size(0), other.size(1)})
-                                   dataType:getMPSDataType(self)];
-    return {nil, nil, output};
-  }
-  auto selfTensor_ = mpsGraphRankedPlaceHolder(graph, self);
-  auto otherTensor_ = mpsGraphRankedPlaceHolder(graph, other);
-  auto selfTensor = self.is_conj() ? [graph conjugateWithTensor:selfTensor_ name:nil] : selfTensor_;
-  auto otherTensor = other.is_conj() ? [graph conjugateWithTensor:otherTensor_ name:nil] : otherTensor_;
-  auto output = [graph matrixMultiplicationWithPrimaryTensor:selfTensor secondaryTensor:otherTensor name:nil];
-  return {selfTensor_, otherTensor_, output};
-}
-
-bool always_use_metal() {
-  static const bool value = c10::utils::check_env("PYTORCH_MPS_PREFER_METAL").value_or(false);
-  return value;
-}
-
-bool use_metal_mm(const Tensor& self, const Tensor& output) {
-  if (always_use_metal() || c10::isIntegralType(self.scalar_type(), true)) {
-    return true;
-  }
-  // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
-  // kernels honor the output strides.
-  static const bool is_macos_26_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_0);
-  if (!output.is_contiguous() && !is_macos_26_0_or_newer) {
-    return true;
-  }
-  // multiplicationWithPrimaryTensor: returns incorrect results if inner size exceeds 2048
-  // See https://github.com/pytorch/pytorch/issues/167727#issuecomment-3529308548
-  return self.size(1) > kMpsGraphComplexMaxK;
-}
-
 struct GemmOperand {
   int64_t ld, plane_rows; // leading stride; storage rows per batch plane, 0 when the batch shares one plane
   bool trans, aligned; // stored column-major; rows start 16-byte aligned
@@ -983,6 +947,13 @@ bool try_mpp_gemm(const Tensor& A,
   return true;
 }
 
+void complex_gemm(const Tensor& a,
+                  const Tensor& b,
+                  const Tensor& out,
+                  const Tensor& bias,
+                  const Scalar& alpha,
+                  const Scalar& beta);
+
 // MPP handles floating point products on macOS 26.2+ with Metal 4 shaders.
 // Older systems use the same simdgroup kernel as grouped_mm.
 bool try_gemm(const Tensor& a,
@@ -991,7 +962,7 @@ bool try_gemm(const Tensor& a,
               const Tensor& bias = {},
               const Scalar& alpha = 1,
               const Scalar& beta = 0) {
-  if (!supportedFloatingType(a.scalar_type())) {
+  if (!supportedFloatingOrComplexType(a.scalar_type())) {
     return false;
   }
   if (a.dim() == 3 && a.size(0) == 1) {
@@ -1005,6 +976,14 @@ bool try_gemm(const Tensor& a,
   }
   if (a.dim() == 3 && out.dim() == 2) {
     return try_gemm(a.transpose(0, 1).reshape({a.size(1), -1}), b.reshape({-1, b.size(2)}), out, bias, alpha, beta);
+  }
+  if (a.is_complex()) {
+    // A single naive tile is cheaper than packing. It cannot conjugate the output.
+    if (!out.is_conj() && std::max({a.size(-1), out.size(-2), out.size(-1)}) <= kMatmulTileRowsSmall) {
+      return false;
+    }
+    complex_gemm(a, b, out, bias, alpha, beta);
+    return true;
   }
   const auto add = bias.defined() && beta.toDouble() != 0 ? bias.expand_as(out) : out;
   const auto params = matmul_params<uint64_t>(a, b, out, add, alpha.toFloat(), beta.toFloat());
@@ -1035,6 +1014,111 @@ bool try_gemm(const Tensor& a,
   return true;
 }
 
+Tensor complex_embed(const Tensor& x, bool left, bool conjugate_other) {
+  if (x.dim() == 3 && x.stride(0) == 0) {
+    return complex_embed(x[0], left, conjugate_other).expand({x.size(0), -1, -1});
+  }
+  const int64_t align = kComplexGemmRowAlignBytes / x.itemsize();
+  c10::DimVector shape(x.sizes().begin(), x.sizes().end());
+  shape[x.dim() - 2] *= 2;
+  shape.back() = at::ceil_div(x.size(-1), align) * align;
+  auto out = x.new_empty(shape);
+  const ComplexEmbedParams<> p{.rs = x.stride(-2),
+                               .cs = x.stride(-1),
+                               .plane = x.dim() == 3 ? x.stride(0) : 0,
+                               .ld = shape.back(),
+                               .sign_in = x.is_conj() ? -1.0f : 1.0f,
+                               .sign_out = conjugate_other ? -1.0f : 1.0f,
+                               .left = left};
+  const auto name = "complex_embed_" + scalarToMetalTypeString(c10::toRealValueType(x.scalar_type()));
+  const auto pso = lib.getPipelineStateForFunc(name);
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      auto enc = stream->commandEncoder();
+      getMPSProfiler().beginProfileKernel(pso, name, {x}, stream);
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, x, out, p);
+      mtl_dispatch3DJob(enc, pso, x.size(-1), x.size(-2), x.dim() == 3 ? x.size(0) : 1);
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+  return at::view_as_real(out.narrow(-1, 0, x.size(-1))).flatten(-2);
+}
+
+void complex_gemm(const Tensor& a,
+                  const Tensor& b,
+                  const Tensor& out,
+                  const Tensor& bias,
+                  const Scalar& alpha,
+                  const Scalar& beta) {
+  // Apply complex scales after the reduction and before rounding to half.
+  if (alpha.isComplex() || beta.isComplex() || out.is_conj()) {
+    auto result = out.new_empty(out.sizes(), kComplexFloat);
+    complex_gemm(a.to(kComplexFloat), b.to(kComplexFloat), result, {}, 1, 0);
+    if (!alpha.equal(1)) {
+      result.mul_(alpha);
+    }
+    if (bias.defined() && !beta.equal(0)) {
+      result.add_(bias, beta);
+    }
+    out.copy_(result);
+    return;
+  }
+  const auto src = bias.defined() && !beta.equal(0) ? bias.resolve_conj().expand_as(out) : Tensor();
+  if (out.size(-1) == 1 && out.size(-2) > 1) {
+    return complex_gemm(b.mT(), a.mT(), out.mT(), src.defined() ? src.mT() : src, alpha, beta);
+  }
+  const auto pairs = [](const Tensor& t) { return at::view_as_real(t.is_conj() ? t._conj() : t).flatten(-2); };
+  const auto elements = [](const Tensor& x) {
+    return x.dim() == 3 && x.stride(0) == 0 ? x.numel() / x.size(0) : x.numel();
+  };
+  const bool small_a = elements(a) + out.numel() < elements(b);
+  // When B is large and row-major, leave its real/imaginary columns in place.
+  // Multiply by separate real and imaginary rows of A, then combine the products.
+  if (small_a && b.stride(-2) != 1) {
+    const auto rows = at::view_as_real(a.resolve_conj()).mT().flatten(-3, -2).contiguous();
+    c10::DimVector shape(out.sizes().begin(), out.sizes().end());
+    shape.insert(shape.end() - 1, 2);
+    // The two products may overflow half before they cancel.
+    auto product = out.new_empty(shape, kComplexFloat);
+    const auto dst = pairs(product.flatten(-3, -2));
+    const auto cols = pairs(b);
+    if (rows.scalar_type() == kFloat || !try_mpp_gemm(rows, cols, dst, {}, alpha)) {
+      try_gemm(rows.to(kFloat), cols.to(kFloat), dst, {}, alpha);
+    }
+    if (b.is_conj()) {
+      product = product.conj();
+    }
+    auto real = product.select(-2, 0);
+    auto result = !src.defined() && out.scalar_type() == kComplexFloat ? out : real;
+    at::add_out(result, real, product.select(-2, 1), c10::complex<float>(0, 1));
+    if (src.defined()) {
+      result.add_(src, beta);
+    }
+    if (!result.is_same(out)) {
+      out.copy_(result);
+    }
+    return;
+  }
+  const auto block = complex_embed(small_a ? a : b, small_a, (small_a ? b : a).is_conj());
+  if (small_a) {
+    // Interleaved rows of A times column-major B give pairs of result rows.
+    c10::DimVector shape(out.sizes().begin(), out.sizes().end());
+    shape[out.dim() - 2] *= 2;
+    auto product = block.new_empty(shape);
+    const auto add = src.defined() ? at::view_as_real(src).mT().flatten(-3, -2) : src;
+    try_gemm(block, pairs(b.mT()).mT(), product, add, alpha, beta);
+    at::view_as_real(out).copy_(product.unflatten(-2, {out.size(-2), 2}).mT());
+  } else {
+    const auto result = out.stride(-1) == 1 ? out : out.new_empty(out.sizes());
+    try_gemm(pairs(a), block, pairs(result), src.defined() ? pairs(src) : src, alpha, beta);
+    if (!result.is_same(out)) {
+      out.copy_(result);
+    }
+  }
+}
+
 } // anonymous namespace
 
 void check_matmul_dtype(ScalarType dtype, std::string_view op_name) {
@@ -1049,7 +1133,6 @@ void check_matmul_dtype(ScalarType dtype, std::string_view op_name) {
 
 static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
   using namespace mps;
-  using CachedGraph = MPSBinaryCachedGraph;
   TORCH_CHECK(self.dim() == 2 && other.dim() == 2, "tensors must be 2-D");
   TORCH_CHECK(self.dtype() == other.dtype(),
               "expected mat1 and mat2 to have the same dtype, but got: ",
@@ -1062,30 +1145,7 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
     return output.zero_();
   }
 
-  if (try_gemm(self, other, output)) {
-    return output;
-  }
-  if (use_metal_mm(self, output)) {
-    return do_metal_mm(self, other, output);
-  }
-
-  @autoreleasepool {
-    std::string key = "mm_out_mps_impl" + getTensorsStringKey({self, other});
-
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      std::tie(newCachedGraph->inputTensor_, newCachedGraph->otherTensor_, newCachedGraph->outputTensor_) =
-          do_mm(mpsGraph, self, other);
-    });
-    // Strided API doesn't play nice with complex data types (at least not in case of matmul).
-    Placeholder selfPlaceholder(cachedGraph->inputTensor_, self, nil, true, MPSDataTypeInvalid, false);
-    Placeholder otherPlaceholder(cachedGraph->otherTensor_, other, nil, true, MPSDataTypeInvalid, false);
-    auto outputPlaceholder = Placeholder(cachedGraph->outputTensor_, output);
-
-    auto feeds = dictionaryFromPlaceholders(selfPlaceholder, otherPlaceholder);
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, outputPlaceholder);
-  }
-
-  return output;
+  return try_gemm(self, other, output) ? output : do_metal_mm(self, other, output);
 }
 
 enum LinearAlgebraOpType { ADDBMM_OP_TYPE, BADDBMM_OP_TYPE };
@@ -1207,132 +1267,6 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
                                                             : do_metal_addmm(self, other, output, alpha, beta, *bias_);
 }
 
-static Tensor& tiled_bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tensor& result) {
-  using namespace mps;
-
-  id<MTLBuffer> aBuffer = getMTLBufferStorage(batch1);
-  id<MTLBuffer> bBuffer = getMTLBufferStorage(batch2);
-  id<MTLBuffer> resBuffer = getMTLBufferStorage(result);
-
-  MPSStream* mpsStream = getCurrentMPSStream();
-  id<MTLDevice> device = MPSDevice::getInstance()->device();
-
-  dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
-    @autoreleasepool {
-      mpsStream->endKernelCoalescing();
-      id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
-
-      uint64_t originalBatchSize = batch1.sizes().size() > 2 ? batch1.size(0) : 1;
-      uint64_t aRows = batch1.size(-2);
-      uint64_t bRows = batch2.size(-2);
-      uint64_t resRows = result.size(-2);
-      uint64_t aCols = batch1.size(-1);
-      uint64_t bCols = batch2.size(-1);
-      uint64_t resCols = result.size(-1);
-      uint64_t aElemSize = batch1.element_size();
-      uint64_t bElemSize = batch2.element_size();
-      uint64_t resElemSize = result.element_size();
-      MPSDataType dtype = getMPSDataType(batch1);
-
-      uint64_t elemInMatrix = resRows * resCols;
-      // if largest supported batch size is zero, we need to split up the computation more
-      uint64_t largestSupportedBatchSize = floor(pow(2, 32) / elemInMatrix);
-      bool tileEachMatmul = largestSupportedBatchSize == 0;
-      uint64_t batchSize = largestSupportedBatchSize > 0 ? std::min(largestSupportedBatchSize, originalBatchSize) : 1;
-      uint64_t lastBatchSize = originalBatchSize % batchSize;
-
-      uint64_t aRowsTiled = aRows;
-      uint64_t resRowsTiled = resRows;
-      if (tileEachMatmul) {
-        uint64_t maxNumRows = floor(pow(2, 32) / resCols);
-        aRowsTiled = std::min(uint64_t(512), maxNumRows);
-        resRowsTiled = aRowsTiled;
-      }
-      uint64_t lastTileSize = aRows % aRowsTiled;
-
-      id<MTLCommandBuffer> commandBuffer = mpsStream->commandBuffer();
-
-      auto matmul = [[MPSNDArrayMatrixMultiplication alloc] initWithDevice:device sourceCount:2];
-
-      MPSShape* aShape = @[ @(batchSize), @(aRowsTiled), @(aCols) ];
-      MPSShape* bShape = @[ @(batchSize), @(bRows), @(bCols) ];
-      MPSShape* resShape = @[ @(batchSize), @(resRowsTiled), @(resCols) ];
-      auto aDesc_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype shape:aShape];
-      aDesc_.preferPackedRows = true;
-      auto bDesc_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype shape:bShape];
-      bDesc_.preferPackedRows = true;
-
-      auto resDesc_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype shape:resShape];
-      resDesc_.preferPackedRows = true;
-
-      getMPSProfiler().beginProfileKernel(matmul, " tiled_bmm_mps", {batch1, batch2}, mpsStream);
-
-      // Descriptors to use for last batch if it exists
-      //.matrices is a readonly property so we need a separate descriptor.
-      MPSNDArrayDescriptor *aDescLastBatch_, *bDescLastBatch_, *resDescLastBatch_;
-      if (lastBatchSize != 0) {
-        aDescLastBatch_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype
-                                                                 shape:@[ @(lastBatchSize), @(aRowsTiled), @(aCols) ]];
-        aDescLastBatch_.preferPackedRows = true;
-        bDescLastBatch_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype
-                                                                 shape:@[ @(lastBatchSize), @(bRows), @(bCols) ]];
-        bDescLastBatch_.preferPackedRows = true;
-        resDescLastBatch_ =
-            [MPSNDArrayDescriptor descriptorWithDataType:dtype
-                                                   shape:@[ @(lastBatchSize), @(resRowsTiled), @(resCols) ]];
-        resDescLastBatch_.preferPackedRows = true;
-      }
-
-      MPSNDArrayDescriptor *aDescLastTile_, *resDescLastTile_;
-      if (lastTileSize != 0) {
-        aDescLastTile_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype
-                                                                shape:@[ @(batchSize), @(lastTileSize), @(aCols) ]];
-        aDescLastTile_.preferPackedRows = true;
-        resDescLastTile_ = [MPSNDArrayDescriptor descriptorWithDataType:dtype
-                                                                  shape:@[ @(batchSize), @(lastTileSize), @(resCols) ]];
-        resDescLastTile_.preferPackedRows = true;
-      }
-
-      uint64_t requiredIterations = ceil(float(originalBatchSize) / batchSize);
-      uint64_t requiredTileIterations = ceil(float(aRows) / aRowsTiled);
-      auto aDesc = aDesc_;
-      auto bDesc = bDesc_;
-      auto resDesc = resDesc_;
-      for (const auto i : c10::irange(requiredIterations)) {
-        if (i == requiredIterations - 1 && lastBatchSize != 0) {
-          aDesc = aDescLastBatch_;
-          bDesc = bDescLastBatch_;
-          resDesc = resDescLastBatch_;
-        }
-        for (const auto j : c10::irange(requiredTileIterations)) {
-          if (j == requiredTileIterations - 1 && lastTileSize != 0) {
-            aDesc = aDescLastTile_;
-            resDesc = resDescLastTile_;
-          }
-          const uint64_t aArrayOffset = i * batchSize * aCols * aRows + j * aRowsTiled * aCols;
-          const uint64_t bArrayOffset = i * batchSize * bCols * bRows;
-          const uint64_t resArrayOffset = i * batchSize * resCols * resRows + j * resRowsTiled * resCols;
-
-          auto aMatrix = [[[MPSNDArray alloc] initWithBuffer:aBuffer
-                                                      offset:(batch1.storage_offset() + aArrayOffset) * aElemSize
-                                                  descriptor:aDesc] autorelease];
-          auto bMatrix = [[[MPSNDArray alloc] initWithBuffer:bBuffer
-                                                      offset:(batch2.storage_offset() + bArrayOffset) * bElemSize
-                                                  descriptor:bDesc] autorelease];
-          auto resMatrix = [[[MPSNDArray alloc] initWithBuffer:resBuffer
-                                                        offset:(result.storage_offset() + resArrayOffset) * resElemSize
-                                                    descriptor:resDesc] autorelease];
-          [matmul encodeToCommandEncoder:computeEncoder
-                           commandBuffer:commandBuffer
-                            sourceArrays:@[ aMatrix, bMatrix ]
-                        destinationArray:resMatrix];
-        }
-      }
-    }
-  });
-  return result;
-}
-
 static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tensor& result) {
   TORCH_CHECK(batch1.scalar_type() == batch2.scalar_type(),
               "Expected arguments of same type but got ",
@@ -1358,64 +1292,7 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
 
-  if (try_gemm(batch1, batch2, result)) {
-    return result;
-  }
-  if (c10::isIntegralType(batch1.scalar_type(), true)) {
-    return do_metal_bmm(batch1, batch2, result);
-  }
-
-  // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
-  // kernel honors the output strides.
-  static const bool is_macos_26_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_0);
-  if (!result.is_contiguous() && !is_macos_26_0_or_newer) {
-    return do_metal_bmm(batch1, batch2, result);
-  }
-
-  // Call tiled implementation if the number of elements exceeds 2^32
-  uint64_t resultSize = batch1.size(0) * batch1.size(1) * batch2.size(2);
-  if (resultSize > pow(2, 32)) {
-    // Tiled path uses MPSNDArray directly, so resolve conjugate views upfront
-    result = tiled_bmm_out_mps_impl(batch1.resolve_conj(), batch2.resolve_conj(), result);
-    return result;
-  }
-
-  MPSStream* stream = getCurrentMPSStream();
-
-  struct CachedGraph : public mps::MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* batch1Tensor_ = nil;
-    MPSGraphTensor* batch2Tensor_ = nil;
-    MPSGraphTensor* outputTensor_ = nil;
-  };
-
-  @autoreleasepool {
-    std::string key = "bmm_out_mps_impl" + getTensorsStringKey({batch1, batch2}, true, /*exclude_shape*/ true);
-
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      auto batch1Tensor = mps::mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(batch1.scalar_type()));
-      auto batch2Tensor = mps::mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(batch2.scalar_type()));
-
-      auto batch1TensorOp = batch1.is_conj() ? [mpsGraph conjugateWithTensor:batch1Tensor name:nil] : batch1Tensor;
-      auto batch2TensorOp = batch2.is_conj() ? [mpsGraph conjugateWithTensor:batch2Tensor name:nil] : batch2Tensor;
-
-      MPSGraphTensor* productTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:batch1TensorOp
-                                                                      secondaryTensor:batch2TensorOp
-                                                                                 name:@"MM/(batch1@batch2)"];
-
-      newCachedGraph->batch1Tensor_ = batch1Tensor;
-      newCachedGraph->batch2Tensor_ = batch2Tensor;
-      newCachedGraph->outputTensor_ = productTensor;
-    });
-    Placeholder batch1Placeholder = Placeholder(cachedGraph->batch1Tensor_, batch1);
-    Placeholder batch2Placeholder = Placeholder(cachedGraph->batch2Tensor_, batch2);
-    Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, result);
-
-    auto feeds = dictionaryFromPlaceholders(batch1Placeholder, batch2Placeholder);
-    runMPSGraph(stream, cachedGraph->graph(), feeds, outputPlaceholder);
-  }
-
-  return result;
+  return try_gemm(batch1, batch2, result) ? result : do_metal_bmm(batch1, batch2, result);
 }
 
 } // namespace mps
