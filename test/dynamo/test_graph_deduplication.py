@@ -1,9 +1,12 @@
 # Owner(s): ["module: dynamo"]
 import contextlib
+from enum import Enum
+from typing import NamedTuple
 
 import torch
 import torch.fx
 from torch._dynamo.graph_deduplication import apply_graph_deduplication
+from torch._dynamo.graph_region_tracker import GraphRegionTracker
 from torch._dynamo.graph_utils import _detect_cycles
 from torch._dynamo.output_graph import FakeRootModule
 from torch._dynamo.test_case import TestCase
@@ -52,6 +55,15 @@ class GraphDededuplicationTests(TestCase):
         _, _, fw_graphs = self.run_and_return_graphs(fn, x, y)
         return fw_graphs[0]
 
+    def assert_reuses_subgraph(self, gm):
+        subgraph_calls = [
+            node.args[1]
+            for node in gm.graph.nodes
+            if node.target is torch.ops.higher_order.invoke_subgraph
+        ]
+        self.assertEqual(len(subgraph_calls), 2)
+        self.assertEqual(subgraph_calls[0], subgraph_calls[1])
+
     def test_deduplication_distinguishes_float_kwargs(self):
         def fn(x, alphas):
             return tuple(torch.add(x, 1, alpha=alpha) * 2 for alpha in alphas)
@@ -62,13 +74,68 @@ class GraphDededuplicationTests(TestCase):
         self.assertEqual(compiled(x, (1.0, 2.0)), fn(x, (1.0, 2.0)))
 
         self.assertEqual(compiled(x, (1.0, 1.0)), fn(x, (1.0, 1.0)))
-        subgraph_calls = [
-            node.args[1]
-            for node in backend.graphs[-1].graph.nodes
-            if node.target is torch.ops.higher_order.invoke_subgraph
-        ]
-        self.assertEqual(len(subgraph_calls), 2)
-        self.assertEqual(subgraph_calls[0], subgraph_calls[1])
+        self.assert_reuses_subgraph(backend.graphs[-1])
+
+    def test_deduplication_preserves_ellipsis_slices(self):
+        def rotate_half(x, w):
+            q = x @ w
+            return torch.cat((-q[..., 2:], q[..., :2]), -1)
+
+        def fn(x, weights):
+            return tuple(rotate_half(x, w) for w in weights)
+
+        x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        weights = (torch.eye(4), 2 * torch.eye(4))
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(compiled(x, weights), fn(x, weights))
+        self.assert_reuses_subgraph(backend.graphs[-1])
+
+    def test_deduplication_preserves_enum_arguments(self):
+        class Mode(Enum):
+            ADD = "add"
+            SUB = "sub"
+
+        @allow_in_graph
+        def adjust(x, mode):
+            return x + (1 if mode is Mode.ADD else -1)
+
+        def fn(x, modes):
+            return tuple(adjust(x, mode) * 2 for mode in modes)
+
+        x = torch.tensor([3.0])
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        matching = (Mode.ADD, Mode.ADD)
+        self.assertEqual(compiled(x, matching), fn(x, matching))
+        self.assert_reuses_subgraph(backend.graphs[-1])
+        different = (Mode.ADD, Mode.SUB)
+        self.assertEqual(compiled(x, different), fn(x, different))
+
+    def test_deduplication_namedtuple_argument_key(self):
+        class Add(NamedTuple):
+            amount: int
+
+        class Sub(NamedTuple):
+            amount: int
+
+        def adjust(x, option):
+            return x + (option.amount if type(option) is Add else -option.amount)
+
+        # Exercise the literal that FX can store, not a constructor node
+        # produced when Dynamo traces a namedtuple argument in Python code.
+        graph = torch.fx.Graph()
+        tracker = GraphRegionTracker()
+
+        def key(option):
+            node = graph.call_function(adjust, (3, option))
+            return tracker._hash_node(__file__, 0, 0, node)
+
+        matching = key(Add(1))
+        self.assertEqual(matching, key(Add(1)))
+        self.assertNotEqual(matching, key(Add(2)))
+        self.assertNotEqual(matching, key(Sub(1)))
+        self.assertNotEqual(matching, key((1,)))
 
     def test_deduplication_distinguishes_call_targets(self):
         def fn(x, ops):

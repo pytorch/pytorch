@@ -16,6 +16,7 @@ optimization operations.
 from __future__ import annotations
 
 import copyreg
+import enum
 import io
 import logging
 import math
@@ -29,6 +30,7 @@ import torch.fx
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._pytree import is_namedtuple_class
 
 from .graph_utils import _get_flat_args_unique
 
@@ -125,6 +127,7 @@ class InputPickler(pickle.Pickler):
 
 _LITERAL_ARG_TYPES = (
     type(None),
+    type(Ellipsis),
     bool,
     int,
     float,
@@ -148,10 +151,23 @@ def _normalize_arg(arg: object) -> object:
     arg_type = type(arg)
     if any(arg_type is literal_type for literal_type in _LITERAL_ARG_TYPES):
         return arg
+    if isinstance(arg, enum.Enum):
+        return (enum.Enum, id(arg))
     if (
         arg_type is tuple or arg_type is list or arg_type is immutable_list
     ) and isinstance(arg, (tuple, list)):
         return (arg_type, tuple(_normalize_arg(item) for item in arg))
+    if (
+        isinstance(arg, tuple)
+        and arg_type.__dictoffset__ == 0
+        and is_namedtuple_class(arg_type)
+    ):
+        # Include the class without requiring a local namedtuple to be picklable.
+        return (
+            tuple,
+            id(arg_type),
+            tuple(_normalize_arg(item) for item in tuple.__iter__(arg)),
+        )
     if (arg_type is dict or arg_type is immutable_dict) and isinstance(arg, dict):
         return (
             arg_type,
