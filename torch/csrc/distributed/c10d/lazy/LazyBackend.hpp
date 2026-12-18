@@ -321,18 +321,23 @@ class LazyBackend : public Backend {
     return primary_->supportsAbortHooks();
   }
   void registerAbortHook(int64_t hook_id, AbortHook hook) override {
+    // Wrap in a shared_ptr before locking so storing and fanning out the hook
+    // (here and in channelFor) only bumps a refcount and never copies a Python
+    // callback (which acquires the GIL) under abort_hooks_mutex_ or pair_mu_.
+    auto shared = std::make_shared<AbortHook>(std::move(hook));
+    AbortHook wrapped = [shared]() { (*shared)(); };
     std::lock_guard<std::mutex> hook_lk(abort_hooks_mutex_);
-    abort_hooks_.emplace(hook_id, hook);
-    primary_->registerAbortHook(hook_id, hook);
+    abort_hooks_.emplace(hook_id, wrapped);
+    primary_->registerAbortHook(hook_id, wrapped);
     std::lock_guard<std::mutex> pair_lk(pair_mu_);
     for (auto& [_, channel] : pair_comms_) {
-      channel->registerAbortHook(hook_id, hook);
+      channel->registerAbortHook(hook_id, wrapped);
     }
   }
   void unregisterAbortHook(int64_t hook_id) override {
-    // Keep the erased hook alive until locks are released so its destructor
-    // (which may acquire the Python GIL for Python callbacks) never runs
-    // under abort_hooks_mutex_ or pair_mu_.
+    // Keep the erased wrapper alive until locks are released so the shared
+    // hook destructor (which may acquire the Python GIL for Python callbacks)
+    // never runs under abort_hooks_mutex_ or pair_mu_.
     AbortHook removed;
     {
       std::lock_guard<std::mutex> hook_lk(abort_hooks_mutex_);
