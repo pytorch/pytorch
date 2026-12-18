@@ -679,6 +679,220 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
     def test_allreduce_basics_cuda(self):
         self._test_allreduce_basics(lambda t: t.clone().cuda())
 
+    def _rank_dependent_layout(self, t):
+        # Odd ranks hold the same values as even ranks, in column-major storage.
+        return t.t().contiguous().t() if self.rank % 2 else t.clone()
+
+    def _test_allreduce_mixed_strides(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float).reshape(2, 3)
+        x = fn(self._rank_dependent_layout(v))
+        strides = x.stride()
+        pg.allreduce([x]).wait()
+        self.assertEqual(v * self.world_size, x)
+        self.assertEqual(strides, x.stride())
+
+    @requires_gloo()
+    def test_allreduce_mixed_strides(self):
+        self._test_allreduce_mixed_strides(lambda t: t)
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_allreduce_mixed_strides_cuda(self):
+        self._test_allreduce_mixed_strides(lambda t: t.cuda())
+
+    def _test_allreduce_noncontiguous_same_layout(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float).reshape(2, 3)
+
+        # Transposed view: non-contiguous but dense, same strides on all ranks.
+        x = fn(v.clone()).t()
+        pg.allreduce([x]).wait()
+        self.assertEqual(v.t() * self.world_size, x)
+
+        # Every other column: non-contiguous and not dense. The skipped
+        # columns must be left untouched.
+        base = fn(torch.full((2, 6), -1.0))
+        x = base[:, ::2]
+        x.copy_(v)
+        pg.allreduce([x]).wait()
+        self.assertEqual(v * self.world_size, x)
+        self.assertEqual(torch.full((2, 3), -1.0), base[:, 1::2])
+
+    @requires_gloo()
+    def test_allreduce_noncontiguous_same_layout(self):
+        self._test_allreduce_noncontiguous_same_layout(lambda t: t)
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_allreduce_noncontiguous_same_layout_cuda(self):
+        self._test_allreduce_noncontiguous_same_layout(lambda t: t.cuda())
+
+    def _test_broadcast_mixed_strides(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float).reshape(2, 3)
+        for root in range(self.world_size):
+            x = fn(
+                self._rank_dependent_layout(
+                    v if root == self.rank else -torch.ones_like(v)
+                )
+            )
+            opts = c10d.BroadcastOptions()
+            opts.rootRank = root
+            pg.broadcast([x], opts).wait()
+            self.assertEqual(v, x)
+
+    @requires_gloo()
+    def test_broadcast_mixed_strides(self):
+        self._test_broadcast_mixed_strides(lambda t: t)
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_broadcast_mixed_strides_cuda(self):
+        self._test_broadcast_mixed_strides(lambda t: t.cuda())
+
+    def _test_reduce_mixed_strides(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float).reshape(2, 3)
+        for root in range(self.world_size):
+            x = fn(self._rank_dependent_layout(v))
+            opts = c10d.ReduceOptions()
+            opts.rootRank = root
+            pg.reduce([x], opts).wait()
+            if root == self.rank:
+                self.assertEqual(v * self.world_size, x)
+
+    @requires_gloo()
+    def test_reduce_mixed_strides(self):
+        self._test_reduce_mixed_strides(lambda t: t)
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_reduce_mixed_strides_cuda(self):
+        self._test_reduce_mixed_strides(lambda t: t.cuda())
+
+    def _test_scatter_mixed_strides(self, fn):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float).reshape(2, 3)
+        for root in range(self.world_size):
+            x = fn(self._rank_dependent_layout(-torch.ones_like(v)))
+            opts = c10d.ScatterOptions()
+            opts.rootRank = root
+            if root == self.rank:
+                inputs = [
+                    fn(self._rank_dependent_layout(v + i))
+                    for i in range(self.world_size)
+                ]
+                pg.scatter([x], [inputs], opts).wait()
+            else:
+                pg.scatter([x], [], opts).wait()
+            self.assertEqual(v + self.rank, x)
+
+    @requires_gloo()
+    def test_scatter_mixed_strides(self):
+        self._test_scatter_mixed_strides(lambda t: t)
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_scatter_mixed_strides_cuda(self):
+        self._test_scatter_mixed_strides(lambda t: t.cuda())
+
+    def _test_autograd_and_inference_tensors(self, device):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        v = torch.arange(6, dtype=torch.float, device=device).reshape(2, 3)
+
+        # Each returns a tensor equal to c * v; all but the first are
+        # non-contiguous. Gloo's writes bypass autograd and the version counter,
+        # so the staging copies and the AVG division must too, for every
+        # layout: no in-place error, no inference-tensor error, no bump.
+        def contiguous_leaf(c):
+            return (c * v).requires_grad_()
+
+        def leaf_view(c):
+            return (c * v).t().contiguous().requires_grad_().t()
+
+        def parameter(c):
+            return torch.nn.Parameter((c * v).t().contiguous().t())
+
+        def inference_tensor(c):
+            with torch.inference_mode():
+                return (c * v).t().contiguous().t()
+
+        for factory in (leaf_view, parameter, inference_tensor):
+            self.assertFalse(factory(1).is_contiguous())
+
+        def version(x):
+            return None if x.is_inference() else x._version
+
+        def check(x, old_version, expected):
+            if expected is not None:
+                self.assertEqual(expected, x.detach())
+            if old_version is not None:
+                self.assertEqual(old_version, x._version)
+
+        for factory in (contiguous_leaf, leaf_view, parameter, inference_tensor):
+            x = factory(1)
+            old_version = version(x)
+            pg.allreduce([x]).wait()
+            check(x, old_version, v * self.world_size)
+
+            x = factory(1)
+            old_version = version(x)
+            opts = c10d.AllreduceOptions()
+            opts.reduceOp = c10d.ReduceOp.AVG
+            pg.allreduce([x], opts).wait()
+            check(x, old_version, v)
+
+            x = factory(1 if self.rank == 0 else -1)
+            old_version = version(x)
+            opts = c10d.BroadcastOptions()
+            opts.rootRank = 0
+            pg.broadcast([x], opts).wait()
+            check(x, old_version, v)
+
+            x = factory(1)
+            old_version = version(x)
+            opts = c10d.ReduceOptions()
+            opts.rootRank = 0
+            opts.reduceOp = c10d.ReduceOp.AVG
+            pg.reduce([x], opts).wait()
+            check(x, old_version, v if self.rank == 0 else None)
+
+            x = factory(-1)
+            old_version = version(x)
+            opts = c10d.ScatterOptions()
+            opts.rootRank = 0
+            inputs = [[v + i for i in range(self.world_size)]] if self.rank == 0 else []
+            pg.scatter([x], inputs, opts).wait()
+            check(x, old_version, v + self.rank)
+
+    @requires_gloo()
+    def test_autograd_and_inference_tensors(self):
+        self._test_autograd_and_inference_tensors("cpu")
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_autograd_and_inference_tensors_cuda(self):
+        self._test_autograd_and_inference_tensors("cuda")
+
     def _test_allreduce_stress(self, inputs):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_gloo(

@@ -900,16 +900,22 @@ class AsyncBroadcastWork : public ProcessGroupGloo::AsyncWork {
   const uint32_t tag;
 
   void broadcast(at::Tensor tensor) {
-    if (tensor.is_complex()) {
-      tensor = at::view_as_real(tensor);
-    }
-    const auto& scalarType = tensor.scalar_type();
+    // Gloo sends raw storage in memory order, so ranks holding the same
+    // logical tensor with different strides must use a contiguous buffer.
+    const bool isRoot = context_->rank == rootRank;
+    const auto buffer =
+        isRoot ? contiguousForGloo(tensor) : contiguousOutputForGloo(tensor);
+    auto data = buffer.is_complex() ? at::view_as_real(buffer) : buffer;
+    const auto& scalarType = data.scalar_type();
     gloo::BroadcastOptions opts(context_);
     opts.setRoot(rootRank);
     opts.setTag(tag);
     opts.setTimeout(getTimeout());
-    GENERATE_ALL_TYPES(scalarType, setOutput, opts, tensor);
+    GENERATE_ALL_TYPES(scalarType, setOutput, opts, data);
     gloo::broadcast(opts);
+    if (!isRoot) {
+      copyFromGloo(tensor, buffer);
+    }
   }
 
   const std::vector<at::Tensor> getInputTensors() override {
@@ -954,7 +960,7 @@ class AsyncBroadcastCUDAWork : public AsyncBroadcastWork {
     initializeStreamsEvents(inputs, streams, events);
 
     // Create pinned host side tensors.
-    tmp = pinnedLike(inputs[rootTensor]);
+    tmp = pinnedContiguousLike(inputs[rootTensor]);
     c10::OptionalStreamGuard guard;
     if (context_->rank == rootRank) {
       guard.reset_stream(streams[rootTensor]);
@@ -975,7 +981,7 @@ class AsyncBroadcastCUDAWork : public AsyncBroadcastWork {
     c10::OptionalStreamGuard guard;
     for (const auto i : c10::irange(inputs.size())) {
       guard.reset_stream(streams[i]);
-      inputs[i].copy_(tmp, /* non_blocking */ true);
+      copyFromGloo(inputs[i], tmp, /*non_blocking=*/true);
       events[i].record(streams[i]);
     }
   }
@@ -1241,6 +1247,14 @@ class AsyncReduceWork : public ProcessGroupGloo::AsyncWork {
   const uint32_t tag;
 
   void reduce(std::vector<at::Tensor>& tensors) {
+    // Gloo reduces raw storage in memory order, so ranks holding the same
+    // logical tensor with different strides must reduce a contiguous buffer.
+    std::vector<at::Tensor> buffers = {contiguousForGloo(tensors[0])};
+    reduceContiguous(buffers);
+    copyFromGloo(tensors[0], buffers[0]);
+  }
+
+  void reduceContiguous(std::vector<at::Tensor>& tensors) {
     auto tensor = tensors[0];
     if (tensor.is_complex()) {
       TORCH_CHECK(
@@ -1259,8 +1273,11 @@ class AsyncReduceWork : public ProcessGroupGloo::AsyncWork {
     GENERATE_ALL_TYPES(scalarType, setOutput, opts, tensor);
     gloo::reduce(opts);
 
-    // Gloo doesn't support AVG so we use SUM + division.
+    // Gloo doesn't support AVG so we use SUM + division. The division is part
+    // of the collective's result, so like gloo's own writes it must not be
+    // seen by autograd or the version counter.
     if (reduceOp == ReduceOp::AVG) {
+      at::AutoDispatchBelowADInplaceOrView guard;
       tensors[0] /= context_->size;
     }
   }
@@ -1320,7 +1337,7 @@ class AsyncReduceCUDAWork : public AsyncReduceWork {
     c10::OptionalStreamGuard guard;
     for (const auto i : c10::irange(inputs.size())) {
       guard.reset_stream(streams[i]);
-      tmp.push_back(pinnedLike(inputs[i]).copy_(inputs[i], true));
+      tmp.push_back(pinnedContiguousLike(inputs[i]).copy_(inputs[i], true));
     }
   }
 
@@ -1337,7 +1354,7 @@ class AsyncReduceCUDAWork : public AsyncReduceWork {
     c10::OptionalStreamGuard guard;
     for (const auto i : c10::irange(inputs.size())) {
       guard.reset_stream(streams[i]);
-      inputs[i].copy_(tmp[i], /* non_blocking */ true);
+      copyFromGloo(inputs[i], tmp[i], /*non_blocking=*/true);
       events[i].record(streams[i]);
     }
   }
@@ -2131,14 +2148,23 @@ class AsyncScatterWork : public ProcessGroupGloo::AsyncWork {
     opts.setTag(tag);
     opts.setTimeout(getTimeout());
 
+    // Gloo moves raw storage in memory order, so ranks holding the same
+    // logical tensors with different strides must use contiguous buffers.
     // Set list of input tensors on root process
+    std::vector<at::Tensor> inputBuffers;
     if (context_->rank == root) {
-      GENERATE_ALL_TYPES(scalarType, setInputs, opts, inputs[0]);
+      inputBuffers.reserve(inputs[0].size());
+      for (const auto& t : inputs[0]) {
+        inputBuffers.push_back(contiguousForGloo(t));
+      }
+      GENERATE_ALL_TYPES(scalarType, setInputs, opts, inputBuffers);
     }
 
     // Set single output tensor on all processes
-    GENERATE_ALL_TYPES(scalarType, setOutput, opts, outputs[0]);
+    auto outputBuffer = contiguousOutputForGloo(outputs[0]);
+    GENERATE_ALL_TYPES(scalarType, setOutput, opts, outputBuffer);
     gloo::scatter(opts);
+    copyFromGloo(outputs[0], outputBuffer);
   }
 
   const std::vector<at::Tensor> getInputTensors() override {
@@ -2177,13 +2203,13 @@ class AsyncScatterCUDAWork : public AsyncScatterWork {
       tmpInputs[i].reserve(inputs[i].size());
       for (const auto j : c10::irange(inputs[i].size())) {
         tmpInputs[i].push_back(
-            pinnedLike(inputs[i][j]).copy_(inputs[i][j], true));
+            pinnedContiguousLike(inputs[i][j]).copy_(inputs[i][j], true));
       }
     }
 
     tmpOutputs.reserve(outputs.size());
     for (auto& output : outputs) {
-      tmpOutputs.push_back(pinnedLike(output));
+      tmpOutputs.push_back(pinnedContiguousLike(output));
     }
   }
 
@@ -2203,7 +2229,7 @@ class AsyncScatterCUDAWork : public AsyncScatterWork {
     c10::OptionalStreamGuard guard;
     for (const auto i : c10::irange(outputs.size())) {
       guard.reset_stream(outputStreams[i]);
-      outputs[i].copy_(tmpOutputs[i], /* non_blocking */ true);
+      copyFromGloo(outputs[i], tmpOutputs[i], /*non_blocking=*/true);
       outputEvents[i].record(outputStreams[i]);
     }
   }
