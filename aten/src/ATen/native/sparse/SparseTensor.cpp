@@ -4,6 +4,7 @@
 #include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/SparseCsrTensorUtils.h>
 #include <ATen/SparseTensorImpl.h>
 #include <ATen/native/SparseTensorUtils.h>
@@ -405,6 +406,8 @@ void _validate_sparse_coo_tensor_args(
         values.is_pinned(),
         ")");
   }
+
+  at::detail::check_size_nonnegative(size);
 
   // Check to make sure all indices are within the boundaries of `size`
   if (indices.numel() > 0) {
