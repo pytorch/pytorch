@@ -2713,7 +2713,7 @@ class CppKernel(Kernel):
                 in_reduction: bool = False,
             ):
                 if _loop_nest.loops is None or depth == len(_loop_nest.loops):  # type: ignore[arg-type]
-                gen_kernel(_loop_nest)
+                    gen_kernel(_loop_nest)
                 else:
                     gen_loop_with_reduction(_loop_nest, depth, in_reduction)
 
