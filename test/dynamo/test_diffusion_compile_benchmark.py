@@ -41,8 +41,8 @@ skipIfWrappedByDynamo = skipIfTorchDynamo("the benchmark runner manages compilat
 class TestDiffusionCompileBenchmark(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def _toy_scenarios(self, modes):
-        recipe = benchmark.BENCHMARKS["toy"]
+    def _scenario(self, name, mode="eager"):
+        recipe = benchmark.RECIPES[name]
         execution = benchmark.ExecutionConfig(
             backend="eager",
             cudagraphs=False,
@@ -53,12 +53,10 @@ class TestDiffusionCompileBenchmark(TestCase):
             dtype="float32",
             num_threads=1,
         )
-        return [
-            benchmark.Scenario(
-                recipe.model, recipe.workload, execution, mode, recipe.loader
-            )
-            for mode in modes
-        ]
+        return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
+
+    def _toy_scenarios(self, modes):
+        return [self._scenario("toy", mode) for mode in modes]
 
     def _success_result(self, scenario):
         return {
@@ -97,6 +95,12 @@ class TestDiffusionCompileBenchmark(TestCase):
             "output_check": "not requested",
         }
 
+    def _mock_toy_loader(self, **kwargs):
+        recipe = dataclasses.replace(
+            benchmark.RECIPES["toy"], loader=mock.Mock(**kwargs)
+        )
+        return mock.patch.dict(benchmark.RECIPES, toy=recipe)
+
     def test_invalid_mode_and_missing_region(self):
         model = torch.nn.Linear(2, 2)
         with self.assertRaisesRegex(ValueError, "invalid compilation mode"):
@@ -112,7 +116,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         with self.assertRaisesRegex(ValueError, "CUDA graphs require the inductor"):
             benchmark._compile_kwargs("eager", True)
 
-        scenario = self._toy_scenarios(("eager",))[0]
+        scenario = self._scenario("toy")
         invalid_workload = dataclasses.replace(
             scenario.workload, output_boundary="unspecified"
         )
@@ -221,7 +225,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertEqual(first_value, second_value)
 
     def test_device_initializes_before_setup_timing(self):
-        scenario = self._toy_scenarios(("eager",))[0]
+        scenario = self._scenario("toy")
         scenario = dataclasses.replace(
             scenario,
             execution=dataclasses.replace(
@@ -245,9 +249,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             mock.patch.object(
                 benchmark, "_reset_device_memory", side_effect=record("reset")
             ),
-            mock.patch.object(
-                benchmark, "_load_toy", side_effect=RuntimeError("reached model setup")
-            ),
+            self._mock_toy_loader(side_effect=RuntimeError("reached model setup")),
             self.assertRaisesRegex(RuntimeError, "reached model setup"),
         ):
             benchmark.execute_scenario(scenario)
@@ -354,7 +356,7 @@ class TestDiffusionCompileBenchmark(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             success_path = root / "success.json"
-            success_value = self._success_result(self._toy_scenarios(("eager",))[0])
+            success_value = self._success_result(self._scenario("toy"))
             success_value["scenario_id"] = "success"
             success_code = (
                 "from pathlib import Path; "
@@ -445,7 +447,7 @@ class TestDiffusionCompileBenchmark(TestCase):
                     wait(process)
 
     def test_measured_outputs_are_released_between_requests(self):
-        scenario = self._toy_scenarios(("eager",))[0]
+        scenario = self._scenario("toy")
         scenario = dataclasses.replace(
             scenario,
             execution=dataclasses.replace(
@@ -465,14 +467,14 @@ class TestDiffusionCompileBenchmark(TestCase):
             pipeline, torch.nn.Identity(), lambda: ((), {}), ("images",)
         )
         with (
-            mock.patch.object(benchmark, "_load_toy", return_value=loaded),
+            self._mock_toy_loader(return_value=loaded),
             torch.random.fork_rng(devices=[]),
         ):
             benchmark.execute_scenario(scenario)
         self.assertEqual(len(outputs), 5)
 
     def test_steady_state_recompilation_is_rejected(self):
-        scenario = self._toy_scenarios(("full",))[0]
+        scenario = self._scenario("toy", "full")
         scenario = dataclasses.replace(
             scenario,
             execution=dataclasses.replace(
@@ -487,7 +489,7 @@ class TestDiffusionCompileBenchmark(TestCase):
 
         loaded = benchmark.LoadedPipeline(model, model, make_request, ())
         with (
-            mock.patch.object(benchmark, "_load_toy", return_value=loaded),
+            self._mock_toy_loader(return_value=loaded),
             self.assertRaisesRegex(RuntimeError, "during steady-state measurement"),
         ):
             benchmark.execute_scenario(scenario)
@@ -661,7 +663,10 @@ class TestDiffusionCompileBenchmark(TestCase):
         ),
     )
     def test_prefetch_excludes_unused_weights(self, name, needed, unused):
-        artifacts = benchmark.BENCHMARKS[name].model.artifacts
+        model = benchmark.RECIPES[name].model
+        artifacts = model.artifacts
+        self.assertEqual(artifacts[0].repo_id, model.checkpoint)
+        self.assertEqual(artifacts[0].revision, model.revision)
         snapshot = mock.Mock(return_value="snapshot")
         download = mock.Mock(return_value="file")
         hub = SimpleNamespace(snapshot_download=snapshot, hf_hub_download=download)
@@ -688,16 +693,67 @@ class TestDiffusionCompileBenchmark(TestCase):
         ]
         self.assertEqual([call.kwargs for call in download.call_args_list], files)
 
-    def test_auraflow_uses_prefetched_config(self):
-        recipe = benchmark.BENCHMARKS["auraflow"]
-        scenario = dataclasses.replace(
-            self._toy_scenarios(("eager",))[0],
-            model=recipe.model,
-            workload=recipe.workload,
-            loader=recipe.loader,
-        )
+    def test_distinct_artifact_revisions(self):
+        base = benchmark.RECIPES["wan"].model.artifacts[0]
+        other = dataclasses.replace(base, revision="another-revision")
+        self.assertNotEqual(base.key, other.key)
+
+    def test_scenario_round_trip(self):
+        scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
         self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
+        other = dataclasses.replace(scenario.execution, dtype="float16")
+        self.assertNotEqual(
+            scenario.scenario_id,
+            dataclasses.replace(scenario, execution=other).scenario_id,
+        )
+
+    def test_toy_request_is_repeatable_without_gradients(self):
+        recipe = benchmark.RECIPES["toy"]
+        with torch.random.fork_rng(devices=[]), torch.enable_grad():
+            loaded = recipe.loader(self._scenario("toy"), {}, "cpu", torch.float32)
+            args, kwargs = loaded.make_request()
+            first = loaded.pipeline(*args, **kwargs)["images"]
+            args, kwargs = loaded.make_request()
+            second = loaded.pipeline(*args, **kwargs)["images"]
+        self.assertFalse(first.requires_grad)
+        self.assertEqual(first, second)
+
+    @parametrize(
+        "name,pipeline_name,fields",
+        (
+            ("tiny_stable_diffusion", "StableDiffusionPipeline", ("images", "frames")),
+            ("ltx", "LTXConditionPipeline", ("frames",)),
+            ("flux", "FluxPipeline", ("images", "frames")),
+        ),
+    )
+    def test_pipeline_uses_pinned_snapshot(self, name, pipeline_name, fields):
+        recipe = benchmark.RECIPES[name]
+        scenario = self._scenario(name)
+        pipeline_cls = mock.Mock()
+        diffusers = SimpleNamespace(**{pipeline_name: pipeline_cls})
+        paths = {recipe.model.artifacts[0].key: "snapshot"}
+        with mock.patch.dict(sys.modules, {"diffusers": diffusers}):
+            pipeline = pipeline_cls.from_pretrained.return_value
+            pipeline.to.return_value = pipeline
+            pipeline.components = {}
+            pipeline.scheduler.config = {}
+            loaded = recipe.loader(scenario, paths, "cpu", torch.float32)
+        options = {"safety_checker": None} if name == "tiny_stable_diffusion" else {}
+        pipeline_cls.from_pretrained.assert_called_once_with(
+            "snapshot", torch_dtype=torch.float32, **options
+        )
+        self.assertIs(loaded.component, getattr(pipeline, recipe.model.component_attr))
+        self.assertEqual(loaded.output_fields, fields)
+
+    def test_video_dependencies(self):
+        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
+        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
+        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+
+    def test_auraflow_uses_prefetched_config(self):
+        recipe = benchmark.RECIPES["auraflow"]
+        scenario = self._scenario("auraflow")
         base, gguf = recipe.model.artifacts
         paths = {base.key: "pinned-base", gguf.key: "pinned.gguf"}
         diffusers = SimpleNamespace(
@@ -709,12 +765,15 @@ class TestDiffusionCompileBenchmark(TestCase):
             mock.patch.dict(sys.modules, {"diffusers": diffusers}),
             mock.patch.object(benchmark, "_finish_loading"),
         ):
-            benchmark._load_auraflow(scenario, paths, "cpu", torch.float32)
-        kwargs = diffusers.AuraFlowTransformer2DModel.from_single_file.call_args.kwargs
-        self.assertEqual(kwargs["config"], paths[base.key])
-        self.assertEqual(kwargs["subfolder"], "transformer")
-        self.assertTrue(kwargs["local_files_only"])
-        self.assertEqual(kwargs["torch_dtype"], torch.float32)
+            recipe.loader(scenario, paths, "cpu", torch.float32)
+        diffusers.AuraFlowTransformer2DModel.from_single_file.assert_called_once_with(
+            paths[gguf.key],
+            config=paths[base.key],
+            subfolder="transformer",
+            local_files_only=True,
+            quantization_config=diffusers.GGUFQuantizationConfig.return_value,
+            torch_dtype=torch.float32,
+        )
         diffusers.GGUFQuantizationConfig.assert_called_once_with(
             compute_dtype=torch.float32
         )
@@ -727,13 +786,8 @@ class TestDiffusionCompileBenchmark(TestCase):
     def test_wan_request_contract(self):
         from PIL import Image
 
-        recipe = benchmark.BENCHMARKS["wan"]
-        scenario = dataclasses.replace(
-            self._toy_scenarios(("eager",))[0],
-            model=recipe.model,
-            workload=recipe.workload,
-            loader=recipe.loader,
-        )
+        recipe = benchmark.RECIPES["wan"]
+        scenario = self._scenario("wan")
         model, image = recipe.model.artifacts
         paths = {model.key: "pinned-model", image.key: "pinned-image.png"}
         diffusers = SimpleNamespace(
@@ -750,7 +804,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             mock.patch.object(Image, "open", return_value=source) as open_image,
             mock.patch.object(benchmark, "_finish_loading") as finish,
         ):
-            benchmark._load_wan(scenario, paths, "cpu", torch.bfloat16)
+            recipe.loader(scenario, paths, "cpu", torch.bfloat16)
         open_image.assert_called_once_with(paths[image.key])
         encoder.from_pretrained.assert_called_once_with(
             paths[model.key], subfolder="image_encoder", torch_dtype=torch.float32
@@ -808,7 +862,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             recorded = benchmark._relevant_environment()
         expected = {"OMP_NUM_THREADS": "2", "TORCHINDUCTOR_MAX_AUTOTUNE": "1"}
         self.assertEqual(recorded, expected)
-        result = self._success_result(self._toy_scenarios(("eager",))[0])
+        result = self._success_result(self._scenario("toy"))
         result["environment"] = recorded
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.csv"
