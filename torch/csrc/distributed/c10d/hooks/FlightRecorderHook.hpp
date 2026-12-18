@@ -104,13 +104,10 @@ class TORCH_API FlightRecorderHook
   void remove();
 
   // Re-enables dumping/signaling after recovery; called automatically on
-  // ProcessGroup::reconfigure(). Call without the GIL; may wait up to
-  // TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
+  // ProcessGroup::reconfigure(). Call without the GIL; waits for any in-flight
+  // dump, then up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC for in-flight signal or
+  // store I/O.
   static void rearm(const Backend& backend);
-
-  // Wait (bounded) for in-flight dumps and disable stack traces during exit.
-  // Call without the GIL.
-  static void atInterpreterExit();
 
  private:
   // The backend serving one device type of the group. A group can mix
@@ -210,5 +207,11 @@ class TORCH_API FlightRecorderHook
   // getFutureResult() failed unexpectedly; warn only once.
   std::atomic<bool> warned_future_result_{false};
 };
+
+namespace detail {
+// Wait (bounded) for in-flight dumps and disable stack traces during exit.
+// Call without the GIL.
+TORCH_API void flightRecorderHookAtInterpreterExit();
+} // namespace detail
 
 } // namespace c10d

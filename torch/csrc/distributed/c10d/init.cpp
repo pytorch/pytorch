@@ -5521,7 +5521,12 @@ global_ranks maps the group's ranks to world ranks; it names the per-rank
 dump file and is published as the group's membership. Leave it empty only
 for a backend that fills in Options::global_ranks_in_group itself -- a
 group with no mapping from either source publishes none rather than
-fabricating 0..size-1, which would collide the dump files of a subgroup.)")
+fabricating 0..size-1, which would collide the dump files of a subgroup.
+
+When TORCH_FR_DUMP_ON_TIMEOUT is enabled and the group has more than one
+rank, a process-wide background watcher listens on the root store (using a
+dedicated TCPStore connection when backed by TCPStore) so healthy ranks
+dump their traces when a peer fails and broadcasts a dump signal.)")
       .def(
           "remove",
           &::c10d::FlightRecorderHook::remove,
@@ -5545,7 +5550,7 @@ trace file.)");
   // Holds interpreter shutdown for a dump in progress, which may still need
   // the GIL for stack traces.
   py::module_::import("atexit").attr("register")(py::cpp_function(
-      []() { ::c10d::FlightRecorderHook::atInterpreterExit(); },
+      []() { ::c10d::detail::flightRecorderHookAtInterpreterExit(); },
       py::call_guard<py::gil_scoped_release>()));
 
   py::class_<::c10d::NanCheckHook, std::shared_ptr<::c10d::NanCheckHook>>(

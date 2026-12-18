@@ -311,10 +311,7 @@ bool dumpOnTimeout() {
   return enabled;
 }
 
-enum class DumpTrigger {
-  Failure,
-  PeerSignal,
-};
+enum class DumpTrigger { Failure, PeerSignal };
 
 void dumpTraceOnce(
     const std::string& backend,
@@ -549,6 +546,16 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
     if (dynamic_cast<TCPStore*>(root.get()) != nullptr) {
       auto io = dedicatedStore(*root);
       if (!io) {
+        c10::intrusive_ptr<Store> dropped;
+        auto& hs = hookState();
+        {
+          std::scoped_lock lock(hs.poller_mutex, state->mutex);
+          if (hs.poller == state) {
+            hs.poller.reset();
+          }
+          state->stop = true;
+          dropped = std::exchange(state->store, nullptr);
+        }
         return;
       }
       cloned = std::move(io.owned);
@@ -651,7 +658,7 @@ void stopDumpSignalPoller(int64_t hook_id) {
 
 } // namespace
 
-void FlightRecorderHook::atInterpreterExit() {
+void detail::flightRecorderHookAtInterpreterExit() {
   if (!hook_attached.load()) {
     return;
   }
@@ -1147,6 +1154,13 @@ void dumpTraceOnce(
     hs.dump_signal_sent = true;
   }
   LOG(ERROR) << "FlightRecorderHook: dumping trace on " << reason;
+  auto dec_dumps_in_progress = [&hs]() noexcept {
+    {
+      std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
+      --hs.dumps_in_progress.count;
+    }
+    hs.dumps_in_progress.done.notify_all();
+  };
   while (true) {
     {
       std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
@@ -1155,15 +1169,13 @@ void dumpTraceOnce(
           include_stack_traces && !interpreter_exiting.load();
     }
     const auto status = runBoundedAsync(
-        wait, [include_stack_traces, only_active, backend, generation, &hs]() {
-          auto finish = c10::make_scope_exit([&hs]() noexcept {
-            {
-              std::lock_guard<std::mutex> progress_lock(
-                  hs.dumps_in_progress.mutex);
-              --hs.dumps_in_progress.count;
-            }
-            hs.dumps_in_progress.done.notify_all();
-          });
+        wait,
+        [include_stack_traces,
+         only_active,
+         backend,
+         generation,
+         dec_dumps_in_progress]() {
+          auto finish = c10::make_scope_exit(dec_dumps_in_progress);
           try {
             bool skipped_stale = false;
             detail::FrDumpOptions opts;
@@ -1190,11 +1202,7 @@ void dumpTraceOnce(
           }
         });
     if (status == AsyncStatus::Failed) {
-      {
-        std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
-        --hs.dumps_in_progress.count;
-      }
-      hs.dumps_in_progress.done.notify_all();
+      dec_dumps_in_progress();
       return;
     }
     if (status == AsyncStatus::Completed) {
@@ -1217,9 +1225,10 @@ void dumpTraceOnce(
 void FlightRecorderHook::rearm(const Backend& backend) {
   auto& hs = hookState();
   const std::chrono::milliseconds bound{hs.dump_wait_ms.load()};
-  const auto deadline = std::chrono::steady_clock::now() + bound;
+  std::chrono::steady_clock::time_point deadline;
   {
     std::unique_lock<std::mutex> lock(hs.dump_mutex);
+    deadline = std::chrono::steady_clock::now() + bound;
     // An in-flight broadcast landing after the baseline would read as a new
     // signal. Bounded: the caller may hold backend locks.
     if (!hs.broadcast_done.wait_until(
