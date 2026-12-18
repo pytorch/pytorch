@@ -131,7 +131,7 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
                 "use_auto_wrap": [False, True],
             },
             self._test_ignored_modules_transformer,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
     def _test_ignored_modules_transformer(
@@ -139,7 +139,7 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
         use_orig_params: bool,
         ignore_modules: bool,  # as opposed to `ignored_states`
         use_auto_wrap: bool,
-        device: torch.device,
+        device: str,
     ):
         # Initialize an FSDP-wrapped transformer model that has FSDP ignore
         # the `nn.Transformer` module's parameters
@@ -209,11 +209,11 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
                 "ignore_modules": [True, False],
             },
             self._test_ignored_modules_nested,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
     def _test_ignored_modules_nested(
-        self, use_orig_params: bool, ignore_modules: bool, device: torch.device
+        self, use_orig_params: bool, ignore_modules: bool, device: str
     ):
         # Initialize an FSDP-wrapped nested model that first wraps the nested
         # sequential's second linear layer (`layer1[1]`) and then wraps the
@@ -263,12 +263,10 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
                 "ignore_bias": [True, False],
             },
             self._test_ignored_states_auto_wrap,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
-    def _test_ignored_states_auto_wrap(
-        self, policy, ignore_bias: bool, device: torch.device
-    ):
+    def _test_ignored_states_auto_wrap(self, policy, ignore_bias: bool, device: str):
         model = Model().to(device)
         ignored_states = [model.layer1[1].weight]
         if ignore_bias:
@@ -308,7 +306,7 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
     def test_ignored_modules_invalid(self, device):
         """Tests that passing an FSDP module as an ignored module or the
         top-level module itself errors."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = Model().to(device)
         wrap_cls = FSDP
         model.layer1 = wrap_cls(model.layer1)
@@ -347,14 +345,14 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
                 "ignore_modules": [True, False],
             },
             self._test_diff_ignored_modules_across_ranks,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
     def _test_diff_ignored_modules_across_ranks(
         self,
         pass_ignored_modules_to_root: bool,
         ignore_modules: bool,
-        device: torch.device,
+        device: str,
     ):
         # To exercise different `FlatParameter` enumerations across ranks,
         # we wrap `layer3` with FSDP, where `layer3` is registered as a module
@@ -396,7 +394,7 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("ignore_modules", [True, False])
     def test_ignored_modules_not_under_wrapped_root(self, device, ignore_modules: bool):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = Model().to(device)
         ignored_modules = list(model.layer1.children())[1:]
 
@@ -433,10 +431,10 @@ class TestFSDPIgnoredModules(FSDPTestContinuous):
         self.run_subtests(
             {"ignore_modules": [True, False]},
             self._test_ignored_states_check,
-            device=torch.device(torch.device(device).type, self.rank),
+            device=torch.device(device).type,
         )
 
-    def _test_ignored_states_check(self, ignore_modules: bool, device: torch.device):
+    def _test_ignored_states_check(self, ignore_modules: bool, device: str):
         model = Model().to(device)
         ignored_modules = list(model.layer1.children())[1:]
         ignored_params = {p for m in ignored_modules for p in m.parameters()}
