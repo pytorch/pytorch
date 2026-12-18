@@ -3215,7 +3215,8 @@ def _abort_process_group(
             for pg_to_abort in sorted(
                 _world.pg_names, key=lambda x: _world.pg_names[x], reverse=True
             ):
-                _abort_nccl_ep_and_process_group(pg_to_abort)
+                _abort_nccl_ep_for_process_group(pg_to_abort)
+                pg_to_abort.abort()
 
         # Only after the aborts: the NVSHMEM release synchronizes the device,
         # which would wait on hung NCCL kernels before the abort.

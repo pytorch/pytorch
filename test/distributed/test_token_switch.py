@@ -11,11 +11,13 @@ import threading
 import time
 import unittest
 from dataclasses import dataclass
+from datetime import timedelta
 from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+from torch._C._distributed_c10d import ReconfigureOptions
 from torch.distributed._token_switch import (
     _import_mori,
     _import_nccl_ep,
@@ -31,6 +33,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     MultiProcessTestCase,
+    requires_nccl_version,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
@@ -137,6 +140,7 @@ with patch.dict(sys.modules, {"nccl": None, "nccl.ep": None}):
         checks.assertTrue(hasattr(native, "_NcclEpGroup"))
 """)
 
+    @requires_nccl_ep()
     def test_release_nccl_ep_ignores_non_process_group(self):
         _import_nccl_ep()
         mock_pg = object()
@@ -2197,6 +2201,116 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
             finally:
                 borrow.release()
             switch.close()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+    def _reconfigure_options(
+        self,
+        store: dist.Store,
+        group: dist.ProcessGroup,
+        uuid: int,
+        timeout: timedelta,
+    ) -> ReconfigureOptions:
+        key = f"token_switch_reconfigure/{uuid}"
+        store.set(f"{key}/{self.rank}", group.get_reconfigure_handle())
+        opts = ReconfigureOptions()
+        opts.uuid = uuid
+        opts.handles = [
+            store.get(f"{key}/{rank}").decode() for rank in range(self.world_size)
+        ]
+        opts.timeout = timeout
+        return opts
+
+    @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
+    @skip_if_lt_x_gpu(2)
+    def test_reconfigure_after_abort_and_borrow_abandon_with_registered_memory(self):
+        # Verify reconfigure() succeeds after both a clean comm abort and a
+        # borrow drain-timeout abandon even when memoryRegistrationHandles_ and
+        # registeredMemPools_ hold live allocations.
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        timeout = timedelta(seconds=30)
+        store = dist.FileStore(self.file_name, self.world_size)
+        store.set_timeout(timeout)
+        dist.init_process_group(
+            backend="nccl2",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+            timeout=timeout,
+            enable_reconfigure=True,
+            device_id=device,
+        )
+        ep = _import_nccl_ep()
+        expected_sum = sum(range(1, self.world_size + 1))
+        try:
+            group = dist.group.WORLD
+            group.reconfigure(
+                self._reconfigure_options(store, group, 1, timeout)
+            ).wait()
+            backend = group._get_backend(device)
+            self.assertNotEqual(backend.comm_ptr, 0)
+
+            pool = torch.cuda.MemPool()
+            backend.register_mem_pool(pool)
+            with torch.cuda.use_mem_pool(pool):
+                live = torch.ones(1024, device=device)
+
+            # (a) Reconfigure after backend.abort() (revokes comm when reconfigurable)
+            # with a live registered segment.
+            backend.abort()
+            self.assertIsNone(ep._borrow_comm_for_testing(group))
+            group.reconfigure(
+                self._reconfigure_options(store, group, 2, timeout)
+            ).wait()
+            self.assertNotEqual(backend.comm_ptr, 0)
+            t = torch.tensor([self.rank + 1], device=device)
+            dist.all_reduce(t, group=group)
+            self.assertEqual(int(t.item()), expected_sum)
+
+            # (b1) Reconfigure itself abandons the old comm on borrow drain timeout.
+            borrow = ep._borrow_comm_for_testing(group)
+            self.assertIsNotNone(borrow)
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
+                ):
+                    group.reconfigure(
+                        self._reconfigure_options(store, group, 3, timeout)
+                    ).wait()
+            finally:
+                borrow.release()
+            self.assertNotEqual(backend.comm_ptr, 0)
+            t = torch.tensor([self.rank + 1], device=device)
+            dist.all_reduce(t, group=group)
+            self.assertEqual(int(t.item()), expected_sum)
+
+            # (b2) Reconfigure after backend.abort() abandons the comm on borrow drain timeout.
+            borrow = ep._borrow_comm_for_testing(group)
+            self.assertIsNotNone(borrow)
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
+                ):
+                    backend.abort()
+                self.assertEqual(backend.comm_ptr, 0)
+            finally:
+                borrow.release()
+            group.reconfigure(
+                self._reconfigure_options(store, group, 4, timeout)
+            ).wait()
+            self.assertNotEqual(backend.comm_ptr, 0)
+            t = torch.tensor([self.rank + 1], device=device)
+            dist.all_reduce(t, group=group)
+            self.assertEqual(int(t.item()), expected_sum)
+
+            # registeredMemPools_ must be preserved across abort/abandon/reconfigure.
+            backend.deregister_mem_pool(pool)
+            del live
+            del pool
         finally:
             if dist.is_initialized():
                 dist.destroy_process_group()
