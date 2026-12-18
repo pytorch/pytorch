@@ -29,7 +29,7 @@ finally:
 
 class Benchmark:
     @staticmethod
-    def get_model_and_inputs(model_name, device):
+    def get_model_and_inputs(model_name, device, *, batch_size=1):
         raise NotImplementedError("get_model_and_inputs() not implemented")
 
 
@@ -38,7 +38,7 @@ class WhisperBenchmark(Benchmark):
     DURATION = 30.0  # seconds
 
     @staticmethod
-    def get_model_and_inputs(model_name, device):
+    def get_model_and_inputs(model_name, device, *, batch_size=1):
         processor = WhisperProcessor.from_pretrained(model_name)
         model = WhisperForConditionalGeneration.from_pretrained(model_name).to(device)
         model.config.forced_decoder_ids = None
@@ -47,17 +47,19 @@ class WhisperBenchmark(Benchmark):
         model.generation_config.temperature = 0.0
 
         num_samples = int(WhisperBenchmark.DURATION * WhisperBenchmark.SAMPLE_RATE)
-        audio = torch.randn(num_samples) * 0.1
+        audio = torch.randn(batch_size, num_samples) * 0.1
         inputs = dict(
             processor(
-                audio, sampling_rate=WhisperBenchmark.SAMPLE_RATE, return_tensors="pt"
+                list(audio.numpy()),
+                sampling_rate=WhisperBenchmark.SAMPLE_RATE,
+                return_tensors="pt",
             )
         )
         inputs["input_features"] = inputs["input_features"].to(device)
 
         decoder_start_token = model.config.decoder_start_token_id
-        inputs["decoder_input_ids"] = torch.tensor(
-            [[decoder_start_token]], device=device
+        inputs["decoder_input_ids"] = torch.full(
+            (batch_size, 1), decoder_start_token, device=device
         )
 
         return model, inputs
@@ -68,7 +70,7 @@ class TextGenerationBenchmark(Benchmark):
     OUTPUT_LENGTH = 2000
 
     @staticmethod
-    def get_model_and_inputs(model_name, device):
+    def get_model_and_inputs(model_name, device, *, batch_size=1):
         tokenizer = AutoTokenizer.from_pretrained(model_name)
         model = AutoModelForCausalLM.from_pretrained(model_name, device_map=device)
         model.eval()
@@ -84,7 +86,7 @@ class TextGenerationBenchmark(Benchmark):
         input_ids = torch.randint(
             low=0,
             high=vocab_size,
-            size=(1, TextGenerationBenchmark.INPUT_LENGTH),
+            size=(batch_size, TextGenerationBenchmark.INPUT_LENGTH),
             device=device,
             dtype=torch.long,
         )
