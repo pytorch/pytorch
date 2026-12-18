@@ -1263,9 +1263,6 @@ class TestOptimRenewed(TestCase):
                     # When maximize is True, Adafactor also tracks device_grad
                     nintermediates = 3
             elif optim_cls.__name__ == "Muon":
-                # Muon holds the bf16 updates, their 0-dim norms and the clamped
-                # norms at the same time; each 0-dim tensor rounds up to a
-                # 512-byte block, the size of one param here
                 nintermediates = 3
 
             # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
