@@ -717,7 +717,8 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmTuning& tuning
       const auto target = std::max<int64_t>(1, ceil_div(cores * tuning.full_grid_per_core, grid));
       const auto limit = std::min<int64_t>(area / kMppGemmPartialRows, tuning.long_k);
       auto chunk = round_up(std::max<int64_t>(kMppGemmMinChunk, std::min(ceil_div(shape.K, target), limit)), step);
-      if (shape.partials || shape.combine_batches) {
+      if ((shape.partials || shape.combine_batches) &&
+          (shape.broadcast || area * shape.batch * ceil_div(shape.K, chunk) > kMppGemmBroadcastPartialFloats)) {
         chunk = shape.K;
       }
       staged.splits = ceil_div(shape.K, chunk);

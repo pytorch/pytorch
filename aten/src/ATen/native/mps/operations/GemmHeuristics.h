@@ -120,6 +120,7 @@ const MppGemmTuning& gemm_tuning(c10::ScalarType dtype);
 struct MppGemmShape {
   int64_t M, N, K, batch;
   bool trans_a, trans_b, a_aligned, b_aligned; // rows are 16-byte aligned
+  bool broadcast; // a shared addbmm operand limits the partial buffer
   bool combine_batches; // accumulate multiple addbmm products in each tile
   bool partials; // addbmm's summed batches or an fp32 C of narrower operands
   bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
