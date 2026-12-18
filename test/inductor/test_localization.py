@@ -709,6 +709,25 @@ class TestLocalizeContract(TestCase):
                 torch.cuda.localize(m)
         self.assertFalse(_is_localized_tensor(m[0].weight))
 
+    @_requires_green_contexts
+    def test_localize_warns_once_for_cpu_parameters(self):
+        m = nn.Sequential(nn.Linear(8, 8, device="cpu"), nn.Linear(8, 8, device="cuda"))
+        with (
+            mock.patch("torch.cuda._localized_tensor._WARNED_MESSAGES", set()),
+            warnings.catch_warnings(record=True) as caught,
+            torch.inference_mode(),
+        ):
+            warnings.simplefilter("always")
+            torch.cuda.localize(m[0], filter_fn=lambda mod, fqn: False)
+            self.assertFalse(caught)
+            torch.cuda.localize(m)
+            torch.cuda.localize(m)
+
+        self.assertEqual(len(caught), 1)
+        self.assertIn("skips CPU parameters", str(caught[0].message))
+        self.assertFalse(_is_localized_tensor(m[0].weight))
+        self.assertTrue(_is_localized_tensor(m[1].weight))
+
     @unittest.skipIf(not TEST_CUDA, "CUDA not available")
     def test_localize_skips_and_warns_once_when_unsupported(self):
         """On devices without locality-domain support, localize must leave

@@ -652,7 +652,9 @@ def localize(
       If a parameter that would be localized is shared with such a layer or
       one excluded by ``filter_fn``, localization raises a :class:`ValueError`
       before swapping any parameters.
-    * If a parameter's device does not support green-context localization
+    * CPU parameters are skipped with a warning once per process. Move
+      layers to CUDA before calling :func:`localize` to localize them.
+    * If a parameter's CUDA device does not support green-context localization
       (hardware without locality domains, or a driver older than CUDA 13.4),
       the parameter is left untouched and a warning is emitted once per
       process; the module keeps working unlocalized.
@@ -816,7 +818,16 @@ def localize(
                     )
             for name in param_names:
                 p = getattr(child, name, None)
-                if p is not None and p.is_cuda and not isinstance(p, _LocalizedTensor):
+                if p is None or isinstance(p, _LocalizedTensor):
+                    continue
+                if p.is_cpu:
+                    _warn_once(
+                        "torch.cuda.localize() skips CPU parameters. Move the "
+                        "layers you want to localize to CUDA before calling "
+                        "torch.cuda.localize().",
+                        stacklevel=2,
+                    )
+                elif p.is_cuda:
                     if child._parameters.get(name) is not p:
                         raise NotImplementedError(
                             f"localize() requires {name} to be a registered parameter. "
