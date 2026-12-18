@@ -151,6 +151,7 @@ class Collective(NamedTuple):
     input_numel: int | None = None
     output_numel: int | None = None
     missing_ranks: set[int] | None = None
+    # Ranks differing from the reference rank (error logging resolves majority attribution).
     mismatch_collectives: dict[int, "Collective"] | None = None
     type_of_mismatch: MatchInfo | None = None
 
@@ -277,11 +278,17 @@ class EntryState:
         total_numel: tuple[int, int] | None = None,
         errors: set[tuple[int, MatchInfo]] | None = None,
         missing_ranks: set[int] | None = None,
+        *,
+        reference_rank: int | None = None,
+        error_msg: str | None = None,
+        state_only_msg: str | None = None,
     ) -> None:
         logger.info(
             logger_msg,
             self.collective_seq_id,
         )
+        if reference_rank is not None:
+            logger.info("reference rank: %s", reference_rank)
         logger.info("internal record id: %s", self.record_id)
         logger.info("group info: %s", self.pg_desc)
         logger.info("collective: %s", self.profiling_name)
@@ -300,12 +307,20 @@ class EntryState:
         logger.info("collective state: %s", self.collective_state)
         if errors:
             self.errors = errors
-            error_msg = ", ".join(
-                f"Culprit rank {error[0]}; {str(error[1])}" for error in errors
-            )
+            if error_msg is None:
+                error_msg = ", ".join(
+                    f"Culprit rank {error[0]}; {str(error[1])}" for error in errors
+                )
             logger.info("error msg: %s", error_msg)
+            if state_only_msg:
+                logger.info(
+                    "state differs only (likely a consequence of the mismatch above): %s",
+                    state_only_msg,
+                )
         logger.info(
-            "collective stack trace: \n %s", frame_formatter(self.collective_frames)
+            "collective stack trace%s: \n %s",
+            f" (reference rank {reference_rank})" if reference_rank is not None else "",
+            frame_formatter(self.collective_frames),
         )
 
     def to_collective(
