@@ -50,6 +50,7 @@ def trace_dependencies(
         if module:
             modules_used.add(module)
 
+    prev_profile = sys.getprofile()
     try:
         # Attach record_used_modules as the profiler function.
         sys.setprofile(record_used_modules)
@@ -59,7 +60,7 @@ def trace_dependencies(
             callable(*inp)
 
     finally:
-        # Detach the profiler function.
-        sys.setprofile(None)
+        # Detach the profiler function and restore the caller's one.
+        sys.setprofile(prev_profile)
 
     return list(modules_used)
