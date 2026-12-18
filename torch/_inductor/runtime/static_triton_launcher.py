@@ -1,7 +1,9 @@
 import functools
 import inspect
+import logging
 import os
 import queue
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -102,38 +104,57 @@ def make_host_tma_expander():
     return expand_host_tma_descriptor
 
 
+log = logging.getLogger(__name__)
+
+
 class _ModuleUnloader:
     """Unloads modules on a background thread: cuModuleUnload waits for all queued
     device work, which can need later launches from this process (for example a
     collective waiting on peers), so it must not block a launching thread."""
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[Callable[[int], Any], int]] = queue.Queue()
-        self._lock = threading.Lock()
+        self._reset()
+        os.register_at_fork(after_in_child=self._reset)
+
+    def _reset(self) -> None:
+        # SimpleQueue.put is reentrant, so a GC finalizer can submit mid-submit.
+        self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
 
-    def submit(self, unload: Callable[[int], Any], module: int) -> None:
-        with self._lock:
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run, name="inductor_module_unloader", daemon=True
-                )
-                self._thread.start()
-        self._queue.put((unload, module))
+    def submit(self, unload: Callable[..., Any], module: int, device: int) -> None:
+        if sys.is_finalizing():
+            return
+        self._queue.put((unload, module, device))
+        if self._thread is None:
+            with self._lock:
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._run, name="inductor_module_unloader", daemon=True
+                    )
+                    try:
+                        self._thread.start()
+                    except RuntimeError:
+                        self._thread = None
 
     def flush(self) -> None:
-        """Wait until every submitted module has been unloaded."""
-        self._queue.join()
+        """Wait until every module submitted so far has been unloaded."""
+        done = threading.Event()
+        self._queue.put(done)
+        if self._thread is not None:
+            done.wait()
 
     def _run(self) -> None:
         while True:
-            unload, module = self._queue.get()
+            item = self._queue.get()
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
+            unload, module, device = item
             try:
-                unload(module)
+                unload(module, device)
             except Exception:
-                pass
-            finally:
-                self._queue.task_done()
+                log.debug("Failed to unload module %#x", module, exc_info=True)
 
 
 _MODULE_UNLOADER = _ModuleUnloader()
@@ -336,6 +357,7 @@ class StaticallyLaunchedTritonKernel:
         (self.module, self.function, self.n_regs, self.n_spills) = (
             self.C_impl._load_kernel(self.cubin_path, self.name, self.shared, device)
         )
+        self.module_device = device
         # Don't need the cubin path anymore now that we've loaded
         self.cubin_path = None
         self.cubin_raw = None
@@ -346,15 +368,15 @@ class StaticallyLaunchedTritonKernel:
     def close(self) -> None:
         # Clear Python-visible handles first so repeated cleanup is harmless even if
         # the driver reports an error while unloading.
-        modules = list(self.modules.values())
+        modules = list(self.modules.items())
         if self.module is not None:
-            modules.append(self.module)
+            modules.append((getattr(self, "module_device", -1), self.module))
         self.module = None
         self.function = None
         self.modules = {}
         self.functions = {}
-        for mod in modules:
-            _MODULE_UNLOADER.submit(self.C_impl._unload_kernel, mod)
+        for device, mod in modules:
+            _MODULE_UNLOADER.submit(self.C_impl._unload_kernel, mod, device)
 
     def __del__(self) -> None:
         try:

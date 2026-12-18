@@ -9,7 +9,6 @@
 #include <cstdint>
 
 #include <c10/util/irange.h>
-#include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <cstring>
 #include <filesystem>
@@ -683,22 +682,62 @@ PyObject* launch_kernel(PyObject* /*self*/, PyObject* args) {
 }
 
 PyObject* unload_kernel(PyObject* self, PyObject* args) {
-  HANDLE_TH_ERRORS
   uint64_t mod_ptr = 0;
-  if (!PyArg_ParseTuple(args, "K", &mod_ptr)) {
+  int device = -1;
+  if (!PyArg_ParseTuple(args, "K|i", &mod_ptr, &device)) {
     return nullptr;
   }
   CUmodule mod =
       reinterpret_cast<CUmodule>(mod_ptr); // NOLINT(performance-no-int-to-ptr)
-  if (mod) {
-    // The unload waits for queued work that may need other threads to run.
-    pybind11::gil_scoped_release no_gil;
+  if (!mod) {
+    Py_RETURN_NONE;
+  }
 #if defined(USE_ROCM)
-    AT_CUDA_DRIVER_CHECK(hipModuleUnload(mod));
+  hipError_t err = hipSuccess;
+  hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
 #else
-    AT_CUDA_DRIVER_CHECK(nvrtc().cuModuleUnload(mod));
+  CUresult err = CUDA_SUCCESS;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  decltype(nvrtc().cuModuleUnload) unload = nullptr;
+#endif
+  HANDLE_TH_ERRORS
+  // The unloader thread may have no current context.
+  if (device >= 0) {
+    CUcontext pctx = nullptr;
+#if defined(USE_ROCM)
+    AT_CUDA_DRIVER_CHECK(hipCtxGetCurrent(&pctx));
+    if (!pctx) {
+      AT_CUDA_DRIVER_CHECK(hipDevicePrimaryCtxRetain(&pctx, device));
+      AT_CUDA_DRIVER_CHECK(hipCtxSetCurrent(pctx));
+    }
+#else
+    AT_CUDA_DRIVER_CHECK(nvrtc().cuCtxGetCurrent(&pctx));
+    if (!pctx) {
+      AT_CUDA_DRIVER_CHECK(nvrtc().cuDevicePrimaryCtxRetain(&pctx, device));
+      AT_CUDA_DRIVER_CHECK(nvrtc().cuCtxSetCurrent(pctx));
+    }
 #endif
   }
+#if !defined(USE_ROCM)
+  unload = nvrtc().cuModuleUnload;
+#endif
+  END_HANDLE_TH_ERRORS
+  // Drop the GIL: the unload waits for work other threads may need to issue.
+  // Plain C until the restore, which may not return during shutdown.
+  PyThreadState* save = PyEval_SaveThread();
+  // Relaxed mode: don't invalidate another thread's stream capture.
+#if defined(USE_ROCM)
+  (void)hipThreadExchangeStreamCaptureMode(&mode);
+  err = hipModuleUnload(mod);
+  (void)hipThreadExchangeStreamCaptureMode(&mode);
+#else
+  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  err = unload(mod);
+  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+#endif
+  PyEval_RestoreThread(save);
+  HANDLE_TH_ERRORS
+  AT_CUDA_DRIVER_CHECK(err);
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }

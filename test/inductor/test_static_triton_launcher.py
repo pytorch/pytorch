@@ -499,7 +499,7 @@ class TestStaticTritonLauncherUnit(TestCase):
 
         class FakeImpl:
             @staticmethod
-            def _unload_kernel(mod):
+            def _unload_kernel(mod, device):
                 unloaded_modules.append(mod)
 
         class FakeKernelOwner:
@@ -545,15 +545,17 @@ class TestStaticTritonLauncherUnit(TestCase):
     def test_close_unloads_on_background_thread(self):
         """close() hands modules to the unloader thread instead of unloading inline."""
         started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
         unloaded = []
 
-        def unload(mod):
+        def unload(mod, device):
             started.set()
             release.wait(10)
-            unloaded.append((mod, threading.current_thread().name))
+            unloaded.append((mod, device, threading.current_thread().name))
 
         kernel = SimpleNamespace(
             module=0xC0FFEE,
+            module_device=0,
             function=0xF00D,
             modules={1: 0xBEEF},
             functions={},
@@ -567,8 +569,8 @@ class TestStaticTritonLauncherUnit(TestCase):
         self.assertEqual(
             unloaded,
             [
-                (0xBEEF, "inductor_module_unloader"),
-                (0xC0FFEE, "inductor_module_unloader"),
+                (0xBEEF, 1, "inductor_module_unloader"),
+                (0xC0FFEE, 0, "inductor_module_unloader"),
             ],
         )
         self.assertIsNone(kernel.module)
@@ -1404,6 +1406,15 @@ class TestStaticTritonLauncherCudaOversized(StaticLauncherTestMixin, TestCase):
 
 
 class TestStaticTritonLauncherModuleUnload(StaticLauncherTestMixin, TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        if self.device_type != "cuda":
+            self.skipTest("CUDA-only module unload")
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
+        super().setUp()
+
     def test_unload_does_not_block_while_device_waits_on_host(self, device):
         """Dropping a launcher while queued device work waits on this thread
         (like a collective waiting on peers) must not block the thread."""
@@ -1423,6 +1434,18 @@ class TestStaticTritonLauncherModuleUnload(StaticLauncherTestMixin, TestCase):
 
         arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         launcher = self._make_launcher(simple_kernel[(1,)](arg0, 5), device)
+        real_impl, results = launcher.C_impl, []
+
+        def unload(mod, dev):
+            try:
+                real_impl._unload_kernel(mod, dev)
+                results.append(None)
+            except Exception as e:
+                results.append(e)
+
+        launcher.C_impl = SimpleNamespace(
+            _launch_kernel=real_impl._launch_kernel, _unload_kernel=unload
+        )
         flag = torch.zeros(1, dtype=torch.int32, device=device)
         out = torch.zeros(1, dtype=torch.int32, device=device)
         spin[(1,)](flag, out, 1000)
@@ -1437,6 +1460,9 @@ class TestStaticTritonLauncherModuleUnload(StaticLauncherTestMixin, TestCase):
         with torch.cuda.stream(setter):
             flag.fill_(0)
         torch.cuda.synchronize()
+        # Earlier tests' garbage may hold Triton kernels, whose own finalizer unloads inline.
+        gc.collect()
+        _MODULE_UNLOADER.flush()
         with torch.cuda.stream(side):
             spin[(1,)](flag, out, cap)
         start = time.perf_counter()
@@ -1450,6 +1476,7 @@ class TestStaticTritonLauncherModuleUnload(StaticLauncherTestMixin, TestCase):
         self.assertLess(elapsed, 5)
         # The spin ended on the flag, not its iteration cap.
         self.assertLess(out.item(), cap)
+        self.assertEqual(results, [None])
 
 
 @requires_gpu_and_triton
