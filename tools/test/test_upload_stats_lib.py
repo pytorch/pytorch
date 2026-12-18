@@ -53,6 +53,10 @@ class TestUploadStats(unittest.TestCase):
         get_s3_resource.cache_clear()
         global_metrics.clear()
 
+        # The patches below are started without a matching stop; without this
+        # the cleared os.environ leaks into every test that runs afterwards.
+        self.addCleanup(mock.patch.stopall)
+
         mock.patch.dict(
             "os.environ",
             {
