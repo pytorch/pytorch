@@ -1496,8 +1496,9 @@ class GraphModule(torch.nn.Module):
         self._assert_wrap_fallback(f, (x,))
 
     def test_side_effect_set_new_attr_outer_obj_in_checkpoint(self):
-        # Creating an attribute on an outer-scope object can't be undone before
-        # the HOP exits, so it's an unsafe side effect.
+        # Snapshot-reading a missing attribute on an outer-scope object fails,
+        # so Dynamo can't defer validation and falls back to reporting an unsafe
+        # side effect.
         obj = Obj()
 
         def f(x):
