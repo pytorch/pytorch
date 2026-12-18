@@ -313,6 +313,8 @@ if sys.platform == "win32":
             if platform.machine() != "ARM64":
                 ctypes.CDLL("vcruntime140_1.dll")
         except OSError:
+            # Keep the x64 link on ARM64: the installer includes both x64 and ARM64 runtimes.
+            # https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version
             print(
                 textwrap.dedent(
                     """
