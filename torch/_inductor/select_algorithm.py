@@ -526,8 +526,6 @@ class ModificationWrapper(V.WrapperHandler):  # type: ignore[name-defined]
 
     def indirect_indexing(self, index_var: str, size, check, wrap_neg=True):
         """Convert index variable to symbolic form."""
-        # Neither this index nor the loads and stores through it are recorded
-        # for the kernel benchmark harness.
         self.kernel.keep_benchmark_zeros()
         return sympy_index_symbol(str(index_var))
 
@@ -668,7 +666,7 @@ class TritonTemplateKernel(TritonKernel):
 
         self.input_nodes = input_nodes
         self.output_node = output_node
-        # Template code accesses these without load() or store().
+        # Template code reads these without load().
         for node in (*input_nodes, output_node):
             self.keep_benchmark_zeros(node.get_name())
         self.named_input_nodes = {}  # type: ignore[var-annotated]
