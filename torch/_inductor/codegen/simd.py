@@ -118,37 +118,18 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 
 # Note [Shared body for the int64 version]
 # With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
-# the body generated for the int32 version instead of generating its own from the
-# nodes. Code that writes the dtype into the shared body uses index_dtype_or_placeholder
-# or index_dtype_cast_or_placeholder. Each version fills in its placeholders in
-# SIMDKernel.render_index_dtype.
+# the int32 version's body instead of generating its own. The body writes placeholders
+# where it needs the index dtype, and each version fills them in
+# (SIMDKernel.render_index_dtype):
+#     shared: tmp0 = (x1).to(INDUCTOR_INDEX_DTYPE_NAME)
+#     int32:  tmp0 = (x1).to(tl.int32)
+#     int64:  tmp0 = (x1).to(tl.int64)
 #
-# The body is generated once, as the int32 version, so a value computed from the index
-# arithmetic is recorded as int32 (CSEVariable.dtype) although it is int64 in the int64
-# version. Such a value is flagged (CSEVariable.index_dtype_derived): an index_expr
-# result, e.g. `tmp0 = (x1)`. An op never receives the raw index variables (x0, x1,
-# ...): when the graph uses an index as a number, Inductor first copies it into such a
-# temporary, and the op gets that. The flag carries over to the int32 result of an op
-# in _INDEX_DTYPE_AGNOSTIC_OPS on a flagged value; a comparison's result is a bool,
-# the same in both versions, so it is not flagged.
-#
-# The body is shared only if nothing it writes depends on a flagged value's recorded
-# dtype or on the index dtype itself. While it is generated, each of these makes the
-# int64 version build its own body; body_not_reusable_for_int64_reason says why, and the
-# reason is logged and counted:
-# - a flagged value goes into an op outside _INDEX_DTYPE_AGNOSTIC_OPS, whose code may
-#   depend on the width of that value;
-# - code calls get_index_dtype_and_disable_body_reuse to read the concrete dtype,
-#   for example to decide whether to use block pointers;
-# - an index is used both as an index and as an explicit int32 value
-#   (TritonKernelOverrides.index_expr): the flag-off kernel writes them as one
-#   variable, a shared body as two. The int32 version is then generated again,
-#   without placeholders, so that it stays the flag-off kernel;
-# - CSE.generate returns, for a flagged value, a variable generated earlier from the
-#   same code that is not flagged: the earlier uses of that variable were not checked.
-# Every other value's dtype comes from loads, constants, explicit casts and ops on such
-# values, so it is the same in both versions. A case these checks miss costs the
-# compile time of a second body, never a wrong kernel.
+# Values computed from the index, such as tmp0, are flagged
+# (CSEVariable.index_dtype_derived), and the flag is propagated through
+# _INDEX_DTYPE_AGNOSTIC_OPS, which cover the common index arithmetic. If a flagged value
+# reaches any other op, or the body depends on the index dtype in another way, the
+# int64 version generates its own body; body_not_reusable_for_int64_reason says why.
 
 
 if TYPE_CHECKING:
@@ -888,7 +869,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """Return the dtype name or a placeholder to fill in for each variant."""
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE
-        return self.dtype_to_str(self._index_dtype)
+        return self.index_dtype
 
     def index_dtype_cast_or_placeholder(self) -> str:
         """Return a suffix that casts an int32 value to the kernel index dtype.
@@ -898,9 +879,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE_CAST
-        if self._index_dtype == torch.int32:
-            return ""
-        return f".to({self.dtype_to_str(self._index_dtype)})"
+        index_dtype = self.index_dtype
+        return "" if index_dtype == "tl.int32" else f".to({index_dtype})"
 
     @contextlib.contextmanager
     def _use_index_dtype_for_value_expr(
@@ -938,9 +918,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         generated (config.dual_index_dtype_shared_body): a copy that uses
         index_dtype and optimization_hint_overrides, and has its own buffers, CSE
         caches, args and buffer sets, so that generating either kernel's source
-        leaves the other's unchanged. It shares this kernel's range trees: the int32
-        kernel's codegen_body clears their caches (cache_clear), and nothing reads
-        them again after the body is generated."""
+        leaves the other's unchanged. It shares this kernel's range trees, which hold
+        sizes and names, not the index dtype: both kernels' codegen_body read them, to
+        write the headers of a reduction loop that is still open, and clear their
+        caches (cache_clear), and each writes the index dtype through its own
+        placeholders."""
         if not self.write_index_dtype_as_placeholder:
             raise AssertionError(
                 "the body must be generated with write_index_dtype_as_placeholder"
@@ -7866,6 +7848,9 @@ class SIMDScheduling(BaseScheduling):
                 kernel_kwargs["override_index_dtype"] = (
                     torch.int32 if fits else torch.int64
                 )
+            if hint_override is not None:
+                # The benchmark's inputs use it too.
+                kernel_kwargs["hint_override"] = hint_override
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(
