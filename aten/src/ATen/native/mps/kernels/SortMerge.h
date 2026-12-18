@@ -563,6 +563,126 @@ inline void sort_block_body(const device T* inp,
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+template <typename T>
+struct float_key_bits {
+  using type = uint;
+};
+template <>
+struct float_key_bits<half> {
+  using type = ushort;
+};
+template <>
+struct float_key_bits<bfloat> {
+  using type = ushort;
+};
+
+template <typename T>
+inline typename float_key_bits<T>::type to_stable_float_key(T val, bool desc, thread bool& is_neg_zero) {
+  using U = typename float_key_bits<T>::type;
+  constexpr uint nbits = sizeof(T) * 8;
+  constexpr uint key_mask = uint(U(~U(0)));
+  constexpr uint sign_bit = 1u << (nbits - 1);
+  // val != val is NaN check; metal::isnan is buggy at large TGs on M2.
+  // NaN bit payloads are canonicalized to quiet NaN on decode, matching
+  // existing sort_block_fkey / from_radix_key behavior.
+  if (val != val) {
+    is_neg_zero = false;
+    return U(desc ? 0u : key_mask);
+  }
+  uint bits = uint(as_type<U>(val));
+  // Canonicalize -0.0 to +0.0 so -0.0 and +0.0 compare equal (preserving
+  // original relative order on ties) while recording the sign bit separately.
+  is_neg_zero = (bits == sign_bit);
+  if (is_neg_zero) {
+    bits = 0u;
+  }
+  uint is_neg = bits >> (nbits - 1);
+  uint mask = (uint(0) - is_neg) | sign_bit;
+  uint result = (bits ^ mask) & key_mask;
+  if (desc) {
+    result = (~result) & key_mask;
+  }
+  return U(result);
+}
+
+template <typename T>
+inline T from_stable_float_key(typename float_key_bits<T>::type key, bool desc, bool is_neg_zero) {
+  using U = typename float_key_bits<T>::type;
+  constexpr uint nbits = sizeof(T) * 8;
+  constexpr U sign_bit = U(1u << (nbits - 1));
+  if (is_neg_zero) {
+    return as_type<T>(sign_bit);
+  }
+  U r = desc ? U(~key) : key;
+  U mask = (r & sign_bit) ? sign_bit : U(~U(0));
+  return as_type<T>(U(r ^ mask));
+}
+
+template <typename T,
+          short TPTG,
+          short TN,
+          bool STABLE,
+          ::metal::enable_if_t<STABLE&& ::metal::is_floating_point_v<T>, bool> = true>
+inline void sort_block_impl(const device T* inp,
+                            threadgroup typename float_key_bits<T>::type* tgv,
+                            threadgroup ushort* tgi,
+                            device T* out_vals,
+                            device long* out_idx,
+                            int size,
+                            long2 strides,
+                            bool desc,
+                            uint tid_y,
+                            uint lid) {
+  using KeyT = typename float_key_bits<T>::type;
+  constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(ELEMS_PER_TG <= 32767, "packed (idx << 1) | neg_zero requires ELEMS_PER_TG <= 32767");
+  const long base_in = long(tid_y) * strides.y;
+  for (int i = int(lid); i < ELEMS_PER_TG; i += TPTG) {
+    if (i < size) {
+      bool neg_zero = false;
+      tgv[i] = to_stable_float_key(inp[base_in + i * strides.x], desc, neg_zero);
+      // For distinct indices i_a != i_b, (i_a << 1) | f_a < (i_b << 1) | f_b
+      // iff i_a < i_b, and max value (2 * 32766 + 1 = 65533) < ~ushort(0).
+      tgi[i] = ushort((uint(i) << 1) | uint(neg_zero));
+    } else {
+      tgv[i] = sort_init<KeyT>(false);
+      tgi[i] = ~ushort(0);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  block_merge_sort<KeyT, ushort, TPTG, TN, true>(tgv, tgi, lid, false);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const long base_out = long(tid_y) * long(size);
+  for (int i = int(lid); i < size; i += TPTG) {
+    const ushort packed_i = tgi[i];
+    out_vals[base_out + i] = from_stable_float_key<T>(tgv[i], desc, (packed_i & 1u) != 0);
+    out_idx[base_out + i] = long(packed_i >> 1);
+  }
+}
+
+template <typename T,
+          short TPTG,
+          short TN,
+          bool STABLE,
+          ::metal::enable_if_t<!(STABLE && ::metal::is_floating_point_v<T>), bool> = true>
+inline void sort_block_impl(const device T* inp,
+                            threadgroup T* tgv,
+                            threadgroup ushort* tgi,
+                            device T* out_vals,
+                            device long* out_idx,
+                            int size,
+                            long2 strides,
+                            bool desc,
+                            uint tid_y,
+                            uint lid) {
+  sort_block_body<T, TPTG, TN, STABLE>(inp, tgv, tgi, size, strides.x, strides.y, desc, tid_y, lid);
+  const long base_out = long(tid_y) * long(size);
+  for (int i = int(lid); i < size; i += TPTG) {
+    out_vals[base_out + i] = tgv[i];
+    out_idx[base_out + i] = long(tgi[i]);
+  }
+}
+
 template <typename T, short TPTG, short TN, bool STABLE>
 kernel void sort_block(const device T* inp [[buffer(0)]],
                        device T* out_vals [[buffer(1)]],
@@ -573,14 +693,11 @@ kernel void sort_block(const device T* inp [[buffer(0)]],
                        uint3 tid [[threadgroup_position_in_grid]],
                        uint3 lid [[thread_position_in_threadgroup]]) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
-  threadgroup T tgv[ELEMS_PER_TG];
+  using StorageT =
+      ::metal::conditional_t<STABLE&& ::metal::is_floating_point_v<T>, typename float_key_bits<T>::type, T>;
+  threadgroup StorageT tgv[ELEMS_PER_TG];
   threadgroup ushort tgi[ELEMS_PER_TG];
-  sort_block_body<T, TPTG, TN, STABLE>(inp, tgv, tgi, size, strides.x, strides.y, desc, tid.y, lid.x);
-  long base_out = long(tid.y) * long(size);
-  for (int i = lid.x; i < size; i += TPTG) {
-    out_vals[base_out + i] = tgv[i];
-    out_idx[base_out + i] = long(tgi[i]);
-  }
+  sort_block_impl<T, TPTG, TN, STABLE>(inp, tgv, tgi, out_vals, out_idx, size, strides, desc, tid.y, lid.x);
 }
 
 // =============================================================================
