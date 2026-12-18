@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
+from torch._subclasses.fake_tensor import _FakeTensorMeta, FakeTensor, is_fake_tensor
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -149,6 +150,7 @@ from .object_protocol import (
     ternary_iop,
     ternary_op,
     type_init,
+    type_is_immutable,
     vt_identity_compare,
 )
 from .sets import FrozensetVariable, SetVariable
@@ -476,9 +478,33 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    # type_methods[] type___prepare__: a classmethod that ignores its arguments
+    def _type_prepare(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstDictVariable({}, mutation_type=ValueMutationNew())
+
+    def _type_mro(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        cls = self.as_python_constant()
+        if type(cls) is not type or not type_is_immutable(cls):
+            return None
+        # type_set_bases rejects immutable types, so __mro__ equals type.mro(cls).
+        items = self._type_get_mro(tx).items
+        return variables.ListVariable(list(items), mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "__prepare__": Method(_type_prepare),
+        "mro": Method(_type_mro),
     }
 
     def tp_new_impl(
@@ -543,7 +569,7 @@ class TypeVariable(VariableTracker):
         return VariableTracker.build(tx, self.as_python_constant().__flags__, source)
 
     # type_getsets[] type_get_mro (getset)
-    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> TupleVariable:
         source = self.source and TypeMROSource(self.source)
         items = [
             VariableTracker.build(tx, cls, source and GetItemSource(source, i))
@@ -754,18 +780,24 @@ _VALUE_INDEPENDENT_TYPES = frozenset(
 )
 
 # __instancecheck__ hooks that provably do not read the instance value: the
-# Protocol hook looks only at attribute presence, and the typing alias hook
-# forwards to __subclasscheck__(type(obj)). Only these may be answered from the
+# Protocol hook looks only at attribute presence, the typing alias hook
+# forwards to __subclasscheck__(type(obj)), and FakeTensor's hook reads only
+# type(obj) for anything that is not a Tensor. Only these may be answered from the
 # type alone; an arbitrary hook may read the value itself. Looked up defensively
 # because they are private: a future typing change must not turn importing
 # dynamo into an AttributeError.
 _VALUE_INDEPENDENT_INSTANCECHECKS = frozenset(
-    hook
-    for hook in (
-        getattr(getattr(typing, name, None), "__instancecheck__", None)
-        for name in ("_ProtocolMeta", "_BaseGenericAlias")
-    )
-    if hook is not None
+    [
+        *(
+            hook
+            for hook in (
+                getattr(getattr(typing, name, None), "__instancecheck__", None)
+                for name in ("_ProtocolMeta", "_BaseGenericAlias")
+            )
+            if hook is not None
+        ),
+        _FakeTensorMeta.__instancecheck__,
+    ]
 )
 
 
@@ -811,6 +843,7 @@ def _uses_custom_classinfo_check(
             ("torch.nn.parameter", "_ParameterMeta"),
             ("torch.nn.parameter", "_BufferMeta"),
             ("torch.distributed.fsdp._flat_param", "_FlatParameterMeta"),
+            ("torch._subclasses.fake_tensor", "_FakeTensorMeta"),
         }:
             return False
 
@@ -2030,6 +2063,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                name, bases, ns = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    ns.setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(name, bases, ns)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
@@ -2348,11 +2396,7 @@ class BuiltinVariable(TypeVariable):
             )
             return SymNodeVariable.create(tx, proxy, None)
         elif isinstance(a, ConstantVariable) and isinstance(b, ConstantVariable):
-            value = self.fn(
-                a.as_python_constant(),
-                b.as_python_constant(),
-            )
-            return VariableTracker.build(tx, value)
+            return constant_fold(self.fn, tx, [a, b], {})
         return None
 
     call_min = _call_min_max
@@ -2382,19 +2426,21 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder
-
-        # builtin_round: call arg.__round__(), passing ndigits positionally
-        # and only when it is not None.
-        round_method = SourcelessBuilder.create(tx, getattr).call_function(
-            tx, [arg, VariableTracker.build(tx, "__round__")], {}
-        )
         if len(args) + len(kwargs) > 1 or kwargs.keys() - {"ndigits"}:
             actual = f"{len(args) + 1} args, kwargs {list(kwargs)}"
             raise_args_mismatch(tx, "round", "number, ndigits=None", actual)
+        # builtin_round: look up __round__ on the type (_PyObject_LookupSpecial),
+        # passing ndigits positionally and only when it is not None.
+        arg_type = maybe_get_python_type(arg)
+        round_attr = inspect.getattr_static(arg_type, "__round__", _MISSING_SENTINEL)
+        if round_attr is _MISSING_SENTINEL:
+            msg = f"type {arg_type.__name__} doesn't define __round__ method"
+            raise_type_error(tx, msg)
+        if round_attr is None:
+            raise_type_error(tx, "'NoneType' object is not callable")
         ndigits = args[0] if args else kwargs.get("ndigits")
         round_args = [] if ndigits is None or ndigits.is_constant_none() else [ndigits]
-        return round_method.call_function(tx, round_args, {})
+        return arg.call_method(tx, "__round__", round_args, {})
 
     def call_range(
         self,
@@ -2472,6 +2518,8 @@ class BuiltinVariable(TypeVariable):
             return VariableTracker.build(tx, dir(arg.fn))
         if isinstance(arg, TypeVariable):
             return VariableTracker.build(tx, dir(arg._fn))
+        if isinstance(arg, variables.PythonModuleVariable):
+            tx.output.check_deleted_global_access(arg.value.__dict__, None)
         # Enable specialized VTs for constants to work with dir()
         if arg.is_python_constant():
             return VariableTracker.build(tx, dir(arg.as_python_constant()))
@@ -2633,8 +2681,28 @@ class BuiltinVariable(TypeVariable):
                             # torch.nn.Parameter has a meta-class that overrides __isinstance__,
                             # the isinstance check here allows us to invoke that logic.
                             return isinstance(example_val, ty)
-                        else:
-                            return issubclass(arg.python_type(), ty)
+                        if (
+                            ty is FakeTensor
+                            and arg.source is not None
+                            and arg.source.subguards_allowed()
+                            and not is_constant_source(arg.source)
+                            and not isinstance(
+                                arg, variables.UnspecializedPythonVariable
+                            )
+                            and issubclass(arg.python_type(), torch.Tensor)
+                        ):
+                            # python_type() is torch.Tensor for every tensor input,
+                            # fake or not, so check the input itself. TENSOR_MATCH
+                            # guards a Python FakeTensor's type; C++ fakes need
+                            # their own guard.
+                            real = arg.get_real_value()
+                            guard_fn = functools.partial(
+                                GuardBuilder.FAKE_TENSOR_MATCH,
+                                expected=torch._C._is_fake_tensor(real),
+                            )
+                            install_guard(arg.source.make_guard(guard_fn))
+                            return is_fake_tensor(real)
+                        return issubclass(arg.python_type(), ty)
 
                     dtypes = tensortype_to_dtype[ty]
                     # pyrefly: ignore [missing-attribute]
@@ -2769,14 +2837,25 @@ class BuiltinVariable(TypeVariable):
         return variables.SuperVariable.create(a, b)
 
     def call_classmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.ClassMethodVariable.create(func)
+        # cm_init: _PyArg_NoKeywords, then PyArg_UnpackTuple(args, name, 1, 1)
+        no_keywords(tx, "classmethod", kwargs)
+        check_positional(tx, "classmethod", len(args), 1, 1)
+        return variables.ClassMethodVariable.create(args[0])
 
     def call_staticmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.StaticMethodVariable.create(func)
+        no_keywords(tx, "staticmethod", kwargs)
+        check_positional(tx, "staticmethod", len(args), 1, 1)
+        return variables.StaticMethodVariable.create(args[0])
 
     def call_next(
         self,
@@ -3447,6 +3526,21 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             ]
         no_keywords(tx, "getattr", kwargs)
         check_positional(tx, "getattr", len(args), 2, 3)
+        obj = args[0]
+        if (
+            tx.output.side_effects.deleted_globals_by_dict
+            and isinstance(obj, variables.PythonModuleVariable)
+            and args[1].is_python_constant()
+        ):
+            # Mirrors _load_attr: the constant fold below reads the real module.
+            name = args[1].as_python_constant()
+            if isinstance(name, str) and (
+                name == "__dict__"
+                or not tx.output.side_effects.has_pending_mutation_of_attr(obj, name)
+            ):
+                tx.output.check_deleted_global_access(
+                    obj.value.__dict__, None if name == "__dict__" else name
+                )
         try:
             fold_constant = False
             if args[1].is_python_constant():
@@ -3469,7 +3563,6 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             # than propagating a graph break from tp_getattro_impl.
             if not check_unspec_or_constant_args(args, kwargs):
                 raise
-            obj = args[0]
             if isinstance(
                 obj, variables.UserDefinedClassVariable
             ) and obj.getattr_needs_tracing(tx, args[1].as_python_constant()):
@@ -3543,8 +3636,8 @@ class HasAttrBuiltinVariable(BuiltinVariable):
             args = [
                 a.realize() if isinstance(a, LazyVariableTracker) else a for a in args
             ]
-        if len(args) != 2 or kwargs:
-            raise_observed_exception(TypeError, tx)
+        no_keywords(tx, "hasattr", kwargs)
+        check_positional(tx, "hasattr", len(args), 2, 2)
         from .object_protocol import generic_hasattr
 
         obj, attr = args

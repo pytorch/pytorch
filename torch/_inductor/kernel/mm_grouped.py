@@ -385,8 +385,11 @@ def _append_xpu_grouped_mm_choices(
     a_is_2d: bool,
     b_is_2d: bool,
 ) -> None:
-    # The XPU template only loads through tensor descriptors. One range check
-    # installs at most one guard, and none if it fails.
+    # The XPU template only loads through tensor descriptors. Triton does not check
+    # a descriptor's base, and an unaligned one silently loads wrong data. One range
+    # check installs at most one guard, and none if it fails.
+    if is_unaligned(mat_a) or is_unaligned(mat_b):
+        return
     operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
     if not _descriptor_shapes_fit_in_int32(
         [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],

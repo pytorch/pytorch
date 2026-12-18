@@ -1077,6 +1077,7 @@ def _type_of(key: torch.dtype | None) -> str:
         # TODO: remove when support is added in triton
         # https://github.com/triton-lang/triton/issues/6054
         "float8_e8m0fnu": "u8",
+        "float8_e5m3fnu": "u8",
         "float4_e2m1fn_x2": "u8",
         "float16": "fp16",
         "bfloat16": "bf16",
@@ -2320,7 +2321,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -3845,6 +3846,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3893,6 +3895,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
@@ -4810,23 +4815,6 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
-def triton_fp_fusion_enabled() -> bool:
-    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
-
-    Which multiply-adds Triton contracts can depend on the block size and
-    num_warps, so by default deterministic mode turns it off: otherwise the
-    result depends on the config autotuning picks. Setting
-    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
-    """
-    from torch._inductor import config
-
-    if config.emulate_precision_casts:
-        return False
-    if config.triton.enable_fp_fusion is not None:
-        return config.triton.enable_fp_fusion
-    return not (config.deterministic_mode_enabled() or config.batch_invariant)
-
-
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
@@ -5320,6 +5308,7 @@ _triton_type_mapping = {
     # TODO: remove when support is added in triton
     # https://github.com/triton-lang/triton/issues/6054
     "tl.float8_e8m0fnu": "tl.uint8",
+    "tl.float8_e5m3fnu": "tl.uint8",
     "tl.float4_e2m1fn_x2": "tl.uint8",
 }
 _torch_triton_mapping = {v: k for k, v in _triton_type_mapping.items()}

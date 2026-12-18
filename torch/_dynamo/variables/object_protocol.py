@@ -40,6 +40,7 @@ from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
     ObservedTypeError,
+    ObservedUserStopIteration,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
@@ -1277,6 +1278,22 @@ def pyiter_next(
     return obj.tp_iternext_impl(tx)
 
 
+def pyiter_next_or_none(
+    tx: "InstructionTranslatorBase", obj: VariableTracker
+) -> VariableTracker | None:
+    """pyiter_next that returns None once the iterator is exhausted.
+
+    Clears the observed StopIteration like CPython's PyIter_Next, so callers
+    that treat exhaustion as a normal outcome don't leave it on the stack.
+    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L2865-L2878
+    """
+    try:
+        return pyiter_next(tx, obj)
+    except ObservedUserStopIteration:
+        handle_observed_exception(tx)
+        return None
+
+
 def pynumber_negative(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -2261,7 +2278,11 @@ def generic_richcompare_bool(
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    result = generic_richcompare(tx, v, w, op)
+    symbolic = result.is_tensor() or result.is_symnode_like()
+    if symbolic and not result.is_python_constant():
+        return result
+    return generic_is_true(tx, result)
 
 
 def generic_hash_impl(
