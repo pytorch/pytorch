@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import yaml
 from apply_actions import apply_action_plan, ApplyOutcome, GitHubClient, main
 from schemas import ActionPlan
 from tests.plan_fixtures import (
@@ -499,6 +500,26 @@ class ApplyMainTest(unittest.TestCase):
         )
         self.assertIn("  cancel-in-progress: false\n", workflow)
         self.assertIn("      !github.event.pull_request.draft &&\n", workflow)
+
+    def test_write_app_key_stays_out_of_the_model_job(self) -> None:
+        jobs = yaml.safe_load(
+            (REPOSITORY_ROOT / ".github/workflows/auto-pr-triage.yml").read_text()
+        )["jobs"]
+        environment = "${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}"
+        fallback = "${{ steps.app-token.outputs.token || github.token }}"
+        leaked = "TRIAGE_APPLY_" in yaml.safe_dump(jobs["analyze"])
+        self.assertFalse(leaked, "analyze references the write App")
+        self.assertEqual(jobs["analyze"]["environment"], "bedrock")
+        for name in ("apply", "record-error"):
+            self.assertEqual(jobs[name]["environment"], environment)
+            steps = jobs[name]["steps"]
+            (mint,) = [s for s in steps if "github-app-token" in s.get("uses", "")]
+            scopes = {k for k in mint["with"] if k.startswith("permission-")}
+            self.assertEqual(scopes, {"permission-pull-requests"})
+            self.assertEqual(mint["with"]["permission-pull-requests"], "write")
+            self.assertIs(mint["continue-on-error"], True)
+            tokens = [s["env"]["GH_TOKEN"] for s in steps if "env" in s]
+            self.assertEqual(tokens, [fallback])
 
 
 if __name__ == "__main__":
