@@ -6,6 +6,7 @@
 
 import argparse
 import math
+from enum import auto, Enum
 from typing import Any
 
 from torch.distributed.flight_recorder.components.fr_logger import FlightRecorderLogger
@@ -49,6 +50,9 @@ try:
 except ModuleNotFoundError:
     logger.debug("tabulate is not installed. Proceeding without it.")
 
+    def tabulate(data: Any, headers: Any = None) -> Any:  # type: ignore[misc]
+        return data
+
 
 def format_frame(frame: dict[str, str]) -> str:
     name = frame["name"]
@@ -75,12 +79,53 @@ def match_one_event(
     return op_a.match(op_b)
 
 
+class _P2POutcome(Enum):
+    MATCHED = auto()
+    MISSING_PEER = auto()
+    MISMATCH = auto()
+
+
+def _match_p2p_op(
+    op: Op,
+    my_ops: list[Op],
+    all_ops: dict[Any, list[Op]],
+    dumps_ranks: set[int],
+) -> _P2POutcome:
+    if op.type not in P2P:
+        return _P2POutcome.MISMATCH
+    peer = op._dst_g if op.type == "send" else op._src_g
+    if peer is None:
+        return _P2POutcome.MISMATCH
+    if peer not in dumps_ranks:
+        my_ops.pop(0)
+        return _P2POutcome.MISSING_PEER
+    peer_ops = all_ops.get(peer)
+    if peer_ops is None:
+        return _P2POutcome.MISMATCH
+    for i, other in enumerate(peer_ops):
+        if op.match(other).state == MatchState.FULLY_MATCHED:
+            peer_ops.pop(i)
+            my_ops.pop(0)
+            return _P2POutcome.MATCHED
+        if (
+            op.pg_name == other.pg_name
+            and {op.type, other.type} == P2P
+            and op._dst_g == other._dst_g
+            and op._src_g == other._src_g
+        ):
+            break
+    return _P2POutcome.MISMATCH
+
+
 def match_coalesced_groups(
     all_rank_events: dict[Any, Any],
     group_size: int,
     groups: dict[str, Group],
     memberships: dict[str, set[Any]],
     _pg_guids: dict[tuple[str, int], str],
+    *,
+    dumps_ranks: set[int] | None = None,
+    missing_dump_counts: dict[str, int] | None = None,
 ) -> bool:
     """
     all_rank_events: {
@@ -104,7 +149,13 @@ def match_coalesced_groups(
         e.g.
         rank0 [send:1 (100B), send:1 (1000B)]
         rank1 [recv:0 (1000B), recv:0 (100B)]   —> not okay
+
+    dumps_ranks: the ranks with a readable dump; None means every rank.
+    missing_dump_counts: optional per-PG counter updated in place when entries
+    or batches cannot be decided due to missing dumps.
     """
+    if dumps_ranks is None:
+        dumps_ranks = set(all_rank_events).union(*memberships.values())
     all_ops = {
         rank: [
             Op(e, memberships, _pg_guids[(e["process_group"][0], rank)])
@@ -158,14 +209,17 @@ def match_coalesced_groups(
         logger.info("%s", tabulate(table))  # type: ignore[operator]
 
     # TODO can't verify seq_id bc there might have been valid seq deltas between ranks even within a pg.
-    for op_list in all_ops.values():
+    for rank, op_list in all_ops.items():
         if not op_list:
+            if rank not in dumps_ranks:
+                continue
             # print("TODO- not sure if its valid for only some ranks in a PG to participate in a coalesced op?")
             return False
         if op_list[-1].type != "coalesced":
             raise AssertionError
         op_list.pop(-1)
 
+    missing_peer_pg = None
     while all_ops:
         first_rank = next(iter(all_ops))
         my_ops = all_ops[first_rank]
@@ -177,29 +231,23 @@ def match_coalesced_groups(
         # lets match the first collective! we need to know which ranks are involved, and ensure that this same
         # collective is also the first one on those ranks within that group
         op = my_ops[0]
-        match_idx = -1
         if op.type in P2P:
-            dst_global_rank = sorted(memberships[op.pg_name])[op.dst]
-            peer_ops = all_ops[dst_global_rank]
-            for i, other in enumerate(peer_ops):
-                if op.match(other).state == MatchState.FULLY_MATCHED:
-                    match_idx = i
-                    break
-                elif op.dst == other.src:
-                    # Rule 3
-                    break
-                else:
-                    # Rule 1
-                    continue
+            outcome = _match_p2p_op(op, my_ops, all_ops, dumps_ranks)
+            if outcome == _P2POutcome.MISSING_PEER:
+                missing_peer_pg = op.pg_name
+                continue
+            if outcome == _P2POutcome.MISMATCH:
+                visualize_ops(False, _pg_guids)
+                return False
         else:
             raise NotImplementedError("coalesced collective ops")
-        if match_idx >= 0:
-            my_ops.pop(0)
-            peer_ops.pop(match_idx)
-        else:
-            visualize_ops(False, _pg_guids)
-            return False
 
+    if missing_peer_pg is not None:
+        if missing_dump_counts is not None:
+            missing_dump_counts[missing_peer_pg] = (
+                missing_dump_counts.get(missing_peer_pg, 0) + 1
+            )
+        return False
     visualize_ops(True, _pg_guids)
     return True
 
@@ -215,6 +263,8 @@ def match_coalesced_groups_with_non_p2p(
     version: str,
     collectives: list[Collective],
     match_record: MatchStateRecord,
+    *,
+    missing_dump_counts: dict[str, int] | None = None,
 ) -> bool:
     """
     all_rank_events: {
@@ -238,6 +288,9 @@ def match_coalesced_groups_with_non_p2p(
         e.g.
         rank0 [send:1 (100B), send:1 (1000B)]
         rank1 [recv:0 (1000B), recv:0 (100B)]   —> not okay
+
+    missing_dump_counts: optional per-PG counter updated in place when entries
+    or batches cannot be decided due to missing dumps.
     """
     all_ops = {
         rank: [
@@ -296,11 +349,15 @@ def match_coalesced_groups_with_non_p2p(
     # TODO Need to verify no seq_id deltas for P2P ops.
     for rank, op_list in all_ops.items():
         if not op_list:
-            logger.error("Rank %s has an empty op list.", rank)
+            if rank in dumps_ranks:
+                logger.error("Rank %s has an empty op list.", rank)
             continue
         if op_list[-1].type == "coalesced" and is_p2p:
             op_list.pop(-1)
 
+    has_missing_dump = False
+    mismatch_before_batch = mismatch[pg_name]
+    missing_ranks = match_record.expected_ranks - dumps_ranks
     while all_ops:
         first_rank = next(iter(all_ops))
         my_ops = all_ops[first_rank]
@@ -312,24 +369,12 @@ def match_coalesced_groups_with_non_p2p(
         # lets match the first collective! we need to know which ranks are involved, and ensure that this same
         # collective is also the first one on those ranks within that group
         op = my_ops[0]
-        match_idx = -1
         if is_p2p:
-            dst_global_rank = sorted(memberships[op.pg_name])[op.dst]
-            peer_ops = all_ops[dst_global_rank]
-            for i, other in enumerate(peer_ops):
-                if op.match(other).state == MatchState.FULLY_MATCHED:
-                    match_idx = i
-                    break
-                elif op.dst == other.src:
-                    # Rule 3
-                    break
-                else:
-                    # Rule 1
-                    continue
-            if match_idx >= 0:
-                my_ops.pop(0)
-                peer_ops.pop(match_idx)
-            else:
+            outcome = _match_p2p_op(op, my_ops, all_ops, dumps_ranks)
+            if outcome == _P2POutcome.MISSING_PEER:
+                has_missing_dump = True
+                continue
+            if outcome == _P2POutcome.MISMATCH:
                 visualize_ops(False, _pg_guids)
                 return False
         else:
@@ -339,6 +384,7 @@ def match_coalesced_groups_with_non_p2p(
             current_entry = all_coalesced_entries[first_rank][0]
             my_ops.pop(0)
 
+            match_record.other_ranks = [r for r in all_ops if r != first_rank]
             match_record.reset_for_coalesced(
                 EntryState(current_entry, match_record.expected_ranks),
                 {first_rank},
@@ -398,16 +444,35 @@ def match_coalesced_groups_with_non_p2p(
                     r: match_record.candidate_idx[r] if r != first_rank else 0
                     for r in match_record.candidate_ranks
                 }
-                collectives.append(
-                    match_record.entry_state.to_collective(
-                        len(collectives),
-                        errors=match_record.errors,
-                        idx_map=idx_map,
-                        all_entries=all_coalesced_entries,
-                    )
+                collective = match_record.entry_state.to_collective(
+                    len(collectives),
+                    errors=match_record.errors,
+                    idx_map=idx_map,
+                    all_entries=all_coalesced_entries,
                 )
+                if missing_ranks:
+                    collective = collective._replace(
+                        pass_check=False,
+                        missing_ranks=match_record.expected_ranks
+                        - match_record.candidate_ranks,
+                    )
+                    collectives.append(collective)
+                    has_missing_dump = True
+                    for r, idx in idx_map.items():
+                        all_rank_events[r].pop(idx)
+                        if r != first_rank:
+                            all_ops[r].pop(idx)
+                    continue
+                collectives.append(collective)
                 return False
 
+    if has_missing_dump:
+        if (
+            missing_dump_counts is not None
+            and mismatch[pg_name] == mismatch_before_batch
+        ):
+            missing_dump_counts[pg_name] = missing_dump_counts.get(pg_name, 0) + 1
+        return False
     if is_p2p:
         visualize_ops(True, _pg_guids)
     return True
@@ -458,12 +523,192 @@ def check_current_entry_match(
                         MatchState.FULLY_MATCHED,
                         MatchState.UNDECIDED,
                     ]:
-                        # Here we assume the current rank is not the source of the error.
-                        # But it's possible that the current rank is the culprit, then users will
-                        # see lots of normal ranks reported as culprit.
-                        # TODO: we need to figure out a better way to handle the case mentioned above.
+                        # Errors are recorded relative to the reference rank;
+                        # _log_mismatch_errors resolves majority attribution when logging.
                         match_record.errors.add((o, match_info))
                 break
+
+
+_COMPATIBLE_STATES = (
+    MatchState.FULLY_MATCHED,
+    MatchState.COLLECTIVE_STATE_MISMATCH,
+    MatchState.UNDECIDED,
+)
+
+
+def _fmt_op(entry: dict[str, Any]) -> str:
+    return (
+        f"'{entry.get('profiling_name')}' "
+        f"in={entry.get('input_sizes')}({entry.get('input_dtypes')}) "
+        f"out={entry.get('output_sizes')}({entry.get('output_dtypes')})"
+    )
+
+
+def _log_rank_entries(
+    labeled_ranks: list[tuple[str, int]],
+    entries_by_rank: dict[int, dict[str, Any]],
+) -> None:
+    groups: dict[tuple[Any, ...], tuple[str, dict[str, Any], list[int]]] = {}
+    for label, rank in labeled_ranks:
+        entry = entries_by_rank.get(rank)
+        if entry is None:
+            continue
+        frames = entry.get("frames") or []
+        sig = (
+            label,
+            entry.get("profiling_name"),
+            entry.get("state"),
+            repr(entry.get("input_sizes")),
+            repr(entry.get("output_sizes")),
+            repr(entry.get("input_dtypes")),
+            repr(entry.get("output_dtypes")),
+            tuple((f.get("name"), f.get("filename"), f.get("line")) for f in frames),
+        )
+        groups.setdefault(sig, (label, entry, []))[2].append(rank)
+    for label, entry, group_ranks in groups.values():
+        rank, others = group_ranks[0], group_ranks[1:]
+        also = (
+            f" (same on {len(others)} other rank(s): "
+            f"{others[:8]}{'...' if len(others) > 8 else ''})"
+            if others
+            else ""
+        )
+        logger.info(
+            "%s rank %s entry: %s, state %s%s",
+            label,
+            rank,
+            _fmt_op(entry),
+            entry.get("state"),
+            also,
+        )
+        logger.info(
+            "%s rank %s stack trace: \n %s",
+            label,
+            rank,
+            format_frames(entry.get("frames") or []) or "<no frames recorded>",
+        )
+
+
+def _log_mismatch_errors(
+    all_entries: dict[int, list[dict[str, Any]]],
+    match_record: MatchStateRecord,
+    first_rank: int,
+    current_entry: dict[str, Any],
+    pg_name: str,
+) -> None:
+    entries_by_rank: dict[int, dict[str, Any]] = {first_rank: current_entry}
+    for idx_src in (match_record.found_idx, match_record.candidate_idx):
+        for rank, idx in idx_src.items():
+            if idx < len(all_entries.get(rank, [])):
+                entries_by_rank[rank] = all_entries[rank][idx]
+
+    ordered = sorted(match_record.errors, key=lambda e: (e[0], e[1].state.value))
+    non_state = [
+        e for e in ordered if e[1].state != MatchState.COLLECTIVE_STATE_MISMATCH
+    ]
+    state_only = [
+        e for e in ordered if e[1].state == MatchState.COLLECTIVE_STATE_MISMATCH
+    ]
+    participating = (
+        {first_rank} | match_record.found_ranks | match_record.candidate_ranks
+    )
+    differing = {r for r, _ in non_state}
+    agreeing = participating - differing
+
+    state_only_msg: str | None = None
+    labeled_ranks: list[tuple[str, int]] = []
+    if not non_state or len(differing) < len(agreeing):
+        culprits, extra_state = (
+            (non_state, state_only) if non_state else (state_only, [])
+        )
+        error_msg = ", ".join(f"Culprit rank {r}; {info}" for r, info in culprits)
+        if extra_state:
+            state_only_msg = ", ".join(f"rank {r}; {info}" for r, info in extra_state)
+        labeled_ranks = [("culprit", r) for r, _ in culprits]
+    else:
+        memberships = {pg_name: match_record.expected_ranks}
+        clusters: list[tuple[Op, list[int]]] = []
+        ops: dict[int, Op] = {}
+        for r in sorted(differing):
+            if r not in entries_by_rank:
+                continue
+            op = Op(entries_by_rank[r], memberships, pg_name)
+            ops[r] = op
+            for rep, group in clusters:
+                if rep.match(op).state in _COMPATIBLE_STATES:
+                    group.append(r)
+                    break
+            else:
+                clusters.append((op, [r]))
+        major_op, majority = max(
+            clusters, key=lambda item: len(item[1]), default=(None, [])
+        )
+        total = len(agreeing) + len(differing)
+        if major_op is not None and 2 * len(majority) > total:
+            outliers = sorted(participating - set(majority))
+            major_str = _fmt_op(entries_by_rank[majority[0]])
+            ref_op = Op(current_entry, memberships, pg_name)
+            parts = []
+            for r in outliers:
+                op_r = ops.get(r) or (
+                    Op(entries_by_rank[r], memberships, pg_name)
+                    if r in entries_by_rank
+                    else ref_op
+                )
+                kind = major_op.match(op_r).state.name
+                parts.append(
+                    f"Culprit rank {r}; Error type: {kind}, "
+                    f"the majority of readable dumps (ranks {majority}) recorded "
+                    f"{major_str}, this rank recorded "
+                    f"{_fmt_op(entries_by_rank.get(r, current_entry))}"
+                )
+            error_msg = ", ".join(parts)
+            labeled_ranks = [("majority", r) for r in majority] + [
+                ("culprit", r) for r in outliers if r != first_rank
+            ]
+        else:
+            ref_op = Op(current_entry, memberships, pg_name)
+            self_match = ref_op.match(ref_op)
+            ref_str = _fmt_op(current_entry)
+            if self_match.state not in _COMPATIBLE_STATES and all(
+                r in entries_by_rank and _fmt_op(entries_by_rank[r]) == ref_str
+                for r in differing
+            ):
+                error_msg = (
+                    f"All readable ranks ({sorted(participating)}) recorded an "
+                    f"invalid collective {ref_str}: {self_match}"
+                )
+            else:
+                diff_str = "; ".join(
+                    f"rank {r} recorded {_fmt_op(entries_by_rank.get(r, {}))} ({info})"
+                    for r, info in non_state
+                )
+                more = (
+                    "; dumps from more ranks would decide it"
+                    if total < len(match_record.expected_ranks)
+                    else ""
+                )
+                error_msg = (
+                    "No culprit named: the readable dumps disagree without a majority. "
+                    f"Ranks {sorted(agreeing)} recorded {ref_str}; {diff_str}. "
+                    f"Either side may have diverged{more}."
+                )
+                if state_only:
+                    state_only_msg = ", ".join(
+                        f"rank {r}; {info}" for r, info in state_only
+                    )
+                labeled_ranks = [("differing", r) for r, _ in non_state]
+
+    match_record.entry_state.log(
+        logger,
+        "Collective sequence number: %s has errors",
+        format_frames,
+        errors=match_record.errors,
+        reference_rank=first_rank,
+        error_msg=error_msg,
+        state_only_msg=state_only_msg,
+    )
+    _log_rank_entries(labeled_ranks, entries_by_rank)
 
 
 def error_analysis(
@@ -475,6 +720,8 @@ def error_analysis(
     mismatch: dict[str, int],
     version: tuple[int, int],
     pg_name: str,
+    *,
+    missing_dump_counts: dict[str, int] | None = None,
 ) -> None:
     major_v, minor_v = version[0], version[1]
     # case one: not every rank join the collective or in the flight recorder.
@@ -545,9 +792,8 @@ def error_analysis(
     # case four: mismatch cases due to not same type, size mismatch or state mismatch.
     elif len(match_record.errors) > 0:
         mismatch[pg_name] += 1
-        logger_msg = "Collective sequence number: %s has errors"
-        match_record.entry_state.log(
-            logger, logger_msg, format_frames, errors=match_record.errors
+        _log_mismatch_errors(
+            all_entries, match_record, first_rank, current_entry, pg_name
         )
         match_record.candidate_ranks.update(match_record.found_ranks)
         match_record.candidate_idx.update(match_record.found_idx)
@@ -561,13 +807,21 @@ def error_analysis(
         match_record.found_ranks.clear()
         # if any element in expected_ranks not in dumps_ranks.
         if match_record.expected_ranks - dumps_ranks:
-            mismatch[pg_name] += 1
-            logger.info(
-                "We cannot decide what's wrong with this collective entry "
-                "because we missed FR dumps from ranks (%s) so we don't have enough "
-                "information. If you want to debug further use -j to dump all raw trace",
-                str(match_record.expected_ranks - dumps_ranks),
-            )
+            missing_entries = match_record.expected_ranks - match_record.candidate_ranks
+            if not (missing_entries & dumps_ranks):
+                if missing_dump_counts is not None:
+                    missing_dump_counts[pg_name] = (
+                        missing_dump_counts.get(pg_name, 0) + 1
+                    )
+            else:
+                mismatch[pg_name] += 1
+                logger.info(
+                    "We cannot decide what's wrong with this collective entry "
+                    "because ranks (%s) did not join and we missed FR dumps from "
+                    "ranks (%s). If you want to debug further use -j to dump all raw trace",
+                    sorted(missing_entries & dumps_ranks),
+                    sorted(match_record.expected_ranks - dumps_ranks),
+                )
         else:
             logger.info(
                 "No errors found for this collective entry, There could be some "
@@ -697,13 +951,25 @@ def just_print_entries(
 
 
 def check_no_missing_dump_files(
-    entries: dict[int, Any], memberships: list[Membership]
+    entries: dict[int, Any],
+    memberships: list[Membership],
+    *,
+    skipped_dump_files: list[str] | None = None,
 ) -> None:
     all_ranks = {int(membership.global_rank) for membership in memberships}
     dumps_ranks = {int(key) for key in entries}
     missing = all_ranks - dumps_ranks
     if len(missing) != 0:
-        raise AssertionError(f"Missing dump files from ranks {missing}")
+        skipped = (
+            f" Files skipped as unreadable: {skipped_dump_files}."
+            if skipped_dump_files
+            else ""
+        )
+        raise AssertionError(
+            f"Missing readable dump files from ranks {missing}.{skipped} "
+            "Pass --allow-incomplete-ranks for best-effort partial analysis, "
+            "or use -j to inspect recorded entries."
+        )
 
 
 def check_version(version_by_ranks: dict[str, str], version: str) -> None:
