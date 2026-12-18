@@ -21,10 +21,8 @@ from torch._inductor.codecache import PyCodeCache
 from torch._inductor.runtime import triton_helpers
 from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
-    _hsaco_static_lds,
     _max_tmem_columns,
     _STATIC_LAUNCHER_REGISTRY,
-    hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     register_statically_launched_kernel,
     statically_launched_kernel_by_device,
@@ -187,27 +185,20 @@ class TestStaticTritonLauncherUnit(TestCase):
         ).load_kernel(0)
 
     @parametrize(
-        "binary,static_lds,version,is_fbtriton,uses_static_lds",
+        "binary,version,is_fbtriton,uses_static_lds",
         [
-            ("hsaco", 135040, (3, 8), True, False),
-            ("hsaco", 135040, (3, 9), False, False),
-            ("hsaco", 135040, (3, 9), True, True),
-            # A gated build whose kernels still use dynamic LDS.
-            ("hsaco", 0, (3, 9), True, False),
-            # No listing and no readable code object: the version gate decides.
-            ("hsaco", None, (3, 10), False, True),
-            ("hsaco", 135040, (3, 10), False, True),
-            ("cubin", None, (3, 9), True, False),
-            ("cubin", None, (3, 10), False, False),
+            ("hsaco", (3, 8), True, False),
+            ("hsaco", (3, 9), False, False),
+            ("hsaco", (3, 9), True, True),
+            ("hsaco", (3, 10), False, True),
+            ("cubin", (3, 9), True, False),
+            ("cubin", (3, 10), False, False),
         ],
     )
     def test_static_lds_launches_without_dynamic_shared_memory(
-        self, binary, static_lds, version, is_fbtriton, uses_static_lds
+        self, binary, version, is_fbtriton, uses_static_lds
     ):
         shared = 135040
-        asm = {binary: binary.encode()}
-        if static_lds is not None:
-            asm["amdgcn"] = f".amdhsa_group_segment_fixed_size {static_lds}\n"
         with (
             mock.patch(
                 "torch._inductor.runtime.static_triton_launcher.get_triton_version",
@@ -219,7 +210,7 @@ class TestStaticTritonLauncherUnit(TestCase):
             ),
         ):
             kernel = self._global_scratch_kernel(
-                asm=asm, global_scratch_size=0, shared=shared
+                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
             )
         self.assertEqual(kernel.uses_static_lds, uses_static_lds)
         kernel.function = None
@@ -232,59 +223,6 @@ class TestStaticTritonLauncherUnit(TestCase):
             kernel.C_impl._launch_kernel.call_args.args[5],
             0 if uses_static_lds else shared,
         )
-
-    @parametrize("symtab_type", [2, 11])  # SHT_SYMTAB, SHT_DYNSYM
-    @parametrize("static_lds,uses_static_lds", [(135040, True), (0, False)])
-    def test_static_lds_read_from_code_object(
-        self, static_lds, uses_static_lds, symtab_type
-    ):
-        # Without the AMDGCN listing (TRITON_STORE_BINARY_ONLY=1) the kernel
-        # descriptor in the code object decides. As in a real ET_DYN code object,
-        # .rodata has a non-zero address and the descriptor sits inside it.
-        import struct
-
-        rodata_addr = 0x1000
-        kd_offset = 64
-        strtab = b"\0matmul_kernel\0matmul_kernel.kd\0"
-        rodata = bytes(kd_offset) + struct.pack("<I", static_lds) + bytes(60)
-        # The kernel's own symbol comes first and must be skipped for the `.kd` one.
-        symtab = (
-            bytes(24)
-            + struct.pack("<IBBHQQ", 1, 0x12, 0, 1, rodata_addr, 0)
-            + struct.pack("<IBBHQQ", 15, 0x11, 0, 1, rodata_addr + kd_offset, 64)
-        )
-        offsets = [64, 64 + len(rodata), 64 + len(rodata) + len(symtab)]
-
-        def section(sh_type, offset, size, addr=0, link=0, entsize=0):
-            return struct.pack(
-                "<IIQQQQIIQQ", 0, sh_type, 0, addr, offset, size, link, 0, 1, entsize
-            )
-
-        sections = (
-            section(0, 0, 0)
-            + section(1, offsets[0], len(rodata), addr=rodata_addr)
-            + section(symtab_type, offsets[1], len(symtab), link=3, entsize=24)
-            + section(3, offsets[2], len(strtab))
-        )
-        shoff = offsets[2] + len(strtab)
-        header = b"\x7fELF\x02\x01\x01" + bytes(9)
-        header += struct.pack(
-            "<HHIQQQIHHHHHH", 3, 224, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 4, 0
-        )
-        hsaco = header + rodata + symtab + strtab + sections
-        self.assertEqual(_hsaco_static_lds(hsaco), static_lds)
-        with mock.patch(
-            "torch._inductor.runtime.static_triton_launcher._uses_static_amd_lds",
-            return_value=True,
-        ):
-            self.assertEqual(
-                hip_kernel_uses_static_lds({"hsaco": hsaco}, 135040), uses_static_lds
-            )
-            # A listing the regex cannot read defers to the code object too.
-            self.assertEqual(
-                hip_kernel_uses_static_lds({"hsaco": hsaco, "amdgcn": ""}, 135040),
-                uses_static_lds,
-            )
 
     def _compile_result_for_repeated_launcher(self, device=0):
         kernel = self._global_scratch_kernel(global_scratch_size=0)
