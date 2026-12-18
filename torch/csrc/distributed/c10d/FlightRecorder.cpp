@@ -151,37 +151,75 @@ std::string dump_fr_trace_json(
       onlyActive);
 }
 
+namespace {
+void dump_fr_trace_file_impl(
+    int rank,
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const std::function<bool()>& shouldWrite) {
+  // Serialize writes so concurrent dumps cannot interleave into the same
+  // file, but take the trace before locking: dump() can block on device APIs
+  // and must not hold up an unrelated caller.
+  static std::mutex writeDebugInfoMutex;
+  if (shouldWrite && !shouldWrite()) {
+    LOG(INFO) << "Skipping stale Flight Recorder trace dump";
+    return;
+  }
+  auto trace = dump_fr_trace(
+      includeCollectives, includeStackTraces, onlyActive, backend);
+  std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
+  if (shouldWrite && !shouldWrite()) {
+    LOG(INFO) << "Skipping stale Flight Recorder trace dump";
+    return;
+  }
+  DebugInfoWriter& writer = DebugInfoWriter::getWriter(rank);
+  LOG(INFO) << "Dumping Flight Recorder trace to " << writer.getWriterTarget();
+  writer.write(trace);
+}
+} // namespace
+
 void dump_fr_trace_file(
     int rank,
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
     const std::string& backend) {
-  // Serialize writes so concurrent dumps cannot interleave into the same
-  // file, but take the trace before locking: dump() can block on device APIs
-  // and must not hold up an unrelated caller.
-  static std::mutex writeDebugInfoMutex;
-  auto trace = dump_fr_trace(
-      includeCollectives, includeStackTraces, onlyActive, backend);
-  std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
-  DebugInfoWriter& writer = DebugInfoWriter::getWriter(rank);
-  LOG(INFO) << "Dumping Flight Recorder trace to " << writer.getWriterTarget();
-  writer.write(trace);
+  dump_fr_trace_file_impl(
+      rank, includeCollectives, includeStackTraces, onlyActive, backend, {});
 }
+
+namespace detail {
+bool try_dump_fr_trace_file(
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const std::function<bool()>& shouldWrite) {
+  auto* recorder = getFlightRecorder(backend);
+  int rank = recorder->getRank();
+  if (!recorder->enabled_ || rank < 0) {
+    return false;
+  }
+  dump_fr_trace_file_impl(
+      rank,
+      includeCollectives,
+      includeStackTraces,
+      onlyActive,
+      backend,
+      shouldWrite);
+  return true;
+}
+} // namespace detail
 
 bool try_dump_fr_trace_file(
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
     const std::string& backend) {
-  auto* recorder = getFlightRecorder(backend);
-  int rank = recorder->getRank();
-  if (!recorder->enabled_ || rank < 0) {
-    return false;
-  }
-  dump_fr_trace_file(
-      rank, includeCollectives, includeStackTraces, onlyActive, backend);
-  return true;
+  return detail::try_dump_fr_trace_file(
+      includeCollectives, includeStackTraces, onlyActive, backend, {});
 }
 
 void reset_fr_trace(const std::string& backend) {

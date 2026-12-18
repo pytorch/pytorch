@@ -147,9 +147,12 @@ class TORCH_API FlightRecorderHook
   // Claims the entry of an op out of inflight_, so exactly one caller retires
   // it. The caller drops the Work it holds, outside mutex_.
   std::optional<InflightOp> takeInflightLocked(int64_t op_id);
-  // Dumps the trace to disk, at most once per process. Deliberately takes no
+  // Dumps the trace to disk, at most once per arming. Deliberately takes no
   // hook lock; see the definition.
   void onAbort();
+  // Re-enables local dumping after this hook's group recovers via reconfigure;
+  // called from onPost(RECONFIGURE) without mutex_ or the GIL.
+  void rearm();
 
   c10::intrusive_ptr<ProcessGroup> pg_;
   int64_t hook_id_;
@@ -190,6 +193,11 @@ class TORCH_API FlightRecorderHook
   std::vector<c10::intrusive_ptr<Work>> released_works_;
   // getFutureResult() failed unexpectedly; warn only once.
   std::atomic<bool> warned_future_result_{false};
+  // Guarded by DumpState::dump_mutex. Nonzero (the arm_generation active when
+  // this hook first aborted) until this hook's own group reconfigures, so
+  // repeated watchdog ticks stay suppressed and reconfiguring a healthy or
+  // older-generation group does not clear the gate for a newer failure's trace.
+  uint64_t failed_generation_{0};
 };
 
 } // namespace c10d
