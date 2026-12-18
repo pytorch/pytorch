@@ -133,6 +133,47 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       {{"UNSPECIFIED", abi::IBV_LINK_LAYER_UNSPECIFIED},
        {"INFINIBAND", abi::IBV_LINK_LAYER_INFINIBAND},
        {"ETHERNET", abi::IBV_LINK_LAYER_ETHERNET}});
+  bindEnum<abi::ibv_wc_status>(
+      m,
+      "IntEnum",
+      "WCStatus",
+      R"(Work completion status codes (``ibv_wc_status``).)",
+      {{"SUCCESS", abi::IBV_WC_SUCCESS},
+       {"LOC_LEN_ERR", abi::IBV_WC_LOC_LEN_ERR},
+       {"LOC_QP_OP_ERR", abi::IBV_WC_LOC_QP_OP_ERR},
+       {"LOC_EEC_OP_ERR", abi::IBV_WC_LOC_EEC_OP_ERR},
+       {"LOC_PROT_ERR", abi::IBV_WC_LOC_PROT_ERR},
+       {"WR_FLUSH_ERR", abi::IBV_WC_WR_FLUSH_ERR},
+       {"MW_BIND_ERR", abi::IBV_WC_MW_BIND_ERR},
+       {"BAD_RESP_ERR", abi::IBV_WC_BAD_RESP_ERR},
+       {"LOC_ACCESS_ERR", abi::IBV_WC_LOC_ACCESS_ERR},
+       {"REM_INV_REQ_ERR", abi::IBV_WC_REM_INV_REQ_ERR},
+       {"REM_ACCESS_ERR", abi::IBV_WC_REM_ACCESS_ERR},
+       {"REM_OP_ERR", abi::IBV_WC_REM_OP_ERR},
+       {"RETRY_EXC_ERR", abi::IBV_WC_RETRY_EXC_ERR},
+       {"RNR_RETRY_EXC_ERR", abi::IBV_WC_RNR_RETRY_EXC_ERR},
+       {"LOC_RDD_VIOL_ERR", abi::IBV_WC_LOC_RDD_VIOL_ERR},
+       {"REM_INV_RD_REQ_ERR", abi::IBV_WC_REM_INV_RD_REQ_ERR},
+       {"REM_ABORT_ERR", abi::IBV_WC_REM_ABORT_ERR},
+       {"INV_EECN_ERR", abi::IBV_WC_INV_EECN_ERR},
+       {"INV_EEC_STATE_ERR", abi::IBV_WC_INV_EEC_STATE_ERR},
+       {"FATAL_ERR", abi::IBV_WC_FATAL_ERR},
+       {"RESP_TIMEOUT_ERR", abi::IBV_WC_RESP_TIMEOUT_ERR},
+       {"GENERAL_ERR", abi::IBV_WC_GENERAL_ERR},
+       {"TM_ERR", abi::IBV_WC_TM_ERR},
+       {"TM_RNDV_INCOMPLETE", abi::IBV_WC_TM_RNDV_INCOMPLETE}});
+  bindEnum<abi::ibv_wc_opcode>(
+      m,
+      "IntEnum",
+      "WCOpcode",
+      R"(Work completion operation codes (``ibv_wc_opcode``).)",
+      {{"SEND", abi::IBV_WC_SEND},
+       {"RDMA_WRITE", abi::IBV_WC_RDMA_WRITE},
+       {"RDMA_READ", abi::IBV_WC_RDMA_READ},
+       {"COMP_SWAP", abi::IBV_WC_COMP_SWAP},
+       {"FETCH_ADD", abi::IBV_WC_FETCH_ADD},
+       {"RECV", abi::IBV_WC_RECV},
+       {"RECV_RDMA_WITH_IMM", abi::IBV_WC_RECV_RDMA_WITH_IMM}});
 
   auto pyDevice = py::class_<DeviceInfo>(
       m,
@@ -171,6 +212,23 @@ while any child memory region or queue pair remains open.)");
 
 Supports the context-manager protocol. Keep the underlying buffer alive
 until :meth:`close` completes and peers have stopped accessing it.)");
+  auto pyWc = py::class_<WorkCompletion>(
+      m,
+      "WorkCompletion",
+      R"(Completion entry returned by :meth:`CompletionQueue.poll` (``ibv_wc``).
+
+When ``status != WCStatus.SUCCESS``, only ``wr_id``, ``status``,
+``vendor_err``, and ``qp_num`` are guaranteed valid by ``ibv_poll_cq``;
+``opcode``, ``byte_len``, ``imm_data``, and ``wc_flags`` are only valid on
+a successful completion.)");
+  auto pyCq =
+      py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
+          m,
+          "CompletionQueue",
+          R"(RDMA completion queue (``ibv_cq``).
+
+Supports the context-manager protocol. :meth:`close` raises ``RuntimeError``
+while any queue pair referencing this CQ remains open.)");
 
   m.def(
        "is_available",
@@ -345,6 +403,49 @@ Raises:
           &DeviceAttr::physPortCnt,
           R"(Number of physical ports on the device (ports are numbered starting at 1).)");
 
+  pyWc.def_readonly(
+          "wr_id",
+          &WorkCompletion::wrId,
+          R"(64-bit caller-assigned work request identifier.)")
+      .def_readonly(
+          "status",
+          &WorkCompletion::status,
+          R"(Completion status as a :class:`WCStatus` integer value (``0`` = success).)")
+      .def_readonly(
+          "opcode",
+          &WorkCompletion::opcode,
+          R"(Operation type as a :class:`WCOpcode` integer value (valid when ``status == WCStatus.SUCCESS``).)")
+      .def_readonly(
+          "vendor_err",
+          &WorkCompletion::vendorErr,
+          R"(Provider-specific error syndrome when ``status != WCStatus.SUCCESS``.)")
+      .def_readonly(
+          "byte_len",
+          &WorkCompletion::byteLen,
+          R"(Number of bytes transferred (valid for successful receives and RDMA reads).)")
+      .def_readonly(
+          "imm_data",
+          &WorkCompletion::immData,
+          R"(32-bit immediate value in host byte order when ``status == WCStatus.SUCCESS`` and ``wc_flags & (1 << 1)`` (``IBV_WC_WITH_IMM``) is set, else ``0``.)")
+      .def_readonly(
+          "qp_num",
+          &WorkCompletion::qpNum,
+          R"(Local queue pair number that produced this completion.)")
+      .def_readonly(
+          "wc_flags",
+          &WorkCompletion::wcFlags,
+          R"(Bitmask of ``ibv_wc_flags`` (bit 1 = ``IBV_WC_WITH_IMM``; valid when ``status == WCStatus.SUCCESS``).)")
+      .def_property_readonly(
+          "status_str",
+          &WorkCompletion::statusStr,
+          R"(Human-readable status string from ``ibv_wc_status_str``.)")
+      .def("__repr__", [](const WorkCompletion& w) {
+        return "WorkCompletion(wr_id=" + std::to_string(w.wrId) +
+            ", status=" + std::to_string(w.status) +
+            ", opcode=" + std::to_string(w.opcode) +
+            ", byte_len=" + std::to_string(w.byteLen) + ")";
+      });
+
   pyContext
       .def_property_readonly(
           "name",
@@ -411,6 +512,24 @@ Returns:
           },
           NoGil(),
           R"(Allocate a :class:`ProtectionDomain` (``ibv_alloc_pd``) on this context.)")
+      .def(
+          "create_cq",
+          [](Context& c, int cqe) {
+            return IntrusivePtrNoGilDestructor<CompletionQueue>(
+                c.createCq(cqe));
+          },
+          py::arg("cqe"),
+          NoGil(),
+          R"(
+Create a :class:`CompletionQueue` (``ibv_create_cq``).
+
+Args:
+    cqe (int): Minimum number of completion queue entries (must be positive).
+        The provider may allocate more; check :attr:`CompletionQueue.cqe`.
+
+Returns:
+    CompletionQueue: New completion queue.
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def(
           "__exit__",
@@ -546,6 +665,51 @@ stores the DMA-BUF offset in ``addr`` instead of the virtual address.)")
       .def("__exit__", [](MemoryRegion& mr, py::args) {
         py::gil_scoped_release release;
         mr.close();
+      });
+
+  pyCq.def_property_readonly(
+          "closed",
+          py::cpp_function(&CompletionQueue::closed, NoGil()),
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &CompletionQueue::close,
+          NoGil(),
+          R"(Destroy the ``ibv_cq`` (``ibv_destroy_cq``). Idempotent.
+
+Raises:
+    RuntimeError: If any queue pair using this CQ is still open.
+    IbVerbsError: If ``ibv_destroy_cq`` fails.)")
+      .def_property_readonly(
+          "cqe",
+          py::cpp_function(&CompletionQueue::cqe, NoGil()),
+          R"(Actual completion queue capacity allocated by the provider.)")
+      .def(
+          "poll",
+          &CompletionQueue::poll,
+          py::arg("max_entries") = 16,
+          NoGil(),
+          R"(
+Non-blocking poll for completed work requests (``ibv_poll_cq``).
+
+Returns immediately with an empty list if no completions are ready.
+``max_entries`` is capped at ``max(cq.cqe, 1)``.
+
+Args:
+    max_entries (int): Positive maximum number of entries to retrieve (default: ``16``).
+
+Returns:
+    list[WorkCompletion]: Polled completion entries (possibly empty).
+
+Raises:
+    ValueError: If ``max_entries <= 0``.
+    RuntimeError: If the CQ is closed or owned externally (e.g. exported via ``mlx5``).
+    IbVerbsError: If ``ibv_poll_cq`` reports a provider error.
+)")
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](CompletionQueue& cq, py::args) {
+        py::gil_scoped_release release;
+        cq.close();
       });
 
   initialized = true;
