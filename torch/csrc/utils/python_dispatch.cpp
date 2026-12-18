@@ -1527,14 +1527,17 @@ static PyObject* pyobject_redispatch_vectorcall(
         name);
     return nullptr;
   }
-  if (!py::isinstance<c10::DispatchKeySet>(args[0])) {
+  py::detail::make_caster<c10::DispatchKeySet> key_set_caster;
+  if (!key_set_caster.load(py::handle(args[0]), /*convert=*/false)) {
     PyErr_Format(
         PyExc_TypeError,
-        "%s() expected a DispatchKeySet as its first argument",
-        name);
+        "%s() expected a DispatchKeySet as its first argument, but got %s",
+        name,
+        Py_TYPE(args[0])->tp_name);
     return nullptr;
   }
-  auto key_set = py::handle(args[0]).cast<c10::DispatchKeySet>();
+  auto key_set =
+      py::detail::cast_op<c10::DispatchKeySet>(std::move(key_set_caster));
   std::optional<at::AutoDispatchBelowAutograd> below_autograd_guard;
   if (self->below_autograd) {
     below_autograd_guard.emplace();
