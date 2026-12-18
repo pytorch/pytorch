@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/ArrayRef.h>
+#include <c10/util/Deprecated.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Registry.h>
 
@@ -59,6 +60,7 @@ using c10::CachingDeviceAllocator::CreateContextFn;
 using c10::CachingDeviceAllocator::DeviceStats;
 using c10::CachingDeviceAllocator::RecordContext;
 using c10::CachingDeviceAllocator::SegmentInfo;
+using c10::CachingDeviceAllocator::ShareableHandle;
 using c10::CachingDeviceAllocator::TraceEntry;
 
 struct AllocatorState {
@@ -173,11 +175,6 @@ struct ReclaimCandidate {
 using AllocFailReclaimHook = std::function<std::vector<size_t>(
     const ReclaimContext&,
     c10::ArrayRef<ReclaimCandidate>)>;
-
-struct ShareableHandle {
-  ptrdiff_t offset;
-  std::string handle;
-};
 
 struct StreamSegmentSize {
   StreamSegmentSize(cudaStream_t s, bool small_, size_t sz)
@@ -302,8 +299,30 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support checkPoolLiveAllocations. "
         "If you need it, please file an issue describing your use case.");
   }
-  virtual ShareableHandle shareIpcHandle(void* ptr) = 0;
-  virtual std::shared_ptr<void> getIpcDevPtr(std::string handle) = 0;
+  C10_DEPRECATED_MESSAGE(
+      "Deprecated in 2.17, removal target 2.19; please override "
+      "getShareIpcHandle instead. "
+      "See https://github.com/pytorch/pytorch/issues/210008")
+  virtual ShareableHandle shareIpcHandle(void* /*ptr*/) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, name(), " does not yet support shareIpcHandle.");
+  }
+  // Forwards to subclasses that override only the deprecated shareIpcHandle;
+  // throws if a subclass overrides neither.
+  ShareableHandle getShareIpcHandle(void* ptr) override {
+    // [[deprecated]] does not fire on overrides, so warn subclass authors here.
+    [[maybe_unused]] static const bool warned = [&] {
+      TORCH_WARN_DEPRECATION(
+          name(),
+          " relies on CUDAAllocator::shareIpcHandle, which is deprecated in "
+          "2.17 (removal target 2.19); please override getShareIpcHandle "
+          "instead. See https://github.com/pytorch/pytorch/issues/210008")
+      return true;
+    }();
+    C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
+    return shareIpcHandle(ptr);
+    C10_DIAGNOSTIC_POP()
+  }
   virtual bool isHistoryEnabled() {
     TORCH_CHECK(
         false,
@@ -677,12 +696,20 @@ inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
 }
 
 // Not part of CUDA_ALLOCATOR_BACKEND_INTERFACE
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kCUDA)->getIpcDevPtr(handle) instead. "
+    "See https://github.com/pytorch/pytorch/issues/210008")
 inline std::shared_ptr<void> getIpcDevPtr(std::string handle) {
-  return get()->getIpcDevPtr(std::move(handle));
+  return c10::getDeviceAllocator(c10::kCUDA)->getIpcDevPtr(std::move(handle));
 }
 
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kCUDA)->getShareIpcHandle(ptr) instead. "
+    "See https://github.com/pytorch/pytorch/issues/210008")
 inline ShareableHandle shareIpcHandle(void* ptr) {
-  return get()->shareIpcHandle(ptr);
+  return c10::getDeviceAllocator(c10::kCUDA)->getShareIpcHandle(ptr);
 }
 
 inline std::string name() {
