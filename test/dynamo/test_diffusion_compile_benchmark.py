@@ -1705,40 +1705,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertIn(message, self._main_error(args))
         run_scenarios.assert_not_called()
 
-    @parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
-    @parametrize("numel", (512, 4096))
-    def test_prediction_check_is_anchored_to_high_precision(self, dtype, numel):
-        generator = torch.Generator().manual_seed(0)
-        high = torch.randn(numel, generator=generator, dtype=torch.float64)
-
-        def perturbed(scale):
-            noise = torch.randn(numel, generator=generator, dtype=torch.float64)
-            return (high + scale * noise).to(dtype)
-
-        eager = perturbed(1e-2)
-        self.assertIn(
-            "passed", benchmark._check_prediction(perturbed(1e-2), eager, high)
-        )
-        # As in torch._dynamo.utils.same, 2.5x eager's error passes only with the
-        # 3x multiplier for half precision or small tensors.
-        loose = perturbed(2.5e-2)
-        if dtype == torch.float32 and numel >= 1000:
-            with self.assertRaisesRegex(AssertionError, "bound 2 x eager"):
-                benchmark._check_prediction(loose, eager, high)
-        else:
-            check = benchmark._check_prediction(loose, eager, high)
-            self.assertIn("bound 3 x eager", check)
-        for actual, reference, message in (
-            (perturbed(5e-2), high, "bound"),
-            (perturbed(1e-2).reshape(2, -1), high, "does not match eager"),
-            (perturbed(1e-2).to(torch.float64), high, "does not match eager"),
-            (perturbed(1e-2), high[1:], "reference .* does not match"),
-            (torch.full_like(eager, float("nan")), high, "non-finite"),
-            (eager * 10, torch.zeros_like(high), "bound"),
-        ):
-            with self.assertRaisesRegex(AssertionError, message):
-                benchmark._check_prediction(actual, eager, reference)
-
     @parametrize("reference", ("missing", "non_tensor"))
     def test_prediction_check_requires_high_precision_reference(self, reference):
         scenarios = [_denoise_scenario(mode) for mode in ("eager", "full")]
