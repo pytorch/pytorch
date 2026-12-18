@@ -151,6 +151,11 @@ have their own lifecycle. With one stable specialization, four calls normally
 produce one direct call, two captures and three replays; partitioning can increase
 the totals. Input addresses can change without requiring a new specialization.
 
+Registered constant opaque inputs, including hoisted layer names, specialize
+replay using their Python type and registered equality/hash contract. As in
+`torch.compile`, these objects must represent immutable values. Different values
+get separate graph variants. Mutable opaque inputs remain unsupported.
+
 The first real call performs mutations and advances RNG once. Capture-time RNG
 state is restored before replay. Keep ordinary training/backward/optimizer calls
 in their original order; no separate application warmup execution or input clones
