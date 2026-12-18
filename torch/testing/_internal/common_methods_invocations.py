@@ -15130,6 +15130,12 @@ op_db: list[OpInfo] = [
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=0, rtol=1e-5)}),
                             'TestCommon', 'test_noncontiguous_samples',
                             device_type='cpu'),
+               # With a strided out=, bmm for the sample with shapes (S, S, M, M), (S, S, M, S) runs
+               # one gemm per matrix instead of one batched gemm on CPU, and a Metal kernel instead
+               # of MPSGraph on MPS before macOS 26, so float32 results can differ in the last bits
+               # (one element by 1.05e-5 on x86 with MKL, one by 1.67e-5 on an M1)
+               DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
+                            'TestCommon', 'test_out', device_type=('cpu', 'mps')),
                DecorateInfo(
                    toleranceOverride({
                        torch.float32: tol(atol=1e-5, rtol=1e-5),
@@ -15139,8 +15145,6 @@ op_db: list[OpInfo] = [
                ),
            ],
            skips=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
                # https://github.com/pytorch/pytorch/issues/67470
                DecorateInfo(unittest.skip("67470!"),
                             'TestCommon', 'test_noncontiguous_samples',
@@ -17468,10 +17472,6 @@ op_db: list[OpInfo] = [
                DecorateInfo(unittest.expectedFailure, 'TestCommon', device_type='mps', dtypes=(torch.int64,)),
                # https://github.com/pytorch/pytorch/issues/156514
                DecorateInfo(unittest.skip, "TestInductorOpInfo", "test_comprehensive", device_type="cuda", dtypes=(torch.float16,)),
-           ),
-           decorators=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
            )),
     OpInfo('nn.functional.bilinear',
            aten_name='bilinear',
