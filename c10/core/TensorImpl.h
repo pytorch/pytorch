@@ -1,4 +1,5 @@
 #pragma once
+// CI timing experiment 20261218-r1-c10; not for landing.
 
 #include <c10/core/Allocator.h>
 #include <c10/core/Device.h>
