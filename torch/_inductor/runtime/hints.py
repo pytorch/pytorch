@@ -106,6 +106,8 @@ class ReductionHint(Enum):
     OUTER = 1
     OUTER_TINY = 2
     DEFAULT = 3
+    # An OUTER reduction deliberately kept as one pass; scheduled like DEFAULT.
+    OUTER_NO_SPLIT = 4
 
 
 class TileHint(Enum):

@@ -1512,6 +1512,21 @@ def get_reduction_combine_fn(
         raise NotImplementedError(f"unknown reduction_type={reduction_type}")
 
 
+class _ReductionReads(NamedTuple):
+    """What Reduction.num_splits learns from a reduction's reads."""
+
+    # indices of the full-size reads, or else of the broadcast reduction reads
+    indices: Sequence[Expr]
+    # whether deciding an input's layout changed its stride
+    changed: bool
+    # dtypes of those reads (collected only for the large-output OUTER plan)
+    source_dtypes: list[torch.dtype]
+    # whether a read indexes some but not all output dims plus a reduction dim
+    has_partial_output_broadcast_read: bool
+    # whether such a read lets the one-pass kernel tile in 3D (y, x, r)
+    tiles_in_3d: bool
+
+
 class AlignedSplit(NamedTuple):
     """
     A split of a multi-dim reduction at a dim boundary
@@ -1594,6 +1609,10 @@ def grid_split_chunk(extent: _IntLike, split: _IntLike) -> Expr:
 class Reduction(Loops):
     r"""IR node representing a reduction over one or more iteration dimensions."""
 
+    EXPERIMENTAL_LARGE_OUTPUT_OUTER_MAX_WORKSPACE_BYTES: ClassVar[int] = (
+        128 * 1024 * 1024
+    )
+
     reduction_ranges: Sequence[_IntLike]
     reduction_type: ReductionType
     # self.dtype represents the dst dtype
@@ -1665,6 +1684,69 @@ class Reduction(Loops):
             reduction_hint=ReductionHint.DEFAULT,
             strict_reduction_multirow=self.strict_reduction_multirow,
             strict_reduction_rblock=self.strict_reduction_rblock,
+        )
+
+    @staticmethod
+    def _experimental_large_output_outer_split_factor(
+        reduction_numel_hint: int,
+        numel_hint: int,
+        num_sm: int,
+    ) -> int:
+        """Choose one bounded split for the experimental large-output OUTER plan.
+
+        The measured first-stage schedule uses XBLOCK=128, R0_BLOCK=8, and one
+        warp. Targeting 28 one-warp CTAs per SM and rounding down to an eight-way
+        split quantum reproduces the useful measured split band without a split
+        sweep. The result is also bounded by FP32 workspace traffic and capacity.
+        """
+        first_stage_xblock = 128
+        target_ctas_per_sm = 28
+        split_quantum = 8
+        min_splits = 16
+        max_splits = 64
+
+        xblocks = (numel_hint + first_stage_xblock - 1) // first_stage_xblock
+        target_splits = (target_ctas_per_sm * num_sm) // max(xblocks, 1)
+        target_splits = (target_splits // split_quantum) * split_quantum
+
+        # Writing and rereading S FP32 partials costs 8*S*X bytes. Relative to
+        # the BF16 input's 2*R*X bytes, S <= R/64 keeps this below 6.25%.
+        traffic_limited_splits = reduction_numel_hint // 64
+        workspace_limited_splits = (
+            Reduction.EXPERIMENTAL_LARGE_OUTPUT_OUTER_MAX_WORKSPACE_BYTES
+            // (4 * max(numel_hint, 1))
+        )
+        legal_max = min(max_splits, traffic_limited_splits, workspace_limited_splits)
+        legal_max = (legal_max // split_quantum) * split_quantum
+        if legal_max < min_splits:
+            return 1
+
+        return max(min_splits, min(target_splits, legal_max))
+
+    @staticmethod
+    def _should_use_experimental_large_output_outer_plan(
+        reduction_numel_hint: int,
+        numel_hint: int,
+        split: int,
+        reduction_numel_is_static: bool = True,
+    ) -> bool:
+        """Whether a split of ``split`` beats the one-pass plan for this shape.
+
+        The normal one-pass Blackwell plan uses R0_BLOCK=64. Runtime-matched
+        production sweeps show a sharp schedule cliff when a deep leading
+        reduction has a tail at that granularity, while aligned depths favor
+        the one-pass plan. Output tails and shallow reductions stay on the
+        one-pass path; the split and workspace bounds come from
+        _experimental_large_output_outer_split_factor. A symbolic depth cannot be
+        known to be aligned at runtime, so it is treated as having a tail
+        instead of deciding from its hint.
+        """
+        return (
+            reduction_numel_hint >= 4096
+            and (not reduction_numel_is_static or reduction_numel_hint % 64 != 0)
+            and numel_hint >= 8192
+            and numel_hint % 128 == 0
+            and split > 1
         )
 
     @staticmethod
@@ -1781,10 +1863,53 @@ class Reduction(Loops):
                         # use reduction_sizes of this node or its dependent nodes directly.
                         return ReductionHint.INNER, -1
             return ReductionHint.INNER, split
-        if (
-            reduction_numel_hint <= min_elements_per_thread
-            or numel_hint >= num_sm * 2 * 32
-        ):
+        if reduction_numel_hint <= min_elements_per_thread:
+            return ReductionHint.DEFAULT, 1
+
+        large_output = numel_hint >= num_sm * 2 * 32
+        reduction_numel_static = _is_static(
+            reduction_numel
+        ) or V.graph.sizevars.statically_known_equals(
+            reduction_numel, reduction_numel_hint
+        )
+        numel_static = _is_static(numel) or V.graph.sizevars.statically_known_equals(
+            numel, numel_hint
+        )
+        preserve_large_outer_hint = (
+            config.max_autotune
+            and reduction_type == "sum"
+            and src_dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and dst_dtype == torch.float32
+            and device.type == "cuda"
+            and torch.version.hip is None
+            and props.major is not None
+            and props.major >= 10
+            and reduction_numel_hint >= 2048
+            and (
+                (reduction_numel_static and numel_static)
+                # Backed symbolic sizes are eligible too: the plan is chosen from
+                # their hints without a guard, and the split reduction is correct
+                # for any runtime size. The split, workspace cap and benchmarked
+                # plan choice follow the hints, so they suit sizes that stay near
+                # them.
+                or (
+                    not has_free_unbacked_symbols(reduction_numel)
+                    and not has_free_unbacked_symbols(numel)
+                )
+            )
+        )
+        split_large_outer = (
+            preserve_large_outer_hint
+            and should_split
+            and (
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
+            )
+            and not config.deterministic
+            and not config.batch_invariant
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+        if large_output and not preserve_large_outer_hint:
             return ReductionHint.DEFAULT, 1
 
         r = Reduction(
@@ -1798,7 +1923,7 @@ class Reduction(Loops):
             reduction_hint=ReductionHint.DEFAULT,
         )
 
-        def get_read_indices(r: Reduction) -> tuple[Sequence[Expr], bool]:
+        def get_read_indices(r: Reduction) -> _ReductionReads:
             device = r.get_device()
             if device is None:
                 raise AssertionError("Expected device is not None")
@@ -1822,9 +1947,14 @@ class Reduction(Loops):
                 for var in read_writes.range_vars
                 if isinstance(var, Expr) and not isinstance(var, sympy.Number)
             ]
-            (_, reduction_vars), _ = dependencies.index_vars_squeeze(
-                r.get_size(), r.get_reduction_size()
+            (pointwise_vars, reduction_vars), var_ranges = (
+                dependencies.index_vars_squeeze(r.get_size(), r.get_reduction_size())
             )
+            pointwise_vars = [
+                var
+                for var in pointwise_vars
+                if isinstance(var, Expr) and not isinstance(var, sympy.Number)
+            ]
             reduction_vars = [
                 var
                 for var in reduction_vars
@@ -1832,6 +1962,9 @@ class Reduction(Loops):
             ]
             indices = []
             broadcasted_reduction_indices = []
+            source_dtypes: list[torch.dtype] = []
+            has_partial_output_broadcast_read = False
+            tiles_in_3d = False
             changed = False
             for md in sorted(read_writes.reads, key=lambda x: x.name):
                 free_symbols = md.index.free_symbols
@@ -1842,22 +1975,59 @@ class Reduction(Loops):
                 is_broadcasted_reduction_read = not is_full_size_read and any(
                     var in free_symbols for var in reduction_vars
                 )
+                has_any_pointwise_var = any(
+                    var in free_symbols for var in pointwise_vars
+                )
+                has_all_pointwise_vars = all(
+                    var in free_symbols for var in pointwise_vars
+                )
+                is_partial_output_broadcast_read = (
+                    has_any_pointwise_var
+                    and not has_all_pointwise_vars
+                    and any(var in free_symbols for var in reduction_vars)
+                )
+                has_partial_output_broadcast_read |= is_partial_output_broadcast_read
+                if is_partial_output_broadcast_read:
+                    # The read offers the tiler a 3D (y, x, r) tiling, which it
+                    # keeps when the output extent the read varies over is a
+                    # good tile size.
+                    from .codegen.simd import CandidateTiling
+
+                    tiles_in_3d |= CandidateTiling.is_good_size(
+                        sympy_product(
+                            var_ranges[var]
+                            for var in pointwise_vars
+                            if var in free_symbols
+                        )
+                    )
                 if is_full_size_read:
                     indices.append(md.index)
                 elif is_broadcasted_reduction_read:
                     broadcasted_reduction_indices.append(md.index)
                 if is_full_size_read or is_broadcasted_reduction_read:
+                    if split_large_outer:
+                        source_dtypes.append(V.graph.get_dtype(md.name))
                     if md.name in V.graph.name_to_buffer:
                         buf = V.graph.name_to_buffer[md.name]
                         original_stride = getattr(buf.layout, "stride", None)
                         buf.decide_layout()
                         if getattr(buf.layout, "stride", None) != original_stride:
                             changed = True
-            return indices or broadcasted_reduction_indices, changed
+            return _ReductionReads(
+                indices or broadcasted_reduction_indices,
+                changed,
+                source_dtypes,
+                has_partial_output_broadcast_read,
+                tiles_in_3d,
+            )
 
-        indices, changed = get_read_indices(r)
-        if changed:
-            indices, _ = get_read_indices(r)
+        reads = get_read_indices(r)
+        if reads.changed:
+            reads = get_read_indices(r)
+        indices = reads.indices
+        source_dtypes = reads.source_dtypes
+        has_partial_output_broadcast_read = reads.has_partial_output_broadcast_read
+        tiles_in_3d = reads.tiles_in_3d
 
         if len(indices) == 0:
             # TODO determine splits when all inputs are broadcast
@@ -1891,10 +2061,51 @@ class Reduction(Loops):
             else:
                 num_inner += 1
         if num_inner > num_outer:
+            if large_output:
+                return ReductionHint.DEFAULT, 1
             return ReductionHint.INNER, inner_reduction_splits(
                 reduction_numel_hint, numel_hint
             )
         else:
+            if large_output:
+                producer_profitable = False
+                if split_large_outer:
+                    # The plan pays for a workspace and a final reduction, so it
+                    # needs a fused producer with enough work and read pressure.
+                    opcount = r.inner_fn_opcount()
+                    producer_profitable = opcount.num_ops >= 8 and (
+                        opcount.nontrivial_read_count >= 4
+                        or has_partial_output_broadcast_read
+                    )
+                if (
+                    split_large_outer
+                    and torch.bfloat16 in source_dtypes
+                    and all(
+                        dtype in (torch.bfloat16, torch.float32)
+                        for dtype in source_dtypes
+                    )
+                    # The direct structural mode keeps the conservative
+                    # producer guard and splits only 2D (x, r) kernels: a
+                    # one-pass kernel tiled in 3D (y, x, r) keeps up once its
+                    # reduction block grows.  Whole-plan autotuning can safely
+                    # admit the broader shape-eligible family because it
+                    # benchmarks the complete structural sequence against one-pass.
+                    and (
+                        config.triton.autotune_experimental_large_output_outer_reductions
+                        or (producer_profitable and not tiles_in_3d)
+                    )
+                ):
+                    split = Reduction._experimental_large_output_outer_split_factor(
+                        reduction_numel_hint, numel_hint, num_sm
+                    )
+                    if Reduction._should_use_experimental_large_output_outer_plan(
+                        reduction_numel_hint,
+                        numel_hint,
+                        split,
+                        reduction_numel_is_static=reduction_numel_static,
+                    ):
+                        return ReductionHint.OUTER, split
+                return ReductionHint.OUTER_NO_SPLIT, 1
             return ReductionHint.OUTER, outer_reduction_splits(
                 reduction_numel_hint, numel_hint
             )
@@ -2025,6 +2236,7 @@ class Reduction(Loops):
         if strict_reduction and reduction_hint in (
             ReductionHint.DEFAULT,
             ReductionHint.INNER,
+            ReductionHint.OUTER_NO_SPLIT,
         ):
             num_outputs = sympy_product(ranges)
             if V.graph.sizevars.all_unbacked_explicitly_hinted(
@@ -2208,7 +2420,11 @@ class Reduction(Loops):
 
             # Find the reduction that get split
             split_reduction = None
-            if config.triton.mix_order_reduction and isinstance(out, TensorBox):
+            needs_original_reduction = (
+                config.triton.mix_order_reduction
+                or config.triton.autotune_experimental_large_output_outer_reductions
+            )
+            if needs_original_reduction and isinstance(out, TensorBox):
 
                 def _find_split_reduction(
                     cur_node: TensorBox,
@@ -2251,6 +2467,34 @@ class Reduction(Loops):
                 split_reduction._original_inner_fn = inner_fn
                 split_reduction._original_ranges = ranges
                 split_reduction._original_reduction_ranges = reduction_ranges
+                split_reduction._whole_plan_outer_reduction = False
+                if (
+                    config.triton.autotune_experimental_large_output_outer_reductions
+                    and hint == ReductionHint.OUTER
+                ):
+                    numel_hint = V.graph.sizevars.optimization_hint(
+                        sympy_product(ranges)
+                    )
+                    reduction_numel_hint = V.graph.sizevars.optimization_hint(
+                        reduction_numel
+                    )
+                    # OUTER also names pre-existing split reductions.  Only
+                    # preserve a one-pass alternative when num_splits selected
+                    # the experimental large-output path above.
+                    static_depth = _is_static(
+                        reduction_numel
+                    ) or V.graph.sizevars.statically_known_equals(
+                        reduction_numel, reduction_numel_hint
+                    )
+                    split_reduction._whole_plan_outer_reduction = (
+                        numel_hint
+                        >= DeviceProperties.create(device).multi_processor_count
+                        * 2
+                        * 32
+                        and Reduction._should_use_experimental_large_output_outer_plan(
+                            reduction_numel_hint, numel_hint, int(split), static_depth
+                        )
+                    )
             return out
 
         out = TensorBox.create(
@@ -6367,6 +6611,9 @@ class ComputedBuffer(OperationBuffer):
     _original_reduction_ranges: Sequence[_IntLike] | None = None
     # See Reduction.create_multilayer_split_as_grid.
     _grid_split_factor: int | None = None
+    # Request a bounded runtime choice between the original one-pass reduction
+    # and this buffer's generated partial+final structural plan.
+    _whole_plan_outer_reduction: bool = False
 
     @contextlib.contextmanager
     def with_original_inner_fn(self, layout: Layout) -> Iterator[None]:
