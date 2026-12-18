@@ -183,9 +183,16 @@ model, for example because it crashed or timed out. A group that writes
 several rows, an empty accuracy status, or a non-positive or non-finite speedup
 or latency keeps its rows but counts as failed. The driver continues through
 the remaining models, then exits unsuccessfully if any group failed. Reported
-accuracy statuses, including `fail_accuracy`, are results; judge them against a
-baseline with `check_accuracy.py`.
-It can also run as a torchrun worker directly, which
+accuracy statuses, including `fail_accuracy`, count as results. To judge them
+with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
+There is no checked-in TP baseline. The checker matches only model names, so a
+single-device CSV would silently compare different workloads.
+
+The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
+cleanup. Set `--timeout` below any outer job deadline and allow at least 60
+seconds for shutdown before forcibly stopping the driver.
+
+The script can also run as a torchrun worker directly, which
 requires `--only` and `WORLD_SIZE == N` on one node:
 
 ```
@@ -209,12 +216,14 @@ request counts as its slowest rank's duration, through device completion;
 `abs_latency` and `eager_latency` are the median over repetitions of those
 per-request maxima summed over `--iterations-per-run`. Token throughput counts
 logical tokens only (`iterations * batch_size * prompt_length` or
-`decode_length`), never multiplied by `N`. Rank 0 writes the CSV and JSON
-results, which add `phase`, `tp_size`, `prompt_length`, and `decode_length`
-columns, report the maximum peak memory over ranks in `eager_peak_mem` and
-`dynamo_peak_mem`, and list each rank's value in `*_peak_mem_per_rank`. Default
-output names get a `_<phase>_tp<N>` suffix; profiler traces and memory
-snapshots get per-rank names.
+`decode_length`), never multiplied by `N`. Rank 0 writes the results.
+The CSV includes `phase`, `tp_size`, `prompt_length`, and `decode_length`
+columns. JSON records those fields in `benchmark.extra_info`. Both formats
+report the maximum peak memory across ranks in `eager_peak_mem` and
+`dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
+string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
+Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
+memory snapshots get per-rank names.
 Accuracy runs agree on comparison outcomes across ranks. Exceptions during
 loading or execution, including the FP64 reference, terminate the worker
 immediately so torchrun can stop peers blocked in model collectives, without
