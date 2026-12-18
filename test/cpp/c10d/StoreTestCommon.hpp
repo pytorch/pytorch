@@ -75,43 +75,51 @@ inline void testAddOverflow(Store& writer, Store& reader) {
   EXPECT_EQ(reader.add("negative", 1), min + 1);
   EXPECT_EQ(reader.add("negative", max), 0);
 
-  EXPECT_EQ(writer.add("concurrent", max - 1), max - 1);
-  std::atomic<int> successes{0};
-  std::atomic<int> overflows{0};
-  std::mutex mutex;
-  std::condition_variable start;
-  int ready = 0;
-  auto increment = [&](Store& store) {
+  for (int round = 0; round < 8; ++round) {
+    const std::string key = "concurrent_" + std::to_string(round);
+    EXPECT_EQ(writer.add(key, max - 1), max - 1);
+    std::atomic<int> successes{0};
+    std::atomic<int> overflows{0};
+    std::mutex mutex;
+    std::condition_variable start;
+    int ready = 0;
+    bool go = false;
+    auto increment = [&](Store& store) {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        ++ready;
+        start.notify_all();
+        start.wait(lock, [&] { return go; });
+      }
+      try {
+        EXPECT_EQ(store.add(key, 1), max);
+        ++successes;
+      } catch (const c10::DistStoreError& error) {
+        EXPECT_NE(
+            std::string(error.what())
+                .find("Store::add result is outside int64 range"),
+            std::string::npos);
+        ++overflows;
+      } catch (const std::exception& error) {
+        ADD_FAILURE() << error.what();
+      } catch (...) {
+        ADD_FAILURE() << "Unexpected exception from Store::add";
+      }
+    };
+    std::thread a([&] { increment(writer); });
+    std::thread b([&] { increment(reader); });
     {
       std::unique_lock<std::mutex> lock(mutex);
-      if (++ready == 2) {
-        start.notify_one();
-      } else {
-        start.wait(lock, [&] { return ready == 2; });
-      }
+      start.wait(lock, [&] { return ready == 2; });
+      go = true;
+      start.notify_all();
     }
-    try {
-      EXPECT_EQ(store.add("concurrent", 1), max);
-      ++successes;
-    } catch (const c10::DistStoreError& error) {
-      EXPECT_NE(
-          std::string(error.what())
-              .find("Store::add result is outside int64 range"),
-          std::string::npos);
-      ++overflows;
-    } catch (const std::exception& error) {
-      ADD_FAILURE() << error.what();
-    } catch (...) {
-      ADD_FAILURE() << "Unexpected exception from Store::add";
-    }
-  };
-  std::thread a([&] { increment(writer); });
-  std::thread b([&] { increment(reader); });
-  a.join();
-  b.join();
-  EXPECT_EQ(successes.load(), 1);
-  EXPECT_EQ(overflows.load(), 1);
-  check(reader, "concurrent", std::to_string(max));
+    a.join();
+    b.join();
+    EXPECT_EQ(successes.load(), 1);
+    EXPECT_EQ(overflows.load(), 1);
+    check(reader, key, std::to_string(max));
+  }
 }
 
 } // namespace test
