@@ -1503,6 +1503,19 @@ def _compile_fx_inner(
             )
         compiled_graph.post_compile(example_inputs, constants, graph_kwargs)
 
+        # The FX graph cache entry is saved, so under AOTAutograd the source is
+        # dead weight unless a bundled AOTAutograd entry will pickle it. Direct
+        # callers such as standalone_compile read it back.
+        from torch._functorch._aot_autograd.autograd_cache import (
+            should_bundle_autograd_cache,
+        )
+
+        ctx = torch._guards.TracingContext.try_get()
+        under_aot = ctx is not None and ctx.aot_graph_name is not None
+        if isinstance(compiled_graph, CompiledFxGraph) and under_aot:
+            if not should_bundle_autograd_cache():
+                compiled_graph.release_source_strings()
+
         policy = config.cudagraph_policy
         if policy is not None:
             compiled_graph = policy.wrap_output(compiled_graph)
