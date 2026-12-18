@@ -677,7 +677,7 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
 # kernel (and Triton on XPU still rounds float64 to float16 and bfloat16 through
 # float32).
 instantiate_device_type_tests(
-    TestRoundedConversionInductor, globals(), except_for=("mps", "xpu")
+    TestRoundedConversionInductor, globals(), except_for=("mps"), allow_xpu=True
 )
 
 if __name__ == "__main__":
