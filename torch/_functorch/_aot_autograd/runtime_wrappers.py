@@ -3065,6 +3065,12 @@ class _AutogradBackwardCompiler:
                     self.aot_config,
                 )
 
+        # Only bw_module is still needed, by compiled autograd. The rest pins the
+        # fake mode and ShapeEnv, and with freezing the model's parameters.
+        self.try_save_cache_entry = None
+        self.lazy_backward_info.placeholder_list = []
+        self.lazy_backward_info.saved_context = None
+        self.lazy_backward_info.saved_compile_context = None
         return self.compiled_bw
 
     def _prepare_lazy_backward_context(self, saved_tensors_use_once: bool) -> None:
@@ -3529,6 +3535,11 @@ def _codegen_compiled_backward(
             buf.writeline(
                 "_saved = (*_ctx_.saved_tensors, *_ctx_._tensors_no_vc_check)"
             )
+            buf.writeline(
+                "if not torch._C._autograd._get_current_graph_task_keep_graph():"
+            )
+            with buf.indent():
+                buf.writeline("_ctx_._tensors_no_vc_check = None")
         else:
             buf.writeline("_saved = _ctx_.saved_tensors")
 
