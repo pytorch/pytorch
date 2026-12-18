@@ -971,6 +971,25 @@ def get_code_state() -> defaultdict[CodeId, CodeState]:
     return _CODE_STATE
 
 
+@dataclasses.dataclass
+class _CodeStateWrite:
+    """Share work across destinations for one put, never across compilations."""
+
+    state: defaultdict[CodeId, CodeState]
+
+    @functools.cached_property
+    def pickled(self) -> bytes:
+        return pickle.dumps(self.state)
+
+    @functools.cached_property
+    def encoded(self) -> str:
+        return base64.b64encode(self.pickled).decode("ascii")
+
+    @functools.cached_property
+    def rendered(self) -> str:
+        return render_code_state(self.state)
+
+
 def put_code_state() -> None:
     if _CODE_STATE is None:
         log.info("put_code_state: never initialized, will not write")
@@ -985,12 +1004,13 @@ def put_code_state() -> None:
         log.info("put_code_state: no cache key, skipping")
         return
 
-    put_local_code_state(cache_key)
-    put_remote_code_state(cache_key)
+    write = _CodeStateWrite(_CODE_STATE)
+    put_local_code_state(cache_key, write=write)
+    put_remote_code_state(cache_key, write=write)
     if (sticky_write := torch.compiler.config.pgo_extra_write_key) is not None:
         extra_write_key = get_extra_cache_key(sticky_write)
         if extra_write_key is not None:
-            put_remote_code_state(extra_write_key)
+            put_remote_code_state(extra_write_key, write=write)
 
 
 def write_local_impl(cache_key: str, pickled_code: bytes) -> tuple[str, int] | None:
@@ -1018,15 +1038,10 @@ def write_local_impl(cache_key: str, pickled_code: bytes) -> tuple[str, int] | N
     return path, size
 
 
-def put_local_code_state(cache_key: str) -> None:
+def put_local_code_state(cache_key: str, *, write: _CodeStateWrite) -> None:
     with dynamo_timed(name := "pgo.put_local_code_state", log_pt2_compile_event=True):
         CompileEventLogger.pt2_compile(name, cache_key=cache_key)
-        if _CODE_STATE is None:
-            raise AssertionError(
-                "_CODE_STATE must be initialized before writing local code state"
-            )
-
-        pickled_code = pickle.dumps(_CODE_STATE)
+        pickled_code = write.pickled
 
         CacheArtifactRecorder(PGOCacheArtifact.type(), cache_key).record(pickled_code)
 
@@ -1037,15 +1052,15 @@ def put_local_code_state(cache_key: str) -> None:
         path, size = meta
 
         CompileEventLogger.pt2_compile(name, cache_size_bytes=size)
-        log.info("put_code_state: wrote local %s, %d entries", path, len(_CODE_STATE))
+        log.info("put_code_state: wrote local %s, %d entries", path, len(write.state))
         trace_structured_artifact(
-            "put_local_code_state",
-            "string",
-            lambda: render_code_state(_CODE_STATE),
+            "put_local_code_state", "string", lambda: write.rendered
         )
 
 
-def put_remote_code_state(cache_key: str, extra_code_state: bool = False) -> None:
+def put_remote_code_state(
+    cache_key: str, extra_code_state: bool = False, *, write: _CodeStateWrite
+) -> None:
     event_name = (
         "put_remote_code_state"
         if not extra_code_state
@@ -1057,32 +1072,20 @@ def put_remote_code_state(cache_key: str, extra_code_state: bool = False) -> Non
         dynamo_compile_column_us="pgo_put_remote_code_state_time_us",
     ):
         CompileEventLogger.pt2_compile(name, cache_key=cache_key)
-        if _CODE_STATE is None:
-            raise AssertionError(
-                "_CODE_STATE must be initialized before writing remote code state"
-            )
-
         remote_cache = get_remote_cache()
 
         if remote_cache is None:
             log.info("%s: remote cache disabled", event_name)
             return
 
-        content = pickle.dumps(_CODE_STATE)
-        CompileEventLogger.pt2_compile(name, cache_size_bytes=len(content))
-        cache_data: JsonDataTy = {
-            "data": base64.b64encode(content).decode("ascii"),
-        }
+        CompileEventLogger.pt2_compile(name, cache_size_bytes=len(write.pickled))
+        cache_data: JsonDataTy = {"data": write.encoded}
         remote_cache.put(cache_key, cache_data)
         log.info(
-            "%s: wrote remote %s, %d entries", event_name, cache_key, len(_CODE_STATE)
+            "%s: wrote remote %s, %d entries", event_name, cache_key, len(write.state)
         )
         # TODO: don't log this multiple times
-        trace_structured_artifact(
-            event_name,
-            "string",
-            lambda: render_code_state(_CODE_STATE),
-        )
+        trace_structured_artifact(event_name, "string", lambda: write.rendered)
 
 
 # NB: this does NOT reset the cached code state on disk
