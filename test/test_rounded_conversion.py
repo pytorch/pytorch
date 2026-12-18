@@ -647,7 +647,7 @@ class TestRoundedConversion(TestCase):
             self.assertEqual(y.cpu(), expected, atol=0, rtol=0)
 
 
-instantiate_device_type_tests(TestRoundedConversion, globals())
+instantiate_device_type_tests(TestRoundedConversion, globals(), allow_xpu=True)
 
 
 class TestRoundedConversionPython(TestCase):

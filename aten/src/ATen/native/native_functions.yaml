@@ -7934,7 +7934,7 @@
 # memory_format only affects how the functional variant allocates its output.
 - func: _to_dtype_rounded.out(Tensor self, ScalarType dtype, str round, *, MemoryFormat? memory_format=None, Tensor(a!) out) -> Tensor(a!)
   dispatch:
-    CPU, CUDA, Meta: _to_dtype_rounded_out
+    CPU, CUDA, XPU, Meta: _to_dtype_rounded_out
 
 - func: meshgrid(Tensor[] tensors) -> Tensor[]
 
