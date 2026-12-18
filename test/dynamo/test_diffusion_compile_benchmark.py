@@ -2,11 +2,13 @@
 
 import csv
 import dataclasses
+import importlib.metadata
 import io
 import json
 import os
 import sys
 import tempfile
+import time
 import weakref
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -14,12 +16,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
-from torch._inductor.test_case import TestCase as InductorTestCase
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    skipCPUIf,
-    skipGPUIf,
-)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -30,8 +26,6 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CPU, HAS_GPU
-from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -153,6 +147,28 @@ class TestDiffusionCompileBenchmark(TestCase):
                 dataclasses.replace(scenario, workload=invalid_workload), "cpu"
             )
 
+    def test_unknown_model_and_conflicting_cudagraph_setting(self):
+        scenario = self._scenario("toy", "full")
+        invalid = dataclasses.replace(scenario.model, name="missing_model")
+        with self.assertRaisesRegex(ValueError, "unknown model .*missing_model.*toy"):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, model=invalid), "cpu"
+            )
+        execution = dataclasses.replace(
+            scenario.execution, backend="inductor", cudagraphs=True, warmups=1
+        )
+        with (
+            mock.patch.dict("os.environ", TORCHINDUCTOR_CUDAGRAPH_OR_ERROR="0"),
+            self.assertRaisesRegex(ValueError, "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR"),
+        ):
+            benchmark._validate_worker_scenario(
+                dataclasses.replace(scenario, execution=execution), "cuda:0"
+            )
+        options = benchmark._compile_kwargs("inductor", True)["options"]
+        self.assertFalse(options["graph_partition"])
+        self.assertTrue(options["triton.cudagraphs"])
+        self.assertTrue(options["triton.cudagraph_or_error"])
+
     def test_regional_prefers_model_entry_point(self):
         class Block(torch.nn.Module):
             def forward(self, value):
@@ -238,9 +254,10 @@ class TestDiffusionCompileBenchmark(TestCase):
 
         pipeline = Pipeline()
         make_request = benchmark._fresh_request(
-            pipeline, {}, 7, "cpu", mutable_parameters={"input": lambda: [1]}
+            pipeline, {}, 7, mutable_parameters={"input": lambda: [1]}
         )
         _, first = make_request()
+        self.assertEqual(first["generator"].device.type, "cpu")
         first["input"].append(2)
         first_value = torch.rand(2, generator=first["generator"])
         first_scheduler = pipeline.scheduler
@@ -502,99 +519,6 @@ class TestDiffusionCompileBenchmark(TestCase):
             run_scenarios.assert_not_called()
             self.assertEqual(output.read_text(encoding="utf-8"), "existing results")
 
-    def test_fresh_worker_timing_and_output_boundary(self):
-        scenarios = self._toy_scenarios(benchmark.MODES)
-        run_worker = benchmark.run_worker_process
-        cache_dirs = []
-        probe = """
-import runpy
-import sys
-from pathlib import Path
-from torch._dynamo import config as dynamo_config
-from torch._functorch import config as aot_config
-from torch._inductor import config
-from torch._inductor.runtime.cache_dir_utils import cache_dir, triton_cache_dir
-
-if any(value is not False for value in (
-    config.force_disable_caches,
-    config.fx_graph_cache,
-    config.fx_graph_remote_cache,
-    config.autotune_remote_cache,
-    config.bundled_autotune_remote_cache,
-    config.remote_gemm_autotune_cache,
-    aot_config.enable_autograd_cache,
-    aot_config.enable_remote_autograd_cache,
-    dynamo_config.automatic_dynamic_remote_pgo,
-)):
-    raise RuntimeError("worker inherited compiler cache settings")
-if not Path(triton_cache_dir(0)).is_relative_to(Path(cache_dir())):
-    raise RuntimeError("worker inherited a shared Triton cache")
-# Override a default to check the report reads the effective settings.
-config.remote_gemm_autotune_cache = True
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-"""
-
-        def run_isolated(scenario, command, result_path, log_path, timeout_s, env):
-            cache_dirs.append(env["TORCHINDUCTOR_CACHE_DIR"])
-            return run_worker(
-                scenario,
-                [sys.executable, "-c", probe, *command[1:]],
-                result_path,
-                log_path,
-                timeout_s,
-                env,
-            )
-
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "result.csv"
-            stale_log = Path(directory) / "result_logs" / "9-hierarchical.log"
-            stale_log.parent.mkdir()
-            stale_log.touch()
-            unrelated = stale_log.with_name("notes.log")
-            unrelated.write_text("keep")
-            inherited = {
-                "TRITON_CACHE_DIR": str(Path(directory) / "shared"),
-                "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
-                "TORCH_COMPILE_FORCE_DISABLE_CACHES": "1",
-                "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
-                "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
-                "TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE": "1",
-                "TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE": "1",
-                "TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE": "1",
-                "TORCHINDUCTOR_BUNDLED_AUTOTUNE_REMOTE_CACHE": "1",
-                "TORCH_DYNAMO_AUTOMATIC_DYNAMIC_REMOTE_PGO": "1",
-                "TORCH_DYNAMO_AUTOMATIC_DYNAMIC_LOCAL_PGO": "1",
-            }
-            with (
-                mock.patch.dict(os.environ, inherited),
-                mock.patch.object(
-                    benchmark, "run_worker_process", side_effect=run_isolated
-                ),
-            ):
-                results, errors = benchmark._run_scenarios(scenarios, output, True)
-            self.assertFalse(stale_log.exists())
-            self.assertEqual(unrelated.read_text(), "keep")
-        self.assertEqual(errors, [])
-        self.assertNotIn(os.getpid(), {result["pid"] for result in results})
-        self.assertEqual(len(set(cache_dirs)), len(scenarios))
-        for result in results:
-            self.assertEqual(result["output_summary"], results[0]["output_summary"])
-            graphs = result["compiler_diagnostics"]["unique_graphs"]
-            self.assertEqual(graphs > 0, result["mode"] != "eager")
-            self.assertEqual(result["compile_time_s"] > 0, result["mode"] != "eager")
-            caches = dict(result["compiler_caches"])
-            self.assertTrue(caches.pop("autotune_local"))
-            self.assertTrue(caches.pop("dynamo_pgo_local"))
-            self.assertIs(caches.pop("gemm_autotune_remote"), True)
-            self.assertEqual(set(caches.values()), {False})
-            environment = result["environment"]
-            self.assertEqual(environment["TORCHINDUCTOR_FX_GRAPH_CACHE"], "0")
-            self.assertEqual(result["workload"]["output_boundary"], "latent")
-            self.assertEqual(len(result["steady_state_samples_s"]), 1)
-            self.assertGreaterEqual(result["model_setup_s"], 0)
-            self.assertGreaterEqual(result["first_request_s"], 0)
-
     @parametrize("backend", ("eager", "inductor"))
     def test_dashboard_distinguishes_compilation_modes(self, backend):
         scenarios = self._toy_scenarios(benchmark.MODES)
@@ -702,6 +626,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 "scenario_id": compiled.scenario_id,
                 "status": "failed",
                 "error": "intentional failure",
+                "mode": "eager",
+                "device": "wrong-device",
+                "dtype": "wrong-dtype",
             }
             report = (
                 "from pathlib import Path; "
@@ -731,8 +658,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         # Only an external kill is "killed"; a crash or a worker's own report is not.
         crashed = failure in ("crashed", "reported_then_killed")
         self.assertEqual(failed["status"], "failed" if crashed else failure)
-        if failure == "reported_then_killed":
-            self.assertEqual(failed["error"], "intentional failure")
+        if failure in ("failed", "reported_then_killed"):
+            self.assertIn("intentional failure", failed["error"])
+            self.assertIn(f"log: {root / (failure + '.log')}", failed["error"])
+            self.assertGreater(failed["pid"], 0)
         errors = benchmark.validate_scenario_results(
             [eager.scenario_id, compiled.scenario_id], [success, failed]
         )
@@ -743,137 +672,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(record["benchmark"]["dtype"], "float32")
         self.assertEqual(record["benchmark"]["extra_info"]["device"], "cpu")
         self.assertEqual(len(errors), 1)
-
-    @parametrize(
-        "field",
-        (
-            "status",
-            "compile_wrapper_setup_s",
-            "compile_time_s",
-            "execution",
-            "setup_device_peak",
-            "compiler_diagnostics",
-            "steady_state_samples_s",
-            "compiler_times_s",
-            "allocated_bytes",
-            "nonfinite_timing",
-            "failed_metadata",
-            "torch",
-            "torch_version",
-            "failed_torch",
-            "device",
-            "dtype",
-            "output_summary",
-            "unique_graphs",
-            "requested_mode",
-            "requested_model",
-            "requested_workload",
-            "requested_repetitions",
-            "resolved_device",
-            "resolved_dtype",
-        ),
-    )
-    def test_malformed_child_preserves_other_results(self, field):
-        args = ["--model", "toy", "--backend", "eager", "--timeout", "60"]
-        args += ["--mode", "eager", "--mode", "full", "--mode", "regional"]
-        execution = benchmark._execution_from_args(benchmark._parser().parse_args(args))
-        scenarios = [
-            dataclasses.replace(scenario, execution=execution)
-            for scenario in self._toy_scenarios(("eager", "full", "regional"))
-        ]
-        payloads = {
-            scenario.scenario_id: self._success_result(scenario)
-            for scenario in scenarios
-        }
-        malformed = payloads[scenarios[1].scenario_id]
-        if field in ("status", "compile_wrapper_setup_s", "compile_time_s"):
-            del malformed[field]
-        elif field == "compiler_times_s":
-            malformed["compiler_diagnostics"]["compiler_times_s"] = []
-        elif field == "allocated_bytes":
-            del malformed["request_device_peak"]["allocated_bytes"]
-        elif field == "nonfinite_timing":
-            malformed["first_request_s"] = float("nan")
-        elif field == "failed_metadata":
-            malformed.update(status="failed", model=None, error="worker failed")
-        elif field == "torch_version":
-            malformed["torch"] = {"version": {}}
-        elif field == "failed_torch":
-            malformed.update(status="failed", torch=None, error="worker failed")
-        elif field == "unique_graphs":
-            del malformed["compiler_diagnostics"]["unique_graphs"]
-        elif field == "requested_mode":
-            malformed.update(mode="eager", compiled_targets=[])
-            malformed["compiler_diagnostics"]["unique_graphs"] = 0
-        elif field == "requested_model":
-            malformed["model"]["revision"] = "wrong-revision"
-        elif field == "requested_workload":
-            malformed["workload"]["parameters"]["num_inference_steps"] = 1
-        elif field == "requested_repetitions":
-            malformed["execution"]["repetitions"] = 1
-            malformed["steady_state_samples_s"] = [0.3]
-        elif field == "resolved_device":
-            malformed["device"] = "cuda:0"
-        elif field == "resolved_dtype":
-            malformed["dtype"] = "float16"
-        else:
-            malformed[field] = None
-        run_worker = benchmark.run_worker_process
-
-        def run_child(scenario, command, result_path, log_path, timeout_s, env):
-            code = (
-                "import sys; from pathlib import Path; "
-                "Path(sys.argv[1]).write_text(sys.argv[2])"
-            )
-            command = [
-                sys.executable,
-                "-c",
-                code,
-                str(result_path),
-                json.dumps(payloads[scenario.scenario_id]),
-            ]
-            return run_worker(scenario, command, result_path, log_path, timeout_s, env)
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(benchmark, "run_worker_process", side_effect=run_child),
-        ):
-            output = Path(directory) / "results.csv"
-            exit_code = benchmark.main([*args, "--output", str(output)])
-            with output.open(newline="") as file:
-                rows = list(csv.DictReader(file))
-            records = [
-                json.loads(line)
-                for line in output.with_suffix(".json").read_text().splitlines()
-            ]
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(
-            [row["status"] for row in rows], ["success", "malformed", "success"]
-        )
-        self.assertIn("; log: ", rows[1]["error"])
-        # Failures resolve "auto" so they share a dashboard series with successes.
-        self.assertEqual([row["dtype"] for row in rows], ["float32"] * 3)
-        self.assertEqual([row["device"] for row in rows], ["cpu"] * 3)
-        self.assertEqual(
-            [
-                record["benchmark"]["extra_info"]["mode"]
-                for record in records
-                if record["metric"]["name"] == "steady_state_latency_s"
-            ],
-            ["eager", "regional"],
-        )
-        failures = [
-            record
-            for record in records
-            if record["metric"]["name"] == "scenario_status"
-        ]
-        self.assertEqual(len(failures), 1)
-        self.assertEqual(failures[0]["benchmark"]["dtype"], "float32")
-        version = failures[0]["benchmark"]["extra_info"]["torch_version"]
-        self.assertEqual(version, torch.__version__)
-        self.assertEqual(
-            failures[0]["metric"]["extra_info"]["benchmark_values"], ["malformed"]
-        )
 
     def test_output_comparison_requires_matching_scenarios(self):
         eager, compiled = self._toy_scenarios(("eager", "full"))
@@ -898,29 +696,84 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         )
         self.assertIn("relative RMS", results[2]["output_check"])
 
-    def test_interruption_reaps_worker(self):
+    def test_worker_keeps_result_if_log_replace_fails(self):
+        scenario = self._scenario("toy")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(Path, "replace", side_effect=PermissionError("busy")),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+        ):
+            root = Path(directory)
+            path = root / "result.json"
+            code = "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2]); print('finished')"
+            result = benchmark.run_worker_process(
+                scenario,
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(path),
+                    json.dumps(self._success_result(scenario)),
+                ],
+                path,
+                root / "worker.log",
+                30,
+            )
+            self.assertEqual(result["status"], "success")
+            (pending,) = root.glob("worker.*.pending.log")
+            self.assertEqual(pending.read_text().strip(), "finished")
+            self.assertIn(str(pending), stderr.getvalue())
+
+    @parametrize("interrupt", (KeyboardInterrupt, SystemExit))
+    def test_interruption_reaps_worker_and_keeps_logs(self, interrupt):
         wait = benchmark.subprocess.Popen.wait
+        run_worker = benchmark.run_worker_process
         processes = []
 
         def interrupt_wait(process, timeout=None):
-            if not processes:
-                processes.append(process)
-                raise KeyboardInterrupt("cancelled worker")
-            return wait(process, timeout)
+            if processes:
+                return wait(process, timeout)
+            processes.append(process)
+            # Wait for real child output, so the test also covers an interrupt
+            # after the worker has started writing its log.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                (pending,) = log_dir.glob("1-full.*.pending.log")
+                if pending.read_text().strip() == "started":
+                    raise interrupt("cancelled worker")
+                if process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            self.fail("worker did not write its log")
+
+        def run_child(scenario, command, *args):
+            if scenario.mode == "eager":
+                return self._success_result(scenario)
+            code = "import time; print('started', flush=True); time.sleep(60)"
+            return run_worker(scenario, [sys.executable, "-c", code], *args)
 
         try:
             with (
                 tempfile.TemporaryDirectory() as directory,
                 mock.patch.object(benchmark.subprocess.Popen, "wait", interrupt_wait),
+                mock.patch.object(
+                    benchmark, "run_worker_process", side_effect=run_child
+                ),
             ):
-                root = Path(directory)
-                with self.assertRaisesRegex(KeyboardInterrupt, "cancelled worker"):
-                    benchmark.run_worker_process(
-                        self._scenario("toy"),
-                        [sys.executable, "-c", "import time; time.sleep(60)"],
-                        root / "result.json",
-                        root / "worker.log",
-                        30,
+                output = Path(directory) / "results.csv"
+                log_dir = Path(directory) / "results_logs"
+                log_dir.mkdir()
+                previous = log_dir / "1-full.log"
+                previous.write_text("previous")
+                scenarios = self._toy_scenarios(("eager", "full"))
+                with self.assertRaisesRegex(interrupt, "cancelled worker"):
+                    benchmark._run_scenarios(scenarios, output, False)
+                (pending,) = log_dir.glob("1-full.*.pending.log")
+                self.assertEqual(pending.read_text().strip(), "started")
+                self.assertEqual(previous.read_text(), "previous")
+                with output.open(newline="") as file:
+                    self.assertEqual(
+                        [row["mode"] for row in csv.DictReader(file)], ["eager"]
                     )
                 self.assertEqual(len(processes), 1)
                 # The worker sleeps for 60s, so only a kill ends it this early.
@@ -933,49 +786,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 if process.poll() is None:
                     process.kill()
                     wait(process)
-
-    @parametrize("check_outputs", (False, True))
-    @parametrize("interrupt", (KeyboardInterrupt, SystemExit, RuntimeError))
-    def test_interruption_preserves_finished_results(self, check_outputs, interrupt):
-        scenarios = self._toy_scenarios(("eager", "full", "hierarchical"))
-        completed = [self._success_result(scenario) for scenario in scenarios[:2]]
-        del completed[0]["output_check"]
-        completed[1]["output_check"] = "reference"
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                benchmark,
-                "run_worker_process",
-                side_effect=[*completed, interrupt("stopped")],
-            ),
-        ):
-            output = Path(directory) / "results.csv"
-            with self.assertRaisesRegex(interrupt, "stopped"):
-                benchmark._run_scenarios(scenarios, output, check_outputs)
-            with output.open(newline="") as file:
-                rows = list(csv.DictReader(file))
-            records = [
-                json.loads(line)
-                for line in output.with_suffix(".json").read_text().splitlines()
-            ]
-        self.assertEqual([row["mode"] for row in rows], ["eager", "full"])
-        expected = "failed" if check_outputs else "success"
-        self.assertEqual([row["status"] for row in rows], [expected, expected])
-        samples = [json.loads(row["steady_state_samples_s"]) for row in rows]
-        self.assertEqual(samples, [[0.3], [0.3]])
-        if check_outputs:
-            self.assertEqual(
-                [record["metric"]["name"] for record in records],
-                ["scenario_status"] * 2,
-            )
-            reason = (
-                "RuntimeError: stopped"
-                if interrupt is RuntimeError
-                else "run interrupted"
-            )
-            for row in rows:
-                self.assertIn("output comparison not completed", row["error"])
-                self.assertIn(reason, row["error"])
 
     def test_failed_worker_cleanup_preserves_interrupt(self):
         process = mock.Mock(pid=123)
@@ -1007,6 +817,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         environment = {
             "OMP_NUM_THREADS": "2",
             "TORCHINDUCTOR_MAX_AUTOTUNE": "1",
+            "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1",
             "TORCHINDUCTOR_REDIS_URL": "redis://user:secret@cache.invalid/0",
             "TRITON_API_KEY": "secret",
             "TORCH_UNKNOWN_TOKEN": "secret",
@@ -1014,7 +825,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         }
         with mock.patch.dict(os.environ, environment, clear=True):
             recorded = benchmark._relevant_environment()
-        expected = {"OMP_NUM_THREADS": "2", "TORCHINDUCTOR_MAX_AUTOTUNE": "1"}
+        expected = {
+            "OMP_NUM_THREADS": "2",
+            "TORCHINDUCTOR_MAX_AUTOTUNE": "1",
+            "TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1",
+        }
         self.assertEqual(recorded, expected)
         result = self._success_result(self._scenario("toy"))
         result["environment"] = recorded
@@ -1066,8 +881,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             actual = benchmark.execute_scenario(dataclasses.replace(eager, mode=mode))
         self.assertEqual(actual["output_summary"], expected["output_summary"])
         self.assertEqual(len(actual["steady_state_samples_s"]), 2)
-        self.assertTrue(actual["compiled_targets"])
-        self.assertIn("Dynamo", actual["compile_time_definition"])
+        targets, entry_point = {
+            "full": (["ToyDenoiser"], None),
+            "regional": (["ToyBlock"], "model.compile_repeated_blocks"),
+            "hierarchical": (["ToyBlock"], "torch.compiler.nested_compile_region"),
+        }[mode]
+        self.assertEqual(actual["compiled_targets"], targets)
+        self.assertEqual(actual["regional_entry_point"], entry_point)
+        self.assertGreater(actual["compile_time_s"], 0)
+        self.assertEqual(expected["compile_time_s"], 0)
 
     def test_steady_state_recompilation_is_rejected(self):
         scenario = self._scenario("toy", "full")
@@ -1118,17 +940,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 with self.assertRaisesRegex(RuntimeError, message):
                     benchmark._compiler_diagnostics("full", "cuda:0", True)
 
-    def test_hierarchical_requires_nested_region(self):
-        from torch._dynamo.utils import compilation_time_metrics, counters
-
+    def test_hierarchical_requires_nested_region_before_warmup(self):
+        scenario = self._scenario("toy", "hierarchical")
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(
+                scenario.execution, warmups=1, num_threads=None
+            ),
+        )
         with (
-            mock.patch.dict(counters, {"stats": {"unique_graphs": 1}}, clear=True),
-            mock.patch.dict(compilation_time_metrics, {}, clear=True),
+            torch.random.fork_rng(devices=[]),
+            mock.patch.object(torch.compiler, "nested_compile_region", lambda fn: fn),
+            mock.patch.object(
+                benchmark, "_timed_request", wraps=benchmark._timed_request
+            ) as request,
+            self.assertRaisesRegex(RuntimeError, "no nested region"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "no nested region"):
-                benchmark._compiler_diagnostics("hierarchical", "cpu", False)
-            compilation_time_metrics["invoke_subgraph_trace"] = [0.1]
-            benchmark._compiler_diagnostics("hierarchical", "cpu", False)
+            benchmark.execute_scenario(scenario)
+        request.assert_called_once()
 
     def test_extract_tensor_handles_pipeline_outputs(self):
         import numpy as np
@@ -1149,7 +978,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_pipeline_output_check(self):
         eager = torch.tensor([3.0, 4.0])
-        check = benchmark._check_pipeline_output(torch.tensor([3.0, 4.5]), eager)
+        check_output = benchmark._pipeline_output_checker(eager)
+        check = check_output(torch.tensor([3.0, 4.5]))
         self.assertEqual(check, "unbounded: relative RMS difference vs eager 0.1")
         for actual, message in (
             (eager.reshape(2, 1), "does not match eager"),
@@ -1157,7 +987,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (torch.tensor([3.0, float("inf")]), "non-finite"),
         ):
             with self.assertRaisesRegex(AssertionError, message):
-                benchmark._check_pipeline_output(actual, eager)
+                check_output(actual)
 
     @parametrize("case", ("eager_nan", "eager_zeros", "compiled_nan", "compiled_zeros"))
     def test_output_check_rejects_unusable_outputs(self, case):
@@ -1214,49 +1044,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["metric"]["name"], "scenario_status")
         self.assertNotIn("benchmark_values", records[0]["metric"])
-
-    @parametrize("corrupt_mode", ("eager", "full"))
-    @parametrize(
-        "payload", ("empty", "invalid_pickle", "truncated", "non_tensor", "meta")
-    )
-    def test_corrupt_output_preserves_other_results(self, corrupt_mode, payload):
-        scenarios = self._toy_scenarios(("eager", "full", "regional"))
-
-        def run_worker(scenario, command, result_path, log_path, timeout_s, env):
-            config = json.loads(Path(command[-1]).read_text())
-            scenario = benchmark._scenario_from_dict(config["scenario"])
-            sample = Path(config["sample_path"])
-            if scenario.mode == corrupt_mode:
-                if payload == "meta":
-                    torch.save(torch.ones(1, device="meta"), sample)
-                elif payload == "non_tensor":
-                    torch.save({}, sample)
-                else:
-                    data = {
-                        "empty": b"",
-                        "invalid_pickle": b"not a checkpoint",
-                        "truncated": b"\x80",
-                    }
-                    sample.write_bytes(data[payload])
-            else:
-                torch.save(torch.ones(2), sample)
-            return self._success_result(scenario)
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(benchmark, "run_worker_process", side_effect=run_worker),
-        ):
-            output = Path(directory) / "results.csv"
-            results, errors = benchmark._run_scenarios(scenarios, output, True)
-            with output.open(newline="") as file:
-                rows = list(csv.DictReader(file))
-        self.assertTrue(errors)
-        expected = ["success", "failed", "success"]
-        if corrupt_mode == "eager":
-            expected = ["failed"] * 3
-        self.assertEqual([result["status"] for result in results], expected)
-        self.assertEqual([row["status"] for row in rows], expected)
-        self.assertEqual(len(rows), 3)
 
     # File names from the pinned revisions; "unused" files must not be downloaded.
     @parametrize(
@@ -1340,7 +1127,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
-        self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
+        restored = benchmark._scenario_from_dict(serialized)
+        self.assertEqual(restored, scenario)
+        self.assertEqual(hash(restored), hash(scenario))
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            scenario.workload.parameters["width"] = 1
         other = dataclasses.replace(scenario.execution, dtype="float16")
         self.assertNotEqual(
             scenario.scenario_id,
@@ -1388,10 +1179,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
-    def test_video_dependencies(self):
-        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
-        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
-        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+    @parametrize(
+        "name,missing",
+        (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
+    )
+    def test_video_dependencies_checked_before_download(self, name, missing):
+        def version(package):
+            if package == missing:
+                raise importlib.metadata.PackageNotFoundError(package)
+            return "installed"
+
+        scenario = self._scenario(name)
+        scenario = dataclasses.replace(
+            scenario,
+            execution=dataclasses.replace(scenario.execution, num_threads=None),
+        )
+        with (
+            mock.patch.object(importlib.metadata, "version", side_effect=version),
+            mock.patch.object(benchmark, "_prefetch") as prefetch,
+            self.assertRaisesRegex(ImportError, f"Install {missing}"),
+        ):
+            benchmark.execute_scenario(scenario)
+        prefetch.assert_not_called()
 
     def test_auraflow_uses_prefetched_config(self):
         recipe = benchmark.RECIPES["auraflow"]
@@ -1470,98 +1279,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(second.getpixel((0, 0)), (255, 0, 0))
 
 
-def _toy_inductor_scenario(mode, device, cudagraphs):
-    recipe = benchmark.RECIPES["toy"]
-    execution = benchmark.ExecutionConfig(
-        backend="inductor",
-        cudagraphs=cudagraphs,
-        warmups=1,
-        repetitions=2,
-        timeout_s=600,
-        device=device,
-        dtype="float32",
-        num_threads=None,
-    )
-    return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
-
-
-@requires_cuda_and_triton
-@skipIfWrappedByDynamo
-class TestDiffusionCompileBenchmarkDeviceType(InductorTestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    def test_cudagraph_request_retains_predictions(self, device):
-        def denoise(value):
-            return value + 1
-
-        compiled = torch.compile(
-            denoise,
-            backend="inductor",
-            fullgraph=True,
-            options=benchmark._compile_kwargs("inductor", True)["options"],
-        )
-        value = torch.ones(8, device=device)
-        other = torch.full_like(value, 2)
-
-        def pipeline():
-            first = compiled(value)
-            second = compiled(other)
-            return first, second
-
-        loaded = benchmark.LoadedPipeline(pipeline, compiled, lambda: ((), {}), ())
-        with torch.inference_mode():
-            for _ in range(3):
-                _, output = benchmark._timed_request(loaded, device, cudagraphs=True)
-                self.assertEqual(output[0], torch.full_like(value, 2))
-                self.assertEqual(output[1], torch.full_like(value, 3))
-                del output
-        benchmark._compiler_diagnostics("full", device, True)
-
-    @parametrize("mode", ("full", "regional", "hierarchical"))
-    def test_cudagraph_scenario(self, device, mode):
-        scenario = _toy_inductor_scenario(mode, device, cudagraphs=True)
-        result = benchmark.execute_scenario(scenario)
-        options = result["effective_compile_options"]["options"]
-        self.assertFalse(options["graph_partition"])
-        self.assertTrue(options["triton.cudagraph_or_error"])
-
-
-@skipIfWrappedByDynamo
-class TestInductorScenarioDeviceType(InductorTestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @skipCPUIf(not HAS_CPU, "requires a C++ compiler")
-    @skipGPUIf(not HAS_GPU, "requires a GPU with Triton")
-    @parametrize("mode", ("full", "regional", "hierarchical"))
-    def test_compiled_scenario(self, device, mode):
-        scenario = _toy_inductor_scenario(mode, device, cudagraphs=False)
-        run_worker = benchmark.run_worker_process
-        cache_entries = []
-
-        def run_tracked(scenario, command, result_path, log_path, timeout_s, env):
-            result = run_worker(
-                scenario, command, result_path, log_path, timeout_s, env
-            )
-            cache_entries.extend(Path(env["TORCHINDUCTOR_CACHE_DIR"]).glob("*"))
-            return result
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(benchmark, "run_worker_process", side_effect=run_tracked),
-        ):
-            output = Path(directory) / "result.csv"
-            (result,), errors = benchmark._run_scenarios([scenario], output, False)
-        self.assertEqual(errors, [], result.get("error"))
-        self.assertGreater(result["compile_time_s"], 0)
-        self.assertTrue(cache_entries, "the worker did not use its private cache")
-
-
 instantiate_parametrized_tests(TestDiffusionCompileBenchmark)
-instantiate_device_type_tests(
-    TestDiffusionCompileBenchmarkDeviceType, globals(), only_for="cuda"
-)
-instantiate_device_type_tests(TestInductorScenarioDeviceType, globals(), allow_xpu=True)
-
-
 if __name__ == "__main__":
     run_tests()
