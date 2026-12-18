@@ -375,7 +375,9 @@ class PythonStore : public ::c10d::Store {
     pybind11::gil_scoped_acquire gil;
     pybind11::function fn = pybind11::get_overload(
         static_cast<const ::c10d::Store*>(this), "compare_set");
-    TORCH_INTERNAL_ASSERT(fn, "Not implemented.");
+    if (!fn) {
+      return ::c10d::Store::compareSet(key, expectedValue, desiredValue);
+    }
     // Cast return value from Python to py::bytes, then implicitly
     // convert that to a std::string, so that we can construct a
     // std::vector<uint8_t>. There is no API for directly accessing
@@ -5521,7 +5523,12 @@ global_ranks maps the group's ranks to world ranks; it names the per-rank
 dump file and is published as the group's membership. Leave it empty only
 for a backend that fills in Options::global_ranks_in_group itself -- a
 group with no mapping from either source publishes none rather than
-fabricating 0..size-1, which would collide the dump files of a subgroup.)")
+fabricating 0..size-1, which would collide the dump files of a subgroup.
+
+When TORCH_FR_DUMP_ON_TIMEOUT is enabled and the group has more than one
+rank, a process-wide background watcher listens on the root store (using a
+dedicated TCPStore connection when backed by TCPStore) so healthy ranks
+dump their traces when a peer fails and broadcasts a dump signal.)")
       .def(
           "remove",
           &::c10d::FlightRecorderHook::remove,
@@ -5545,7 +5552,7 @@ trace file.)");
   // Holds interpreter shutdown for a dump in progress, which may still need
   // the GIL for stack traces.
   py::module_::import("atexit").attr("register")(py::cpp_function(
-      []() { ::c10d::FlightRecorderHook::atInterpreterExit(); },
+      []() { ::c10d::detail::flightRecorderHookAtInterpreterExit(); },
       py::call_guard<py::gil_scoped_release>()));
 
   py::class_<::c10d::NanCheckHook, std::shared_ptr<::c10d::NanCheckHook>>(
@@ -5657,7 +5664,8 @@ abort hooks. The backends own the registered hooks for their lifetimes.)");
       R"(
             Dumps the pickled work traces to the file the registered
             DebugInfoWriter points at, which defaults to
-            <TORCH_FR_DUMP_TEMP_FILE><rank>.
+            <TORCH_FR_DUMP_TEMP_FILE><rank> (or prefixed with restart<n>. on
+            torchelastic restarts when TORCH_FR_DUMP_DYNAMIC_FILE_NAME is off).
 
             Arguments:
                 rank(int): Rank used to name the per-rank output file.

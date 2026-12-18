@@ -293,6 +293,7 @@ struct DumpSignalPoller {
 };
 
 constexpr int kMaxBroadcastAttempts = 3;
+constexpr int kMaxCompareSetAttempts = 16;
 
 // Intentionally leaked: detached threads may run during process exit.
 struct HookState {
@@ -342,11 +343,7 @@ bool dumpOnTimeout() {
   return enabled;
 }
 
-enum class DumpTrigger {
-  Failure,
-  PeerSignal,
-  Sigterm,
-};
+enum class DumpTrigger { Failure, PeerSignal, Sigterm };
 
 constexpr std::chrono::milliseconds kSigtermStackTraceWait{5000};
 
@@ -508,7 +505,8 @@ int64_t readSignals(Store& store) {
 // nodes whose TORCHELASTIC_RESTART_COUNT stayed at 0 still use restart<n>.
 // The per-rank add() runs at most once per (run_id, global_rank), while the
 // job-level key is re-checked on subsequent attaches so a healthy node that
-// attached first still observes a peer's higher restart count.
+// attached first still observes a peer's higher restart count. Assumes one
+// process per global rank per attempt and a root store surviving restarts.
 void syncRestartAttempt(
     const c10::intrusive_ptr<Store>& store,
     int global_rank) {
@@ -540,7 +538,7 @@ void syncRestartAttempt(
       const auto value = store->get(job_key);
       expected.assign(value.begin(), value.end());
     }
-    for (int iter = 0; iter < 16; ++iter) {
+    for (int iter = 0; iter < kMaxCompareSetAttempts; ++iter) {
       int64_t job_attempt = 0;
       if (!expected.empty()) {
         try {
@@ -672,6 +670,16 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
     if (dynamic_cast<TCPStore*>(root.get()) != nullptr) {
       auto io = dedicatedStore(*root);
       if (!io) {
+        c10::intrusive_ptr<Store> dropped;
+        auto& hs = hookState();
+        {
+          std::scoped_lock lock(hs.poller_mutex, state->mutex);
+          if (hs.poller == state) {
+            hs.poller.reset();
+          }
+          state->stop = true;
+          dropped = std::exchange(state->store, nullptr);
+        }
         return;
       }
       cloned = std::move(io.owned);
@@ -782,6 +790,12 @@ void stopDumpSignalPoller(int64_t hook_id) {
 #ifndef _WIN32
 // Opt-in SIGTERM dump handler. Only installs when SIGTERM is SIG_DFL so user
 // signal handlers and SIG_IGN are never touched.
+// State transitions: kArmed -> kReceived (first SIGTERM triggers one dump on
+// the helper thread) or kArmed -> kAborted (install lost race / thread spawn
+// failed, so any racing signal handler re-raises SIGTERM directly).
+// `owner` guards against forked children running the parent's handler;
+// `active_handlers` lets rollback drain in-flight signal handlers before
+// closing the self-pipe fds.
 struct SigtermDump {
   enum State : int { kArmed = 0, kReceived = 1, kAborted = 2 };
   std::atomic<int> wake_fd{-1};
@@ -907,6 +921,8 @@ void installSigtermDump() {
     sd->owner = ::getpid();
     sigterm_dump.store(sd, std::memory_order_release);
     auto rollback = [&](const struct sigaction* restore_prev) {
+      // `sd` is intentionally leaked on rollback: onSigterm may have already
+      // loaded the pointer before sigterm_dump is cleared below.
       if (restore_prev != nullptr) {
         ::sigaction(SIGTERM, restore_prev, nullptr);
       }
@@ -953,7 +969,7 @@ void installSigtermDump() {
 
 } // namespace
 
-void FlightRecorderHook::atInterpreterExit() {
+void detail::flightRecorderHookAtInterpreterExit() {
   if (!hook_attached.load()) {
     return;
   }
@@ -1481,26 +1497,31 @@ void dumpTraceOnce(
     hs.dump_signal_sent = true;
   }
   LOG(ERROR) << "FlightRecorderHook: dumping trace on " << reason;
+  auto dec_dumps_in_progress = [&hs]() noexcept {
+    {
+      std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
+      --hs.dumps_in_progress.count;
+    }
+    hs.dumps_in_progress.done.notify_all();
+  };
   while (true) {
-    const auto wait = trigger == DumpTrigger::Sigterm && include_stack_traces
-        ? std::min(dump_wait, kSigtermStackTraceWait)
-        : dump_wait;
     {
       std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
       ++hs.dumps_in_progress.count;
       include_stack_traces =
           include_stack_traces && !interpreter_exiting.load();
     }
+    const auto wait = trigger == DumpTrigger::Sigterm && include_stack_traces
+        ? std::min(dump_wait, kSigtermStackTraceWait)
+        : dump_wait;
     const auto status = runBoundedAsync(
-        wait, [include_stack_traces, only_active, backend, generation, &hs]() {
-          auto finish = c10::make_scope_exit([&hs]() noexcept {
-            {
-              std::lock_guard<std::mutex> progress_lock(
-                  hs.dumps_in_progress.mutex);
-              --hs.dumps_in_progress.count;
-            }
-            hs.dumps_in_progress.done.notify_all();
-          });
+        wait,
+        [include_stack_traces,
+         only_active,
+         backend,
+         generation,
+         dec_dumps_in_progress]() {
+          auto finish = c10::make_scope_exit(dec_dumps_in_progress);
           try {
             bool skipped_stale = false;
             detail::FrDumpOptions opts;
@@ -1530,11 +1551,7 @@ void dumpTraceOnce(
           }
         });
     if (status == AsyncStatus::Failed) {
-      {
-        std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
-        --hs.dumps_in_progress.count;
-      }
-      hs.dumps_in_progress.done.notify_all();
+      dec_dumps_in_progress();
       return;
     }
     if (status == AsyncStatus::Completed) {
@@ -1557,9 +1574,10 @@ void dumpTraceOnce(
 void FlightRecorderHook::rearm(const Backend& backend) {
   auto& hs = hookState();
   const std::chrono::milliseconds bound{hs.dump_wait_ms.load()};
-  const auto deadline = std::chrono::steady_clock::now() + bound;
+  std::chrono::steady_clock::time_point deadline;
   {
     std::unique_lock<std::mutex> lock(hs.dump_mutex);
+    deadline = std::chrono::steady_clock::now() + bound;
     // An in-flight broadcast landing after the baseline would read as a new
     // signal. Bounded: the caller may hold backend locks.
     if (!hs.broadcast_done.wait_until(

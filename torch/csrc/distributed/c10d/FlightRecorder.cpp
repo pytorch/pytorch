@@ -2,6 +2,7 @@
 #include <c10/util/env.h>
 #include <c10/util/error.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
 #include <algorithm>
 #include <atomic>
@@ -13,7 +14,6 @@
 #ifdef _WIN32
 #include <io.h>
 #include <process.h>
-#include <sys/stat.h>
 #else
 #include <unistd.h>
 #endif
@@ -98,7 +98,8 @@ bool writeUniqueTempFile(
     const fs::path& target,
     const std::string& trace,
     std::string& out_tmp,
-    bool& created) {
+    bool& created,
+    int existing_mode = -1) {
   static std::atomic<uint64_t> tmp_count{0};
 #ifdef _WIN32
   const auto pid = _getpid();
@@ -118,6 +119,7 @@ bool writeUniqueTempFile(
          c10::str(".", base, ".", pid, ".", nonce ^ (tmp_count++ + i), ".tmp"))
             .string();
 #ifdef _WIN32
+    (void)existing_mode;
     fd = _open(
         out_tmp.c_str(),
         _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
@@ -130,10 +132,18 @@ bool writeUniqueTempFile(
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
-    fd = ::open(out_tmp.c_str(), flags, 0666);
+    const mode_t create_mode =
+        existing_mode >= 0 ? static_cast<mode_t>(existing_mode & 0777) : 0666;
+    fd = ::open(out_tmp.c_str(), flags, create_mode);
 #endif
     if (fd >= 0) {
       created = true;
+#ifndef _WIN32
+      if (existing_mode >= 0) {
+        // Restore exact permission bits of an existing target despite umask.
+        (void)::fchmod(fd, create_mode);
+      }
+#endif
       break;
     }
     if (errno != EEXIST) {
@@ -191,9 +201,16 @@ bool DebugInfoWriter::writeChecked(const std::string& trace) {
     }
     return ok;
   }
+  int existing_mode = -1;
+#ifndef _WIN32
+  if (fs::is_regular_file(status) &&
+      status.permissions() != fs::perms::unknown) {
+    existing_mode = static_cast<int>(status.permissions() & fs::perms::all);
+  }
+#endif
   std::string tmp;
   bool created = false;
-  bool ok = writeUniqueTempFile(target, trace, tmp, created);
+  bool ok = writeUniqueTempFile(target, trace, tmp, created, existing_mode);
   if (ok) {
     fs::rename(tmp, target, ec);
     if (ec) {
@@ -388,19 +405,20 @@ void setRestartAttempt(const std::string& run_id, int64_t attempt) {
   }
 }
 
-void setHookArmGeneration(uint64_t generation) {
-  auto cur = hook_arm_generation.load();
-  while (cur < generation &&
-         !hook_arm_generation.compare_exchange_weak(cur, generation)) {
+namespace {
+void updateMax(std::atomic<uint64_t>& target, uint64_t value) {
+  auto cur = target.load();
+  while (cur < value && !target.compare_exchange_weak(cur, value)) {
   }
+}
+} // namespace
+
+void setHookArmGeneration(uint64_t generation) {
+  updateMax(hook_arm_generation, generation);
 }
 
 void markHookDumpKept(uint64_t generation) {
-  const uint64_t target = generation + 1;
-  auto cur = hook_dump_kept_generation.load();
-  while (cur < target &&
-         !hook_dump_kept_generation.compare_exchange_weak(cur, target)) {
-  }
+  updateMax(hook_dump_kept_generation, generation + 1);
 }
 
 bool flightRecorderHookDumped() {
