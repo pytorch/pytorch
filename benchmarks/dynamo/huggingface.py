@@ -2,18 +2,19 @@
 # flake8: noqa: F821
 
 import importlib
+import importlib.metadata
 import logging
 import os
 import re
 import subprocess
 import sys
-import types
 import warnings
 
 
 try:
     from .common import (
         BenchmarkRunner,
+        BenchmarkWorkload,
         download_retry_decorator,
         load_yaml_file,
         main,
@@ -22,6 +23,7 @@ try:
 except ImportError:
     from common import (
         BenchmarkRunner,
+        BenchmarkWorkload,
         download_retry_decorator,
         load_yaml_file,
         main,
@@ -31,6 +33,7 @@ except ImportError:
 import torch
 from torch._dynamo.testing import collect_results
 from torch._dynamo.utils import clone_inputs
+from torch._vendor.packaging.version import Version
 
 
 log = logging.getLogger(__name__)
@@ -131,9 +134,19 @@ if not BATCH_SIZE_KNOWN_MODELS:
 
 
 try:
-    from .huggingface_llm_models import HF_LLM_MODELS
+    from .huggingface_llm_models import (
+        CACHE_TRANSFORMERS_VERSION,
+        HF_LLM_MODELS,
+        INFERENCE_PHASES,
+        TextGenerationBenchmark,
+    )
 except ImportError:
-    from huggingface_llm_models import HF_LLM_MODELS
+    from huggingface_llm_models import (
+        CACHE_TRANSFORMERS_VERSION,
+        HF_LLM_MODELS,
+        INFERENCE_PHASES,
+        TextGenerationBenchmark,
+    )
 
 
 def get_module_cls_by_model_name(model_cls_name):
@@ -339,6 +352,7 @@ class HuggingfaceRunner(BenchmarkRunner):
     def __init__(self):
         super().__init__()
         self.suite_name = "huggingface"
+        self.hf_llm = False
 
     @property
     def _config(self):
@@ -410,6 +424,116 @@ class HuggingfaceRunner(BenchmarkRunner):
             model = model_cls(config)
         return model
 
+    @download_retry_decorator
+    def _download_config(self, model_name):
+        return AutoConfig.from_pretrained(model_name)
+
+    def validate_args(self, args):
+        mode = args.hf_inference_mode
+        if mode != "decode" and args.decode_length is not None:
+            raise ValueError("--decode-length requires --hf-inference-mode=decode")
+        if mode == "generate":
+            if args.prompt_length is not None:
+                raise ValueError(
+                    "--prompt-length requires --hf-inference-mode=prefill or decode"
+                )
+            return
+        installed = importlib.metadata.version("transformers")
+        if Version(installed) != Version(CACHE_TRANSFORMERS_VERSION):
+            raise ValueError(
+                f"--hf-inference-mode={mode} requires "
+                f"transformers=={CACHE_TRANSFORMERS_VERSION}, found {installed}; "
+                "static cache initialization depends on this version's internals"
+            )
+        if args.prompt_length is not None and args.prompt_length <= 0:
+            raise ValueError(
+                f"--prompt-length must be positive, got {args.prompt_length}"
+            )
+        max_decode_length = TextGenerationBenchmark.OUTPUT_LENGTH - 1
+        if args.decode_length is not None and not (
+            1 <= args.decode_length <= max_decode_length
+        ):
+            raise ValueError(
+                f"--decode-length must be between 1 and {max_decode_length}, "
+                f"got {args.decode_length}"
+            )
+        if args.batch_size is not None and args.batch_size <= 0:
+            raise ValueError(f"--batch-size must be positive, got {args.batch_size}")
+        if not args.inference:
+            raise ValueError(f"--hf-inference-mode={mode} requires --inference")
+        supported = INFERENCE_PHASES[mode].models
+        if args.only is not None and args.only not in supported:
+            raise ValueError(
+                f"--hf-inference-mode={mode} does not support {args.only}; "
+                f"supported models: {', '.join(sorted(supported))}"
+            )
+
+        unsupported = []
+        for flag in (
+            "amp",
+            "aot_precompile",
+            "batch_invariant",
+            "compare_backed_unbacked",
+            "ddp",
+            "dynamic_shapes",
+            "enable_activation_checkpointing",
+            "export",
+            "export_aot_inductor",
+            "export_nativert",
+            "find_batch_sizes",
+            "fsdp",
+            "multiprocess",
+            "optimus",
+            "quantization",
+            "recompile_profiler",
+            "tolerance",
+            "trace_on_xla",
+            "unbacked_batch_only",
+            "dynamic_batch_only",
+            "xla",
+        ):
+            if getattr(args, flag, False):
+                unsupported.append("--" + flag.replace("_", "-"))
+        if unsupported:
+            raise ValueError(
+                f"--hf-inference-mode={mode} does not support " + ", ".join(unsupported)
+            )
+        if args.iterations_per_run <= 0:
+            raise ValueError(f"--iterations-per-run must be positive for {mode}")
+        if args.backend is None:
+            raise ValueError(
+                f"--hf-inference-mode={mode} requires --backend or --inductor"
+            )
+
+    def get_workload(self, example_inputs, *, is_performance=False):
+        if self.args.hf_inference_mode != "generate":
+            phase = INFERENCE_PHASES[self.args.hf_inference_mode]
+            tokens = example_inputs[phase.tokens_input].numel()
+            # Warm up at least five compiled forwards including the measured
+            # request. A single decode request usually covers them all.
+            decode_ids = example_inputs.get("decode_ids")
+            steps = decode_ids.size(1) if decode_ids is not None else 1
+            return BenchmarkWorkload(
+                phase.iter_fn,
+                setup_fn=phase.setup_fn,
+                compile_forward=True,
+                report_eager_latency=True,
+                request_tokens={phase.tokens_column: tokens},
+                measure_iters=1,
+                stabilization_iters=4 // steps,
+            )
+        if self.hf_llm and is_performance:
+            return BenchmarkWorkload(
+                self.generate,
+                compile_forward=True,
+                measure_iters=1,
+                stabilization_iters=4,
+            )
+        return super().get_workload(example_inputs, is_performance=is_performance)
+
+    def generate(self, model, example_inputs, collect_outputs=True):
+        return model.generate(**example_inputs)
+
     def load_model(
         self,
         device,
@@ -439,23 +563,47 @@ class HuggingfaceRunner(BenchmarkRunner):
                 log.info(
                     f"Running smaller batch size={batch_size} for {model_name}, orig batch_size={batch_size_default}"  # noqa: G004
                 )
+        # --batch_size_file values reach here without passing validate_args.
+        if self.args.hf_inference_mode != "generate" and batch_size <= 0:
+            raise ValueError(f"--batch-size must be positive, got {batch_size}")
 
-        # Get model and example inputs
+        # Config downloads belong in the load path so failures produce model
+        # results, while invalid dimensions still fail before downloading weights.
         if model_name in HF_LLM_MODELS:
             benchmark_cls = HF_LLM_MODELS[model_name]
-            model, example_inputs = benchmark_cls.get_model_and_inputs(
-                model_name, device
-            )
-            model.generation_config.disable_compile = True
-
-            # Set this flag so that when we test for speedup, we use
-            # model.generate instead of using model.forward
+            mode = self.args.hf_inference_mode
+            if mode != "generate":
+                prompt_length = self.args.prompt_length or benchmark_cls.INPUT_LENGTH
+                decode_length = self.args.decode_length or benchmark_cls.DECODE_LENGTH
+                if self.args.prompt_length is not None:
+                    config = self._download_config(model_name).get_text_config(
+                        decoder=True
+                    )
+                    context_length = getattr(config, "max_position_embeddings", None)
+                    output_length = benchmark_cls.OUTPUT_LENGTH
+                    if (
+                        context_length is not None
+                        and prompt_length + output_length > context_length
+                    ):
+                        raise ValueError(
+                            f"--prompt-length={prompt_length} plus {output_length} "
+                            f"generated-token slots exceeds {model_name}'s context length "
+                            f"{context_length}"
+                        )
+                model, example_inputs = benchmark_cls.get_model_and_inputs(
+                    model_name,
+                    device,
+                    batch_size=batch_size,
+                    prompt_length=prompt_length,
+                    inference_mode=mode,
+                    decode_length=decode_length,
+                )
+            else:
+                model, example_inputs = benchmark_cls.get_model_and_inputs(
+                    model_name, device
+                )
+                model.generation_config.disable_compile = True
             self.hf_llm = True
-
-            def generate(self, model, example_inputs, collect_outputs=True):
-                return model.generate(**example_inputs)
-
-            self.generate = types.MethodType(generate, self)
 
         else:
             self.hf_llm = False
@@ -499,6 +647,8 @@ class HuggingfaceRunner(BenchmarkRunner):
     def iter_model_names(self, args):
         model_names = list(BATCH_SIZE_KNOWN_MODELS.keys()) + list(EXTRA_MODELS.keys())
         model_names = set(model_names)
+        if args.hf_inference_mode != "generate":
+            model_names &= INFERENCE_PHASES[args.hf_inference_mode].models
         model_names = sorted(model_names)
 
         start, end = self.get_benchmark_indices(len(model_names))
