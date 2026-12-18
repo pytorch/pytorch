@@ -1724,7 +1724,11 @@ else:
     def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
         """The int64 version of a dual kernel is not compiled with the graph's other
         kernels but by its first launch, so a graph whose sizes stay within int32
-        never compiles it, also when the graph is loaded from the FX graph cache."""
+        never compiles it, also when the graph is loaded from the FX graph cache. Once
+        it is compiled, another precompile, such as from a thread that waited on the
+        kernel's lock, returns without compiling or timing anything."""
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime import triton_heuristics
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
         from torch._inductor.utils import clear_caches, fresh_cache
 
@@ -1754,7 +1758,9 @@ else:
                 x = torch.randn(64, 512, device=device)
                 actual, (code, *_) = run_and_get_code(compiled, x)
                 self.assertEqual(actual, fn(x))
-                self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], cache_hit)
+                self.assertEqual(
+                    counters["inductor"]["fxgraph_cache_hit"], int(cache_hit)
+                )
                 self.assertIn("'compile_on_first_launch': True", code)
                 self.assertTrue(any("_i32_" in name for name in compiled_kernels))
                 self.assertFalse(any("_i64_" in name for name in compiled_kernels))
@@ -1762,6 +1768,32 @@ else:
                 y = torch.randn(256, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), y.numel())
                 self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+            (int64,) = {
+                kernel
+                for module in PyCodeCache.modules
+                for kernel in vars(module).values()
+                if isinstance(kernel, CachingAutotuner)
+                and "_i64_" in kernel.inductor_meta.get("kernel_name", "")
+            }
+            launchers = int64.launchers
+            timed = []
+            dynamo_timed = triton_heuristics.dynamo_timed
+
+            def record(name, *args, **kwargs):
+                timed.append(name)
+                return dynamo_timed(name, *args, **kwargs)
+
+            with (
+                unittest.mock.patch.object(triton_heuristics, "dynamo_timed", record),
+                unittest.mock.patch.object(
+                    CachingAutotuner, "_dynamic_scale_rblock"
+                ) as scale_rblock,
+            ):
+                int64.precompile()
+            self.assertIs(int64.launchers, launchers)
+            self.assertEqual(timed, [])
+            # It would compile more configs.
+            scale_rblock.assert_not_called()
 
     @onlyAccelerator
     def test_dual_index_dtype_int64_reads_autotune_cache_on_first_launch(self, device):
@@ -1927,7 +1959,15 @@ else:
 
         # The int32 version's compile points this process at the CUDA toolkit's
         # libdevice, in os.environ and in Triton's knobs; restore both afterwards.
-        self.enterContext(unittest.mock.patch.dict(os.environ))
+        libdevice = os.environ.get("TRITON_LIBDEVICE_PATH")
+
+        def restore_libdevice():
+            if libdevice is None:
+                os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+            else:
+                os.environ["TRITON_LIBDEVICE_PATH"] = libdevice
+
+        self.addCleanup(restore_libdevice)
         if torch.device(device).type == "cuda":
             from triton import knobs
 
@@ -2205,6 +2245,8 @@ else:
         with (
             fresh_cache(),
             config.patch(dual_index_dtype_kernels=True, benchmark_kernel=True),
+            # Keeps the int64 version's benchmark inputs small.
+            _lowered_int32_limit(),
             unittest.mock.patch.object(
                 PythonWrapperCodegen,
                 "defines_triton_kernels_as_code",
