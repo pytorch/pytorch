@@ -6,134 +6,62 @@ import mmap
 import os
 import sys
 from collections.abc import Iterator
-from enum import IntEnum, IntFlag
 from typing import Any
 
 import torch
 
 
-class AccessFlags(IntFlag):
-    """Memory region and queue pair access flags (``ibv_access_flags``)."""
-
-    LOCAL_WRITE = 1 << 0
-    REMOTE_WRITE = 1 << 1
-    REMOTE_READ = 1 << 2
-    REMOTE_ATOMIC = 1 << 3
-    RELAXED_ORDERING = 1 << 20
-
-
-_HAS_BINDINGS = hasattr(torch._C, "_ibverbs_init")
-
-if _HAS_BINDINGS:
-    if not torch._C._ibverbs_init():
-        raise RuntimeError("Failed to initialize torch.distributed._ibverbs")
-    from torch._C._distributed_ibverbs import (
-        Context,
-        DEFAULT_MR_ACCESS,
-        DEFAULT_QP_ACCESS,
-        Device,
-        DeviceAttr,
-        get_device_list,
-        has_dmabuf as _has_dmabuf,
-        IbVerbsError,
-        MemoryRegion,
-        open_device,
-        PortAttr,
-        ProtectionDomain,
-        unavailable_reason as _unavailable_reason,
+if not hasattr(torch._C, "_ibverbs_init"):
+    if sys.platform == "win32":
+        raise ImportError("torch.distributed._ibverbs is available only on Linux")
+    raise ImportError(
+        "torch.distributed._ibverbs requires PyTorch built with USE_DISTRIBUTED=1"
     )
-else:
-    DEFAULT_QP_ACCESS = int(
-        AccessFlags.LOCAL_WRITE
-        | AccessFlags.REMOTE_WRITE
-        | AccessFlags.REMOTE_READ
-        | AccessFlags.REMOTE_ATOMIC
-    )
-    DEFAULT_MR_ACCESS = DEFAULT_QP_ACCESS | int(AccessFlags.RELAXED_ORDERING)
+if not torch._C._ibverbs_init():
+    raise RuntimeError("Failed to initialize torch.distributed._ibverbs")
 
-    class IbVerbsError(OSError, torch._C._DistNetworkError):  # type: ignore[no-redef]
-        """Raised when an ibverbs call fails; inherits OSError and carries errno."""
+from torch._C._distributed_ibverbs import (
+    AccessFlags,
+    Context,
+    DEFAULT_MR_ACCESS,
+    DEFAULT_QP_ACCESS,
+    Device,
+    DeviceAttr,
+    get_device_list,
+    has_dmabuf,
+    IbVerbsError,
+    is_available,
+    LinkLayer,
+    MemoryRegion,
+    MTU,
+    open_device,
+    PortAttr,
+    PortState,
+    ProtectionDomain,
+    unavailable_reason,
+)
 
 
 __all__ = [
     "AccessFlags",
+    "Context",
     "DEFAULT_MR_ACCESS",
     "DEFAULT_QP_ACCESS",
+    "Device",
+    "DeviceAttr",
+    "IbVerbsError",
     "LinkLayer",
     "MTU",
+    "MemoryRegion",
+    "PortAttr",
     "PortState",
-    "IbVerbsError",
+    "ProtectionDomain",
+    "get_device_list",
     "has_dmabuf",
     "is_available",
+    "open_device",
     "unavailable_reason",
 ]
-
-if _HAS_BINDINGS:
-    __all__ += [
-        "Context",
-        "Device",
-        "DeviceAttr",
-        "MemoryRegion",
-        "PortAttr",
-        "ProtectionDomain",
-        "get_device_list",
-        "open_device",
-    ]
-
-
-class MTU(IntEnum):
-    """InfiniBand / RoCE path MTU encoding (``ibv_mtu``)."""
-
-    MTU_256 = 1
-    MTU_512 = 2
-    MTU_1024 = 3
-    MTU_2048 = 4
-    MTU_4096 = 5
-
-
-class PortState(IntEnum):
-    """Logical port state (``ibv_port_state``)."""
-
-    NOP = 0
-    DOWN = 1
-    INIT = 2
-    ARMED = 3
-    ACTIVE = 4
-    ACTIVE_DEFER = 5
-
-
-class LinkLayer(IntEnum):
-    """Port link layer protocol (``IBV_LINK_LAYER_*``)."""
-
-    UNSPECIFIED = 0
-    INFINIBAND = 1
-    ETHERNET = 2
-
-
-def is_available() -> bool:
-    """Return True if libibverbs.so.1 and its required symbols loaded.
-
-    Checks library loading only, not whether any RDMA device is present.
-    """
-    return _HAS_BINDINGS and torch._C._distributed_ibverbs.is_available()
-
-
-def unavailable_reason() -> str:
-    """Return the reason ibverbs is unavailable, or ``""`` when available."""
-    if not _HAS_BINDINGS:
-        if sys.platform == "win32":
-            return "ibverbs is available only on Linux"
-        return "PyTorch was built without ibverbs bindings"
-    return _unavailable_reason()
-
-
-def has_dmabuf() -> bool:
-    """Return True if ``ibv_reg_dmabuf_mr@IBVERBS_1.12`` resolved.
-
-    Checks symbol availability only; kernel and provider support are checked
-    when registering a DMA-BUF memory region.
-    """
-    return _HAS_BINDINGS and _has_dmabuf()
 
 
 def _cuda_driver(caller: str) -> Any:
