@@ -15,7 +15,7 @@ import dataclasses
 import types
 import weakref
 from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple, Protocol, runtime_checkable
+from typing import Any, NamedTuple, Protocol, runtime_checkable, TYPE_CHECKING
 
 # CacheEntry has a `guard_manager` field for the guard, and a `code` field for the code object.
 from torch._C._dynamo.eval_frame import (
@@ -25,6 +25,10 @@ from torch._C._dynamo.eval_frame import (
     _PyInterpreterFrame as DynamoFrameType,
 )
 from torch._guards import CompileId, Guard
+
+
+if TYPE_CHECKING:
+    from ._guard_manager_wrapper import GuardManagerWrapper
 
 
 # We use a dict to store additional data per frame.
@@ -71,7 +75,7 @@ class GuardFn(Protocol):
 @dataclasses.dataclass
 class GuardedCode:
     code: types.CodeType
-    guard_manager: GuardFn
+    guard_manager: "GuardManagerWrapper"
     compile_id: CompileId
     trace_annotation: str = "Unknown"
 

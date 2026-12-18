@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
+import torch
+
+from . import config
 from .bytecode_transformation import (
     add_push_null,
     bytecode_from_template,
@@ -32,6 +36,7 @@ from .bytecode_transformation import (
     create_load_const,
     Instruction,
     instruction_size,
+    is_jump_absolute,
     overwrite_instruction,
     transform_code_object,
     unique_id,
@@ -62,6 +67,21 @@ CO_ASYNC_GENERATOR = 0x0200
 # trace_rules.py import this constant for consistency
 TORCH_DYNAMO_RESUME_IN_PREFIX = "torch_dynamo_resume_in"
 IS_TRACING_RESUME_PROLOGUE_VARNAME = "__is_tracing_resume_prologue"
+
+
+def can_elide_forwarding_resumes() -> bool:
+    return not (
+        config.caching_precompile
+        or config.generate_pycode
+        or config.enable_compiler_collectives
+        or config.debug_force_graph_break_on_leaf_return
+        or config.debug_backend_override
+        or config.debug_dynamo_config_override
+        or config.debug_inductor_config_override
+        or torch.compiler.config.dynamic_sources
+        or torch.compiler.config.static_sources
+        or torch.compiler.config.unbacked_sources
+    )
 
 
 def _deepcopy_instructions(instructions: list[Instruction]) -> list[Instruction]:
@@ -319,6 +339,144 @@ def _load_tuple_and_call(tup: tuple[object, ...]) -> list[Instruction]:
     insts.extend(create_load_const(val) for val in tup)
     insts.extend(create_call_function(len(tup), False))
     return insts
+
+
+@functools.cache
+def _with_return_paths() -> (
+    tuple[list[Instruction], list[Instruction], list[Instruction]] | None
+):
+    def template(
+        context: AbstractContextManager[Any],
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+    ) -> Any:
+        with context:
+            return fn(*args)
+
+    instructions = cleaned_instructions(template.__code__, safe=True)
+    try:
+        call = next(
+            i
+            for i, inst in enumerate(instructions)
+            if inst.opname == "CALL_FUNCTION_EX"
+        )
+        ret = next(
+            i
+            for i in range(call + 1, len(instructions))
+            if instructions[i].opname == "RETURN_VALUE"
+        )
+        entry = instructions[call].exn_tab_entry
+        if entry is None:
+            return None
+        handler = instructions.index(entry.target)
+        reraise = next(
+            i
+            for i in range(handler, len(instructions))
+            if instructions[i].opname == "RERAISE"
+        )
+        cleanup = instructions[reraise].exn_tab_entry
+        if cleanup is None:
+            return None
+        cleanup_start = instructions.index(cleanup.target)
+        cleanup_end = next(
+            i
+            for i in range(cleanup_start, len(instructions))
+            if instructions[i].opname == "RERAISE"
+        )
+    except StopIteration:
+        return None
+    return (
+        instructions[call + 1 : ret],
+        instructions[handler : reraise + 1],
+        instructions[cleanup_start : cleanup_end + 1],
+    )
+
+
+def _matches_cleanup(actual: list[Instruction], expected: list[Instruction]) -> bool:
+    return len(actual) == len(expected) and all(
+        inst.opcode == template.opcode
+        and (
+            inst.argval is template.argval
+            if template.opname == "LOAD_CONST"
+            else template.target is not None or inst.arg == template.arg
+        )
+        for inst, template in zip(actual, expected)
+    )
+
+
+def forwards_resumed_result(
+    code: types.CodeType,
+    instructions: list[Instruction],
+    indexof: dict[Instruction, int],
+    call: Instruction,
+    resume: Instruction,
+    context_targets: set[Instruction],
+) -> bool:
+    """Prove that the frame forwards the child result and propagates its exceptions."""
+    if (paths := _with_return_paths()) is None:
+        return False
+    normal, handler, cleanup = paths
+    start = indexof[resume]
+    while resume.opname == "NOP" or is_jump_absolute(resume):
+        next_index = indexof[resume.target] if resume.target is not None else start + 1
+        if next_index <= start or next_index >= len(instructions):
+            return False
+        start = next_index
+        resume = instructions[start]
+    if resume.opname == "STORE_FAST":
+        if start + 1 >= len(instructions):
+            return False
+        load = instructions[start + 1]
+        name = resume.argval
+        if load.opname not in ("LOAD_FAST", "LOAD_FAST_BORROW") or load.argval != name:
+            return False
+        # Liveness pruning can remove a still-bound value. Prove that this
+        # store cannot overwrite an argument, a cell, or an earlier binding.
+        num_args = code.co_argcount + code.co_kwonlyargcount
+        num_args += bool(code.co_flags & CO_VARARGS) + bool(
+            code.co_flags & CO_VARKEYWORDS
+        )
+        if (
+            name in code.co_varnames[:num_args]
+            or name in code.co_cellvars + code.co_freevars
+        ):
+            return False
+        if any(
+            inst is not resume
+            and inst.opname.startswith("STORE_FAST")
+            and inst.argval == name
+            for inst in instructions
+        ):
+            return False
+        start += 2
+
+    expected = normal * len(context_targets)
+    end = start + len(expected)
+    if (
+        end >= len(instructions)
+        or instructions[end].opname != "RETURN_VALUE"
+        or not _matches_cleanup(instructions[start:end], expected)
+    ):
+        return False
+
+    # nullcontext.__exit__ returns None, so the handler takes its reraise path.
+    # Follow that path through the cleanup of each context and any outer handlers.
+    remaining = context_targets.copy()
+    seen: set[Instruction] = set()
+    entry = call.exn_tab_entry
+    while entry is not None:
+        target = entry.target
+        if target in seen:
+            return False
+        seen.add(target)
+        expected = handler if target in remaining else cleanup
+        remaining.discard(target)
+        start = indexof[target]
+        actual = instructions[start : start + len(expected)]
+        if not _matches_cleanup(actual, expected):
+            return False
+        entry = actual[-1].exn_tab_entry
+    return not remaining
 
 
 class ContinueExecutionCache:

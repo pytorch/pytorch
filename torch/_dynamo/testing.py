@@ -227,7 +227,7 @@ def debug_insert_nops(
         return wrap_guarded_code(
             GuardedCode(
                 code,
-                CheckFunctionManager(frame.f_code, graph).guard_manager,  # type: ignore[arg-type]
+                CheckFunctionManager(frame.f_code, graph).guard_manager,
                 CompileId(frame_id=0, frame_compile_id=0),
             )
         )

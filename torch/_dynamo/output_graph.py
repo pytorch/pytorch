@@ -2973,7 +2973,7 @@ class OutputGraph(OutputGraphCommon):
             raise
 
     def _validated_input_failure(
-        self, error: exc.Unsupported
+        self, error: exc.Unsupported, frame_code: types.CodeType
     ) -> exc.InputRealizationFailure | None:
         failure = error.input_realization_failure
         if (
@@ -2981,7 +2981,7 @@ class OutputGraph(OutputGraphCommon):
             # Packaged guards need a meta snapshot of the guarded input.
             or self.package is not None
             or config.generate_pycode
-            or self.root_tx.f_code not in ContinueExecutionCache.generated_code_metadata
+            or frame_code not in ContinueExecutionCache.generated_code_metadata
         ):
             return None
 
@@ -3025,7 +3025,7 @@ class OutputGraph(OutputGraphCommon):
             or tx.error_on_graph_break
         ):
             return False
-        failed_input = self._validated_input_failure(error)
+        failed_input = self._validated_input_failure(error, self.root_tx.f_code)
         if input_failure_only and failed_input is None:
             return False
         self._failed_reconstruction = weakref.ref(error)
