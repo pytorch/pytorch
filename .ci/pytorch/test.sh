@@ -1626,7 +1626,7 @@ test_inductor_benchmark_runner() {
   # The CPU job covers the shared tests. Reserve the GPU job for device tests.
   local args=()
   if [[ "${PYTORCH_TESTING_DEVICE_ONLY_FOR:-}" == "cuda" ]]; then
-    args+=(--pytest-k-expr "DeviceCUDA or TensorParallelCUDA")
+    args+=(--pytest-k-expr "DeviceCUDA or TensorParallelCUDA or HuggingFaceTensorParallelLaunch")
   fi
   # Also run the multi-process tensor-parallel tests.
   PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
