@@ -5,6 +5,10 @@
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <initializer_list>
+#include <type_traits>
+#include <utility>
+
 namespace torch::distributed::ibverbs {
 
 namespace {
@@ -16,6 +20,26 @@ py::handle ibverbsErrorType;
 
 py::bytes gidBytes(const Gid& gid) {
   return py::bytes(reinterpret_cast<const char*>(gid.data()), gid.size());
+}
+
+template <typename EnumT>
+py::object bindEnum(
+    py::module_& m,
+    const char* baseName,
+    const char* name,
+    const char* doc,
+    std::initializer_list<std::pair<const char*, EnumT>> entries) {
+  auto enumBase = py::module_::import("enum").attr(baseName);
+  py::list members;
+  for (const auto& [entryName, value] : entries) {
+    members.append(py::make_tuple(
+        entryName, static_cast<std::underlying_type_t<EnumT>>(value)));
+  }
+  py::object pyEnum = enumBase(name, members);
+  pyEnum.attr("__module__") = m.attr("__name__");
+  pyEnum.attr("__doc__") = doc;
+  m.attr(name) = pyEnum;
+  return pyEnum;
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -59,6 +83,36 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       PyErr_SetObject(ibverbsErrorType.ptr(), args.ptr());
     }
   });
+
+  bindEnum<abi::ibv_mtu>(
+      m,
+      "IntEnum",
+      "MTU",
+      R"(InfiniBand / RoCE path MTU encoding (``ibv_mtu``).)",
+      {{"MTU_256", abi::IBV_MTU_256},
+       {"MTU_512", abi::IBV_MTU_512},
+       {"MTU_1024", abi::IBV_MTU_1024},
+       {"MTU_2048", abi::IBV_MTU_2048},
+       {"MTU_4096", abi::IBV_MTU_4096}});
+  bindEnum<abi::ibv_port_state>(
+      m,
+      "IntEnum",
+      "PortState",
+      R"(Logical port state (``ibv_port_state``).)",
+      {{"NOP", abi::IBV_PORT_NOP},
+       {"DOWN", abi::IBV_PORT_DOWN},
+       {"INIT", abi::IBV_PORT_INIT},
+       {"ARMED", abi::IBV_PORT_ARMED},
+       {"ACTIVE", abi::IBV_PORT_ACTIVE},
+       {"ACTIVE_DEFER", abi::IBV_PORT_ACTIVE_DEFER}});
+  bindEnum<abi::ibv_link_layer>(
+      m,
+      "IntEnum",
+      "LinkLayer",
+      R"(Port link layer protocol (``IBV_LINK_LAYER_*``).)",
+      {{"UNSPECIFIED", abi::IBV_LINK_LAYER_UNSPECIFIED},
+       {"INFINIBAND", abi::IBV_LINK_LAYER_INFINIBAND},
+       {"ETHERNET", abi::IBV_LINK_LAYER_ETHERNET}});
 
   auto pyDevice = py::class_<DeviceInfo>(
       m,

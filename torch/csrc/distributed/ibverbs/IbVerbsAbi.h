@@ -103,4 +103,27 @@ struct ibv_qp_init_attr;
 struct ibv_qp_attr;
 struct ibv_qp;
 
+enum ibv_mtu : int {
+  IBV_MTU_256 = 1,
+  IBV_MTU_512 = 2,
+  IBV_MTU_1024 = 3,
+  IBV_MTU_2048 = 4,
+  IBV_MTU_4096 = 5,
+};
+
+enum ibv_port_state : int {
+  IBV_PORT_NOP = 0,
+  IBV_PORT_DOWN = 1,
+  IBV_PORT_INIT = 2,
+  IBV_PORT_ARMED = 3,
+  IBV_PORT_ACTIVE = 4,
+  IBV_PORT_ACTIVE_DEFER = 5,
+};
+
+enum ibv_link_layer : int {
+  IBV_LINK_LAYER_UNSPECIFIED = 0,
+  IBV_LINK_LAYER_INFINIBAND = 1,
+  IBV_LINK_LAYER_ETHERNET = 2,
+};
+
 } // namespace torch::distributed::ibverbs::abi
