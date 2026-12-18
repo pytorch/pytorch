@@ -288,6 +288,8 @@ inline bool is_reduce_lastdim(TensorIteratorBase& iter) {
       && iter.ninputs() == 1 && iter.strides(in)[0] == iter.element_size(in);
 }
 
+// reduce_op(data, dim_size) reduces one row; data holds a pointer into each operand,
+// outputs first, as in TensorIterator.
 template <typename reduce_func_t>
 void binary_kernel_reduce_lastdim(TensorIteratorBase& iter, reduce_func_t reduce_op) {
   auto shape = iter.shape();
@@ -296,13 +298,17 @@ void binary_kernel_reduce_lastdim(TensorIteratorBase& iter, reduce_func_t reduce
   TensorIterator sub_iter(iter);
   // create sub iterator to parallel on all non-reduce-dims
   sub_iter.narrow(0, 0, 1);
-  auto loop = [&](char** data, const int64_t* strides, int64_t size) {
-    char* out = data[0];
-    char* in = data[1];
-    for (int64_t i = 0; i < size; ++i) {
-      reduce_op(out, in, dim_size);
-      out += strides[0];
-      in += strides[1];
+  const int ntensors = iter.ntensors();
+
+  auto loop = [&](char** data, const int64_t* strides, int64_t /*size0 == 1*/, int64_t size1) {
+    c10::SmallVector<char*, 4> ptrs(data, data + ntensors);
+
+    for (int64_t i = 0; i < size1; ++i) {
+      reduce_op(ptrs.data(), dim_size);
+      
+      for (const auto t : c10::irange(ntensors)) {
+        ptrs[t] += strides[ntensors + t];
+      }
     }
   };
   sub_iter.for_each(loop, grain_size);
