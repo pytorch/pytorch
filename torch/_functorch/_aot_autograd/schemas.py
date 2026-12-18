@@ -559,6 +559,8 @@ class ViewAndMutationMeta:
     # that case can still lose the write under cudagraphs, and graphs with
     # AsyncCollectiveTensor inputs are left out.
     saved_tensor_inputs_mutated_in_bw: dict[int, int] = field(default_factory=dict)
+    # Input owners of checked saves, in unwrapped input order without effect tokens.
+    saved_tensor_input_alias_indices: list[int | None] = field(default_factory=list)
     # The grad_enabled mutation that will be emitted in the runtime_wrapper epilogue
     # NOTE: AOTAutograd will assume that the ambient `is_grad_enabled` is the grad mode
     # that is intended to be in effect prior to running the graph, in keeping with
