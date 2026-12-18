@@ -1611,6 +1611,8 @@ class Reduction(Loops):
     # Exact eager tile; rblock 1 is the split final stage.
     strict_reduction_multirow: bool = False
     strict_reduction_rblock: int | None = None
+    # Name of the partial buffer consumed by a split reduction's merge stage.
+    split_reduction_input: str | None = None
 
     def __str__(self) -> str:
         return self._to_str(("ranges", "reduction_ranges", "reduction_type"))
@@ -2690,6 +2692,7 @@ class Reduction(Loops):
                 src_dtype=src_dtype,
                 reduction_hint=reduction_hint,
                 strict_reduction_rblock=1 if strict_reduction else None,
+                split_reduction_input=intermediate.get_name(),
             )
         )
 
