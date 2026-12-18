@@ -919,39 +919,30 @@ class GraphModuleSerializer(metaclass=Final):
 
                 output_keys = meta_val.keys()
                 output_indices = []
-
-                constexpr_keys = {p.name for p in kernel.params if p.is_constexpr}
-                found_constexpr = False
                 inputs_new = []
-                i = 0
 
-                if not isinstance(node.kwargs["kwargs"], dict):
+                kernel_kwargs = node.kwargs["kwargs"]
+                if not isinstance(kernel_kwargs, dict):
                     raise AssertionError(
-                        f"expected kwargs['kwargs'] to be dict, got {type(node.kwargs['kwargs'])}"
+                        f"expected kwargs['kwargs'] to be dict, got {type(kernel_kwargs)}"
                     )
-                for k, v in node.kwargs["kwargs"].items():
-                    # don't serialize constexpr since they will
-                    # be embedded into the binary and don't
-                    # need to be passed around as attributes
-                    if k in constexpr_keys:
-                        found_constexpr = True
+                # Constexprs are embedded in the binary, so only the other params
+                # are passed. Serialize them in signature order, the order the
+                # kernel is launched with and kernel_param_names lists, whatever
+                # the order of the call's keyword arguments.
+                runtime_params = [p.name for p in kernel.params if not p.is_constexpr]
+                for i, name in enumerate(runtime_params):
+                    if name not in kernel_kwargs:
                         continue
-
-                    if found_constexpr:
-                        raise AssertionError(
-                            "non-constexpr args found after constexpr arg(s)"
-                        )
-
-                    if k in output_keys:
+                    if name in output_keys:
                         output_indices.append(i)
                     inputs_new.append(
                         NamedArgument(
-                            name=k,
-                            arg=self.serialize_input(v),
+                            name=name,
+                            arg=self.serialize_input(kernel_kwargs[name]),
                             kind=ArgumentKind.POSITIONAL,
                         )
                     )
-                    i += 1
 
                 if not isinstance(node.kwargs["grid"], list):
                     raise AssertionError(
@@ -989,9 +980,7 @@ class GraphModuleSerializer(metaclass=Final):
                     kwargs_new["base_pe"] = kernel_cache_metadata.base_pe
 
                 # Kernel parameter metadata for MTIA fatbin compilation
-                kwargs_new["kernel_param_names"] = [
-                    p.name for p in kernel.params if not p.is_constexpr
-                ]
+                kwargs_new["kernel_param_names"] = runtime_params
                 # Use inferred signature types from the compiled kernel's ASTSource
                 # when available. The signature is populated at runtime with actual
                 # types like "i32", "*fp32" based on the values passed to the kernel
