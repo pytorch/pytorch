@@ -511,7 +511,6 @@ def output_signpost(data, args, suite, error=None):
         "tag",
         "coverage",
         "overhead",
-        "speedup_dynamo_ts",
         "speedup_fx2trt",
         "speedup_fx2trt_fp16",
         "accuracy",
@@ -699,7 +698,7 @@ def print_summary_table(data, print_dataframe=False):
                 print(col.ljust(width), f"mean={data[col].mean():.3f} seconds")
             elif col in ("abs_latency", "eager_latency"):
                 print(col.ljust(width), f"mean={data[col].mean():.3f} ms")
-            elif col in ("input_tokens_per_second", "output_tokens_per_second"):
+            elif col.endswith("_tokens_per_second"):
                 print(col.ljust(width), f"mean={data[col].mean():.3f} tokens/s")
             elif col in ("compression_ratio"):
                 print(col.ljust(width), f"mean={data[col].mean():.3f}x")
@@ -1160,8 +1159,6 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
         )
     elif args.export_nativert:
         frozen_model_iter_fn = export_nativert(model, example_inputs)
-    elif args.torchscript_jit_trace:
-        frozen_model_iter_fn = torchscript_jit_trace(model, example_inputs)
     elif args.aot_precompile:
         frozen_model_iter_fn = aot_precompile(model, example_inputs)
     else:
@@ -1455,13 +1452,6 @@ def xla(args, model_iter_fn, model, example_inputs):
     return format_speedup(speedup, pvalue)
 
 
-def try_script(model, example_inputs):
-    try:
-        return torch.jit.script(model)
-    except Exception:
-        return None
-
-
 def _produce_dynamic_shapes_for_export(path, x):
     # mark_dynamic() is ignored for export.
     # use this to produce dynamic_shapes spec instead.
@@ -1596,28 +1586,6 @@ class NativeRTCache:
         return cls.cache[key]
 
 
-class JitTracedCache:
-    cache: dict[weakref.ref, Any] = {}
-
-    @classmethod
-    def load(cls, model, example_inputs):
-        key = weakref.ref(model)
-        if key not in cls.cache:
-            example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-            if example_args:
-                jit_traced_module = torch.jit.trace(
-                    model, example_inputs=example_args, strict=False
-                )
-            else:
-                jit_traced_module = torch.jit.trace(
-                    model, example_kwarg_inputs=example_kwargs, strict=False
-                )
-
-            cls.cache[key] = jit_traced_module
-
-        return cls.cache[key]
-
-
 def export(model, example_inputs):
     from torch.export.dynamic_shapes import _combine_args, _tree_map_with_path
 
@@ -1693,16 +1661,6 @@ def export_aot_inductor(model, example_inputs, mode):
         return optimized(*example_args, **example_kwargs)
 
     return opt_aot_inductor
-
-
-def torchscript_jit_trace(model, example_inputs):
-    optimized = JitTracedCache.load(model, example_inputs)
-
-    def opt_jit_trace(_, example_inputs, collect_outputs=False):
-        example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-        return optimized(*example_args, **example_kwargs)
-
-    return opt_jit_trace
 
 
 def download_retry_decorator(download_fn):
@@ -2597,7 +2555,6 @@ class BenchmarkRunner:
                         self.args.export
                         or self.args.export_aot_inductor
                         or self.args.export_nativert
-                        or self.args.torchscript_jit_trace
                         or self.args.aot_precompile
                     ):
                         # apply export on module directly
@@ -3161,6 +3118,18 @@ class BenchmarkRunner:
                     model_iter_fn, *self.maybe_cast(model, example_inputs)
                 )
 
+        uses_export_warmup = (
+            self.args.export_aot_inductor
+            or self.args.export_nativert
+            or self.args.aot_precompile
+        )
+        # Warm the same specialization that cache-only timing will reuse.
+        warmup_kwargs = (
+            {"collect_outputs": self.args.collect_outputs}
+            if experiment.func is speedup_experiment and not uses_export_warmup
+            else {}
+        )
+
         def warmup(
             fn, model, example_inputs, mode, measure_iters=5, stabilization_iters=0
         ):
@@ -3176,7 +3145,7 @@ class BenchmarkRunner:
                 if setup_fn is None:
                     t0 = time.perf_counter()
                     for _ in range(measure_iters):
-                        fn(model, example_inputs)
+                        fn(model, example_inputs, **warmup_kwargs)
                     latency = time.perf_counter() - t0
                 else:
                     latency = timed(
@@ -3185,12 +3154,13 @@ class BenchmarkRunner:
                         example_inputs,
                         times=measure_iters,
                         setup_fn=setup_fn,
+                        **warmup_kwargs,
                         group=tp_group,
                     )
                 for _ in range(stabilization_iters):
                     if setup_fn is not None:
                         setup_fn(model, example_inputs)
-                    fn(model, example_inputs)
+                    fn(model, example_inputs, **warmup_kwargs)
                 if setup_fn is not None:
                     synchronize()
                 if current_device == "cuda":
@@ -3269,12 +3239,7 @@ class BenchmarkRunner:
                 model.name = name
             self.init_optimizer(name, current_device, model.parameters())
 
-            if (
-                self.args.export_aot_inductor
-                or self.args.export_nativert
-                or self.args.torchscript_jit_trace
-                or self.args.aot_precompile
-            ):
+            if uses_export_warmup:
                 optimized_model_iter_fn = optimize_ctx
             else:
                 if workload.compile_forward:
@@ -3411,7 +3376,7 @@ class BenchmarkRunner:
             repro_dir = torch._dynamo.config.base_dir
 
         try:
-            shutil.move("repro.py", f"{repro_dir}/{name}_repro.py")
+            shutil.move("repro.py", f"{repro_dir}/{artifact_safe_name(name)}_repro.py")
         except OSError:
             log.error("Could not find repro script for model %s", name)
         else:
@@ -4077,11 +4042,6 @@ def parse_args(args=None):
         "--overhead", action="store_true", help=help(overhead_experiment)
     )
     group.add_argument(
-        "--speedup-dynamo-ts",
-        action="store_true",
-        help="TorchDynamo frontend with torchscript backend",
-    )
-    group.add_argument(
         "--speedup-fx2trt", action="store_true", help=help(speedup_experiment_fx2trt)
     )
     group.add_argument(
@@ -4140,11 +4100,6 @@ def parse_args(args=None):
         "--export-nativert",
         action="store_true",
         help="Measure pass rate with Export+NativeRT",
-    )
-    group.add_argument(
-        "--torchscript-jit-trace",
-        action="store_true",
-        help="Measure pass rate with TorchScript jit.trace",
     )
     group.add_argument(
         "--xla", action="store_true", help="Compare TorchXLA to eager PyTorch"
@@ -4713,6 +4668,7 @@ def setup_batch_invariant(args):
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
 
 
+@torch._dynamo.config.patch(nested_graph_breaks=True)
 def run(runner, args, original_dir=None):
     # Pass the parsed args object to benchmark runner object
     torch._dynamo.reset()
@@ -4977,20 +4933,12 @@ def run(runner, args, original_dir=None):
         optimize_ctx = export_nativert
         experiment = speedup_experiment
         output_filename = "export_nativert.csv"
-    elif args.torchscript_jit_trace:
-        optimize_ctx = torchscript_jit_trace
-        experiment = speedup_experiment
-        output_filename = "torchscript_jit_trace.csv"
     elif args.xla:
         (dev,) = args.devices
         os.environ["PJRT_DEVICE"] = {"cuda": "GPU", "cpu": "CPU"}[dev]
         torch._dynamo.mark_dynamic = MagicMock()
         experiment = xla
         output_filename = "xla.csv"
-    elif args.speedup_dynamo_ts:
-        optimize_ctx = torch._dynamo.optimize("ts", nopython=args.nopython)
-        experiment = speedup_experiment
-        output_filename = "speedup_dynamo_ts.csv"
     elif args.prims_nvfuser:
         optimize_ctx = torch._dynamo.optimize("prims_nvfuser", nopython=args.nopython)
         experiment = speedup_experiment
@@ -5438,7 +5386,7 @@ def log_operator_inputs(
 ):
     mode = "training" if args.training else "eval"
     output = os.path.join(
-        os.path.dirname(args.output), f"{artifact_safe_name(name)}_{mode}.txt"
+        os.path.dirname(output_filename), f"{artifact_safe_name(name)}_{mode}.txt"
     )
 
     # TODO - add option for coalescing inputs over multiple runs
