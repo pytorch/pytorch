@@ -69,6 +69,10 @@ class NCCLXStub : public Backend {
     nccl_->setTimeout(timeout);
   }
 
+  std::optional<std::chrono::milliseconds> getTimeout() const override {
+    return nccl_->getTimeout();
+  }
+
  private:
   c10::intrusive_ptr<nccl2::ProcessGroupNCCL> nccl_;
 };

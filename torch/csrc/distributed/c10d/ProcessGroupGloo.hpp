@@ -335,10 +335,16 @@ class TORCH_API ProcessGroupGloo : public Backend {
   }
 
   void setTimeout(std::chrono::milliseconds timeout) override {
-    options_->timeout = timeout;
     for (auto& context : contexts_) {
       context->setTimeout(timeout);
     }
+    options_->timeout = timeout;
+    timeout_ms_.store(timeout.count(), std::memory_order_relaxed);
+  }
+
+  std::optional<std::chrono::milliseconds> getTimeout() const override {
+    return std::chrono::milliseconds(
+        timeout_ms_.load(std::memory_order_relaxed));
   }
 
   c10::intrusive_ptr<Backend::Options> getBackendOptions() override {
@@ -487,6 +493,7 @@ class TORCH_API ProcessGroupGloo : public Backend {
  protected:
   std::shared_ptr<::gloo::rendezvous::Store> store_;
   const c10::intrusive_ptr<Options> options_;
+  std::atomic<int64_t> timeout_ms_;
   c10::intrusive_ptr<Store> c10dStore_;
 
   bool initialized_{false};
