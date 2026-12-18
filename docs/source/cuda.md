@@ -683,8 +683,12 @@ without additional arithmetic. Different GEMM shapes and execution resources can
 change kernel selection and floating-point rounding, so results may differ
 numerically.
 
-**Single-threaded use.** Localize and run modules on a given CUDA device from
-one host thread. All localized modules on a device share one CUDA stream per
+**Single-threaded use.** On each CUDA device, use the same host thread for
+all calls to `torch.cuda.localize` and all localized forward passes, even for
+independent modules. This restriction is not enforced at runtime. Concurrent
+calls can silently produce incorrect results.
+
+All localized modules on a device share one CUDA stream per
 locality domain. Work from different caller streams can queue behind earlier
 work on the same domain stream.
 

@@ -662,10 +662,15 @@ def localize(
           before calling :func:`localize`.
         * **Parameter swaps.** Release weak references and views of target
           parameters before localization. Incompatible slots and unsupported
-          tensor use counts also prevent swapping. Allocation failures during
-          conversion can leave the module partially localized.
-        * **Single-threaded.** Localize and run modules on a given CUDA
-          device from one host thread. Calls from different CUDA streams share
+          tensor use counts also prevent swapping. Localization modifies the
+          module in place and does not roll back completed swaps. If an
+          allocation fails during conversion, the module may be partially
+          localized. Discard it and recreate it before retrying.
+        * **Single-threaded.** On each CUDA device, use the same host thread
+          for all calls to :func:`localize` and all localized forward passes,
+          even for independent modules.
+          This restriction is not enforced at runtime. Concurrent calls can
+          silently produce incorrect results. Different caller streams share
           one branch stream per domain, so a slow call can delay later calls.
         * **Eager only.** Localizing CUDA parameters or running a localized
           forward during CUDA graph capture raises a :class:`RuntimeError`.
