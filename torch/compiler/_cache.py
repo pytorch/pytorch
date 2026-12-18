@@ -3,10 +3,10 @@ import dataclasses
 import logging
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any
+from typing import Any, Self
 
 from torch.utils._appending_byte_serializer import (
     AppendingByteSerializer,
@@ -48,6 +48,12 @@ class CacheArtifact(ABC):
     @abstractmethod
     def populate_cache(self) -> None:
         pass
+
+    @classmethod
+    def populate_cache_group(cls, artifacts: list[Self]) -> None:
+        """Allow artifacts sharing a backing store to install in one transaction."""
+        for artifact in artifacts:
+            artifact.populate_cache()
 
     @staticmethod
     def populate_first() -> bool:
@@ -302,6 +308,16 @@ class CacheArtifactManager:
         return None
 
     @staticmethod
+    def serialize_artifacts(artifacts: Iterable[CacheArtifact]) -> bytes:
+        """Serialize a scoped snapshot without reading or draining the global recorder."""
+        grouped: CacheArtifactsResult = defaultdict(list)
+        for artifact in artifacts:
+            grouped[artifact.type()].append(artifact)
+        serializer = AppendingByteSerializer(serialize_fn=_serialize_single_cache)
+        serializer.extend(grouped.items())
+        return serializer.to_bytes()
+
+    @staticmethod
     def deserialize(serialized_artifacts: bytes) -> CacheArtifactsResult | None:
         """
         Converts the portable format back into CacheArtifacts
@@ -324,13 +340,14 @@ class CacheArtifactManager:
     def populate_caches(artifacts: CacheArtifactsResult) -> CacheInfo:
         info = CacheInfo()
         ordered = sorted(
-            chain(*artifacts.values()),
-            key=lambda artifact: not artifact.populate_first(),
+            (group for group in artifacts.values() if group),
+            key=lambda group: not group[0].populate_first(),
         )
-        for artifact in ordered:
-            log.debug("writing: %s", artifact)
-            info.add(artifact)
-            artifact.populate_cache()
+        for group in ordered:
+            for artifact in group:
+                log.debug("writing: %s", artifact)
+                info.add(artifact)
+            type(group[0]).populate_cache_group(group)
 
         return info
 
@@ -347,7 +364,11 @@ class CacheArtifactManager:
         )
         from torch._inductor.codecache import InductorCacheArtifact  # noqa: F401
         from torch._inductor.runtime.autotune_cache import (  # noqa: F401
+            AssertionFallbackCacheArtifact,
             AutotuneCacheArtifact,
+        )
+        from torch._inductor.runtime.benchmark_file_cache import (  # noqa: F401
+            KernelPerformanceCacheArtifact,
         )
         from torch.compiler._runtime_cache import (  # noqa: F401
             TritonRuntimeCacheArtifact,
