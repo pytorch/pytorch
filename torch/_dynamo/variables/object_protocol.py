@@ -2456,7 +2456,8 @@ def generic_issubclass(
             )
         except Exception as e:
             # ABCMeta.__subclasscheck__ propagates whatever a user
-            # __subclasses__/__subclasshook__ raises.
+            # __subclasses__/__subclasshook__ raises. It is re-raised as a new
+            # instance of the same type built from its args, not the same object.
             raise_observed_exception(type(e), tx, args=list(e.args))
 
     # TypeError gate, mirroring abstract.c L2822 ``recursive_issubclass``:
