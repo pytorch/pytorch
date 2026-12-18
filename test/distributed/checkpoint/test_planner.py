@@ -45,6 +45,7 @@ from torch.distributed.checkpoint.planner import (
 )
 from torch.distributed.checkpoint.planner_helpers import (
     _compare_save_plans,
+    _create_read_items_for_chunk_list_python,
     _merge_delta_local_plans,
     create_read_items_for_chunk_list,
 )
@@ -655,6 +656,41 @@ class TestSavePlan(TestCase):
 
 class TestPlannerHelpers(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_native_large_reshard_plan_matches_python(self):
+        # Every source overlaps on axis 0, but only nearby tiles on axis 1.
+        # Include duplicate saved regions to compare the storage-index order.
+        source = [
+            ChunkStorageMetadata(torch.Size([0, i * 4]), torch.Size([1000, 4]))
+            for i in range(96)
+        ]
+        source[30:30] = [source[31], source[32]]
+        requests = [
+            ChunkStorageMetadata(torch.Size([rank, i * 4 + 3]), torch.Size([2, 2]))
+            for rank, i in enumerate(reversed(range(16)))
+        ]
+        metadata = TensorStorageMetadata(
+            properties=TensorProperties.create_from_tensor(torch.empty(0)),
+            size=torch.Size([1000, 384]),
+            chunks=source,
+        )
+        native = getattr(
+            torch._C._distributed_c10d, "_plan_checkpoint_tensor_reads", None
+        )
+        if native is None:
+            self.skipTest("C++ checkpoint planner is unavailable")
+        with patch(
+            "torch.distributed.checkpoint.planner_helpers."
+            "_create_read_items_for_chunk_list_python",
+            side_effect=AssertionError("Expected the native planner"),
+        ):
+            actual = create_read_items_for_chunk_list("x", metadata, requests)
+        expected = _create_read_items_for_chunk_list_python("x", source, requests)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            [(item.dest_index.index, item.storage_index.index) for item in actual],
+            [(item.dest_index.index, item.storage_index.index) for item in expected],
+        )
 
     def test_create_read_item_from_chunks(self):
         tensor_md = TensorStorageMetadata(
