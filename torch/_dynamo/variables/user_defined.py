@@ -154,6 +154,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -497,6 +498,27 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
+        # member guards) runs instead of type_setattro.
+        if self.metaclass_overrides_setattr(value is None):
+            dunder = "__delattr__" if value is None else "__setattr__"
+            source = self.source and AttrSource(TypeSource(self.source), dunder)
+            fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
+            args = [self, name] if value is None else [self, name, value]
+            return fn.call_function(tx, args, {})
+        return self.type_setattro(tx, name, value)
+
+    def metaclass_overrides_setattr(self, delete: bool) -> bool:
+        dunder = "__delattr__" if delete else "__setattr__"
+        return getattr(type(self.value), dunder) is not getattr(type, dunder)
+
+    def type_setattro(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
