@@ -1275,9 +1275,7 @@ QueuePair::DataPathGuard QueuePair::takeDataPath(const DataPathInit& init) {
 
 void QueuePair::releaseDataPath() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (held_) {
-    held_ = false;
-  }
+  held_ = false;
 }
 
 } // namespace torch::distributed::ibverbs
