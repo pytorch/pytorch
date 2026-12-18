@@ -1,10 +1,31 @@
 # Defined in torch/csrc/distributed/ibverbs/init.cpp
 
+from enum import IntEnum
 from typing import Self
 
 from torch._C import _DistNetworkError
 
 class IbVerbsError(OSError, _DistNetworkError): ...
+
+class MTU(IntEnum):
+    MTU_256 = 1
+    MTU_512 = 2
+    MTU_1024 = 3
+    MTU_2048 = 4
+    MTU_4096 = 5
+
+class PortState(IntEnum):
+    NOP = 0
+    DOWN = 1
+    INIT = 2
+    ARMED = 3
+    ACTIVE = 4
+    ACTIVE_DEFER = 5
+
+class LinkLayer(IntEnum):
+    UNSPECIFIED = 0
+    INFINIBAND = 1
+    ETHERNET = 2
 
 def is_available() -> bool: ...
 def unavailable_reason() -> str: ...
