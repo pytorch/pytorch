@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ATen/native/Math.h>
+#include <ATen/cpu/vec/vec_base.h>
 #include <c10/util/Exception.h>
 
 #if defined(CPU_CAPABILITY_AVX512)

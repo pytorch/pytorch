@@ -9,3 +9,5 @@
 #elif !defined(CPU_CAPABILITY_ZVECTOR)
 #include <ATen/cpu/vec/vec256/vec256_qint.h>
 #endif
+
+#include <torch/headeronly/cpu/vec/functional.h>

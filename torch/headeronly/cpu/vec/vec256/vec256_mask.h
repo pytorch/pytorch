@@ -290,7 +290,7 @@ VEC_MASK_METHOD_WITH_CAST_TO_INT(int64_t, 2, bool, is_masked, (int i), (i))
 VEC_MASK_METHOD_WITH_CAST_TO_INT(float, 1, bool, all_masked, (), ())
 VEC_MASK_METHOD_WITH_CAST_TO_INT(int64_t, 2, bool, all_masked, (), ())
 
-#undef VEC_MASK_DEFINE_METHOD_WITH_CAST_TO_INT
+#undef VEC_MASK_METHOD_WITH_CAST_TO_INT
 
 #endif
 
