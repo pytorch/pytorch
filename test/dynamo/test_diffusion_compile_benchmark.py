@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import contextlib
 import csv
 import dataclasses
 import io
@@ -15,12 +16,14 @@ from unittest import mock
 
 import torch
 from torch._inductor.test_case import TestCase as InductorTestCase
+from torch.backends import __allow_nonbracketed_mutation as allow_backend_mutation
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipCPUIf,
     skipGPUIf,
 )
 from torch.testing._internal.common_utils import (
+    _snapshot_fp32_precision,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
@@ -46,12 +49,60 @@ finally:
 skipIfWrappedByDynamo = skipIfTorchDynamo("the benchmark runner manages compilation")
 
 
+def _denoise_scenario(
+    mode="eager",
+    *,
+    device="cpu",
+    dtype="float32",
+    backend="eager",
+    cudagraphs=False,
+    **overrides,
+):
+    recipe = benchmark.RECIPES["denoise_step"]["tiny_sd3"]
+    defaults = recipe.workload.parameters
+    overrides = {name: v for name, v in overrides.items() if v != defaults.get(name)}
+    workload = dataclasses.replace(
+        recipe.workload, parameters={**defaults, **overrides}, overrides=overrides
+    )
+    execution = benchmark.ExecutionConfig(
+        backend=backend,
+        cudagraphs=cudagraphs,
+        warmups=1,
+        repetitions=2,
+        timeout_s=600,
+        device=device,
+        dtype=dtype,
+        num_threads=None,
+    )
+    return benchmark.Scenario(recipe.model, workload, execution, mode)
+
+
+class _SD3TransformerStub(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.config = SimpleNamespace(
+            in_channels=4, patch_size=2, joint_attention_dim=16, pooled_projection_dim=8
+        )
+
+    def forward(self, hidden_states, **kwargs):
+        return (hidden_states,)
+
+
+class _SD3SchedulerStub:
+    def __init__(self, dynamic=False):
+        self.config = {"use_dynamic_shifting": dynamic}
+        self.timesteps = None
+
+    def set_timesteps(self, count, device):
+        self.timesteps = torch.arange(count, 0, -1, dtype=torch.float32, device=device)
+
+
 @skipIfWrappedByDynamo
 class TestDiffusionCompileBenchmark(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def _scenario(self, name, mode="eager"):
-        recipe = benchmark.RECIPES[name]
+        recipe = benchmark.RECIPES["pipeline"][name]
         execution = benchmark.ExecutionConfig(
             backend="eager",
             cudagraphs=False,
@@ -74,6 +125,7 @@ class TestDiffusionCompileBenchmark(TestCase):
             "error": None,
             "model": dataclasses.asdict(scenario.model),
             "workload": dataclasses.asdict(scenario.workload),
+            "workload_details": {},
             "execution": dataclasses.asdict(scenario.execution),
             "mode": scenario.mode,
             "dtype": scenario.model.default_dtype
@@ -125,9 +177,9 @@ class TestDiffusionCompileBenchmark(TestCase):
 
     def _mock_toy_loader(self, **kwargs):
         recipe = dataclasses.replace(
-            benchmark.RECIPES["toy"], loader=mock.Mock(**kwargs)
+            benchmark.RECIPES["pipeline"]["toy"], loader=mock.Mock(**kwargs)
         )
-        return mock.patch.dict(benchmark.RECIPES, toy=recipe)
+        return mock.patch.dict(benchmark.RECIPES["pipeline"], toy=recipe)
 
     def test_invalid_mode_and_missing_region(self):
         model = torch.nn.Linear(2, 2)
@@ -764,6 +816,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "device",
             "dtype",
             "output_summary",
+            "workload_details",
+            "workload_name",
             "unique_graphs",
             "requested_mode",
             "requested_model",
@@ -809,6 +863,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             malformed["model"]["revision"] = "wrong-revision"
         elif field == "requested_workload":
             malformed["workload"]["parameters"]["num_inference_steps"] = 1
+        elif field == "workload_name":
+            malformed["workload"]["name"] = "invalid"
         elif field == "requested_repetitions":
             malformed["execution"]["repetitions"] = 1
             malformed["steady_state_samples_s"] = [0.3]
@@ -1016,7 +1072,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             recorded = benchmark._relevant_environment()
         expected = {"OMP_NUM_THREADS": "2", "TORCHINDUCTOR_MAX_AUTOTUNE": "1"}
         self.assertEqual(recorded, expected)
-        result = self._success_result(self._scenario("toy"))
+        result = self._success_result(self._toy_scenarios(("eager",))[0])
         result["environment"] = recorded
         result["traceback"] = "private traceback"
         with tempfile.TemporaryDirectory() as directory:
@@ -1089,6 +1145,98 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertRaisesRegex(RuntimeError, "during steady-state measurement"),
         ):
             benchmark.execute_scenario(scenario)
+
+    def test_reference_failure_keeps_eager_timings(self):
+        scenarios = [_denoise_scenario(mode) for mode in ("eager", "full")]
+
+        def high_precision_reference():
+            raise torch.OutOfMemoryError("out of memory")
+
+        loaded = benchmark.LoadedPipeline(
+            lambda: torch.ones(2),
+            torch.nn.Identity(),
+            lambda: ((), {}),
+            (),
+            high_precision_reference=high_precision_reference,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {
+                scenario.scenario_id: Path(directory) / f"{scenario.mode}.pt"
+                for scenario in scenarios
+            }
+            with (
+                mock.patch.dict(
+                    benchmark.RECIPES["denoise_step"],
+                    tiny_sd3=dataclasses.replace(
+                        benchmark.RECIPES["denoise_step"]["tiny_sd3"],
+                        loader=mock.Mock(return_value=loaded),
+                    ),
+                ),
+                mock.patch("traceback.print_exc"),
+                torch.random.fork_rng(devices=[]),
+            ):
+                eager = benchmark.execute_scenario(
+                    scenarios[0], str(paths[scenarios[0].scenario_id])
+                )
+            self.assertFalse(
+                benchmark._reference_path(paths[scenarios[0].scenario_id]).exists()
+            )
+            torch.save(torch.ones(2), paths[scenarios[1].scenario_id])
+            results = [eager, self._success_result(scenarios[1])]
+            benchmark._compare_outputs(scenarios, results, paths)
+        self.assertEqual(eager["status"], "success")
+        self.assertEqual(eager["output_check"], "reference failed")
+        self.assertIn("OutOfMemoryError", eager["reference_error"])
+        records = benchmark.dashboard_records(eager)
+        metrics = [record["metric"]["name"] for record in records]
+        self.assertIn("steady_state_median_s", metrics)
+        compiled = results[1]
+        self.assertEqual(compiled["status"], "failed")
+        self.assertEqual(compiled["output_check"], "reference unavailable")
+        self.assertIn("high-precision reference failed", compiled["error"])
+
+    def test_high_precision_reference_bounds_compiled_error(self):
+        scenarios = [_denoise_scenario(mode) for mode in ("eager", "full", "regional")]
+        generator = torch.Generator().manual_seed(0)
+        high = torch.randn(4096, generator=generator, dtype=torch.float64)
+
+        def perturbed(scale):
+            noise = torch.randn(4096, generator=generator, dtype=torch.float64)
+            return (high + scale * noise).float()
+
+        eager = perturbed(1e-2)
+        loaded = benchmark.LoadedPipeline(
+            lambda: eager,
+            torch.nn.Identity(),
+            lambda: ((), {}),
+            (),
+            high_precision_reference=lambda: high,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {
+                scenario.scenario_id: Path(directory) / f"{scenario.mode}.pt"
+                for scenario in scenarios
+            }
+            eager_path = str(paths[scenarios[0].scenario_id])
+            with mock.patch.dict(
+                benchmark.RECIPES["denoise_step"],
+                tiny_sd3=dataclasses.replace(
+                    benchmark.RECIPES["denoise_step"]["tiny_sd3"],
+                    loader=mock.Mock(return_value=loaded),
+                ),
+            ):
+                results = [benchmark.execute_scenario(scenarios[0], eager_path)]
+            torch.save(perturbed(1e-2), paths[scenarios[1].scenario_id])
+            torch.save(perturbed(1e-1), paths[scenarios[2].scenario_id])
+            results += [self._success_result(scenario) for scenario in scenarios[1:]]
+            benchmark._compare_outputs(scenarios, results, paths)
+        eager_result, close, far = results
+        self.assertEqual(eager_result["output_check"], "reference")
+        self.assertIsNone(eager_result["reference_error"])
+        self.assertEqual(close["status"], "success", close.get("error"))
+        self.assertIn("relative RMS error vs torch.float64", close["output_check"])
+        self.assertEqual(far["status"], "failed")
+        self.assertIn("bound 2 x eager", far["error"])
 
     @parametrize("case", ("captured", "empty", "skipped"))
     def test_cudagraph_diagnostics(self, case):
@@ -1302,14 +1450,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         ),
     )
     def test_prefetch_excludes_unused_weights(self, name, needed, unused):
-        model = benchmark.RECIPES[name].model
+        model = benchmark.RECIPES["pipeline"][name].model
         artifacts = model.artifacts
         self.assertEqual(artifacts[0].repo_id, model.checkpoint)
         self.assertEqual(artifacts[0].revision, model.revision)
         snapshot = mock.Mock(return_value="snapshot")
         download = mock.Mock(return_value="file")
         hub = SimpleNamespace(snapshot_download=snapshot, hf_hub_download=download)
-        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+        errors = SimpleNamespace(
+            GatedRepoError=type("GatedRepoError", (Exception,), {})
+        )
+        with mock.patch.dict(
+            sys.modules, {"huggingface_hub": hub, "huggingface_hub.utils": errors}
+        ):
             benchmark._prefetch(artifacts)
         self.assertEqual(snapshot.call_args.kwargs["repo_id"], artifacts[0].repo_id)
         self.assertEqual(snapshot.call_args.kwargs["revision"], artifacts[0].revision)
@@ -1320,6 +1473,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             )
         for filename in unused:
             self.assertTrue(any(fnmatchcase(filename, pattern) for pattern in patterns))
+        self.assertIsNone(snapshot.call_args.kwargs["allow_patterns"])
         files = [
             {
                 "repo_id": artifact.repo_id,
@@ -1333,11 +1487,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual([call.kwargs for call in download.call_args_list], files)
 
     def test_distinct_artifact_revisions(self):
-        base = benchmark.RECIPES["wan"].model.artifacts[0]
+        base = benchmark.RECIPES["pipeline"]["wan"].model.artifacts[0]
         other = dataclasses.replace(base, revision="another-revision")
         self.assertNotEqual(base.key, other.key)
 
-    def test_scenario_round_trip(self):
+    def test_pipeline_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
         self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
@@ -1348,7 +1502,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         )
 
     def test_toy_request_is_repeatable_without_gradients(self):
-        recipe = benchmark.RECIPES["toy"]
+        recipe = benchmark.RECIPES["pipeline"]["toy"]
         with torch.random.fork_rng(devices=[]), torch.enable_grad():
             loaded = recipe.loader(self._scenario("toy"), {}, "cpu", torch.float32)
             args, kwargs = loaded.make_request()
@@ -1367,7 +1521,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         ),
     )
     def test_pipeline_uses_pinned_snapshot(self, name, pipeline_name, fields):
-        recipe = benchmark.RECIPES[name]
+        recipe = benchmark.RECIPES["pipeline"][name]
         scenario = self._scenario(name)
         pipeline_cls = mock.Mock()
         diffusers = SimpleNamespace(**{pipeline_name: pipeline_cls})
@@ -1389,12 +1543,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(loaded.output_fields, fields)
 
     def test_video_dependencies(self):
-        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
-        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
-        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+        self.assertIn("ftfy", benchmark.RECIPES["pipeline"]["wan"].model.dependencies)
+        self.assertIn(
+            "sentencepiece", benchmark.RECIPES["pipeline"]["ltx"].model.dependencies
+        )
+        self.assertIn(
+            "protobuf", benchmark.RECIPES["pipeline"]["ltx"].model.dependencies
+        )
 
     def test_auraflow_uses_prefetched_config(self):
-        recipe = benchmark.RECIPES["auraflow"]
+        recipe = benchmark.RECIPES["pipeline"]["auraflow"]
         scenario = self._scenario("auraflow")
         base, gguf = recipe.model.artifacts
         paths = {base.key: "pinned-base", gguf.key: "pinned.gguf"}
@@ -1428,7 +1586,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_wan_request_contract(self):
         from PIL import Image
 
-        recipe = benchmark.RECIPES["wan"]
+        recipe = benchmark.RECIPES["pipeline"]["wan"]
         scenario = self._scenario("wan")
         model, image = recipe.model.artifacts
         paths = {model.key: "pinned-model", image.key: "pinned-image.png"}
@@ -1469,9 +1627,320 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(second.size, (720, 544))
         self.assertEqual(second.getpixel((0, 0)), (255, 0, 0))
 
+    @parametrize(
+        "model,workload,loader",
+        (
+            ("toy", None, "_load_toy"),
+            ("sd35_medium", None, "_load_sd35_medium"),
+            ("sd35_medium", "denoise_step", "_load_sd35_medium_denoise_step"),
+            ("tiny_sd3", "denoise_step", "_load_tiny_sd3_denoise_step"),
+        ),
+    )
+    def test_workload_dispatch(self, model, workload, loader):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                benchmark, "_run_scenarios", return_value=([], [])
+            ) as run_scenarios,
+            mock.patch("sys.stderr"),
+        ):
+            args = [
+                "--model",
+                model,
+                "--mode",
+                "eager",
+                "--mode",
+                "regional",
+                "--device",
+                "cpu",
+            ]
+            args += ["--output", str(Path(directory) / "results.csv")]
+            if workload is not None:
+                args += ["--workload", workload]
+            self.assertEqual(benchmark.main(args), 0)
+        scenarios = run_scenarios.call_args.args[0]
+        self.assertEqual(
+            [scenario.mode for scenario in scenarios], ["eager", "regional"]
+        )
+        for scenario in scenarios:
+            self.assertEqual(scenario.workload.name, workload or "pipeline")
+            recipe = benchmark.RECIPES[scenario.workload.name][scenario.model.name]
+            self.assertEqual(recipe.loader.__name__, loader)
+            self.assertIn(f":{scenario.workload.name}:", scenario.scenario_id)
+
+    @parametrize(
+        "flags,expected,label",
+        (
+            subtest(
+                (
+                    ("--workload", "denoise_step", "--batch-size", "3"),
+                    {"num_images_per_prompt": 3},
+                    "denoise_step[num_images_per_prompt=3]",
+                ),
+                name="denoise_batch",
+            ),
+            subtest(
+                (
+                    ("--guidance-scale", "1", "--height", "512", "--width", "768"),
+                    {"guidance_scale": 1.0, "height": 512, "width": 768},
+                    "pipeline[guidance_scale=1.0,height=512,width=768]",
+                ),
+                name="pipeline_shape_and_cfg",
+            ),
+            subtest(
+                (("--height", "1024", "--guidance-scale", "4.5"), {}, "pipeline"),
+                name="recipe_defaults",
+            ),
+            # A denoiser forward only depends on whether CFG is enabled.
+            subtest(
+                (("--workload", "denoise_step", "--guidance-scale", "7"), {}, None),
+                name="denoise_cfg",
+            ),
+            subtest(
+                (
+                    ("--workload", "denoise_step", "--guidance-scale", "0.5"),
+                    {"guidance_scale": 1.0},
+                    "denoise_step[guidance_scale=1.0]",
+                ),
+                name="denoise_no_cfg",
+            ),
+        ),
+    )
+    def test_workload_overrides(self, flags, expected, label):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                benchmark, "_run_scenarios", return_value=([], [])
+            ) as run_scenarios,
+        ):
+            args = [
+                "--model",
+                "sd35_medium",
+                "--mode",
+                "eager",
+                "--device",
+                "cpu",
+                *flags,
+            ]
+            args += ["--output", str(Path(directory) / "results.csv")]
+            self.assertEqual(benchmark.main(args), 0)
+        scenario = run_scenarios.call_args.args[0][0]
+        workload = scenario.workload
+        recipe = benchmark.RECIPES[workload.name]["sd35_medium"]
+        self.assertEqual(
+            workload.parameters, {**recipe.workload.parameters, **expected}
+        )
+        self.assertEqual(workload.overrides, expected)
+        label = label or workload.name
+        self.assertTrue(scenario.scenario_id.startswith(f"sd35_medium:{label}:"))
+        record = benchmark.dashboard_records(self._success_result(scenario))[0]
+        self.assertEqual(record["model"]["name"], f"sd35_medium:{label}")
+
+    @parametrize(
+        "flags,message",
+        (
+            subtest((("--batch-size", "0"), "--batch-size must be"), name="zero_batch"),
+            subtest((("--guidance-scale", "nan"), "must be finite"), name="nan_cfg"),
+            subtest((("--guidance-scale", "-1"), "must be finite"), name="negative"),
+            subtest((("--height", "1000"), "multiples of 16"), name="height"),
+            subtest(
+                (("--model", "toy", "--batch-size", "2"), "not supported for toy"),
+                name="fixed_recipe",
+            ),
+            subtest(
+                (("--model", "tiny_sd3"), "--model tiny_sd3 requires --workload"),
+                name="missing_workload",
+            ),
+            subtest(
+                (("--model", "toy", "--workload", "denoise_step"), "workload pipeline"),
+                name="wrong_workload",
+            ),
+        ),
+    )
+    def test_workload_arguments_rejected_before_workers(self, flags, message):
+        args = ["--model", "sd35_medium", "--mode", "eager", "--device", "cpu", *flags]
+        with mock.patch.object(benchmark, "_run_scenarios") as run_scenarios:
+            self.assertIn(message, self._main_error(args))
+        run_scenarios.assert_not_called()
+
+    @parametrize("reference", ("missing", "non_tensor"))
+    def test_prediction_check_requires_high_precision_reference(self, reference):
+        scenarios = [_denoise_scenario(mode) for mode in ("eager", "full")]
+        results = [self._success_result(scenario) for scenario in scenarios]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {}
+            for scenario in scenarios:
+                paths[scenario.scenario_id] = Path(directory) / f"{scenario.mode}.pt"
+                torch.save(torch.ones(2), paths[scenario.scenario_id])
+            if reference == "non_tensor":
+                path = benchmark._reference_path(paths[scenarios[0].scenario_id])
+                torch.save({}, path)
+            benchmark._compare_outputs(scenarios, results, paths)
+        self.assertEqual(results[0]["status"], "failed")
+        message = "eager.reference.pt" if reference == "missing" else "not a tensor"
+        self.assertIn(message, results[0]["error"])
+        self.assertEqual(results[1]["output_check"], "reference unavailable")
+        self.assertIn("successful eager reference", results[1]["error"])
+
+    def test_prediction_check_rejects_non_finite_reference(self):
+        scenarios = [_denoise_scenario(mode) for mode in ("eager", "full")]
+        results = [self._success_result(scenario) for scenario in scenarios]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {}
+            for scenario in scenarios:
+                paths[scenario.scenario_id] = Path(directory) / f"{scenario.mode}.pt"
+                torch.save(torch.ones(2), paths[scenario.scenario_id])
+            reference = benchmark._reference_path(paths[scenarios[0].scenario_id])
+            torch.save(torch.full((2,), float("nan")), reference)
+            benchmark._compare_outputs(scenarios, results, paths)
+        eager, compiled = results
+        self.assertEqual(eager["status"], "success")
+        self.assertEqual(eager["output_check"], "reference failed")
+        self.assertEqual(eager["reference_error"], "it contains non-finite values")
+        self.assertEqual(compiled["output_check"], "reference unavailable")
+        self.assertIn("high-precision reference", compiled["error"])
+
+    @parametrize("guidance_scale", (1.0, 4.5))
+    @parametrize("batch_size", (1, 2))
+    def test_denoise_inputs_match_pipeline_contract(self, guidance_scale, batch_size):
+        scenario = _denoise_scenario(
+            guidance_scale=guidance_scale, num_images_per_prompt=batch_size
+        )
+        loads = [
+            benchmark._sd3_denoise_step(
+                _SD3TransformerStub(),
+                _SD3SchedulerStub(),
+                scenario,
+                "cpu",
+                torch.float32,
+                vae_scale_factor=8,
+                tokenizer_max_length=4,
+            )
+            for _ in range(2)
+        ]
+        requests = [loaded.make_request()[1] for loaded in loads]
+        self.assertEqual(requests[0], requests[1])
+        inputs = requests[0]
+        effective = batch_size * (2 if guidance_scale > 1 else 1)
+        details = loads[0].workload_details
+        self.assertEqual(details["requested_batch_size"], batch_size)
+        self.assertEqual(details["effective_batch_size"], effective)
+        self.assertEqual(details["classifier_free_guidance"], guidance_scale > 1)
+        self.assertEqual(details["conditioning_length"], 8)
+        self.assertEqual(inputs["hidden_states"].shape, (effective, 4, 8, 8))
+        self.assertEqual(inputs["encoder_hidden_states"].shape, (effective, 8, 16))
+        self.assertEqual(inputs["pooled_projections"].shape, (effective, 8))
+        self.assertEqual(inputs["timestep"].shape, (effective,))
+        self.assertEqual(inputs["timestep"].stride(), (0,))
+        self.assertEqual(inputs["timestep"].dtype, torch.float32)
+        if guidance_scale > 1:
+            latents = inputs["hidden_states"].chunk(2)
+            self.assertEqual(latents[0], latents[1])
+        with torch.inference_mode():
+            prediction = loads[0].pipeline(**inputs)
+        self.assertEqual(prediction.shape, inputs["hidden_states"].shape)
+        schedule = loads[0].workload_details["timesteps"]
+        following = [loads[0].make_request()[1] for _ in schedule]
+        timesteps = [request["timestep"][0].item() for request in following]
+        self.assertEqual(timesteps, schedule[1:] + schedule[:1])
+
+    def test_dynamic_shifting_rejected(self):
+        scenario = _denoise_scenario()
+        with self.assertRaisesRegex(ValueError, "dynamic shifting"):
+            benchmark._sd3_denoise_step(
+                _SD3TransformerStub(),
+                _SD3SchedulerStub(dynamic=True),
+                scenario,
+                "cpu",
+                torch.float32,
+                vae_scale_factor=8,
+                tokenizer_max_length=4,
+            )
+
+    @parametrize(
+        "device_name,has_fp64,expected",
+        (
+            ("cpu", True, "cpu"),
+            ("cuda:1", True, "cuda:1"),
+            ("mps", False, "cpu"),
+            ("xpu:1", True, "xpu:1"),
+            ("xpu:1", False, "cpu"),
+        ),
+    )
+    def test_reference_device(self, device_name, has_fp64, expected):
+        with mock.patch(
+            "torch._inductor.utils.device_supports_fp64", return_value=has_fp64
+        ) as supports:
+            self.assertEqual(benchmark._reference_device(device_name), expected)
+        if device_name == "mps":
+            supports.assert_not_called()
+        else:
+            supports.assert_called_once_with(torch.device(device_name))
+
+    @parametrize("customized", (False, True))
+    @parametrize("fails", (False, True))
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_reference_precision_is_restored(self, customized, fails, dtype):
+        transformer = _SD3TransformerStub()
+        transformer.weight = torch.nn.Parameter(torch.ones(1, dtype=dtype))
+        loaded = benchmark._sd3_denoise_step(
+            transformer,
+            _SD3SchedulerStub(),
+            _denoise_scenario(),
+            "cpu",
+            dtype,
+            vae_scale_factor=8,
+            tokenizer_max_length=4,
+        )
+        loaded.make_request()
+        original = _snapshot_fp32_precision()
+
+        def forward(**kwargs):
+            self.assertEqual(_snapshot_fp32_precision(), before)
+            self.assertTrue(torch.backends.cudnn.benchmark)
+            self.assertTrue(torch.backends.cudnn.deterministic)
+            self.assertEqual(transformer.weight.dtype, torch.float64)
+            self.assertEqual(transformer.weight.device, torch.device("cpu"))
+            for name, value in kwargs.items():
+                if name != "return_dict":
+                    self.assertEqual(value.dtype, torch.float64)
+                    self.assertEqual(value.device, transformer.weight.device)
+            if fails:
+                raise RuntimeError("reference failed")
+            return (kwargs["hidden_states"],)
+
+        with allow_backend_mutation():
+            benchmark_flag = torch.backends.cudnn.benchmark
+            deterministic = torch.backends.cudnn.deterministic
+            try:
+                torch.backends.cudnn.benchmark = True
+                torch.backends.cudnn.deterministic = True
+                with (
+                    torch.backends.flags(fp32_precision="tf32" if customized else None),
+                    mock.patch.object(
+                        transformer, "forward", side_effect=forward
+                    ) as call,
+                ):
+                    before = _snapshot_fp32_precision()
+                    expectation = (
+                        self.assertRaisesRegex(RuntimeError, "reference failed")
+                        if fails
+                        else contextlib.nullcontext()
+                    )
+                    with expectation:
+                        reference = loaded.high_precision_reference()
+                        self.assertEqual(reference.dtype, torch.float64)
+                        self.assertEqual(reference.device, torch.device("cpu"))
+                    call.assert_called_once()
+                    self.assertEqual(_snapshot_fp32_precision(), before)
+            finally:
+                torch.backends.cudnn.benchmark = benchmark_flag
+                torch.backends.cudnn.deterministic = deterministic
+        self.assertEqual(_snapshot_fp32_precision(), original)
+
 
 def _toy_inductor_scenario(mode, device, cudagraphs):
-    recipe = benchmark.RECIPES["toy"]
+    recipe = benchmark.RECIPES["pipeline"]["toy"]
     execution = benchmark.ExecutionConfig(
         backend="inductor",
         cudagraphs=cudagraphs,
