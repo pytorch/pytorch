@@ -938,7 +938,7 @@ class BlockDescriptorOptions:
 class TensorDescriptorOptions(BlockDescriptorOptions):
     def format_offsets(self) -> str:
         offsets = [V.kernel.index_to_str(offset) for offset in self.offsets]
-        if V.kernel.get_index_dtype_and_disable_body_reuse() != torch.int32:
+        if V.kernel.index_dtype != "tl.int32":
             offsets = [f"({offset}).to(tl.int32)" for offset in offsets]
         return f"[{', '.join(offsets)}]"
 
@@ -2747,26 +2747,9 @@ class TritonKernelOverrides(TritonOverrides):
             if not cast.endswith(written):
                 raise AssertionError(f"unexpected index_expr cast {cast}")
             cast = cast[: -len(written)] + f".to({V.kernel.index_dtype_or_placeholder})"
-        if dtype in (torch.int32, torch.int64) and (
-            derived or cast_dtype == torch.int32
-        ):
-            # With the flag off, this index written with the placeholder and the same
-            # index written as an explicit int32 value (value_expr) are the same text,
-            # so they are one CSE variable; in a shared body they are two. Keep the
-            # int32 source the flag-off kernel by not sharing such a body: the int32
-            # version is then generated again, without placeholders.
-            # The index as the int32 version writes it.
-            index_str = V.kernel.render_index_dtype(indexing.index_str)
-            if derived:
-                V.kernel.placeholder_index_strs.add(index_str)
-                both = index_str in V.kernel.int32_index_strs
-            else:
-                V.kernel.int32_index_strs.add(index_str)
-                both = index_str in V.kernel.placeholder_index_strs
-            if both:
-                V.kernel.mark_body_not_reusable_for_int64(
-                    "an index used both as an index and as an explicit int32 value"
-                )
+            # An index also used as an explicit int32 value (value_expr) is then two
+            # variables, where the flag-off kernel has one: the int32 version has one
+            # redundant cast, which Triton removes.
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
@@ -3369,7 +3352,7 @@ class TMACompatibilityChecker:
         and proving its descriptor-local coordinate range needs more information
         than the buffer layout currently exposes here.
         """
-        if self.kernel.get_index_dtype_and_disable_body_reuse() == torch.int32:
+        if self.kernel.index_dtype == "tl.int32":
             return True
         # Forced template TMA accesses index per dim, bounded by the template's
         # sizes, which use_triton_tma_template already range-checks.
@@ -4597,7 +4580,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self.allow_block_ptr
             and use_block_ptr_enabled()
             # workaround https://github.com/triton-lang/triton/issues/2821
-            and self.get_index_dtype_and_disable_body_reuse() == torch.int32
+            and self.index_dtype == "tl.int32"
         )
         can_use_tma = (
             contiguous_x
