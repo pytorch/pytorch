@@ -5041,11 +5041,14 @@ class TestTorchDeviceType(TestCase):
     # FIXME: port to test_scatter_gather_ops.py
     def scatter_allow_reduce(self, device, dtype, reduceop):
         device_type = torch.device(device).type
-        return device_type != 'cuda' or (reduceop == 'multiply' and dtype.is_floating_point)
+        if device_type == "cpu":
+            return True
+        if device_type == "cuda":
+            return reduceop == "multiply" and dtype.is_floating_point
+        # Accelerators have no complex scatter_ reduce="multiply" kernel,
+        # see test_scatter_reduce_multiply_unsupported_dtypes
+        return not (reduceop == "multiply" and dtype.is_complex)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5073,9 +5076,6 @@ class TestTorchDeviceType(TestCase):
             input.scatter_(0, index, src, reduce=operation)
             self.assertEqual(input, result)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5115,9 +5115,6 @@ class TestTorchDeviceType(TestCase):
                          torch.tensor([[3], [1]], device=device,
                                       dtype=torch.float32).repeat(1, width))
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5778,6 +5775,7 @@ class TestTorchDeviceType(TestCase):
 
     @onlyAccelerator
     @skipCUDAIfNotRocm  # This UT throws an OOM error on CUDA
+    @largeTensorTest('8GB')
     def test_index_add_large_inputs(self, device):
         D = 6144
         x = torch.zeros([16384, D], device=device, dtype=torch.bfloat16)
@@ -8692,8 +8690,8 @@ class TestTorchCUDA(TestCase):
         with self.assertRaisesRegex(NotImplementedError, r'Cannot copy out'):
             s0.cuda()
 
-        with self.assertRaisesRegex(RuntimeError, r'only available on CUDA'):
-            s0._share_cuda_()
+        with self.assertRaisesRegex(RuntimeError, r'only available on the current accelerator'):
+            s0._share_device_()
 
         with self.assertRaisesRegex(TypeError, r"cannot pin 'torch.storage.UntypedStorage' only CPU memory can be pinned"):
             s0.pin_memory()

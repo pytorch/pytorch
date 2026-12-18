@@ -3357,6 +3357,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
+            device_module = torch.get_device_module(device_type)
+            prior_device = device_module.current_device()
             prev = fn(arg)
             tx.output.create_node(
                 "call_function",
@@ -3364,8 +3366,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            device_module = torch.get_device_module(device_type)
-            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
+            tx.output.add_cleanup_hook(
+                lambda: device_module._maybe_exchange_device(prior_device)
+            )
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
