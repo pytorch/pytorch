@@ -498,18 +498,21 @@ class UserDefinedClassVariable(UserDefinedVariable):
         value: VariableTracker | None,
     ) -> VariableTracker:
         # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
-        # member guards) runs instead of type_setattro.
-        if self.metaclass_overrides_setattr(value is None):
-            dunder = "__delattr__" if value is None else "__setattr__"
+        # member guards) runs instead of type_setattro. A hook written in C (e.g.
+        # pybind11's metaclass) keeps the generic store and runs on replay.
+        dunder = self.traced_metaclass_setattr(delete=value is None)
+        if dunder is not None:
             source = self.source and AttrSource(TypeSource(self.source), dunder)
             fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
             args = [self, name] if value is None else [self, name, value]
             return fn.call_function(tx, args, {})
         return self.type_setattro(tx, name, value)
 
-    def metaclass_overrides_setattr(self, delete: bool) -> bool:
+    def traced_metaclass_setattr(self, delete: bool) -> str | None:
+        """The metaclass __setattr__/__delattr__ name if it is a Python function."""
         dunder = "__delattr__" if delete else "__setattr__"
-        return getattr(type(self.value), dunder) is not getattr(type, dunder)
+        hook = self.lookup_metaclass_attr(dunder)
+        return dunder if isinstance(hook, types.FunctionType) else None
 
     def type_setattro(
         self,
