@@ -166,18 +166,21 @@ def _callback_worker(fail, capture, failure_reached):
         patch.object(transport, "_transfer_async", side_effect=transfer),
         torch.cuda.stream(stream),
     ):
+        done = torch.cuda.Event()
         if capture:
             transport._cuda_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
                 transport.write_stream(memory.to_view(), remote)
-            graph.replay()
+            # Close must also drain replays outside the capture stream.
+            with torch.cuda.stream(torch.cuda.Stream()):
+                graph.replay()
+                done.record()
         else:
             # The second transfer must wait for the first on the stream.
+            transport.write_stream(memory.to_view(), remote, stream=stream)
             transport.write_stream(memory.to_view(), remote)
-            transport.write_stream(memory.to_view(), remote)
-        done = torch.cuda.Event()
-        done.record()
+            done.record()
         if fail:
             torch.cuda.synchronize()
             return  # The parent expects the fatal handler to exit with status 1.
@@ -189,8 +192,29 @@ def _callback_worker(fail, capture, failure_reached):
             pass
         else:
             raise AssertionError("queued CUDA memory was unregistered")
-        release.set()
-        transport.close()
+
+        # Keep the callback pending until close reaches the synchronization point.
+        def release_at_sync(sync):
+            def wait(*args):
+                release.set()
+                sync(*args)
+
+            return wait
+
+        with (
+            patch.object(
+                torch.cuda, "synchronize", wraps=release_at_sync(torch.cuda.synchronize)
+            ) as device_sync,
+            patch.object(
+                stream, "synchronize", wraps=release_at_sync(stream.synchronize)
+            ) as stream_sync,
+        ):
+            transport.close()
+        if capture:
+            device_sync.assert_called_once_with(stream.device)
+        else:
+            device_sync.assert_not_called()
+            stream_sync.assert_called_once_with()
         if not done.query():
             raise AssertionError("missing callback completion")
     transport.close()
@@ -203,6 +227,9 @@ def _callback_worker(fail, capture, failure_reached):
 class TestCudaStreamTransport(TestCase):
     def test_enqueue_returns_before_completion(self):
         self._check_callback_worker(False, 0)
+
+    def test_close_waits_for_graph_replay_on_another_stream(self):
+        self._check_callback_worker(False, 0, capture=True)
 
     def test_callback_failure_terminates_process(self):
         self._check_callback_worker(True, 1)
