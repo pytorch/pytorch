@@ -5,6 +5,7 @@ import errno
 import gc
 import os
 import struct
+import subprocess
 import sys
 import time
 import unittest
@@ -36,6 +37,7 @@ from torch.testing._internal.common_utils import (
     skipIfRocmVersionLessThan,
     slowTest,
     subtest,
+    TEST_CUDA,
     TEST_WITH_ASAN,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
@@ -718,6 +720,25 @@ class TestMultiprocessingAutogradFork(TestCase):
 )
 class TestMultiprocessing(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipIf(not TEST_CUDA, "CUDA not available")
+    def test_cuda_tensor_sharing_without_memory_caching(self):
+        env = os.environ.copy()
+        env["PYTORCH_NO_CUDA_MEMORY_CACHING"] = "1"
+        code = """
+import torch
+from torch.multiprocessing.reductions import reduce_tensor
+
+reduce_tensor(torch.zeros(4, device="cuda"))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "RuntimeError: Sharing CUDA tensors between processes is not supported when CUDA memory caching is disabled",
+            result.stderr,
+        )
 
     def test_spawn_child_keyboard_interrupt(self):
         # A child interrupted while the parent lives must be reported as a
