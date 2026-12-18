@@ -49,6 +49,7 @@ from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.ir import Reduction
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -919,6 +920,29 @@ class TestTritonHeuristics(TestCase):
             ]
 
         self.assertEqual(configs("*bf16"), configs("*fp32"))
+
+    def test_large_output_outer_plan_few_outputs(self):
+        split = Reduction._experimental_large_output_outer_split_factor
+        # Static depths where R/64 is a legal split keep at least 128 rows.
+        self.assertEqual(split(2048, 16384, 148), 16)
+        self.assertEqual(split(1536, 16384, 148), 8)
+        self.assertEqual(split(1024, 16384, 148), 8)
+        self.assertEqual(split(2048, 34816, 148), 16)
+        self.assertEqual(split(4096, 9472, 148), 32)
+        self.assertEqual(split(4096, 9472, 148, reduction_numel_is_static=False), 56)
+        self.assertEqual(split(1088, 16384, 148), 16)
+        self.assertEqual(split(5247, 9472, 148), 56)
+
+        # Few outputs (under two 128-wide one-pass CTAs per SM): split at any
+        # depth of at least 1024, aligned or not.
+        should_use = Reduction._should_use_experimental_large_output_outer_plan
+        self.assertTrue(should_use(2048, 16384, 16, num_sm=148))
+        self.assertTrue(should_use(13184, 13312, 16, num_sm=148))
+        self.assertTrue(should_use(1024, 16384, 16, num_sm=148))
+        self.assertFalse(should_use(1023, 16384, 16, num_sm=148))
+        self.assertTrue(should_use(2048, 37760, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
+        self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
