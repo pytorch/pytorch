@@ -904,10 +904,17 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         cast = "" if self.__index_dtype == torch.int32 else f".to({dtype})"
         return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
 
-    # Attributes that make_version_from_shared_body does not copy: the versions share
-    # the range trees, with the counter that names their entries, and what only body
-    # generation writes. cse and args are copied separately.
-    _SHARED_WITH_VERSIONS = OrderedSet(
+    # make_version_from_shared_body creates the int32 kernel and the int64 kernel as
+    # copies of this kernel. The three constants below say how it handles each
+    # attribute, and _find_attribute_unsafe_to_copy checks that every attribute of
+    # this kernel is covered by one of them.
+
+    # Attributes that are not copied: the int32 and int64 kernels point to the same
+    # object. Nothing changes these once the body is generated: the range trees, the
+    # counter that names range tree entries, the kernel features, the cache of
+    # simplified index expressions, and the Triton helper functions. cse and args are
+    # copied by their own code in make_version_from_shared_body.
+    _ATTRIBUTES_NOT_COPIED = OrderedSet(
         [
             "range_trees",
             "range_tree_nodes",
@@ -920,9 +927,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         ]
     )
 
-    # Types of the attributes that make_version_from_shared_body gives each version
-    # its own copy of.
-    _COPIED_FOR_VERSIONS = (
+    # Attributes of these types get a separate copy in each of the two kernels.
+    _ATTRIBUTE_TYPES_COPIED = (
         IndentedBuffer,
         OrderedSet,
         dict,
@@ -931,8 +937,9 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         contextlib.ExitStack,
     )
 
-    # Types of the attributes that the versions can share because they never change.
-    _IMMUTABLE_FOR_VERSIONS = (
+    # Values of these types cannot change, so the two kernels can point to the same
+    # value.
+    _IMMUTABLE_ATTRIBUTE_TYPES = (
         type(None),
         bool,
         int,
@@ -944,18 +951,23 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         enum.Enum,
     )
 
-    def _state_not_copied_for_versions(self) -> str | None:
-        """An attribute of this kernel that make_version_from_shared_body neither
-        copies nor shares on purpose, or None."""
+    def _find_attribute_unsafe_to_copy(self) -> str | None:
+        """Return "name (type)" of the first attribute of this kernel that
+        make_version_from_shared_body does not know how to copy, or None if there is
+        none. Such an attribute is not in _ATTRIBUTES_NOT_COPIED, and its type is in
+        neither _ATTRIBUTE_TYPES_COPIED nor _IMMUTABLE_ATTRIBUTE_TYPES. Both kernels
+        would point to the same object, so generating one kernel's source could change
+        it for the other. When there is one, the int64 kernel does not reuse the body:
+        it is generated from the scheduler nodes like the int32 kernel."""
 
         def immutable(value: object) -> bool:
             if isinstance(value, (tuple, frozenset)):
                 return all(immutable(v) for v in value)
-            return isinstance(value, self._IMMUTABLE_FOR_VERSIONS)
+            return isinstance(value, self._IMMUTABLE_ATTRIBUTE_TYPES)
 
         for name, value in vars(self).items():
-            copied = isinstance(value, self._COPIED_FOR_VERSIONS)
-            if name not in self._SHARED_WITH_VERSIONS and not copied:
+            copied = isinstance(value, self._ATTRIBUTE_TYPES_COPIED)
+            if name not in self._ATTRIBUTES_NOT_COPIED and not copied:
                 if not immutable(value):
                     return f"{name} ({type(value).__name__})"
         return None
@@ -968,17 +980,16 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """Return the int32 or int64 version of this kernel, whose body was generated
         once with placeholders (config.dual_index_dtype_shared_body). codegen_kernel
         changes the kernel it runs on, so each version is a copy, and generating its
-        source changes neither this kernel nor the other version. Kernel state of a
-        type not copied below keeps the body from being shared; see
-        _state_not_copied_for_versions."""
+        source changes neither this kernel nor the other version. Called only when
+        _find_attribute_unsafe_to_copy returns None."""
         if not self.write_index_dtype_as_placeholder:
             raise AssertionError(
                 "the body must be generated with write_index_dtype_as_placeholder"
             )
         clone = copy.copy(self)
         for name, value in vars(self).items():
-            if name in self._SHARED_WITH_VERSIONS or not isinstance(
-                value, self._COPIED_FOR_VERSIONS
+            if name in self._ATTRIBUTES_NOT_COPIED or not isinstance(
+                value, self._ATTRIBUTE_TYPES_COPIED
             ):
                 continue
             if isinstance(value, IndentedBuffer):
@@ -1018,8 +1029,10 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             return "not generated for sharing"
         if self._body_not_reusable_for_int64_reason is not None:
             return self._body_not_reusable_for_int64_reason
-        if (state := self._state_not_copied_for_versions()) is not None:
-            return f"kernel state {state} that the versions do not copy"
+        if (attribute := self._find_attribute_unsafe_to_copy()) is not None:
+            return (
+                f"attribute {attribute} that make_version_from_shared_body cannot copy"
+            )
         if self.cooperative_reduction:
             return "a cooperative reduction"
         if self.mix_order_reduction:
