@@ -3243,6 +3243,64 @@ class TestSerializeAccelerator(TestCase):
                 break
         self.assertIsNotNone(triton_node)
 
+    @unittest.skipUnless(HAS_TRITON, "requires triton")
+    @skipMPSIf(True, "Triton is not available for MPS")
+    def test_triton_hop_runtime_arg_after_constexpr(self, device) -> None:
+        @triton.jit
+        def scale_shift(
+            x_ptr,
+            out_ptr,
+            n,
+            SCALE: "tl.constexpr",
+            BLOCK_SIZE: "tl.constexpr",
+            eps,
+        ):
+            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * SCALE + eps, mask=mask)
+
+        class Model(torch.nn.Module):
+            def __init__(self, use_keywords):
+                super().__init__()
+                self.use_keywords = use_keywords
+
+            def forward(self, x):
+                out = torch.empty_like(x)
+                n = x.numel()
+                kernel = wrap_triton(scale_shift)[(triton.cdiv(n, 128),)]
+                if self.use_keywords:
+                    # Keyword arguments in another order than the signature.
+                    kernel(x, n=n, eps=0.5, out_ptr=out, BLOCK_SIZE=128, SCALE=3)
+                else:
+                    kernel(x, out, n, 3, 128, 0.5)
+                return out
+
+        x = torch.randn(1000, device=device)
+        for use_keywords in (False, True):
+            m = Model(use_keywords)
+            ep = torch.export.export(m, (x,))
+            ep = ep.run_decompositions(decompose_custom_triton_ops=False)
+            self.assertEqual(ep.module()(x), m(x))
+            save(ep, io.BytesIO())
+
+            serialized = ExportedProgramSerializer().serialize(ep)
+            node = next(
+                n
+                for n in serialized.exported_program.graph_module.graph.nodes
+                if n.target == "torch.ops.higher_order.triton_kernel_wrapper_functional"
+            )
+            positional = ArgumentKind.POSITIONAL
+            args = {a.name: a.arg for a in node.inputs if a.kind == positional}
+            kwargs = {a.name: a.arg for a in node.inputs if a.kind != positional}
+            # The arguments a runtime passes, without the constexprs, in the
+            # kernel's launch order; output_indices index into that order.
+            self.assertEqual(list(args), ["x_ptr", "out_ptr", "n", "eps"])
+            self.assertEqual(kwargs["kernel_param_names"].as_strings, list(args))
+            self.assertEqual(args["n"].as_int, 1000)
+            self.assertEqual(args["eps"].as_float, 0.5)
+            self.assertEqual(kwargs["output_indices"].as_ints, [1])
+
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
 @unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
