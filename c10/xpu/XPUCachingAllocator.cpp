@@ -2291,7 +2291,7 @@ class DeviceCachingAllocator {
     return it->second->use_count;
   }
 
-  ShareableHandle shareIpcHandle(Block* block) {
+  ShareableHandle getShareIpcHandle(Block* block) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
 #ifdef _WIN32
     TORCH_CHECK(false, "IPC sharing is not supported on Windows.");
@@ -2614,13 +2614,19 @@ class NativeCachingAllocator : public XPUAllocator {
     return r;
   }
 
-  void* raw_alloc_with_stream(size_t size, XPUStream stream) {
+  void* raw_alloc_with_stream(size_t size, sycl::queue* queue) override {
     if (size == 0) {
       return nullptr;
     }
+    TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
     auto device = c10::xpu::current_device();
+    TORCH_CHECK(
+        c10::xpu::get_raw_device(device) == queue->get_device(),
+        "The SYCL queue doesn't belong to the current device ",
+        static_cast<int16_t>(device),
+        ".");
     void* r = nullptr;
-    malloc(&r, device, size, stream);
+    malloc(&r, device, size, *queue);
     return r;
   }
 
@@ -2763,13 +2769,13 @@ class NativeCachingAllocator : public XPUAllocator {
     }
   }
 
-  ShareableHandle shareIpcHandle(void* ptr) {
+  ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     TORCH_CHECK(block, "invalid device pointer: ", ptr);
-    return device_allocators[block->device]->shareIpcHandle(block);
+    return device_allocators[block->device]->getShareIpcHandle(block);
   }
 
-  std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
     c10::DeviceIndex curr_device = c10::xpu::current_device();
     IpcCacheKey key{curr_device, handle};
     std::lock_guard<std::mutex> lock(ipc_mutex);
@@ -2910,14 +2916,6 @@ void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
 
 SnapshotInfo snapshot(MempoolId_t mempool_id) {
   return native_allocator.snapshot(mempool_id);
-}
-
-ShareableHandle shareIpcHandle(void* ptr) {
-  return native_allocator.shareIpcHandle(ptr);
-}
-
-std::shared_ptr<void> getIpcDevPtr(std::string handle) {
-  return native_allocator.getIpcDevPtr(std::move(handle));
 }
 
 void createOrIncrefPool(
