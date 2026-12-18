@@ -579,6 +579,34 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
+    def test_entry_shares_forward_and_backward_debug_lines(self):
+        if functorch_config.bundled_autograd_cache:
+            raise unittest.SkipTest("Bundled entries have no FX cache debug lines")
+
+        x = torch.rand(5, requires_grad=True)
+        torch.compile(lambda x: x.sin().sum(), backend="inductor")(x).backward()
+
+        [path] = [
+            os.path.join(root, name)
+            for root, _, names in os.walk(AOTAutogradCache._get_tmp_dir())
+            for name in names
+        ]
+        with open(path, "rb") as f:
+            entry = pickle.load(f)
+        _, fw_lines = entry.compiled_fw.fx_graph_cache_info
+        _, bw_lines = entry.compiled_bw.fx_graph_cache_info
+        self.assertTrue(fw_lines)
+        self.assertTrue(bw_lines)
+
+        # Equal lines are one object, which pickle stores once.
+        fw_ids = {id(line) for line in fw_lines}
+        shared = [line for line in bw_lines if id(line) in fw_ids]
+        self.assertEqual(len(shared), len(set(bw_lines) & set(fw_lines)))
+        self.assertGreater(len(shared), len(bw_lines) // 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
     def test_compiled_graph_wrapper_skips_lookup_and_saves(self):
         """
         An active hook skips lookup while preserving saves and subsequent hits.
