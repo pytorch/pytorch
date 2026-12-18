@@ -13,8 +13,10 @@ Pointwise tails (relu, bias-add, gelu, ...) consume the concatenated output.
 """
 
 import contextlib
+import copy
 import functools
 import gc
+import io
 import unittest
 import warnings
 import weakref
@@ -457,6 +459,41 @@ class TestLocalizeContract(TestCase):
             with self.assertRaisesRegex(NotImplementedError, "in place"):
                 torch.mul(torch.ones(128, 64, device="cuda"), 0, out=m.fc.weight)
             m(torch.randn(4, 64, device="cuda"))
+
+    @_requires_green_contexts
+    @parametrize("state_dict", [False, True])
+    def test_localized_serialization(self, state_dict):
+        with torch.inference_mode():
+            m = torch.cuda.localize(nn.Linear(8, 8, device="cuda"))
+            obj = m.state_dict() if state_dict else m
+            with self.assertRaisesRegex(NotImplementedError, "Cannot serialize"):
+                torch.save(obj, io.BytesIO())
+            with self.assertRaisesRegex(NotImplementedError, "Cannot deep copy"):
+                copy.deepcopy(obj)
+
+    @_requires_green_contexts
+    def test_localize_lazy_linear(self):
+        m = nn.Sequential(nn.Linear(8, 8), nn.LazyLinear(8)).cuda()
+        with torch.inference_mode():
+            with self.assertRaisesRegex(ValueError, "requires initialized parameters"):
+                torch.cuda.localize(m)
+            self.assertFalse(_is_localized_tensor(m[0].weight))
+            m(torch.randn(2, 8, device="cuda"))
+            torch.cuda.localize(m)
+            self.assertTrue(_is_localized_tensor(m[1].weight))
+
+    @_requires_green_contexts
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    def test_localize_dtensor(self):
+        from torch.distributed.tensor import DeviceMesh, DTensor, Replicate
+
+        mesh = DeviceMesh("cuda", [0], _init_backend=False, _rank=0)
+        m = nn.Linear(8, 8, device="cuda")
+        m.bias = nn.Parameter(DTensor.from_local(m.bias, mesh, [Replicate()]))
+        with torch.inference_mode():
+            with self.assertRaisesRegex(NotImplementedError, "DTensor parameters"):
+                torch.cuda.localize(m)
+        self.assertFalse(_is_localized_tensor(m.weight))
 
     @_requires_green_contexts
     def test_localize_rejects_cuda_graph_capture(self):

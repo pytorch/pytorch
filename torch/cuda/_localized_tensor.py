@@ -275,6 +275,18 @@ class _LocalizedTensor(torch.Tensor):
         self._default_event = torch.cuda.Event()
         self._branch_events = tuple(torch.cuda.Event() for _ in self._ctx.streams)
 
+    def __reduce_ex__(self, proto):
+        raise NotImplementedError(
+            "Cannot serialize localized tensors. Save the model before calling "
+            "torch.cuda.localize()."
+        )
+
+    def __deepcopy__(self, memo):
+        raise NotImplementedError(
+            "Cannot deep copy localized tensors. Copy the model before calling "
+            "torch.cuda.localize()."
+        )
+
     @property
     def _halves(self) -> tuple[torch.Tensor, ...]:
         # The halves ordered for iteration.  A property (not a stored tuple)
@@ -653,6 +665,8 @@ def localize(
           run inside :func:`torch.inference_mode`. Calling :func:`localize`
           outside inference mode raises a :class:`RuntimeError`.
           The fork/join does not support backward.
+        * **Parameter types.** Initialize lazy modules with a forward pass
+          before localization. DTensor parameters are unsupported.
         * **Existing gradients.** If any parameter selected for localization
           has a non-None ``.grad``, :func:`localize` raises a :class:`RuntimeError`
           before replacing any parameters. If the gradients are no longer
@@ -838,6 +852,18 @@ def localize(
                 "localize() cannot localize a layer that shares a parameter with "
                 "a layer skipped by filter_fn or because it overrides forward."
             )
+        if nn.parameter.is_lazy(p):
+            raise ValueError(
+                "localize() requires initialized parameters. Run a forward pass "
+                "to initialize lazy modules before calling torch.cuda.localize()."
+            )
+        if type(p) is not nn.Parameter and torch.distributed.is_available():
+            from torch.distributed.tensor import DTensor
+
+            if isinstance(p, DTensor):
+                raise NotImplementedError(
+                    "torch.cuda.localize() does not support DTensor parameters."
+                )
         if p.grad is not None:
             raise RuntimeError(
                 "localize() requires .grad to be None for all parameters being "
