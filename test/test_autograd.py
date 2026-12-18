@@ -8714,6 +8714,59 @@ Done""",
 
         self.assertEqual(run(True), run(False))
 
+    @skipIfTorchDynamo("asserts eager selective checkpoint cache consumption")
+    @parametrize("with_tangent", [False, True])
+    @parametrize("with_user_alias", [False, True])
+    @parametrize("early_stop", [False, True])
+    @parametrize("op", ["matmul", "exp", "nested_sin"])
+    def test_selective_checkpointing_with_forward_ad_eager_cache(
+        self, with_tangent, with_user_alias, early_stop, op
+    ):
+        from torch.utils.checkpoint import _CONSUMED
+
+        alias = torch.ops.aten.alias.default
+
+        def run(use_checkpoint):
+            x = torch.tensor([[0.1, 0.2], [0.3, 0.4]], requires_grad=True)
+            weight = torch.tensor([[1.0, -2.0], [1.0, 1.0]])
+            replay_mode = None
+
+            def fn(a):
+                if with_user_alias:
+                    a = alias(a)
+                if op == "exp":
+                    return a.exp()
+                if op == "nested_sin":
+                    return a.sin().sin()
+                return a.mm(weight).sin()
+
+            def context_fn():
+                nonlocal replay_mode
+                record_mode, replay_mode = create_selective_checkpoint_contexts(
+                    [torch.ops.aten.mm.default, alias]
+                )
+                return record_mode, replay_mode
+
+            with fwAD.dual_level():
+                value = fwAD.make_dual(x, torch.ones_like(x)) if with_tangent else x
+                if use_checkpoint:
+                    out = checkpoint(
+                        fn,
+                        value,
+                        use_reentrant=False,
+                        context_fn=context_fn,
+                        early_stop=early_stop,
+                    )
+                else:
+                    out = fn(value)
+                (grad,) = torch.autograd.grad(out.sum(), x)
+                if use_checkpoint and with_user_alias:
+                    # The user's alias should still be served from the cache.
+                    self.assertIs(replay_mode.storage[alias][0], _CONSUMED)
+                return fwAD.unpack_dual(out), fwAD.unpack_dual(grad)
+
+        self.assertEqual(run(True), run(False))
+
     def test_saved_tensor_hooks_preserve_original_forward_grad(self):
         x = torch.arange(1.0, 5.0, requires_grad=True)
         dx = torch.arange(5.0, 9.0)
