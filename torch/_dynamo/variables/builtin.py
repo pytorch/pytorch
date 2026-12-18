@@ -2238,9 +2238,12 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        if key is None:
-            return self._call_min_max_seq(tx, items)
-        return self._call_min_max_seq_with_key(tx, items, key)
+        if key is not None or not all(
+            i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
+            for i in items
+        ):
+            return self._call_min_max_richcompare(tx, items, key)
+        return self._call_min_max_seq(tx, items)
 
     def _call_min_max_seq(
         self, tx: "InstructionTranslatorBase", items: list[VariableTracker]
@@ -2252,26 +2255,29 @@ class BuiltinVariable(TypeVariable):
 
         return functools.reduce(functools.partial(self._call_min_max_binary, tx), items)  # type: ignore[arg-type,return-value]
 
-    def _call_min_max_seq_with_key(
+    def _call_min_max_richcompare(
         self,
         tx: "InstructionTranslatorBase",
         items: list[VariableTracker],
-        key: VariableTracker,
+        key: VariableTracker | None,
     ) -> VariableTracker:
-        # Mirror CPython builtin_min_max: compare on key(item) but return the
-        # original element, keeping the first extremal element on ties (only
-        # replace on a strict comparison). Like list.sort, comparisons are done
-        # through Dynamo and must fold to a compile-time constant, so Tensor and
-        # SymInt keys graph break.
-        keyvals = [key.call_function(tx, [item], {}) for item in items]
+        # Mirror CPython builtin_min_max: compare key(item) (or the item itself)
+        # against the best so far with PyObject_RichCompareBool(val, best, op),
+        # op being Py_GT for max and Py_LT for min, and return the original
+        # element, keeping the first extremal element on ties. Like list.sort,
+        # comparisons are done through Dynamo and must fold to a compile-time
+        # constant, so Tensor and SymInt keys graph break.
+        if key is None:
+            keyvals = items
+        else:
+            keyvals = [key.call_function(tx, [item], {}) for item in items]
         best_item, best_key = items[0], keyvals[0]
         from .builder import SourcelessBuilder
 
+        compare = operator.gt if self.fn is max else operator.lt
+        op = SourcelessBuilder.create_internal_builtin(compare)
         for item, keyval in zip(items[1:], keyvals[1:]):
-            left, right = (best_key, keyval) if self.fn is max else (keyval, best_key)
-            cmp = SourcelessBuilder.create_internal_builtin(operator.lt).call_function(
-                tx, [left, right], {}
-            )
+            cmp = op.call_function(tx, [keyval, best_key], {})
             if not cmp.is_python_constant():
                 unimplemented(
                     gb_type="min/max with non-constant key",
