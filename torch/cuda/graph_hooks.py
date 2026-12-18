@@ -91,6 +91,31 @@ class _Graph:
                     self.wrap.setdefault(node, set()).update(w)
         return waits, records
 
+    def plan_prune(self, reverse: bool, incoming: set[int]) -> set[int]:
+        # CUDA executes all dependencies. One ordered predecessor suffices,
+        # including one in a child graph that executes unconditionally.
+        for bodies in self.conditions.values():
+            for body in bodies:
+                body.plan_prune(reverse, set())
+        edges = self.succ if reverse else self.pred
+        targets = self.records if reverse else self.waits
+        reached: dict[Any, set[int]] = {}
+        result = incoming.copy()
+        for node in TopologicalSorter(edges).static_order():
+            seen = incoming.copy()
+            for other in edges[node]:
+                seen.update(reached[other])
+            if node in self.children:
+                seen = self.children[node].plan_prune(reverse, seen)
+            if node in targets:
+                event = targets[node]
+                if event in seen:
+                    self.remove.add(node)
+                seen.add(event)
+            reached[node] = seen
+            result.update(seen)
+        return result
+
     def apply(self, annotated: bool) -> None:
         from cuda.bindings import runtime
 
@@ -222,16 +247,17 @@ class NCCLEventNodeGraphHooks:
     multiple communicators on the same device can be combined. Their owners
     must keep them alive through replay. Construction does no communication.
 
-    Requires CUDA and cuda-bindings 13.5 or newer. Example::
+    Requires CUDA and cuda-bindings 13.5 or newer. Register in this order::
 
         events = get_nccl_graph_events(group)
         hooks = NCCLEventNodeGraphHooks(events)
         graph = torch.cuda.CUDAGraph()
         graph.register_capture_end_hook(hooks.hoist_conditional_events)
+        graph.register_capture_end_hook(hooks.prune_redundant_events)
 
-    Hoisting delays the external record until the entire conditional completes,
-    even when the branch with NCCL work is skipped.
-    Usual NCCL launch ordering rules still apply.
+    Pruning preserves kernel launch dependencies. Hoisting delays the external
+    record until the entire conditional completes, even when the branch with
+    NCCL work is skipped. Usual NCCL launch ordering rules still apply.
     """
 
     def __init__(self, events: list[int]) -> None:
@@ -248,4 +274,15 @@ class NCCLEventNodeGraphHooks:
         """
         root = _Graph(graph.raw_cuda_graph(), self._events)
         root.plan_hoist()
+        root.apply(annotated=graph._capture_graph_id is not None)
+
+    def prune_redundant_events(self, graph: torch.cuda.CUDAGraph) -> None:
+        """Keep waits with no earlier wait and records with no later record.
+
+        Ordering extends through ordinary child graphs. Conditional bodies are
+        analyzed separately because they may be skipped.
+        """
+        root = _Graph(graph.raw_cuda_graph(), self._events)
+        root.plan_prune(False, set())
+        root.plan_prune(True, set())
         root.apply(annotated=graph._capture_graph_id is not None)

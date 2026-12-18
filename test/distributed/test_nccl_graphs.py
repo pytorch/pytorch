@@ -3,6 +3,8 @@
 import os
 import unittest
 from functools import wraps
+from graphlib import TopologicalSorter
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
@@ -160,6 +162,119 @@ class TestNCCLEventNodeGraphHooks(_GraphTest):
         self.graph.instantiate()
         self.graph.replay()
 
+    @_nccl_settings
+    def test_prune_annotations(self, device):
+        from cuda.bindings import runtime
+
+        from torch.cuda.graph_annotations import get_kernel_annotations, mark_kernels
+
+        x = torch.zeros(1, device=device)
+        self.graph.register_capture_end_hook(self.hooks.prune_redundant_events)
+        with torch.cuda.graph(self.graph, enable_annotations=True):
+            for name in ("first", "last"):
+                with mark_kernels(name):
+                    self.owner.wait()
+                    x.add_(1)
+                    self.owner.record()
+
+        result = _Graph(self.graph.raw_cuda_graph())
+        nodes = list(TopologicalSorter(result.pred).static_order())
+        names = ("first", "first", "last", "last")
+        self.assertEqual(
+            dict(get_kernel_annotations()),
+            {
+                _check(runtime.cudaGraphNodeGetToolsId(node)): [{"name": name}]
+                for node, name in zip(nodes, names, strict=True)
+            },
+        )
+
+    @_nccl_settings
+    def test_prune_serial_children(self, device):
+        from cuda.bindings import runtime
+
+        with torch.cuda.graph(self.graph):
+            torch.zeros(1, device=device)
+        raw = self.graph.raw_cuda_graph()
+        child = _check(runtime.cudaGraphCreate(0))
+        self.addCleanup(lambda: _check(runtime.cudaGraphDestroy(child)))
+        _, _, record = _pair(child, [], self.event)
+        _pair(child, [record], self.event)
+        first = _check(runtime.cudaGraphAddChildGraphNode(raw, [], 0, child))
+        middle = _check(runtime.cudaGraphAddChildGraphNode(raw, [first], 1, child))
+        last = _check(runtime.cudaGraphAddChildGraphNode(raw, [middle], 1, child))
+
+        # Reusing the parameter buffer must not retarget a saved child handle.
+        params = _check(runtime.cudaGraphNodeGetParams(middle))
+        original = int(params.graph.graph)
+        snapshot = _Graph(params.graph.graph)
+        params.graph.graph = child
+        self.assertEqual(int(snapshot.raw), original)
+
+        self.hooks.prune_redundant_events(self.graph)
+        result = _Graph(raw)
+        for node in (first, middle, last):
+            embedded = result.children[node]
+            self.assertEqual(len(embedded.waits), int(node == first))
+            self.assertEqual(len(embedded.records), int(node == last))
+            # The two work nodes must remain ordered in every embedded copy.
+            work = set(embedded.pred).difference(embedded.waits, embedded.records)
+            self.assertEqual(len(work), 2)
+            self.assertEqual(sum(len(embedded.pred[n] & work) for n in work), 1)
+        self.assertEqual(len(_Graph(child).records), 2)
+        self.graph.instantiate()
+        self.graph.replay()
+
+    @_nccl_settings
+    def test_prune_fork_join_and_child(self, device):
+        from cuda.bindings import runtime
+
+        with torch.cuda.graph(self.graph):
+            torch.zeros(1, device=device)
+        raw = self.graph.raw_cuda_graph()
+        child = _check(runtime.cudaGraphCreate(0))
+        self.addCleanup(lambda: _check(runtime.cudaGraphDestroy(child)))
+        _pair(child, [], self.event)
+        left = _check(runtime.cudaGraphAddChildGraphNode(raw, [], 0, child))
+        right_wait, right_work, right_record = _pair(raw, [], self.event)
+        _, middle, record = _pair(raw, [left, right_record], self.event)
+        _, work_a, end_a = _pair(raw, [record], self.event)
+        _, work_b, end_b = _pair(raw, [record], self.event)
+        other = torch.cuda.Event(external=True)
+        other.record()
+        user_nodes = _pair(raw, [record], other.cuda_event)
+        self.hooks.prune_redundant_events(self.graph)
+        result = _Graph(raw)
+        self.assertEqual(set(result.waits), {right_wait, user_nodes[0]})
+        self.assertEqual(set(result.records), {end_a, end_b, user_nodes[2]})
+        self.assertEqual(len(result.children[left].waits), 1)
+        self.assertFalse(result.children[left].records)
+        self.assertEqual(result.pred[middle], {left, right_work})
+        self.assertEqual(result.succ[middle], {work_a, work_b, user_nodes[0]})
+        self.graph.instantiate()
+        self.graph.replay()
+
+    @_nccl_settings
+    def test_prune_record_chain(self, device):
+        from cuda.bindings import runtime
+
+        with torch.cuda.graph(self.graph):
+            torch.zeros(1, device=device)
+        raw = self.graph.raw_cuda_graph()
+        wait, first, record = _pair(raw, [], self.event)
+        chain = [wait, first]
+        for _ in range(8):
+            work = _check(runtime.cudaGraphAddEmptyNode(raw, [record], 1))
+            record = _check(
+                runtime.cudaGraphAddEventRecordNode(raw, [work, record], 2, self.event)
+            )
+            chain.append(work)
+        chain.append(record)
+        self.hooks.prune_redundant_events(self.graph)
+        result = _Graph(raw)
+        self.assertEqual(set(result.records), {record})
+        for i in range(1, len(chain)):
+            self.assertEqual(result.pred[chain[i]], {chain[i - 1]})
+
 
 class _NCCLGraphTest(_GraphTest):
     def _get_events(self, group=None):
@@ -230,6 +345,10 @@ class TestNCCLGraphEvents(_NCCLGraphTest):
         self.assertCountEqual(result.records.values(), self.events * 2)
         for body in next(iter(result.conditions.values())):
             self.assertFalse(body.waits or body.records)
+        self.hooks.prune_redundant_events(self.graph)
+        result = _Graph(self.graph.raw_cuda_graph())
+        self.assertCountEqual(result.waits.values(), self.events)
+        self.assertCountEqual(result.records.values(), self.events)
         self.graph.instantiate()
         for i in range(1, 4):
             self.graph.replay()
@@ -237,9 +356,135 @@ class TestNCCLGraphEvents(_NCCLGraphTest):
             if self.mixing:
                 copy()
 
+    @parametrize("combined", [False, True])
+    @_nccl_settings
+    def test_two_communicators(self, device, combined):
+        from cuda.bindings import runtime
+
+        other = dist.new_group(backend="nccl")
+        other_events = self._get_events(other)
+        shared = set(self.events) & set(other_events)
+        private = set(other_events) - shared
+        self.assertEqual(len(shared), self.implicit * self.mixing)
+        self.assertEqual(len(private), self.mixing)
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        src = torch.arange(2, device=device)
+        dst = torch.empty_like(src)
+        with torch.cuda.graph(self.graph):
+            main = torch.cuda.current_stream()
+            for stream in streams:
+                stream.wait_stream(main)
+            for _ in range(2):
+                for i, group in enumerate((dist.group.WORLD, other)):
+                    with torch.cuda.stream(streams[i]):
+                        ops = [
+                            dist.P2POp(dist.isend, src[i], 0, group),
+                            dist.P2POp(dist.irecv, dst[i], 0, group),
+                        ]
+                        for work in dist.batch_isend_irecv(ops):
+                            work.wait()
+            for stream in streams:
+                main.wait_stream(stream)
+
+        raw = self.graph.raw_cuda_graph()
+        original = _Graph(raw)
+        other_records = {n for n, e in original.records.items() if e in private}
+        self.assertEqual(len(other_records), 2 * self.mixing)
+        all_events = self.events + other_events
+        if combined:
+            NCCLEventNodeGraphHooks(all_events).prune_redundant_events(self.graph)
+        else:
+            self.hooks.prune_redundant_events(self.graph)
+            self.assertTrue(other_records.issubset(_Graph(raw).records))
+            NCCLEventNodeGraphHooks(other_events).prune_redundant_events(self.graph)
+        result = _Graph(raw)
+        events = set(all_events)
+        self.assertCountEqual(result.waits.values(), events)
+        self.assertCountEqual(result.records.values(), events)
+
+        # With implicit ordering, A1 -> B1 -> A2 -> B2 must order launches
+        # without waiting for the previous communicator's kernel to finish.
+        port = runtime.cudaGraphKernelNodePortLaunchCompletion
+        if not self.mixing:
+            self.assertEqual(result.pred, original.pred)
+            self.assertEqual(result.ports, original.ports)
+            if self.implicit:
+                # NCCL may also emit transitive launch edges such as A1 -> B2.
+                kernels = list(TopologicalSorter(result.pred).static_order())
+                self.assertEqual(len(kernels), 4)
+                for edge in pairwise(kernels):
+                    self.assertEqual(result.ports[edge], port)
+            else:
+                self.assertFalse(result.ports)
+        elif shared:
+            self.assertEqual(len(original.ports), 4)
+            for (kernel, record), original_port in original.ports.items():
+                self.assertEqual(original_port, port)
+                self.assertIn(original.records[record], shared)
+                if record in result.records:
+                    self.assertEqual(result.ports[kernel, record], port)
+                else:
+                    (next_kernel,) = original.succ[record] - original.records.keys()
+                    self.assertEqual(result.ports[kernel, next_kernel], port)
+        else:
+            self.assertFalse(result.ports)
+
+        self.graph.instantiate()
+        for _ in range(3):
+            src.add_(1)
+            self.graph.replay()
+            self.assertEqual(dst, src)
+
+
+@unittest.skipUnless(
+    dist.is_nccl_available() and torch.cuda.device_count() >= 2,
+    "requires two NCCL GPUs",
+)
+class TestNCCLGraphMixing(_NCCLGraphTest):
+    hw_classification = HardwareClassification.CUDA
+
+    world_size = 2
+
+    @_nccl_settings
+    def test_all_reduce(self, device):
+        x = torch.ones(1024, device=device)
+        dist.all_reduce(x)
+        torch.cuda.synchronize()
+        graph = self.graph
+
+        def check_original(graph):
+            original = _Graph(graph.raw_cuda_graph())
+            self.assertCountEqual(original.waits.values(), self.events)
+            self.assertCountEqual(list(original.records.values()), self.events * 3)
+
+        graph.register_capture_end_hook(check_original)
+        graph.register_capture_end_hook(self.hooks.hoist_conditional_events)
+        graph.register_capture_end_hook(self.hooks.prune_redundant_events)
+        with torch.cuda.graph(graph):
+            for _ in range(3):
+                dist.all_reduce(x)
+        result = _Graph(graph.raw_cuda_graph())
+        self.assertCountEqual(result.waits.values(), self.events)
+        self.assertCountEqual(result.records.values(), self.events)
+        graph.instantiate()
+        replay_stream = torch.cuda.Stream()
+        for _ in range(3):
+            x.fill_(self.rank + 1)
+            if not self.mixing:
+                graph.replay()
+                self.assertEqual(x, torch.full_like(x, 3 * 2**2))
+                continue
+            dist.all_reduce(x)
+            with torch.cuda.stream(replay_stream):
+                graph.replay()
+            dist.all_reduce(x)
+            # Sum the rank inputs, then double three times in the graph and once eagerly.
+            self.assertEqual(x, torch.full_like(x, 3 * 2**4))
+
 
 instantiate_device_type_tests(TestNCCLEventNodeGraphHooks, globals(), only_for="cuda")
 instantiate_device_type_tests(TestNCCLGraphEvents, globals(), only_for="cuda")
+instantiate_device_type_tests(TestNCCLGraphMixing, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
