@@ -328,8 +328,6 @@ XPU_BLOCKLIST = [
     "inductor/test_custom_op_autotune",
     "inductor/test_cutedsl_grouped_mm",
     "inductor/test_cutedsl_template",
-    "inductor/test_cutlass_backend",
-    "inductor/test_cutlass_evt",
     "inductor/test_cutlass_fallback",
     "inductor/test_flex_gemm",
     "inductor/test_halide",
@@ -411,6 +409,7 @@ CI_SERIAL_LIST = [
     "test_backward_compatible_arguments",  # OOM
     "test_autocast",  # OOM
     "test_native_mha",  # OOM
+    "inductor/test_cudagraph_pool_borrow",  # GiB-sized cudagraph pools: OOM
     "test_module_hooks",  # OOM
     "inductor/test_max_autotune",
     "inductor/test_cutlass_backend",  # slow due to many nvcc compilation steps,

@@ -17,6 +17,7 @@ import math
 from math import inf, nan, isnan
 import re
 import random
+import tempfile
 from random import randrange
 from itertools import product
 from functools import reduce, partial
@@ -1519,7 +1520,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     # with XsyevBatched (see #166004 and #203815). Keep these small enough
     # for regular CUDA CI rather than relying on largeTensorTest.
     @skipCPUIfNoLapack
-    @skipCUDAIfRocm
     @skipCUDAIfNoCusolver
     @dtypes(torch.float32)
     @parametrize("batch_size", [65535, 65536, 100000])
@@ -5285,6 +5285,36 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self.assertEqual(torch.linalg.inv(a), torch.linalg.inv(a.cpu()))
         self.assertEqual(torch.linalg.solve(a, b), torch.linalg.solve(a.cpu(), b.cpu()))
 
+    @onlyCUDA
+    @dtypes(torch.float32, torch.float64)
+    @precisionOverride({torch.float32: 1e-4})
+    def test_linalg_svd_large_batch(self, device, dtype):
+        # rocSOLVER refuses batched launches above 65535 matrices
+        # (https://github.com/pytorch/pytorch/issues/200879), so the batch must
+        # exceed that to exercise the 65535-element chunking.
+        batch = 2 * 65535 + 1
+        a = torch.randn(batch, 3, 3, device=device, dtype=dtype)
+        # Rank-deficient matrices also take the ill-conditioned SVD path on ROCm
+        a_singular = a.clone()
+        a_singular[..., 2] = a_singular[..., 1]
+        for x in (a, a_singular):
+            self.assertEqual(torch.linalg.svdvals(x), torch.linalg.svdvals(x.cpu()))
+            U, S, Vh = torch.linalg.svd(x)
+            self.assertEqual(U @ torch.diag_embed(S) @ Vh, x)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm  # cuSOLVER batched eigh limits differ, see #166004; drop once #203815 lands
+    @dtypes(torch.float32, torch.float64)
+    @precisionOverride({torch.float32: 1e-4})
+    def test_linalg_eigh_large_batch(self, device, dtype):
+        # See test_linalg_svd_large_batch
+        batch = 2 * 65535 + 1
+        a = torch.randn(batch, 3, 3, device=device, dtype=dtype)
+        a = a @ a.mT
+        self.assertEqual(torch.linalg.eigvalsh(a), torch.linalg.eigvalsh(a.cpu()))
+        L, Q = torch.linalg.eigh(a)
+        self.assertEqual(Q @ torch.diag_embed(L) @ Q.mT, a)
+
     @dtypes(*floating_and_complex_types())
     @precisionOverride({torch.float32: 1e-2, torch.complex64: 1e-2,
                         torch.float64: 1e-8, torch.complex128: 1e-8})
@@ -5627,6 +5657,27 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
 
         with torch.no_grad():
             torch.matmul(a, b, out=c)
+
+    @dtypes(torch.float, torch.complex64)
+    def test_matmul_vector_matrix_out(self, device, dtype):
+        a = make_tensor((4,), device=device, dtype=dtype)
+        b = make_tensor((4, 3), device=device, dtype=dtype)
+        expected = a @ b
+
+        out = torch.empty(3, device=device, dtype=dtype)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            torch.matmul(a, b, out=out)
+        self.assertEqual(len(w), 0)
+        self.assertEqual(out, expected)
+
+        # A stepped out keeps its strides, and the elements between its entries are not touched.
+        base = torch.zeros(6, device=device, dtype=dtype)
+        out = base[::2]
+        torch.matmul(a, b, out=out)
+        self.assertEqual(out.stride(), (2,))
+        self.assertEqual(base[::2], expected)
+        self.assertEqual(base[1::2], torch.zeros(3, device=device, dtype=dtype))
 
     @dtypes(torch.float, torch.complex64)
     def test_tensordot_out_kernel_errors_with_autograd(self, device, dtype):
@@ -8743,7 +8794,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @slowTest
     @skipCPUIfNoLapack
     @skipCUDAIfNoCusolver
-    @skipIfRocmVersionInRange([10, 2], [10, 3], "rocSOLVER gesvdj fails for batch > 65536, fixed by rocm-libraries#14170")
     @dtypes(*floating_and_complex_types())
     def test_lu_solve_batched_many_batches(self, device, dtype):
         def run_test(A_dims, b_dims):
@@ -11594,6 +11644,11 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
 
         script = (
             "import torch\n"
+            # Read before anything sets them: a pristine process is the only
+            # place the C++ defaults are visible, since the suite fixture
+            # clears both before every in-process test.
+            "print(torch.cuda.tunable._nearest_match_is_enabled(),\n"
+            "      torch.cuda.tunable._record_borrowed_is_enabled())\n"
             "torch.cuda.tunable._nearest_match_enable(True)\n"
             "torch.cuda.tunable._record_borrowed_enable(True)\n"
             "print(torch.cuda.tunable._nearest_match_is_enabled(),\n"
@@ -11607,6 +11662,10 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             env.pop("PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED", None)
             env.pop("PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED", None)
             env.update(env_overrides)
+            # The child resolves its own interpreter and modules; ours
+            # describe this process and can leave it unable to import torch.
+            env.pop("PYTHONPATH", None)
+            env.pop("PYTHONHOME", None)
             out = subprocess.run(
                 [sys.executable, "-c", script],
                 capture_output=True,
@@ -11615,25 +11674,31 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
                 cwd=os.path.dirname(__file__),
                 check=True,
             ).stdout.split()
-            return out[-2], out[-1]
+            # Four values: the pristine defaults, then the post-enable pair.
+            return (out[-4], out[-3]), (out[-2], out[-1])
 
         # Control: without the env vars the enable calls take effect, so a
         # False below is the kill switch and not some unrelated failure.
-        self.assertEqual(run({}), ("True", "True"))
+        defaults, enabled = run({})
+        # Both off until a compile-time pass asks for them. The in-process
+        # tests cannot see this -- _set_tunableop_defaults has already run.
+        self.assertEqual(defaults, ("False", "False"))
+        self.assertEqual(enabled, ("True", "True"))
         self.assertEqual(
-            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "0"}), ("False", "True")
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "0"})[1], ("False", "True")
         )
         # Borrowing requires recording, so this var turns both off.
         self.assertEqual(
-            run({"PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED": "0"}), ("False", "False")
+            run({"PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED": "0"})[1],
+            ("False", "False"),
         )
         # Only "0" vetoes. 1 means "leave it to the pass", which is what the
         # script then enables, and an unparsable value warns and does the same.
         self.assertEqual(
-            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "1"}), ("True", "True")
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "1"})[1], ("True", "True")
         )
         self.assertEqual(
-            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "no"}), ("True", "True")
+            run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "no"})[1], ("True", "True")
         )
 
     def test_is_managed_tunableop(self, device):
@@ -12345,11 +12410,107 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
 
     @onlyCUDA
     @dtypes(torch.float)
+    def test_unusable_donor_is_never_benchmarked_tunableop(self, device, dtype):
+        # The in-process twin, test_unusable_donor_records_nothing, cannot tell
+        # the guard from its absence: without DonorIsUsable the benchmark
+        # throws on the missing kernel, the catch in ResolveWithoutExactHit
+        # swallows it, and get_results() is unchanged either way. The log is
+        # the only place the two differ, so this one counts it in a subprocess.
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        script = textwrap.dedent(
+            """
+            import torch
+
+            results_filename = {results_filename!r}
+            try:
+                torch.cuda.tunable.enable(False)
+                torch.cuda.tunable.record_untuned_enable(False)
+                torch.cuda.tunable.tuning_enable(False)
+                torch.cuda.tunable.set_filename(results_filename, False)
+                torch.cuda.tunable.enable(True)
+                assert torch.cuda.tunable.read_file(results_filename)
+
+                torch.cuda.tunable._nearest_match_enable(True)
+                torch.cuda.tunable._record_borrowed_enable(True)
+
+                device = {device!r}
+                dtype = {dtype}
+                B = torch.randn(64, 32, device=device, dtype=dtype)
+                A2 = torch.randn(32, 64, device=device, dtype=dtype)
+                torch.matmul(A2, B)
+            finally:
+                torch.cuda.tunable.enable(False)
+            """
+        )
+
+        donor_dir = tempfile.mkdtemp(prefix="tunableop_unusable_donor_")
+        results_filename = os.path.join(donor_dir, "results.csv")
+        try:
+            with self._tunableop_ctx():
+                torch.cuda.tunable.set_max_tuning_iterations(1)
+                A = torch.randn(64, 64, device=device, dtype=dtype)
+                B = torch.randn(64, 32, device=device, dtype=dtype)
+                torch.matmul(A, B)
+                filename = torch.cuda.tunable.get_filename()
+                # Every row renamed to a kernel this build does not register,
+                # the same way the in-process test builds its donor.
+                self._rewrite_results_file(
+                    filename,
+                    lambda row: [row[0], row[1], "NoSuchKernel_xyz", row[3]],
+                )
+                shutil.copyfile(filename, results_filename)
+
+            env = os.environ.copy()
+            env.pop("PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED", None)
+            env.pop("PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED", None)
+            env["PYTORCH_TUNABLEOP_VERBOSE"] = "3"
+            env["PYTORCH_TUNABLEOP_VERBOSE_FILENAME"] = "out"
+            # The child resolves its own interpreter and modules; ours
+            # describe this process and can leave it unable to import torch.
+            env.pop("PYTHONPATH", None)
+            env.pop("PYTHONHOME", None)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script.format(
+                        results_filename=results_filename,
+                        device=device,
+                        dtype=dtype,
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=os.path.dirname(__file__),
+                check=True,
+            )
+        finally:
+            shutil.rmtree(donor_dir, ignore_errors=True)
+
+        # Turned away before anything is benchmarked. Drop DonorIsUsable and
+        # both appear: the search first, then the throw it runs into.
+        self.assertNotIn("finding fastest", result.stdout, result.stdout)
+        self.assertNotIn("borrow validation failed", result.stdout, result.stdout)
+
+    @onlyCUDA
+    @dtypes(torch.float)
     def test_nearest_match_off_by_default_tunableop(self, device, dtype):
         # Borrowing is off unless a compile-time pass turns it on: a runtime
         # process has no reason to pay a nearest-match scan and a validation
         # benchmark on every miss.
         with self._tunableop_ctx():
+            # These pin the fixture, not the C++ default, which
+            # _set_tunableop_defaults has already cleared -- and the fixture
+            # is worth pinning, since every borrow test below starts from it.
+            # The real default is checked in a pristine process, by
+            # test_reuse_pass_kill_switch_tunableop.
             self.assertFalse(torch.cuda.tunable._nearest_match_is_enabled())
             self.assertFalse(torch.cuda.tunable._record_borrowed_is_enabled())
 
@@ -12465,8 +12626,15 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             K, M = 64, 32
             A = torch.randn(64, K, device=device, dtype=dtype)
             B = torch.randn(K, M, device=device, dtype=dtype)
-            torch.matmul(A, B)
+            # Tuned under the mask so a wildcard row exists alongside the
+            # concrete one: with no wildcard present there is nothing for
+            # nearest match to take precedence over.
+            with torch.cuda.tunable.dynamic_dims_mask(M=True):
+                torch.matmul(A, B)
             after_tuning = self._force_nondefault_donor()
+            rows = self._results_file_rows()
+            self.assertTrue(any("*" in r[1] for r in rows), rows)
+            self.assertTrue(any("*" not in r[1] for r in rows), rows)
 
             torch.cuda.tunable.tuning_enable(False)
             torch.cuda.tunable._nearest_match_enable(True)
@@ -13548,6 +13716,60 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
             check(a.as_strided((1, k), a_stride), b)
         # with a size-1 contraction dim it is the other stride that is arbitrary
         check(genf(n, 1, x_dtype).as_strided((n, 1), (1, 0)), genf(1, n, torch.int8))
+
+    @onlyCPU
+    @unittest.skipIf(
+        not (torch.backends.mkldnn.is_available() and torch.cpu._is_vnni_supported()),
+        "_int_mm only dispatches to oneDNN gemm on x86 with AVX512-VNNI",
+    )
+    @parametrize("x_dtype", [torch.int8, torch.uint8])
+    def test__int_mm_cpu_operand_layouts(self, device, x_dtype):
+        # Operands oneDNN's gemm cannot read in place must be copied for it. The matmul
+        # primitive computes with a reference kernel, so check oneDNN's verbose log
+        m, k, n = 8, 32, 16
+        mkldnn = torch.backends.mkldnn
+
+        def genf(rows, cols, dtype=torch.int8):
+            info = torch.iinfo(dtype)
+            return torch.randint(
+                info.min, info.max, (rows, cols), dtype=dtype, device=device
+            )
+
+        def int_mm_logged(a, b):
+            # oneDNN flushes each verbose line to fd 1, so capture it at the fd level
+            with tempfile.TemporaryFile() as log, warnings.catch_warnings(record=True) as warns:
+                warnings.simplefilter("always")
+                stdout = os.dup(1)
+                os.dup2(log.fileno(), 1)
+                try:
+                    with mkldnn.verbose(mkldnn.VERBOSE_ON):
+                        out = torch._int_mm(a, b)
+                finally:
+                    os.dup2(stdout, 1)
+                    os.close(stdout)
+                log.seek(0)
+                execs = [line for line in log.read().decode().splitlines() if ",exec," in line]
+            return out, execs, [str(w.message) for w in warns]
+
+        cases = [
+            # size-1 dims whose arbitrary stride is not 1
+            (genf(1, 2 * k, x_dtype).as_strided((1, k), (0, 2)), genf(k, n)),
+            (genf(m, 3, x_dtype).as_strided((m, 1), (3, 0)), genf(1, n)),
+            (genf(m, k, x_dtype), genf(k, 3).as_strided((k, 1), (3, 0))),
+            (genf(m, 1, x_dtype), genf(1, 3 * n).as_strided((1, n), (0, 3))),
+            # no unit stride, broadcast, and overlapping operands
+            (genf(m, 2 * k, x_dtype)[:, ::2], genf(k, 2 * n)[:, ::2]),
+            (genf(k, 2 * m, x_dtype)[:, ::2].t(), genf(n, 2 * k)[:, ::2].t()),
+            (genf(1, k, x_dtype).expand(m, k), genf(1, n).expand(k, n)),
+            (genf(1, m + k, x_dtype).as_strided((m, k), (1, 1)), genf(k, n)),
+        ]
+        for a, b in cases:
+            layout = f"{a.stride()} @ {b.stride()}"
+            out, execs, warns = int_mm_logged(a, b)
+            self.assertEqual(out.float(), torch.mm(a.float(), b.float()), msg=layout)
+            # a gemm call oneDNN rejects is still logged, then falls back with a warning
+            self.assertFalse(warns, msg=f"{layout} fell back from oneDNN: {warns}")
+            self.assertTrue(len(execs) == 1 and ",cpu,gemm_api," in execs[0], msg=f"{layout} did not run oneDNN gemm: {execs}")
 
     @dtypes(torch.bfloat16, torch.float32, torch.float16)
     def test_grouped_mm_cpu_unaligned(self, device, dtype):
