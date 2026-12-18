@@ -753,6 +753,11 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
       at::Tensor tensor = handle.cast<at::Tensor>();
       at::toDLPackNonOwning(tensor, out);
       return 0;
+    } catch (const c10::BufferError& e) {
+      // Exporting a tensor DLPack cannot describe (e.g. conjugate or
+      // negative bit set) is a BufferError, as for Tensor.__dlpack__.
+      PyErr_SetString(PyExc_BufferError, e.what_without_backtrace());
+      return -1;
     } catch (const std::exception& e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
       return -1;
@@ -768,6 +773,11 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
       at::Tensor tensor = handle.cast<at::Tensor>();
       *out = at::toDLPackVersioned(tensor);
       return 0;
+    } catch (const c10::BufferError& e) {
+      // Exporting a tensor DLPack cannot describe (e.g. conjugate or
+      // negative bit set) is a BufferError, as for Tensor.__dlpack__.
+      PyErr_SetString(PyExc_BufferError, e.what_without_backtrace());
+      return -1;
     } catch (const std::exception& e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
       return -1;
@@ -871,6 +881,11 @@ struct TorchConstDLPackExchangeAPI : public TorchDLPackExchangeAPI {
       at::Tensor tensor = handle.cast<at::Tensor>();
       at::toDLPackNonOwning(tensor, out, /*read_only=*/true);
       return 0;
+    } catch (const c10::BufferError& e) {
+      // Exporting a tensor DLPack cannot describe (e.g. conjugate or
+      // negative bit set) is a BufferError, as for Tensor.__dlpack__.
+      PyErr_SetString(PyExc_BufferError, e.what_without_backtrace());
+      return -1;
     } catch (const std::exception& e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
       return -1;
@@ -885,6 +900,11 @@ struct TorchConstDLPackExchangeAPI : public TorchDLPackExchangeAPI {
       at::Tensor tensor = handle.cast<at::Tensor>();
       *out = at::toDLPackVersionedReadOnly(tensor);
       return 0;
+    } catch (const c10::BufferError& e) {
+      // Exporting a tensor DLPack cannot describe (e.g. conjugate or
+      // negative bit set) is a BufferError, as for Tensor.__dlpack__.
+      PyErr_SetString(PyExc_BufferError, e.what_without_backtrace());
+      return -1;
     } catch (const std::exception& e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
       return -1;
