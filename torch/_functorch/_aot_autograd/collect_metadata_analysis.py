@@ -759,7 +759,6 @@ from a multi-output view call"
                 # Only restore that metadata for a standalone output.
                 detach_in_forward=(
                     output_type is OutputType.non_alias
-                    and requires_grad
                     and isinstance(o, FunctionalTensor)
                     and o._base is None
                     and not functional_tensor_storage_changed

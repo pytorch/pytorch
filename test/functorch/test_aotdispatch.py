@@ -1170,6 +1170,7 @@ class _TestAOTAutogradBase(AOTTestCase):
         inp_: Callable | list[Any],
         *,
         test_mutation: bool = False,
+        check_output: Callable[[Any, list[Any]], None] | None = None,
         keep_inp_mutations: bool = False,
         decompositions: dict | None = None,
         dynamic: bool = False,
@@ -1256,6 +1257,11 @@ class _TestAOTAutogradBase(AOTTestCase):
                 if isinstance(ref_i, torch.Tensor):
                     self.assertEqual(ref_i.requires_grad, test_i.requires_grad)
                 self.assertEqual(ref_i, test_i)
+
+            # outs_and_grads retains the graph and clears the input gradients.
+            # Run extra checks here for both the initial call and cache hits.
+            if check_output is not None:
+                check_output(test_results[0], test_inp)
 
         for keep_input_mutations in [True] if keep_inp_mutations else [True, False]:
             inp, graph_inps = make_inputs(inp_)
@@ -3045,12 +3051,14 @@ def forward(self, primals_1):
                 out.unsqueeze_(0)
             return out
 
+        def check_output(result, inputs):
+            (x,) = inputs
+            self.assertFalse(result._is_view())
+            result.mul_(3).sum().backward()
+            self.assertEqual(x.grad, torch.full_like(x, 6))
+
         x = torch.randn(2, 4, requires_grad=True)
-        self.verify_aot_autograd(f, [x], test_mutation=True)
-        result = self.run_autograd(f, [None], None, False, False)(x)
-        self.assertFalse(result._is_view())
-        result.mul_(3).sum().backward()
-        self.assertEqual(x.grad, torch.full_like(x, 6))
+        self.verify_aot_autograd(f, [x], test_mutation=True, check_output=check_output)
 
     def test_inplace_view_output_saved_for_backward(self):
         def f(a, b):
@@ -3058,28 +3066,39 @@ def forward(self, primals_1):
             out.t_()
             return out, out * b
 
+        def check_output(outputs, _inputs):
+            out, product = outputs
+            out.mul_(3)
+            with self.assertRaisesRegex(
+                RuntimeError, "modified by an inplace operation"
+            ):
+                product.sum().backward()
+
         a = torch.randn(2, 4, requires_grad=True)
         b = torch.randn(4, 2, requires_grad=True)
-        self.verify_aot_autograd(f, [a, b])
-        out, product = self.run_autograd(f, [None], None, False, False)(a, b)
-        out.mul_(3)
-        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
-            product.sum().backward()
+        self.verify_aot_autograd(f, [a, b], check_output=check_output)
 
     def test_output_aliases_intermediate_inplace_view_with_detach(self):
         def f(a):
             out = torch.mul(a, 3)
             out.t_()
             out.detach_()
-            # Thanks to the detach_() AOT Autograd doesn't need to do anything.
-            # `out` will show up as having OutputType.non_alias,
-            # and ._is_view() == False
             return out, a + 1
+
+        def check_output(outputs, inputs):
+            out, _ = outputs
+            (x,) = inputs
+            self.assertFalse(out._is_view())
+            self.assertFalse(out.requires_grad)
+            out.mul_(x.t())
+            self.assertTrue(out.requires_grad)
 
         inp = [torch.ones(2, 4, requires_grad=False)]
         self.verify_aot_autograd(f, inp, test_mutation=True)
         inp = [torch.ones(2, 4, requires_grad=True)]
-        fw_graph = self.verify_aot_autograd(f, inp, test_mutation=True)
+        fw_graph = self.verify_aot_autograd(
+            f, inp, test_mutation=True, check_output=check_output
+        )
         self.assertExpectedInline(
             fw_graph.code.strip(),
             """\
@@ -15278,6 +15297,7 @@ class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
         inp_: Callable | list[Any],
         *,
         test_mutation: bool = False,
+        check_output: Callable[[Any, list[Any]], None] | None = None,
         keep_inp_mutations: bool = False,
         decompositions: dict | None = None,
         dynamic: bool = False,
@@ -15298,6 +15318,7 @@ class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
                 f,
                 inp_,
                 test_mutation=test_mutation,
+                check_output=check_output,
                 keep_inp_mutations=keep_inp_mutations,
                 decompositions=decompositions,
                 dynamic=dynamic,
