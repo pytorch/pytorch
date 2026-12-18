@@ -2,6 +2,7 @@
 
 #include <c10/metal/common.h>
 
+C10_METAL_CONSTEXPR uint32_t kMpsGraphComplexMaxK = 2048;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileN = 64;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileK = 16;
 C10_METAL_CONSTEXPR uint32_t kMatmulTileRowsSmall = 16;
@@ -30,8 +31,7 @@ struct MatmulParams {
   idx_t b_stride_n;
   idx_t out_stride_m;
   idx_t out_stride_n;
-  idx_t bias_stride_m;
-  idx_t bias_stride_n;
+  idx_t bias_stride_m, bias_stride_n;
   idx_t a_batch, b_batch, out_batch, bias_batch; // batch strides
   float alpha, beta; // beta == 0: bias is not read
 };
@@ -58,7 +58,7 @@ struct MatmulTile {
   uint32_t rows;
   uint32_t cols;
   uint32_t k;
-  device const T* bias;
+  device const T* bias = nullptr;
 };
 
 // simdgroup-matrix tile GEMM: out[:rows, :cols] = alpha * A[:rows, :k] *
@@ -190,10 +190,9 @@ inline void matmul_tile_gemm(
         if (tile_col < tile_cols) {
           float v = params.alpha * accum[i][j].thread_elements()[element];
           if (params.beta != 0) {
-            v += params.beta *
-                float(tile.bias
-                          [tile_row * params.bias_stride_m +
-                           tile_col * params.bias_stride_n]);
+            const auto offset = tile_row * params.bias_stride_m +
+                tile_col * params.bias_stride_n;
+            v += params.beta * float(tile.bias[offset]);
           }
           tile.out
               [tile_row * params.out_stride_m +
@@ -206,15 +205,13 @@ inline void matmul_tile_gemm(
 
 #if C10_METAL_HAS_MPP
 
-// matmul2d tile op with one matmul2d call for the whole tile: its simdgroups
-// cooperate on it and matmul2d runs the K loop (grouped mm's kernel).
-// TA/TB name the operand layouts ('t' = column-major); every
+// matmul2d tile op. TA/TB name the operand layouts ('t' = column-major); every
 // tensor is presented to matmul2d with a unit innermost stride and the matching
 // transpose flag, which matmul2d requires (it ignores layouts that contradict
 // the descriptor). half/bfloat multiply at relaxed precision; accumulation
 // stays fp32 via the destination cooperative tensor.
 template <typename T, int BM, int BN, bool TA, bool TB>
-inline void matmul_mpp_cooperative_gemm(
+inline void matmul_mpp_gemm(
     thread const MatmulTile<T>& tile,
     constant MatmulParams<uint64_t>& params) {
   constexpr int NSG = matmul_simdgroups(BM, BN);

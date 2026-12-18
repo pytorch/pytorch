@@ -15,7 +15,7 @@ using namespace metal;
 
 constant uint TILE_DIM = 16;
 
-template <typename T, int BM, int BN, typename idx_t>
+template <typename T, int BM, typename idx_t>
 inline MatmulTile<T> matmul_tile(
     device const T* a,
     device const T* b,
@@ -23,13 +23,14 @@ inline MatmulTile<T> matmul_tile(
     device const T* bias,
     constant MatmulParams<idx_t>& p,
     uint3 tgid) {
-  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * BN, z = tgid.z;
+  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * kMatmulTileN,
+              z = tgid.z;
   return {
       a + z * p.a_batch + row * p.a_stride_m,
       b + z * p.b_batch + col * p.b_stride_n,
       out + z * p.out_batch + row * p.out_stride_m + col * p.out_stride_n,
       uint32_t(min(idx_t(BM), idx_t(p.m) - row)),
-      uint32_t(min(idx_t(BN), idx_t(p.n) - col)),
+      uint32_t(min(idx_t(kMatmulTileN), idx_t(p.n) - col)),
       p.k,
       bias + z * p.bias_batch + row * p.bias_stride_m + col * p.bias_stride_n};
 }
@@ -48,7 +49,7 @@ kernel void matmul_simd(
     uint simd_lane [[thread_index_in_simdgroup]]) {
   threadgroup T a_tile[BM * (kMatmulTileK + kMatmulTilePad)];
   threadgroup T b_tile[kMatmulTileK * (kMatmulTileN + kMatmulTilePad)];
-  auto tile = matmul_tile<T, BM, kMatmulTileN>(a, b, out, bias, params, tgid);
+  auto tile = matmul_tile<T, BM>(a, b, out, bias, params, tgid);
   matmul_tile_gemm<T, BM>(tile, params, a_tile, b_tile, simd_group, simd_lane);
 }
 
