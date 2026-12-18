@@ -138,9 +138,7 @@ class TestOnlineSoftmaxBackendFeature(TestCase):
             pass
 
         for scheduling in (TritonScheduling, InheritingScheduling):
-            self.assertNotIn(
-                BackendFeature.ONLINE_SOFTMAX, scheduling.backend_features
-            )
+            self.assertNotIn(BackendFeature.ONLINE_SOFTMAX, scheduling.backend_features)
 
     @parametrize("declares_feature", [True, False])
     def test_gate_checks_feature_not_device_whitelist(self, declares_feature):
