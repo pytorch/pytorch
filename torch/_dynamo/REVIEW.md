@@ -12,8 +12,11 @@ the questions below and name the scenario in the finding: what the user writes, 
   the first compile passes every guard and the cached graph is reused.
 - A trace-time check that something is **absent** (no extra attributes, no extra dict keys, no populated slots or
   `__dict__` entries) needs a guard on that absence too (`DICT_KEYS_MATCH` or `NOT_PRESENT_IN_GENERIC_DICT` on the
-  instance `__dict__`). A negative `HASATTR` runs `tp_getattro`, so use it only on types with no custom `__getattr__`
-  or `__getattribute__`. Ask: if the user adds the attribute or key after the first call, does the next call recompile?
+  instance `__dict__`). A `HASATTR` guard calls the real `hasattr()` when it is built and on every check, so a custom
+  `__getattr__` / `__getattribute__` runs there too. A new `HASATTR` producer must not build the guard when only a
+  user `__getattr__` resolved the name; `generic_hasattr_str` skips it and relies on the guards the traced
+  `__getattr__` already installed. Ask: if the user adds the attribute or key after the first call, does the next
+  call recompile?
 - `EQUALS_MATCH` keeps a reference to the compile-time value, deep-copies only an exact outer `list`, `set` or
   `bytearray`, and short-circuits on identity. On a container holding mutable objects (a tuple of lists or of dicts)
   it is a by-reference guard that misses in-place mutation. Restrict it to immutable leaves or recurse.
@@ -27,11 +30,13 @@ the questions below and name the scenario in the finding: what the user writes, 
   `assume_constant_result` can return arbitrary objects under a `ConstantSource`, so the error is reachable from a
   public API. When values move from an unguarded path to a guarded one, check every source kind that can reach it,
   including constant and synthetic sources.
-- Guard evaluation must not run user code that eager would not run. Sources through `__mro__` / `__dict__` must be
-  resolved with static `type.__dict__[...]` lookups, not attribute access, or metaclass descriptors run at guard
-  time. Type checks and guards on user objects (`isinstance`, `__class__`, `__eq__`, `EQUALS_MATCH`) can call user
-  dunders; ask for an exact-type check (`TYPE_MATCH` compares `type(value)` by identity and runs no user code) or an
-  identity-only representation when they would.
+- Guard evaluation must not run user code that eager would not run: decide membership from the static MRO and
+  `__dict__`, never by calling `getattr` / `hasattr` on an object whose lookup can run user code. `TypeMROSource` /
+  `TypeDictSource` read `__mro__` / `__dict__` with normal attribute access, so graph break for a custom metaclass
+  `__getattribute__` / `__dict__` before building one, as `normalize_descriptor_source` does. Type checks and guards
+  on user objects (`isinstance`, `__class__`, `__eq__`, `EQUALS_MATCH`) can call user dunders; ask for an exact-type
+  check (`TYPE_MATCH` compares `type(value)` by identity and runs no user code) or an identity-only representation
+  when they would.
 - The C++ guard accessors (`TypeDictGuardAccessor`, `TypeMROGuardAccessor`) are not the only evaluation of a source:
   the Python side (`Source.get_value`, builder checks) evaluates the source's `_name_template` expression, so a source
   written as `X.__dict__` or `X.__mro__` runs metaclass descriptors there. Raw accessors alone do not make a source
@@ -83,8 +88,9 @@ the questions below and name the scenario in the finding: what the user writes, 
   work under `fullgraph=True`, or limit the specialization to where it applies.
 - Docs or comments that state a contract for user subclasses or wrappers have to match everything Dynamo skips or
   replaces (a base `__init__`, the subclass's own `__enter__` / `__exit__`), not only what it enforces.
-- `isinstance(x, ConstDictVariable)` and direct reads of `.items` also match `UserDefinedDictVariable` (dict
-  subclasses), skipping user overrides of `__getitem__`, `__iter__` and `keys`. Check the exact type, call the
+- `isinstance(x, ConstDictVariable)` (and `ListVariable`, `SetVariable`, `FrozensetVariable`, `TupleVariable`,
+  `DequeVariable`) and direct reads of `.items` also match the user-subclass trackers (`UserDefinedDictVariable` and
+  its siblings), skipping user overrides of `__getitem__`, `__iter__` and `keys`. Check the exact type, call the
   subclass's methods, or graph break.
 - A handler that reimplements a CPython builtin has to make the same user-visible protocol calls, in the same order
   (buffer check, `iter`, `__len__` / `__length_hint__`, `__index__` per item), through the existing tracker helpers,
