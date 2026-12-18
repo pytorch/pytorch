@@ -328,6 +328,22 @@ class ChildFailedError(Exception):
         return fmt, width
 
 
+def _dump_flight_recorder(e: Exception) -> None:
+    # Before the launcher stops the other workers: dumps this worker's flight
+    # recorder trace and signals the others to dump theirs. Never masks `e`.
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available():
+            from torch.distributed.distributed_c10d import (
+                _flight_recorder_on_fatal_error,
+            )
+
+            _flight_recorder_on_fatal_error(e)
+    except Exception:
+        logger.warning("flight recorder dump on error failed", exc_info=True)
+
+
 def record(
     fn: Callable[_P, _R], error_handler: ErrorHandler | None = None
 ) -> Callable[_P, _R | None]:
@@ -404,7 +420,10 @@ def record(
                     )
                 raise
             except Exception as e:
-                error_handler.record_exception(e)
+                try:
+                    error_handler.record_exception(e)
+                finally:
+                    _dump_flight_recorder(e)
                 raise
             # Reached only when f() returned without raising. Kept outside the
             # try so a subclass record_success() that raises is NOT caught by the

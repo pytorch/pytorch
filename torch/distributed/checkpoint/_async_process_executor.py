@@ -256,6 +256,9 @@ class _AsyncCheckpointProcess:
             os.environ["LOCAL_RANK"] = str(pg_init_info.local_rank)
             os.environ["RANK"] = str(pg_init_info.global_rank)
             os.environ["WORLD_SIZE"] = str(pg_init_info.world_size)
+            # Shares the trainer's rank, so its Flight Recorder dump would
+            # overwrite the trainer's.
+            os.environ["TORCH_FR_DUMP_ON_TIMEOUT"] = "0"
 
             logger.info(
                 "Initializing dist.ProcessGroup in checkpoint background process on port %s",

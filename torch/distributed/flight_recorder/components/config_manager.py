@@ -67,6 +67,17 @@ class JobConfig:
             ),
             default=None,
         )
+        self.parser.add_argument(
+            "--restart",
+            type=int,
+            default=None,
+            help=(
+                "Which torchelastic restart attempt to analyze, when the "
+                "directory holds dumps of several (restart<n>.<prefix><rank>; "
+                "attempt 0 has no restart<n>. part). Default: the one with the "
+                "most dumps, the latest of those."
+            ),
+        )
         self.parser.add_argument("-j", "--just_print_entries", action="store_true")
         self.parser.add_argument("-v", "--verbose", action="store_true")
         self.parser.add_argument("--print_stack_trace", action="store_true")

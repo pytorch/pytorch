@@ -2725,6 +2725,20 @@ def _maybe_attach_flight_recorder(
     _world.pg_flight_recorder_hooks[pg] = FlightRecorderHook.attach(pg, global_ranks)
 
 
+def _flight_recorder_on_fatal_error(exc: BaseException) -> None:
+    # The process is about to exit with `exc`, and the launcher to stop the
+    # other ranks: dump this rank's trace and have the others dump theirs. The
+    # default group's first, as it is the one they dump. Blocks up to
+    # TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
+    hooks = sorted(
+        _world.pg_flight_recorder_hooks.items(),
+        key=lambda item: item[0] is not _world.default_pg,
+    )
+    for _, hook in hooks:
+        if hook._on_fatal_error(f"fatal {type(exc).__name__}"):
+            return
+
+
 def _remove_flight_recorder_hook(pg: ProcessGroup) -> None:
     # remove() rather than drop the handle: the hook may hold Works, and once
     # dropped it can be destroyed by a running result callback, on the
