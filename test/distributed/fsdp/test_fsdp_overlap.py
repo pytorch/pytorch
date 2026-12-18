@@ -98,7 +98,7 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
     def world_size(self):
         return 1
 
-    def _dist_train(self, device):
+    def _dist_train(self, device_type):
         rank = self.rank
         world_size = self.world_size
         # Save the original torch.distributed.all_gather_single function since we will
@@ -107,11 +107,11 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
 
         def run(compute_cycles, all_gather_cycles):
             has_params = all_gather_cycles > 0
-            model = _create_model(device, compute_cycles, has_params)
+            model = _create_model(device_type, compute_cycles, has_params)
 
             # Get the input and sets the input's requires_grad to True because
             # we have a fake compute in the forward pass.
-            batch = torch.rand(1).to(device)
+            batch = torch.rand(1).to(device_type)
             batch.requires_grad = True
 
             # Run one dummy iteration to trigger the execution order validation
@@ -138,7 +138,7 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
                 def _delayed_all_gather(*args, **kwargs):
                     nonlocal all_gather_called
                     all_gather_called = True
-                    device_sleep(device.type, all_gather_cycles)
+                    device_sleep(device_type, all_gather_cycles)
                     if not orig_all_gather:
                         raise AssertionError("Expected orig_all_gather to be truthy")
                     return orig_all_gather(*args, **kwargs)
@@ -189,7 +189,7 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
                 "gpu_total": gpu_total.avg(),
             }
 
-        sleep_cycles = int(100 * get_cycles_per_ms(device.type))
+        sleep_cycles = int(100 * get_cycles_per_ms(device_type))
 
         e1 = run(0, 0)  # no compute, no all-gather
         e2 = run(0, sleep_cycles)  # no compute, only all-gather
@@ -246,10 +246,10 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_forward_overlap(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
-        if not hasattr(torch.get_device_module(device), "_sleep"):
-            self.skipTest(f"{device.type} does not support device sleep")
-        self._dist_train(device)
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest(f"{device_type} does not support device sleep")
+        self._dist_train(device_type)
 
 
 class TestForwardOverlapWorldSizeTwo(TestForwardOverlapWorldSizeOne):
