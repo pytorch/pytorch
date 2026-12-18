@@ -2868,6 +2868,31 @@ def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Wind
 
 requires_cuda_python_bindings = unittest.skipUnless(TEST_CUDA_PYTHON_BINDINGS, "requires cuda-python (cuda.bindings)")
 
+def pidfd_getfd_errno(pid: int, fd: int) -> int:
+    """Return 0 if this process may duplicate `fd` from process `pid`, else errno.
+
+    Expandable-segments IPC imports POSIX fd handles with pidfd_getfd, which
+    sandboxed containers or hardened hosts may deny even between sibling processes.
+    A missing syscall or pidfd_open (e.g. non-Linux) is reported as ENOSYS. EBADF
+    means `fd` is not open in `pid` but the permission check itself passed.
+    """
+    try:
+        pidfd = os.pidfd_open(pid)
+    except AttributeError:
+        return errno.ENOSYS
+    except OSError as e:
+        return e.errno
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # SYS_pidfd_getfd is 438 on every architecture (unified syscall table).
+        new_fd = libc.syscall(438, pidfd, fd, 0)
+        if new_fd == -1:
+            return ctypes.get_errno()
+        os.close(new_fd)
+        return 0
+    finally:
+        os.close(pidfd)
+
 def requires_cuda_p2p_access():
     cuda_p2p_access_available = (
         torch.cuda.is_available()
