@@ -4,7 +4,10 @@
 #include <dlfcn.h>
 #endif
 
+#include <atomic>
+#include <bit>
 #include <cerrno>
+#include <cstring>
 
 #include <c10/util/Exception.h>
 #include <c10/util/error.h>
@@ -71,6 +74,43 @@ CqInfo cqInfo(const abi::mlx5dv_cq& cq) {
   return CqInfo{addr(cq.buf), addr(cq.dbrec), cq.cqe_cnt, cq.cqe_size, cq.cqn};
 }
 
+constexpr uint8_t kCqeInvalidOpOwn = (0xFu << 4) | 1u;
+// MLX5_INVALID_LKEY: terminates the scatter list of a receive WQE.
+constexpr uint32_t kInvalidLkey = 0x100u;
+
+constexpr uint32_t toBe32(uint32_t v) {
+  uint8_t bytes[4] = {
+      static_cast<uint8_t>(v >> 24),
+      static_cast<uint8_t>(v >> 16),
+      static_cast<uint8_t>(v >> 8),
+      static_cast<uint8_t>(v),
+  };
+  return std::bit_cast<uint32_t>(bytes);
+}
+
+void storeReleaseU32(uint64_t addr, uint32_t val) {
+  auto* ptr = reinterpret_cast<uint32_t*>(addr);
+#if defined(__cpp_lib_atomic_ref)
+  std::atomic_ref<uint32_t>(*ptr).store(val, std::memory_order_release);
+#else
+  __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+#endif
+}
+
+void resetCqRing(const std::string& deviceName, const CqInfo& cq) {
+  TORCH_CHECK(cq.cqeSize > 0, deviceName, ": cqe_size must be positive");
+  TORCH_CHECK(
+      cq.dbrec % alignof(uint32_t) == 0,
+      deviceName,
+      ": CQ doorbell record address is not 4-byte aligned");
+  auto* base = reinterpret_cast<uint8_t*>(cq.buf);
+  for (uint32_t i = 0; i < cq.cqeCnt; ++i) {
+    base[static_cast<size_t>(i) * cq.cqeSize + cq.cqeSize - 1] =
+        kCqeInvalidOpOwn;
+  }
+  storeReleaseU32(cq.dbrec, 0);
+}
+
 } // namespace
 
 bool isAvailable() {
@@ -116,6 +156,44 @@ bool ExportedQueue::closed() {
 void ExportedQueue::close() {
   std::lock_guard<std::mutex> lock(mutex_);
   guard_.release();
+}
+
+void ExportedQueue::initRings(bool postEmptyReceives) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  TORCH_CHECK(guard_, deviceName_, ": the exported queue is closed");
+  const bool postReceives = postEmptyReceives && info_.rqWqeCnt > 0;
+  if (postReceives) {
+    TORCH_CHECK_VALUE(
+        info_.rqWqeCnt < 0x10000,
+        deviceName_,
+        ": rq_wqe_cnt (",
+        info_.rqWqeCnt,
+        ") must be less than 65536");
+    TORCH_CHECK_VALUE(
+        info_.rqStride >= 16,
+        deviceName_,
+        ": rq_stride (",
+        info_.rqStride,
+        ") must be at least 16");
+    TORCH_CHECK(
+        info_.rqDbrec % alignof(uint32_t) == 0,
+        deviceName_,
+        ": RQ doorbell record address is not 4-byte aligned");
+  }
+  resetCqRing(deviceName_, info_.sendCq);
+  if (info_.recvCq.buf != info_.sendCq.buf) {
+    resetCqRing(deviceName_, info_.recvCq);
+  }
+  if (postReceives) {
+    auto* rq = reinterpret_cast<uint8_t*>(info_.rqBuf);
+    const uint32_t invalidLkeyBe = toBe32(kInvalidLkey);
+    for (uint32_t i = 0; i < info_.rqWqeCnt; ++i) {
+      uint8_t* slot = rq + static_cast<size_t>(i) * info_.rqStride;
+      std::memset(slot, 0, info_.rqStride);
+      std::memcpy(slot + 4, &invalidLkeyBe, sizeof(invalidLkeyBe));
+    }
+    storeReleaseU32(info_.rqDbrec, toBe32(info_.rqWqeCnt));
+  }
 }
 
 const QueueInfo& ExportedQueue::info() {
