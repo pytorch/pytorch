@@ -111,6 +111,21 @@ class TORCH_API TCPStore : public Store {
 
   int64_t getNumKeys() override;
 
+  std::optional<uint64_t> acquireLease(
+      const std::string& name,
+      const std::string& requestId,
+      std::chrono::milliseconds ttl);
+  bool renewLease(
+      const std::string& name,
+      uint64_t token,
+      std::chrono::milliseconds ttl);
+  bool releaseLease(const std::string& name, uint64_t token);
+  bool fencedSet(
+      const std::string& name,
+      uint64_t token,
+      const std::string& key,
+      const std::vector<uint8_t>& value);
+
   void wait(const std::vector<std::string>& keys) override;
 
   void wait(
@@ -184,6 +199,10 @@ class TORCH_API TCPStore : public Store {
   std::optional<std::size_t> numWorkers_;
 
   const std::string initKey_ = "init/";
+  // Accessed under activeOpLock_ on the lease path.
+  std::optional<bool> supportsLeases_;
+  void checkLeaseSupport();
+
   const std::string keyPrefix_ = "/";
   std::mutex activeOpLock_;
   struct ResolvedTLSOptions {

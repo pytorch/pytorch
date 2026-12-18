@@ -10,6 +10,43 @@
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 
+#include <torch/csrc/distributed/c10d/store/TCPStoreLeaseTable.hpp>
+
+TEST(TCPStoreLeaseTableTest, ExpiryRenewalAndFencing) {
+  using namespace std::chrono_literals;
+  c10d::detail::TCPStoreLeaseTable table;
+  const c10d::detail::TCPStoreLeaseTable::TimePoint now{};
+  const auto first = table.acquire("resource", "first", 50ms, now);
+  ASSERT_GT(first, 0);
+  EXPECT_EQ(table.acquire("resource", "other", 50ms, now + 1ms), 0);
+  EXPECT_EQ(table.acquire("resource", "first", 500ms, now + 1ms), first);
+  EXPECT_EQ(table.nextDeadline(), now + 50ms);
+  ASSERT_TRUE(table.renew("resource", first, 50ms, now + 25ms));
+  EXPECT_EQ(table.nextDeadline(), now + 75ms);
+  EXPECT_EQ(table.acquire("resource", "other", 50ms, now + 74ms), 0);
+  const auto second = table.acquire("resource", "other", 50ms, now + 75ms);
+  EXPECT_GT(second, first);
+  EXPECT_FALSE(table.renew("resource", first, 50ms, now + 76ms));
+  EXPECT_FALSE(table.release("resource", first, now + 76ms));
+  EXPECT_TRUE(table.release("resource", second, now + 76ms));
+  EXPECT_FALSE(table.nextDeadline().has_value());
+}
+
+TEST(TCPStoreLeaseTableTest, PurgesExpiredLeasesInDeadlineOrder) {
+  using namespace std::chrono_literals;
+  c10d::detail::TCPStoreLeaseTable table;
+  const c10d::detail::TCPStoreLeaseTable::TimePoint now{};
+  for (int i = 0; i < 2000; ++i) {
+    const auto key = std::to_string(i);
+    const auto token = table.acquire(key, key, 1ms, now);
+    ASSERT_TRUE(table.renew(key, token, 5ms, now));
+  }
+  table.expire(now + 1ms);
+  EXPECT_EQ(table.nextDeadline(), now + 5ms);
+  table.expire(now + 5ms);
+  EXPECT_FALSE(table.nextDeadline().has_value());
+}
+
 constexpr int64_t kShortStoreTimeoutMillis = 100;
 constexpr int defaultTimeout = 20;
 

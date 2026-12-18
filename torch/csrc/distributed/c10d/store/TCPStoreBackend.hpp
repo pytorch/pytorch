@@ -18,6 +18,9 @@ namespace c10d::detail {
 // Magic number for client validation.
 static const uint32_t validationMagicNumber = 0x3C85F7CE;
 
+inline constexpr uint32_t kLeaseCapabilityProbe = 0x47C6BD4F;
+inline constexpr uint32_t kLeaseCapabilityReply = 0xB83942B0;
+
 enum class QueryType : uint8_t {
   VALIDATE,
   SET,
@@ -38,7 +41,10 @@ enum class QueryType : uint8_t {
   QUEUE_LEN,
   LIST_KEYS,
   BARRIER,
+  LEASE,
 };
+
+enum class LeaseAction : uint8_t { ACQUIRE, RENEW, RELEASE, FENCED_SET };
 
 enum class CheckResponseType : uint8_t { READY, NOT_READY };
 
