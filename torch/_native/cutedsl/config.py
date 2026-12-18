@@ -28,7 +28,7 @@ TRANSPOSE_PACKED_TILE = 32
 TRANSPOSE_GRID_LIMIT = 65535
 COPY_DENSE_MIN_BYTES = 64 * 1024 * 1024
 COPY_DENSE_WORK_PER_THREAD = 8
-# Threads per block and vectors per thread, by input dtype.
+# Fixed B200 copy presets (threads per block, vectors per thread) by source dtype.
 COPY_CONVERSION_LAUNCH = {"bfloat16": (128, 2), "float32": (128, 4)}
 TRANSPOSE_PAYLOAD_THREADS = 128
 TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD = 2

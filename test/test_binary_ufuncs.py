@@ -1522,7 +1522,7 @@ class TestBinaryUfuncsDevice(TestCase):
 
     @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16)
-    @dtypesIfCUDA(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
     @parametrize("host", (False, subtest(True, decorators=[onlyCUDA])))
     @parametrize("explicit_mode", (False, True))
     @parametrize("edges", (False, subtest(True, decorators=[onlyCUDA])))
