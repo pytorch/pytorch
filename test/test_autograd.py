@@ -8620,6 +8620,79 @@ Done""",
         checkpoint(Test.apply, a, b, use_reentrant=False).backward()
         self.assertIs(b, x_backward)
 
+    @parametrize("nested", [False, True])
+    def test_checkpointing_recomputes_forward_grad(self, nested):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        def run(checkpointed):
+            x = torch.arange(1.0, 5.0, requires_grad=True)
+            dx = torch.arange(5.0, 9.0, requires_grad=True)
+            weight = torch.tensor(1.7, requires_grad=True)
+            tangents = []
+
+            def inner(x):
+                y = x * weight
+                tangent = fwAD.unpack_dual(y).tangent
+                if tangent is not None:
+                    tangents.append(StorageWeakRef(tangent.untyped_storage()))
+                return y.square()
+
+            def fn(x):
+                if nested and checkpointed:
+                    return checkpoint(inner, x.sin(), use_reentrant=False)
+                return inner(x.sin() if nested else x)
+
+            with fwAD.dual_level():
+                x_dual = fwAD.make_dual(x, dx)
+                if checkpointed:
+                    out = checkpoint(fn, x_dual, use_reentrant=False)
+                    self.assertEqual(len(tangents), 1)
+                    self.assertTrue(tangents[0].expired())
+                else:
+                    out = fn(x_dual)
+                    self.assertEqual(len(tangents), 1)
+                    self.assertFalse(tangents[0].expired())
+
+                primal, tangent = fwAD.unpack_dual(out)
+                reverse = torch.autograd.grad(
+                    out.sum(), (x, weight), retain_graph=True, create_graph=True
+                )
+                forward_over_reverse = tuple(fwAD.unpack_dual(g).tangent for g in reverse)
+                reverse_over_forward = torch.autograd.grad(
+                    tangent.sum(), (x, dx, weight)
+                )
+                return primal, tangent, forward_over_reverse, reverse_over_forward
+
+        self.assertEqual(run(True), run(False))
+
+    def test_checkpointing_does_not_reuse_expired_forward_grad_level(self):
+        x = torch.tensor(2.0, requires_grad=True)
+        factor = torch.tensor(3.0, requires_grad=True)
+
+        def fn(x):
+            return x * dual_factor
+
+        with fwAD.dual_level():
+            dual_factor = fwAD.make_dual(factor, torch.tensor(7.0))
+            out = checkpoint(fn, x, use_reentrant=False)
+
+        with fwAD.dual_level():
+            dual_factor = fwAD.make_dual(factor, torch.tensor(11.0))
+            (grad,) = torch.autograd.grad(out, x)
+            primal, tangent = fwAD.unpack_dual(grad)
+            self.assertEqual(primal, factor)
+            self.assertIsNone(tangent)
+
+    def test_saved_tensor_hooks_preserve_original_forward_grad(self):
+        x = torch.arange(1.0, 5.0, requires_grad=True)
+        dx = torch.arange(5.0, 9.0)
+        with fwAD.dual_level():
+            dual = fwAD.make_dual(x, dx)
+            with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, lambda x: x):
+                out = dual.square().sum()
+            (grad,) = torch.autograd.grad(out, x)
+            self.assertEqual(fwAD.unpack_dual(grad).tangent, 2 * dx)
+
     def test_checkpointing_without_reentrant_correct_grad(self):
         """
         Verifies that correct gradients are calculated for checkpoint

@@ -23,6 +23,10 @@ struct TORCH_API SavedVariableHooks {
   virtual std::optional<c10::SafePyObject> retrieve_unpack_hook() const {
     return std::nullopt;
   }
+  // Checkpoint unpack hooks can recompute a saved tensor's forward tangent.
+  virtual bool recomputes_forward_grad() const {
+    return false;
+  }
 };
 
 } // namespace torch::autograd

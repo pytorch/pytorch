@@ -1293,7 +1293,13 @@ class _recomputation_hook(_checkpoint_internal_hook):
         # with `.compile()` so we disable
         @torch._dynamo.disable
         def pack_hook(x):
-            x = x.detach() if x.requires_grad else x
+            if x.requires_grad:
+                # Drop the recomputed backward history without dropping the
+                # tangent that the original saved tensor needs on unpack.
+                _, tangent = torch.autograd.forward_ad.unpack_dual(x)
+                x = x.detach()
+                if tangent is not None:
+                    x = torch.autograd.forward_ad.make_dual(x, tangent)
             target_frame = target_frame_ref()
             if target_frame is None:
                 raise AssertionError("Internal error: target_frame reference is None")
@@ -1409,6 +1415,7 @@ class _checkpoint_hook(_checkpoint_internal_hook):
             return ret
 
         pack_hook._checkpoint_internal = True  # type: ignore[attr-defined]
+        pack_hook._checkpoint_recomputes_forward_grad = True  # type: ignore[attr-defined]
         if frame.unpack_error_cb is not None:
             def unpack_hook_with_error_cb(holder):
                 try:

@@ -121,6 +121,7 @@ class TORCH_API SavedVariable {
   bool saved_original_ = false;
   bool is_leaf_ = false;
   bool is_output_ = false;
+  bool use_unpack_hook_fw_grad_ = false;
 
   // Hooks are a pair of functions pack_hook/unpack_hook that provides
   // fine-grained control over how the SavedVariable should save its data.
@@ -138,7 +139,8 @@ class TORCH_API SavedVariable {
   c10::intrusive_ptr<Node> grad_accumulator_;
   bool requires_grad_ = false;
 
-  void save_metadata(const Variable& data);
+  void save_metadata(
+      const Variable& data, const SavedVariableHooks* hooks = nullptr);
   static std::unique_ptr<SavedVariableHooks> get_default_hooks();
   void set_hooks_and_pack_data(
       std::unique_ptr<SavedVariableHooks>&& hooks,
