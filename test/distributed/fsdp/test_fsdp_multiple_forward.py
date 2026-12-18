@@ -1,6 +1,5 @@
 # Owner(s): ["oncall: distributed"]
 import sys
-import unittest
 
 import torch
 from torch import distributed as dist
@@ -30,13 +29,13 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class Model(Module):
-    def __init__(self, wrap_fsdp, device):
+    def __init__(self, wrap_fsdp):
         super().__init__()
         # keep everything deterministic for model initialization
         torch.manual_seed(0)
         self.inner = Linear(4, 4)
         if wrap_fsdp:
-            self.inner = FSDP(self.inner, device_id=device)
+            self.inner = FSDP(self.inner)
         self.outer = Linear(4, 5)
 
     def forward(self, x):
@@ -49,26 +48,16 @@ class Model(Module):
 class TestMultiForward(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
-
-    def _dist_train(self, device, wrap_fsdp):
+    def _dist_train(self, device_type, wrap_fsdp):
         # keep everything deterministic for input data
         torch.manual_seed(0)
-        model = Model(wrap_fsdp, device).to(device)
+        model = Model(wrap_fsdp).to(device_type)
         if wrap_fsdp:
-            model = FSDP(model, device_id=device)
+            model = FSDP(model)
         else:
-            model = DistributedDataParallel(model, device_ids=[device.index])
+            model = DistributedDataParallel(model)
         optim = SGD(model.parameters(), lr=0.1)
-        in_data = torch.rand(64, 4).to(device)
+        in_data = torch.rand(64, 4).to(device_type)
         in_data.requires_grad = True
         for _ in range(3):
             out = model(in_data)
@@ -81,11 +70,11 @@ class TestMultiForward(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_multi_forward(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device_type = torch.device(device).type
         # DDP
-        ddp_state = self._dist_train(device, wrap_fsdp=False)
+        ddp_state = self._dist_train(device_type, wrap_fsdp=False)
         # FSDP
-        fsdp_state = self._dist_train(device, wrap_fsdp=True)
+        fsdp_state = self._dist_train(device_type, wrap_fsdp=True)
         self.assertEqual(ddp_state, fsdp_state)
 
 
