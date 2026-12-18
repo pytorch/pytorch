@@ -320,6 +320,29 @@ def gen_alias_from_base(
     *,
     replay_views: bool,
 ) -> Tensor:
+    out = _gen_alias_from_base(
+        aliased_base_tensor,
+        target_meta_tensor,
+        target_requires_grad,
+        target_view_meta_sequence,
+        replay_views=replay_views,
+    )
+    # Neither view replay nor as_strided carry the conj and neg bits of the target.
+    if out.is_conj() != target_meta_tensor.is_conj():
+        out = out._conj()
+    if out.is_neg() != target_meta_tensor.is_neg():
+        out = out._neg_view()
+    return out
+
+
+def _gen_alias_from_base(
+    aliased_base_tensor: Tensor,
+    target_meta_tensor: Tensor,
+    target_requires_grad: bool,
+    target_view_meta_sequence: ViewMetaSequence | None = None,
+    *,
+    replay_views: bool,
+) -> Tensor:
     # Patch the correct requires_grad field of the output tensor, depending on whether:
     # (i) the reconstructed output (out) was came from a tensor that requires grad or not;
     # and (ii) the concrete returned output does require grad or not.

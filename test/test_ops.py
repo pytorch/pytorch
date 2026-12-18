@@ -2397,6 +2397,8 @@ class TestMathBits(TestCase):
     # This test only runs for C -> R and C -> C functions
     # TODO: add tests for `R->C` functions
     # Note: This test runs for functions that take both tensors and tensorlists as input.
+    # The backward is retained, which compiled code with donated buffers can't run.
+    @torch._functorch.config.patch(donated_buffer=False)
     def _test_math_view(
         self,
         device,

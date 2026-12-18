@@ -3057,6 +3057,11 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
         _warn_complex_not_supported()
         return True
 
+    # Generated code reads raw storage and ignores the neg bit, but eager kernels honor it.
+    # (The conj bit only exists on complex tensors, which fall back above.)
+    if t.is_neg():
+        return True
+
     if t.is_meta:
         return True
 
