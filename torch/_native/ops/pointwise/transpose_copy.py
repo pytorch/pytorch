@@ -12,6 +12,12 @@ import torch
 from ...cutedsl import launch as _L
 from ...cutedsl.compat import SmemAllocator
 from ...cutedsl.config import (
+    TRANSPOSE_GRID_LIMIT as _GRID_LIMIT,
+    TRANSPOSE_PACKED_TILE as _PACKED_TILE,
+    TRANSPOSE_PAYLOAD_CHUNK as _PAYLOAD_CHUNK,
+    TRANSPOSE_PAYLOAD_THREADS as _PAYLOAD_THREADS,
+    TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD as _PAYLOAD_VECTORS_PER_THREAD,
+    TRANSPOSE_TILE as _TILE,
     TRANSPOSE_TMA_MIN_ELEMS as _TMA_MIN_ELEMS,
     TRANSPOSE_VECTOR_MIN_BYTES as _VECTOR_MIN_BYTES,
 )
@@ -42,9 +48,6 @@ if TYPE_CHECKING:
     from .transpose_tma import _TmaTranspose
 
 
-_PAYLOAD_THREADS = 128
-_PAYLOAD_VECTORS_PER_THREAD = 2
-_PAYLOAD_CHUNK = _PAYLOAD_THREADS * _PAYLOAD_VECTORS_PER_THREAD
 _PLANS: dict[CacheKey, "Function"] = {}
 
 _TORCH_WORD: dict[int, torch.dtype] = {
@@ -366,7 +369,7 @@ def _tiled_view(
 
 
 def _layout_tile(word_size: int, packed: bool) -> int:
-    return 32 if (packed and word_size < 4) or word_size >= 8 else 64
+    return _PACKED_TILE if (packed and word_size < 4) or word_size >= 8 else _TILE
 
 
 def tiled_kernel(
@@ -581,13 +584,15 @@ def _indexing_supported(
             else (rows + rows_per_block - 1) // rows_per_block
         )
         return grid <= 2**31 - 1
-    tile = 64 if plan.path == "tma" else _layout_tile(plan.word_size, plan.vectorized)
+    tile = (
+        _TILE if plan.path == "tma" else _layout_tile(plan.word_size, plan.vectorized)
+    )
     pack = 4 // plan.word_size if plan.vectorized else 1
     x, y = (b, a) if plan.path == "tma" else (a // pack, b // pack)
     return (
         (x + tile - 1) // tile <= 2**31 - 1
-        and (y + tile - 1) // tile <= 65535
-        and outer * middle <= 65535
+        and (y + tile - 1) // tile <= _GRID_LIMIT
+        and outer * middle <= _GRID_LIMIT
     )
 
 

@@ -621,6 +621,16 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
     return x
 
 
+@cute.jit
+def _copy_negative(x: StorageScalar, negate: Int32) -> StorageScalar:
+    return -x if negate else x
+
+
+@cute.jit
+def _copy_bits(x: StorageScalar, mask: StorageScalar) -> StorageScalar:
+    return x ^ mask
+
+
 class _CopyValue:
     __name__ = "copy_value"
     output: type[cutlass.Numeric]

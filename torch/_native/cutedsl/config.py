@@ -23,8 +23,18 @@ TMA_THREADS = 128
 TMA_SMEM_ALIGNMENT = 1024
 RNG_BLOCK = 256
 ITERATION_DIMS = 32
+TRANSPOSE_TILE = 64
+TRANSPOSE_PACKED_TILE = 32
+TRANSPOSE_GRID_LIMIT = 65535
+COPY_DENSE_MIN_BYTES = 64 * 1024 * 1024
+COPY_DENSE_WORK_PER_THREAD = 8
 # Fixed B200 copy presets (threads per block, vectors per thread) by source dtype.
 COPY_CONVERSION_LAUNCH = {"bfloat16": (128, 2), "float32": (128, 4)}
+TRANSPOSE_PAYLOAD_THREADS = 128
+TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD = 2
+TRANSPOSE_PAYLOAD_CHUNK = (
+    TRANSPOSE_PAYLOAD_THREADS * TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD
+)
 TRANSPOSE_VECTOR_MIN_BYTES = {1: 256 * 1024, 2: 256 * 1024, 4: 4 * 1024 * 1024}
 TRANSPOSE_TMA_MIN_ELEMS = {1: 4 * 1024 * 1024, 2: 4 * 1024 * 1024, 4: 32 * 1024 * 1024}
 
@@ -34,6 +44,22 @@ def pointwise_aot_archs() -> tuple[str, ...]:
         f"sm_{major * 10}{'f' if major >= 10 else ''}"
         for major in POINTWISE_ARCH_MAJORS
     )
+
+
+def pointwise_aot_arch_check() -> str:
+    allowed = " || ".join(
+        f"(_naot_props->major == {major} && _naot_props->minor == {minor})"
+        for major, minor in _POINTWISE_PRODUCTION_CAPABILITIES
+    )
+    testing = " || ".join(
+        f"(_naot_props->major == {major} && _naot_props->minor == {minor})"
+        for major, minor in _POINTWISE_TEST_CAPABILITIES
+    )
+    return f"""if (!({allowed})) {{
+  if (!({testing})) return false;
+  if (!c10::utils::check_env("TORCH_NATIVE_POINTWISE_TESTING").value_or(false)) return false;
+}}
+"""
 
 
 # B200 graph measurements retain the smallest set within 1% of existing presets.
