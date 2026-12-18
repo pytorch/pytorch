@@ -1823,7 +1823,7 @@ def _compile(
         annotation_str = "Torch-Compiled Region: " + compile_id_str
         guarded_code = GuardedCode(
             out_code,
-            check_fn.guard_manager,  # type: ignore[arg-type]
+            check_fn.guard_manager,
             compile_id,
             annotation_str,
         )
