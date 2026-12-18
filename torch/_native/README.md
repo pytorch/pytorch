@@ -14,6 +14,8 @@ Each override is described by **two callables**: a predicate (`cond`) and an imp
 
 For overrides that always apply (no predicate), pass `unconditional_override=True` and omit `cond` (or pass `None`).
 
+For `Negative`, `Conjugate`, and `ZeroTensor`, overrides inherit the original operator's fallthrough. When a key falls through, the condition and implementation receive the lazy tensor. Decline unsupported views in the condition or preserve their logical values in the implementation.
+
 ## A Note on Imports
 
 All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
