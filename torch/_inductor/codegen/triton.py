@@ -3851,6 +3851,12 @@ def _max_autotune_reduction() -> bool:
     return config.max_autotune_pointwise
 
 
+def _max_autotune_foreach() -> bool:
+    if config.max_autotune_foreach is not None:
+        return config.max_autotune_foreach
+    return config.max_autotune_pointwise
+
+
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     """A class to represent a triton kernel and helpers to generate
     triton kernel programmatically
@@ -8615,6 +8621,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "max_autotune": config.max_autotune,
             "max_autotune_pointwise": config.max_autotune_pointwise,
             "max_autotune_reduction": _max_autotune_reduction(),
+            "max_autotune_foreach": _max_autotune_foreach(),
             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
             "spill_threshold": config.triton.spill_threshold,
             "store_cubin": config.triton.store_cubin,

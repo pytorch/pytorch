@@ -6031,9 +6031,10 @@ def foreach(
     configs = []
 
     # Naive autotuning path for num_warps
-    if not (
-        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
-    ):
+    max_autotune_foreach = inductor_meta.get("max_autotune_foreach")
+    if max_autotune_foreach is None:
+        max_autotune_foreach = inductor_meta.get("max_autotune_pointwise")
+    if not (inductor_meta.get("max_autotune") or max_autotune_foreach):
         configs.append(triton.Config({}, num_stages=1, num_warps=8))
     else:
         for warps in [1, 2, 4, 8]:
