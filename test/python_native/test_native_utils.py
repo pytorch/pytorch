@@ -9,6 +9,8 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     skipIfRocm,
     skipIfTorchDynamo,
@@ -118,7 +120,10 @@ class TestNativeUtils(TestCase):
             self.assertEqual(query.call_count, 1, "the arch query was repeated")
 
     @skipIfRocm
-    def test_device_ok_honours_the_callers_set(self):
+    @parametrize("capability", ((10, 0), (10, 3), (10, 7), (11, 0)))
+    def test_device_ok_honours_the_callers_set(
+        self, capability: tuple[int, int]
+    ) -> None:
         # The caller's accepted set belongs in the cache key because families differ. In
         # particular, (9, 10, 12) must reject Thor (SM 11.0).
         from unittest.mock import patch
@@ -129,9 +134,14 @@ class TestNativeUtils(TestCase):
         cap._arch_ok.cache_clear()
         with FakeTensorMode():
             x = torch.empty(2, device="cuda")
-        with patch.object(torch.cuda, "get_device_capability", return_value=(11, 0)):
-            self.assertFalse(cap.device_ok(x, (9, 10, 12)))
-            self.assertTrue(cap.device_ok(x, (11,)), "the (9,10,12) answer was reused")
+        with patch.object(torch.cuda, "get_device_capability", return_value=capability):
+            self.assertEqual(cap.device_ok(x, (9, 10, 12)), capability[0] == 10)
+            self.assertTrue(cap.device_ok(x, (capability[0],)))
+            self.assertEqual(
+                cap.device_ok(x, (10,), capabilities=((10, 7),)),
+                capability == (10, 7),
+            )
+            self.assertFalse(cap.device_ok(x, (10,), capabilities=()))
 
     def test_on_current_device_never_raises(self):
         # Conditions must return False rather than raise, or the dispatcher cannot fall back.
@@ -177,6 +187,8 @@ class TestNativeUtils(TestCase):
             self.assertFalse(cap.device_ok(x, (9, 10, 12)))
             self.assertFalse(cap.on_current_device(x))
 
+
+instantiate_parametrized_tests(TestNativeUtils)
 
 if __name__ == "__main__":
     run_tests()

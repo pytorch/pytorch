@@ -1,6 +1,7 @@
 # Typed scalar functors; narrow floating arithmetic uses FP32 intermediates.
 
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import (
     BFloat16,
@@ -11,11 +12,12 @@ from cutlass import (
     Float64,
     Int32,
     Int64,
+    Integer,
 )
 from cutlass._mlir.dialects import arith
 
 from ...cutedsl import fpbits as _fpbits, math as _math, minmax as _mm
-from ...cutedsl.types import ComputeScalar, MathFn, StorageScalar
+from ...cutedsl.types import ComputeScalar, MathFn, OutputScalar, StorageScalar
 from .signature import Functor
 
 
@@ -131,7 +133,7 @@ def _rad2deg(x: StorageScalar) -> ComputeScalar:
 
 
 @cute.jit
-def _logaddexp(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+def _logaddexp(x: OutputScalar, y: OutputScalar) -> ComputeScalar:
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x
     m = x if x > y else y  # noqa: FURB136 -- preserve NaNs and ties
@@ -156,8 +158,35 @@ def _hypot(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _pow(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
-    x, y = _opmath(x), _opmath(y)
-    return cute.math.pow(x, y)
+    if const_expr(x.__class__ is BFloat16 and y.__class__ is BFloat16):
+        return _math.pow_bfloat16(x, y)
+    else:
+        x, y = _opmath(x), _opmath(y)
+        return cute.math.pow(x, y)
+
+
+@cute.jit
+def _pow_cpu(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+    a, b = _opmath(x), _opmath(y)
+    result = a.__class__(0)
+    if b == 0.5:
+        result = cute.math.sqrt(a)
+    elif b == -0.5:
+        result = cute.math.rsqrt(a)
+    elif b == -1:
+        result = _math.divide_rn(a.__class__(1), a)
+    elif b == 2 or b == 3 or b == -2:
+        # Native half/BF16 multiplication rounds the square before reuse.
+        square = x.__class__(a * a)
+        if b == 3:
+            result = _opmath(x.__class__(_opmath(square) * a))
+        elif b == -2:
+            result = _math.divide_rn(a.__class__(1), _opmath(square))
+        else:
+            result = _opmath(square)
+    else:
+        result = _pow(x, y)
+    return result
 
 
 @cute.jit
@@ -222,7 +251,7 @@ def _hardsigmoid(x: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _threshold(
-    x: StorageScalar, threshold: StorageScalar, value: StorageScalar
+    x: OutputScalar, threshold: OutputScalar, value: OutputScalar
 ) -> ComputeScalar:
     x = _opmath(x)
     threshold, value = _opmath(threshold), _opmath(value)
@@ -419,6 +448,62 @@ def _remainder_int(x: StorageScalar, y: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
+def _floor_floating(
+    a: ComputeScalar,
+    b: ComputeScalar,
+    storage: cutlass.Constexpr,
+    reciprocal: cutlass.Constexpr,
+) -> StorageScalar:
+    result = storage(_math.divide_rn(a, b))
+    if b != 0:
+        mod = _math.fmod(a, b)
+        div = (
+            (a - mod) * _math.divide_rn(b.__class__(1), b)
+            if const_expr(reciprocal)
+            else _math.divide_rn(a - mod, b)
+        )
+        if mod != 0 and (b < 0) != (mod < 0):
+            div -= div.__class__(1)
+        if div != 0:
+            result = storage(cute.math.floor(div))
+            if div - _opmath(result) > div.__class__(0.5):
+                result = storage(_opmath(result) + div.__class__(1))
+        else:
+            result = _fpbits.copysign(storage(0), storage(_math.divide_rn(a, b)))
+    return result
+
+
+@cute.jit
+def _floor_divide(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _floor_divide_int(x, y)
+    return _floor_floating(_opmath(x), _opmath(y), x.__class__, False)
+
+
+@cute.jit
+def _floor_divide_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _floor_divide_int(x, y)
+    return _floor_floating(_opmath(x), y, x.__class__, True)
+
+
+@cute.jit
+def _div_trunc(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _div_trunc_int(x, y)
+    value = x.__class__(_math.divide_rn(_opmath(x), _opmath(y)))
+    return x.__class__(cute.math.trunc(_opmath(value)))
+
+
+@cute.jit
+def _div_trunc_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    if const_expr(isinstance(x, Integer)):
+        return _div_trunc_int(x, y)
+    value = _opmath(x) * _math.divide_rn(y.__class__(1), y)
+    return x.__class__(cute.math.trunc(value))
+
+
+@cute.jit
 def _floor_divide_int(x: StorageScalar, y: StorageScalar) -> StorageScalar:
     z = x.__class__(0)
     valid = y != z
@@ -503,7 +588,7 @@ def _bitwise_not(x: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
-def _bitwise_left_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+def _bitwise_left_shift(x: OutputScalar, y: OutputScalar) -> OutputScalar:
     valid = y >= y.__class__(0) and y < y.__class__(x.__class__.width)
     value = x if valid else x.__class__(0)
     # Bound the shift count even when its result is masked out.
@@ -512,14 +597,14 @@ def _bitwise_left_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
-def _bitwise_right_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+def _bitwise_right_shift(x: OutputScalar, y: OutputScalar) -> OutputScalar:
     result = (
-        x >> (x.__class__.width - 1)
+        x.__class__(x >> (x.__class__.width - 1))
         if const_expr(x.__class__.signed)
         else x.__class__(0)
     )
     if y >= 0 and y < x.__class__.width:
-        result = x >> y
+        result = x.__class__(x >> y)
     return result
 
 
@@ -614,7 +699,7 @@ def _heaviside(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 
 @cute.jit
-def _logaddexp2(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+def _logaddexp2(x: OutputScalar, y: OutputScalar) -> ComputeScalar:
     # Use the stable base-2 form, preserving equal infinities as in _logaddexp.
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x
