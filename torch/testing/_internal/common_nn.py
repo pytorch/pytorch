@@ -58,8 +58,9 @@ module_tests = [
         reference_fn=lambda i, p, _: torch.mm(i, p[0].t()) + p[1].view(1, -1).expand(4, 8),
         with_tf32=True,
         # See no_bias variant below for rationale; same K=10 shape, seed-
-        # dependent realization near the AMD XF32 envelope (issue #155216).
-        tf32_precision=0.01 if TEST_WITH_ROCM else 0.005,
+        # dependent realization near the AMD XF32 / XPU oneDNN TF32 RTZ
+        # envelope (~6.2e-3 on XPU Max 1100; issue #155216).
+        tf32_precision=0.01 if TEST_WITH_ROCM or TEST_XPU else 0.005,
         default_dtype=torch.double,
     ),
     dict(
@@ -70,10 +71,11 @@ module_tests = [
         desc='no_bias',
         reference_fn=lambda i, p, _: torch.mm(i, p[0].t()),
         with_tf32=True,
-        # AMD XF32 at K=10 sits right at the 0.005 envelope (ideal 5.2e-3;
-        # ideal NV-TF32 2.3e-3). ROCm tolerance relaxed to cover the
+        # AMD XF32 and XPU oneDNN TF32 (RTZ truncation) at K=10 sit right at
+        # the 0.005 envelope (ideal 5.2e-3, ~5.8e-3 on XPU Max 1100; ideal
+        # NV-TF32 2.3e-3). ROCm/XPU tolerance relaxed to cover the
         # seed-dependent realization; see https://github.com/jeffdaily/tf32_analysis.
-        tf32_precision=0.01 if TEST_WITH_ROCM else 0.005,
+        tf32_precision=0.01 if TEST_WITH_ROCM or TEST_XPU else 0.005,
         default_dtype=torch.double,
     ),
     dict(
@@ -1450,7 +1452,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1468,7 +1470,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).stride({2, 2}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1477,7 +1479,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).padding({1, 1}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1486,7 +1488,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {2, 2}).dilation({2, 2}).groups(4)',
             input_size=(2, 4, 5, 5),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
