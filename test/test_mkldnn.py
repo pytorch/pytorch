@@ -692,6 +692,18 @@ class TestMkldnn(TestCase):
         self._test_prelu_base(torch.Size([16, 64, 112, 112, 1]), 1)
         self._test_prelu_base(torch.Size([16, 64, 112, 112, 1]), 64)
 
+    def test_prelu_kernel_1d_input(self):
+        # 1-D input with a weight of a different ndim must not write a channel dim
+        x = torch.randn(7)
+        w = torch.full((1, 1), 0.25)
+        grad = torch.randn(7)
+        y = torch._prelu_kernel(x.to_mkldnn(), w)
+        self.assertEqual(y.to_dense(), torch._prelu_kernel(x, w.reshape(1)))
+        gx, gw = torch.ops.aten._prelu_kernel_backward(grad.to_mkldnn(), x.to_mkldnn(), w)
+        ref_gx, ref_gw = torch.ops.aten._prelu_kernel_backward(grad, x, w.reshape(1))
+        self.assertEqual(gx.to_dense(), ref_gx)
+        self.assertEqual(gw, ref_gw.sum().reshape_as(w))
+
     @unittest.skipIf(IS_WINDOWS, "Limit support for bf16 path")
     def _test_prelu_bf16_base(self, size, num_channels):
         if torch.ops.mkldnn._is_mkldnn_bf16_supported():
@@ -1421,6 +1433,28 @@ class TestMkldnn(TestCase):
 
         self.assertIs(packed.zero_(), packed)
         self.assertEqual(packed.to_dense(), torch.zeros_like(weight))
+
+    def test_reorder_conv_weight_invalid_input_size(self):
+        msg = "Expected input size with"
+        weight = torch.randn(8, 3, 3, 3)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch._C._nn.mkldnn_reorder_conv2d_weight(
+                weight.to_mkldnn(), (1, 1), (1, 1), (1, 1), 1, (1, 3))
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch._C._nn.mkldnn_reorder_conv3d_weight(
+                torch.randn(8, 3, 3, 3, 3).to_mkldnn(), (1, 1, 1), (1, 1, 1), (1, 1, 1), 1, (1, 3, 8))
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.mkldnn._reorder_convolution_weight(
+                weight, (1, 1), (1, 1), (1, 1), 1, (1, 3))
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.mkldnn._reorder_convolution_transpose_weight(
+                torch.randn(3, 8, 3, 3), (1, 1), (0, 0), (1, 1), (1, 1), 1, (1, 3))
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch._C._nn.mkldnn_reorder_conv2d_weight(
+                weight.to_mkldnn(), (1, 1), (1, 1), (1, 1), 1, (1, 3, 8, 8, 8))
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.mkldnn._reorder_convolution_transpose_weight(
+                torch.randn(3, 8, 3, 3), (1, 1), (0, 0), (1, 1), (1, 1), 1, (1, 3, 8, 8, 8))
 
     def test_is_mkldnn(self):
         x = torch.randn(1, dtype=torch.float32)
