@@ -92,7 +92,10 @@ FunctionalStorageImpl::FunctionalStorageImpl(const Tensor& base)
       GetAllocator(kMeta),
       /*resizable=*/true
     ),
-    base_(base)
+    base_(base),
+    initially_contiguous_(
+        !base.unsafeGetTensorImpl()->has_symbolic_sizes_strides() &&
+        base.layout() == kStrided && !base.is_nested() && base.is_contiguous())
 {
   // SparseTensorImpl has no storage, so we cannot query its nbytes.
   // (original_storage_size is only used for storage resizing in fsdp anyway, which does not apply to sparse)

@@ -188,6 +188,9 @@ struct TORCH_API FunctionalStorageImpl : public c10::StorageImpl {
   const Tensor& base() {
     return base_;
   }
+  bool has_contiguous_base() const {
+    return initially_contiguous_ && base_.is_contiguous();
+  }
   size_t generation() const {
     return generation_;
   }
@@ -265,6 +268,9 @@ struct TORCH_API FunctionalStorageImpl : public c10::StorageImpl {
   // If frozen, no more mutations are allowed on this storage.  Once frozen, a
   // storage cannot be unfrozen.
   bool frozen_ = false;
+  // A functional update can replace a strided base with a contiguous copy.
+  // The copy's layout alone cannot establish the original storage order.
+  const bool initially_contiguous_;
 
   // These mutation counters are bumped on the storage
   // whenever a FunctionalTensorWrapper experiences a mutation.
