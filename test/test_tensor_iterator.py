@@ -1,6 +1,8 @@
 # Owner(s): ["module: tests"]
 
 import gc
+import warnings
+from typing import Any
 
 import torch
 from torch._tensor_iterator import (
@@ -19,16 +21,97 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
 )
 
 
+@instantiate_parametrized_tests
 class TestTensorIteratorBuild(TestCase):
     """Build-pipeline tests that don't depend on a particular device type."""
 
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("dtype", (torch.uint8, torch.float32))
+    @parametrize(
+        "shape,strides,source_meta,out_kind",
+        (
+            ((2**31 + 17,), (1,), True, "meta"),
+            ((2**31 + 17,), (0,), True, "meta"),
+            ((3, 7), (2**31 + 16, 2), True, "meta"),
+            ((2**31 + 17,), (0,), False, "meta"),
+            ((3, 7), (7, 1), False, "meta_gapped"),
+            ((3, 2**31 + 17), (1, 0), False, "cpu"),
+            ((1, 2**31 + 17), (0, 0), True, "reduction"),
+        ),
+    )
+    def test_32bit_subiterators(
+        self,
+        dtype: torch.dtype,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        source_meta: bool,
+        out_kind: str,
+    ) -> None:
+        if source_meta:
+            value = torch.empty_strided(shape, strides, dtype=dtype, device="meta")
+        else:
+            span = sum((size - 1) * stride for size, stride in zip(shape, strides))
+            value = torch.arange(span + 2, dtype=dtype).as_strided(shape, strides, 1)
+        if out_kind == "cpu":
+            out = torch.zeros((3, 1), dtype=dtype).expand(shape)
+        elif out_kind == "meta_gapped":
+            out = torch.empty_strided(
+                shape, (2**31 + 16, 1), dtype=dtype, device="meta"
+            )
+        else:
+            out = torch.empty(
+                (1, 1) if out_kind == "reduction" else shape, dtype=dtype, device="meta"
+            )
+        iterator = TensorIterator(
+            outputs=[out],
+            const_inputs=[value],
+            check_all_same_device=False,
+            check_mem_overlap=False,
+            resize_outputs=False,
+            is_reduction=out_kind == "reduction",
+        )
+        original_shape = tuple(iterator.shape)
+        self.assertFalse(iterator.can_use_32bit_indexing)
+        chunks = iterator.with_32bit_indexing()
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(chunk.numel for chunk in chunks), value.numel())
+        end = 0
+        for chunk in chunks:
+            self.assertTrue(chunk.can_use_32bit_indexing)
+            position = end
+            coords = []
+            for size in reversed(shape):
+                position, coordinate = divmod(position, size)
+                coords.insert(0, coordinate)
+            for i, tensor in enumerate((out, value)):
+                effective_strides = (
+                    (0,) * len(shape)
+                    if i == 0 and out_kind == "reduction"
+                    else tensor.stride()
+                )
+                offset = sum(c * s for c, s in zip(coords, effective_strides))
+                view = chunk.operand_view(i)
+                self.assertEqual(chunk.data_offset(i), offset)
+                self.assertEqual(
+                    view.storage_offset(), tensor.storage_offset() + offset
+                )
+                self.assertEqual(view.numel(), chunk.numel)
+                if tensor.device.type == "cpu":
+                    self.assertEqual(
+                        view.as_strided((), (), view.storage_offset()),
+                        tensor[tuple(coords)],
+                    )
+            end += chunk.numel
+        self.assertEqual(tuple(iterator.shape), original_shape)
+        self.assertEqual(iterator.data_offset(0), 0)
 
     def test_lifetime_owns_operands(self):
         # Core claim: the iterator wraps operands with the *owning*
@@ -200,13 +283,42 @@ class TestTensorIteratorDevice(TestCase):
         it = TensorIterator(outputs=[None], const_inputs=[a, b])
         self.assertEqual(it.common_dtype, torch.float64)
 
-    def test_resize_outputs(self, device):
+    @parametrize("case", ("empty", "warn", "error", "resize_error"))
+    def test_resize_outputs(self, device: str, case: str) -> None:
         a = torch.zeros(3, 4, device=device)
-        b = torch.zeros(3, 4, device=device)
-        # Pre-allocated zero-element output is reshaped to the broadcast
-        # shape (the docs-recommended pattern for resizable outputs).
-        out = torch.empty(0, device=device)
-        binary_op(out, a, b)
+        b = torch.zeros_like(a)
+        out = torch.empty(0 if case == "empty" else 1, device=device)
+        if case == "resize_error":
+
+            class FailingResize(torch.Tensor):
+                @classmethod
+                def __torch_dispatch__(
+                    cls,
+                    func: torch._ops.OpOverload,
+                    types: tuple[type, ...],
+                    args: tuple[Any, ...] = (),
+                    kwargs: dict[str, Any] | None = None,
+                ) -> Any:
+                    if func is torch.ops.aten.resize_.default:
+                        raise RuntimeError("resize failed")
+                    with torch._C._DisableTorchDispatch():
+                        return func(*args, **(kwargs or {}))
+
+            out = torch.Tensor._make_subclass(FailingResize, out)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            if case == "error":
+                with self.assertRaisesRegex(UserWarning, "was resized"):
+                    binary_op(out, a, b)
+            elif case == "resize_error":
+                with self.assertRaisesRegex(RuntimeError, "resize failed"):
+                    binary_op(out, a, b)
+                return
+            elif case == "warn":
+                with self.assertWarnsRegex(UserWarning, "was resized"):
+                    binary_op(out, a, b)
+            else:
+                binary_op(out, a, b)
         self.assertEqual(tuple(out.shape), (3, 4))
 
     def test_no_resize_outputs(self, device):

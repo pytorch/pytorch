@@ -365,6 +365,9 @@ struct PyWarningHandler {
  public:
   /// See NOTE [ Conversion Cpp Python Warning ] for noexcept justification
   TORCH_PYTHON_API PyWarningHandler() noexcept(true);
+  // Resolve the caller location only when buffered warnings are emitted.
+  TORCH_PYTHON_API explicit PyWarningHandler(int (*get_stacklevel)()) noexcept(
+      true);
   // NOLINTNEXTLINE(bugprone-exception-escape)
   TORCH_PYTHON_API ~PyWarningHandler() noexcept(false);
 
@@ -381,6 +384,7 @@ struct PyWarningHandler {
  private:
   InternalHandler internal_handler_;
   at::WarningHandler* prev_handler_;
+  int (*get_stacklevel_)() = nullptr;
   bool in_exception_{false};
 };
 

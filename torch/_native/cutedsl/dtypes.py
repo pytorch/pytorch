@@ -32,12 +32,16 @@ cute2torch: dict[NumericType, torch.dtype] = {v: k for k, v in torch2cute.items(
 
 def scalar_arg(value: bool | int | float | complex, dtype: torch.dtype) -> Scalar:
     r"""Box scalars with native rounding before narrow floating conversions."""
-    if isinstance(value, int) and dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
+    if (isinstance(value, float) and dtype is torch.float32) or (
+        isinstance(value, int)
+        and dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         value = f32(value)
     if isinstance(value, (int, float)) and dtype in (torch.float16, torch.bfloat16):
         value = round_float(value, dtype)
     return torch2cute[dtype](value)
+
+
+def cpu_scalar_arg(tensor: torch.Tensor, dtype: torch.dtype) -> Scalar:
+    """Use native tensor casts before boxing CPU scalar operands."""
+    return scalar_arg(tensor.to(dtype).item(), dtype)

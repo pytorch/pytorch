@@ -212,6 +212,24 @@ class TensorIterator:
         not requested"; it means inference produced no answer."""
         return self._impl.common_dtype
 
+    @property
+    def can_use_32bit_indexing(self) -> bool:
+        """Whether every operand's element count and byte offsets fit in signed 32 bits."""
+        return self._impl.can_use_32bit_indexing
+
+    def with_32bit_indexing(self) -> list[TensorIterator]:
+        """Return owning subiterators whose counts and offsets fit in signed 32 bits."""
+        chunks = []
+        for impl in self._impl.with_32bit_indexing():
+            chunk = object.__new__(TensorIterator)
+            chunk._impl = impl
+            chunks.append(chunk)
+        return chunks
+
+    def data_offset(self, index: int) -> int:
+        """Return the operand's element displacement from its original storage offset."""
+        return self._impl.data_offset(index)
+
     def tensor(self, index: int) -> torch.Tensor:
         """Return the iterator's current operand at ``index``.
 
@@ -226,6 +244,17 @@ class TensorIterator:
         """Return the iterator's current input. See :meth:`tensor` for the
         promoted-temporary caveat."""
         return self._impl.input(index)
+
+    def operand_view(self, index: int) -> torch.Tensor:
+        """View an operand with iterator geometry; return CPU scalar operands unchanged."""
+        tensor = self.tensor(index)
+        if tensor.device.type == "cpu" and tensor.dim() == 0:
+            return tensor
+        return tensor.as_strided(
+            tuple(reversed(self.shape)),
+            tuple(reversed(self.element_strides(index))),
+            tensor.storage_offset() + self.data_offset(index),
+        )
 
     def output(self, index: int = 0) -> torch.Tensor:
         """Return the iterator's current output. See :meth:`tensor` for the

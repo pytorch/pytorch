@@ -840,10 +840,14 @@ void TensorIteratorBase::narrow(int dim, int64_t start, int64_t size) {
   TORCH_INTERNAL_ASSERT(dim < ndim() && size >= 1);
   shape_[dim] = size;
   view_offsets_[dim] += start;
-  for (auto& op : operands_) {
-    op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+  if (!is_meta_) {
+    for (auto& op : operands_) {
+      if (op.data != nullptr) {
+        op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+      }
+    }
   }
-  if (size == 1 && !is_reduction_) {
+  if (size == 1 && !is_reduction_ && !is_meta_) {
     coalesce_dimensions();
   }
 }
@@ -1317,7 +1321,7 @@ int TensorIteratorBase::get_dim_to_split() const {
   int dim_to_split = -1;
   for (int dim = ndim() - 1; dim >= 0; dim--) {
     const int64_t size = shape_[dim];
-    if (size == 0) {
+    if (size <= 1) {
       continue;
     }
     for (auto& op : operands_) {
@@ -1506,8 +1510,12 @@ void TensorIteratorBase::build(TensorIteratorConfig& config) {
     // allocate the output tensor if it's not provided
     allocate_or_resize_outputs();
     // coalesce adjacent dimensions when possible
+    // Meta splitting retains view_offsets_, which coalescing does not remap.
     if (!is_meta_) coalesce_dimensions();
   }
+
+  // Splitting needs offsets for meta iterators; reductions also index scalar outputs.
+  view_offsets_.assign(ndim() ? ndim() : 1, 0);
 
   if (is_meta_) return;
 
@@ -1540,12 +1548,6 @@ void TensorIteratorBase::build(TensorIteratorConfig& config) {
     }
   }
 
-  // zero out offsets
-  // If the tensor is a scalar, we leave room for it
-  // So index translations in reduction can access
-  // a valid value for the offset
-  int64_t ndim_offsets = (ndim() ? ndim() : 1);
-  view_offsets_.assign(ndim_offsets, 0);
 }
 
 // This is the structured kernels' implementation of set_output.  It is
