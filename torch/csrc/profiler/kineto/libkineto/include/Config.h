@@ -87,6 +87,10 @@ class Config : public AbstractConfig {
     return rocprofDispatchRecordWait_;
   }
 
+  [[nodiscard]] std::chrono::milliseconds cuptiAcquireWait() const {
+    return cuptiAcquireWait_;
+  }
+
   // Whether this trace may trace any device. It covers the GPU tracer, which
   // never runs in a profiler registered without GPU support, and every child
   // profiler that traces a device, which must return no session from
@@ -345,6 +349,10 @@ class Config : public AbstractConfig {
   // Upper bound on how long stopping a ROCm trace waits for kernel dispatch
   // records that are still in flight.
   std::chrono::milliseconds rocprofDispatchRecordWait_{20};
+
+  // Upper bound on how long the start of a trace waits for a CUPTI finalize
+  // or resubscribe that is running on another thread. 0 means not at all.
+  std::chrono::milliseconds cuptiAcquireWait_{250};
 
   // Lets a client keep a trace that requested no device activity away from
   // device tracers, which may be shared with other tools.
