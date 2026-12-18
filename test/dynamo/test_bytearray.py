@@ -2008,6 +2008,7 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             self.assertEqual(a, data + b"d")
             self.assertEqual(y, x + 1)
 
+    @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
     def test_reverse_existing_bytearray_with_export(self):
         def f(value, tensor):
             value.reverse()
@@ -2026,6 +2027,7 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         # The tensor shares the buffer, so the graph must read the new bytes.
         self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
 
+    @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
     def test_copy_existing_bytearray_with_export(self):
         def f(value, tensor):
             tensor.add_(1)
