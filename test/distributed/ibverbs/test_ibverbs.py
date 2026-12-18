@@ -11,8 +11,11 @@ import unittest
 import torch
 
 
-if not torch.distributed.is_available():
-    print("torch.distributed is not available, skipping tests", file=sys.stderr)
+if not torch.distributed.is_available() or not hasattr(torch._C, "_ibverbs_init"):
+    print(
+        "torch.distributed._ibverbs bindings are not available, skipping tests",
+        file=sys.stderr,
+    )
     sys.exit(0)
 
 from torch.cuda._utils import _HAS_CUDA_BINDINGS as HAS_CUDA_BINDINGS
@@ -209,17 +212,15 @@ class TestIbVerbsLoader(TestCase):
         code = (
             "import torch\n"
             "del torch._C._ibverbs_init\n"
-            "from torch.distributed._ibverbs import *\n"
-            "from torch.distributed import _ibverbs as ibverbs\n"
-            "from torch.distributed._ibverbs import mlx5\n"
-            "print(ibverbs.is_available(), ibverbs.has_dmabuf(), mlx5.is_available())\n"
-            "print(issubclass(ibverbs.IbVerbsError, torch.distributed.DistNetworkError))\n"
-            "print(ibverbs.unavailable_reason())\n"
+            "try:\n"
+            "    from torch.distributed import _ibverbs\n"
+            "except ImportError as e:\n"
+            "    print(e)\n"
+            "else:\n"
+            "    raise AssertionError('expected ImportError')\n"
         )
         out = subprocess.check_output([sys.executable, "-c", code], text=True)
-        flags, subclass, reason = out.splitlines()[-3:]
-        self.assertEqual((flags, subclass), ("False False False", "True"))
-        self.assertIn("without ibverbs bindings", reason)
+        self.assertIn("USE_DISTRIBUTED=1", out)
 
     def test_default_access(self):
         self.assertTrue(
