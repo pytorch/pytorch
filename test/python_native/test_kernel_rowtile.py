@@ -113,7 +113,8 @@ class TestKernelRowTile(TestCase):
             kw.setdefault("threads_per_row", 1)
             return tile.TileReduce(trait, f32, "row", n, **kw).row_chains
 
-        self.assertEqual(chains(sum_trait, 16), 16)
+        for n, want in ((8, 8), (9, 16), (16, 16), (24, 24), (25, tile.WARP)):
+            self.assertEqual(chains(sum_trait, n), want)
         # Multi-field, norm and abs-extremum traits would change bits on fewer chains;
         # they, TMA, ragged and multi-thread rows keep WARP.
         self.assertEqual(chains(T.ArgMaxOps(acc=f32), 8), 32)
