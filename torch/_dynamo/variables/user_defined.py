@@ -4832,6 +4832,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         return resolved.call_function(tx, [other], {})
                 break
 
+            # wrapperdescr_call rejects a slot wrapper taken from an unrelated
+            # class, e.g. `__eq__ = str.__eq__` on an int subclass (bpo-37619).
+            if isinstance(method, types.WrapperDescriptorType) and not isinstance(
+                self.value, method.__objclass__
+            ):
+                raise_type_error(
+                    tx,
+                    f"descriptor '{op}' requires a '{method.__objclass__.__name__}' object but received a '{obj_type.__name__}'",
+                )
+
             # C comparison method. For a builtin-container subclass (multiple
             # inheritance) the base VT already implements this type's C-level
             # comparison (e.g. ConstDictVariable for dict, SetVariable for set).
