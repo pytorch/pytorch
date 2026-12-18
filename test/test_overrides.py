@@ -1899,34 +1899,68 @@ class TestTorchFunctionMode(TestCase):
             state = _is_torch_function_all_disabled()
             self.assertFalse(state)
 
-    @parametrize("register", ["register_hook", "register_post_accumulate_grad_hook"])
-    @parametrize("enable_dispatch", [False, True])
-    @skipIfTorchDynamo(msg="checks eager-mode behavior of autograd hooks")
-    def test_subclass_dispatch_in_autograd_hooks(self, register, enable_dispatch):
+    @parametrize(
+        "entrypoint,register",
+        [
+            ("tensor_backward", "register_hook"),
+            ("tensor_backward", "register_post_accumulate_grad_hook"),
+            ("autograd_backward", "register_hook"),
+            ("autograd_backward", "register_post_accumulate_grad_hook"),
+            ("autograd_grad", "register_hook"),
+        ],
+    )
+    @parametrize("dispatch", ["super", "redispatch", "enable_in_hook"])
+    def test_subclass_dispatch_in_autograd_hooks(self, entrypoint, register, dispatch):
+        if dispatch == "enable_in_hook" and TEST_WITH_TORCHDYNAMO:
+            self.skipTest("https://github.com/pytorch/pytorch/issues/182318")
+
+        autograd_funcs = (
+            torch.Tensor.backward,
+            torch.autograd.backward,
+            torch.autograd.grad,
+        )
         calls = []
 
         class A(torch.Tensor):
             @classmethod
             def __torch_function__(cls, func, types, args=(), kwargs=None):
                 calls.append(func.__name__)
+                if dispatch == "redispatch" and func in autograd_funcs:
+                    if kwargs is None:
+                        kwargs = {}
+                    return redispatch_function(func, types, args, kwargs)
                 return super().__torch_function__(func, types, args, kwargs)
 
         operand = A(torch.ones(3))
-        context = torch._C._EnableTorchFunction if enable_dispatch else nullcontext
+        context = (
+            torch._C._EnableTorchFunction
+            if dispatch == "enable_in_hook"
+            else nullcontext
+        )
 
-        def hook(grad):
+        # register_hook gets the gradient; register_post_accumulate_grad_hook gets the leaf.
+        def hook(tensor_or_grad):
             calls.append("hook")
             with context():
-                torch.add(grad, operand)
+                torch.add(tensor_or_grad, operand)
 
         x = A(torch.randn(3)).requires_grad_()
         getattr(x, register)(hook)
         calls.clear()
-        x.sum().backward()
-        expected = ["sum", "backward", "hook"]
-        if enable_dispatch:
-            expected.append("add")
-        self.assertEqual(calls, expected)
+        loss = x.sum()
+        if entrypoint == "tensor_backward":
+            loss.backward()
+        elif entrypoint == "autograd_backward":
+            torch.autograd.backward(loss)
+        else:
+            torch.autograd.grad(loss, (x,))
+
+        self.assertIn("hook", calls)
+        post_hook_calls = calls[calls.index("hook") + 1 :]
+        if dispatch == "super":
+            self.assertEqual(post_hook_calls, [])
+        else:
+            self.assertEqual(post_hook_calls, ["add"])
 
     def test_subclass_hash(self):
         class DiagTensor(torch.Tensor):
