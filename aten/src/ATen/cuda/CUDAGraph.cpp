@@ -256,6 +256,10 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
   // release it even if the capture fails before capture_end() completes.
   allocated_pool_ = true;
   capturing_to_pool_ = true;
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  conditional_capture_invalidated_ = false;
+  has_invalidated_nested_conditional_capture_ = false;
+#endif
 
   // cudaStreamCaptureModeGlobal is the most conservative option to
   // prevent potentially unsafe CUDA API calls during capture.  See
@@ -285,6 +289,14 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
 // Python wrapper) so it has a single entry point. capture_end runs the whole
 // sequence for callers that don't need the window.
 void CUDAGraph::capture_end_pre() {
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  // See Note [Balanced conditional capture teardown] in
+  // c10/cuda/CUDAGraphMemory.cpp.
+  TORCH_CHECK(
+      conditional_captures_.empty(),
+      "Call end_capture_to_conditional_node() for each open conditional body "
+      "before calling capture_end() on the parent graph.");
+#endif
   auto stream = at::cuda::getCurrentCUDAStream();
 
   TORCH_CHECK(stream.stream() == capture_stream_.stream(),
@@ -293,7 +305,32 @@ void CUDAGraph::capture_end_pre() {
   // Capture is over once cudaStreamEndCapture returns (success or failure).
   // Clear bookkeeping before propagating the return status so watchdog-side
   // checks cannot observe stale "capture active" state on error paths.
-  cudaError_t endCaptureErr = cudaStreamEndCapture(capture_stream_, &graph_);
+  c10::cuda::CUDAErrorLogCapture cuda_error_log;
+  cudaError_t endCaptureErr = cudaSuccess;
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  bool skip_invalidated_root_end = false;
+  if (conditional_capture_invalidated_) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t query_err =
+        cudaStreamIsCapturing(capture_stream_, &status);
+    if (query_err == cudaSuccess &&
+        status == cudaStreamCaptureStatusInvalidated) {
+      // Avoid calling a second cudaStreamEndCapture on the parent stream after
+      // a conditional child capture already failed cudaStreamEndCapture with
+      // cudaErrorStreamCaptureInvalidated, which can crash or hang inside
+      // cuStreamEndCapture on NVIDIA drivers.
+      skip_invalidated_root_end = true;
+      endCaptureErr = cudaErrorStreamCaptureInvalidated;
+    } else if (query_err != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+  }
+  if (!skip_invalidated_root_end) {
+    endCaptureErr = cudaStreamEndCapture(capture_stream_, &graph_);
+  }
+#else
+  endCaptureErr = cudaStreamEndCapture(capture_stream_, &graph_);
+#endif
   if (endCaptureErr == cudaSuccess && graph_ != nullptr) {
     // Own the returned graph immediately so reset() destroys it if validation
     // below rejects the capture.
@@ -326,7 +363,13 @@ void CUDAGraph::capture_end_pre() {
          !captured_generator_states_.back().generator_state) {
     captured_generator_states_.pop_back();
   }
-  AT_CUDA_CHECK(endCaptureErr);
+  c10::cuda::c10_cuda_check_implementation(
+      static_cast<int32_t>(endCaptureErr),
+      __FILE__,
+      __func__,
+      static_cast<uint32_t>(__LINE__),
+      true,
+      &cuda_error_log);
   TORCH_CHECK(
       invalid_capture_free_count == 0,
       "A CUDA graph allocation was freed from an invalid conditional capture "
@@ -480,13 +523,91 @@ void CUDAGraph::reset() {
   // Python retains these buffers with synchronization before release.
   captured_generator_states_.clear();
 
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  if (!conditional_captures_.empty()) {
+    // Unwind remaining child captures in LIFO order before ending the root
+    // capture (satisfying Note [Balanced conditional capture teardown]) and
+    // before releasing pools, while preserving any unrelated stream the caller
+    // switched to after exiting capture.
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    std::optional<CUDAStream> caller_stream;
+    if (capture_dev_ != UNDEFINED_DEVICE) {
+      try {
+        device_guard.emplace(capture_dev_);
+        caller_stream = c10::cuda::getCurrentCUDAStream(capture_dev_);
+      } catch (const std::exception& e) {
+        TORCH_WARN(
+            "Exception while saving caller stream during conditional capture "
+            "cleanup in CUDAGraph::reset(): ",
+            e.what());
+      }
+    }
+    const bool skip_invalidated_destroy =
+        conditional_captures_.size() > 1 ||
+        has_invalidated_nested_conditional_capture_;
+    while (!conditional_captures_.empty()) {
+      auto& frame = conditional_captures_.top();
+      prepare_abandoned_child_stream_for_destroy(
+          frame.raw_stream, skip_invalidated_destroy);
+      bool erased = false;
+      {
+        std::lock_guard<std::mutex> lock(_currently_capturing_graphs_mutex);
+        erased = _currently_capturing_graphs.erase(frame.capture_id) > 0;
+      }
+      if (erased) {
+        try {
+          c10::cuda::CUDAGraphMemory::markCaptureEnd(
+              capture_dev_, frame.capture_id);
+        } catch (const std::exception& e) {
+          TORCH_WARN(
+              "Exception during conditional capture memory cleanup in "
+              "CUDAGraph::reset(): ",
+              e.what());
+        }
+      }
+      // If the caller is still on a child stream being destroyed, fall back
+      // along the guard chain to the nearest surviving parent stream.
+      if (caller_stream.has_value() &&
+          *caller_stream == frame.stream_guard.current_stream()) {
+        caller_stream = frame.stream_guard.original_stream();
+      }
+      conditional_captures_.pop();
+    }
+    if (caller_stream.has_value()) {
+      try {
+        c10::cuda::setCurrentCUDAStream(*caller_stream);
+      } catch (const std::exception& e) {
+        TORCH_WARN(
+            "Exception while restoring caller stream during conditional "
+            "capture cleanup in CUDAGraph::reset(): ",
+            e.what());
+      }
+    }
+  }
+  conditional_capture_invalidated_ = false;
+  has_invalidated_nested_conditional_capture_ = false;
+#endif
+
   if (capture_id_ != 0) {
 #if defined(USE_ROCM)
     // Only has work to do if the capture was abandoned before capture_end().
     at::cuda::releaseCaptureCublasWorkspaces(capture_id_);
 #endif
-    std::lock_guard<std::mutex> lock(_currently_capturing_graphs_mutex);
-    _currently_capturing_graphs.erase(capture_id_);
+    bool erased = false;
+    {
+      std::lock_guard<std::mutex> lock(_currently_capturing_graphs_mutex);
+      erased = _currently_capturing_graphs.erase(capture_id_) > 0;
+    }
+    if (erased) {
+      try {
+        c10::cuda::CUDAGraphMemory::markCaptureEnd(capture_dev_, capture_id_);
+      } catch (const std::exception& e) {
+        TORCH_WARN(
+            "Exception during root capture memory cleanup in "
+            "CUDAGraph::reset(): ",
+            e.what());
+      }
+    }
     capture_id_ = 0;
   }
 
@@ -529,28 +650,6 @@ void CUDAGraph::reset() {
     C10_CUDA_CHECK_WARN(cudaGraphExecDestroy(graph_exec_));
     has_graph_exec_ = false;
   }
-#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  if (!conditional_node_streams_.empty()) {
-    // An abandoned or failed conditional capture can leave stream guards on
-    // the graph. Unwind them before releasing the owned child streams without
-    // clobbering a stream the caller selected after exiting capture.
-    c10::cuda::CUDAGuard device_guard(capture_dev_);
-    auto caller_stream = c10::cuda::getCurrentCUDAStream(capture_dev_);
-    while (!conditional_node_streams_.empty()) {
-      const auto& guard = conditional_node_streams_.top();
-      // If the caller is still on a child stream being destroyed, fall back
-      // along the guard chain to the nearest surviving parent stream.
-      if (caller_stream == guard.current_stream()) {
-        caller_stream = guard.original_stream();
-      }
-      conditional_node_streams_.pop();
-    }
-    c10::cuda::setCurrentCUDAStream(caller_stream);
-  }
-  while (!conditional_node_raw_streams_.empty()) {
-    conditional_node_raw_streams_.pop();
-  }
-#endif
 }
 
 // Returns an id another graph's capture_begin can use to share the same memory pool as this graph.
@@ -624,21 +723,72 @@ void CUDAGraph::begin_capture_to_while_node(
 }
 
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-// Routes allocations of the innermost active capture (the root capture, or the
-// conditional body on top of conditional_graph_capture_ids_) to the graph's
-// pool. The caller has already ended the previous routing.
-void CUDAGraph::route_pool_to_innermost_capture() {
-  if (conditional_graph_capture_ids_.empty()) {
+void CUDAGraph::prepare_abandoned_child_stream_for_destroy(
+    OwnedCUDAStream& owned,
+    bool skip_invalidated_destroy) {
+  if (!owned.stream) {
+    return;
+  }
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  const cudaError_t query_err = cudaStreamIsCapturing(owned.stream, &status);
+  if (query_err != cudaSuccess) {
+    (void)cudaGetLastError();
+    TORCH_WARN(
+        "CUDA warning: cudaStreamIsCapturing failed during conditional "
+        "capture cleanup: ",
+        cudaGetErrorString(query_err));
+    return;
+  }
+  if (status == cudaStreamCaptureStatusActive) {
+    // End an active child capture before destroying its stream; calling
+    // cudaStreamDestroy on >= 2 still-capturing nested child streams
+    // segfaults in cuStreamDestroy_v2.
+    const cudaError_t end_err = cudaStreamEndCapture(owned.stream, nullptr);
+    if (end_err != cudaSuccess) {
+      (void)cudaGetLastError();
+      if (end_err == cudaErrorStreamCaptureInvalidated &&
+          skip_invalidated_destroy) {
+        has_invalidated_nested_conditional_capture_ = true;
+        TORCH_WARN_ONCE(
+            "Skipping cudaStreamDestroy on an invalidated nested conditional "
+            "CUDA graph capture stream in CUDAGraph::reset() to avoid a CUDA "
+            "driver crash.");
+        owned.stream = nullptr;
+      } else {
+        TORCH_WARN("CUDA warning: ", cudaGetErrorString(end_err));
+      }
+    }
+  } else if (status == cudaStreamCaptureStatusInvalidated) {
+    // Both cudaStreamEndCapture and cudaStreamDestroy on >= 2 invalidated
+    // nested child streams segfault inside libcuda.so.1. Only skip stream
+    // destruction when nested child captures are involved so single-level
+    // (depth == 1) invalidated cleanup stays leak-free.
+    if (skip_invalidated_destroy) {
+      has_invalidated_nested_conditional_capture_ = true;
+      TORCH_WARN_ONCE(
+          "Skipping cudaStreamDestroy on an invalidated nested conditional "
+          "CUDA graph capture stream in CUDAGraph::reset() to avoid a CUDA "
+          "driver crash.");
+      owned.stream = nullptr;
+    }
+  }
+}
+
+void CUDAGraph::route_pool_to_capture(
+    std::optional<CaptureId_t> child_capture_id) {
+  if (!child_capture_id.has_value()) {
     c10::cuda::CUDACachingAllocator::beginAllocateToPool(
         capture_dev_, mempool_id_, create_allocate_filter<cudaStream_t>());
-    at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(mempool_id_, create_allocate_filter<c10::Stream>());
+    at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(
+        mempool_id_, create_allocate_filter<c10::Stream>());
   } else {
+    auto filter = create_child_allocate_filter(*child_capture_id);
     c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-        capture_dev_, mempool_id_, create_child_allocate_filter());
-    auto filter = create_child_allocate_filter();
-    at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(mempool_id_, [filter](c10::Stream stream) {
-      return filter(CUDAStream(CUDAStream::UNCHECKED, stream));
-    });
+        capture_dev_, mempool_id_, filter);
+    at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(
+        mempool_id_, [filter](c10::Stream stream) {
+          return filter(CUDAStream(CUDAStream::UNCHECKED, stream));
+        });
   }
   // beginAllocateToPool takes a reference on the pool, but the graph already
   // holds one for the whole capture (taken in capture_begin, released in
@@ -646,6 +796,17 @@ void CUDAGraph::route_pool_to_innermost_capture() {
   // from becoming freeable after reset().
   c10::cuda::CUDACachingAllocator::releasePool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->release_pool(mempool_id_);
+}
+
+// Routes allocations of the innermost active capture (the root capture, or the
+// conditional body on top of conditional_captures_) to the graph's pool. The
+// caller has already ended the previous routing.
+void CUDAGraph::route_pool_to_innermost_capture() {
+  if (conditional_captures_.empty()) {
+    route_pool_to_capture(std::nullopt);
+  } else {
+    route_pool_to_capture(conditional_captures_.top().capture_id);
+  }
 }
 
 void CUDAGraph::begin_capture_to_conditional_node(
@@ -696,9 +857,9 @@ void CUDAGraph::begin_capture_to_conditional_node(
   TORCH_CHECK(status == cudaStreamCaptureStatusActive);
 
   CUDAStream parent_dependency_stream = getCurrentCUDAStream();
-  CaptureId_t parent_capture_id = conditional_graph_capture_ids_.empty()
+  CaptureId_t parent_capture_id = conditional_captures_.empty()
       ? capture_id_
-      : conditional_graph_capture_ids_.top();
+      : conditional_captures_.top().capture_id;
 
   cudaGraphNodeParams params{};
   params.type = cudaGraphNodeTypeConditional;
@@ -737,15 +898,61 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
   cudaStream_t raw_child_stream{};
   AT_CUDA_CHECK(cudaStreamCreateWithFlags(
       &raw_child_stream, cudaStreamNonBlocking));
+  OwnedCUDAStream owned_stream(raw_child_stream);
   CUDAStream child_stream =
       getStreamFromExternal(raw_child_stream, capture_dev_);
-  conditional_node_raw_streams_.emplace(raw_child_stream);
-  conditional_graph_capture_ids_.push(0);
-  conditional_node_handles_.push(handle);
 
-  c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
-  at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
-  route_pool_to_innermost_capture();
+  // Declared after owned_stream so on exception rollback ends the child
+  // capture and restores bookkeeping before ~OwnedCUDAStream() destroys the
+  // raw stream.
+  struct BeginCaptureRollback {
+    CUDAGraph& self;
+    OwnedCUDAStream& owned_stream;
+    CaptureId_t child_capture_id = 0;
+    bool child_capture_started = false;
+    bool capture_marked = false;
+    bool graph_registered = false;
+    bool pool_ended = false;
+    bool pool_rerouted = false;
+    bool committed = false;
+
+    ~BeginCaptureRollback() {
+      if (committed) {
+        return;
+      }
+      try {
+        if (pool_rerouted) {
+          c10::cuda::CUDACachingAllocator::endAllocateToPool(
+              self.capture_dev_, self.mempool_id_);
+          at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(
+              self.mempool_id_);
+          self.route_pool_to_innermost_capture();
+        } else if (pool_ended) {
+          self.route_pool_to_innermost_capture();
+        }
+        if (graph_registered) {
+          std::lock_guard<std::mutex> lock(_currently_capturing_graphs_mutex);
+          _currently_capturing_graphs.erase(child_capture_id);
+        }
+        if (capture_marked) {
+          c10::cuda::CUDAGraphMemory::markCaptureEnd(
+              self.capture_dev_, child_capture_id);
+        }
+        if (child_capture_started) {
+          const bool skip_invalidated_destroy =
+              !self.conditional_captures_.empty() ||
+              self.has_invalidated_nested_conditional_capture_;
+          self.prepare_abandoned_child_stream_for_destroy(
+              owned_stream, skip_invalidated_destroy);
+        }
+      } catch (const std::exception& e) {
+        TORCH_WARN(
+            "Exception during rollback in "
+            "CUDAGraph::begin_capture_to_conditional_node(): ",
+            e.what());
+      }
+    }
+  } rollback{*this, owned_stream};
 
   AT_CUDA_CHECK(cudaStreamBeginCaptureToGraph(
       child_stream,
@@ -754,39 +961,54 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
       nullptr,
       0,
       capture_mode_));
+  rollback.child_capture_started = true;
 
   auto child_capture_id_opt = c10::cuda::captureIdMayInitCtx(child_stream);
-  TORCH_INTERNAL_ASSERT(child_capture_id_opt.has_value(),
+  TORCH_INTERNAL_ASSERT(
+      child_capture_id_opt.has_value(),
       "Child stream should be actively capturing after cudaStreamBeginCaptureToGraph");
-  conditional_graph_capture_ids_.top() = child_capture_id_opt.value();
+  const CaptureId_t child_capture_id = child_capture_id_opt.value();
+  rollback.child_capture_id = child_capture_id;
+
   c10::cuda::CUDAGraphMemory::markCaptureBegin(
       capture_dev_,
       c10::cuda::CUDAGraphMemory::CaptureRegistration{
-          conditional_graph_capture_ids_.top(),
+          child_capture_id,
           parent_capture_id,
           child_stream.stream(),
           parent_dependency_stream.stream()});
-
-  conditional_node_streams_.emplace(child_stream);
+  rollback.capture_marked = true;
 
   {
     std::unique_lock<std::mutex> lock(_currently_capturing_graphs_mutex);
-    _currently_capturing_graphs.emplace(
-        conditional_graph_capture_ids_.top(), this);
+    _currently_capturing_graphs.emplace(child_capture_id, this);
   }
+  rollback.graph_registered = true;
+
+  c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
+  at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
+  rollback.pool_ended = true;
+  route_pool_to_capture(child_capture_id);
+  rollback.pool_rerouted = true;
+
+  // Emplace with an empty OwnedCUDAStream first so that if deque allocation or
+  // CUDAStreamGuard construction throws, owned_stream remains with rollback
+  // and is ended cleanly before destruction. Moving owned_stream afterwards is
+  // noexcept.
+  conditional_captures_.emplace(child_stream, child_capture_id, handle);
+  conditional_captures_.top().raw_stream = std::move(owned_stream);
+  rollback.committed = true;
 }
 #endif // !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
 
 void CUDAGraph::end_capture_to_conditional_node() {
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  TORCH_INTERNAL_ASSERT(
-      !conditional_graph_capture_ids_.empty(),
-      "Missing capture ID for conditional node.");
   TORCH_CHECK(
-      !conditional_node_streams_.empty(),
-      "No active conditional node stream; the graph may have been reset().");
+      !conditional_captures_.empty(),
+      "end_capture_to_conditional_node() called without a matching "
+      "begin_capture_to_*_node().");
 
-  CaptureId_t child_capture_id = conditional_graph_capture_ids_.top();
+  CaptureId_t child_capture_id = conditional_captures_.top().capture_id;
   bool rng_or_generators_changed = false;
   for (const auto& captured_state : captured_generator_states_) {
     if (captured_state.capture_id == child_capture_id) {
@@ -803,8 +1025,47 @@ void CUDAGraph::end_capture_to_conditional_node() {
     _currently_capturing_graphs.erase(child_capture_id);
   }
 
-  CUDAStream stream = conditional_node_streams_.top().current_stream();
-  AT_CUDA_CHECK(cudaStreamEndCapture(stream.stream(), nullptr));
+  CUDAStream stream =
+      conditional_captures_.top().stream_guard.current_stream();
+  // Capture CUDA driver error log before cudaStreamEndCapture so deferred
+  // reporting preserves driver diagnostics, and restore the parent capture's
+  // state before reporting a child capture error.
+  c10::cuda::CUDAErrorLogCapture cuda_error_log;
+  cudaError_t endCaptureErr = cudaSuccess;
+  bool skip_second_invalidated_end = false;
+  if (has_invalidated_nested_conditional_capture_) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t query_err =
+        cudaStreamIsCapturing(stream.stream(), &status);
+    if (query_err == cudaSuccess &&
+        status == cudaStreamCaptureStatusInvalidated) {
+      skip_second_invalidated_end = true;
+      endCaptureErr = cudaErrorStreamCaptureInvalidated;
+    } else if (query_err != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+  }
+  if (!skip_second_invalidated_end) {
+    endCaptureErr = cudaStreamEndCapture(stream.stream(), nullptr);
+    if (endCaptureErr != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+  }
+  if (endCaptureErr == cudaErrorStreamCaptureInvalidated) {
+    conditional_capture_invalidated_ = true;
+  }
+  const bool nested_invalidated =
+      endCaptureErr == cudaErrorStreamCaptureInvalidated &&
+      (conditional_captures_.size() > 1 ||
+       has_invalidated_nested_conditional_capture_);
+  if (nested_invalidated) {
+    has_invalidated_nested_conditional_capture_ = true;
+    TORCH_WARN_ONCE(
+        "Skipping cudaStreamDestroy on an invalidated nested conditional CUDA "
+        "graph capture stream to avoid a CUDA driver crash.");
+    conditional_captures_.top().raw_stream.stream = nullptr;
+  }
+
   const size_t invalid_capture_free_count =
       c10::cuda::CUDAGraphMemory::markCaptureEnd(
           capture_dev_, child_capture_id);
@@ -812,17 +1073,21 @@ void CUDAGraph::end_capture_to_conditional_node() {
   c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
 
-  conditional_node_streams_.pop();
-  conditional_graph_capture_ids_.pop();
-  conditional_node_handles_.pop();
-
-  // Destroys the body's stream. The pool's blocks and expandable segments do
-  // not refer to it: the allocator files allocations made on a conditional
-  // body's stream under its parent's stream (CaptureTracker::reuseStream).
-  TORCH_INTERNAL_ASSERT(!conditional_node_raw_streams_.empty());
-  conditional_node_raw_streams_.pop();
+  // Pops the frame: ~CUDAStreamGuard restores the enclosing stream before
+  // ~OwnedCUDAStream destroys the body's stream. The pool's blocks and
+  // expandable segments do not refer to it: the allocator files allocations
+  // made on a conditional body's stream under its parent's stream
+  // (CaptureTracker::reuseStream).
+  conditional_captures_.pop();
 
   route_pool_to_innermost_capture();
+  c10::cuda::c10_cuda_check_implementation(
+      static_cast<int32_t>(endCaptureErr),
+      __FILE__,
+      __func__,
+      static_cast<uint32_t>(__LINE__),
+      true,
+      &cuda_error_log);
   TORCH_CHECK(
       invalid_capture_free_count == 0,
       "A CUDA graph allocation was freed from an invalid conditional capture "
@@ -843,11 +1108,11 @@ void CUDAGraph::end_capture_to_conditional_node() {
 void CUDAGraph::set_conditional_handle_for_current_node(
     const at::Tensor& scalar_cuda_pred_tensor) {
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  TORCH_INTERNAL_ASSERT(
-      !conditional_node_handles_.empty(),
+  TORCH_CHECK(
+      !conditional_captures_.empty(),
       "No active CUDA graph conditional node.");
   set_conditional_handle(
-      conditional_node_handles_.top(), scalar_cuda_pred_tensor);
+      conditional_captures_.top().handle, scalar_cuda_pred_tensor);
 #else // !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
   AT_ERROR(
       __func__,
@@ -855,19 +1120,16 @@ void CUDAGraph::set_conditional_handle_for_current_node(
 #endif
 }
 
-std::function<bool(cudaStream_t)> CUDAGraph::create_child_allocate_filter() {
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  return [&current_capture_id = conditional_graph_capture_ids_.top()](cudaStream_t stream) {
-      auto capture_id_opt = c10::cuda::captureIdMayInitCtx(stream);
-      return capture_id_opt.has_value() && capture_id_opt.value() == current_capture_id;
+std::function<bool(cudaStream_t)> CUDAGraph::create_child_allocate_filter(
+    CaptureId_t child_capture_id) const {
+  return [child_capture_id](cudaStream_t stream) {
+    auto capture_id_opt = c10::cuda::captureIdMayInitCtx(stream);
+    return capture_id_opt.has_value() &&
+        capture_id_opt.value() == child_capture_id;
   };
-#else // !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  AT_ERROR(
-      __func__,
-      " CUDA Graphs conditional nodes are not supported for cuda version < 12.4");
-  return std::function<bool(cudaStream_t)>();
-#endif
 }
+#endif // !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
 
 
 } // namespace at::cuda

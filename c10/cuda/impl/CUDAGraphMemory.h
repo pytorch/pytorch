@@ -42,7 +42,6 @@ class CaptureTracker {
   bool isFreeInAllocationCaptureOrAncestor(
       CaptureId_t allocation_capture_id,
       CaptureId_t free_capture_id) const;
-  int eraseCaptureTree(CaptureId_t root_capture_id);
 
   int active_captures_{0};
   ska::flat_hash_map<CaptureId_t, CaptureTreeNode> capture_tree_;

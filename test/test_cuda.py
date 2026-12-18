@@ -7477,6 +7477,42 @@ torch._C._cuda_setCheckpointPoolState(device, state, [], [])
         or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
         "CUDA >= 12.4 required for conditional graph nodes",
     )
+    def test_cuda_graph_many_nested_if_nodes_in_one_graph(self):
+        depth = 40
+        graph = torch.cuda.CUDAGraph()
+        root = torch.cuda.Stream()
+        with torch.cuda.stream(root):
+            pred = torch.ones((), device="cuda", dtype=torch.bool)
+            output = torch.zeros((), device="cuda")
+            graph.capture_begin()
+            for _ in range(depth):
+                graph.begin_capture_to_if_node(pred)
+            output.add_(1)
+
+            # Try ending the capture on the correct stream with the bodies still open.
+            with (
+                torch.cuda.stream(root),
+                self.assertRaisesRegex(
+                    RuntimeError, "Call end_capture_to_conditional_node"
+                ),
+            ):
+                graph.capture_end()
+
+            for _ in range(depth):
+                graph.end_capture_to_conditional_node()
+            graph.capture_end()
+            graph.replay()
+            self.assertEqual(output.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
     @parametrize("reset", [False, True])
     def test_cuda_graph_abandoned_conditional_capture_preserves_current_stream(
         self, reset
@@ -7499,15 +7535,17 @@ pred = torch.ones((), dtype=torch.bool, device="cuda")
 torch.cuda.synchronize()
 g = torch.cuda.CUDAGraph()
 
+entered_body = False
 try:
     with torch.cuda.graph(g, stream=parent):
         g.begin_capture_to_if_node(pred)
+        entered_body = True
         child = torch.cuda.current_stream()
         assert child not in (caller, parent, other)
         assert torch.cuda.is_current_stream_capturing()
         raise RuntimeError("abort inside conditional body")
 except RuntimeError:
-    pass
+    assert entered_body, "failed before entering conditional body"
 else:
     raise AssertionError("Expected abandoned conditional capture to raise")
 
@@ -7521,6 +7559,15 @@ if do_reset:
         assert not torch.cuda.is_current_stream_capturing(), (
             "reset switched onto a capturing stream"
         )
+        # Second reset() must be a no-op and subsequent conditional calls must
+        # report a clean user-facing error rather than asserting on stale state.
+        g.reset()
+        try:
+            g.end_capture_to_conditional_node()
+        except RuntimeError as exc:
+            assert "without a matching begin_capture_to_*_node()" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected end_capture_to_conditional_node() to raise after reset()")
 
 ref = weakref.ref(g)
 with torch.cuda.stream(other):
@@ -7571,6 +7618,196 @@ with torch.cuda.stream(parent):
     )
 """
         subprocess.run([sys.executable, "-c", script], check=True)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    @parametrize("action", ["reset", "destroy"])
+    @parametrize(
+        "variant",
+        [
+            "active_if",
+            "active_while",
+            "active_depth3",
+            "invalidated_if",
+            "invalidated_depth3",
+        ],
+    )
+    def test_cuda_graph_abandoned_nested_conditional_capture_teardown(
+        self, action, variant
+    ):
+        # Run in a subprocess because the abandoned parent stream remains capturing.
+        script = """
+import gc
+import sys
+import weakref
+
+import torch
+
+action = sys.argv[1]
+variant = sys.argv[2]
+
+parent = torch.cuda.Stream()
+pred = torch.ones((), dtype=torch.bool, device="cuda")
+torch.cuda.synchronize()
+g = torch.cuda.CUDAGraph()
+
+entered_nested = False
+try:
+    with torch.cuda.graph(g, stream=parent):
+        depth = 3 if variant.endswith("depth3") else 2
+        for _ in range(depth):
+            if variant == "active_while":
+                g.begin_capture_to_while_node(pred)
+            else:
+                g.begin_capture_to_if_node(pred)
+        entered_nested = True
+        if variant.startswith("invalidated_"):
+            torch.cuda.synchronize()
+        else:
+            raise RuntimeError("abort inside nested conditional body")
+except RuntimeError:
+    assert entered_nested, "failed before entering nested conditional capture"
+else:
+    raise AssertionError("Expected abandoned nested conditional capture to raise")
+
+if action == "reset":
+    g.reset()
+
+ref = weakref.ref(g)
+del g
+gc.collect()
+assert ref() is None
+"""
+        subprocess.run([sys.executable, "-c", script, action, variant], check=True)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    def test_cuda_graph_abandoned_nested_reset_releases_capture_tracker(self):
+        # Run in a subprocess because the abandoned parent stream remains capturing.
+        script = """
+import torch
+
+parent = torch.cuda.Stream()
+other = torch.cuda.Stream()
+pred = torch.ones((), dtype=torch.bool, device="cuda")
+torch.cuda.synchronize()
+
+g_abandoned = torch.cuda.CUDAGraph()
+entered = False
+try:
+    with torch.cuda.graph(
+        g_abandoned, stream=parent, capture_error_mode="relaxed"
+    ):
+        _ = torch.ones(64, device="cuda")
+        g_abandoned.begin_capture_to_if_node(pred)
+        _ = torch.ones(64, device="cuda")
+        g_abandoned.begin_capture_to_if_node(pred)
+        _ = torch.ones(64, device="cuda")
+        entered = True
+        raise RuntimeError("abort inside nested relaxed conditional capture")
+except RuntimeError:
+    assert entered, "failed before entering nested capture"
+else:
+    raise AssertionError("Expected abandoned capture to raise")
+
+with torch.cuda.stream(other):
+    g_abandoned.reset()
+    g_abandoned.reset()
+    assert torch.cuda.current_stream() == other
+
+    # Verify CaptureTracker and allocator pools remain usable in the same process.
+    # Avoid torch.cuda.synchronize() (device-wide sync) because the abandoned
+    # parent stream is still capturing; synchronize `other` directly instead.
+    torch.cuda.empty_cache()
+    t = torch.ones(128, device="cuda") * 3.0
+    other.synchronize()
+    assert t.sum().item() == 384.0
+
+    pred2 = torch.ones((), dtype=torch.bool, device="cuda")
+    out = torch.zeros((), device="cuda")
+    other.synchronize()
+    g_fresh = torch.cuda.CUDAGraph()
+    g_fresh.capture_begin(capture_error_mode="relaxed")
+    g_fresh.begin_capture_to_if_node(pred2)
+    g_fresh.begin_capture_to_if_node(pred2)
+    out.add_(4.0)
+    g_fresh.end_capture_to_conditional_node()
+    g_fresh.end_capture_to_conditional_node()
+    g_fresh.capture_end()
+
+    g_fresh.replay()
+    other.synchronize()
+    assert out.item() == 4.0
+    pred2.fill_(False)
+    g_fresh.replay()
+    other.synchronize()
+    assert out.item() == 4.0
+    pred2.fill_(True)
+    g_fresh.replay()
+    other.synchronize()
+    assert out.item() == 8.0
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    @parametrize("depth", [1, 2])
+    def test_cuda_graph_end_conditional_after_invalidation_unwinds_cleanly(
+        self, depth
+    ):
+        # Run in a subprocess because the invalidated parent stream remains capturing.
+        script = """
+import sys
+import torch
+
+depth = int(sys.argv[1])
+parent = torch.cuda.Stream()
+pred = torch.ones((), dtype=torch.bool, device="cuda")
+torch.cuda.synchronize()
+g = torch.cuda.CUDAGraph()
+
+try:
+    with torch.cuda.graph(g, stream=parent):
+        for _ in range(depth):
+            g.begin_capture_to_if_node(pred)
+        try:
+            torch.cuda.synchronize()
+        finally:
+            for _ in range(depth):
+                try:
+                    g.end_capture_to_conditional_node()
+                except RuntimeError:
+                    pass
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Expected invalidated conditional capture to raise")
+
+assert not torch.cuda.is_current_stream_capturing()
+g.reset()
+"""
+        subprocess.run([sys.executable, "-c", script, str(depth)], check=True)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
