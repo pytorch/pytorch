@@ -3597,6 +3597,16 @@ def searchsorted(
     if side is not None and side == "right":
         right = True
 
+    # Like eager, compare values and boundaries in their result type. This is
+    # not done at registration, which would also promote the sorter's indices.
+    dtype = get_promoted_dtype(
+        sorted_sequence,
+        self,
+        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
+    )
+    sorted_sequence = to_dtype(sorted_sequence, dtype)
+    self = to_dtype(self, dtype)
+
     index_dtype = torch.int32 if out_int32 else torch.int64
     values_loader = self.make_loader()
 
