@@ -8,6 +8,7 @@
 #include <ATen/native/TensorFactories.h>
 #include <ATen/native/UnaryOps.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/Distributions.h>
 #include <c10/util/safe_conv.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -350,14 +351,12 @@ Tensor _s_gamma_mps(const Tensor& alpha, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    // Each thread may consume up to GAMMA_RANDOMS_STRIDE random numbers
-    constexpr int64_t GAMMA_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + GAMMA_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -390,14 +389,12 @@ Tensor _s_poisson_mps(const Tensor& lambda, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    // Each thread may consume up to POISSON_RANDOMS_STRIDE random numbers
-    constexpr int64_t POISSON_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + POISSON_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -434,13 +431,12 @@ Tensor _s_dirichlet_mps(const Tensor& alpha, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    constexpr int64_t GAMMA_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + GAMMA_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -544,13 +540,12 @@ Tensor _s_binomial_mps(const Tensor& count, const Tensor& prob, std::optional<Ge
 
     int64_t seed;
     int64_t base_offset;
-    constexpr int64_t BINOMIAL_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + BINOMIAL_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
