@@ -5,6 +5,7 @@
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
+// CI timing experiment 20261218-r1-kineto; not for landing.
 
 #include "ActivityProfilerController.h"
 
