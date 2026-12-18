@@ -5625,7 +5625,9 @@ class TestAutotuneCache(TestCase):
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
         CacheArtifactManager.clear()
-        self.assertIsNotNone(autotune_cache._read())
+        best, path = autotune_cache._read()
+        self.assertIsNotNone(best)
+        self.assertIsNone(path)
         artifacts = torch.compiler.save_cache_artifacts()
         self.assertIsNotNone(artifacts)
         artifacts = cast(tuple[bytes, CacheInfo], artifacts)
