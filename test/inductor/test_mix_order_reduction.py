@@ -1239,6 +1239,50 @@ class MixOrderReductionTest(TestBase):
         self.assertFalse(FusedMixOrderReductions.can_fuse_with(first, grouped))
 
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
+    def test_mix_order_reduction_cuda_narrow_size_limits(
+        self, mock_get_numel_rnumel: mock.Mock
+    ):
+        from sympy import Integer
+
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.scheduler import BaseSchedulerNode
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        row_node = mock.create_autospec(BaseSchedulerNode, instance=True)
+        gm = make_fx(lambda: torch.zeros(2, 3))()
+        graph = GraphLowering(gm)
+
+        cases = (
+            ("cuda", 585_408, 128, True),
+            ("cuda", 1_170_816, 128, False),
+            ("cuda", 19_171_956, 128, False),
+            ("cuda", 1_170_816, 256, True),
+            ("xpu", 19_171_956, 128, True),
+        )
+        with V.set_graph_handler(graph):
+            for device_type, nrow, ncol, expected in cases:
+                with self.subTest(device_type=device_type, nrow=nrow, ncol=ncol):
+                    row_node.get_device.return_value.type = device_type
+                    mock_get_numel_rnumel.return_value = (
+                        Integer(nrow),
+                        Integer(ncol),
+                    )
+                    self.assertEqual(
+                        expected,
+                        MixOrderReduction._within_mixed_order_size_thresholds(row_node),
+                    )
+
+        row_node.get_device.return_value.type = "cuda"
+        mock_get_numel_rnumel.return_value = (Integer(19_171_956), Integer(128))
+        with (
+            V.set_graph_handler(graph),
+            inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True}),
+        ):
+            self.assertTrue(
+                MixOrderReduction._within_mixed_order_size_thresholds(row_node)
+            )
+
+    @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
     @patch("torch._inductor.scheduler.MixOrderReduction.has_mix_reduction_orders")
     def test_mix_order_reduction_non_strict_mode(
