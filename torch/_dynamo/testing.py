@@ -444,7 +444,11 @@ def rand_strided(
     dtype: torch.dtype = torch.float32,
     device: str | torch.device = "cpu",
     extra_size: int = 0,
+    *,
+    int_high: int | None = None,
 ) -> torch.Tensor:
+    """Allocate a tensor of the given size and stride: random if floating-point,
+    else zeros, or random integers in [0, int_high) for an integer dtype."""
     needed_size = extra_size
     if all(s > 0 for s in size):
         # only need to allocate if all sizes are non-zero
@@ -467,6 +471,8 @@ def rand_strided(
             )
         else:
             buffer = torch.randn(needed_size, dtype=dtype, device=device)
+    elif int_high is not None:
+        buffer = torch.randint(0, int_high, (needed_size,), dtype=dtype, device=device)
     else:
         buffer = torch.zeros(size=[needed_size], dtype=dtype, device=device)
     return torch.as_strided(buffer, size, stride)
