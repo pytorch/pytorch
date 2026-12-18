@@ -29,6 +29,11 @@ class TORCH_API PrefixStore : public Store {
 
   bool check(const std::vector<std::string>& keys) override;
 
+  using Store::waitAny;
+  int64_t waitAny(
+      const std::vector<std::string>& keys,
+      const std::chrono::milliseconds& timeout) override;
+
   void wait(const std::vector<std::string>& keys) override;
 
   void wait(

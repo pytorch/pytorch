@@ -902,6 +902,11 @@ as an alternative to specifying `init_method`.) There are 3 choices for
 Key-Value Stores: {class}`~torch.distributed.TCPStore`,
 {class}`~torch.distributed.FileStore`, and {class}`~torch.distributed.HashStore`.
 
+Use `Store.wait_any(keys, timeout)` to wait until at least one candidate key
+exists. It returns a zero-based index into `keys` and leaves the value in the
+store. When multiple candidates already exist, it returns the first available
+candidate in input order. Omitting the timeout uses the configured store timeout.
+
 ```{eval-rst}
 .. autoclass:: Store
     :members:

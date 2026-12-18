@@ -1,3 +1,4 @@
+#include <c10/util/ScopeExit.h>
 #include <c10/util/WaitCounter.h>
 #include <c10/util/irange.h>
 #include <fmt/format.h>
@@ -493,7 +494,7 @@ void TCPStore::ping() {
   const std::lock_guard<std::mutex> lock(activeOpLock_);
   detail::SendBuffer buffer(*client_, detail::QueryType::PING);
 
-  uint32_t nonce = getpid();
+  const uint32_t nonce = detail::kWaitAnyProbe;
   buffer.appendValue<std::uint32_t>(nonce);
   buffer.flush();
 
@@ -505,7 +506,8 @@ void TCPStore::ping() {
         "or the matching TORCH_TCPSTORE_TLS_* environment variables on the "
         "client.");
   }
-  if (nonce != returnedNonce) {
+  supportsWaitAny_ = returnedNonce == detail::kWaitAnySupported;
+  if (nonce != returnedNonce && !supportsWaitAny_) {
     C10_THROW_ERROR(
         DistNetworkError,
         fmt::format(
@@ -638,6 +640,84 @@ void TCPStore::wait(
   }
 
   doWait(prefixedKeys, timeout);
+}
+
+int64_t TCPStore::waitAny(
+    const std::vector<std::string>& keys,
+    const std::chrono::milliseconds& timeout) {
+  if (!supportsWaitAny_) {
+    return Store::waitAny(keys, timeout);
+  }
+  TORCH_CHECK(!keys.empty(), "wait_any requires at least one key");
+  TORCH_CHECK(timeout.count() >= 0, "wait_any timeout cannot be negative");
+  // Independent connections let overlapping waits and key writes from this
+  // store progress concurrently. Keep at most one idle connection.
+  c10::intrusive_ptr<Store> connection;
+  {
+    std::lock_guard<std::mutex> lock(waitAnyLock_);
+    connection = std::move(waitAnyConnection_);
+  }
+  if (!connection) {
+    connection = clone();
+  }
+  auto recycle = c10::make_scope_exit([&] {
+    std::lock_guard<std::mutex> lock(waitAnyLock_);
+    if (!waitAnyConnection_) {
+      waitAnyConnection_ = std::move(connection);
+    }
+  });
+  try {
+    return static_cast<TCPStore&>(*connection).waitAnyOnConnection(keys, timeout);
+  } catch (const c10::DistNetworkError&) {
+    connection.reset();
+    throw;
+  }
+}
+
+int64_t TCPStore::waitAnyOnConnection(
+    const std::vector<std::string>& keys,
+    const std::chrono::milliseconds& timeout) {
+  if (!supportsWaitAny_) {
+    return Store::waitAny(keys, timeout);
+  }
+  {
+    detail::SendBuffer request(*client_, detail::QueryType::WAIT_ANY);
+    request.appendValue<uint64_t>(keys.size());
+    for (const auto& key : keys) {
+      request.appendString(keyPrefix_ + key);
+    }
+    request.flush();
+  }
+
+  using Response = detail::WaitResponseType;
+  auto readIndex = [&] {
+    const auto index = client_->receiveValue<uint64_t>();
+    TORCH_CHECK_WITH(
+        DistNetworkError, index < keys.size(), "Invalid wait_any response index");
+    return static_cast<int64_t>(index);
+  };
+  const auto response = client_->receiveValueWithTimeout<Response>(
+      timeout == kNoTimeout ? std::chrono::milliseconds(-1) : timeout);
+  if (response) {
+    TORCH_CHECK_WITH(
+        DistNetworkError, *response == Response::STOP_WAITING,
+        "Invalid wait_any response");
+    return readIndex();
+  }
+
+  detail::SendBuffer cancel(*client_, detail::QueryType::CANCEL_WAIT);
+  cancel.flush();
+  auto acknowledgment = client_->receiveValue<Response>();
+  if (acknowledgment == Response::STOP_WAITING) {
+    // A notification that won the race with cancellation includes an index.
+    // Drain it before reading the acknowledgment or reusing the connection.
+    readIndex();
+    acknowledgment = client_->receiveValue<Response>();
+  }
+  TORCH_CHECK_WITH(
+      DistNetworkError, acknowledgment == Response::WAIT_CANCELED,
+      "Invalid wait_any cancellation response");
+  C10_THROW_ERROR(DistStoreError, "wait_any timeout");
 }
 
 void TCPStore::doWait(

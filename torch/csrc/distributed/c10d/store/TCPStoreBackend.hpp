@@ -18,6 +18,10 @@ namespace c10d::detail {
 // Magic number for client validation.
 static const uint32_t validationMagicNumber = 0x3C85F7CE;
 
+// An older server echoes this probe unchanged.
+inline constexpr uint32_t kWaitAnyProbe = 0x4D9082F1;
+inline constexpr uint32_t kWaitAnySupported = 0xB26F7D0E;
+
 enum class QueryType : uint8_t {
   VALIDATE,
   SET,
@@ -38,6 +42,7 @@ enum class QueryType : uint8_t {
   QUEUE_LEN,
   LIST_KEYS,
   BARRIER,
+  WAIT_ANY,
 };
 
 enum class CheckResponseType : uint8_t { READY, NOT_READY };
