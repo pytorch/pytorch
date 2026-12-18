@@ -262,6 +262,31 @@ class TpReprTests(TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), compiled(x))
 
+    def test_bound_method_repr(self):
+        # method_repr: the function's __qualname__ and repr(__self__).
+        class Base:
+            def __repr__(self):
+                return "obj"
+
+            def method(self):
+                pass
+
+        class Derived(Base):
+            def other(self):
+                pass
+
+        def fn(x, obj):
+            return (
+                repr(obj.method),
+                repr(Derived().method),
+                repr(Derived().other),
+                str(obj.method),
+            )
+
+        x = torch.randn(4)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, Base()), fn(x, Base()))
+
     def test_tensor_repr_graph_breaks(self):
         def fn(x):
             return repr(x)
