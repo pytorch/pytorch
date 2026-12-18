@@ -343,6 +343,37 @@ class TestCodegenTriton(InductorTestCase):
             self.assertFalse(proxy.where(comparison, fixed, fixed).index_dtype_derived)
             self.assertEqual(reasons, [])
 
+    @unittest.skipIf(not HAS_GPU, "requires a GPU")
+    def test_dual_index_dtype_kernel_attributes_safe_to_copy(self):
+        """SIMDKernel.make_version_from_shared_body knows how to copy every attribute
+        of the kernels built here. If someone adds an attribute it does not know, the
+        int64 kernel stops reusing the body, and this test fails with the attribute's
+        name and type."""
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        found = []
+        reason = SIMDKernel.body_not_reusable_for_int64_reason
+
+        def record(self):
+            if self.write_index_dtype_as_placeholder:
+                found.append(self._find_attribute_unsafe_to_copy())
+            return reason(self)
+
+        def fn(x):
+            return torch.softmax(x, -1) + torch.cat([x, x], 0)[: x.shape[0]]
+
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(dual_index_dtype_kernels=True),
+            patch.object(SIMDKernel, "body_not_reusable_for_int64_reason", record),
+        ):
+            torch.compile(fn, dynamic=True)(torch.randn(64, 512, device=GPU_TYPE))
+        self.assertTrue(found)
+        unknown = OrderedSet(f for f in found if f is not None)
+        self.assertFalse(
+            unknown, f"make_version_from_shared_body cannot copy: {', '.join(unknown)}"
+        )
+
     def test_tma_store_can_use_descriptor_local_int32_indexing(self):
         layout = SimpleNamespace(offset=0, stride=[512, 1])
         buffer = Mock(spec=ir.Buffer)
