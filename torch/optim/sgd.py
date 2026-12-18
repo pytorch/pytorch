@@ -509,8 +509,26 @@ def _fused_sgd(
         all(t is None for t in momentum_buffer_list) and not no_momentum_buffer
     )
     if is_first_step:
+        # If found_inf skips this step, the next one must still act as the first.
+        # Zero buffers do that when dampening is 0 (momentum * 0 + grad == grad).
+        # Otherwise keep the buffers unset, which needs a sync on the first step.
+        # The sync cannot run during graph capture, so a captured first step
+        # still creates zero buffers: if a replay skips it, the next step with
+        # dampening != 0 scales grad by (1 - dampening). A captured first step
+        # is not supported anyway: is_first_step is fixed at capture, so every
+        # replay sets buf = grad. Capture after a warm-up step.
+        if (
+            dampening != 0
+            and found_inf is not None
+            and (
+                found_inf.device.type == "cpu"
+                or not torch.accelerator.current_stream(found_inf.device).is_capturing()
+            )
+            and found_inf.item()
+        ):
+            return
         for i, g in enumerate(grads):
-            momentum_buffer_list[i] = torch.empty_like(g)
+            momentum_buffer_list[i] = torch.zeros_like(g)
     grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
         [params, grads, momentum_buffer_list],  # type: ignore[list-item]
         with_indices=False,
