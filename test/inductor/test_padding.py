@@ -21,10 +21,10 @@ from torch._prims_common import compute_required_storage_length
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     serialTest,
 )
-from torch.testing._internal.inductor_utils import requires_triton
 from torch.utils._triton import has_triton_for_device
 
 
@@ -73,6 +73,8 @@ def get_padded_stride(shape, alignment_bytes, pad_output, itemsize):
 
 
 class PaddingAlignmentTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "dtype,alignment_bytes",
         [
@@ -841,7 +843,6 @@ class PaddingTest(TestCaseBase):
         )
         self.assertTrue(output_line in code[0])
 
-    @requires_triton()
     def test_concat_output_no_redundant_copy_with_padding(self, device):
         """
         When comprehensive_padding is enabled, ConcatKernel pads its output
@@ -1047,27 +1048,10 @@ class PaddingTest(TestCaseBase):
         # read the wrong elements and is off by far more than this tolerance.
         self.assertEqual(eager, compiled, atol=1e-3, rtol=1e-4)
 
-    def test_padded_allocation_codegen(self):
-        with V.set_graph_handler(GraphLowering(torch.fx.symbolic_trace(lambda: None))):
-            wrapper = PythonWrapperCodegen()
-
-        def alloc(device, is_pinned=False):
-            args = (torch.device(device), torch.float32, (4, 3), (4, 1), (4, 4))
-            return wrapper.make_allocation("buf0", *args, is_pinned)
-
-        cuda = "buf0 = reinterpret_tensor(empty_strided_cuda((4, 4), (4, 1), torch.float32), (4, 3), (4, 1))"
-        self.assertEqual(alloc("cuda"), cuda)
-
-        pinned = "buf0 = reinterpret_tensor(empty_strided_cpu_pinned((4, 4), (4, 1), torch.float32), (4, 3), (4, 1))"
-        self.assertEqual(alloc("cpu", is_pinned=True), pinned)
-
-        other = "buf0 = empty_strided((4, 4), (4, 1), device='privateuseone', dtype=torch.float32).as_strided((4, 3), (4, 1))"
-        self.assertEqual(alloc("privateuseone"), other)
-
 
 class PaddingStridesTest(TestCase):
-    """Tests of ir.Layout._pad_strides, which is pure stride math that does not
-    touch any accelerator."""
+    """Tests of ir.Layout._pad_strides and wrapper allocation codegen, which
+    are pure string/stride math that does not touch any accelerator."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -1101,8 +1085,25 @@ class PaddingStridesTest(TestCase):
             lambda msg: f"{msg}\n{expected_strides} v.s. {out_strides}",
         )
 
+    def test_padded_allocation_codegen(self):
+        with V.set_graph_handler(GraphLowering(torch.fx.symbolic_trace(lambda: None))):
+            wrapper = PythonWrapperCodegen()
 
-class NestedCatPaddingTest(TestCase):
+        def alloc(device, is_pinned=False):
+            args = (torch.device(device), torch.float32, (4, 3), (4, 1), (4, 4))
+            return wrapper.make_allocation("buf0", *args, is_pinned)
+
+        cuda = "buf0 = reinterpret_tensor(empty_strided_cuda((4, 4), (4, 1), torch.float32), (4, 3), (4, 1))"
+        self.assertEqual(alloc("cuda"), cuda)
+
+        pinned = "buf0 = reinterpret_tensor(empty_strided_cpu_pinned((4, 4), (4, 1), torch.float32), (4, 3), (4, 1))"
+        self.assertEqual(alloc("cpu", is_pinned=True), pinned)
+
+        other = "buf0 = empty_strided((4, 4), (4, 1), device='privateuseone', dtype=torch.float32).as_strided((4, 3), (4, 1))"
+        self.assertEqual(alloc("privateuseone"), other)
+
+
+class NestedCatPaddingTest(TestCaseBase):
     """Regression tests for https://github.com/pytorch/pytorch/issues/204346.
 
     Before pytorch#192575, a noncontiguous reshape of a nested cat could record
