@@ -1716,8 +1716,9 @@ class DeviceCachingAllocator {
   std::string internal_metadata_tag;
 
  public:
-  std::unique_lock<std::recursive_mutex> lock() const {
-    return std::unique_lock<std::recursive_mutex>(mutex);
+  void withLock(c10::function_ref<void()> callback) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    callback();
   }
 
   explicit DeviceCachingAllocator(c10::DeviceIndex id)
@@ -6170,9 +6171,10 @@ bool isAllocationOnStream(const DataPtr& ptr, CUDAStream stream) {
       block->stream == stream.stream();
 }
 
-std::unique_lock<std::recursive_mutex> lockDeviceAllocator(
-    c10::DeviceIndex device) {
-  return Native::allocator.device_allocator[device]->lock();
+void GraphReplayAccess::withDeviceAllocatorLock(
+    c10::DeviceIndex device,
+    c10::function_ref<void()> callback) {
+  Native::allocator.device_allocator.at(device)->withLock(callback);
 }
 } // namespace cuda::CUDACachingAllocator
 } // namespace c10

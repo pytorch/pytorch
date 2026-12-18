@@ -11,7 +11,6 @@
 
 #include <array>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -226,9 +225,8 @@ class HostTraceVariant {
       const int64_t* values) const;
   at::Tensor allocate(
       const StepMemory& memory,
-      bool replay,
+      bool scheduled,
       Frame& frame,
-      std::unique_lock<std::recursive_mutex>& hold,
       c10::SmallVector<c10::Storage, 4>& freed) const;
   void allocate_tensor(int64_t k, Frame& frame) const;
   int64_t alloc_bytes(int64_t k, const Frame& frame) const;
@@ -270,7 +268,7 @@ class HostTraceVariant {
       const int64_t* v,
       const int64_t* bases) const;
   void check_executable() const;
-  void patch_and_replay(Frame& frame);
+  void patch_and_replay(Frame& frame, bool python_replay);
   bool preflight_argument_copies(const Frame& frame);
   void run_eager(const EagerStep& step, PyObject* const* args, Frame& frame);
   PyObject* outputs(PyObject* const* args, Frame& frame) const;
