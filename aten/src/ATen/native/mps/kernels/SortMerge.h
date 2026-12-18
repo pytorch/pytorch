@@ -330,7 +330,7 @@ inline void block_merge_sort(threadgroup T* tv, threadgroup IdxT* ti, uint lid, 
 template <typename T, short TPTG, short TN, bool STABLE>
 inline void sort_block_body(const device T* inp,
                             threadgroup T* tgv,
-                            threadgroup uint* tgi,
+                            threadgroup ushort* tgi,
                             int size,
                             long stride_sort,
                             long stride_seg,
@@ -338,16 +338,17 @@ inline void sort_block_body(const device T* inp,
                             uint tid_y,
                             uint lid) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(ELEMS_PER_TG <= 65534, "ushort index requires ELEMS_PER_TG <= 65534");
   T init = sort_init<T>(desc);
   long base_in = long(tid_y) * stride_seg;
   for (int i = int(lid); i < ELEMS_PER_TG; i += TPTG) {
     tgv[i] = i < size ? inp[base_in + i * stride_sort] : init;
     // Out-of-range slots get sentinel ~0 (largest index) so the bitonic_lt
     // index tie-break sorts padding last and its bogus index never leaks out.
-    tgi[i] = i < size ? uint(i) : ~uint(0);
+    tgi[i] = i < size ? ushort(i) : ~ushort(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  block_merge_sort<T, uint, TPTG, TN, STABLE>(tgv, tgi, lid, desc);
+  block_merge_sort<T, ushort, TPTG, TN, STABLE>(tgv, tgi, lid, desc);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
@@ -362,7 +363,7 @@ kernel void sort_block(const device T* inp [[buffer(0)]],
                        uint3 lid [[thread_position_in_threadgroup]]) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
   threadgroup T tgv[ELEMS_PER_TG];
-  threadgroup uint tgi[ELEMS_PER_TG];
+  threadgroup ushort tgi[ELEMS_PER_TG];
   sort_block_body<T, TPTG, TN, STABLE>(inp, tgv, tgi, size, strides.x, strides.y, desc, tid.y, lid.x);
   long base_out = long(tid.y) * long(size);
   for (int i = lid.x; i < size; i += TPTG) {
