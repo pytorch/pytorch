@@ -671,11 +671,6 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # body depend on the index dtype beyond what the placeholders write; see Note
         # [Shared body for the int64 version].
         self._body_not_reusable_for_int64_reason: str | None = None
-        # The index expressions index_expr wrote with the placeholder, and those it
-        # wrote with an explicit int32 cast (for value_expr), in a shared body; see
-        # TritonKernelOverrides.index_expr.
-        self.placeholder_index_strs = OrderedSet[str]()
-        self.int32_index_strs = OrderedSet[str]()
         self.features = features
         self.mutations = features.get_mutations()
         self.body = IndentedBuffer()
@@ -747,14 +742,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
         self.saved_partial_accumulate: list[PartialAccumulate] = []
-        # Do not access _index_dtype directly outside SIMDKernel.
-        # Prefer writing one body for both index widths. Use
-        # index_dtype_or_placeholder for the dtype name and
-        # index_dtype_cast_or_placeholder for the cast suffix so more kernels
-        # can share a body. If those helpers cannot express the difference and
-        # codegen needs the actual dtype to decide what to emit, use
-        # get_index_dtype_and_disable_body_reuse.
-        self._index_dtype = (
+        # Only SIMDKernel reads or sets this; see the _index_dtype property.
+        self.__index_dtype = (
             override_index_dtype
             if override_index_dtype is not None
             else self.features.select_index_dtype()
@@ -841,15 +830,21 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def dtype_to_str(self, dtype: torch.dtype) -> str:
         raise NotImplementedError
 
-    def _access_underlying_dtype_unsafe(self) -> torch.dtype:
-        """Return the concrete dtype without disabling body reuse.
+    @property
+    def _index_dtype(self) -> torch.dtype:
+        """Code outside SIMDKernel does not read or set the index dtype directly. To
+        write it, it uses index_dtype_or_placeholder or index_dtype_cast_or_placeholder,
+        so that the int64 version can reuse this body. Code that needs the actual dtype
+        to decide what to write uses get_index_dtype_and_disable_body_reuse."""
+        raise AttributeError(
+            "SIMDKernel._index_dtype is private: use index_dtype_or_placeholder, "
+            "index_dtype_cast_or_placeholder or get_index_dtype_and_disable_body_reuse"
+        )
 
-        Only use this when generating a separate signature for each variant or
-        when implementing index_expr and its dtype propagation. Codegen marks
-        index_expr results as index-derived so it can check whether later
-        operations can use the same code for both index widths.
-        """
-        return self._index_dtype
+    def _access_underlying_dtype_unsafe(self) -> torch.dtype:
+        """Return the concrete dtype without disabling body reuse. Only for each
+        version's own signature, and for index_expr and its dtype propagation."""
+        return self.__index_dtype
 
     def get_index_dtype_and_disable_body_reuse(self) -> torch.dtype:
         """Return the concrete dtype and disable body reuse in placeholder mode."""
@@ -857,7 +852,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             self.mark_body_not_reusable_for_int64(
                 "the index dtype is read outside the placeholders"
             )
-        return self._index_dtype
+        return self.__index_dtype
 
     @property
     def index_dtype(self) -> str:
@@ -891,38 +886,39 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         Disable placeholders while printing because both variants use the same
         dtype for the expression.
         """
-        kernel_dtype = self._index_dtype
+        kernel_dtype = self.__index_dtype
         placeholder = self.write_index_dtype_as_placeholder
-        self._index_dtype = dtype
+        self.__index_dtype = dtype
         self.write_index_dtype_as_placeholder = False
         try:
             yield kernel_dtype
         finally:
-            self._index_dtype = kernel_dtype
+            self.__index_dtype = kernel_dtype
             self.write_index_dtype_as_placeholder = placeholder
 
     def render_index_dtype(self, code: str) -> str:
         """Fill in the dtype name and cast suffix for this kernel variant."""
         if not self.write_index_dtype_as_placeholder:
             return code
-        dtype = self.dtype_to_str(self._index_dtype)
-        cast = "" if self._index_dtype == torch.int32 else f".to({dtype})"
+        dtype = self.dtype_to_str(self.__index_dtype)
+        cast = "" if self.__index_dtype == torch.int32 else f".to({dtype})"
         return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
 
-    def clone_with_index_dtype(
+    def make_version_from_shared_body(
         self,
         index_dtype: torch.dtype,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None,
     ) -> Self:
-        """Return the int64 version of this int32 kernel, whose body has been
-        generated (config.dual_index_dtype_shared_body): a copy that uses
-        index_dtype and optimization_hint_overrides, and has its own buffers, CSE
-        caches, args and buffer sets, so that generating either kernel's source
-        leaves the other's unchanged. It shares this kernel's range trees, which hold
-        sizes and names, not the index dtype: both kernels' codegen_body read them, to
-        write the headers of a reduction loop that is still open, and clear their
-        caches (cache_clear), and each writes the index dtype through its own
-        placeholders."""
+        """Return the int32 or int64 version of this kernel, whose body was generated
+        once with placeholders (config.dual_index_dtype_shared_body), using
+        optimization_hint_overrides. This kernel's own source is never generated:
+        codegen_kernel changes the kernel it runs on, so each version is a copy with
+        its own buffers, CSE caches, args and buffer sets, which numbers the
+        temporaries its source adds from where the body stopped. Generating one
+        version's source then changes neither this kernel nor the other version. The
+        copies share the range trees, which hold sizes and names, not the index
+        dtype. Kernel state that codegen_kernel changes and that is not an
+        IndentedBuffer, OrderedSet, dict or list has to be copied here too."""
         if not self.write_index_dtype_as_placeholder:
             raise AssertionError(
                 "the body must be generated with write_index_dtype_as_placeholder"
@@ -943,9 +939,6 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         clone.cse.store_cache = dict(self.cse.store_cache)
         clone.cse.reduction_cache = dict(self.cse.reduction_cache)
         clone.cse.varname_map = dict(self.cse.varname_map)
-        # Each kernel numbers the CSE variables its source adds from where the body
-        # stopped, with its own counter, so that the int32 kernel's names do not
-        # depend on whether the int64 version's source is generated first.
         next_id = next(self.cse.iter_buffer_ids)
         self.cse.iter_buffer_ids = itertools.count(next_id)
         clone.cse.iter_buffer_ids = itertools.count(next_id)
@@ -953,7 +946,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         for name, value in vars(self.args).items():
             if isinstance(value, (dict, list)):
                 setattr(clone.args, name, copy.copy(value))
-        clone._index_dtype = index_dtype
+        clone.__index_dtype = index_dtype
         clone.optimization_hint_overrides = optimization_hint_overrides
         return clone
 
@@ -5375,32 +5368,32 @@ class SIMDScheduling(BaseScheduling):
                 self._create_node_schedule_kernel, kernel_features
             )
             share_body = self._can_share_index_dtype_body(kernel_features)
-            int32_kernel = build(
-                torch.int32, write_index_dtype_as_placeholder=share_body
-            )
+            kernel = build(torch.int32, write_index_dtype_as_placeholder=share_body)
             separate_reason = (
-                int32_kernel.body_not_reusable_for_int64_reason()
-                if isinstance(int32_kernel, SIMDKernel)
+                kernel.body_not_reusable_for_int64_reason()
+                if isinstance(kernel, SIMDKernel)
                 else "a multi-kernel"
             )
-            if share_body and separate_reason is not None:
-                counters["inductor"]["dual_index_dtype_separate_body"] += 1
-                log.debug(
-                    "dual_index_dtype_kernels: body not reusable for the int64 version: %s",
-                    separate_reason,
-                )
-                # The int32 body, generated with placeholders, need not be the
-                # flag-off kernel's (e.g. two CSE variables where it has one), so it is
-                # generated again without them. A discarded build is not a generated
-                # kernel.
-                # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= len(leaf_kernels(int32_kernel))
-                int32_kernel = build(torch.int32)
-            if isinstance(int32_kernel, SIMDKernel) and separate_reason is None:
-                int64_kernel = int32_kernel.clone_with_index_dtype(
+            if isinstance(kernel, SIMDKernel) and separate_reason is None:
+                # Both versions are copies of the kernel whose body was generated once.
+                int32_kernel = kernel.make_version_from_shared_body(torch.int32, None)
+                int64_kernel = kernel.make_version_from_shared_body(
                     torch.int64, int64_hints
                 )
             else:
+                if share_body:
+                    counters["inductor"]["dual_index_dtype_separate_body"] += 1
+                    log.debug(
+                        "dual_index_dtype_kernels: body not reusable for the int64 version: %s",
+                        separate_reason,
+                    )
+                    # The body generated with placeholders need not be the flag-off
+                    # kernel's, so the int32 version is generated again without them.
+                    # A discarded build is not a generated kernel.
+                    # pyrefly: ignore [bad-assignment]
+                    metrics.generated_kernel_count -= len(leaf_kernels(kernel))
+                    kernel = build(torch.int32)
+                int32_kernel = kernel
                 int64_kernel = build(
                     torch.int64, optimization_hint_overrides=int64_hints
                 )
