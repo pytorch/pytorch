@@ -204,35 +204,24 @@ void logcumsumexp_cpu_kernel(Tensor& result, const Tensor& self, int64_t dim) {
   });
 }
 
-// Each output reduces one contiguous row, which RowwiseMeanM2 takes whole.
-// acc_type keeps float input in double, the precision WelfordOps has always used here.
+// Each output reduces one contiguous row, which RowwiseMeanM2 takes whole. Every dtype
+// accumulates in double, the precision WelfordOps has always used here.
 template <typename scalar_t>
 void std_var_lastdim_kernel(TensorIteratorBase& iter, double correction, bool take_sqrt) {
-  using acc_t = at::acc_type<scalar_t, /*is_cuda=*/false>;
-  const int64_t N{iter.shape()[0]};
-  const double nf{static_cast<double>(N)};
+  const double nf{static_cast<double>(iter.shape()[0])};
   const double divisor{nf > correction ? nf - correction : 0};  // as in WelfordOps::project
-  const int ntensors{iter.ntensors()};
   const int in{iter.noutputs()};
   const bool has_mean{iter.noutputs() == 2};
 
-  TensorIterator sub_iter(iter);
-  sub_iter.narrow(0, 0, 1);  // one element per output; the row is read through iter's dim 0
-  const int64_t grain_size{std::max<int64_t>(1, at::internal::GRAIN_SIZE / N)};
+  binary_kernel_reduce_lastdim(iter, [&](char** data, int64_t size) {
+    const auto [mean, m2]{RowwiseMeanM2<scalar_t, double>(reinterpret_cast<const scalar_t*>(data[in]), size)};
+    const double var{m2 / divisor};
 
-  sub_iter.for_each([&](char** data, const int64_t* strides, int64_t /*size0 == 1*/, int64_t size1) {
-    for (const auto j : c10::irange(size1)) {
-      const auto* x{reinterpret_cast<const scalar_t*>(data[in] + j * strides[ntensors + in])};
-      const auto [mean, m2]{RowwiseMeanM2<scalar_t, acc_t>(x, N)};
-      const double var{static_cast<double>(m2) / divisor};
-
-      *reinterpret_cast<scalar_t*>(data[0] + j * strides[ntensors]) =
-          static_cast<scalar_t>(take_sqrt ? std::sqrt(var) : var);
-      if (has_mean) {
-        *reinterpret_cast<scalar_t*>(data[1] + j * strides[ntensors + 1]) = static_cast<scalar_t>(mean);
-      }
+    *reinterpret_cast<scalar_t*>(data[0]) = static_cast<scalar_t>(take_sqrt ? std::sqrt(var) : var);
+    if (has_mean) {
+      *reinterpret_cast<scalar_t*>(data[1]) = static_cast<scalar_t>(mean);
     }
-  }, grain_size);
+  });
 }
 
 void std_var_kernel_impl(TensorIterator& iter, double correction, bool take_sqrt) {
@@ -442,9 +431,9 @@ void argmax_kernel_impl(TensorIterator &iter) {
     if (is_reduce_lastdim(iter)) {
       using arg_t = std::pair<scalar_t, int64_t>;
       auto op = ArgMaxOps<scalar_t>{};
-      binary_kernel_reduce_lastdim(iter, [&](char* result_data_bytes, char* self_data_bytes, int64_t size) {
-        int64_t* result_data = (int64_t*)result_data_bytes;
-        scalar_t* self_data = (scalar_t*)self_data_bytes;
+      binary_kernel_reduce_lastdim(iter, [&](char** data, int64_t size) {
+        int64_t* result_data = (int64_t*)data[0];
+        scalar_t* self_data = (scalar_t*)data[1];
 
         arg_t acc = arg_t(lower_bound<scalar_t>(), 0);
         for (int64_t i = 0; i < size; i++) {
@@ -466,9 +455,9 @@ void argmin_kernel_impl(TensorIterator &iter) {
     if (is_reduce_lastdim(iter)) {
       using arg_t = std::pair<scalar_t, int64_t>;
       auto op = ArgMinOps<scalar_t>{};
-      binary_kernel_reduce_lastdim(iter, [&](char* result_data_bytes, char* self_data_bytes, int64_t size) {
-        int64_t* result_data = (int64_t*)result_data_bytes;
-        scalar_t* self_data = (scalar_t*)self_data_bytes;
+      binary_kernel_reduce_lastdim(iter, [&](char** data, int64_t size) {
+        int64_t* result_data = (int64_t*)data[0];
+        scalar_t* self_data = (scalar_t*)data[1];
 
         arg_t acc = arg_t(upper_bound<scalar_t>(), 0);
         for (int64_t i = 0; i < size; i++) {
