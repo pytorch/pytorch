@@ -226,6 +226,35 @@ def is_floating(x):
 
 
 @triton.jit
+def trunc_to_float(x, float_dtype: tl.constexpr):
+    # libdevice.trunc only accepts floating-point inputs.
+    if is_floating(x):
+        # Adding zero preserves large results while canonicalizing
+        # libdevice.trunc(-0.0) to Python's +0.0 materialization behavior.
+        return libdevice.trunc(x) + tl.zeros_like(x)
+    else:
+        return x.to(float_dtype)
+
+
+# libdevice.ceil, libdevice.floor, and libdevice.trunc accept only floating-point
+# inputs. Conservatively canonicalized symbolic expressions can still be integer
+# at Triton compile time, so bypass libdevice for those inputs.
+@triton.jit
+def rounding_to_int(x, index_dtype: tl.constexpr, rounding: tl.constexpr):
+    if is_floating(x):
+        if rounding == "ceil":
+            return libdevice.ceil(x).to(index_dtype)
+        elif rounding == "floor":
+            return libdevice.floor(x).to(index_dtype)
+        elif rounding == "trunc":
+            return libdevice.trunc(x).to(index_dtype)
+        else:
+            tl.static_assert(False, "unsupported rounding mode")
+    else:
+        return x.to(index_dtype)
+
+
+@triton.jit
 def _prod_accumulate(a, b):
     return a * b
 
@@ -472,9 +501,14 @@ def online_softmax_reduce_scalar_combine(
     state, so only one max/sum per output row stays live across the loop.
     """
     rhs = tl.where(rhs_mask, rhs, float("-inf")).to(lhs_max.dtype)
-    rhs_max, rhs_sum = online_softmax_reduce(
-        rhs, tl.where(rhs_mask, 1.0, 0.0), dim, use_fast_math, strict_signed_zero
-    )
+    if strict_signed_zero:
+        rhs_max = max2_strict(rhs, dim)
+    else:
+        rhs_max = max2(rhs, dim)
+    rhs_max_keepdim = tl.expand_dims(rhs_max, dim)
+    delta = tl.where(rhs_max_keepdim == float("-inf"), 0, rhs - rhs_max_keepdim)
+    # Same sum as weighting each exp by a 0/1 mask, without the multiply.
+    rhs_sum = tl.sum(tl.where(rhs_mask, exp(delta, use_fast_math), 0.0), dim)
     return online_softmax_combine_with_sum(
         lhs_max, lhs_sum, rhs_max, rhs_sum, use_fast_math, strict_signed_zero
     )
@@ -791,7 +825,7 @@ def exclusive_scan_decoupled_lookback(
             prefix_valid = True
 
         if flag == 2:
-            test_target = -1
+            test_target = tl.full([], -1, index.dtype)  # Match the original type
         else:
             test_target = test_target - 1
 
@@ -1172,3 +1206,84 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
     for _ in tl.static_range(n_pad):
         result, _ = tl.split(tl.reshape(result, (result.shape[0] // 2, 2)))
     return tl.reshape(result, orig.shape)
+
+
+# The rounding functions below take MODE as the round argument of
+# Tensor.to(..., round=...). round_toward also takes "to_odd": truncating, and
+# setting the last bit if inexact. Rounded to odd into a format with at least
+# two more bits, such as float64 into float32, x then rounds once into the
+# narrower dtypes.
+
+
+@triton.jit
+def round_toward(x, DTYPE: tl.constexpr, MODE: tl.constexpr, SATURATION: tl.constexpr):
+    """
+    Converts x to the narrower floating-point DTYPE, rounding in MODE: Triton's
+    conversion rounds to nearest, and the result is then stepped one value
+    toward the rounding direction where it lies on the other side of x (to odd:
+    toward x where it is even and inexact). The encodings of the magnitudes are
+    consecutive, so this adds one to or subtracts one from the bits, across
+    zero, subnormals and up to infinity, but not past SATURATION, the largest
+    finite value of formats that saturate (0 for others). Comparisons with NaN
+    are false, so NaN is left alone. The steps need Triton's conversion to give
+    one of the two values around x, which it does where ptx_cvt.plan steps it
+    (even through float16, as Triton 3.8 converts to float8 on sm_89), and
+    to_nearest_even (which returns it) a correctly rounded one, which it is
+    where it is a single instruction to nearest.
+    """
+    rounded = x.to(DTYPE, fp_downcast_rounding="rtne")
+    if MODE == "to_nearest_even":
+        return rounded
+    else:
+        back = tl.abs(rounded.to(x.dtype))
+        width: tl.constexpr = DTYPE.primitive_bitwidth
+        idtype: tl.constexpr = tl.core.get_int_dtype(width, signed=True)
+        bits = rounded.to(idtype, bitcast=True)
+        if SATURATION > 0:
+            up = tl.where((back < tl.abs(x)) & (back != SATURATION), 1, 0)
+        else:
+            up = tl.where(back < tl.abs(x), 1, 0)
+        down = tl.where(back > tl.abs(x), -1, 0)
+        if MODE == "toward_zero":
+            step = down
+        elif MODE == "toward_positive":
+            step = tl.where(x < 0, down, up)
+        elif MODE == "toward_negative":
+            step = tl.where(x < 0, up, down)
+        elif MODE == "to_odd":
+            step = tl.where((bits & 1) == 0, up + down, 0)
+        else:
+            tl.static_assert(False, "unknown rounding MODE")
+            step = down  # Unreachable: defines step for type checkers.
+        return (bits + step.to(bits.dtype)).to(DTYPE, bitcast=True)
+
+
+@triton.jit
+def round_overflow(
+    x,
+    y,
+    MODE: tl.constexpr,
+    LARGEST: tl.constexpr,
+    HALFWAY: tl.constexpr,
+    OVERFLOW: tl.constexpr,
+):
+    """
+    Corrects y, x converted by an instruction that saturates where y's format
+    overflows to infinity (OVERFLOW), or the reverse (OVERFLOW is LARGEST, its
+    largest finite value): gives OVERFLOW, with the sign of x, where IEEE
+    rounding in MODE gives infinity. That is for infinite x, from HALFWAY
+    rounding to nearest, and past LARGEST rounding away from zero.
+    """
+    if MODE == "to_nearest_even":
+        big = tl.abs(x) >= HALFWAY
+    elif MODE == "toward_positive":
+        big = (x > LARGEST) | (x == -float("inf"))
+    elif MODE == "toward_negative":
+        big = (x < -LARGEST) | (x == float("inf"))
+    elif MODE == "toward_zero":
+        big = tl.abs(x) == float("inf")
+    else:
+        tl.static_assert(False, "unknown rounding MODE")
+        big = x != x  # Unreachable: defines big for type checkers.
+    overflow = tl.full(y.shape, OVERFLOW, y.dtype)
+    return tl.where(big, tl.where(x < 0, -overflow, overflow), y)
