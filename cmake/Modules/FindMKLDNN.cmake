@@ -208,10 +208,11 @@ IF(NOT MKLDNN_FOUND)
     ENDIF()
   ENDIF()
 
-  # pin.txt is ZenDNN v6.1.3; keep the notices in third_party/zendnn in sync
-  # with it. oneDNN still prefers a ZenDNN package (ZENDNNROOT, zendnnl_DIR),
-  # and ONEDNN_ZENDNN_SOURCE set to the absolute path of a local ZenDNN source
-  # tree is kept. Offline builds are tracked in
+  # pin.txt is ZenDNN v6.1.3; recheck its SPDX rows in
+  # tools/linter/license_audit_manifest.toml when it changes. oneDNN still
+  # prefers a ZenDNN package (ZENDNNROOT, zendnnl_DIR), and
+  # ONEDNN_ZENDNN_SOURCE set to the absolute path of a local ZenDNN source tree
+  # is kept. Offline builds are tracked in
   # https://github.com/pytorch/pytorch/issues/204439.
   IF(USE_MKLDNN_ZENDNN AND NOT (IS_ABSOLUTE "${ONEDNN_ZENDNN_SOURCE}" AND IS_DIRECTORY "${ONEDNN_ZENDNN_SOURCE}"))
     FILE(READ "${PROJECT_SOURCE_DIR}/third_party/zendnn/pin.txt" ZENDNN_PIN)
@@ -247,6 +248,35 @@ IF(NOT MKLDNN_FOUND)
     MESSAGE("Failed to include MKL-DNN target")
     RETURN()
   ENDIF(NOT TARGET dnnl)
+
+  # oneDNN fetches ZenDNN at configure time, so its notices cannot be listed in
+  # pyproject.toml license-files. A ZenDNN package found through zendnnl_DIR
+  # does not ship them. Keep the files in sync with oneDNN's
+  # zendnn_install_package(), which does not run when oneDNN is a subproject.
+  IF(USE_MKLDNN_ZENDNN AND SKBUILD)
+    IF(zendnnl_DIR)
+      MESSAGE(WARNING
+        "ZenDNN license files are not installed into the wheel when building "
+        "against the ZenDNN package at ${zendnnl_DIR}.")
+    ELSE()
+      SET(_zendnn_licenses "${SKBUILD_METADATA_DIR}/licenses/third_party/zendnn")
+      SET(_zendnn_deps "${ZENDNNL_SOURCE_DIR}/dependencies")
+      INSTALL(FILES
+        "${ZENDNNL_SOURCE_DIR}/LICENSE"
+        "${ZENDNNL_SOURCE_DIR}/THIRD-PARTY-NOTICES"
+        DESTINATION "${_zendnn_licenses}")
+      INSTALL(FILES
+        "${_zendnn_deps}/aocldlp/LICENSE"
+        "${_zendnn_deps}/aocldlp/NOTICES"
+        DESTINATION "${_zendnn_licenses}/aocl-dlp")
+      INSTALL(FILES
+        "${_zendnn_deps}/aoclutils/License.txt"
+        "${_zendnn_deps}/aoclutils/NOTICES.txt"
+        DESTINATION "${_zendnn_licenses}/aocl-utils")
+      INSTALL(FILES "${_zendnn_deps}/json/LICENSE.MIT"
+        DESTINATION "${_zendnn_licenses}/nlohmann-json")
+    ENDIF()
+  ENDIF()
 
   IF(NOT APPLE AND CMAKE_COMPILER_IS_GNUCC)
     TARGET_COMPILE_OPTIONS(dnnl PRIVATE -Wno-maybe-uninitialized)

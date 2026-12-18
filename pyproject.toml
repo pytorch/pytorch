@@ -445,10 +445,6 @@ license-files = [
     "third_party/tensorpipe/third_party/libnop/LICENSE",
     "third_party/tensorpipe/third_party/libuv/LICENSE",
     "third_party/tensorpipe/third_party/libuv/LICENSE-extra",
-    "third_party/zendnn/LICENSE",
-    "third_party/zendnn/THIRD-PARTY-NOTICES",
-    "third_party/zendnn/aocl-dlp/LICENSE",
-    "third_party/zendnn/aocl-utils/License.txt",
     "torch/csrc/profiler/kineto/LICENSE",
 ]
 authors = [{ name = "PyTorch Team", email = "packages@pytorch.org" }]

@@ -2848,7 +2848,7 @@ test_openreg() {
 }
 
 test_zendnn() {
-  python test/run_test.py --include test_zendnn_dispatch --verbose
+  python test/run_test.py --include test_zendnn_dispatch test_license --verbose
   assert_git_not_dirty
 }
 

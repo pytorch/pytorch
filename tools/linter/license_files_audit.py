@@ -27,7 +27,6 @@ LICENSE_GLOBS = (
     ":(icase,glob)LICENSE",
     ":(icase,glob)third_party/**/LICENSE*",
     ":(icase,glob)third_party/**/COPYING*",
-    ":(icase,glob)third_party/zendnn/THIRD-PARTY-NOTICES",
     ":(icase,glob)torch/csrc/profiler/kineto/**/LICENSE*",
     ":(icase,glob)torch/csrc/profiler/kineto/**/COPYING*",
     ":(icase,glob)aten/src/ATen/native/mkldnn/detail/LICENSE*",

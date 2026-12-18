@@ -70,6 +70,19 @@ paths = [
   'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
 ]
 
+[[build_installed]]
+# cmake/Modules/FindMKLDNN.cmake
+check = 'torch.backends.mkldnn.is_zendnn_available'
+paths = [
+  'third_party/zendnn/LICENSE',
+  'third_party/zendnn/THIRD-PARTY-NOTICES',
+  'third_party/zendnn/aocl-dlp/LICENSE',
+  'third_party/zendnn/aocl-dlp/NOTICES',
+  'third_party/zendnn/aocl-utils/License.txt',
+  'third_party/zendnn/aocl-utils/NOTICES.txt',
+  'third_party/zendnn/nlohmann-json/LICENSE.MIT',
+]
+
 [[spdx]]
 expression = 'Apache-2.0'
 paths = [
@@ -130,6 +143,7 @@ paths = [
   'third_party/pybind11/LICENSE',
   'third_party/tensorpipe/LICENSE.txt',
   'third_party/zendnn/aocl-dlp/LICENSE',
+  'third_party/zendnn/aocl-utils/NOTICES.txt',
   'torch/csrc/profiler/kineto/LICENSE',
 ]
 
@@ -164,6 +178,7 @@ paths = [
   'third_party/nlohmann/LICENSE.MIT',
   'third_party/psimd/LICENSE',
   'third_party/tensorpipe/third_party/libuv/LICENSE',
+  'third_party/zendnn/nlohmann-json/LICENSE.MIT',
 ]
 
 [[spdx]]
@@ -194,4 +209,10 @@ paths = [
 expression = 'BSD-3-Clause AND MIT AND NCSA'
 paths = [
   'third_party/zendnn/aocl-utils/License.txt',
+]
+
+[[spdx]]
+expression = 'BSD-2-Clause AND BSD-3-Clause'
+paths = [
+  'third_party/zendnn/aocl-dlp/NOTICES',
 ]
