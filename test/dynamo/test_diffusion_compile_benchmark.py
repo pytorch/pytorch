@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import dataclasses
+import importlib.metadata
 import json
 import sys
 from fnmatch import fnmatchcase
@@ -60,9 +61,10 @@ class TestDiffusionCompileBenchmark(TestCase):
 
         pipeline = Pipeline()
         make_request = benchmark._fresh_request(
-            pipeline, {}, 7, "cpu", mutable_parameters={"input": lambda: [1]}
+            pipeline, {}, 7, mutable_parameters={"input": lambda: [1]}
         )
         _, first = make_request()
+        self.assertEqual(first["generator"].device.type, "cpu")
         first["input"].append(2)
         first_value = torch.rand(2, generator=first["generator"])
         first_scheduler = pipeline.scheduler
@@ -156,7 +158,11 @@ class TestDiffusionCompileBenchmark(TestCase):
     def test_scenario_round_trip(self):
         scenario = self._scenario("auraflow")
         serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
-        self.assertEqual(benchmark._scenario_from_dict(serialized), scenario)
+        restored = benchmark._scenario_from_dict(serialized)
+        self.assertEqual(restored, scenario)
+        self.assertEqual(hash(restored), hash(scenario))
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            scenario.workload.parameters["width"] = 1
         other = dataclasses.replace(scenario.execution, dtype="float16")
         self.assertNotEqual(
             scenario.scenario_id,
@@ -204,10 +210,21 @@ class TestDiffusionCompileBenchmark(TestCase):
         self.assertIs(loaded.component, expected)
         self.assertEqual(loaded.output_fields, fields)
 
-    def test_video_dependencies(self):
-        self.assertIn("ftfy", benchmark.RECIPES["wan"].model.dependencies)
-        self.assertIn("sentencepiece", benchmark.RECIPES["ltx"].model.dependencies)
-        self.assertIn("protobuf", benchmark.RECIPES["ltx"].model.dependencies)
+    @parametrize(
+        "name,missing",
+        (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
+    )
+    def test_video_dependencies(self, name, missing):
+        def version(package):
+            if package == missing:
+                raise importlib.metadata.PackageNotFoundError(package)
+            return "installed"
+
+        with (
+            mock.patch.object(importlib.metadata, "version", side_effect=version),
+            self.assertRaisesRegex(ImportError, f"Install {missing}"),
+        ):
+            benchmark._dependency_versions(benchmark.RECIPES[name].model.dependencies)
 
     def test_auraflow_uses_prefetched_config(self):
         recipe = benchmark.RECIPES["auraflow"]

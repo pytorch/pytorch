@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.metadata
 import time
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch.fx.immutable_collections import immutable_dict
 
 
 if TYPE_CHECKING:
@@ -65,6 +67,10 @@ class WorkloadConfig:
     parameters: dict[str, Any]
     seed: int
     output_boundary: str
+
+    def __post_init__(self) -> None:
+        # Recipes share their workload across scenarios. Parameters are JSON scalars.
+        object.__setattr__(self, "parameters", immutable_dict(self.parameters))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,7 +151,6 @@ def _recipe(
     revision: str,
     repeated_blocks: tuple[str, ...],
     parameters: dict[str, Any],
-    output_boundary: str,
     loader: Callable[[Scenario, dict[str, str], str, torch.dtype], LoadedPipeline],
     *,
     component_attr: str = "transformer",
@@ -156,6 +161,9 @@ def _recipe(
     ignore_patterns: tuple[str, ...] = (),
     extra_artifacts: tuple[ModelArtifact, ...] = (),
 ) -> Recipe:
+    output_boundary = (
+        "latent" if parameters["output_type"] == "latent" else "postprocessed_output"
+    )
     artifacts: tuple[ModelArtifact, ...] = ()
     if not checkpoint.startswith("builtin://"):
         primary = _artifact(checkpoint, revision, ignore_patterns=ignore_patterns)
@@ -194,7 +202,6 @@ def _recipes() -> dict[str, Recipe]:
                 "guidance_scale": 1.0,
                 "output_type": "latent",
             },
-            "latent",
             _load_tiny_stable_diffusion,
             component_attr="unet",
             device="cpu",
@@ -213,7 +220,6 @@ def _recipes() -> dict[str, Recipe]:
                 "num_inference_steps": 50,
                 "output_type": "pil",
             },
-            "postprocessed_output",
             _load_auraflow,
             dependencies=COMMON_DEPENDENCIES + ("gguf",),
             ignore_patterns=(
@@ -246,7 +252,6 @@ def _recipes() -> dict[str, Recipe]:
                 "guidance_scale": 5.0,
                 "output_type": "np",
             },
-            "postprocessed_output",
             _load_wan,
             dependencies=COMMON_DEPENDENCIES + ("ftfy",),
             ignore_patterns=("assets/*", "examples/*"),
@@ -274,7 +279,6 @@ def _recipes() -> dict[str, Recipe]:
                 "num_inference_steps": 50,
                 "output_type": "latent",
             },
-            "latent",
             _load_ltx,
             dependencies=COMMON_DEPENDENCIES + ("sentencepiece", "protobuf"),
             ignore_patterns=("media/*",),
@@ -293,7 +297,6 @@ def _recipes() -> dict[str, Recipe]:
                 "max_sequence_length": 512,
                 "output_type": "pil",
             },
-            "postprocessed_output",
             _load_flux,
             ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
         ),
@@ -303,7 +306,6 @@ def _recipes() -> dict[str, Recipe]:
             "1",
             ("ToyBlock",),
             {"num_inference_steps": 2, "output_type": "latent"},
-            "latent",
             _load_toy,
             component_attr="denoiser",
             device="cpu",
@@ -320,6 +322,20 @@ def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     device = model.default_device if execution.device == "auto" else execution.device
     dtype = model.default_dtype if execution.dtype == "auto" else execution.dtype
     return device, dtype
+
+
+def _dependency_versions(names: tuple[str, ...]) -> dict[str, str]:
+    versions = {}
+    for name in names:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            # Diffusers can import successfully without a recipe-specific extra
+            # and fail much later during tokenization or the first request.
+            if name not in COMMON_DEPENDENCIES:
+                raise ImportError(f"Install {name} to run this recipe") from None
+            versions[name] = "not installed"
+    return versions
 
 
 def _prefetch(artifacts: tuple[ModelArtifact, ...]) -> dict[str, str]:
@@ -351,7 +367,6 @@ def _fresh_request(
     pipeline: Any,
     parameters: dict[str, Any],
     seed: int,
-    device: str,
     mutable_parameters: dict[str, Callable[[], Any]] | None = None,
 ) -> Callable[[], tuple[tuple[Any, ...], dict[str, Any]]]:
     scheduler_class = type(pipeline.scheduler)
@@ -361,7 +376,9 @@ def _fresh_request(
         pipeline.scheduler = scheduler_class.from_config(scheduler_config)
         torch.manual_seed(seed)
         kwargs = dict(parameters)
-        kwargs["generator"] = torch.Generator(device=device).manual_seed(seed)
+        # Diffusers draws noise on the generator's device before transferring it.
+        # CPU generators keep the inputs independent of the accelerator model.
+        kwargs["generator"] = torch.Generator().manual_seed(seed)
         if mutable_parameters:
             kwargs.update(
                 {name: factory() for name, factory in mutable_parameters.items()}
@@ -391,7 +408,6 @@ def _finish_loading(
             pipeline,
             scenario.workload.parameters,
             scenario.workload.seed,
-            device,
             mutable_parameters,
         ),
         output_fields=output_fields,
@@ -541,7 +557,9 @@ def _load_toy(
             output_type: str,
             generator: Any,
         ) -> dict[str, Any]:
-            value = torch.randn(1, 8, generator=generator, device=device, dtype=dtype)
+            value = torch.randn(
+                1, 8, generator=generator, device="cpu", dtype=dtype
+            ).to(device)
             for step in range(num_inference_steps):
                 timestep = torch.tensor(float(step), device=device, dtype=dtype)
                 value = self.scheduler.step(self.denoiser(value, timestep))
@@ -576,6 +594,7 @@ def _scenario_from_dict(value: dict[str, Any]) -> Scenario:
     )
 
 
+# The legacy CLI below is retained until the worker and reporting paths are wired up.
 def compile_model(model, mode, block_types, backend="inductor"):
     from torch._higher_order_ops.invoke_subgraph import mark_compile_region
 
