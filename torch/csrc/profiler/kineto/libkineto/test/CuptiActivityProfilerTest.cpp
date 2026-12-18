@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <variant>
@@ -229,9 +230,13 @@ struct MockCuptiActivityBuffer {
       int64_t correlation,
       uint32_t eventId,
       uint32_t streamId = 1,
-      uint32_t contextId = 0) {
+      uint32_t contextId = 0,
+      [[maybe_unused]] uint64_t deviceTimestamp = 0) {
     auto& act = createActivity<CUpti_ActivityCudaEventType>(correlation);
     act.kind = CUPTI_ACTIVITY_KIND_CUDA_EVENT;
+#if CUDA_VERSION >= 12080
+    act.deviceTimestamp = deviceTimestamp;
+#endif
     act.eventId = eventId;
     act.streamId = streamId;
     act.contextId = contextId;
@@ -301,6 +306,13 @@ struct MockCuptiActivityBuffer {
 class CallbackCuptiActivityApi : public CuptiActivityApi {
  public:
   using CuptiActivityApi::canRejectBuffer_;
+  using State = CuptiActivityApi::LifecycleState;
+
+  // Puts a fresh object in TeardownPending without any CUPTI call.
+  void armTeardownForTest() {
+    ASSERT_TRUE(tryTransition(lifecycleState(), State::InUse));
+    ASSERT_TRUE(tryTransition(State::InUse, State::TeardownPending));
+  }
 
   std::pair<uint8_t*, size_t> requestBuffer(
       uint8_t* buffer = nullptr,
@@ -344,6 +356,31 @@ class MockCuptiActivities : public CuptiActivityApi {
   std::unique_ptr<MockCuptiActivityBuffer> activityBuffer;
   bool available{true};
 };
+
+TEST(CudaEventCaptureConfigTest, DeviceTimestampVersions) {
+  EXPECT_FALSE(cudaEventDeviceTimestampsSupported(130000, 13040));
+  EXPECT_FALSE(cudaEventDeviceTimestampsSupported(130399, 13040));
+  EXPECT_FALSE(cudaEventDeviceTimestampsSupported(130400, 13039));
+  EXPECT_FALSE(cudaEventDeviceTimestampsSupported(130400, 0));
+  EXPECT_TRUE(cudaEventDeviceTimestampsSupported(130400, 13040));
+  EXPECT_TRUE(cudaEventDeviceTimestampsSupported(130401, 13041));
+  EXPECT_FALSE(cudaEventDeviceTimestampsSupported(130401, 0));
+}
+
+TEST(CudaEventCaptureConfigTest, MissingDeviceTimestamp) {
+  const auto previousConverter = get_time_converter();
+  const bool previousUseTsc = use_cupti_tsc();
+  get_time_converter() = [](approx_time_t timestamp) { return timestamp + 1; };
+  use_cupti_tsc() = true;
+  CUpti_ActivityCudaEventType event{};
+  EXPECT_EQ(CudaEventActivity(&event, nullptr).timestamp(), 0);
+#if CUDA_VERSION >= 12080 && !defined(_WIN32)
+  event.deviceTimestamp = 10;
+  EXPECT_EQ(CudaEventActivity(&event, nullptr).timestamp(), 11);
+#endif
+  use_cupti_tsc() = previousUseTsc;
+  get_time_converter() = previousConverter;
+}
 
 #ifndef _WIN32
 TEST(CuptiActivityApiTest, ParsesBooleanEnvironmentValues) {
@@ -422,12 +459,119 @@ TEST(CuptiActivityApiTest, ClearsCompletedBuffers) {
   EXPECT_EQ(cupti.activityBuffers(), nullptr);
 }
 
+// The start of the next trace takes back a teardown that no CUDA API exit has
+// claimed yet, so that exit can no longer finalize CUPTI inside the trace.
+TEST(CuptiActivityApiTest, AcquireCancelsPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// toggleCollectionDynamic() reaches enableCuptiActivities() with no profiler
+// lock. It must not cancel a teardown or claim CUPTI for a trace that ended.
+TEST(CuptiActivityApiTest, EnableDoesNotCancelPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::Idle);
+
+  cupti.armTeardownForTest();
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::TeardownPending);
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+}
+
+// Several threads can exit a CUDA API while a teardown is armed. Only the
+// first may finalize.
+TEST(CuptiActivityApiTest, FinalizeIsClaimedOnce) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// A new trace that finds cuptiFinalize running in another thread's callback
+// waits for it, and wakes up when it is done.
+TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
+  // Long enough that giving up cannot stand in for a wakeup.
+  constexpr std::chrono::seconds kWaitLimit{60};
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer =
+      std::async(std::launch::async, [&] { return cupti.acquire(kWaitLimit); });
+
+  ASSERT_TRUE(
+      cupti.waitForStateWaitCountForTesting(1, std::chrono::seconds(10)));
+
+  // The acquirer now sleeps on a state that only this thread changes.
+  EXPECT_EQ(
+      acquirer.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+
+  // The limit only stops a hang: a woken acquirer returns at once.
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not wake up";
+  EXPECT_TRUE(acquirer.get());
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+}
+
+// A cuptiFinalize that does not finish must not hang the application: the
+// start of the next trace gives up, leaves the state alone, and a later trace
+// can still get CUPTI.
+TEST(CuptiActivityApiTest, AcquireGivesUpWhenFinalizeDoesNotFinish) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer = std::async(std::launch::async, [&] {
+    return cupti.acquire(std::chrono::milliseconds(0));
+  });
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not give up";
+  EXPECT_FALSE(acquirer.get());
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+  // A trace that did not acquire must not release either.
+  cupti.release();
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+}
+
 // Common setup / teardown and helper functions
 class CuptiActivityProfilerTest : public ::testing::Test {
  protected:
+  struct EventProfiler : CuptiActivityProfiler {
+    using CuptiActivityProfiler::CuptiActivityProfiler;
+    using GenericActivityProfiler::ecs_;
+  };
+
   void SetUp() override {
-    profiler_ = std::make_unique<CuptiActivityProfiler>(
-        cuptiActivities_, /*cpu only*/ false);
+    profiler_ = std::make_unique<EventProfiler>(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     cfg_ = std::make_unique<Config>();
     cfg_->validate(std::chrono::system_clock::now());
     loggerFactory.addProtocol("file", [](const std::string& url) {
@@ -437,7 +581,7 @@ class CuptiActivityProfilerTest : public ::testing::Test {
 
   std::unique_ptr<Config> cfg_;
   MockCuptiActivities cuptiActivities_;
-  std::unique_ptr<CuptiActivityProfiler> profiler_;
+  std::unique_ptr<EventProfiler> profiler_;
   ActivityLoggerFactory loggerFactory;
 };
 
@@ -470,7 +614,7 @@ TEST_F(CuptiActivityProfilerTest, SyncTrace) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -643,6 +787,39 @@ TEST_F(CuptiActivityProfilerTest, SyncTrace) {
 #endif
 }
 
+#if CUDA_VERSION >= 12080
+TEST_F(CuptiActivityProfilerTest, CudaEventWithDeviceTimestamp) {
+  const auto startTime = std::chrono::system_clock::now();
+  const auto startTimeNs = libkineto::timeSinceEpoch(startTime);
+  const auto eventTimestamp = startTimeNs + 100;
+  profiler_->configure(*cfg_, startTime);
+  profiler_->startTrace(startTime);
+  profiler_->stopTrace(timePointFromNs(startTimeNs + 300));
+
+  const auto previousConverter = get_time_converter();
+  get_time_converter() = [](approx_time_t timestamp) { return timestamp; };
+  auto gpuOps = std::make_unique<MockCuptiActivityBuffer>();
+  gpuOps->addCudaEventActivity(100, 7, 11, 3, eventTimestamp);
+  gpuOps->addKernelActivity(startTimeNs + 20, startTimeNs + 40, 1, 0, 3, 11);
+  cuptiActivities_.activityBuffer = std::move(gpuOps);
+
+  auto logger = std::make_unique<MemoryTraceLogger>(*cfg_);
+  profiler_->processTrace(*logger);
+  EXPECT_EQ(profiler_->ecs_.out_of_range_events, 0);
+  ActivityTrace trace(std::move(logger), loggerFactory);
+  int cudaEvents = 0;
+  for (const auto& activity : *trace.activities()) {
+    if (activity->type() == ActivityType::CUDA_EVENT) {
+      EXPECT_EQ(activity->timestamp(), eventTimestamp);
+      EXPECT_EQ(activity->correlationId(), 100);
+      ++cudaEvents;
+    }
+  }
+  EXPECT_EQ(cudaEvents, 1);
+  get_time_converter() = previousConverter;
+}
+#endif
+
 TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
   // Test that wait_on_cuda_event_record_corr_id is populated even when
   // SYNCHRONIZATION records appear before both the CUDA_EVENT and the kernel
@@ -650,7 +827,7 @@ TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  EventProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -714,6 +891,7 @@ TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
 
   auto logger = std::make_unique<MemoryTraceLogger>(*cfg_);
   profiler.processTrace(*logger);
+  EXPECT_EQ(profiler.ecs_.out_of_range_events, 0);
   profiler.reset();
 
   ActivityTrace trace(std::move(logger), loggerFactory);
@@ -722,6 +900,7 @@ TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
   int streamWaitFound = 0;
   int eventSyncFound = 0;
   for (auto& activity : *trace.activities()) {
+    EXPECT_NE(activity->type(), ActivityType::CUDA_EVENT);
     std::string metadata = activity->metadataJson();
     if (metadata.find("Stream Wait Event") != std::string::npos) {
       auto json = nlohmann::json::parse("{" + metadata + "}");
@@ -783,7 +962,7 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -956,7 +1135,7 @@ TEST_F(CuptiActivityProfilerTest, GpuUserAnnotationTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1047,7 +1226,7 @@ TEST_F(CuptiActivityProfilerTest, SubActivityProfilers) {
       std::make_unique<MockActivityProfiler>(test_activities);
 
   MockCuptiActivities activities;
-  CuptiActivityProfiler profiler(activities, /*cpu only*/ true);
+  CuptiActivityProfiler profiler(activities, /*hasDeviceToTrace=*/false);
   profiler.addChildActivityProfiler(std::move(mock_activity_profiler));
 
   profiler.configure(*cfg_, start_time);
@@ -1082,7 +1261,7 @@ TEST_F(CuptiActivityProfilerTest, JsonGPUIDSortTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1166,7 +1345,7 @@ TEST_F(CuptiActivityProfilerTest, StreamWaitEventFutureCorrelation) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1235,7 +1414,7 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 1: record eventId=42 with corrId=100, then reset.
   {
-    CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
     profiler.configure(*cfg_, start_time);
     profiler.startTrace(start_time);
     profiler.stopTrace(timePointFromNs(start_time_ns + duration_ns));
@@ -1261,7 +1440,8 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 2: no cudaEventRecord for eventId=42, but a wait references it.
   {
-    CuptiActivityProfiler profiler2(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler2(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     int64_t start_time_ns2 = start_time_ns + 10000;
     auto start_time2 = timePointFromNs(start_time_ns2);
 
