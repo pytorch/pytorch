@@ -75,6 +75,37 @@ class GraphBreakingInt(int):
 class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @parametrize("through_local", [False, True])
+    def test_resume_elides_forwarding_caller(self, through_local):
+        def child(x):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y.sin()
+
+        if through_local:
+
+            def fn(x):
+                result = child(x * 2)
+                return result
+        else:
+
+            def fn(x):
+                with contextlib.nullcontext(), contextlib.nullcontext():
+                    return child(x * 2)
+
+        compiled_names = []
+
+        def record(code, _):
+            compiled_names.append(code.co_name)
+
+        x = torch.randn(3)
+        compiled = torch.compile(fn, backend="eager")
+        with torch._dynamo.convert_frame.register_bytecode_hook(record):
+            self.assertEqual(compiled(x), fn(x))
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(len(compiled_names), 2)
+        self.assertTrue(compiled_names[1].startswith("torch_dynamo_resume_in_child_"))
+
     @parametrize("extra_constants", [0, 256])
     def test_eager_nested_resume_retries_when_input_becomes_traceable(
         self, extra_constants
@@ -85,12 +116,15 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         def make_input(x):
             return x.to_sparse() if sparse else x
 
-        def child(x):
-            return torch.relu(make_input(x.sin())).to_dense()
+        def child(x, use_input):
+            y = make_input(x.sin())
+            if use_input:
+                return torch.relu(y).to_dense()
+            return x.cos()
 
-        def fn(x):
+        def fn(x, use_input=True):
             with contextlib.nullcontext():
-                return child(x)
+                return child(x, use_input)
 
         # With 256 extra constants, new resume constants require EXTENDED_ARG.
         code = fn.__code__
@@ -120,6 +154,14 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
             sparse = True
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(len(recorder.graphs), after)
+            self.assertEqual(compiled(x, False), fn(x, False))
+            self.assertTrue(
+                any(
+                    node.target == "cos"
+                    for gm in recorder.graphs[after:]
+                    for node in gm.graph.nodes
+                )
+            )
 
     @parametrize("depth", [1, 4, 8])
     @parametrize("tensor_branch", [False, True])

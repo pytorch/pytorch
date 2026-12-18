@@ -146,7 +146,7 @@ mobilenet_v2,pass,0,153,0
 
 
 
-mobilenet_v2_quantized_qat,pass,3,1,1
+mobilenet_v2_quantized_qat,pass,3,1,0
 
 
 
@@ -206,7 +206,7 @@ resnet50,pass,0,175,0
 
 
 
-resnet50_quantized_qat,pass,3,1,1
+resnet50_quantized_qat,pass,2,1,0
 
 
 
