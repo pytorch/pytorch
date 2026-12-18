@@ -36,7 +36,7 @@ else:
     # Any operation happens on the GPU
     y = x * 2
 
-    # Move the model to the same MPS device as the input.
+    # Move your model to mps just like any other device
     model = torch.nn.Linear(5, 2)
     model.to(mps_device)
 
