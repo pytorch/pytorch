@@ -951,11 +951,13 @@ bool try_mpp_gemm(const Tensor& A,
                            .combine_batches = planes < batch,
                            .partials = (sum_batches && planes > 1) || out_dt != dt,
                            .runs_bias_ok = beta_value == 0.0f || (N > 1 && expanded_bias.stride(-1) == 1),
+                           .direct = dt == at::kFloat && !add && alpha_value == 1 && out.is_contiguous(),
                            .dtype = dt};
 
   // Accumulate into fp32 C across passes. Apply the bias only on the first pass.
   const auto& tuning = gemm_tuning(dt);
-  const auto pass_k = shape.serial_k(tuning);
+  const auto plan = mpp_gemm_plan(shape, tuning);
+  const auto pass_k = plan.staged && b->trans ? K : shape.serial_k(tuning);
   if (pass_k < K && alpha_value == 1.0f && !out.is_alias_of(A) && !out.is_alias_of(B)) {
     for (int64_t k = 0; k < K; k += pass_k) {
       const auto size = std::min(K - k, pass_k);
@@ -969,7 +971,6 @@ bool try_mpp_gemm(const Tensor& A,
     return true;
   }
 
-  const auto plan = mpp_gemm_plan(shape, tuning);
   // Only full blocks stage loads. Avoid copying an entire batch to align A.
   if (batch == 1 && M <= tuning.thin_a_copy_rows && (a->trans || !a->aligned) && b->aligned && M >= plan.tm &&
       N >= plan.tn && K >= plan.kc && wide_load_aligned(dt, K)) {
@@ -989,8 +990,10 @@ bool try_mpp_gemm(const Tensor& A,
   p.batch_step = i32(planes);
 
   const auto type = scalarToMetalTypeString(dt);
+  using namespace std::string_view_literals;
+  const auto op = plan.staged ? "staged"sv : "stepped"sv;
   const auto name =
-      fmt::format("mpp_gemm_stepped_{}_{:d}{:d}_{}_{}_{}", type, a->trans, b->trans, plan.tm, plan.tn, plan.kc);
+      fmt::format("mpp_gemm_{}_{}_{:d}{:d}_{}_{}_{}", op, type, a->trans, b->trans, plan.tm, plan.tn, plan.kc);
   const auto pso = lib.getPipelineStateForFunc(name, plan.constants);
   const int64_t max_threads = pso.maxTotalThreadsPerThreadgroup;
   TORCH_INTERNAL_ASSERT(plan.threads <= max_threads, name, " plans ", plan.threads, " threads, over its ", max_threads);
@@ -1004,7 +1007,9 @@ bool try_mpp_gemm(const Tensor& A,
       auto enc = stream->commandEncoder();
       [enc setComputePipelineState:pso];
       mtl_setArgs(enc, A, B, out, partial, p, expanded_bias);
-      [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
+      if (plan.tgmem_bytes) {
+        [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
+      }
       [enc dispatchThreadgroups:MTLSizeMake(plan.grid[0], plan.grid[1], plan.grid[2])
           threadsPerThreadgroup:MTLSizeMake(plan.threads, 1, 1)];
       if (p.partials) {

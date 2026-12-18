@@ -11622,6 +11622,7 @@ class TestLinalgMPS(TestCaseMPS):
             (torch.baddbmm, 17, 1280), (torch.addmm, 256, 17), (torch.addmm, 1280, 17),
             (torch.mm, 2, 64), (torch.addmm, 3, 256),
             (torch.bmm, 32768, 8), (torch.bmm, 32768, 16), (torch.bmm, 2048, 512),
+            (torch.mm, 256, 256), (torch.addmm, 72, 80), (torch.addbmm, 256, 32), (torch.mm, 32, 2048),
         ])
         def test_mpp_gemm_layouts(self, device, dtype, op, m, k, n, layout):
             batch = () if op in (torch.mm, torch.addmm) else (4,)
@@ -11636,6 +11637,14 @@ class TestLinalgMPS(TestCaseMPS):
                 args = (torch.randint(-2, 3, (n,), dtype=torch.float32), *args)
             actual = op(*(x.to(device, dtype) for x in args))
             self.assertEqual(actual.cpu(), op(*args).to(dtype), atol=0, rtol=0)
+
+        @dtypes(torch.float16, torch.float32)
+        @parametrize("m,k,n,layout", [(256, 8192, 512, "nt"), (4160, 192, 128, "tn")])
+        def test_mpp_gemm_rectangular(self, device, dtype, m, k, n, layout):
+            a = torch.randint(-2, 3, (m, k) if layout == "nt" else (k, m), dtype=torch.float32)
+            b = torch.randint(-2, 3, (n, k) if layout == "nt" else (k, n), dtype=torch.float32)
+            a, b = (a, b.mT) if layout == "nt" else (a.mT, b)
+            self.assertEqual(a.to(device, dtype) @ b.to(device, dtype), (a @ b).to(dtype), atol=0, rtol=0)
 
         @serialTest()
         @largeTensorTest(512 << 20)

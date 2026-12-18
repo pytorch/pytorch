@@ -388,6 +388,7 @@ struct GemmTile {
   int64_t splits = 1; // threadgroups sharing K, reduced in a second pass
   int64_t k_groups = 1; // sets of simdgroups sharing K within a threadgroup
   bool raster_m = shape.M <= shape.N || !shape.trans_a;
+  bool prefetch = true;
 
   int64_t rows() const { return tm * simd_m; }
   int64_t cols() const { return tn * simd_n; }
@@ -606,7 +607,7 @@ MppGemmPlan gemm_launch_plan(const GemmTile& tile, int64_t kc, int64_t k_chunk, 
 
   // Only full blocks use staged loads. Edge-only operands need no alignment check.
   auto stage = MppGemmStage::None;
-  if ((shape.a_aligned || shape.M < tile.tm) && (shape.b_aligned || shape.N < tile.tn)) {
+  if (tile.prefetch && (shape.a_aligned || shape.M < tile.tm) && (shape.b_aligned || shape.N < tile.tn)) {
     stage = tile.simd_n > tile.simd_m || tile.blocks() == 1 ? MppGemmStage::A : MppGemmStage::B;
   }
   const bool aligned = shape.M % tile.rows() == 0 && shape.N % tile.cols() == 0;
@@ -627,16 +628,16 @@ MppGemmPlan gemm_launch_plan(const GemmTile& tile, int64_t kc, int64_t k_chunk, 
   return {.tm = tile.tm,
           .tn = tile.tn,
           .kc = kc,
-          .constants = {i32(tile.simd_m),
+          .constants = {aligned,
+                        store_runs,
+                        shape.combine_batches,
+                        i32(tile.simd_m),
                         i32(tile.simd_n),
                         i32(tile.k_groups),
                         static_cast<int>(stage),
                         static_cast<int>(pace),
                         pace_every,
-                        aligned,
-                        k_aligned,
-                        store_runs,
-                        shape.combine_batches},
+                        k_aligned},
           .params = {.tiles_m = i32(tiles_m),
                      .tiles_n = i32(tiles_n),
                      .sub_m = i32(std::min<int64_t>(kMppGemmUberTile, tiles_m)),
@@ -671,6 +672,68 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmTuning& tuning
   static const bool apple10 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
   const auto cores = device_cores > 0 ? device_cores : kGemvDefaultCores;
 
+  static const bool apple9 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
+  if (!apple10 && !is_thin(shape)) {
+    constexpr int64_t side = kMppGemmStagedSide;
+    const bool fp32 = shape.dtype == at::kFloat;
+    const auto short_side = std::min(shape.M, shape.N);
+    const bool stage_bf16 = shape.dtype == at::kBFloat16 && short_side >= kMppGemmBlock;
+    const auto area = shape.M * shape.N;
+    const bool deep = shape.K > kMppGemmStagedDeepK;
+    // Small grids do better sharing K than staging panels. Enable prefetch on Apple9.
+    const bool few_rows = shape.M <= kMppGemmBlock;
+    const bool share_k = shape.dtype == at::kHalf ? shape.combine_batches : !deep && (!fp32 || !few_rows || shape.trans_b);
+    const bool small = apple9 ? cores < kMppGemmUltraCores && few_rows && shape.K <= tuning.long_k : share_k;
+    if (small && area * shape.batch < cores * side * side) {
+      constexpr int64_t step = kMppGemmMinStep;
+      const auto groups = std::min<int64_t>(kMppGemmLatencyGroups, ceil_div(shape.K, step));
+      GemmTile tile{.shape = shape, .tm = kMppGemmUnit, .tn = kMppGemmUnit, .k_groups = groups, .prefetch = apple9};
+      return gemm_launch_plan(tile, step, round_up(shape.K, step), tuning, cores, apple10);
+    }
+
+    // Stream contiguous K directly on NT. Reuse B across extra rows for long K,
+    // or A across extra columns when a transposed A has a long row stride.
+    const bool nt = !shape.trans_a && shape.trans_b && shape.K > side;
+    const bool tall = fp32 && nt && shape.K >= tuning.long_k && shape.M >= 2 * side && area >= cores * 2 * side * side;
+    const bool wide = fp32 && shape.trans_a && !shape.trans_b && shape.M > tuning.serial_max_k_trans_a &&
+        shape.M % side == 0 && shape.N >= 2 * side && shape.K > kMppGemmMinChunk && shape.K <= tuning.serial_max_k_trans_a;
+    const bool narrow = stage_bf16 && short_side == kMppGemmBlock;
+    // Each simdgroup owns one block. Match the staged tiles in MppGemm.h.
+    constexpr auto groups = side / kMppGemmBlock;
+    GemmTile staged{.shape = shape,
+                    .simd_m = tall ? 2 * groups : narrow ? 1 : groups,
+                    .simd_n = wide ? 2 * groups : narrow || (fp32 && nt && !tall) ? 1 : groups,
+                    .raster_m = tall || shape.M >= shape.N};
+    const bool aligned = shape.M % staged.rows() == 0 && shape.N % staged.cols() == 0;
+    // Widen half inputs once per panel when B has a long row stride.
+    const bool long_stride = shape.trans_b ? nt && shape.K >= tuning.long_k : shape.N > tuning.long_k;
+    const bool stage_half = shape.dtype == at::kHalf && aligned && long_stride && shape.K >= kMppGemmStagedDeepK;
+    const bool padded = deep && (shape.M >= tuning.serial_max_k_trans_a || short_side >= side * tuning.full_grid_per_core);
+    const bool stage_float = fp32 && shape.M >= side && shape.N >= staged.cols() && (aligned || padded);
+    if (!apple9 && (stage_bf16 || stage_half || stage_float) && (staged.threadgroups() >= cores || deep)) {
+      // Split K to fill idle cores, or to bound long-running groups on small outputs.
+      const int64_t step = staged.blocks() > kMppGemmStagedGroups ? kMppGemmMinStep : kMppGemmUnit;
+      const auto grid = staged.threadgroups() * staged.blocks();
+      const auto target = std::max<int64_t>(1, ceil_div(cores * tuning.full_grid_per_core, grid));
+      const auto limit = std::min<int64_t>(area / kMppGemmPartialRows, tuning.long_k);
+      auto chunk = round_up(std::max<int64_t>(kMppGemmMinChunk, std::min(ceil_div(shape.K, target), limit)), step);
+      if (shape.partials || shape.combine_batches) {
+        chunk = shape.K;
+      }
+      staged.splits = ceil_div(shape.K, chunk);
+      auto plan = gemm_launch_plan(staged, step, chunk, tuning, cores, apple10);
+      plan.staged = true;
+      plan.tm = staged.rows();
+      plan.tn = staged.cols();
+      plan.constants = {shape.a_aligned && shape.b_aligned && aligned && shape.K % step == 0,
+                        shape.direct && !plan.params.partials,
+                        shape.combine_batches};
+      plan.params.sub_m = plan.params.sub_n = kMppGemmStagedRaster;
+      plan.grid = {staged.threadgroups(), 1, 1};
+      plan.tgmem_bytes = 0;
+      return plan;
+    }
+  }
   auto tile = select_gemm_tile(shape, tuning, cores, apple10);
   // Deep reductions can afford extra partials when the output is small.
   if (!apple10 && !shape.partials && !shape.combine_batches && shape.K > tuning.long_k && !is_thin(shape)) {

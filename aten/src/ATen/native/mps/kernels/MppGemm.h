@@ -86,6 +86,17 @@ C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
 C10_METAL_CONSTEXPR int32_t kMppGemmEdgeRows = 8 * kMppGemmUnit;
 C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2; // tiles along its side
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8; // threadgroups along K
+// Each simdgroup covers a 32x32 block. Eight adjacent tiles reuse one
+// 32 KiB strip of 64x16 panels. Eight groups double the K step.
+C10_METAL_CONSTEXPR int32_t kMppGemmStagedSide = 2 * kMppGemmBlock;
+C10_METAL_CONSTEXPR int32_t kMppGemmStagedRaster = 8;
+C10_METAL_CONSTEXPR int32_t kMppGemmStagedGroups =
+    kMppGemmStagedSide * kMppGemmStagedSide / (kMppGemmBlock * kMppGemmBlock);
+// For small grids, the cost of staging is recovered only on a deep K.
+C10_METAL_CONSTEXPR int32_t kMppGemmStagedDeepK = 128 * kMppGemmUnit;
+C10_METAL_CONSTEXPR int32_t kMppGemmPanelWidth =
+    kMppGemmRowStoreBytes / sizeof(float);
+
 // K groups a tile doubles up to to hide memory latency.
 C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
@@ -130,19 +141,16 @@ static_assert(
 // Function constants specializing the kernels; the host passes them in this
 // order.
 enum class MppGemmConstant : uint32_t {
+  aligned, // M and N are multiples of the tile: no edge handling
+  direct, // store runs or the full fp32 accumulator directly
+  combine_batches, // each plane accumulates multiple products for addbmm
   simd_m, // simdgroups along M and N of a threadgroup
   simd_n,
   k_groups, // groups of simd_m x simd_n simdgroups splitting K
   stage, // an MppGemmStage
   pace, // an MppGemmPace
   pace_every, // steps between paces
-  aligned, // M and N are multiples of the tile: no edge handling
   k_aligned, // aligned and every split's K is k_iters * KC * k_groups
-  // each thread writes the contiguous runs of a row it holds straight to C in
-  // device memory, skipping the T cooperative tensor and its store. used on
-  // Apple10 for half/bfloat without partials.
-  store_runs,
-  combine_batches, // each plane accumulates multiple products for addbmm
   count
 };
 
@@ -167,8 +175,8 @@ constant bool fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
 constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
-constant bool fc_store_runs
-    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store_runs))]];
+constant bool fc_direct
+    [[function_constant(static_cast<uint32_t>(MppGemmConstant::direct))]];
 constant bool fc_combine_batches [[function_constant(
     static_cast<uint32_t>(MppGemmConstant::combine_batches))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
@@ -227,6 +235,53 @@ struct Operand {
           Ext(ke - kk, rows - r),
           Str{1, ld});
     }
+  }
+};
+
+// Pad each row by one float4 to spread accesses across threadgroup banks.
+template <bool KM, int side, int step, int groups>
+struct Panel {
+  static constant constexpr int pack = kMppGemmPanelWidth;
+  static constant constexpr int w = KM ? side : step, h = KM ? step : side;
+  static constant constexpr int cols = w / pack, ld = cols + 1;
+  static constant constexpr int rows = groups * simdgroup_size / cols;
+  float4 data[h * ld];
+
+  template <typename T>
+  void load(thread const Operand<T, KM>& x, int r, int k, int tid) threadgroup {
+    const int row = tid / cols, col = tid % cols;
+    float4 values[h / rows];
+    const int y = (KM ? k : r) + row, x0 = (KM ? r : k) + col * pack;
+    const int height = (KM ? x.k : x.rows) - y,
+              width = (KM ? x.rows : x.k) - x0;
+#pragma unroll
+    for (int i = 0; i < h; i += rows) {
+      const auto src = x.base + int64_t(x.row0 + y + i) * x.ld + x0;
+      float4 v = 0;
+      if (fc_aligned) {
+        const auto ptr = reinterpret_cast<device const vec<T, pack>*>(x.base);
+        v = float4(ptr[(x.row0 + y + i) * (x.ld / pack) + x0 / pack]);
+      } else if (i < height && width >= pack) {
+        v = float4(*reinterpret_cast<device const packed_vec<T, pack>*>(src));
+      } else if (i < height) {
+        for (int j = 0; j < pack && j < width; ++j) {
+          v[j] = src[j];
+        }
+      }
+      values[i / rows] = v;
+    }
+#pragma unroll
+    for (int i = 0; i < h; i += rows) {
+      data[(row + i) * ld + col] = values[i / rows];
+    }
+  }
+
+  auto slice() threadgroup {
+    auto panel = TgTensor<float>(
+        reinterpret_cast<threadgroup float*>(data),
+        Ext(w, h),
+        Str{1, ld * pack});
+    return panel.slice<w, h>(0, 0);
   }
 };
 
@@ -313,6 +368,14 @@ struct Block {
         batch,
         split};
   }
+  int products(constant MppGemmParams& p) const {
+    return fc_combine_batches ? 1 + (p.batch_count - 1 - batch) / p.batch_step
+                              : 1;
+  }
+  void next_batch(constant MppGemmParams& p) {
+    a.base += int64_t(p.batch_step) * p.a_plane_rows * p.lda;
+    b.base += int64_t(p.batch_step) * p.b_plane_rows * p.ldb;
+  }
   bool inside() const {
     return in_m && in_n;
   }
@@ -362,7 +425,7 @@ inline void load_bias(
     return;
   }
   for (ushort i = 0; i < res.get_capacity(); ++i) {
-    if (res.is_valid_element(i)) {
+    if (R >= kMppGemmStagedSide || res.is_valid_element(i)) {
       const auto idx = res.get_multidimensional_index(i);
       if (blk.m_off + idx[1] < blk.M && blk.n_off + idx[0] < blk.N) {
         res[i] = src[int64_t(idx[1]) * p.bias_rs + int64_t(idx[0]) * p.bias_cs];
@@ -451,10 +514,8 @@ inline bool store_run(
 // writes what this thread holds of the fp32 accumulator straight to C, 4
 // elements per store where store_run can, else pairs, else single elements.
 // this skips copying the block into the T cooperative tensor first.
-// used on Apple10 (M5 and newer) for half/bfloat, when there are no partials
-// and the bias is absent or unit-strided along N.
-// before Apple10 a thread holds pairs instead of runs of 4, and MPP's own
-// store is faster there.
+// Apple10 can write four half/bfloat values. Staged tiles on Apple7/8
+// use pairs to fuse a unit-stride bias without loading another tensor.
 template <typename T, bool BIAS, typename Acc, typename Blk>
 inline void store_runs(
     thread Acc& acc,
@@ -500,7 +561,7 @@ inline void store_block(
     device T* C,
     device float* P,
     constant MppGemmParams& p) {
-  if (p.partials) {
+  if (p.partials || (R >= kMppGemmStagedSide && fc_direct)) {
     device float* plane =
         P + (int64_t(blk.batch) * p.splits + blk.split) * int64_t(p.M) * p.N;
     if (blk.inside()) {
@@ -515,7 +576,8 @@ inline void store_block(
     return;
   }
   device T* plane = C + blk.batch * p.c_plane;
-  const bool full = res.get_capacity() * simdgroup_size == R * TN;
+  const bool full =
+      R >= kMppGemmStagedSide || res.get_capacity() * simdgroup_size == R * TN;
   if (p.beta != 0.0f) {
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
       if (full || res.is_valid_element(i)) {
@@ -731,13 +793,10 @@ kernel void mpp_gemm_stepped(
       blk.template static_steps<KC>(group, groups, p.k_iters);
   // Each addbmm plane sums batches spaced batch_step apart. A broadcast
   // operand has zero plane stride. Keep the pacer's progress monotonic.
-  const int products = fc_combine_batches
-      ? 1 + (p.batch_count - 1 - blk.batch) / p.batch_step
-      : 1;
+  const int products = blk.products(p);
   for (int i = 0; i < products; ++i) {
     if (i) {
-      blk.a.base += int64_t(p.batch_step) * p.a_plane_rows * p.lda;
-      blk.b.base += int64_t(p.batch_step) * p.b_plane_rows * p.ldb;
+      blk.next_batch(p);
     }
     const auto whole_a = blk.a.whole();
     const auto whole_b = blk.b.whole();
@@ -770,8 +829,8 @@ kernel void mpp_gemm_stepped(
   // store path. Returning early here slows down GEMM on M1 Pro.
   // Full blocks can store directly from the accumulator when there are no
   // partials and bias is absent or contiguous along N. The host sets
-  // fc_store_runs only on Apple10 (M5 and newer) for half/bfloat.
-  if (fc_store_runs && blk.active && blk.inside()) {
+  // fc_direct only on Apple10 (M5 and newer) for half/bfloat.
+  if (fc_direct && blk.active && blk.inside()) {
     if (group == 0 && p.beta != 0.0f) {
       store_runs<T, true>(acc, blk, C, bias, p);
     } else if (group == 0) {
@@ -789,6 +848,72 @@ kernel void mpp_gemm_stepped(
     return;
   }
   store_block<T, TM, TN>(acc, res, blk, C, P, p);
+}
+
+// Apple7/8 stage one panel per operand for all simdgroups in the tile.
+// bfloat inputs are widened only once on GPUs without native bf16 MMA.
+template <typename T, bool TA, bool TB, int tm, int tn, int step>
+[[max_total_threads_per_threadgroup(
+    (tm / kMppGemmBlock) * (tn / kMppGemmBlock) * simdgroup_size)]]
+kernel void mpp_gemm_staged(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    device float* P [[buffer(3)]],
+    constant MppGemmParams& p [[buffer(4)]],
+    device const T* bias [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]) {
+  using namespace mpp_gemm;
+  constexpr int groups = (tm / kMppGemmBlock) * (tn / kMppGemmBlock);
+  const auto tile = raster_tile(tgid.x, p);
+  auto blk = Block<T, TA, TB, tm, tn>::make(
+      A, B, p, tile, tile.m * tm, tile.n * tn, false);
+  threadgroup Panel<TA, tm, step, groups> left;
+  threadgroup Panel<!TB, tn, step, groups> right;
+  auto a = left.slice();
+  auto b = right.slice();
+  constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+  constexpr auto desc = matmul2d_descriptor(tm, tn, step, TA, TB, false, mode);
+  matmul2d<desc, execution_simdgroups<groups>> op;
+  using L = decltype(a);
+  using R = decltype(b);
+  auto acc = op.template get_destination_cooperative_tensor<L, R, float>();
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0;
+  }
+  // The 64x32 fp32 NT tile reads both operands directly.
+  constexpr bool nt = is_same_v<T, float> && tn == kMppGemmBlock;
+  for (int i = 0; i < blk.products(p); ++i) {
+    if (i) {
+      blk.next_batch(p);
+    }
+    for (int k = 0; k < blk.K; k += step) {
+      if (nt && (fc_aligned || (blk.inside() && k + step <= blk.K))) {
+        auto lhs = blk.template a_block<step>(blk.a.whole(), k);
+        auto rhs = blk.template b_block<step>(blk.b.whole(), k);
+        if IF_CONSTEXPR (nt) {
+          op.run(lhs, rhs, acc);
+        }
+        continue;
+      }
+      left.load(blk.a, blk.m_off, k, tid);
+      right.load(blk.b, blk.n_off, k, tid);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      op.run(a, b, acc);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if ((!nt || p.K <= kMppGemmMinChunk) && p.beta != 0 && !p.partials &&
+      p.bias_cs == 1 && blk.inside()) {
+    store_runs<T, true>(acc, blk, C, bias, p);
+    return;
+  }
+  auto res = op.template get_destination_cooperative_tensor<L, R, T>();
+  if (!fc_direct && !p.partials && p.beta != 0) {
+    load_bias<T, tm, tn>(res, blk, bias, p);
+  }
+  store_block<T, tm, tn>(acc, res, blk, C, P, p);
 }
 
 // C = epilogue(sum of the fp32 partial planes), one kMppGemmRowStoreBytes-wide
@@ -852,20 +977,24 @@ kernel void mpp_gemm_reduce(
   }
 }
 
-#define INSTANTIATE_MPP_GEMM_STEPPED(DT, TA, TB, TM, TN, KC)               \
-  template [[host_name("mpp_gemm_stepped_" #DT "_" #TA #TB "_" #TM "_" #TN \
-                       "_" #KC)]] kernel void                              \
-  mpp_gemm_stepped<DT, TA, TB, TM, TN, KC>(                                \
-      device const DT*,                                                    \
-      device const DT*,                                                    \
-      device DT*,                                                          \
-      device float*,                                                       \
-      constant MppGemmParams&,                                             \
-      device const DT*,                                                    \
-      threadgroup float*,                                                  \
-      uint3,                                                               \
-      ushort,                                                              \
-      ushort);
+#define MPP_GEMM_LAYOUTS(F, ...) \
+  F(0, 0, __VA_ARGS__)           \
+  F(0, 1, __VA_ARGS__)           \
+  F(1, 0, __VA_ARGS__)           \
+  F(1, 1, __VA_ARGS__)
+
+#define REGISTER_MPP_GEMM(TA, TB, NAME, T, M, N, K)                           \
+  template                                                                    \
+      [[host_name(#NAME "_" #T "_" #TA #TB "_" #M "_" #N "_" #K)]] [[kernel]] \
+      decltype(NAME<T, TA, TB, M, N, K>) NAME<T, TA, TB, M, N, K>;
+
+MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_staged, float, 64, 64, 16)
+MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_staged, bfloat, 64, 64, 16)
+MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_staged, bfloat, 32, 32, 16)
+MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_staged, half, 64, 64, 16)
+REGISTER_MPP_GEMM(0, 1, mpp_gemm_staged, float, 64, 32, 16)
+REGISTER_MPP_GEMM(0, 1, mpp_gemm_staged, float, 128, 64, 32)
+REGISTER_MPP_GEMM(1, 0, mpp_gemm_staged, float, 64, 128, 32)
 
 #define INSTANTIATE_MPP_GEMM_REDUCE(DT)                      \
   template [[host_name("mpp_gemm_reduce_" #DT)]] kernel void \
@@ -877,10 +1006,7 @@ kernel void mpp_gemm_reduce(
       uint3);
 
 #define INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, TM, TN, KC) \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 0, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 1, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, TM, TN, KC)
+  MPP_GEMM_LAYOUTS(REGISTER_MPP_GEMM, mpp_gemm_stepped, DT, TM, TN, KC)
 
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 32)  \
