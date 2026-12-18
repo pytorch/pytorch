@@ -5778,6 +5778,7 @@ class TestTorchDeviceType(TestCase):
 
     @onlyAccelerator
     @skipCUDAIfNotRocm  # This UT throws an OOM error on CUDA
+    @largeTensorTest('8GB')
     def test_index_add_large_inputs(self, device):
         D = 6144
         x = torch.zeros([16384, D], device=device, dtype=torch.bfloat16)

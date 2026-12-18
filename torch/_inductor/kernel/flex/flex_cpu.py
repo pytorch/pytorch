@@ -262,6 +262,12 @@ def lower_cpu(
         ]
     )
 
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
+
     query, key, value = _realize_duplicate_buffer_inputs([query, key, value])
     if query.get_dtype() not in [torch.float, torch.bfloat16, torch.float16]:
         raise NotImplementedError(

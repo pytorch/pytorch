@@ -625,7 +625,8 @@ use_torch_profiler_benchmarker: bool = Config(
 max_autotune = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE") == "1"
 
 # enable slow autotuning passes to select pointwise algorithms. Until
-# max_autotune_reduction stops defaulting to None, this also covers reductions.
+# max_autotune_reduction and max_autotune_foreach stop defaulting to None,
+# this also covers reductions and the foreach heuristic.
 max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") == "1"
 
 # Widen the configs tried for reduction, persistent reduction and split
@@ -637,6 +638,16 @@ max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") 
 # kernels.
 max_autotune_reduction: bool | None = get_tristate_env(
     "TORCHINDUCTOR_MAX_AUTOTUNE_REDUCTION"
+)
+
+# Widen the num_warps configs tried by the `foreach` heuristic, which handles
+# combo kernels that are not autotuned. None follows max_autotune_pointwise.
+# max_autotune=True enables this regardless.
+# TODO: once no callers rely on max_autotune_pointwise also covering the
+# foreach heuristic (they set max_autotune_foreach=True instead), default this
+# to False and remove the None fallback.
+max_autotune_foreach: bool | None = get_tristate_env(
+    "TORCHINDUCTOR_MAX_AUTOTUNE_FOREACH"
 )
 
 # enable slow autotuning passes to select gemm algorithms
@@ -964,6 +975,13 @@ max_autotune_subproc_terminate_timeout_seconds = 0.0
 
 # If autotuning in subprocess, whether to use multiple devices
 autotune_multi_device = os.environ.get("TORCHINDUCTOR_AUTOTUNE_MULTI_DEVICE") == "1"
+
+# If autotuning in subprocess, whether an idle subprocess releases its cached device memory
+autotune_subproc_release_memory_when_idle: bool = Config(
+    justknob="pytorch/inductor:autotune_subproc_release_memory_when_idle",
+    env_name_force="TORCHINDUCTOR_AUTOTUNE_SUBPROC_RELEASE_MEMORY_WHEN_IDLE",
+    default=True,
+)
 
 # should_reinplace_scatter() controls whether a chain of scatter ops in the fxgraph is
 # functionalized (scatter chain) or mutate in-place (mutation).
