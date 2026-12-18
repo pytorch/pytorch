@@ -3497,10 +3497,11 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
                 members.append(None)
                 continue
             if not pyindex_check(maybe_get_python_type(member)):
-                raise_type_error(
-                    tx,
-                    "slice indices must be integers or None or have an __index__ method",
-                )
+                if sys.version_info >= (3, 15):
+                    msg = "slice indices must be integers or have an __index__ method"
+                else:
+                    msg = "slice indices must be integers or None or have an __index__ method"
+                raise_type_error(tx, msg)
             members.append(pynumber_index(tx, member).as_python_constant())
         return slice(*members)
 

@@ -52,6 +52,7 @@ from torch.autograd.profiler_util import (
 )
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
+    Capability,
     deviceCountAtLeast,
     dtypes,
     dtypesIfCUDA,
@@ -60,6 +61,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     preserves_device_selection,
+    requires_capabilities,
     skipMeta,
     skipXPUIf,
 )
@@ -13378,6 +13380,35 @@ class TestAutogradDeviceType(TestCase):
             _, tangent = torch.func.jvp(partial(op, dim=0), (x,), (t,))
             self.assertEqual(tangent, torch.zeros_like(x), atol=0, rtol=0)
 
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_overflow(self, device, dtype):
+        primal = torch.zeros(3, dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
+        _, jvp = torch.func.jvp(
+            partial(torch.logcumsumexp, dim=0), (primal,), (tangent,)
+        )
+        expected = torch.tensor(
+            [-61440.0, -53248.0, -24576.0], dtype=dtype, device=device
+        )
+        self.assertEqual(jvp, expected)
+
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_underflow(self, device, dtype):
+        x = torch.tensor([0.0, 20.0], dtype=dtype, device=device)
+        t = torch.tensor([5.0, 7.0], dtype=dtype, device=device)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
+    @dtypes(torch.bfloat16)
+    def test_logcumsumexp_jvp_bfloat16_constant_tangent(self, device, dtype):
+        # 257 and 771 round differently in bfloat16 before division.
+        x = torch.zeros(257, dtype=dtype, device=device)
+        t = torch.full_like(x, 3.0)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
@@ -15065,12 +15096,9 @@ class TestAutogradDeviceType(TestCase):
 
             self.assertTrue(gradcheck(func, x, fast_mode=True))
 
+    @requires_capabilities(Capability.dtype.bf16)
     def test_checkpointing_non_reentrant_autocast(self, device):
         device_type = torch.device(device).type
-        if (device_type == "cuda" and not torch.cuda.is_bf16_supported()) or (
-            device_type == "xpu" and not torch.xpu.is_bf16_supported()
-        ):
-            raise unittest.SkipTest("Test requires bf16 support")
         for enabled in [True, False]:
 
             def foo(x, y, z):
