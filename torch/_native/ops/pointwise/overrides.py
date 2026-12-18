@@ -19,6 +19,7 @@ from ...cutedsl.config import (
     POINTWISE_HOST_CACHE_LIMIT,
     POINTWISE_OVERRIDE_CAPABILITIES as _CAPABILITIES,
 )
+from ...cutedsl.iteration_spec import cuda_offset_dims_ok, CUDA_OFFSET_MAX_DIMS
 from ...registry import _resolve_overload
 from ...utils import capability as cap
 from ...utils.lazy import LazyModule
@@ -373,6 +374,8 @@ def _make_impl(
         signature: Signature,
         fn_override: Functor | None = None,
     ) -> None:
+        if not cuda_offset_dims_ok(targets, ins):
+            raise RuntimeError(f"tensor has too many (>{CUDA_OFFSET_MAX_DIMS}) dims")
         compute = signature.compute
         ct = dt.torch2cute[compute]
         casts = tuple(
