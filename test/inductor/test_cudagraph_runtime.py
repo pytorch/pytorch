@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import ast
 import cProfile
 import ctypes
 import dataclasses
@@ -809,6 +810,118 @@ class TestCapturePlanning(TestCase):
             [signature.symbol_inputs for signature in signatures],
             [OrderedSet(), symbols],
         )
+
+    @parametrize("runtime", [False, True])
+    @parametrize(
+        "kind",
+        [
+            "unused",
+            "kernel",
+            "allocation",
+            "offset",
+            "assertion",
+            "alias",
+            "output",
+            "no_tensor",
+            "augmented",
+            "delete",
+        ],
+    )
+    def test_partition_symbol_liveness(self, runtime, kind):
+        import operator
+
+        import sympy
+
+        from torch._inductor import ir
+        from torch._inductor.codegen.wrapper import SubgraphPythonWrapperCodegen
+        from torch._inductor.utils import IndentedBuffer
+        from torch.utils._ordered_set import OrderedSet
+
+        symbol = sympy.Symbol("s0")
+        inputs = {} if kind == "no_tensor" else {"x": mock.Mock(spec=ir.InputBuffer)}
+        wrapper = SubgraphPythonWrapperCodegen.__new__(SubgraphPythonWrapperCodegen)
+        wrapper.partition_signatures = ir.GraphPartitionSignature(
+            symbol_inputs=OrderedSet([symbol]),
+            input_nodes=inputs,
+            output_nodes=[],
+            input_deallocation=dict.fromkeys(inputs, True),
+            skip_cudagraph=False,
+            constant_names=[],
+        )
+        wrapper.prefix = IndentedBuffer()
+        wrapper.wrapper_call = IndentedBuffer()
+        wrapper.prefix.writeline("def partition(args):")
+        bodies = {
+            "unused": "return x + 1  # s0 is unused",
+            "kernel": "return launch(x, s0)",
+            "allocation": "return x + torch.ones(s0)",
+            "offset": "return x[s0:]",
+            "assertion": "return x",
+            "alias": "return x + offset",
+            "output": "return x, s0",
+            "no_tensor": "return 7",
+            "augmented": "s0 += 1\nreturn x",
+            "delete": "del s0\nreturn x",
+        }
+        with config.patch({"triton.cudagraph_runtime": runtime}):
+            with wrapper.prefix.indent():
+                wrapper.write_args(wrapper.get_graph_input_names())
+                wrapper.prefix.writeline("s0 = s0")
+                if kind == "assertion":
+                    wrapper.prefix.writeline("torch._check(x.numel() == s0)")
+                if kind == "alias":
+                    wrapper.prefix.writeline("offset = s0")
+            wrapper.wrapper_call.splice(bodies[kind])
+            wrapper.finalize_prefix()
+        retained = kind not in ("unused", "no_tensor") or not runtime
+        self.assertEqual(
+            wrapper.partition_signatures.symbol_inputs,
+            OrderedSet([symbol] if retained else []),
+        )
+        source = IndentedBuffer()
+        source.splice(wrapper.prefix)
+        with source.indent():
+            source.splice(wrapper.wrapper_call)
+        namespace = {"torch": torch, "launch": operator.add}
+        exec(compile(ast.parse(source.getvalue()), "<partition>", "exec"), namespace)
+        x = torch.arange(8.0)
+        args = ([] if kind == "no_tensor" else [x]) + ([8] if retained else [])
+        expected = {
+            "unused": x + 1,
+            "kernel": x + 8,
+            "allocation": x + 1,
+            "offset": x[8:],
+            "assertion": x,
+            "alias": x + 8,
+            "output": (x, 8),
+            "no_tensor": 7,
+            "augmented": x,
+            "delete": x,
+        }
+        self.assertEqual(namespace["partition"](args), expected[kind])
+        self.assertEqual(args, [])
+
+    @parametrize(
+        "name",
+        [
+            "cudagraph_runtime",
+            "cudagraph_runtime_strict",
+            "cudagraph_runtime_indirect_pointers",
+        ],
+    )
+    def test_runtime_policy_portable_cache_key(self, name):
+        key = "triton." + name
+        with config.patch({key: False}):
+            original = config.save_config_portable(readonly_values=True)
+        with config.patch({key: True}):
+            enabled = config.save_config_portable(readonly_values=True)
+        if name == "cudagraph_runtime":
+            self.assertIn(key, original)
+            self.assertFalse(original[key])
+            self.assertTrue(enabled[key])
+            self.assertNotEqual(original, enabled)
+        else:
+            self.assertEqual(original, enabled)
 
     def test_symbolic_parent_policy_changes_cache_key(self):
         with config.patch({"triton.cudagraph_skip_symbolic_parents": False}):
@@ -2110,6 +2223,177 @@ class TestRuntimeGraph(TestCase):
             self.assertEqual(stable(x), x.cos())
         self.assertEqual(counters["inductor"]["cudagraph_runtime_captures"], 2)
         self.assertEqual(counters["inductor"]["cudagraph_runtime_replays"], 5)
+
+    @parametrize("backward", [False, True])
+    def test_partition_drops_unused_routing_scalars(self, device, backward):
+        def routed(x, weights, counts, indices):
+            first, second = torch.split(x, counts)
+            outputs = torch.cat((first @ weights[0], second @ weights[1]))
+            return torch.zeros_like(x).index_add(0, indices, outputs)
+
+        options = {
+            "graph_partition": True,
+            "triton.cudagraphs": True,
+            "triton.cudagraph_runtime": True,
+            "triton.cudagraph_runtime_strict": True,
+            "triton.cudagraph_skip_dynamic_graphs": True,
+            "triton.cudagraph_skip_symbolic_parents": False,
+        }
+        compiled = torch.compile(routed, fullgraph=True, dynamic=True, options=options)
+        for step, count in enumerate([3, 3, 3, 4, 7, 12, 5, 18]):
+            x = torch.randn(32, 16, device=device, requires_grad=backward)
+            weights = torch.randn(2, 16, 16, device=device, requires_grad=backward)
+            indices = torch.randperm(32, device=device)
+            for value in (x, weights, indices):
+                torch._dynamo.mark_static(value)
+            reference = [
+                value.detach().clone().requires_grad_(backward)
+                for value in (x, weights)
+            ]
+            counts = [count, 32 - count]
+            before = counters["inductor"].copy()
+            actual = compiled(x, weights, counts, indices)
+            expected = routed(*reference, counts, indices)
+            self.assertEqual(actual, expected)
+            if backward:
+                replays = counters["inductor"]["cudagraph_runtime_replays"]
+                actual.sum().backward()
+                expected.sum().backward()
+                self.assertEqual(
+                    [x.grad, weights.grad], [value.grad for value in reference]
+                )
+                if step >= 3:
+                    self.assertGreater(
+                        counters["inductor"]["cudagraph_runtime_replays"], replays
+                    )
+            if step >= 3:
+                for name in ["direct_calls", "captures", "declines"]:
+                    key = "cudagraph_runtime_" + name
+                    self.assertEqual(counters["inductor"][key], before[key])
+                self.assertGreater(
+                    counters["inductor"]["cudagraph_runtime_replays"],
+                    before["cudagraph_runtime_replays"],
+                )
+
+    @parametrize("backward", [False, True])
+    def test_grouped_mm_changing_device_offsets(self, device, backward):
+        if torch.cuda.get_device_capability(device)[0] not in (9, 10):
+            self.skipTest("capture-safe BF16 grouped GEMM requires SM90 or SM100")
+
+        def fn(x, weights, offsets):
+            return torch._grouped_mm(x, weights, offs=offsets).sin()
+
+        options = {
+            "graph_partition": True,
+            "triton.cudagraphs": True,
+            "triton.cudagraph_runtime": True,
+            "triton.cudagraph_runtime_strict": True,
+            "triton.cudagraph_runtime_indirect_pointers": False,
+            "triton.cudagraph_skip_dynamic_graphs": True,
+        }
+        # Forward replay detaches a saved tensor, warming a second backward key.
+        boundaries = [
+            [16, 32, 48, 64],
+            [16, 32, 48, 64],
+            [16, 32, 48, 64],
+            [8, 24, 40, 64],
+            [0, 8, 32, 64],
+            [24, 24, 56, 64],
+        ]
+        retained = []
+        backend = torch.backends.cuda.matmul
+        previous = backend.prefer_cublaslt_grouped_gemm
+        backend.prefer_cublaslt_grouped_gemm = False
+        self.addCleanup(setattr, backend, "prefer_cublaslt_grouped_gemm", previous)
+        compiled = torch.compile(fn, fullgraph=True, options=options)
+        for step, values in enumerate(boundaries):
+            x = torch.randn(
+                64, 32, device=device, dtype=torch.bfloat16, requires_grad=backward
+            )
+            weights = torch.randn(
+                4, 32, 32, device=device, dtype=torch.bfloat16
+            ).transpose(-2, -1)
+            weights.requires_grad_(backward)
+            offsets = torch.tensor(values, device=device, dtype=torch.int32)
+            reference = [
+                value.detach().clone().requires_grad_(backward)
+                for value in (x, weights)
+            ]
+            before = counters["inductor"].copy()
+            graphs = counters["stats"]["unique_graphs"]
+            actual = compiled(x, weights, offsets)
+            expected = fn(*reference, offsets.clone())
+            self.assertEqual(actual, expected)
+            if backward:
+                actual.sum().backward()
+                expected.sum().backward()
+                self.assertEqual(
+                    [x.grad, weights.grad], [value.grad for value in reference]
+                )
+            retained.append((actual.detach(), expected.detach().clone()))
+            if step >= 3:
+                for name in ["direct_calls", "captures", "declines"]:
+                    key = "cudagraph_runtime_" + name
+                    self.assertEqual(
+                        counters["inductor"][key], before[key], msg=f"{step=}, {key=}"
+                    )
+                self.assertEqual(counters["stats"]["unique_graphs"], graphs)
+                self.assertEqual(
+                    counters["inductor"]["cudagraph_runtime_replays"]
+                    - before["cudagraph_runtime_replays"],
+                    1 + backward,
+                )
+        self.assertEqual(
+            counters["inductor"]["cudagraph_runtime_captures"], 2 * (1 + backward)
+        )
+        for actual, expected in retained:
+            self.assertEqual(actual, expected)
+
+    def test_partition_template_input_layout_symbols(self, device):
+        from torch._inductor.utils import run_and_get_code
+
+        @torch.library.custom_op(
+            "runtime_test::partition_template_clone",
+            mutates_args=(),
+            tags=(torch._C.Tag.cudagraph_unsafe,),
+        )
+        def unsafe_clone(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        @unsafe_clone.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        def fn(x, weight):
+            return (unsafe_clone(x) @ unsafe_clone(weight)).sin()
+
+        compiled = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "graph_partition": True,
+                "triton.cudagraphs": True,
+                "triton.cudagraph_runtime": True,
+                "triton.cudagraph_runtime_strict": True,
+                "max_autotune_gemm": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "autotune_fallback_to_aten": False,
+                "epilogue_fusion": False,
+            },
+        )
+        for step, reduction in enumerate([32, 32, 32, 48, 48, 48, 32, 48]):
+            x = torch.randint(-2, 3, (64, reduction), device=device).float()
+            weight = torch.randint(-2, 3, (reduction, 64), device=device).float()
+            torch._dynamo.mark_dynamic(x, 1)
+            torch._dynamo.mark_dynamic(weight, 0)
+            if step == 0:
+                actual, code = run_and_get_code(compiled, x, weight)
+                self.assertNotIn("extern_kernels.mm", "\n".join(code))
+            else:
+                actual = compiled(x, weight)
+            self.assertEqual(actual, fn(x, weight))
+        self.assertGreater(counters["inductor"]["cudagraph_runtime_replays"], 0)
+        self.assertEqual(counters["inductor"]["cudagraph_runtime_declines"], 0)
 
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
     def test_symbolic_expert_offsets_backward(self, device):
