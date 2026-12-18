@@ -3155,6 +3155,39 @@ def forward(self, primals_1):
             compiled(x).sum().backward()
         self.assertEqual(x.grad, torch.ones_like(x))
 
+    @parametrize("output_requires_grad", [False, True])
+    def test_output_view_mutable_with_grad(self, output_requires_grad):
+        # The compiled forward runs under no_grad, but views it returns must allow
+        # in-place ops with grad enabled iff eager's views do.
+        def f(x):
+            with torch.no_grad():
+                y = x * 2
+                no_grad_view = y[1:]
+            return y.t(), no_grad_view, x * 3 if output_requires_grad else y + 1
+
+        def mutable_with_grad(t):
+            try:
+                t.mul_(torch.randn(t.shape, requires_grad=True))
+            except RuntimeError:
+                return False
+            return True
+
+        def run(fn, grad_enabled):
+            with torch.set_grad_enabled(grad_enabled):
+                outs = fn(torch.randn(4, 4, requires_grad=True))
+            return [mutable_with_grad(t) for t in outs[:2]]
+
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        self.assertEqual(run(f, True), [True, False])
+        for grad_enabled in (True, False):
+            self.assertEqual(run(compiled, grad_enabled), run(f, grad_enabled))
+
+        # aot_function doesn't guard on grad mode, so the graph traced with grad
+        # enabled also runs under no_grad.
+        compiled = aot_function(f, nop)
+        for grad_enabled in (True, False):
+            self.assertEqual(run(compiled, grad_enabled), run(f, grad_enabled))
+
     def test_output_all_alias_types(self):
         # There are 3 types of aliasing that require us to return metadata in the compiled fw:
         # (1) outputs that are views of inputs
