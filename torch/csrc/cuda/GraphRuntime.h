@@ -224,7 +224,9 @@ inline py::tuple capture_allocators(
   return py::make_tuple(first, second);
 }
 
-inline py::list graph_nodes(at::cuda::CUDAGraph& graph) {
+inline py::list graph_nodes(
+    at::cuda::CUDAGraph& graph,
+    bool host_copies = false) {
 #if !defined(USE_ROCM) && !defined(_WIN32) && CUDA_VERSION >= 12040
   auto* driver = c10::cuda::DriverAPI::get();
   auto raw = reinterpret_cast<CUgraph>(graph.raw_cuda_graph());
@@ -326,17 +328,27 @@ inline py::list graph_nodes(at::cuda::CUDAGraph& graph) {
       C10_CUDA_CHECK(cudaGraphMemcpyNodeGetParams(
           reinterpret_cast<cudaGraphNode_t>(nodes[i]), &p));
       bool device_copy = p.kind == cudaMemcpyDeviceToDevice;
+      bool host_copy = p.kind == cudaMemcpyHostToDevice;
       if (p.kind == cudaMemcpyDefault && !p.srcArray && !p.dstArray) {
         cudaPointerAttributes src{}, dst{};
         C10_CUDA_CHECK(cudaPointerGetAttributes(&src, p.srcPtr.ptr));
         C10_CUDA_CHECK(cudaPointerGetAttributes(&dst, p.dstPtr.ptr));
         device_copy = src.type == cudaMemoryTypeDevice &&
             dst.type == cudaMemoryTypeDevice;
+        host_copy = (src.type == cudaMemoryTypeHost ||
+                     src.type == cudaMemoryTypeUnregistered) &&
+            dst.type == cudaMemoryTypeDevice;
       }
       TORCH_CHECK(
-          device_copy && !p.srcArray && !p.dstArray && p.extent.depth == 1 &&
-              p.srcPos.z == 0 && p.dstPos.z == 0,
+          (device_copy || (host_copies && host_copy)) && !p.srcArray &&
+              !p.dstArray && p.extent.depth == 1 && p.srcPos.z == 0 &&
+              p.dstPos.z == 0,
           "Parameterized replay supports only linear and pitched device copies");
+      TORCH_CHECK(
+          !host_copy || p.extent.height == 1,
+          "Parameterized replay requires linear host copies");
+      row["copy_kind"] = static_cast<int>(
+          host_copy ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice);
       row["src"] = reinterpret_cast<uintptr_t>(p.srcPtr.ptr) + p.srcPos.x +
           p.srcPos.y * p.srcPtr.pitch;
       row["dst"] = reinterpret_cast<uintptr_t>(p.dstPtr.ptr) + p.dstPos.x +
@@ -512,7 +524,11 @@ inline void init_bindings(py::module& m) {
         reinterpret_cast<cudaStream_t>(stream));
   });
   m.def("_cuda_graph_capture_allocators", &capture_allocators);
-  m.def("_cuda_graph_runtime_nodes", &graph_nodes);
+  m.def(
+      "_cuda_graph_runtime_nodes",
+      &graph_nodes,
+      py::arg("graph"),
+      py::arg("host_copies") = false);
 }
 
 } // namespace torch::cuda::param_graph
