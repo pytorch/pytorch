@@ -711,6 +711,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     inductor_meta,
                     reduction_hint,
                     warp_size,
+                    device_cc=triton_meta["device"].cc,
                 )
         elif reduction_hint == ReductionHint.OUTER:
             configs = configs[-1:]
@@ -854,11 +855,26 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         inductor_meta,
         reduction_hint,
         warp_size: int = 32,
+        device_cc: int | None = None,
     ) -> list[Config]:
         """Config for INNER hint in persistent reduction."""
-        from torch._inductor.runtime.triton_heuristics import triton_config_reduction
+        from torch._inductor.runtime.triton_heuristics import (
+            is_deterministic_mode,
+            triton_config_reduction,
+        )
 
-        x_block = min(1024 // rnumel, 8)
+        x_blocks = [min(1024 // rnumel, 8)]
+        # Rubin (VR200) dispatches about 2G CTAs/s, so a huge grid of one-warp
+        # CTAs that each move a few KB is bound by CTA launches (a 384-wide
+        # LayerNorm reaches about half of HBM bandwidth). Twice the rows per CTA
+        # reaches the copy roofline, but kernels that read several full rows
+        # (LayerNorm backward) already do and lose occupancy, so autotune both.
+        if (
+            device_cc == 107
+            and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
+        ):
+            x_blocks.insert(0, min(2048 // rnumel, 8))
         return [
             triton_config_reduction(
                 size_hints,
@@ -870,6 +886,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 reduction_hint=reduction_hint,
                 warp_size=warp_size,
             )
+            for x_block in x_blocks
         ]
 
     def _persistent_max_autotune_extras(self, configs, tiny_configs):
@@ -1108,9 +1125,16 @@ class ROCmReductionHeuristic(ReductionHeuristic):
         inductor_meta,
         reduction_hint,
         warp_size: int = 32,
+        device_cc: int | None = None,
     ) -> list[Config]:
         configs = super()._persistent_inner_config(
-            size_hints, rnumel, xnumel, inductor_meta, reduction_hint, warp_size
+            size_hints,
+            rnumel,
+            xnumel,
+            inductor_meta,
+            reduction_hint,
+            warp_size,
+            device_cc=device_cc,
         )
         if inductor_meta.get("num_load", 0) >= 8:
             from torch._inductor.runtime.triton_heuristics import (
@@ -1168,6 +1192,7 @@ class XPUReductionHeuristic(ReductionHeuristic):
         inductor_meta,
         reduction_hint,
         warp_size: int = 32,
+        device_cc: int | None = None,
     ) -> list[Config]:
         from torch._inductor.runtime.triton_heuristics import triton_config_reduction
 

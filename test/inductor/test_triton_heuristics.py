@@ -1374,6 +1374,29 @@ class TestTritonHeuristics(TestCase):
         self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
         self.assertNotIn((4, 8), config_values(14, 3, 4))
 
+    @skipIfRocm
+    def test_rubin_persistent_inner_config(self):
+        def inner_configs(major, cc, rnumel, **inductor_meta):
+            device = self._fake_cuda_device_properties()._replace(major=major, cc=cc)
+            configs = _persistent_reduction_configs(
+                size_hints={"x": 1048576, "r0_": rnumel},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta=inductor_meta,
+                triton_meta={"device": device},
+            )
+            return [(config.kwargs["XBLOCK"], config.num_warps) for config in configs]
+
+        # cc 107 also tries 2048 elements in each one-warp CTA, ahead of 1024.
+        self.assertEqual(inner_configs(10, 107, 256), [(8, 1), (4, 1)])
+        self.assertEqual(inner_configs(10, 107, 512), [(4, 1), (2, 1)])
+        self.assertEqual(inner_configs(10, 107, 1024), [(2, 1), (1, 1)])
+        self.assertEqual(inner_configs(10, 107, 512, deterministic=True), [(2, 1)])
+        self.assertEqual(
+            inner_configs(10, 107, 512, skip_extra_autotune_configs=True), [(2, 1)]
+        )
+        self.assertEqual(inner_configs(9, 90, 512), [(2, 1)])
+        self.assertEqual(inner_configs(9, 90, 1024), [(1, 1)])
+
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
             pass
