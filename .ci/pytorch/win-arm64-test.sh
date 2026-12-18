@@ -20,6 +20,8 @@ run_tests() {
     done
 
     echo Running OpenReg tests...
+    python -m pip install "pytest-rerunfailures>=10.3" "pytest-flakefinder==1.1.0" "pytest-xdist==3.3.1"
+
     # Git Bash can put its own link.exe ahead of the linker selected by vcvarsall.
     local msvc_tools
     msvc_tools=$(cygpath -u "${VCToolsInstallDir:?MSVC environment is not initialized}")
