@@ -468,6 +468,7 @@ def _equal_count_push(tree, val, load: int, combine_equal_fn) -> None:
 
 
 def _equal_count_reduce(vals, combine_equal_fn):
+    # Folds a power-of-two count of single-count leaf states.
     n = len(vals)
     if n == 0 or n & (n - 1):
         raise ValueError(f"need a power-of-two count of states, got {n}")
