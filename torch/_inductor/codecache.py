@@ -125,6 +125,7 @@ from torch._inductor.utils import (
     is_windows,
     parallel_num_threads,
     strict_constraint_symbols,
+    tensor_is_aligned,
     XPU_KERNEL_FORMAT,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -761,6 +762,11 @@ def _get_stable_obj_key(obj: object) -> str | None:
     return None
 
 
+def _qualified_type_name(obj: object) -> str:
+    t = type(obj)
+    return f"{t.__module__}.{t.__qualname__}"
+
+
 class _TensorMetadataRef:
     """Wrap a tensor so cache picklers hash only its metadata, never its data."""
 
@@ -770,9 +776,8 @@ class _TensorMetadataRef:
         self.tensor = tensor
 
     def __repr__(self) -> str:
-        t = type(self.tensor)
         meta = extract_tensor_metadata_for_cache_key(self.tensor)
-        return f"_TensorMetadataRef({t.__module__}.{t.__qualname__}, {meta})"
+        return f"_TensorMetadataRef({_qualified_type_name(self.tensor)}, {meta})"
 
 
 class FxGraphCachePickler(pickle.Pickler):
@@ -815,6 +820,7 @@ class FxGraphCachePickler(pickle.Pickler):
                 torch.nn.parameter.Parameter: functools.partial(self._reduce_tensor),
                 _TensorMetadataRef: functools.partial(self._reduce_tensor_metadata_ref),
                 torch.SymInt: functools.partial(self._reduce_symint),
+                torch.SymFloat: functools.partial(self._reduce_symfloat),
                 torch.SymBool: functools.partial(self._reduce_symbool),
                 torch.fx.experimental._backward_state.BackwardState: functools.partial(
                     self._reduce_unsupported
@@ -899,8 +905,7 @@ class FxGraphCachePickler(pickle.Pickler):
         """Reduce a tensor to metadata only, applying device_id_agnostic if enabled."""
         tensor = ref.tensor
         _, (metadata,) = self._reduce_fake_tensor(tensor)
-        t = type(tensor)
-        return (_ident, ((f"{t.__module__}.{t.__qualname__}", metadata),))
+        return (_ident, ((_qualified_type_name(tensor), metadata),))
 
     def _reduce_tensor(
         self, t: Tensor
@@ -955,6 +960,16 @@ class FxGraphCachePickler(pickle.Pickler):
         """
         # Hash the symbolic expression without its concrete hint. FxGraphHashDetails
         # records strict input ranges separately. Guards are checked on lookup.
+        return (_ident, (str(s),))
+
+    def _reduce_symfloat(
+        self, s: torch.SymFloat
+    ) -> tuple[Callable[[T], T], tuple[str]]:
+        """
+        Custom reducer to pickle SymFloats.
+        """
+        # Same approach as _reduce_symint: use the string representation for
+        # hashing.  Guards ensure correctness on cache reload.
         return (_ident, (str(s),))
 
     def _reduce_symbool(self, s: torch.SymBool) -> tuple[Callable[[T], T], tuple[str]]:
@@ -1484,16 +1499,18 @@ class FxGraphHashDetails:
         torch.ops.aten.zeros_like,
     )
 
-    OUTPUT_METADATA_LEAF_TYPES = (
-        torch.SymInt,
-        torch.SymBool,
-        int,
-        float,
-        bool,
-        str,
-        type(None),
-        torch.dtype,
-        torch.device,
+    OUTPUT_METADATA_LEAF_TYPES: frozenset[type] = frozenset(
+        (
+            torch.SymInt,
+            torch.SymFloat,
+            torch.SymBool,
+            int,
+            float,
+            bool,
+            str,
+            type(None),
+            torch.dtype,
+        )
     )
 
     @classmethod
@@ -1550,22 +1567,28 @@ class FxGraphHashDetails:
 
     @classmethod
     def _hashable_output_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
-        """Leaves of the node's output metadata. Exact FakeTensors pass through;
-        other tensors and subclasses are wrapped to hash metadata only; values
-        outside `OUTPUT_METADATA_LEAF_TYPES` become their type name.
+        """Hashable leaves of the node's output metadata.
 
-            (FakeTensor, 3, FakeScriptObject) -> (FakeTensor, 3, "FakeScriptObject")
-            (meta Tensor,)                    -> (_TensorMetadataRef(meta Tensor),)
+        exact FakeTensor (Python or C++)          -> (leaf, aligned)
+        other tensor or subclass                  -> (_TensorMetadataRef(leaf), aligned)
+        torch.device                              -> device (rank index stripped under CooR)
+        exact type in OUTPUT_METADATA_LEAF_TYPES  -> leaf
+        anything else                             -> "module.QualName"
         """
         leaves: list[Any] = []
         for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node)):
-            if type(leaf) is FakeTensor:
-                leaves.append(leaf)
+            if type(leaf) is FakeTensor or (
+                type(leaf) is torch.Tensor and is_fake(leaf)
+            ):
+                # Key on alignment too: extract_tensor_metadata_for_cache_key
+                # zeroes storage_offset for non-static intermediates, while
+                # FallbackKernel checks tensor_is_aligned for assert_alignment.
+                leaves.append((leaf, tensor_is_aligned(leaf)))
             elif isinstance(leaf, torch.Tensor):
                 # Wrap non-fake tensors and tensor subclasses so picklers hash
                 # metadata only (no `.tolist()`), apply `device_id_agnostic`, and
                 # never fall through to subclass `__reduce_ex__`.
-                leaves.append(_TensorMetadataRef(leaf))
+                leaves.append((_TensorMetadataRef(leaf), tensor_is_aligned(leaf)))
             elif isinstance(leaf, torch.device):
                 from torch.fx.experimental.proxy_tensor import (
                     _coor_device_index_is_current,
@@ -1577,22 +1600,22 @@ class FxGraphHashDetails:
                     if _coor_device_index_is_current(leaf)
                     else leaf
                 )
-            elif isinstance(leaf, cls.OUTPUT_METADATA_LEAF_TYPES):
+            elif type(leaf) in cls.OUTPUT_METADATA_LEAF_TYPES:
                 leaves.append(leaf)
             else:
-                t = type(leaf)
-                leaves.append(f"{t.__module__}.{t.__qualname__}")
+                leaves.append(_qualified_type_name(leaf))
         return tuple(leaves)
 
     @classmethod
     def _custom_op_output_metadata(
         cls, node: torch.fx.Node
     ) -> tuple[str, tuple[Any, ...], tuple[Any, ...]] | None:
-        """(op name, op tags, output metadata) for ops outside `BUILTIN_NAMESPACES`,
-        called directly or through a HOP such as auto_functionalized_v2 or
-        with_effects, which take the op as an argument.
+        """(op name, op schema & tags, output metadata) for ops outside
+        `BUILTIN_NAMESPACES`, called directly or through a HOP such as
+        auto_functionalized_v2 or with_effects, which take the op as an argument.
 
-        Packets return `((overload, tags), ...)`; overloads return a flat tags tuple.
+        Packets return `((overload, schema, tags), ...)`; overloads return
+        `(schema, tags)`.
         """
         if node.op != "call_function":
             return None
@@ -1616,19 +1639,24 @@ class FxGraphHashDetails:
             # namespaces (user custom ops and torch extensions) are keyed.
             if namespace not in BUILTIN_NAMESPACES:
                 if isinstance(op, torch._ops.OpOverloadPacket):
-                    tags: tuple[Any, ...] = tuple(
+                    overloads = [
+                        (name, getattr(op, name)) for name in sorted(op.overloads())
+                    ]
+                    op_meta: tuple[Any, ...] = tuple(
                         (
-                            overload,
-                            tuple(
-                                sorted(tag.name for tag in getattr(op, overload).tags)
-                            ),
+                            name,
+                            str(ov._schema),
+                            tuple(sorted(tag.name for tag in ov.tags)),
                         )
-                        for overload in sorted(op.overloads())
+                        for name, ov in overloads
                     )
                 else:
-                    tags = tuple(sorted(tag.name for tag in op.tags))
+                    op_meta = (
+                        str(op._schema),
+                        tuple(sorted(tag.name for tag in op.tags)),
+                    )
 
-                return str(op), tags, cls._hashable_output_metadata(node)
+                return str(op), op_meta, cls._hashable_output_metadata(node)
         return None
 
     @classmethod
@@ -1856,9 +1884,9 @@ class FxGraphHashDetails:
                             (node.name, tuple(v[0] for v in stack.values()))
                         )
 
-        # gm's reduce function hashes code, not node meta, but a custom op's fake
-        # and tags decide the sizes and strides the rest of the graph compiles
-        # against, so key on them.
+        # gm's reduce function hashes code, not node meta, but a custom op's
+        # fake, schema, and tags decide the sizes, strides, and mutations the
+        # rest of the graph compiles against, so key on them.
         # TODO: AOTAutogradCache builds this from Dynamo's graph, which lacks ops that
         # run only in a custom op's backward (register_autograd). A change to such an
         # op's fake still hits because those ops first appear in the joint graph

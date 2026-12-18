@@ -2388,13 +2388,56 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(torch.compile(fn)(x), fn(x))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
 
+        # Same tags must hit before we verify a tag change misses.
+        self.reset()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
         # Adding a layout constraint tag can change generated strides, so it must miss.
         self.reset()
         op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
         self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
         self.assertEqual(torch.compile(fn)(x), fn(x))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
-        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_alignment_change_misses(self):
+        """Switching a custom op's output from aligned to unaligned must miss."""
+        unaligned = False
+
+        @torch.library.custom_op("mylib::align_change_fx", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            buf = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)
+            out = buf[1:] if unaligned else buf[:-1]
+            out.copy_(x)
+            return out
+
+        def fake_aligned(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[:-1]
+
+        def fake_unaligned(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[1:]
+
+        def fn(x):
+            return op(x) + 1
+
+        x = torch.randn(32)
+        op.register_fake(fake_aligned)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        self.reset()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        self.reset()
+        unaligned = True
+        op.register_fake(fake_unaligned)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
     @requires_gpu_and_triton
     @config.patch({"fx_graph_cache": True})
@@ -5694,6 +5737,160 @@ class TestFxGraphCacheHashing(TestCase):
         aten_gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.add(x, 1))
         details = FxGraphHashDetails(aten_gm, [], {}, [])
         self.assertFalse(hasattr(details, "custom_op_output_metadata"))
+
+    def test_custom_op_output_metadata_edge_cases(self):
+        """Cover SymFloat, exact leaf types, alignment, CppFakeTensor parity,
+        schema mutations, outer subclass metadata, and tensor flatten metadata."""
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCachePickler,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        @torch.library.custom_op("mylib::meta_edge_cases", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.meta_edge_cases(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val, *, pickler_cls=FxGraphCachePickler):
+            call_node.meta["val"] = val
+            return pickler_cls(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
+
+        with self.subTest(case="symfloat"):
+            from torch._dynamo.source import ConstantSource
+
+            se = ShapeEnv()
+            s0 = se.create_symintnode(se.create_symbol(4, ConstantSource("s0")), hint=4)
+            self.assertEqual(get_hash(s0 / 2.0), get_hash(s0 / 2.0))
+            self.assertNotEqual(get_hash(s0 / 2.0), get_hash(s0 / 4.0))
+
+        with self.subTest(case="exact_leaf_types"):
+
+            class _UnpicklableStr(str):
+                __slots__ = ()
+
+                def __reduce_ex__(self, protocol):
+                    raise TypeError("unpicklable")
+
+            self.assertEqual(
+                get_hash(_UnpicklableStr("a")), get_hash(_UnpicklableStr("b"))
+            )
+
+        with self.subTest(case="alignment"):
+            with FakeTensorMode():
+                buf = torch.empty(16)
+                self.assertNotEqual(get_hash(buf[:-1]), get_hash(buf[1:]))
+
+        with self.subTest(case="cpp_fake_tensor_parity"):
+            from torch._subclasses.fake_tensor import CppFakeTensorMode
+
+            with FakeTensorMode():
+                py_fake = torch.empty(4, 8)
+                py_two = TwoTensor(torch.empty(4, 8), torch.empty(4, 8))
+            with CppFakeTensorMode():
+                cpp_fake = torch.empty(4, 8)
+                cpp_two = TwoTensor(torch.empty(4, 8), torch.empty(4, 8))
+
+            for pickler_cls in (FxGraphCachePickler, AOTAutogradCachePickler):
+                self.assertEqual(
+                    get_hash(py_fake, pickler_cls=pickler_cls),
+                    get_hash(cpp_fake, pickler_cls=pickler_cls),
+                )
+            self.assertEqual(
+                get_hash(py_two, pickler_cls=AOTAutogradCachePickler),
+                get_hash(cpp_two, pickler_cls=AOTAutogradCachePickler),
+            )
+
+        with self.subTest(case="subclass_outer_and_meta_tensor"):
+
+            class _OuterSubA(torch.Tensor):
+                @staticmethod
+                def __new__(cls, inner, *, strides=None, dtype=None, meta=None):
+                    out = torch.Tensor._make_wrapper_subclass(
+                        cls,
+                        inner.shape,
+                        strides=strides if strides is not None else inner.stride(),
+                        dtype=dtype if dtype is not None else inner.dtype,
+                        device=inner.device,
+                    )
+                    out.inner = inner
+                    out.meta = meta
+                    return out
+
+                def __tensor_flatten__(self):
+                    return ["inner"], self.meta
+
+                @classmethod
+                def __tensor_unflatten__(
+                    cls, inner_tensors, meta, outer_size, outer_stride
+                ):
+                    return cls(inner_tensors["inner"], strides=outer_stride, meta=meta)
+
+                @classmethod
+                def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                    raise NotImplementedError
+
+            class _OuterSubB(_OuterSubA):
+                pass
+
+            real_a = torch.tensor([0.5, 2.0])
+            real_b = torch.tensor([0.7, 3.0])
+            meta_t = torch.empty(3, device="meta")
+            with FakeTensorMode():
+                inner = torch.empty((4, 4), dtype=torch.float32)
+                base_sub = _OuterSubA(inner, strides=(4, 1), dtype=torch.float32)
+                diff_stride = _OuterSubA(inner, strides=(1, 4), dtype=torch.float32)
+                diff_dtype = _OuterSubA(inner, strides=(4, 1), dtype=torch.float16)
+                diff_type = _OuterSubB(inner, strides=(4, 1), dtype=torch.float32)
+                meta_a = _OuterSubA(inner, meta=real_a)
+                meta_b = _OuterSubA(inner, meta=real_b)
+                meta_device = _OuterSubA(inner, meta=meta_t)
+
+            h_base = get_hash(base_sub, pickler_cls=AOTAutogradCachePickler)
+            self.assertNotEqual(
+                h_base, get_hash(diff_stride, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                h_base, get_hash(diff_dtype, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                h_base, get_hash(diff_type, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                get_hash(meta_a, pickler_cls=AOTAutogradCachePickler),
+                get_hash(meta_b, pickler_cls=AOTAutogradCachePickler),
+            )
+            self.assertEqual(
+                get_hash(meta_device, pickler_cls=AOTAutogradCachePickler),
+                get_hash(meta_device, pickler_cls=AOTAutogradCachePickler),
+            )
+
+        with self.subTest(case="schema_mutation"):
+            with torch.library._scoped_library("mylib", "DEF") as lib_a:
+                lib_a.define("schema_none_op(Tensor x, Tensor out) -> ()")
+                gm_a = torch.fx.symbolic_trace(
+                    lambda x, out: torch.ops.mylib.schema_none_op(x, out)
+                )
+                node_a = next(n for n in gm_a.graph.nodes if n.op == "call_function")
+                node_a.meta["val"] = None
+                h_pure = FxGraphCachePickler(gm_a).get_hash(
+                    FxGraphHashDetails(gm_a, [], {}, [])
+                )
+
+            with torch.library._scoped_library("mylib", "DEF") as lib_b:
+                lib_b.define("schema_none_op(Tensor x, Tensor(a!) out) -> ()")
+                gm_b = torch.fx.symbolic_trace(
+                    lambda x, out: torch.ops.mylib.schema_none_op(x, out)
+                )
+                node_b = next(n for n in gm_b.graph.nodes if n.op == "call_function")
+                node_b.meta["val"] = None
+                h_mut = FxGraphCachePickler(gm_b).get_hash(
+                    FxGraphHashDetails(gm_b, [], {}, [])
+                )
+
+            self.assertNotEqual(h_pure, h_mut)
 
 
 class TestCudaCompileCommand(TestCase):
