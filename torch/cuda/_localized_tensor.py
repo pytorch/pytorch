@@ -668,9 +668,11 @@ def localize(
       therefore becomes the localized parameter, so references taken before
       the call (``w = model.fc.weight``) and tied parameters
       (``head.weight = embed.weight``) need no update.
-    * Unlocalizable holders of a tied weight (such as ``nn.Embedding``) will
-      reify the full tensor on each forward via the slow concat path, but
-      produce correct results.
+    * If an :class:`~torch.nn.Embedding` shares a weight with a localized
+      linear layer, each embedding lookup reconstructs the full weight by
+      concatenating its parts. This can cause a graph break in
+      :func:`torch.compile`, which fails with ``fullgraph=True``. To keep the
+      shared weight unlocalized, exclude the linear layer with ``filter_fn``.
     * Unregistered module types, and registered ones that are already
       localized, are left alone. A layer that overrides the registered
       ``forward`` on its class or instance is skipped with a warning.

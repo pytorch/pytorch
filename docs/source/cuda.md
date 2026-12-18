@@ -680,6 +680,11 @@ Inductor can capture localized modules when CUDA Graph Trees are enabled,
 for example with `torch.compile(..., mode="reduce-overhead")`. With
 `backend="cudagraphs"`, localized modules run without CUDA graphs.
 
+**Shared embedding weights.** If an embedding shares its weight with a
+localized linear layer, the embedding lookup can cause a graph break.
+With `fullgraph=True`, this causes compilation to fail. To keep the shared
+weight unlocalized, exclude the linear layer using `filter_fn`.
+
 **No cost model.** Localization can speed up some layers and slow down others.
 Use `filter_fn` to select layers by module or fully qualified name. For example,
 `torch.cuda.localize(model, filter_fn=lambda mod, fqn: fqn != "lm_head")`
