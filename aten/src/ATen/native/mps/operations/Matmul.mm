@@ -267,19 +267,27 @@ bool dispatch_gemv_rows(const Tensor& A,
                         const ResolvedMatrix& matrix,
                         const Scalar& alpha,
                         const Scalar& beta,
-                        GemmEpilogue epi) {
+                        GemmEpilogue epi,
+                        int64_t cores) {
   using namespace std::string_view_literals;
 
   const bool has_bias = epi == GemmEpilogue::Bias;
   TORCH_INTERNAL_ASSERT(!has_bias || bias.has_value());
   const auto dt = out.scalar_type();
   const auto rows = A.size(0), K = A.size(1), N = out.size(1);
-  // KQ equals the vector width, so the t2d group covers one column per lane.
-  const auto kq = kGemvWideLoadBytes / out.itemsize();
-  const int nsimd = !matrix.transposed           ? kGemvT2dSimdgroups
+  // Take the widest tile that still exposes enough SIMD groups to hide memory latency.
+  const auto target = cores * kGemvT2dSimdgroupsPerCore;
+  auto tile = kGemvT2dTiles[0];
+  for (const auto& candidate : kGemvT2dTiles) {
+    if (N * candidate.nsimd >= target * candidate.cols) {
+      tile = candidate;
+    }
+  }
+  const auto kq = c10::metal::simdgroup_size * kGemvWideLoadBytes / (tile.cols * out.itemsize());
+  const int nsimd = !matrix.transposed           ? tile.nsimd
       : K >= gemv_tuning(dt, true).rows_sk_min_k ? kGemvRowsSimdgroups
                                                  : 1;
-  const int64_t cols = matrix.transposed ? kGemvRowsCols : c10::metal::simdgroup_size;
+  const int64_t cols = matrix.transposed ? kGemvRowsCols : tile.cols;
   const auto epilogue = has_bias ? "ab"sv : "none"sv;
   const auto rn = std::bit_ceil(static_cast<uint64_t>(rows));
   auto kernel = matrix.transposed
@@ -342,11 +350,12 @@ bool try_mps_gemv(const Tensor& A,
     const bool b_aligned = matrix.stride == 1 && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
     const bool a_aligned = A.stride(1) == 1 && wide_load_aligned(dtype, A.stride(0) | A.storage_offset());
     // On wide grids, prefer GEMM if t2d cannot fill a threadgroup along K.
-    static const auto cores = at::mps::MPSDevice::getInstance()->getCoreCount();
+    static const auto device_cores = at::mps::MPSDevice::getInstance()->getCoreCount();
+    const int64_t cores = device_cores > 0 ? device_cores : kGemvDefaultCores;
     const auto full_k = kGemvT2dSimdgroups * kGemvWideLoadBytes / A.element_size();
     const bool t2d = K >= full_k || (K >= kGemvT2dSimdgroups && N <= cores * c10::metal::simdgroup_size);
     return b_aligned && (matrix.transposed ? a_aligned : t2d) && !idx64 &&
-        dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
+        dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi, cores);
   }
   const GemvPolicy policy = GemvPolicy::current();
   return dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);

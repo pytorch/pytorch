@@ -506,9 +506,12 @@ kernel void gemv_rows(device const DT* A [[buffer(0)]],
   MB_GEMV_T2D(DT, NSIMD, KQ, ACC, none, None, SUFFIX) \
   MB_GEMV_T2D(DT, NSIMD, KQ, ACC, ab, Bias, SUFFIX)
 #define MB_GEMV_T2D_E(DT, NSIMD, KQ) MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float, "")
-#define MB_GEMV_T2D_ROWS(DT, KQ)             \
-  MB_GEMV_T2D_ACC(DT, 16, KQ, float2, "_r2") \
-  MB_GEMV_T2D_ACC(DT, 16, KQ, float4, "_r4")
+#define MB_GEMV_T2D_ROWS(DT, I, NSIMD, KQ)                                                                        \
+  static_assert(kGemvT2dTiles[I].nsimd == NSIMD &&                                                                \
+                    kGemvT2dTiles[I].cols * KQ * sizeof(DT) == ::c10::metal::simdgroup_size * kGemvWideLoadBytes, \
+                "update the multi-row gemv_t2d instantiations");                                                  \
+  MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float2, "_r2")                                                                   \
+  MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float4, "_r4")
 
 #define MB_GEMV_NT(DT, NSIMD, VEC, EN, EV, XN, XV, SN, SV)                                   \
   template[[host_name("gemv_nt_" #DT "_" #NSIMD "_" #VEC "_" #EN "_" #XN SN)]] kernel void   \
@@ -593,9 +596,15 @@ MB_GEMV_FLOAT(float)
 MB_GEMV_LP(half)
 MB_GEMV_LP(bfloat)
 
-MB_GEMV_T2D_ROWS(float, 4)
-MB_GEMV_T2D_ROWS(half, 8)
-MB_GEMV_T2D_ROWS(bfloat, 8)
+static_assert(sizeof(kGemvT2dTiles) / sizeof(kGemvT2dTiles[0]) == 3, "update the multi-row gemv_t2d tiles");
+#define MB_GEMV_T2D_ROWS_DT(DT, KQ0, KQ1, KQ2) \
+  MB_GEMV_T2D_ROWS(DT, 0, 16, KQ0)             \
+  MB_GEMV_T2D_ROWS(DT, 1, 16, KQ1)             \
+  MB_GEMV_T2D_ROWS(DT, 2, 8, KQ2)
+
+MB_GEMV_T2D_ROWS_DT(float, 4, 2, 1)
+MB_GEMV_T2D_ROWS_DT(half, 8, 4, 2)
+MB_GEMV_T2D_ROWS_DT(bfloat, 8, 4, 2)
 
 #define MB_GEMV_ROWS(DT, NSIMD, RN, EN, EV)                                           \
   template [[host_name("gemv_rows_" #DT "_" #NSIMD "_" #RN "_" #EN)]] kernel void     \
