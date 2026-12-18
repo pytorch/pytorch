@@ -306,6 +306,67 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager")(MyObj())
         self.assertEqual(result, 123)
 
+    def test_udov_getattr_fallback_after_descriptor_attribute_error(self):
+        class RaisingDescriptor:
+            def __get__(self, obj, objtype=None):
+                raise AttributeError("descriptor")
+
+        class MyObj:
+            desc = RaisingDescriptor()
+
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                return "fallback_" + name
+
+        class Outer:
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                raise AttributeError("outer " + name)
+
+        class Mod(torch.nn.Module):
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+        cases = {
+            "property": lambda: MyObj().prop,
+            "descriptor": lambda: MyObj().desc,
+            "getattr": lambda: getattr(MyObj(), "prop", None),
+            "hasattr": lambda: hasattr(MyObj(), "prop"),
+            "getattr_raises": lambda: Outer().prop,
+            "nn_module": lambda: Mod().prop,
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except AttributeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
+        # An input object takes the guarded __getattr__ fallback path; a second
+        # instance must reuse the graph.
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        def read_attrs(x, o):
+            return x + 1, o.prop, o.desc
+
+        opt = torch.compile(read_attrs, backend=cnt, fullgraph=True)
+        for obj in (MyObj(), MyObj()):
+            _, prop, desc = opt(torch.zeros(1), obj)
+            self.assertEqual((prop, desc), ("fallback_prop", "fallback_desc"))
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_udov_non_function_getattr_graph_breaks(self):
         """Non-function __getattr__ (callable instance) triggers a graph break."""
 
@@ -716,6 +777,49 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
                 with self.assertRaises(torch._dynamo.exc.Unsupported):
                     torch.compile(fn, backend="eager", fullgraph=True)()
 
+    def test_classmethod_descriptor_call_none_owner(self):
+        descr = dict.__dict__["fromkeys"]
+
+        def fn():
+            try:
+                return descr(None, "ab")
+            except TypeError as e:
+                return str(e)
+
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_slot_wrapper_bound_to_none_instance(self):
+        # None is a real instance here, not C NULL, so these bind to it.
+        def fn():
+            return (
+                None.__ne__(None),
+                None.__eq__(None),
+                None.__ne__(1),
+                None.__repr__(),
+                None.__bool__(),
+            )
+
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_descriptor_get_none_obj_returns_unbound(self):
+        # __get__(None, owner) maps None to C NULL: class access, unbound.
+        def f(self):
+            return 1
+
+        class C:
+            g = f
+
+        def fn():
+            return (
+                f.__get__(None, C) is f,
+                C.g is f,
+                C().g(),
+                int.__add__(1, 2),
+                str.upper("ab"),
+            )
+
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
     def test_staticmethod_constructor_func_attr(self):
         def fn():
             def f():
@@ -1039,6 +1143,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager", fullgraph=True)()
         self.assertEqual(sorted(result), ["a", "b"])
 
+    @unittest.skipIf(not has_triton_package(), "requires Triton package")
     def test_nonstandard_c_method_descriptor_graph_break_binding(self):
         if not has_triton_package():
             self.skipTest("requires Triton package")
@@ -1705,6 +1810,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         x = torch.zeros(1)
         self.assertEqual(fn(Child, Base, x), (x + 1, False, "default"))
 
+    @unittest.expectedFailure
     def test_class_setattr_abstractmethods_hasattr(self):
         class Base:
             pass

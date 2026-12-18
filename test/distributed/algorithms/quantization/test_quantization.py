@@ -14,7 +14,6 @@ from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,
     requires_gloo,
     skip_if_lt_x_gpu,
-    skip_if_rocm_multiprocess,
 )
 from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
@@ -101,7 +100,7 @@ if BACKEND in ("gloo", "nccl", "xccl"):
         timeout = dist.distributed_c10d._get_default_timeout(BACKEND)
 
         @classmethod
-        def backend_str(cls):
+        def backend_str(cls, device):
             return BACKEND
 
         @property
@@ -136,7 +135,6 @@ if BACKEND in ("gloo", "nccl", "xccl"):
             f"Only {ACCELERATOR_BACKEND} backend supports all_to_all_fp16",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        @skip_if_rocm_multiprocess
         def test_all_to_all_fp16(self):
             group = list(range(self.world_size))
             group_id = dist.new_group(range(self.world_size))
@@ -158,7 +156,6 @@ if BACKEND in ("gloo", "nccl", "xccl"):
             f"Only {ACCELERATOR_BACKEND} backend supports all_to_all_fp16",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        @skip_if_rocm_multiprocess
         @skip_but_pass_in_sandcastle_if(TEST_XPU, _BFP16_XPU_SKIP_MSG)
         def test_all_to_all_bfp16(self):
             group = list(range(self.world_size))

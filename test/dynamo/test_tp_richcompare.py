@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 """Tests for tp_richcompare_impl: unified comparison protocol in Dynamo."""
 
+import collections
 import operator
 
 import torch
@@ -379,6 +380,56 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         a = MyObj()
         self._assert_all_cmp_equals(a, a, error_ops=self._ORDERING_OPS)
         self._assert_all_cmp_equals(a, MyObj(), error_ops=self._ORDERING_OPS)
+
+    def test_rich_compare_bool_truthiness(self):
+        """Containers test an element __eq__ result with PyObject_IsTrue."""
+
+        class Falsy:
+            def __bool__(self):
+                return False
+
+        class BoolRaises:
+            def __bool__(self):
+                raise KeyError("bool")
+
+        class Eq:
+            def __init__(self, result):
+                self.result = result
+
+            def __eq__(self, other):
+                return self.result
+
+            __hash__ = None
+
+        cases = {
+            "list_in": lambda: Eq([1]) in [1],
+            "int_in": lambda: Eq(2) in [1],
+            "one_in": lambda: Eq(1) in [1],
+            "int_items_in": lambda: (1, Eq(2)) in {1: 1}.items(),
+            "tuple_in": lambda: Eq([1]) in (1,),
+            "deque_in": lambda: Eq([1]) in collections.deque([1]),
+            "falsy_in": lambda: Eq(Falsy()) in [1, 2],
+            "items_in": lambda: (1, Eq([1])) in {1: 1}.items(),
+            "falsy_items_in": lambda: (1, Eq(Falsy())) in {1: 1}.items(),
+            "list_eq": lambda: [Eq(Falsy())] == [1],
+            "list_count": lambda: [1, 2].count(Eq([1])),
+            "raises_in": lambda: Eq(BoolRaises()) in [1],
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except KeyError:
+                    return "KeyError"
+
+            with self.subTest(name):
+                expected = fn(None)
+                torch._dynamo.reset()
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                actual = opt(torch.zeros(1))
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual, expected)
 
     # =====================================================================
     # Function / module comparison (identity-based)
@@ -976,7 +1027,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         )
 
     # =====================================================================
-    # Builtin function comparison (BaseBuiltinVariable)
+    # Builtin function comparison (TypeVariable)
     # =====================================================================
 
     def test_builtin_cmp(self):
