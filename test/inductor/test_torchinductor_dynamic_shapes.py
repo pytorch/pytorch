@@ -1724,8 +1724,9 @@ else:
     def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
         """The int64 version of a dual kernel is not compiled with the graph's other
         kernels but by its first launch, so a graph whose sizes stay within int32
-        never compiles it."""
+        never compiles it, also when the graph is loaded from the FX graph cache."""
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import clear_caches, fresh_cache
 
         compiled_kernels = []
         precompile = CachingAutotuner.precompile
@@ -1738,22 +1739,29 @@ else:
         def fn(x):
             return (x.sin() + 1).sum(-1)
 
-        compiled = torch.compile(fn, dynamic=True)
         with (
+            fresh_cache(),
             config.patch(dual_index_dtype_kernels=True),
             _lowered_int32_limit(),
             unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
         ):
-            x = torch.randn(64, 512, device=device)
-            actual, (code, *_) = run_and_get_code(compiled, x)
-            self.assertEqual(actual, fn(x))
-            self.assertIn("'compile_on_first_launch': True", code)
-            self.assertTrue(any("_i32_" in name for name in compiled_kernels))
-            self.assertFalse(any("_i64_" in name for name in compiled_kernels))
-            # Past the lowered int32 limit: the int64 version is compiled and runs.
-            y = torch.randn(256, 512, device=device)
-            self._assert_dual_launch(compiled, fn, (y,), y.numel())
-            self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+            for cache_hit in (False, True):
+                torch._dynamo.reset()
+                clear_caches()
+                counters.clear()
+                compiled_kernels.clear()
+                compiled = torch.compile(fn, dynamic=True)
+                x = torch.randn(64, 512, device=device)
+                actual, (code, *_) = run_and_get_code(compiled, x)
+                self.assertEqual(actual, fn(x))
+                self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], cache_hit)
+                self.assertIn("'compile_on_first_launch': True", code)
+                self.assertTrue(any("_i32_" in name for name in compiled_kernels))
+                self.assertFalse(any("_i64_" in name for name in compiled_kernels))
+                # Past the lowered int32 limit: the int64 version is compiled and runs.
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+                self.assertTrue(any("_i64_" in name for name in compiled_kernels))
 
     @onlyAccelerator
     def test_dual_index_dtype_int64_reads_autotune_cache_on_first_launch(self, device):
@@ -2119,8 +2127,10 @@ else:
         """A cached graph whose kernel_sources entries have two fields, as saved before
         the compile_on_first_launch field was added, still loads: each such kernel
         compiles with the graph, as it did then."""
+        from torch._inductor.codecache import PyCodeCache
         from torch._inductor.codegen.wrapper import PythonWrapperCodegen
         from torch._inductor.output_code import CompiledFxGraph
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
         from torch._inductor.utils import clear_caches, fresh_cache
 
         def fn(x):
@@ -2157,6 +2167,16 @@ else:
                 compiled = torch.compile(fn, dynamic=True)
                 self.assertEqual(compiled(x), fn(x))
             self.assertTrue(loaded)
+            # Compiled with the graph, before any input past the limit launches it.
+            int64 = [
+                kernel
+                for module in PyCodeCache.modules
+                for kernel in vars(module).values()
+                if isinstance(kernel, CachingAutotuner)
+                and "_i64_" in kernel.inductor_meta.get("kernel_name", "")
+            ]
+            self.assertTrue(int64)
+            self.assertTrue(all(kernel.compile_results for kernel in int64))
             y = torch.randn(256, 512, device=device)
             self.assertEqual(compiled(y), fn(y))
 
@@ -2165,8 +2185,9 @@ else:
         self, device
     ):
         """benchmark_all_kernels with benchmark_all_configs, which the wrapper's -kc
-        runs, compiles the int64 version first: the wrapper builds it without
-        compiling, and without launchers no config would be benchmarked."""
+        runs, compiles the int64 version first, in CachingAutotuner.benchmark_all_configs:
+        the wrapper builds it without compiling, and without launchers no config would
+        be benchmarked."""
         import contextlib
         import io
 
