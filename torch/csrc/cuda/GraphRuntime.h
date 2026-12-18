@@ -8,6 +8,7 @@
 #include <c10/util/bit_cast.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
+#include <torch/csrc/cuda/graph_runtime/TensorInput.h>
 #include <torch/csrc/utils/pybind.h>
 
 #if !defined(USE_ROCM) && !defined(_WIN32)
@@ -374,6 +375,7 @@ inline py::tuple input_key(const py::sequence& inputs) {
   py::tuple aliases(count);
   std::unordered_map<c10::StorageImpl*, size_t> owners;
   std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+  graph_runtime::TensorInputGuard input_types;
   owners.reserve(count);
   spans.reserve(count);
   auto dimensions = [](c10::IntArrayRef shape) {
@@ -386,7 +388,7 @@ inline py::tuple input_key(const py::sequence& inputs) {
   for (size_t i = 0; i < count; ++i) {
     py::object value = inputs[i];
     aliases[i] = -1;
-    if (THPVariable_CheckExact(value.ptr())) {
+    if (input_types.check(value.ptr())) {
       const auto& tensor = THPVariable_Unpack(value.ptr());
       const bool host_scalar =
           tensor.device().is_cpu() && tensor.dim() == 0 && !tensor.is_pinned();

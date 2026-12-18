@@ -79,6 +79,7 @@
 #include <torch/csrc/autograd/python_special_functions.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/cpu/Module.h>
+#include <torch/csrc/cuda/graph_runtime/Program.h>
 #include <torch/csrc/distributed/python_placement.h>
 #include <torch/csrc/dynamo/init.h>
 #include <torch/csrc/export/pybind.h>
@@ -2610,6 +2611,7 @@ PyObject* initModule() {
   NodeBase_init(module);
   NodeIter_init(module);
   ASSERT_TRUE(THPVariable_initModule(module));
+  torch::initCUDAGraphProgramBindings(module);
   ASSERT_TRUE(THPFunction_initModule(module));
   ASSERT_TRUE(THPEngine_initModule(module));
   // NOTE: We need to be able to access OperatorExportTypes from ONNX for use in

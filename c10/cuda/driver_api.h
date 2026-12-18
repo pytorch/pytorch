@@ -165,6 +165,12 @@
 #define C10_LIBCUDA_DRIVER_API_12_9(_)
 #endif
 
+// Parameterized graph replay declines without them
+#define C10_LIBCUDA_DRIVER_API_REPLAY(_)   \
+  _(cuGraphExecKernelNodeSetParams, 12000) \
+  _(cuFuncGetAttribute, 12000)             \
+  _(cuFuncSetAttribute, 12000)
+
 // Concrete capture snapshots CUDA graph nodes
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
 #define C10_LIBCUDA_DRIVER_API_GRAPH_CAPTURE(_) \
@@ -180,6 +186,7 @@
 #endif
 
 #define C10_LIBCUDA_DRIVER_API_OPTIONAL(_) \
+  C10_LIBCUDA_DRIVER_API_REPLAY(_)         \
   C10_LIBCUDA_DRIVER_API_GRAPH_CAPTURE(_)  \
   C10_LIBCUDA_DRIVER_API_12_3(_)           \
   C10_LIBCUDA_DRIVER_API_12_8(_)           \
