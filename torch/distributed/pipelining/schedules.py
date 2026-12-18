@@ -2322,19 +2322,19 @@ def _add_wait_send_budget(
             del edges[source][target]
 
     def is_reachable(source: tuple[int, int], target: tuple[int, int]) -> bool:
-        """Each clock records the latest reachable predecessor on each rank."""
-        return clocks[target][rank_columns[source[0]]] >= source[1]
-
-    def advance_clocks(source: tuple[int, int], target: tuple[int, int]) -> None:
-        """Propagate a new dependency only where it advances a rank clock."""
-        pending = deque([(source, target)])
+        """Return whether the current dependency graph has a path to target."""
+        if source == target:
+            return True
+        pending = list(edges[source])
+        visited = {source}
         while pending:
-            predecessor, node = pending.popleft()
-            previous = clocks[node]
-            updated = [max(a, b) for a, b in zip(previous, clocks[predecessor])]
-            if updated != previous:
-                clocks[node] = updated
-                pending.extend((node, successor) for successor in edges[node])
+            node = pending.pop()
+            if node == target:
+                return True
+            if node not in visited:
+                visited.add(node)
+                pending.extend(edges[node])
+        return False
 
     for rank in ranks:
         for source, target in zip(rank_nodes[rank], rank_nodes[rank][1:]):
@@ -2350,18 +2350,11 @@ def _add_wait_send_budget(
         for successor in successors:
             in_degree[successor] += 1
     queue = deque(node for node in nodes if in_degree[node] == 0)
-    rank_columns = {rank: i for i, rank in enumerate(ranks)}
-    clocks = {node: [-1] * len(ranks) for node in nodes}
-    for rank, index in nodes:
-        clocks[(rank, index)][rank_columns[rank]] = index
     num_walked = 0
     while queue:
         node = queue.popleft()
         num_walked += 1
         for successor in edges[node]:
-            clocks[successor] = [
-                max(a, b) for a, b in zip(clocks[successor], clocks[node])
-            ]
             in_degree[successor] -= 1
             if in_degree[successor] == 0:
                 queue.append(successor)
@@ -2379,11 +2372,13 @@ def _add_wait_send_budget(
     ) -> tuple[bool, bool]:
         """Return whether moving this wait is safe and non-stalling."""
         recv_node = matching_recv[send_key]
-        # The old wait is later on this same rank. Its edge cannot contribute
-        # to either path queried here without forming a cycle, so neither
-        # query needs to remove that edge or rebuild reachability.
+        old_before_node = wait_before[send_key]
+        if old_before_node is not None:
+            remove_edge(recv_node, old_before_node)
         unsafe = is_reachable(before_node, recv_node)
         non_stalling = not unsafe and is_reachable(recv_node, before_node)
+        if old_before_node is not None:
+            add_edge(recv_node, old_before_node)
         return not unsafe, non_stalling
 
     def move_wait(send_key: _SendKey, before_node: tuple[int, int]) -> None:
@@ -2392,9 +2387,6 @@ def _add_wait_send_budget(
         if old_before_node is not None:
             remove_edge(recv_node, old_before_node)
         add_edge(recv_node, before_node)
-        # Moving the wait earlier subsumes its old edge through rank-local
-        # order. Existing clocks stay valid; only the new edge needs updating.
-        advance_clocks(recv_node, before_node)
         wait_before[send_key] = before_node
         moved_waits.add(send_key)
 

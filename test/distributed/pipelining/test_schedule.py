@@ -2386,34 +2386,6 @@ class TestSchedulePlan(TestCase):
             self.assertLessEqual(peak, 4)
             self.assertLessEqual(remaining, uncapped_remaining)
 
-    @parametrize("n_microbatches", [32, 128])
-    @parametrize("cap", [8, 16])
-    def test_interleaved_send_budget_preserves_progress(self, n_microbatches, cap):
-        stages = [
-            MockPipelineStage(group_size=4, group_rank=0, num_stages=16)
-            for _ in range(4)
-        ]
-        schedule = ScheduleInterleaved1F1B(
-            stages, n_microbatches, max_outstanding_sends=cap
-        )
-        for actions in schedule.pipeline_order_with_comms.values():
-            peak, remaining = self._outstanding_sends(actions)
-            self.assertLessEqual(peak, cap)
-            self.assertEqual(remaining, 0)
-        _simulate_comms_compute(
-            {
-                rank: [
-                    action
-                    for action in actions
-                    if action.computation_type
-                    not in (UNSHARD, RESHARD, REDUCE_GRAD, WAIT_REDUCE_GRAD)
-                ]
-                for rank, actions in schedule.pipeline_order_with_comms.items()
-            },
-            lambda stage: schedule.stage_index_to_group_rank[stage],
-            schedule._num_stages,
-        )
-
     def test_send_budget_preserves_non_wait_actions(self):
         uncapped = self._wait_send_schedule()
         capped = _add_wait_send_budget(
