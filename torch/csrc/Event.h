@@ -19,7 +19,7 @@ TORCH_PYTHON_API PyObject* THPEvent_new(
     c10::DeviceType device_type,
     c10::EventFlag flag);
 inline bool THPEvent_Check(PyObject* obj) {
-  return THPEventClass && PyObject_IsInstance(obj, (PyObject*)THPEventClass);
+  return obj && THPEventClass && PyObject_TypeCheck(obj, THPEventClass);
 }
 
 #endif // THP_EVENT_INC

@@ -14166,11 +14166,15 @@ Stream.record_event(event) -> Event
 
 Record an event. En-queuing it into the Stream to allow further synchronization from the current point in the FIFO queue.
 
+If ``event`` is a subclass of :class:`torch.Event` (such as :class:`torch.cuda.Event` or :class:`torch.xpu.Event`),
+this delegates to ``event.record(self)`` and returns ``event``. Subclasses overriding ``record`` must not delegate
+back to ``stream.record_event(self)``.
+
 Arguments:
     event (:class:`torch.Event`, optional): event to record. If not given, a new one will be allocated.
 
 Returns:
-    Event: Recorded event.
+    Event: Recorded event (the passed ``event`` if provided, otherwise a newly allocated :class:`torch.Event`).
 
 Example::
 
@@ -14221,6 +14225,10 @@ add_docstr(
 Stream.wait_event(event) -> None
 
 Make all future work submitted to the stream wait for an event.
+
+If ``event`` is a subclass of :class:`torch.Event` (such as :class:`torch.cuda.Event` or :class:`torch.xpu.Event`),
+this delegates to ``event.wait(self)``. Subclasses overriding ``wait`` must not delegate back to
+``stream.wait_event(self)``.
 
 Arguments:
     event (:class:`torch.Event`): an event to wait for.
