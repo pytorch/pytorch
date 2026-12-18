@@ -303,6 +303,59 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize(
+        "name,scalar_index",
+        (("sub.Tensor", 0), ("sub.Tensor", 1), ("addcmul", 2), ("lerp.Tensor", 2)),
+    )
+    def test_aot_host_scalar_positions(
+        self, device: str, dtype: torch.dtype, name: str, scalar_index: int
+    ) -> None:
+        if (
+            torch.cuda.get_device_capability(device)
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        ):
+            self.skipTest("pointwise kernels require a supported architecture")
+        import cutlass
+
+        from torch._native.cutedsl import launch
+        from torch._native.ops.pointwise import aot_kernels, table
+
+        row = next(row for row in table.POINTWISE_DEF_TABLE if row.aten == name)
+        exported = aot_kernels.build(
+            dict(
+                op=name,
+                dtype=str(dtype).removeprefix("torch."),
+                layout="scalar",
+                scalar=scalar_index,
+                host=True,
+                vec_bits=128,
+                work_per_thread=1,
+            )
+        )
+        with torch.backends.python_native.cutedsl.disabled():
+            tensors = [
+                (torch.arange(128, device=device) / 16 + k + 1).to(dtype)
+                for k in range(3)
+            ]
+            inputs = tensors[: row.nin]
+            inputs[scalar_index] = torch.tensor(1.0039063, dtype=torch.float64)
+            kwargs = dict(zip(row.scalars, (0.375,)))
+            expected = getattr(torch, name.partition(".")[0])(*inputs, **kwargs)
+            out = torch.full_like(tensors[0], -3)
+        compiled = launch.compile_kernel(exported["fn"], *exported["fake_args"])
+        vector = 128 // (dtype.itemsize * 8)
+        compiled(
+            *[tensor.reshape(-1, vector) for tensor in (*tensors, out)],
+            cutlass.Float32(0.375),
+            cutlass.Int64(inputs[scalar_index].view(torch.int64).item()),
+            cutlass.Int32(0),
+            launch.stream(),
+        )
+        self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
     @parametrize("destination", ("cow", "conj", "neg", "real_to_conj"))
     def test_copy_cow_preserves_base(self, device: str, destination: str) -> None:
         from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl

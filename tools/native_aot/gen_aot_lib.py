@@ -423,7 +423,8 @@ def gen_op(
     helpers = textwrap.dedent((helpers_fn() or "").rstrip())
     # Only kinds whose exported ABI takes i32 extents need the size gate. ANY
     # narrowing kind among this op's points is enough: any point may be selected.
-    narrows = any(
+    # Split declarations preflight the actual launch views.
+    narrows = not getattr(d, "SPLITS_INPUTS", False) and any(
         toolchains.get_toolchain(sc["kind"]).NARROWS_SHAPES_TO_INT32 for sc in sidecars
     )
     covers_fn = covers_reg = ""
