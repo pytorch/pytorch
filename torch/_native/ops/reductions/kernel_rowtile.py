@@ -899,10 +899,11 @@ def reduce_row_tile(
     pitch of whole vectors otherwise fall through to normal path selection, taking
     narrow loads at a misaligned base. Ragged rows need a 16-byte aligned base, which
     callers must pre-check, and raise ValueError on any other rather than fall back.
-    Other rows need stride(0) to be a multiple of vec_size(N). A ragged row's scalar
-    prefix depends on its start, so identical rows can round differently from each other
-    and from ATen. use_tma=True also requires threads_per_row=1, a 16-byte aligned base
-    and stride, and a nonempty power-of-two N.
+    Other rows need stride(0) to be a multiple of vec_size(N). Results can differ from
+    ATen's in the last bits, and a ragged row's scalar prefix depends on its start, so
+    identical ragged rows can also round differently from each other. use_tma=True also
+    requires threads_per_row=1, a 16-byte aligned base and stride, and a nonempty
+    power-of-two N.
     """
     if x.dim() != 2 or not x.is_cuda or x.stride(-1) != 1:
         raise AssertionError(f"want 2D contiguous-last-dim CUDA, got {tuple(x.shape)}")
