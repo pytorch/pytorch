@@ -40,6 +40,7 @@ from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
     ObservedTypeError,
+    ObservedUserStopIteration,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
@@ -948,6 +949,16 @@ def generic_delitem(
     )
 
 
+def pylong_copy(obj: VariableTracker) -> VariableTracker:
+    """Mirrors _PyLong_Copy, which PyNumber_Long and PyNumber_Index use to turn
+    a strict int subclass result into an exact int."""
+    from .constant import ConstantVariable
+
+    if obj.python_type() is int or not obj.is_python_constant():
+        return obj
+    return ConstantVariable.create(int.__int__(obj.as_python_constant()))
+
+
 def pynumber_int(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -969,15 +980,17 @@ def pynumber_int(
 
     if obj.tp_as_number.nb_int is not None:
         res = obj.nb_int_impl(tx)
-        if res.python_type() is not int:
+        if not pylong_check(res.python_type()):
             raise_type_error(
                 tx,
                 f"__int__ returned non-int (type {res.python_type_name()})",
             )
-        return res
+        # A strict int subclass is accepted (CPython also emits a
+        # DeprecationWarning, which Dynamo does not model).
+        return pylong_copy(res)
 
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        return pylong_copy(pynumber_index(tx, obj))
 
     # String/bytes/bytearray parsing fallback.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1598-L1612
@@ -1053,16 +1066,24 @@ def pynumber_float(
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)
-        if res.python_type() is not float:
-            raise_type_error(
-                tx,
-                f"__float__ returned non-float (type {res.python_type_name()})",
-            )
-        return res
+        if res.python_type() is float:
+            return res
+        if not issubclass(res.python_type(), float):
+            if sys.version_info >= (3, 15):
+                err_msg = f"{obj.python_qualified_name()}.__float__() must return a float, not {res.python_qualified_name()}"
+            else:
+                err_msg = f"{obj.python_type_name()}.__float__ returned non-float (type {res.python_type_name()})"
+            raise_type_error(tx, err_msg)
+        # A strict float subclass is converted to an exact float (CPython also
+        # emits a DeprecationWarning, which Dynamo does not model).
+        return pyfloat_as_double(tx, res)
 
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1674-L1685
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        index = pynumber_index(tx, obj)
+        if index.is_python_constant():
+            return ConstantVariable.create(pylong_as_double(tx, index))
+        return index.nb_float_impl(tx)
 
     # PyFloat_FromString fallback — handles str and bytes.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1691
@@ -1275,6 +1296,22 @@ def pyiter_next(
         raise_type_error(tx, f"expected an iterator, got '{obj.python_type_name()}'")
 
     return obj.tp_iternext_impl(tx)
+
+
+def pyiter_next_or_none(
+    tx: "InstructionTranslatorBase", obj: VariableTracker
+) -> VariableTracker | None:
+    """pyiter_next that returns None once the iterator is exhausted.
+
+    Clears the observed StopIteration like CPython's PyIter_Next, so callers
+    that treat exhaustion as a normal outcome don't leave it on the stack.
+    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L2865-L2878
+    """
+    try:
+        return pyiter_next(tx, obj)
+    except ObservedUserStopIteration:
+        handle_observed_exception(tx)
+        return None
 
 
 def pynumber_negative(
@@ -2261,7 +2298,11 @@ def generic_richcompare_bool(
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    result = generic_richcompare(tx, v, w, op)
+    symbolic = result.is_tensor() or result.is_symnode_like()
+    if symbolic and not result.is_python_constant():
+        return result
+    return generic_is_true(tx, result)
 
 
 def generic_hash_impl(
