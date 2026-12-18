@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.metadata
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -207,6 +208,98 @@ def _recipes() -> dict[str, Recipe]:
             dtype="float32",
             seed=1337,
         ),
+        "auraflow": _recipe(
+            "auraflow",
+            "fal/AuraFlow-v0.3",
+            "2cd8588f04c886002be4571697d84654a50e3af3",
+            ("AuraFlowSingleTransformerBlock", "AuraFlowJointTransformerBlock"),
+            {
+                "prompt": "A cute pony",
+                "width": 512,
+                "height": 512,
+                "num_inference_steps": 50,
+                "output_type": "pil",
+            },
+            _load_auraflow,
+            dependencies=COMMON_DEPENDENCIES + ("gguf",),
+            ignore_patterns=(
+                "aura_flow_0.3.safetensors",
+                "transformer/*.safetensors",
+                "*.fp16.*",
+            ),
+            extra_artifacts=(
+                _artifact(
+                    "city96/AuraFlow-v0.3-gguf",
+                    "f747743ef0dcc57229879fe54340dd20e907c456",
+                    "aura_flow_0.3-Q2_K.gguf",
+                ),
+            ),
+        ),
+        "wan": _recipe(
+            "wan",
+            "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+            "b184e23a8a16b20f108f727c902e769e873ffc73",
+            ("WanTransformerBlock",),
+            {
+                "prompt": "An astronaut hatching from an egg, on the surface of the moon, the darkness and depth of space realised in the background. High quality, ultrarealistic detail and breath-taking movie-like camera shot.",
+                "negative_prompt": "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy background, three legs, many people in the background, walking backwards",
+                # The diffusers Wan I2V example's area-preserving resize of the
+                # pinned 1184x880 input to a multiple of 16.
+                "height": 544,
+                "width": 720,
+                "num_frames": 33,
+                "num_inference_steps": 50,
+                "guidance_scale": 5.0,
+                "output_type": "np",
+            },
+            _load_wan,
+            dependencies=COMMON_DEPENDENCIES + ("ftfy",),
+            ignore_patterns=("assets/*", "examples/*"),
+            extra_artifacts=(
+                _artifact(
+                    "huggingface/documentation-images",
+                    "541575dc4c26c063abbd2a259c740835e88a3e6d",
+                    "diffusers/astronaut.jpg",
+                    "dataset",
+                ),
+            ),
+        ),
+        "ltx": _recipe(
+            "ltx",
+            "Lightricks/LTX-Video-0.9.7-dev",
+            "2101082f5eb5540770a2df43747feadb6f69b889",
+            ("LTXVideoTransformerBlock",),
+            {
+                "conditions": None,
+                "prompt": "The video depicts a winding mountain road covered in snow, with a single vehicle traveling along it. The road is flanked by steep, rocky cliffs and sparse vegetation. The landscape is characterized by rugged terrain and a river visible in the distance. The scene captures the solitude and beauty of a winter drive through a mountainous region.",
+                "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
+                "width": 704,
+                "height": 512,
+                "num_frames": 121,
+                "num_inference_steps": 50,
+                "output_type": "latent",
+            },
+            _load_ltx,
+            dependencies=COMMON_DEPENDENCIES + ("sentencepiece", "protobuf"),
+            ignore_patterns=("media/*",),
+        ),
+        "flux": _recipe(
+            "flux",
+            "black-forest-labs/FLUX.1-dev",
+            "3de623fc3c33e44ffbe2bad470d0f45bccf2eb21",
+            ("FluxTransformerBlock", "FluxSingleTransformerBlock"),
+            {
+                "prompt": "A cat holding a sign that says hello world",
+                "height": 1024,
+                "width": 1024,
+                "guidance_scale": 3.5,
+                "num_inference_steps": 50,
+                "max_sequence_length": 512,
+                "output_type": "pil",
+            },
+            _load_flux,
+            ignore_patterns=("ae.safetensors", "flux1-dev.safetensors"),
+        ),
         "toy": _recipe(
             "toy",
             "builtin://diffusion-toy",
@@ -229,6 +322,20 @@ def _device_and_dtype_names(scenario: Scenario) -> tuple[str, str]:
     device = model.default_device if execution.device == "auto" else execution.device
     dtype = model.default_dtype if execution.dtype == "auto" else execution.dtype
     return device, dtype
+
+
+def _dependency_versions(names: tuple[str, ...]) -> dict[str, str]:
+    versions = {}
+    for name in names:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            # Diffusers can import successfully without a recipe-specific extra
+            # and fail much later during tokenization or the first request.
+            if name not in COMMON_DEPENDENCIES:
+                raise ImportError(f"Install {name} to run this recipe") from None
+            versions[name] = "not installed"
+    return versions
 
 
 def _prefetch(artifacts: tuple[ModelArtifact, ...]) -> dict[str, str]:
@@ -316,6 +423,83 @@ def _load_tiny_stable_diffusion(
     pipeline = StableDiffusionPipeline.from_pretrained(
         paths[artifact.key], torch_dtype=dtype, safety_checker=None
     )
+    return _finish_loading(pipeline, scenario, device)
+
+
+def _load_auraflow(
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
+) -> LoadedPipeline:
+    from diffusers import (
+        AuraFlowPipeline,
+        AuraFlowTransformer2DModel,
+        GGUFQuantizationConfig,
+    )
+
+    base, gguf = scenario.model.artifacts
+    transformer = AuraFlowTransformer2DModel.from_single_file(
+        paths[gguf.key],
+        config=paths[base.key],
+        subfolder="transformer",
+        local_files_only=True,
+        quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
+        torch_dtype=dtype,
+    )
+    pipeline = AuraFlowPipeline.from_pretrained(
+        paths[base.key], torch_dtype=dtype, transformer=transformer
+    )
+    return _finish_loading(pipeline, scenario, device)
+
+
+def _load_wan(
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
+) -> LoadedPipeline:
+    from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
+    from PIL import Image
+    from transformers import CLIPVisionModel
+
+    model, image_artifact = scenario.model.artifacts
+    model_path = paths[model.key]
+    with Image.open(paths[image_artifact.key]) as source:
+        image = source.convert("RGB")
+    image_encoder = CLIPVisionModel.from_pretrained(
+        model_path, subfolder="image_encoder", torch_dtype=torch.float32
+    )
+    vae = AutoencoderKLWan.from_pretrained(
+        model_path, subfolder="vae", torch_dtype=torch.float32
+    )
+    pipeline = WanImageToVideoPipeline.from_pretrained(
+        model_path, vae=vae, image_encoder=image_encoder, torch_dtype=dtype
+    )
+    parameters = scenario.workload.parameters
+    image = image.resize((parameters["width"], parameters["height"]))
+    return _finish_loading(
+        pipeline,
+        scenario,
+        device,
+        mutable_parameters={"image": image.copy},
+        output_fields=("frames",),
+    )
+
+
+def _load_ltx(
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
+) -> LoadedPipeline:
+    from diffusers import LTXConditionPipeline
+
+    artifact = scenario.model.artifacts[0]
+    pipeline = LTXConditionPipeline.from_pretrained(
+        paths[artifact.key], torch_dtype=dtype
+    )
+    return _finish_loading(pipeline, scenario, device, output_fields=("frames",))
+
+
+def _load_flux(
+    scenario: Scenario, paths: dict[str, str], device: str, dtype: torch.dtype
+) -> LoadedPipeline:
+    from diffusers import FluxPipeline
+
+    artifact = scenario.model.artifacts[0]
+    pipeline = FluxPipeline.from_pretrained(paths[artifact.key], torch_dtype=dtype)
     return _finish_loading(pipeline, scenario, device)
 
 
