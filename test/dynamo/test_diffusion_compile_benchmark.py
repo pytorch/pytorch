@@ -1,0 +1,310 @@
+# Owner(s): ["module: dynamo"]
+
+import dataclasses
+import importlib.metadata
+import json
+import sys
+from fnmatch import fnmatchcase
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    subtest,
+    TestCase,
+)
+
+
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
+sys.path.insert(0, REPO_ROOT)
+try:
+    from benchmarks.diffusion import compile_benchmark as benchmark
+finally:
+    sys.path.remove(REPO_ROOT)
+
+
+class TestDiffusionCompileBenchmark(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _scenario(self, name, mode="eager"):
+        recipe = benchmark.RECIPES[name]
+        execution = benchmark.ExecutionConfig(
+            backend="eager",
+            cudagraphs=False,
+            warmups=0,
+            repetitions=1,
+            timeout_s=600,
+            device="cpu",
+            dtype="float32",
+            num_threads=1,
+        )
+        return benchmark.Scenario(recipe.model, recipe.workload, execution, mode)
+
+    def test_request_state_is_reconstructed(self):
+        class Scheduler:
+            config = {"value": 1}
+
+            def __init__(self, value):
+                self.value = value
+
+            @classmethod
+            def from_config(cls, config):
+                return cls(**config)
+
+        class Pipeline:
+            scheduler = Scheduler(1)
+
+        pipeline = Pipeline()
+        make_request = benchmark._fresh_request(
+            pipeline, {}, 7, mutable_parameters={"input": lambda: [1]}
+        )
+        _, first = make_request()
+        self.assertEqual(first["generator"].device.type, "cpu")
+        first["input"].append(2)
+        first_value = torch.rand(2, generator=first["generator"])
+        first_scheduler = pipeline.scheduler
+        pipeline.scheduler.value = 9
+        _, second = make_request()
+        second_value = torch.rand(2, generator=second["generator"])
+        self.assertIsNot(pipeline.scheduler, first_scheduler)
+        self.assertEqual(pipeline.scheduler.value, 1)
+        self.assertEqual(second["input"], [1])
+        self.assertEqual(first_value, second_value)
+
+    # File names from the pinned revisions; "unused" files must not be downloaded.
+    @parametrize(
+        "name,needed,unused",
+        (
+            subtest(
+                (
+                    "auraflow",
+                    ("model_index.json", "text_encoder/model.safetensors"),
+                    (
+                        "aura_flow_0.3.safetensors",
+                        "text_encoder/model.fp16.safetensors",
+                        "transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+                        "vae/diffusion_pytorch_model.fp16.safetensors",
+                    ),
+                ),
+                name="auraflow",
+            ),
+            subtest(
+                (
+                    "flux",
+                    ("model_index.json", "transformer/config.json"),
+                    ("flux1-dev.safetensors", "ae.safetensors"),
+                ),
+                name="flux",
+            ),
+            subtest(
+                (
+                    "wan",
+                    ("image_encoder/model.safetensors", "vae/config.json"),
+                    ("assets/logo.png", "examples/i2v_input.JPG"),
+                ),
+                name="wan",
+            ),
+            subtest(
+                (
+                    "ltx",
+                    ("model_index.json", "vae/diffusion_pytorch_model.safetensors"),
+                    ("media/trailer.gif",),
+                ),
+                name="ltx",
+            ),
+        ),
+    )
+    def test_prefetch_excludes_unused_weights(self, name, needed, unused):
+        model = benchmark.RECIPES[name].model
+        artifacts = model.artifacts
+        self.assertEqual(artifacts[0].repo_id, model.checkpoint)
+        self.assertEqual(artifacts[0].revision, model.revision)
+        snapshot = mock.Mock(return_value="snapshot")
+        download = mock.Mock(return_value="file")
+        hub = SimpleNamespace(snapshot_download=snapshot, hf_hub_download=download)
+        with mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+            benchmark._prefetch(artifacts)
+        self.assertEqual(snapshot.call_args.kwargs["repo_id"], artifacts[0].repo_id)
+        self.assertEqual(snapshot.call_args.kwargs["revision"], artifacts[0].revision)
+        patterns = snapshot.call_args.kwargs["ignore_patterns"]
+        for filename in needed:
+            self.assertFalse(
+                any(fnmatchcase(filename, pattern) for pattern in patterns)
+            )
+        for filename in unused:
+            self.assertTrue(any(fnmatchcase(filename, pattern) for pattern in patterns))
+        files = [
+            {
+                "repo_id": artifact.repo_id,
+                "revision": artifact.revision,
+                "filename": artifact.filename,
+                "repo_type": artifact.repo_type,
+            }
+            for artifact in artifacts
+            if artifact.filename is not None
+        ]
+        self.assertEqual([call.kwargs for call in download.call_args_list], files)
+
+    def test_distinct_artifact_revisions(self):
+        base = benchmark.RECIPES["wan"].model.artifacts[0]
+        other = dataclasses.replace(base, revision="another-revision")
+        self.assertNotEqual(base.key, other.key)
+
+    def test_scenario_round_trip(self):
+        scenario = self._scenario("auraflow")
+        serialized = json.loads(json.dumps(benchmark._scenario_to_dict(scenario)))
+        restored = benchmark._scenario_from_dict(serialized)
+        self.assertEqual(restored, scenario)
+        self.assertEqual(hash(restored), hash(scenario))
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            scenario.workload.parameters["width"] = 1
+        other = dataclasses.replace(scenario.execution, dtype="float16")
+        self.assertNotEqual(
+            scenario.scenario_id,
+            dataclasses.replace(scenario, execution=other).scenario_id,
+        )
+
+    def test_toy_request_is_repeatable_without_gradients(self):
+        recipe = benchmark.RECIPES["toy"]
+        with torch.random.fork_rng(devices=[]), torch.enable_grad():
+            loaded = recipe.loader(self._scenario("toy"), {}, "cpu", torch.float32)
+            args, kwargs = loaded.make_request()
+            first = loaded.pipeline(*args, **kwargs)["images"]
+            args, kwargs = loaded.make_request()
+            second = loaded.pipeline(*args, **kwargs)["images"]
+        self.assertFalse(first.requires_grad)
+        self.assertEqual(first, second)
+
+    @parametrize(
+        "name,pipeline_name,fields",
+        (
+            ("tiny_stable_diffusion", "StableDiffusionPipeline", ("images", "frames")),
+            ("ltx", "LTXConditionPipeline", ("frames",)),
+            ("flux", "FluxPipeline", ("images", "frames")),
+        ),
+    )
+    def test_pipeline_uses_pinned_snapshot(self, name, pipeline_name, fields):
+        recipe = benchmark.RECIPES[name]
+        scenario = self._scenario(name)
+        pipeline_cls = mock.Mock()
+        diffusers = SimpleNamespace(**{pipeline_name: pipeline_cls})
+        paths = {recipe.model.artifacts[0].key: "snapshot"}
+        with mock.patch.dict(sys.modules, {"diffusers": diffusers}):
+            pipeline = pipeline_cls.from_pretrained.return_value
+            pipeline.to.return_value = pipeline
+            pipeline.components = {}
+            pipeline.scheduler.config = {}
+            loaded = recipe.loader(scenario, paths, "cpu", torch.float32)
+        options = {"safety_checker": None} if name == "tiny_stable_diffusion" else {}
+        pipeline_cls.from_pretrained.assert_called_once_with(
+            "snapshot", torch_dtype=torch.float32, **options
+        )
+        expected = (
+            pipeline.unet if name == "tiny_stable_diffusion" else pipeline.transformer
+        )
+        self.assertIs(loaded.component, expected)
+        self.assertEqual(loaded.output_fields, fields)
+
+    @parametrize(
+        "name,missing",
+        (("wan", "ftfy"), ("ltx", "sentencepiece"), ("ltx", "protobuf")),
+    )
+    def test_video_dependencies(self, name, missing):
+        def version(package):
+            if package == missing:
+                raise importlib.metadata.PackageNotFoundError(package)
+            return "installed"
+
+        with (
+            mock.patch.object(importlib.metadata, "version", side_effect=version),
+            self.assertRaisesRegex(ImportError, f"Install {missing}"),
+        ):
+            benchmark._dependency_versions(benchmark.RECIPES[name].model.dependencies)
+
+    def test_auraflow_uses_prefetched_config(self):
+        recipe = benchmark.RECIPES["auraflow"]
+        scenario = self._scenario("auraflow")
+        base, gguf = recipe.model.artifacts
+        paths = {base.key: "pinned-base", gguf.key: "pinned.gguf"}
+        diffusers = SimpleNamespace(
+            AuraFlowPipeline=mock.Mock(),
+            AuraFlowTransformer2DModel=mock.Mock(),
+            GGUFQuantizationConfig=mock.Mock(),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"diffusers": diffusers}),
+            mock.patch.object(benchmark, "_finish_loading"),
+        ):
+            recipe.loader(scenario, paths, "cpu", torch.float32)
+        diffusers.AuraFlowTransformer2DModel.from_single_file.assert_called_once_with(
+            paths[gguf.key],
+            config=paths[base.key],
+            subfolder="transformer",
+            local_files_only=True,
+            quantization_config=diffusers.GGUFQuantizationConfig.return_value,
+            torch_dtype=torch.float32,
+        )
+        diffusers.GGUFQuantizationConfig.assert_called_once_with(
+            compute_dtype=torch.float32
+        )
+        diffusers.AuraFlowPipeline.from_pretrained.assert_called_once_with(
+            paths[base.key],
+            torch_dtype=torch.float32,
+            transformer=diffusers.AuraFlowTransformer2DModel.from_single_file.return_value,
+        )
+
+    def test_wan_request_contract(self):
+        from PIL import Image
+
+        recipe = benchmark.RECIPES["wan"]
+        scenario = self._scenario("wan")
+        model, image = recipe.model.artifacts
+        paths = {model.key: "pinned-model", image.key: "pinned-image.png"}
+        diffusers = SimpleNamespace(
+            AutoencoderKLWan=mock.Mock(), WanImageToVideoPipeline=mock.Mock()
+        )
+        encoder = mock.Mock()
+        transformers = SimpleNamespace(CLIPVisionModel=encoder)
+        pipeline = diffusers.WanImageToVideoPipeline.from_pretrained.return_value
+        source = Image.new("RGB", (640, 480), "red")
+        with (
+            mock.patch.dict(
+                sys.modules, {"diffusers": diffusers, "transformers": transformers}
+            ),
+            mock.patch.object(Image, "open", return_value=source) as open_image,
+            mock.patch.object(benchmark, "_finish_loading") as finish,
+        ):
+            recipe.loader(scenario, paths, "cpu", torch.bfloat16)
+        open_image.assert_called_once_with(paths[image.key])
+        encoder.from_pretrained.assert_called_once_with(
+            paths[model.key], subfolder="image_encoder", torch_dtype=torch.float32
+        )
+        diffusers.AutoencoderKLWan.from_pretrained.assert_called_once_with(
+            paths[model.key], subfolder="vae", torch_dtype=torch.float32
+        )
+        diffusers.WanImageToVideoPipeline.from_pretrained.assert_called_once_with(
+            paths[model.key],
+            vae=diffusers.AutoencoderKLWan.from_pretrained.return_value,
+            image_encoder=encoder.from_pretrained.return_value,
+            torch_dtype=torch.bfloat16,
+        )
+        self.assertEqual(finish.call_args.args, (pipeline, scenario, "cpu"))
+        self.assertEqual(finish.call_args.kwargs["output_fields"], ("frames",))
+        image_factory = finish.call_args.kwargs["mutable_parameters"]["image"]
+        first = image_factory()
+        first.putpixel((0, 0), (0, 0, 0))
+        second = image_factory()
+        self.assertEqual(second.size, (720, 544))
+        self.assertEqual(second.getpixel((0, 0)), (255, 0, 0))
+
+
+instantiate_parametrized_tests(TestDiffusionCompileBenchmark)
+
+
+if __name__ == "__main__":
+    run_tests()
