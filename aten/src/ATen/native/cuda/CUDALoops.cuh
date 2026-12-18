@@ -34,12 +34,15 @@
 #include <type_traits>
 
 #include <ATen/ceil_div.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAContextLight.h>
+#include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/detail/ROCmArch.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/core/DynamicCast.h>
 #include <c10/core/ScalarType.h>
+#include <c10/cuda/CUDAStream.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/CallOnce.h>
 #include <c10/util/TypeCast.h>
@@ -487,7 +490,7 @@ static inline void launch_vectorized_kernel(
 #ifdef USE_ROCM
   int vec_size = memory::can_vectorize_up_to<func_t>(data);
   c10::DeviceIndex curDevice = -1;
-  AT_CUDA_CHECK(c10::cuda::GetDevice(&curDevice));
+  C10_CUDA_CHECK(c10::cuda::GetDevice(&curDevice));
   const auto& device_info = multi_vector_device_info(curDevice);
   // Similar check in vectorized_elementwise_kernel() as well. Both should be in sync.
   int tws = device_info.is_gfx942 ? 16 : elems_per_thread<io_size>();
