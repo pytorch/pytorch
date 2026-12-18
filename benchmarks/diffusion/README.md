@@ -79,7 +79,7 @@ warmup request, and at least one compiled mode; these are checked before any
 worker starts. Eager scenarios keep CUDA graphs disabled, allowing
 `--mode all --cudagraphs --check-outputs` to compare compiled execution against
 an eager reference on the same CUDA device. `--check-outputs` requires the eager
-mode and at least one compiled mode. The default timeout of 3600 seconds applies to each
+mode. With eager alone it checks the reference. The default timeout of 3600 seconds applies to each
 scenario and includes checkpoint downloads, which can be long on a cold Hugging
 Face cache. Interrupting or terminating the runner (SIGINT, SIGTERM, or SIGHUP)
 kills the running worker and saves completed results. If interruption prevents
@@ -126,16 +126,15 @@ treated as overrides. For `denoise_step`, a forward only depends on whether CFG
 is enabled, so every scale above 1 is treated as the recipe default and every
 scale of at most 1 as 1.
 
-`sd35_medium` requires `diffusers` and `transformers`; `tiny_sd3` requires only
-`diffusers`. Timesteps come from the recipe scheduler's `set_timesteps`, as in
-`StableDiffusion3Pipeline`; schedulers with dynamic shifting, which SD3.5
-Medium does not use, are rejected. Tiny SD3 integration tests require
-`diffusers`; the checkpoint-loader test also requires `transformers`.
-CI images do not install `diffusers`. Dependency-free tests cover the SD3 input
-contract, timestep cycling, dynamic-shifting rejection, and reference precision
-state preservation using a stub transformer and scheduler. Real SD3 model coverage
-requires local integration runs; CI also exercises the runner, compilation
-modes, and CUDA graphs through the dependency-free `toy` recipe.
+Both denoiser recipes use `diffusers`. The full SD3.5 pipeline also needs
+`transformers`. The denoiser reads the CLIP sequence length from
+`tokenizer/tokenizer_config.json`. It uses the scheduler's `set_timesteps`
+and rejects dynamic shifting. Tests with a stub transformer and scheduler
+cover the input contract, timestep cycling and precision settings.
+
+Tiny SD3 and local checkpoint integration tests in
+`test/dynamo/test_diffusion_compile_benchmark.py` require `diffusers` and skip
+when it is absent. They use randomly initialized weights and need no downloads.
 
 ## Measurement boundaries
 
@@ -143,11 +142,12 @@ modes, and CUDA graphs through the dependency-free `toy` recipe.
   timing. Recipe-specific filters exclude unused weight variants and replacement
   components; AuraFlow loads its transformer configuration from the same pinned
   snapshot.
-- `model_setup_s` covers construction and device placement, and for
-  `denoise_step` also input and timestep preparation.
+- `model_setup_s` includes first imports during model loading, construction and
+  device placement. For `denoise_step` it also includes preparation of inputs
+  and timesteps.
 - `compile_wrapper_setup_s` covers installing the requested compile wrappers;
   compilation itself remains lazy.
-- `compile_time_s` is the total Dynamo and Inductor compile wall time,
+- `compile_time_s` reports Dynamo frame and backward compilation wall time,
   `torch._dynamo.utils.calculate_time_spent()["total_wall_time"]`, which
   excludes runtime autotuning and CUDA graph recording. It is zero for eager.
 - `first_request_s` includes compilation for compiled modes. It is not labeled
@@ -171,9 +171,12 @@ modes, and CUDA graphs through the dependency-free `toy` recipe.
   float64 when `--check-outputs` is set. Float64 matmuls and convolutions are
   unaffected by TF32/BF16 precision flags, so the reference leaves global
   settings unchanged. On MPS and XPU devices without float64 support, this
-  reference runs on the CPU. Float64 doubles weight storage compared with
-  float32 and can substantially increase reference runtime; neither cost is
-  included in the benchmark metrics.
+  reference runs on the CPU. Float64 weights require four times the storage
+  of the default bfloat16 weights (about 20 GB for SD3.5 Medium's 2.5 billion
+  parameters) or twice the storage of float32 weights. Budget additional
+  memory for activations and attention. At 1024 × 1024 with guidance,
+  a single materialized float64 attention score tensor can take about 7.5 GB
+  (2 batches × 24 heads × 4429² elements). The reference runs after timing.
   Diffusers computes some operations in float32 regardless of the module dtype,
   including the timestep embedding and the
   RMSNorm statistics used by SD3.5's QK normalization, so a float64 reference
@@ -237,7 +240,7 @@ the named transformer component is compiled.
 | `ltx` | `Lightricks/LTX-Video-0.9.7-dev@2101082f5eb5540770a2df43747feadb6f69b889` | latent | Requires CUDA, `sentencepiece` and `protobuf`. VAE decode is excluded. |
 | `flux` | `black-forest-labs/FLUX.1-dev@3de623fc3c33e44ffbe2bad470d0f45bccf2eb21` | postprocessed image | Gated checkpoint access and sufficient CUDA memory are required. Decode and postprocessing are timed, but the compiled target is only `pipeline.transformer`. |
 | `sd35_medium` (`pipeline`) | `stabilityai/stable-diffusion-3.5-medium@b940f670f0eda2d07fbb75229e779da1ad11eb80` | latent | Not executed here. The checkpoint is gated: accept the Stability AI Community License on Hugging Face and authenticate with `HF_TOKEN` or `hf auth login`, otherwise workers fail with an explicit gated-access error. CUDA/bfloat16, 1024x1024, one image per prompt, 40 steps, guidance 4.5, 256 T5 tokens; the transformer batch is 2 with CFG. Loads the transformer, VAE, and all three text encoders (non-fp16-variant weights); the single-file and ComfyUI text-encoder files are not downloaded. Regional and hierarchical modes target `JointTransformerBlock`, the only repeated block class in `SD3Transformer2DModel`; it covers the dual-attention, plain, and final `context_pre_only` blocks, which compile to different graphs. |
-| `sd35_medium` (`denoise_step`) | same | denoiser prediction | Not executed here; same access requirement. Downloads only the transformer, scheduler config, CLIP tokenizer, and VAE config. Defaults match the pipeline recipe. |
+| `sd35_medium` (`denoise_step`) | same | denoiser prediction | Not executed here; same access requirement. Downloads only the transformer, scheduler config, CLIP tokenizer config, and VAE config. Defaults match the pipeline recipe. |
 | `tiny_sd3` (`denoise_step`) | built in | denoiser prediction | Download-free CPU test workload: a randomly initialized three-layer `SD3Transformer2DModel` with RMS QK norm that covers SD3.5's dual-attention, plain, and final `context_pre_only` blocks. Not a performance model. |
 
 The former script timed one one-step warmup request followed by one 50-step
@@ -255,8 +258,9 @@ class at most once, and restores class methods after the scenario. Diagnostics
 require at least one compiled graph for compiled modes, and for hierarchical
 mode a traced nested region (an `invoke_subgraph_trace` compiler phase); they
 deliberately do not infer reuse from a shared subgraph identifier.
-When CUDA graphs are requested, the worker additionally requires a recorded
-CUDA graph and fails if Inductor skipped CUDA graphs for any graph, at compile
-time or at runtime. `cudagraph_capture_count` counts recorded graphs retained
+With `--cudagraphs`, the worker disables Inductor graph partitioning, enables
+`triton.cudagraph_or_error`, requires a recording and rejects reported skips.
+These checks cover compiled graphs. Python and eager work outside the compiled
+targets still run outside CUDA graphs. `cudagraph_capture_count` counts recorded graphs retained
 across all tree nodes, excluding kernel-free nodes; a compiled function called
 several times per request records one node per call.
