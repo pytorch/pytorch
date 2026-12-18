@@ -3433,6 +3433,7 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
 
 class TestShardMetadata(ShardedTensorTestBase):
     @with_comms
+    @skip_if_lt_x_gpu(4)
     @requires_nccl()
     def test_shard_metadata_init(self):
         pg = dist.distributed_c10d._get_default_group()
@@ -3450,6 +3451,7 @@ class TestShardMetadata(ShardedTensorTestBase):
         self.assertEqual(device, torch.device("cpu"))
 
     @with_comms
+    @skip_if_lt_x_gpu(4)
     @requires_nccl()
     def test_create_shard_with_no_placement(self):
         md = ShardMetadata([0], [10])
