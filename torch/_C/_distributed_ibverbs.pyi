@@ -1,13 +1,76 @@
 # Defined in torch/csrc/distributed/ibverbs/init.cpp
 
+from enum import IntEnum, IntFlag
 from typing import Self
 
 from torch._C import _DistNetworkError
 
-DEFAULT_QP_ACCESS: int
-DEFAULT_MR_ACCESS: int
-
 class IbVerbsError(OSError, _DistNetworkError): ...
+
+class AccessFlags(IntFlag):
+    LOCAL_WRITE = 1 << 0
+    REMOTE_WRITE = 1 << 1
+    REMOTE_READ = 1 << 2
+    REMOTE_ATOMIC = 1 << 3
+    RELAXED_ORDERING = 1 << 20
+
+DEFAULT_QP_ACCESS: AccessFlags
+DEFAULT_MR_ACCESS: AccessFlags
+
+class MTU(IntEnum):
+    MTU_256 = 1
+    MTU_512 = 2
+    MTU_1024 = 3
+    MTU_2048 = 4
+    MTU_4096 = 5
+
+class PortState(IntEnum):
+    NOP = 0
+    DOWN = 1
+    INIT = 2
+    ARMED = 3
+    ACTIVE = 4
+    ACTIVE_DEFER = 5
+
+class LinkLayer(IntEnum):
+    UNSPECIFIED = 0
+    INFINIBAND = 1
+    ETHERNET = 2
+
+class WCStatus(IntEnum):
+    SUCCESS = 0
+    LOC_LEN_ERR = 1
+    LOC_QP_OP_ERR = 2
+    LOC_EEC_OP_ERR = 3
+    LOC_PROT_ERR = 4
+    WR_FLUSH_ERR = 5
+    MW_BIND_ERR = 6
+    BAD_RESP_ERR = 7
+    LOC_ACCESS_ERR = 8
+    REM_INV_REQ_ERR = 9
+    REM_ACCESS_ERR = 10
+    REM_OP_ERR = 11
+    RETRY_EXC_ERR = 12
+    RNR_RETRY_EXC_ERR = 13
+    LOC_RDD_VIOL_ERR = 14
+    REM_INV_RD_REQ_ERR = 15
+    REM_ABORT_ERR = 16
+    INV_EECN_ERR = 17
+    INV_EEC_STATE_ERR = 18
+    FATAL_ERR = 19
+    RESP_TIMEOUT_ERR = 20
+    GENERAL_ERR = 21
+    TM_ERR = 22
+    TM_RNDV_INCOMPLETE = 23
+
+class WCOpcode(IntEnum):
+    SEND = 0
+    RDMA_WRITE = 1
+    RDMA_READ = 2
+    COMP_SWAP = 3
+    FETCH_ADD = 4
+    RECV = 1 << 7
+    RECV_RDMA_WITH_IMM = (1 << 7) + 1
 
 def is_available() -> bool: ...
 def unavailable_reason() -> str: ...

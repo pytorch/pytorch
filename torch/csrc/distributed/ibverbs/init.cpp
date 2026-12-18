@@ -5,6 +5,10 @@
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <initializer_list>
+#include <type_traits>
+#include <utility>
+
 namespace torch::distributed::ibverbs {
 
 namespace {
@@ -12,21 +16,37 @@ namespace {
 using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
 
-constexpr unsigned int kLocalWrite = 1 << 0;
-constexpr unsigned int kRemoteWrite = 1 << 1;
-constexpr unsigned int kRemoteRead = 1 << 2;
-constexpr unsigned int kRemoteAtomic = 1 << 3;
-constexpr unsigned int kRelaxedOrdering = abi::IBV_ACCESS_RELAXED_ORDERING;
-constexpr unsigned int kQpAccess =
-    kLocalWrite | kRemoteWrite | kRemoteRead | kRemoteAtomic;
+constexpr unsigned int kQpAccess = abi::IBV_ACCESS_LOCAL_WRITE |
+    abi::IBV_ACCESS_REMOTE_WRITE | abi::IBV_ACCESS_REMOTE_READ |
+    abi::IBV_ACCESS_REMOTE_ATOMIC;
 // Without relaxed ordering, NIC writes into GPU memory on GB200 can stall
 // behind each other and overflow the RoCE receive buffer.
-constexpr unsigned int kMrAccess = kQpAccess | kRelaxedOrdering;
+constexpr unsigned int kMrAccess = kQpAccess | abi::IBV_ACCESS_RELAXED_ORDERING;
 
 py::handle ibverbsErrorType;
 
 py::bytes gidBytes(const Gid& gid) {
   return py::bytes(reinterpret_cast<const char*>(gid.data()), gid.size());
+}
+
+template <typename EnumT>
+py::object bindEnum(
+    py::module_& m,
+    const char* baseName,
+    const char* name,
+    const char* doc,
+    std::initializer_list<std::pair<const char*, EnumT>> entries) {
+  auto enumBase = py::module_::import("enum").attr(baseName);
+  py::list members;
+  for (const auto& [entryName, value] : entries) {
+    members.append(py::make_tuple(
+        entryName, static_cast<std::underlying_type_t<EnumT>>(value)));
+  }
+  py::object pyEnum = enumBase(name, members);
+  pyEnum.attr("__module__") = m.attr("__name__");
+  pyEnum.attr("__doc__") = doc;
+  m.attr(name) = pyEnum;
+  return pyEnum;
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -71,8 +91,89 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
     }
   });
 
-  m.attr("DEFAULT_QP_ACCESS") = kQpAccess;
-  m.attr("DEFAULT_MR_ACCESS") = kMrAccess;
+  auto pyAccessFlags = bindEnum<abi::ibv_access_flags>(
+      m,
+      "IntFlag",
+      "AccessFlags",
+      R"(Memory region and queue pair access flags (``ibv_access_flags``).)",
+      {{"LOCAL_WRITE", abi::IBV_ACCESS_LOCAL_WRITE},
+       {"REMOTE_WRITE", abi::IBV_ACCESS_REMOTE_WRITE},
+       {"REMOTE_READ", abi::IBV_ACCESS_REMOTE_READ},
+       {"REMOTE_ATOMIC", abi::IBV_ACCESS_REMOTE_ATOMIC},
+       {"RELAXED_ORDERING", abi::IBV_ACCESS_RELAXED_ORDERING}});
+  m.attr("DEFAULT_QP_ACCESS") = pyAccessFlags(kQpAccess);
+  m.attr("DEFAULT_MR_ACCESS") = pyAccessFlags(kMrAccess);
+
+  bindEnum<abi::ibv_mtu>(
+      m,
+      "IntEnum",
+      "MTU",
+      R"(InfiniBand / RoCE path MTU encoding (``ibv_mtu``).)",
+      {{"MTU_256", abi::IBV_MTU_256},
+       {"MTU_512", abi::IBV_MTU_512},
+       {"MTU_1024", abi::IBV_MTU_1024},
+       {"MTU_2048", abi::IBV_MTU_2048},
+       {"MTU_4096", abi::IBV_MTU_4096}});
+  bindEnum<abi::ibv_port_state>(
+      m,
+      "IntEnum",
+      "PortState",
+      R"(Logical port state (``ibv_port_state``).)",
+      {{"NOP", abi::IBV_PORT_NOP},
+       {"DOWN", abi::IBV_PORT_DOWN},
+       {"INIT", abi::IBV_PORT_INIT},
+       {"ARMED", abi::IBV_PORT_ARMED},
+       {"ACTIVE", abi::IBV_PORT_ACTIVE},
+       {"ACTIVE_DEFER", abi::IBV_PORT_ACTIVE_DEFER}});
+  bindEnum<abi::ibv_link_layer>(
+      m,
+      "IntEnum",
+      "LinkLayer",
+      R"(Port link layer protocol (``IBV_LINK_LAYER_*``).)",
+      {{"UNSPECIFIED", abi::IBV_LINK_LAYER_UNSPECIFIED},
+       {"INFINIBAND", abi::IBV_LINK_LAYER_INFINIBAND},
+       {"ETHERNET", abi::IBV_LINK_LAYER_ETHERNET}});
+  bindEnum<abi::ibv_wc_status>(
+      m,
+      "IntEnum",
+      "WCStatus",
+      R"(Work completion status codes (``ibv_wc_status``).)",
+      {{"SUCCESS", abi::IBV_WC_SUCCESS},
+       {"LOC_LEN_ERR", abi::IBV_WC_LOC_LEN_ERR},
+       {"LOC_QP_OP_ERR", abi::IBV_WC_LOC_QP_OP_ERR},
+       {"LOC_EEC_OP_ERR", abi::IBV_WC_LOC_EEC_OP_ERR},
+       {"LOC_PROT_ERR", abi::IBV_WC_LOC_PROT_ERR},
+       {"WR_FLUSH_ERR", abi::IBV_WC_WR_FLUSH_ERR},
+       {"MW_BIND_ERR", abi::IBV_WC_MW_BIND_ERR},
+       {"BAD_RESP_ERR", abi::IBV_WC_BAD_RESP_ERR},
+       {"LOC_ACCESS_ERR", abi::IBV_WC_LOC_ACCESS_ERR},
+       {"REM_INV_REQ_ERR", abi::IBV_WC_REM_INV_REQ_ERR},
+       {"REM_ACCESS_ERR", abi::IBV_WC_REM_ACCESS_ERR},
+       {"REM_OP_ERR", abi::IBV_WC_REM_OP_ERR},
+       {"RETRY_EXC_ERR", abi::IBV_WC_RETRY_EXC_ERR},
+       {"RNR_RETRY_EXC_ERR", abi::IBV_WC_RNR_RETRY_EXC_ERR},
+       {"LOC_RDD_VIOL_ERR", abi::IBV_WC_LOC_RDD_VIOL_ERR},
+       {"REM_INV_RD_REQ_ERR", abi::IBV_WC_REM_INV_RD_REQ_ERR},
+       {"REM_ABORT_ERR", abi::IBV_WC_REM_ABORT_ERR},
+       {"INV_EECN_ERR", abi::IBV_WC_INV_EECN_ERR},
+       {"INV_EEC_STATE_ERR", abi::IBV_WC_INV_EEC_STATE_ERR},
+       {"FATAL_ERR", abi::IBV_WC_FATAL_ERR},
+       {"RESP_TIMEOUT_ERR", abi::IBV_WC_RESP_TIMEOUT_ERR},
+       {"GENERAL_ERR", abi::IBV_WC_GENERAL_ERR},
+       {"TM_ERR", abi::IBV_WC_TM_ERR},
+       {"TM_RNDV_INCOMPLETE", abi::IBV_WC_TM_RNDV_INCOMPLETE}});
+  bindEnum<abi::ibv_wc_opcode>(
+      m,
+      "IntEnum",
+      "WCOpcode",
+      R"(Work completion operation codes (``ibv_wc_opcode``).)",
+      {{"SEND", abi::IBV_WC_SEND},
+       {"RDMA_WRITE", abi::IBV_WC_RDMA_WRITE},
+       {"RDMA_READ", abi::IBV_WC_RDMA_READ},
+       {"COMP_SWAP", abi::IBV_WC_COMP_SWAP},
+       {"FETCH_ADD", abi::IBV_WC_FETCH_ADD},
+       {"RECV", abi::IBV_WC_RECV},
+       {"RECV_RDMA_WITH_IMM", abi::IBV_WC_RECV_RDMA_WITH_IMM}});
 
   auto pyDevice = py::class_<DeviceInfo>(
       m,
