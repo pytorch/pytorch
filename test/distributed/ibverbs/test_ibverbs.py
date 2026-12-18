@@ -1,12 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
+import ctypes
 import errno
+import functools
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -66,28 +70,39 @@ def _active_devices() -> list[str]:
 DEVICES = _active_devices()
 
 
+# Keep field order in sync with QueueArgs in mlx5_post_and_poll.cu.
+class _QueueArgs(ctypes.Structure):
+    _fields_ = [
+        ("sq_buf", ctypes.c_uint64),
+        ("sq_wqe_cnt", ctypes.c_uint64),
+        ("sq_stride", ctypes.c_uint64),
+        ("qpn", ctypes.c_uint64),
+        ("sq_dbrec", ctypes.c_uint64),
+        ("bf_reg", ctypes.c_uint64),
+        ("send_cq_buf", ctypes.c_uint64),
+        ("send_cq_cnt", ctypes.c_uint64),
+        ("send_cq_dbrec", ctypes.c_uint64),
+        ("rq_dbrec", ctypes.c_uint64),
+        ("rq_wqe_cnt", ctypes.c_uint64),
+        ("recv_cq_buf", ctypes.c_uint64),
+        ("recv_cq_cnt", ctypes.c_uint64),
+        ("recv_cq_dbrec", ctypes.c_uint64),
+        ("cqe_size", ctypes.c_uint64),
+        ("src_addr", ctypes.c_uint64),
+        ("lkey", ctypes.c_uint64),
+        ("dst_addr", ctypes.c_uint64),
+        ("rkey", ctypes.c_uint64),
+    ]
+
+
+@functools.cache
+def _post_and_poll_kernel():
+    src = Path(__file__).with_name("mlx5_post_and_poll.cu").read_text()
+    return torch.cuda._compile_kernel(src, "post_and_poll")
+
+
 def _gid_index(ctx: "ibverbs.Context") -> int:
-    if GID_INDEX is not None:
-        return int(GID_INDEX)
-    types = os.path.join(SYSFS, ctx.name, "ports", str(PORT), "gid_attrs", "types")
-    best, best_score = None, -1
-    for index in range(ctx.query_port(PORT).gid_tbl_len):
-        gid = ctx.query_gid(PORT, index)
-        if gid == bytes(16):
-            continue
-        try:
-            with open(os.path.join(types, str(index))) as f:
-                kind = f.read().strip()
-        except OSError:
-            kind = ""
-        score = (4 if "v2" in kind.lower() else 0) + (
-            0 if gid[:2] == b"\xfe\x80" else 2
-        )
-        if score > best_score:
-            best, best_score = index, score
-    if best is None:
-        raise unittest.SkipTest(f"{ctx.name} has no usable GID")
-    return best
+    return int(GID_INDEX) if GID_INDEX is not None else ibverbs.default_gid_index(ctx)
 
 
 def _poll(test: TestCase, cq: "ibverbs.CompletionQueue", count: int = 1):
@@ -270,6 +285,36 @@ class TestIbVerbsLoader(TestCase):
                 mtu=5,
             )
 
+    def test_helpers(self):
+        from torch.distributed._ibverbs.mlx5 import _PAGE, _pages
+
+        page_a = 0x1000 * _PAGE
+        page_b = page_a + _PAGE
+        shared_page = 0x2000 * _PAGE
+
+        # Distinct adjacent pages must not merge across VMA boundaries.
+        self.assertEqual(
+            _pages([(page_a, _PAGE), (page_b, _PAGE)]),
+            [
+                (page_a, page_b),
+                (page_b, page_b + _PAGE),
+            ],
+        )
+        # Ranges sharing a page must merge.
+        self.assertEqual(
+            _pages([(shared_page + 16, 4), (shared_page + 64, 4)]),
+            [(shared_page, shared_page + _PAGE)],
+        )
+        self.assertGreater(
+            ibverbs._parse_rate_gbps("400 Gb/sec (4X NDR)"),
+            ibverbs._parse_rate_gbps("1000 Mb/sec"),
+        )
+        self.assertGreater(
+            ibverbs._parse_rate_gbps("1 Tb/sec"),
+            ibverbs._parse_rate_gbps("400 Gb/sec"),
+        )
+        self.assertEqual(ibverbs._parse_rate_gbps("unknown"), 0.0)
+
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
 class TestIbVerbs(TestCase):
@@ -422,10 +467,23 @@ class TestIbVerbs(TestCase):
             mlx5.export_queue(a.qp)
         with self.assertRaisesRegex(RuntimeError, "Release it first"):
             a.qp.close()
+        q.init_rings(post_empty_receives=False)
+        for cq in (q.send_cq, q.recv_cq):
+            op_own = ctypes.c_uint8.from_address(cq.buf + cq.cqe_size - 1).value
+            self.assertEqual(op_own, 0xF1)
+            self.assertEqual(ctypes.c_uint32.from_address(cq.dbrec).value, 0)
+        self.assertEqual(ctypes.c_uint32.from_address(q.rq_dbrec).value, 0)
+        q.init_rings()
+        rq_dbrec = int.from_bytes(
+            bytes((ctypes.c_uint8 * 4).from_address(q.rq_dbrec)), "big"
+        )
+        self.assertEqual(rq_dbrec, q.rq_wqe_cnt)
         q.close()
         self.assertEqual(repr(q), "ExportedQueue(closed)")
         with self.assertRaisesRegex(RuntimeError, "closed"):
             q.sq_buf
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            q.init_rings()
         a.qp.close()
 
     def test_mlx5_export_needs_unused_queues(self):
@@ -594,6 +652,261 @@ class TestIbVerbsCudaMemory(TestCase):
         )
         _poll(self, a.send_cq)
         self.assertEqual(back, src * 2)
+
+    def test_nearest_devices(self):
+        names = ibverbs.nearest_devices(0)
+        self.assertGreater(len(names), 0)
+        self.assertEqual(names, sorted(names))
+        self.assertLessEqual(set(names), {d.name for d in ibverbs.get_device_list()})
+        rates = set()
+        for name in names:
+            with open(os.path.join(SYSFS, name, "ports", str(PORT), "rate")) as f:
+                rates.add(f.read().split()[0])
+        self.assertEqual(len(rates), 1)
+
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Unknown GPU NUMA node (-1 or "") must not falsely match unknown-NUMA
+        # NICs and drop real NICs.
+        devs = [SimpleNamespace(name="nic_real"), SimpleNamespace(name="nic_unknown")]
+        for gpu_numa in ("-1", ""):
+            fake_sysfs = {
+                os.path.join(SYSFS, "nic_real", "ports", "1", "state"): "4: ACTIVE",
+                os.path.join(SYSFS, "nic_real", "ports", "1", "rate"): "400 Gb/sec",
+                os.path.join(SYSFS, "nic_real", "device", "numa_node"): "0",
+                os.path.join(SYSFS, "nic_unknown", "ports", "1", "state"): "4: ACTIVE",
+                os.path.join(SYSFS, "nic_unknown", "ports", "1", "rate"): "100 Gb/sec",
+                os.path.join(SYSFS, "nic_unknown", "device", "numa_node"): gpu_numa,
+            }
+
+            def fake_read(path, _gpu=gpu_numa, _fs=fake_sysfs):
+                if path.startswith("/sys/bus/pci/devices/"):
+                    return _gpu
+                return _fs.get(path, "")
+
+            with (
+                patch.object(ibverbs, "get_device_list", return_value=devs),
+                patch.object(ibverbs, "_read", side_effect=fake_read),
+            ):
+                self.assertEqual(ibverbs.nearest_devices(0), ["nic_real"])
+
+        # Known GPU NUMA node must prefer local NICs even over faster remote NICs.
+        numa_devs = [
+            SimpleNamespace(name="nic_local"),
+            SimpleNamespace(name="nic_remote"),
+        ]
+        numa_sysfs = {
+            os.path.join(SYSFS, "nic_local", "ports", "1", "state"): "4: ACTIVE",
+            os.path.join(SYSFS, "nic_local", "ports", "1", "rate"): "100 Gb/sec",
+            os.path.join(SYSFS, "nic_local", "device", "numa_node"): "0",
+            os.path.join(SYSFS, "nic_remote", "ports", "1", "state"): "4: ACTIVE",
+            os.path.join(SYSFS, "nic_remote", "ports", "1", "rate"): "400 Gb/sec",
+            os.path.join(SYSFS, "nic_remote", "device", "numa_node"): "1",
+        }
+
+        def fake_numa_read(path, _fs=numa_sysfs):
+            if path.startswith("/sys/bus/pci/devices/"):
+                return "0"
+            return _fs.get(path, "")
+
+        with (
+            patch.object(ibverbs, "get_device_list", return_value=numa_devs),
+            patch.object(ibverbs, "_read", side_effect=fake_numa_read),
+        ):
+            self.assertEqual(ibverbs.nearest_devices(0), ["nic_local"])
+
+    @parametrize("pair", ["one_nic", "two_nics"])
+    def test_gpu_queues(self, pair):
+        a, b = _endpoints(self, pair)
+        if not mlx5.is_supported(a.ctx) or not mlx5.is_supported(b.ctx):
+            self.skipTest("needs mlx5 devices and libmlx5")
+        with self.assertRaisesRegex(ValueError, "duplicate queue pair"):
+            mlx5.map_queues([a.qp, a.qp])
+        with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
+            mlx5.map_queues([a.qp], device=torch.device("cpu"))
+        with self.assertRaisesRegex(ValueError, "invalid CUDA device index"):
+            mlx5.map_queues([a.qp], device=torch.cuda.device_count())
+        with self.assertRaisesRegex(ValueError, "invalid CUDA device index"):
+            mlx5.map_queues([a.qp], device=-1)
+        with self.assertRaisesRegex(TypeError, "cannot be constructed directly"):
+            mlx5.GpuQueues()
+        gpu = mlx5.map_queues([a.qp, b.qp])
+        self.addCleanup(gpu.close)
+        send, recv = gpu.queues
+        self.assertEqual((send.qpn, recv.qpn), (a.qp.qp_num, b.qp.qp_num))
+        self.assertEqual(send.send_cq.cqe_size, recv.recv_cq.cqe_size)
+        with self.assertRaisesRegex(RuntimeError, "Release it first"):
+            a.qp.close()
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            a.send_cq.close()
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            a.pd.close()
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            a.ctx.close()
+        # The doorbell records of a context share pages.
+        cq = a.ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = a.pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
+        with self.assertRaisesRegex(RuntimeError, "already mapped"):
+            mlx5.map_queues([qp])
+        # Wrap every ring at least twice, so the owner bit changes both ways.
+        cqs = (send.send_cq.cqe_cnt, recv.recv_cq.cqe_cnt)
+        writes = 2 * max(send.sq_wqe_cnt, recv.rq_wqe_cnt, *cqs) + 1
+        src = torch.arange(1000, 1000 + writes, dtype=torch.int64)
+        dst = torch.zeros(writes, dtype=torch.int64)
+        src_mr, dst_mr = a.register(src), b.register(dst)
+        args = _QueueArgs(
+            sq_buf=send.sq_buf,
+            sq_wqe_cnt=send.sq_wqe_cnt,
+            sq_stride=send.sq_stride,
+            qpn=send.qpn,
+            sq_dbrec=send.sq_dbrec,
+            bf_reg=send.bf_reg,
+            send_cq_buf=send.send_cq.buf,
+            send_cq_cnt=send.send_cq.cqe_cnt,
+            send_cq_dbrec=send.send_cq.dbrec,
+            rq_dbrec=recv.rq_dbrec,
+            rq_wqe_cnt=recv.rq_wqe_cnt,
+            recv_cq_buf=recv.recv_cq.buf,
+            recv_cq_cnt=recv.recv_cq.cqe_cnt,
+            recv_cq_dbrec=recv.recv_cq.dbrec,
+            cqe_size=send.send_cq.cqe_size,
+            src_addr=src.data_ptr(),
+            lkey=src_mr.lkey,
+            dst_addr=dst.data_ptr(),
+            rkey=dst_mr.rkey,
+        )
+        queues = torch.frombuffer(bytearray(args), dtype=torch.uint8).cuda()
+        out = torch.zeros(4, dtype=torch.uint64, device="cuda")
+        kernel = _post_and_poll_kernel()
+        kernel(args=[queues, writes, out])
+        done, sent, got, imm_bytes = out.tolist()
+        msg = f"send CQE 0x{sent:x}, receive CQE 0x{got:x}, imm/bytes 0x{imm_bytes:x}"
+        self.assertEqual(done, writes, msg)
+        self.assertEqual(dst, src)
+
+    def test_gpu_queues_release_on_failure(self):
+        a, b = _endpoints(self, "one_nic")
+        if not mlx5.is_supported(a.ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        a.qp.post_recv(0)
+        with self.assertRaisesRegex(RuntimeError, "host posted"):
+            mlx5.map_queues([b.qp, a.qp])
+        # The failed call closed the export of b.qp.
+        b.qp.close()
+
+    def test_gpu_queues_without_receives(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = pd.create_qp(cq, cq, max_recv_wr=0)
+        self.addCleanup(qp.close)
+        with mlx5.map_queues([qp], device=0) as gpu:
+            (queue,) = gpu.queues
+            self.assertEqual((queue.rq_wqe_cnt, queue.rq_buf), (0, 0))
+            self.assertEqual(queue.send_cq, queue.recv_cq)
+            if torch.cuda.device_count() > 1:
+                torch.cuda.set_device(1)
+                self.addCleanup(torch.cuda.set_device, 0)
+        self.assertTrue(gpu.closed)
+        empty = mlx5.map_queues([])
+        self.assertFalse(empty.closed)
+        empty.close()
+        self.assertTrue(empty.closed)
+
+    def test_gpu_queues_without_sends(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        # 4096 * 16 B == 64 KiB lands rq_buf end on a page boundary on both 4K and 64K hosts.
+        qp = pd.create_qp(cq, cq, max_send_wr=0, max_recv_wr=4096)
+        self.addCleanup(qp.close)
+        with mlx5.map_queues([qp], device=0) as gpu:
+            (queue,) = gpu.queues
+            self.assertEqual((queue.sq_wqe_cnt, queue.sq_buf), (0, 0))
+            self.assertGreater(queue.rq_wqe_cnt, 0)
+            self.assertGreater(queue.rq_buf, 0)
+            self.assertEqual((queue.rq_wqe_cnt * queue.rq_stride) % 65536, 0)
+
+    def test_gpu_queues_from_worker_thread(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
+        # Prime the CUDA runtime and stream pool on the main thread so a fresh
+        # worker thread starts with no current driver context.
+        _ = torch.empty(1, device="cuda:0")
+        _ = torch.cuda.Stream(device=0)
+        driver = ibverbs._cuda_driver("test")
+        err: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                rc, ctx_before = driver.cuCtxGetCurrent()
+                self.assertEqual(int(rc), 0)
+                self.assertEqual(int(ctx_before), 0)
+                with mlx5.map_queues([qp], device=0) as gpu:
+                    self.assertEqual(len(gpu.queues), 1)
+                self.assertTrue(gpu.closed)
+                rc, ctx_after = driver.cuCtxGetCurrent()
+                self.assertEqual(int(rc), 0)
+                self.assertEqual(int(ctx_after), 0)
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=30)
+        self.assertFalse(t.is_alive(), "worker thread timed out")
+        if err:
+            raise err[0]
+
+    def test_gpu_queues_fresh_process_no_prior_cuda(self):
+        # Verify map_queues keeps its primary context and registrations alive
+        # when the CUDA runtime has never initialized device 0 in this process.
+        dev = DEVICES[0]
+        with ibverbs.open_device(dev) as ctx:
+            if not mlx5.is_supported(ctx):
+                self.skipTest("needs an mlx5 device and libmlx5")
+        code = (
+            "from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv\n"
+            "from torch.distributed import _ibverbs as ibverbs\n"
+            "from torch.distributed._ibverbs import mlx5\n"
+            f"with ibverbs.open_device({dev!r}) as ctx:\n"
+            "    with ctx.alloc_pd() as pd, ctx.create_cq(16) as cq, pd.create_qp(cq, cq) as qp:\n"
+            "        with mlx5.map_queues([qp], device=0) as gpu:\n"
+            "            q = gpu.queues[0]\n"
+            "            _check_cuda_bindings(drv.cuCtxPushCurrent(gpu._cu_ctx))\n"
+            "            try:\n"
+            "                _check_cuda_bindings(drv.cuPointerGetAttribute(\n"
+            "                    drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, q.sq_buf))\n"
+            "            finally:\n"
+            "                drv.cuCtxPopCurrent()\n"
+            "        assert gpu.closed\n"
+            "print('OK')\n"
+        )
+        out = subprocess.check_output(
+            [sys.executable, "-c", code], text=True, timeout=60
+        )
+        self.assertEqual(out.strip(), "OK")
 
 
 instantiate_parametrized_tests(TestIbVerbs)

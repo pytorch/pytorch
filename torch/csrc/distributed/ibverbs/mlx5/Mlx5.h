@@ -67,6 +67,10 @@ class TORCH_API ExportedQueue : public c10::intrusive_ptr_target {
   // Call it after the last use of the queues, for example after the kernels
   // that use them have finished.
   void close();
+  // Initialize CQE owner bits to invalid (owner=1), reset CQ doorbell records
+  // to 0, and optionally pre-post empty receive WQEs with MLX5_INVALID_LKEY
+  // and release-store rq_wqe_cnt to the receive doorbell record.
+  void initRings(bool postEmptyReceives = true);
   const QueueInfo& info();
   std::optional<QueueInfo> tryInfo();
 
