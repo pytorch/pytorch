@@ -146,6 +146,10 @@ class _ProgressEngine:
                 and not peer.closed
                 and self._peer_counts.get(peer, 0) >= queue_depth
             ):
+                if self._thread is threading.current_thread():
+                    raise RuntimeError(
+                        "cannot wait for send-queue slot from a completion callback"
+                    )
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("send queue full: transfer timed out")

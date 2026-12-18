@@ -509,6 +509,32 @@ class TestIBVerbsTransport(TransportTestMixin, TestCase):
                 w.wait()
             self.assertLessEqual(peer.qp.max_observed_in_flight, 2)
 
+            cb_works: list[Any] = []
+            cb_errors: list[BaseException] = []
+            cb_done = threading.Event()
+            cq.hold = True
+            cb_trigger = a.write(view, rem, async_op=True)
+
+            def on_done(_fut: Any) -> None:
+                try:
+                    cb_works.append(a.write(view, rem, async_op=True))
+                    cb_works.append(a.write(view, rem, async_op=True))
+                    a.write(view, rem, async_op=True, timeout=5.0)
+                except BaseException as exc:
+                    cb_errors.append(exc)
+                finally:
+                    cb_done.set()
+
+            cb_trigger.get_future().add_done_callback(on_done)
+            cq.release()
+            self.assertTrue(cb_done.wait(timeout=5.0))
+            self.assertEqual(len(cb_works), 2)
+            self.assertEqual(len(cb_errors), 1)
+            self.assertIsInstance(cb_errors[0], RuntimeError)
+            self.assertRegex(str(cb_errors[0]), "completion callback")
+            for w in cb_works:
+                w.wait()
+
             cq.hold = True
             a.write(view, rem, async_op=True)
             a.write(view, rem, async_op=True)
