@@ -283,13 +283,20 @@ class OptimizerVariable(UserDefinedObjectVariable):
         )
 
         state_source = self.source and AttrSource(self.source, "state")
-        state_vt = VariableTracker.build(tx, self.value.state, state_source)
-
-        # We need to realize the top level state dict to populate
-        # the guard locals
-        state_vt.realize()
         if state_source is None:
             raise AssertionError("state_source must not be None")
+        # Realize the state dict when initialization looks complete: we just
+        # initialized the only group, or every parameter with a gradient has
+        # nonempty state. Otherwise, a later _init_group may still add entries,
+        # so guard the dict's type without snapshotting its contents yet.
+        if len(self.value.param_groups) == 1 or all(
+            p.grad is None or self.value.state.get(p)
+            for group in self.value.param_groups
+            for p in group["params"]
+        ):
+            VariableTracker.build(tx, self.value.state, state_source).realize()
+        else:
+            install_guard(state_source.make_guard(GuardBuilder.TYPE_MATCH))
         tx.output.guard_on_key_order.add(state_source)
 
         # Populate self.grad_to_source and self.tensor_to_source so that we can
@@ -306,6 +313,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
                                 key_index = i
                                 break
                         if key_index:
+                            if not self.value.state[param]:
+                                break
                             LazyVariableTracker.realize_all(
                                 VariableTracker.build(
                                     tx,
@@ -359,6 +368,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 state_source, ConstDictKeySource(state_source, idx)
             )
             tx.output.guard_on_key_order.add(p_state_source)
+            if not value:
+                install_guard(p_state_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
             for inner_idx, v in enumerate(value.values()):
                 if (
                     isinstance(v, torch.Tensor)
