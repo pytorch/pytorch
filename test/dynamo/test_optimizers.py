@@ -13,7 +13,11 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.variables.optimizer import OptimizerVariable
 from torch.nn import Parameter
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 class MyOptimizer(torch.optim.Optimizer):
@@ -185,6 +189,31 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     ov._safe_to_set_capturable(fake_group(device_type)),
                     f"{device_type} should NOT be capturable",
                 )
+
+
+@instantiate_parametrized_tests
+class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("preallocate", (False, True))
+    def test_read_state_after_initializing_multiple_groups(self, preallocate):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.Adam([{"params": [p]}, {"params": [q]}], foreach=False)
+        if preallocate:
+            opt.state[p] = {}
+            opt.state[q] = {}
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn():
+            step(opt)
+            return len(opt.state), "exp_avg" in opt.state[q]
+
+        with torch.no_grad():
+            self.assertEqual(fn(), (2, True))
+        self.assertIn("exp_avg", opt.state[q])
 
 
 if __name__ == "__main__":
