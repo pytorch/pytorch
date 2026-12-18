@@ -47,9 +47,10 @@ jobs:
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
       ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '10.0'
+      # config: "smoke_gb300" is an alias that runs test_python_smoke_b200() in .ci/pytorch/test.sh
       test-matrix: |
         { include: [
-          { config: "smoke_b200", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "smoke_gb300", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 1, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 2, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 3, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
