@@ -601,6 +601,15 @@ def _define_native_op_once(name: str, lib_symbol: str, op_symbol: str) -> None:
     if name in _defined_native_ops:
         return
     _get_def_library("_native").define(f"{name}{_schema_tail(lib_symbol, op_symbol)}")
+    # Preserve the original operator's handling of lazy tensor metadata.
+    original = f"{lib_symbol}::{op_symbol}"
+    for key in ("Negative", "Conjugate", "ZeroTensor"):
+        if torch._C._dispatch_has_kernel_for_dispatch_key(
+            original, key
+        ) and torch._C._dispatch_kernel_for_dispatch_key_is_fallthrough(original, key):
+            _get_def_library("_native").impl(
+                name, torch.library.fallthrough_kernel, key
+            )
     # Fake/meta kernel: required so export / dynamo / AOTAutograd can shape-infer
     # through the opaque _native op. Reusing the overridden op's meta is safe
     # because the schema (and therefore shape rules) is cloned from it.
@@ -862,6 +871,9 @@ def register_op_override(
     Register a passed override function to the dispatcher.
 
     Actually a graph-building operation; real registration happens later.
+
+    When the original operator falls through Negative, Conjugate or ZeroTensor,
+    its override receives those lazy views and must handle or decline them.
 
     Args:
         backend: The backend name (DSL name)
