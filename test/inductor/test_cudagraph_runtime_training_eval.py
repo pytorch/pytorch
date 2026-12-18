@@ -61,6 +61,7 @@ class TestRuntimeTrainingEval(TestCase):
                 "triton.cudagraphs": runtime,
                 "triton.cudagraph_runtime": runtime,
                 "triton.cudagraph_runtime_strict": True,
+                "triton.cudagraph_runtime_indirect_pointers": False,
             }
             with config.patch(options):
                 compiled = torch.compile(model, fullgraph=True)
