@@ -136,6 +136,25 @@ struct LowerTriangle {
   static constexpr bool upper = false;
 };
 
+// apply_triu_tril finds matrix b of the output at b * stride(-3), so the batch
+// dims of an out= tensor must collapse into one dim with that stride.
+bool batch_dims_collapse(const Tensor& t) {
+  if (t.dim() < 3) {
+    return true;
+  }
+  int64_t expected_stride = t.stride(-3) > 0 ? t.stride(-3) : 1;
+  for (int64_t i = t.dim() - 3; i >= 0; i--) {
+    if (t.size(i) == 1) {
+      continue;
+    }
+    if (t.stride(i) != expected_stride) {
+      return false;
+    }
+    expected_stride *= t.size(i);
+  }
+  return true;
+}
+
 template <typename Triangle>
 void compute_triu_tril(const Tensor& self, int64_t k, const Tensor &result) {
   if (self.numel() == 0) {
@@ -148,15 +167,15 @@ void compute_triu_tril(const Tensor& self, int64_t k, const Tensor &result) {
   Tensor self_c;
   std::tie(inplace_update, self_c) = checkTrilTriuBatchContiguous(self, inplace_op);
 
-  // apply_triu_tril steps between matrices with a single batch stride, so an
-  // out= tensor whose batch dims are not contiguous is computed in a temporary.
   Tensor result_c;
   if (inplace_op && !inplace_update) {
     result_c = at::empty_like(result, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   } else if (inplace_op) {
     result_c = result;
-  } else if (result.is_contiguous() || isTrilTriuBatchContiguous(result, /*allow_zero_stride=*/false)) {
+  } else if (result.is_contiguous()) {
     result_c = std::get<1>(checkTrilTriuBatchContiguous(result, /*allow_zero_stride=*/false));
+  } else if (batch_dims_collapse(result)) {
+    result_c = result;
   } else {
     result_c = at::empty_like(result, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   }

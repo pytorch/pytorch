@@ -9712,10 +9712,16 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
 
     @parametrize("fn", [subtest(torch.triu, name="triu"), subtest(torch.tril, name="tril")])
     @parametrize("k", [-1, 0, 1])
-    def test_triu_tril_out_noncontiguous_batch(self, device, fn, k):
+    @parametrize("make_out", [
+        subtest(lambda d: torch.full((3, 2, 4, 4), nan, device=d).transpose(0, 1), name="transposed_batch"),
+        subtest(lambda d: torch.full((2, 6, 4, 4), nan, device=d)[:, :3], name="sliced_outer_batch"),
+        subtest(lambda d: torch.full((2, 6, 4, 4), nan, device=d)[:, ::2], name="strided_batch"),
+        subtest(lambda d: torch.full((2, 3, 8, 8), nan, device=d)[..., :4, :4], name="sliced_matrices"),
+    ])
+    def test_triu_tril_out_noncontiguous_batch(self, device, fn, k, make_out):
         # Regression test for https://github.com/pytorch/pytorch/issues/200542
         x = make_tensor((2, 3, 4, 4), dtype=torch.float32, device=device)
-        out = torch.zeros(3, 2, 4, 4, device=device).transpose(0, 1)
+        out = make_out(device)
         fn(x, k, out=out)
         self.assertEqual(out, fn(x, k))
 
