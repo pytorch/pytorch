@@ -2243,11 +2243,14 @@ Tensor hash_tensor_sparse_coo(
       mode == static_cast<int64_t>(HashMode::XOR_SUM),
       "Unknown hash_tensor mode: ",
       mode);
-  TORCH_CHECK(
+  TORCH_CHECK_NOT_IMPLEMENTED(
       dim.empty() ||
           dim_list_to_bitset(dim, self.dim()).count() ==
               static_cast<size_t>(std::max<int64_t>(self.dim(), 1)),
       "hash_tensor for sparse COO tensors requires reducing all dimensions");
+  if (self.numel() == 0) {
+    native::zero_numel_check_dims(self, dim, "hash_tensor");
+  }
   // XOR ignores implicit zeros. Coalesce first so duplicate coordinates are
   // summed before their bit patterns participate in the reduction.
   const auto coalesced = self.coalesce();
@@ -2267,9 +2270,9 @@ Tensor& hash_tensor_sparse_coo_out(
     bool keepdim,
     int64_t mode,
     Tensor& out) {
-  TORCH_CHECK(out.scalar_type() == at::kUInt64, "Expected out dtype to be uint64");
-  TORCH_CHECK(out.layout() == at::kStrided, "Expected out to have strided layout");
-  TORCH_CHECK(out.device() == self.device(), "Expected out on the input device");
+  TORCH_CHECK(out.scalar_type() == at::kUInt64, "Expected out dtype to be uint64, but got ", out.scalar_type());
+  TORCH_CHECK(out.layout() == at::kStrided, "Expected out to have strided layout, but got ", out.layout());
+  TORCH_CHECK(out.device() == self.device(), "Expected out on ", self.device(), ", but got ", out.device());
   auto hash = hash_tensor_sparse_coo(self, dim, keepdim, mode);
   at::native::resize_output(out, hash.sizes());
   out.copy_(hash);

@@ -5365,8 +5365,7 @@ For uncoalesced inputs, summation order, rounding, and signed-zero handling can
 change the hash across devices or when duplicate entries are reordered. Implicit
 zeros and coordinate positions do not contribute to the XOR digest. Converting
 between dense and sparse layouts can change the hash if the conversion drops a
-negative zero or turns it into positive zero. Sparse reductions over only some
-dimensions are unsupported.
+negative zero or turns it into positive zero.
 
 Args:
     {input}
@@ -5388,6 +5387,9 @@ Example::
 Returns the hash of each row of the :attr:`input` tensor in the given
 dimension :attr:`dim` given by mode. If :attr:`dim` is a list of dimensions,
 reduce over all of them.
+
+.. note::
+    Sparse COO inputs require reducing all dimensions.
 
 {keepdim_details}
 

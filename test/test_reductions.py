@@ -101,6 +101,8 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
     return result
 
 class TestReductionsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @skipMPS
     @skipXPU
     def test_hash_tensor_sparse_coo(self, device):
@@ -150,6 +152,17 @@ class TestReductionsDevice(TestCase):
 
     @skipMPS
     @skipXPU
+    def test_hash_tensor_sparse_coo_zero_numel(self, device):
+        dense = torch.empty((0, 3), device=device)
+        sparse = dense.to_sparse()
+        with self.assertRaisesRegex(RuntimeError, "Expected reduction dim"):
+            torch.hash_tensor(sparse)
+        self.assertEqual(
+            torch.hash_tensor(sparse, (0, 1)), torch.hash_tensor(dense, (0, 1))
+        )
+
+    @skipMPS
+    @skipXPU
     @dtypes(torch.float16, torch.bfloat16, torch.int32, torch.bool)
     def test_hash_tensor_sparse_coo_dtypes(self, device, dtype):
         dense = torch.tensor([1, 0, 0], device=device, dtype=dtype)
@@ -181,7 +194,6 @@ class TestReductionsDevice(TestCase):
         self.assertNotEqual(expected.item(), 0)
         self.assertEqual(torch.hash_tensor(grad), expected)
 
-    hw_classification = HardwareClassification.ACCELERATOR
     ###########################################################################
     # ReductionOpInfo unit tests
     ###########################################################################
