@@ -2791,6 +2791,41 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         actual = compiled_fn(x)
         self.assertEqual(actual, expected)
 
+    def test_class_property_on_user_class(self):
+        # A __class__ defined in the class body is found by _PyType_Lookup
+        # before object's getset, as proxy and mock classes rely on.
+        class Target:
+            pass
+
+        class Proxy:
+            def __init__(self, cls):
+                self.cls = cls
+
+            @property
+            def __class__(self):
+                return self.cls
+
+            @property
+            def prop(self):
+                return type(self).__name__
+
+        def fn(x, p):
+            local = Proxy(Target)
+            return (
+                x + 1,
+                p.__class__,
+                local.__class__,
+                object.__getattribute__(p, "__class__"),
+                type(p),
+                p.prop,
+            )
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        # A proxy claiming int is still built from its real type.
+        for p in (Proxy(Target), Proxy(int), Proxy(Target)):
+            self.assertEqual(opt_fn(x, p), fn(x, p))
+
 
 instantiate_parametrized_tests(TpGetattroTests)
 
