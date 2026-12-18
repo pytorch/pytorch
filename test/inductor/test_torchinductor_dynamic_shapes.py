@@ -1953,13 +1953,17 @@ else:
         self.assertEqual(shared, int64_sources(False))
 
     @onlyAccelerator
-    @parametrize("check", ["op_outside_allowlist", "index_dtype_read"])
+    @parametrize(
+        "check", ["op_outside_allowlist", "index_dtype_read", "uncopied_state"]
+    )
     def test_dual_index_dtype_unsafe_body_not_reused(self, device, check):
         """A body that depends on the index dtype beyond the placeholders is not
         shared: an op outside _INDEX_DTYPE_AGNOSTIC_OPS on a value computed from the
         index arithmetic (here a cat's >=, with >= taken off the list), or a read of
         the index dtype outside the placeholders (here an argmax's index dtype, with
-        argmax let through to body generation). The int64 version builds its own
+        argmax let through to body generation), or kernel state of a type that
+        SIMDKernel.make_version_from_shared_body does not copy (here an object set on
+        the kernel after its body is generated). The int64 version builds its own
         body, and both versions are right on their side of the lowered int32 limit."""
         import torch._inductor.codegen.common as common
         from torch._inductor.codegen.simd import SIMDScheduling
@@ -1986,6 +1990,21 @@ else:
                 SIMDScheduling,
                 "_can_share_index_dtype_body",
                 staticmethod(lambda kernel_features: True),
+            )
+        else:
+
+            def fn(x):
+                return (x.sin() + 1).sum(-1)
+
+            largest = 1
+            generate_body = SIMDScheduling.codegen_node_schedule_with_kernel
+
+            def add_state(self, node_schedule, kernel):
+                generate_body(self, node_schedule, kernel)
+                kernel.state_added_by_test = object()
+
+            patch = unittest.mock.patch.object(
+                SIMDScheduling, "codegen_node_schedule_with_kernel", add_state
             )
 
         def int32_kernels(code):
