@@ -273,11 +273,25 @@ P2P = {
 }
 
 
-def _fmt_op(entry: dict[str, Any]) -> str:
+def _fmt_op_fields(
+    name: Any,
+    input_sizes: Any,
+    input_dtypes: Any,
+    output_sizes: Any,
+    output_dtypes: Any,
+) -> str:
     return (
-        f"'{entry.get('profiling_name')}' "
-        f"in={entry.get('input_sizes')}({entry.get('input_dtypes')}) "
-        f"out={entry.get('output_sizes')}({entry.get('output_dtypes')})"
+        f"'{name}' in={input_sizes}({input_dtypes}) out={output_sizes}({output_dtypes})"
+    )
+
+
+def _fmt_op(entry: dict[str, Any]) -> str:
+    return _fmt_op_fields(
+        entry.get("profiling_name"),
+        entry.get("input_sizes"),
+        entry.get("input_dtypes"),
+        entry.get("output_sizes"),
+        entry.get("output_dtypes"),
     )
 
 
@@ -352,9 +366,12 @@ class EntryState:
             culprits, state_only = (
                 (non_state, state_only) if non_state else (state_only, [])
             )
-            ref_op = (
-                f"'{self.profiling_name}' in={self.input_sizes}({self.input_dtypes}) "
-                f"out={self.output_sizes}({self.output_dtypes})"
+            ref_op = _fmt_op_fields(
+                self.profiling_name,
+                self.input_sizes,
+                self.input_dtypes,
+                self.output_sizes,
+                self.output_dtypes,
             )
             if isinstance(attribution, _ReferenceMinority):
                 majority = attribution.majority
