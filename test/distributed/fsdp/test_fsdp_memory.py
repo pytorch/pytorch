@@ -37,7 +37,7 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 def get_cur_mem(device, result, prefix):
     """Collect memory allocated values in a result dict in MB"""
-    if device.type == "cuda":
+    if device == "cuda":
         torch._C._cuda_clearCublasWorkspaces()
     result[prefix] = round(torch.accelerator.memory_allocated(device) / 1024 / 1024)
 
@@ -183,7 +183,7 @@ class TestFSDPMemory(FSDPTest):
     @skip_if_lt_x_gpu(2)
     @parametrize("ckpt", ["no_ckpt", "ckpt"])
     def test_fsdp_memory(self, device, ckpt):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         # hidden_dim 128: model size ~4MB
         model_hidden_dim = 128
 
