@@ -92,18 +92,27 @@ class TestCustomLowering(InductorTestCase):
         def _(x, s):
             return x.to(torch.result_type(x, s))
 
-        @register_lowering(torch.ops.symint_lowering_test.promote, symint_args=True)
+        op = torch.ops.symint_lowering_test.promote.default
+        received = []
+
         def promote_lowering(x, s):
-            self.assertIsInstance(s, torch.SymInt)
+            received.append(s)
             return x
 
         def fn(x):
             return torch.ops.symint_lowering_test.promote(x, x.shape[0] // 2)
 
         x = torch.arange(6) % 2 == 0
-        out = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        try:
+            register_lowering(op, symint_args=True)(promote_lowering)
+            out = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        finally:
+            lowerings.pop(op, None)
+            symint_lowerings.discard(op)
         self.assertEqual(out.dtype, torch.int64)
         self.assertEqual(out, fn(x))
+        self.assertEqual(len(received), 1)
+        self.assertIsInstance(received[0], torch.SymInt)
 
     def test_symint_args_registry_tracks_global_lowerings(self):
         @torch.library.custom_op("symint_lowering_test::registry", mutates_args={})

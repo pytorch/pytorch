@@ -108,6 +108,7 @@ from .lowering import (
     FALLBACK_ALLOW_LIST,
     fallback_handler,
     fallback_node_due_to_unsupported_type,
+    fetch_symint_args_kwargs,
     lowerings,
     make_fallback,
     maybe_layout_constraints,
@@ -1635,13 +1636,13 @@ class GraphLowering(torch.fx.Interpreter):
                     # User-registered lowering takes priority, with recursion guard
                     V.active_user_lowering_ops.add(target)
                     try:
-                        # pyrefly: ignore[bad-index]
                         if target in symint_lowerings:
                             user_args, user_kwargs = pytree.tree_map(
                                 _sym_to_expr, (args, kwargs)
                             )
                         else:
                             user_args, user_kwargs = args, kwargs
+                        # pyrefly: ignore[bad-index]
                         out = user_lowerings[target](*user_args, **user_kwargs)
                     finally:
                         V.active_user_lowering_ops.discard(target)
@@ -2062,22 +2063,9 @@ class GraphLowering(torch.fx.Interpreter):
     def fetch_args_kwargs_from_env(
         self, n: torch.fx.Node
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        if n.target not in symint_lowerings:
-            return super().fetch_args_kwargs_from_env(n)
-
-        def fetch(a: torch.fx.Node) -> Any:
-            # The env holds sympy.Expr for symbolic scalars; pass the SymInts
-            # recorded on the FX nodes instead of rebuilding them from sympy.
-            val = a.meta.get("val")
-            if isinstance(val, SymTypes):
-                return val
-            val = self.env[a]
-            if isinstance(val, sympy.Basic) and not val.is_number:
-                msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
-                raise AssertionError(msg)
-            return val
-
-        return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
+        if n.target in symint_lowerings:
+            return fetch_symint_args_kwargs(self.env, n)
+        return super().fetch_args_kwargs_from_env(n)
 
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""

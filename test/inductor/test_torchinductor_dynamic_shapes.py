@@ -21,6 +21,7 @@ from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
 from torch._inductor import config, metrics
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.test_case import TestCase
@@ -1933,8 +1934,6 @@ class TestInductorDynamic(DynamicShapesTestCase):
     @config.patch(fx_graph_cache=False)
     @parametrize("method", list(_MAGIC_METHOD_CASES))
     def test_magic_method_lowering_receives_symints(self, device, method):
-        if method == "sym_ite" and device == "cpu":
-            self.skipTest("Piecewise sizes hit a sympy PolynomialError on CPU")
         op = method_to_operator(method)
         lowering = lowerings[op]
         calls = []
@@ -1948,7 +1947,12 @@ class TestInductorDynamic(DynamicShapesTestCase):
         t = torch.tensor(9, device=device)
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with unittest.mock.patch.dict(lowerings, {op: recording_lowering}):
-            self.assertEqual(cfn(x, t), fn(x, t))
+            if method == "sym_ite" and device == "cpu":
+                # TODO: remove after https://github.com/pytorch/pytorch/pull/209755 is merged
+                with self.assertRaisesRegex(InductorError, "Piecewise generators"):
+                    cfn(x, t)
+            else:
+                self.assertEqual(cfn(x, t), fn(x, t))
         sym_types = (torch.SymInt, torch.SymFloat, torch.SymBool)
         self.assertTrue(any(isinstance(a, sym_types) for args in calls for a in args))
 

@@ -543,6 +543,28 @@ def _contains_symtype(a: Any) -> bool:
     return False
 
 
+# TODO: temporary; remove once env holds SymInts.
+def fetch_symint_args_kwargs(
+    env: dict[torch.fx.Node, Any], n: torch.fx.Node
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """
+    Like Interpreter.fetch_args_kwargs_from_env, but passes the SymInts recorded
+    in meta["val"], since env holds symbolic scalars as sympy.Expr.
+    """
+
+    def fetch(a: torch.fx.Node) -> Any:
+        val = a.meta.get("val")
+        if isinstance(val, SymTypes):
+            return val
+        val = env[a]
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            raise AssertionError(msg)
+        return val
+
+    return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -562,7 +584,8 @@ def _register_lowering(
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
         symint_args: decomp_fn receives the SymInts from the FX graph, and its
-            symbolic results are returned as sympy
+            symbolic results are returned as sympy. Only takes effect when
+            lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
