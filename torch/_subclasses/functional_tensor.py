@@ -673,9 +673,7 @@ class FunctionalTensorMode(TorchDispatchMode):
         ):
             input_unwrapped = torch._from_functional_tensor(args[0].elem)
             if (
-                isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                    input_unwrapped, torch._subclasses.FakeTensor
-                )
+                torch._subclasses.fake_tensor.is_python_fake_tensor(input_unwrapped)
                 and input_unwrapped.dispatch_keys is not None
             ):
                 input_dispatch_keys = input_unwrapped.dispatch_keys
@@ -683,8 +681,8 @@ class FunctionalTensorMode(TorchDispatchMode):
                 def preserve_dispatch_keys(out: object) -> None:
                     if isinstance(out, FunctionalTensor):
                         unwrapped = torch._from_functional_tensor(out.elem)
-                        if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                            unwrapped, torch._subclasses.FakeTensor
+                        if torch._subclasses.fake_tensor.is_python_fake_tensor(
+                            unwrapped
                         ):
                             unwrapped.dispatch_keys = input_dispatch_keys
 

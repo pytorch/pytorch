@@ -1039,9 +1039,8 @@ Tensor layer_norm_jvp(
     const Tensor& weight_t,
     const Tensor& bias_p,
     const Tensor& bias_t,
-    const Tensor& saved_mean,
-    const Tensor& saved_invstd,
-    c10::SymIntArrayRef normalized_shape);
+    c10::SymIntArrayRef normalized_shape,
+    double eps);
 
 Tensor rms_norm_jvp(
     const Tensor& input_p,
@@ -1217,5 +1216,31 @@ mkldnn_rnn_layer_differentiable_backward(
     const at::Tensor& workspace);
 
 Tensor values_backward(const Tensor& grad, const Tensor& self);
+
+std::tuple<Tensor, Tensor> philox_uniform_bounds_backward(
+    const Tensor& grad,
+    const Tensor& key,
+    c10::SymIntArrayRef low_sizes,
+    c10::SymIntArrayRef high_sizes,
+    std::array<bool, 2> grad_input_mask);
+
+Tensor philox_uniform_bounds_jvp(
+    const Tensor& low_t,
+    const Tensor& high_t,
+    const Tensor& key,
+    const Tensor& result);
+
+std::tuple<Tensor, Tensor> philox_normal_params_backward(
+    const Tensor& grad,
+    const Tensor& key,
+    c10::SymIntArrayRef mean_sizes,
+    c10::SymIntArrayRef std_sizes,
+    std::array<bool, 2> grad_input_mask);
+
+Tensor philox_normal_params_jvp(
+    const Tensor& mean_t,
+    const Tensor& std_t,
+    const Tensor& key,
+    const Tensor& result);
 
 } // namespace torch::autograd::generated::details

@@ -13,7 +13,12 @@ import transformers
 
 import torch
 import torch.ao.quantization.fx._decomposed
-from torch.onnx._internal.exporter import _testing as onnx_testing
+from torch.onnx._internal.exporter import (
+    _constants,
+    _core,
+    _registration,
+    _testing as onnx_testing,
+)
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import HardwareClassification
 from torch.utils import _pytree as torch_pytree
@@ -85,6 +90,28 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
         onnx_program = self.export(Model(), (x,))
         onnx_testing.assert_onnx_program(onnx_program)
         self.assertNotIn("Cast", [node.op_type for node in onnx_program.model.graph])
+
+    @common_utils.parametrize(
+        "fn",
+        [
+            common_utils.subtest(lambda a, b: a + b, name="tensor"),
+            common_utils.subtest(lambda a, b: a + True, name="scalar"),
+            common_utils.subtest(
+                lambda a, b: torch.add(a, b, alpha=False), name="alpha_zero"
+            ),
+        ],
+    )
+    def test_add_bool(self, fn):
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                return fn(a, b)
+
+        a = torch.tensor([True, False, False])
+        b = torch.tensor([True, True, False])
+
+        onnx_program = self.export(Model(), (a, b))
+        onnx_testing.assert_onnx_program(onnx_program)
+        self.assertNotIn("Add", [node.op_type for node in onnx_program.model.graph])
 
     def test_onnx_export_conditional(self):
         class CondModel(torch.nn.Module):
@@ -225,6 +252,119 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             (torch.tensor([10.0, 20.0, 30.0]),),
         )
         onnx_testing.assert_onnx_program(onnx_program)
+
+    @common_utils.parametrize("opset_version", [18, 20])
+    def test_onnx_export_cond_inside_while_loop(self, opset_version: int):
+        class CondInLoop(torch.nn.Module):
+            def forward(self, x):
+                def cond_fn(i, acc):
+                    return i.sum() < 2
+
+                def body_fn(i, acc):
+                    step = torch.cond(
+                        i.sum() < 1,
+                        lambda u: u * 2.0,
+                        lambda u: u + 1.0,
+                        (acc,),
+                    )
+                    return i + 1, step
+
+                return torch.while_loop(cond_fn, body_fn, (torch.zeros(1), x))
+
+        x = torch.randn(2, 3)
+        registry = _registration.ONNXRegistry.from_torchlib(opset_version=opset_version)
+        raw_program = _core.export(
+            CondInLoop().eval(),
+            (x,),
+            registry=registry,
+            opset_version=None,
+            optimize=False,
+            verbose=False,
+        )
+        self.assertEqual(
+            raw_program.model.opset_imports[_constants.LOCAL_FUNCTION_DOMAIN], 1
+        )
+        nested_funcs = [
+            func
+            for func in raw_program.model.functions.values()
+            if _constants.LOCAL_FUNCTION_DOMAIN in func.opset_imports
+        ]
+        self.assertGreater(len(nested_funcs), 0)
+        for func in nested_funcs:
+            self.assertEqual(func.opset_imports[_constants.LOCAL_FUNCTION_DOMAIN], 1)
+
+        onnx_program = self.export(CondInLoop(), (x,), opset_version=opset_version)
+        self.assertEqual(onnx_program.model.opset_imports[""], opset_version)
+        onnx_testing.assert_onnx_program(onnx_program)
+        onnx_testing.assert_onnx_program(onnx_program, args=(torch.randn(2, 3),))
+
+    def test_onnx_export_while_loop_and_cond_inside_cond(self):
+        class LoopAndCondInCond(torch.nn.Module):
+            def forward(self, x):
+                def true_fn(u):
+                    return torch.while_loop(
+                        lambda i, a: i.sum() < 2,
+                        lambda i, a: (i + 1, a * 2.0),
+                        (torch.zeros(1), u),
+                    )[1]
+
+                def false_fn(u):
+                    return torch.cond(
+                        u.sum() < -1,
+                        lambda v: v - 1.0,
+                        lambda v: v + 3.0,
+                        (u,),
+                    )
+
+                return torch.cond(x.sum() > 0, true_fn, false_fn, (x,))
+
+        onnx_program = self.export(
+            LoopAndCondInCond(), (torch.tensor([1.0, 2.0]),), opset_version=18
+        )
+        onnx_testing.assert_onnx_program(onnx_program)
+        onnx_testing.assert_onnx_program(
+            onnx_program, args=(torch.tensor([-2.0, -3.0]),)
+        )
+        onnx_testing.assert_onnx_program(
+            onnx_program, args=(torch.tensor([-0.2, -0.3]),)
+        )
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_onnx_export_invoke_subgraph_with_nested_cond(self):
+        @torch.compiler.nested_compile_region
+        def simple_block(x):
+            return x * 2.0 + 1.0
+
+        class InvokeAndNestedCond(torch.nn.Module):
+            def forward(self, x):
+                y = simple_block(x) + simple_block(x) + simple_block(x)
+
+                def true_fn(u):
+                    return torch.cond(
+                        u.sum() > 1,
+                        lambda v: v * 3.0,
+                        lambda v: v - 1.0,
+                        (u,),
+                    )
+
+                def false_fn(u):
+                    return u + 5.0
+
+                return torch.cond(y.sum() > 0, true_fn, false_fn, (y,))
+
+        x = torch.randn(2, 3)
+        ep = torch.export.export(InvokeAndNestedCond(), (x,), strict=True)
+        self.assertTrue(
+            any(
+                n.target is torch.ops.higher_order.invoke_subgraph
+                for n in ep.graph.nodes
+            )
+        )
+        onnx_program = self.export(ep, opset_version=18)
+        onnx_testing.assert_onnx_program(onnx_program, args=(x,), strategy=None)
+        onnx_testing.assert_onnx_program(
+            onnx_program, args=(-torch.ones(2, 3),), strategy=None
+        )
 
     def test_empty(self):
         class EmptyModel(torch.nn.Module):
