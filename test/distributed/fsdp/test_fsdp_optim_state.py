@@ -351,7 +351,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def _init_nested_model(
         self,
         wrap: bool,
-        device: torch.device,
+        device: str,
         wrap_alt: bool = False,  # ignored if `wrap=False`
         group=None,
         optim_class: type[torch.optim.Optimizer] = torch.optim.Adam,
@@ -386,7 +386,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def _init_transformer_model(
         self,
         wrap: bool,
-        device: torch.device,
+        device: str,  # Match the nested model initializer signature.
         group=None,
         optim_class: type[torch.optim.Optimizer] = torch.optim.Adam,
         use_multiple_param_groups: bool = False,
@@ -404,7 +404,6 @@ class TestFSDPOptimState(FSDPTestContinuous):
             group,
             FSDPInitMode.RECURSIVE if wrap else FSDPInitMode.NO_FSDP,
             DEVICEInitMode.DEVICE_BEFORE,
-            fsdp_kwargs={"device_id": device},
             deterministic=True,
         )
         optim = optim_class(model.parameters(), lr=0.01)
@@ -414,7 +413,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         self,
         model: torch.nn.Module,
         optim: torch.optim.Optimizer,
-        device: torch.device,
+        device: str,
         num_iters: int = 1,
     ) -> list[float]:
         """Performs a forward pass, backward pass, and optimizer step
@@ -574,7 +573,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         are incorrectly mapped to values. Their correct mapping is tested in
         other tests that exercise the save/load workflow.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_optim_state_dict_nested,
@@ -587,7 +586,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _test_optim_state_dict_nested(
         self,
-        device: torch.device,
+        device: str,
         state_dict_type: StateDictType,
         use_multiple_param_groups: bool,
         rank0_only: bool,
@@ -657,7 +656,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         :meth:`full_optim_state_dict` match those of :meth:`state_dict` with
         full ``state_dict_type`` for a non-FSDP-root model with nested FSDP
         instances and ignored modules."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = NestedModel().to(device)
         wrapped_model = NestedModel.wrap(model, ignore_modules=True)
         # Add checkpointing to ensure optim_state_dict and state_dict strip out
@@ -682,7 +681,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         """Tests that :meth:`full_optim_state_dict` raises an error when
         nonzero ranks are missing the optimizer state for parameters on rank
         0."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = NestedModel.wrap(NestedModel().to(device), None)
         optim_input = list(model.parameters())
         if self.rank != 0:
@@ -711,7 +710,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     ):
         """Tests :meth:`shard_full_optim_state_dict` for a non-FSDP-root model
         with nested FSDP instances."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_load_optim_state,
@@ -746,7 +745,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         with nested FSDP instances when loading into a new process group with
         halved world size."""
         # To save CI costs, we test with the "harder" settings:
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         use_multiple_param_groups = True
         use_diff_optim_inputs = True
         wrap_alt = True
@@ -782,7 +781,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def test_shard_full_optim_state_dict_transformer(self, device) -> None:
         """Tests :meth:`shard_full_optim_state_dict` for an FSDP-root
         transformer model with shared parameters."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_load_optim_state,
@@ -822,7 +821,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     ):
         """Tests :meth:`scatter_full_optim_state_dict` for a non-FSDP-root
         model with nested FSDP instances."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_load_optim_state,
@@ -857,7 +856,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         model with nested FSDP instances when loading into a new process group
         with halved world size."""
         # To save CI costs, we test with the "harder" settings:
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         use_multiple_param_groups = True
         use_diff_optim_inputs = True
         wrap_alt = True
@@ -893,7 +892,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def test_scatter_full_optim_state_dict_transformer(self, device) -> None:
         """Tests :meth:`scatter_full_optim_state_dict` for an FSDP-root
         transformer model with shared parameters."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_load_optim_state,
@@ -924,7 +923,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def test_flatten_sharded_optim_state_dict_nested(self, device) -> None:
         """Tests :meth:`flatten_sharded_optim_state_dict` for an FSDP-root
         nested model."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self._test_load_optim_state(
             device,
             _ModelClass.NESTED,
@@ -956,7 +955,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     def test_flatten_sharded_optim_state_dict_transformer(self, device) -> None:
         """Tests :meth:`flatten_sharded_optim_state_dict` for an FSDP-root
         transformer model."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self._test_load_optim_state(
             device,
             _ModelClass.TRANSFORMER,
@@ -985,7 +984,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_use_orig_params(self, device) -> None:
         """Tests :meth:`optim_state_dict` for an FSDP-root nested model."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {
                 "halve_world_size": [True, False],
@@ -1046,7 +1045,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _test_load_optim_state(
         self,
-        device: torch.device,
+        device: str,
         model_class: _ModelClass,
         use_multiple_param_groups: bool,
         halve_world_size: bool,
@@ -1239,7 +1238,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         to save CI cost since it call into the same subroutine
         :meth:`_flatten_optim_state_dict`.
         """
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if state_dict_type == StateDictType.SHARDED_STATE_DICT:
             use_optim_input = [False]
         else:
@@ -1254,7 +1253,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _test_shard_full_optim_state_dict_unmanaged_params(
         self,
-        device: torch.device,
+        device: str,
         state_dict_type: StateDictType,
         add_to_fsdp_module: bool,
         use_optim_input: bool,
@@ -1345,7 +1344,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         parameter IDs by checking that a wrapped model (i.e. with FSDP modules)
         can rekey its optimizer state dict to match that of an equivalent
         non-wrapped model (i.e. without FSDP modules)."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         if state_dict_type == StateDictType.SHARDED_STATE_DICT:
             use_optim_input = [False]
         else:
@@ -1361,7 +1360,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def _test_rekey_optim_state_dict_to_ids(
         self,
-        device: torch.device,
+        device: str,
         state_dict_type: StateDictType,
         use_multiple_param_groups: bool,
         use_optim_input: bool,
@@ -1435,7 +1434,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         output of :meth:`full_optim_state_dict`, hence be sharded using
         :meth:`shard_full_optim_state_dict`, and finally match the per-rank
         optimizer state dict of a wrapped model (i.e. with FSDP modules)."""
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         self.run_subtests(
             {"use_optim_input": [False, True]},
             self._test_rekey_optim_state_dict_to_names,
@@ -1445,7 +1444,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _test_rekey_optim_state_dict_to_names(
         self,
-        device: torch.device,
+        device: str,
         use_multiple_param_groups: bool,
         use_optim_input: bool,
     ):
@@ -1520,7 +1519,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         """Tests that passing the ``optim_input`` argument into optimizer state
         checkpointing APIs issues a warning."""
 
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def should_check_method(method_name: str):
             # Check every method since they all accept `optim_input`
@@ -1541,7 +1540,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _run_on_all_optim_state_apis(
         self,
-        device: torch.device,
+        device: str,
         should_check_method_fn: Callable[[str], bool],
         context_fn: Callable,
         fsdp_kwargs: dict[str, Any] | None,
@@ -1637,7 +1636,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
         does not have optimizer state (e.g. unused or frozen).
         """
 
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         class Model(nn.Module):
             def __init__(self) -> None:
@@ -1688,7 +1687,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_compatible_with_trec(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         class DenseModel(torch.nn.Module):
             def __init__(self) -> None:
@@ -1776,7 +1775,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_optim_state_without_param_groups(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         class SimpleModel(torch.nn.Module):
             def __init__(self) -> None:
@@ -1840,7 +1839,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_with_empty_optimizer_state(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = FSDP(TestDummyModel().to(device))
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         state_dict = optim.state_dict()
@@ -1849,7 +1848,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     def _test_load_optim_state_with_optim_state_dict(
         self,
-        device: torch.device,
+        device: str,
         model_class: _ModelClass,
         state_dict_settings: StateDictSettings,
         use_multiple_param_groups: bool,
@@ -2026,7 +2025,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_state_dict_with_none_tensor_state(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def _run_test(use_orig_params, optimizer_has_tensor_state):
             model = FSDP(TestDummyModel().to(device), use_orig_params=use_orig_params)
@@ -2063,7 +2062,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_with_no_shard(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
 
         def _run_test(use_orig_params: bool) -> None:
             model = FSDP(
@@ -2094,7 +2093,7 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_no_grad(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         model = TestDummyModel(no_grad=True).to(device)
         fsdp_model = FSDP(deepcopy(model), use_orig_params=True)
         fsdp_optim = torch.optim.Adam(fsdp_model.parameters(), lr=1e-2)
