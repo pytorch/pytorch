@@ -2983,7 +2983,7 @@ def calc_conv_nd_return_shape(
     # CUDA (cuDNN) and HIP handle zero-sized conv_transpose outputs by short-circuiting,
     # but other backends fail: CPU rejects it and MPS asserts "Placeholder tensor is empty".
     from torch._subclasses.fake_tensor import maybe_get_fake_device
-    from torch.fx.experimental.symbolic_shapes import sym_and, sym_or
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_and
 
     fake_device = maybe_get_fake_device(input_tensor)
     device = fake_device if fake_device is not None else input_tensor.device
@@ -2992,6 +2992,10 @@ def calc_conv_nd_return_shape(
     # unchanged and only apply the new check to HIP.
     is_cudnn = device.type == "cuda" and torch.version.hip is None
     is_hip = device.type == "cuda" and torch.version.hip is not None
+    # Eager sends zero-batch/zero-channel inputs to ConvBackend::Empty, which never
+    # checks the output size; the CPU kernels reject any output dim < 1.
+    batch, in_channels = input_tensor.shape[:2]
+    is_empty_input = guard_or_false(batch == 0) or guard_or_false(in_channels == 0)
     if is_hip:
         torch._check(
             sym_and(*[x >= 0 for x in ret_shape[2:]]),
@@ -2999,9 +3003,9 @@ def calc_conv_nd_return_shape(
             f"Calculated output size per channel: {ret_shape[2:]}. "
             f"Output size is too small",
         )
-    elif not is_cudnn:
+    elif not is_cudnn and not is_empty_input:
         torch._check(
-            sym_or(*[x > 0 for x in ret_shape[2:]]),
+            sym_and(*[x > 0 for x in ret_shape[2:]]),
             lambda: f"Given input size per channel: {list(dims)}. "
             f"Calculated output size per channel: {ret_shape[2:]}. "
             f"Output size is too small",
