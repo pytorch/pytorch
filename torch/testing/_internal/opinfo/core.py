@@ -1815,7 +1815,7 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs):
         "generate_args_kwargs", lambda *args, **kwargs: (yield (), {})
     )
 
-    for t in _generate_reduction_inputs(device, dtype, requires_grad):
+    def samples(t):
         # Round-robin over the args variants of each dim/keepdim configuration, so that
         # every configuration comes before the second variant of any of them.
         variants = [
@@ -1835,6 +1835,16 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad, **kwargs):
                 yield SampleInput(
                     t.detach().requires_grad_(requires_grad), args=args, kwargs=kwargs
                 )
+
+    # Interleave the inputs, 0-d first and then the highest rank first, so that every input is
+    # within the first INDUCTOR_MAX_INPUTS samples instead of only the first inputs' many
+    # dim/keepdim variants.
+    inputs = sorted(
+        _generate_reduction_inputs(device, dtype, requires_grad),
+        key=lambda t: (t.ndim != 0, -t.ndim),
+    )
+    for row in zip_longest(*(samples(t) for t in inputs)):
+        yield from (sample for sample in row if sample is not None)
 
 
 # NOTE [Reductions]:
