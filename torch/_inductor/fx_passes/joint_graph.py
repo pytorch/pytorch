@@ -2,7 +2,6 @@
 import functools
 import itertools
 import logging
-import math
 import operator
 import typing
 from collections import Counter
@@ -1270,19 +1269,28 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-def scatter_upon_const_tensor_extra_check(m):
+def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
     if not config.optimize_scatter_upon_const_tensor:
         return False
+
+    op = m.output_node().target
+    is_tensor_src = op in (aten.scatter.src, aten.scatter_add.default)
+    selector = m.kwargs["selector"]
+    selector_ft = selector.meta["val"]
+
+    # Tensor-src rewrites are GPU-only: on CPU, the gather's bounds check breaks
+    # inner-loop vectorization.
+    if is_tensor_src and not is_gpu(selector_ft.device.type):
+        return False
+
     full_shape = [
         dim_size.meta["val"] if isinstance(dim_size, torch.fx.Node) else dim_size
         for dim_size in m.kwargs["shape"]
     ]
-    selector = m.kwargs["selector"]
     dim = m.kwargs["dim"]
     if dim < 0:
         dim += len(full_shape)
 
-    selector_ft = selector.meta["val"]
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
@@ -1294,6 +1302,14 @@ def scatter_upon_const_tensor_extra_check(m):
     # out of bounds, the where would return an empty tensor.
     if not statically_known_true(full_shape[dim] > 0):
         return False
+
+    if is_tensor_src:
+        src_ft = m.kwargs["val"].meta["val"]
+        if src_ft.dim() != selector_ft.dim() or not all(
+            statically_known_true(src_sz == selector_sz)
+            for src_sz, selector_sz in zip(src_ft.shape, selector_ft.shape)
+        ):
+            return False
 
     for idx, select_sz, full_sz in zip(
         itertools.count(), selector_ft.shape, full_shape
@@ -1318,154 +1334,73 @@ def scatter_upon_const_tensor_extra_check(m):
     return True
 
 
-@register_graph_pattern(
-    CallFunction(
-        aten.scatter.value,
-        CallFunction(
-            aten.full,
-            KeywordArg("shape"),
-            KeywordArg("background_val"),
-            dtype=KeywordArg("dtype"),
-            # the replacement takes its device from selector; scatter requires it
-            # to match the full's
-            device=Ignored(),
-        ),
-        KeywordArg("dim"),
-        KeywordArg("selector"),
-        KeywordArg("val"),  # scalar value
-    ),
-    # pyrefly: ignore [bad-argument-type]
-    pass_dict=patterns,
-    extra_check=scatter_upon_const_tensor_extra_check,
-)
 def scatter_upon_const_tensor(
     match: Match, shape, background_val, dtype, dim, selector, val
 ):
-    """
-    Match the pattern of full+scatter into a pointwise operation in joint graph.
+    """Rewrite full + single-index scatter into a pointwise where in joint graph.
 
-    TODO: Support tensor values for aten.scatter.src as well (scatter_add into
-    zeros is handled by scatter_add_upon_zeros below).
+    Covers all three single-index scatter ops:
+        scatter.value(full(c), dim, idx, v) -> where(idx == arange, v, c)
+        scatter.src(full(c), dim, idx, src) -> where(idx == arange, src, c)
+        scatter_add(full(c), dim, idx, src) -> where(idx == arange, c + src, c)
+
+    TODO: for unfused scatter_add, where can be slower than zeros + scatter_add;
+    gating per graph needs scheduler fusion info.
     """
     from torch._inductor import metrics
 
     # pyrefly: ignore  # bad-assignment
     metrics.num_matches_for_scatter_upon_const_tensor += 1
 
-    # Create a replacement that uses torch.where for the pointwise operation
+    op = match.output_node().target
+    out_dtype = dtype if dtype is not None else match.output_node().meta["val"].dtype
+
     def repl_fn(shape, background_val, dim, selector, val):
-        # Create a tensor of indices for the scatter dimension
-        length = shape[dim]
-        indices = torch.arange(length, device=selector.device, dtype=torch.int64)
-
-        # Reshape indices to have size 'length' at dim, then broadcast
-        view_shape = [1] * len(shape)
-        view_shape[dim] = length
-        indices_view = indices.view(*view_shape)
-
-        # Broadcast selector to match full tensor shape
-        selector_expanded = selector.expand(shape)
-
-        # Create a mask for where to scatter
-        mask = selector_expanded == indices_view
-
-        # Use torch.where to implement the scatter pointwise operation.
-        # When val and background_val are Python scalars, torch.where promotes
-        # the result to the default floating dtype (float32), which loses the
-        # const tensor's dtype. Cast back to dtype so the rewrite preserves
-        # aten.scatter.value semantics (the result has self's dtype, with the
-        # scalar value cast to it).
-        return torch.where(mask, val, background_val).to(dtype)
-
-    # replace the scatter operation with pointwise equivalent
-    # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
-
-
-def scatter_add_upon_zeros_extra_check(match: Match) -> bool:
-    selector_ft = match.kwargs["selector"].meta["val"]
-    # On CPU, the gather's per-element bounds check breaks inner-loop vectorization,
-    # making the where slower than zeros + scatter_add.
-    if not is_gpu(selector_ft.device.type):
-        return False
-
-    background_val = match.kwargs["background_val"]
-    # Only a +0 fill. Reject bool (False == 0 in Python), a symbolic fill (an fx Node)
-    # and -0.0 (eager keeps -0.0 at untouched slots).
-    if (
-        not isinstance(background_val, (int, float))
-        or isinstance(background_val, bool)
-        or background_val != 0
-        or math.copysign(1.0, background_val) < 0
-    ):
-        return False
-
-    src_ft = match.kwargs["src"].meta["val"]
-    if src_ft.dim() != selector_ft.dim() or not all(
-        statically_known_true(src_sz == selector_sz)
-        for src_sz, selector_sz in zip(src_ft.shape, selector_ft.shape)
-    ):
-        return False
-
-    return scatter_upon_const_tensor_extra_check(match)
-
-
-@register_graph_pattern(
-    CallFunction(
-        aten.scatter_add.default,
-        CallFunction(
-            aten.full,
-            KeywordArg("shape"),
-            KeywordArg("background_val"),
-            dtype=KeywordArg("dtype"),
-            # the replacement takes its device from selector; scatter_add requires it
-            # to match the full's
-            device=Ignored(),
-        ),
-        KeywordArg("dim"),
-        KeywordArg("selector"),
-        KeywordArg("src"),
-    ),
-    # pyrefly: ignore [bad-argument-type]
-    pass_dict=patterns,
-    extra_check=scatter_add_upon_zeros_extra_check,
-)
-def scatter_add_upon_zeros(
-    match: Match, shape, background_val, dtype, dim, selector, src
-):
-    """Replace scatter_add into zeros with a one-hot where when each output gets at most one value.
-
-    Example (gather backward):
-        scatter_add(zeros[T, V], -1, index[T, 1], grad[T, 1])
-        -> 0 + where(index == arange(V), grad, 0)
-
-    TODO: with no consumer to fuse into, the where is slower than zeros + scatter_add
-    (GB300, fp32 [4096, 151936] on dim -1: 0.92x; [151936, 4096] on dim 0: 0.67x).
-    Picking per graph needs to know whether the where fuses, i.e. the scheduler.
-    """
-    from torch._inductor import metrics
-
-    # pyrefly: ignore  # bad-assignment
-    metrics.num_matches_for_scatter_add_upon_zeros += 1
-
-    def repl_fn(shape, selector, src):
         length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
         positions = torch.arange(length, device=selector.device, dtype=torch.int64)
         positions = positions.view(*view_shape)
+        background = torch.full(
+            (), background_val, dtype=out_dtype, device=selector.device
+        )
 
-        # Gathering selector from the positions returns the same values while keeping
-        # scatter_add's out-of-bounds error check.
+        if op is aten.scatter.value:
+            value = torch.full((), val, dtype=out_dtype, device=selector.device)
+            return torch.where(selector.expand(shape) == positions, value, background)
+
+        # Gathering selector from positions returns the same values while keeping
+        # scatter.src / scatter_add's out-of-bounds error check.
         selector = torch.gather(positions.expand(shape), dim, selector)
-
-        # Add onto +0.0 as scatter_add does: a -0.0 src gives +0.0, and a NaN src the
-        # device add's NaN.
-        total = torch.zeros((), dtype=src.dtype, device=src.device)
-        total = total + torch.where(selector == positions, src, 0)
-
-        # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
-        return total.to(dtype)
+        scattered = background + val if op is aten.scatter_add.default else val
+        return torch.where(selector == positions, scattered, background)
 
     # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl_fn, [shape, selector, src])
+    match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+for _scatter_op in (
+    aten.scatter.value,
+    aten.scatter.src,
+    aten.scatter_add.default,
+):
+    register_graph_pattern(
+        CallFunction(
+            _scatter_op,
+            CallFunction(
+                aten.full,
+                KeywordArg("shape"),
+                KeywordArg("background_val"),
+                dtype=KeywordArg("dtype"),
+                # the replacement takes its device from selector; scatter requires it
+                # to match the full's
+                device=Ignored(),
+            ),
+            KeywordArg("dim"),
+            KeywordArg("selector"),
+            KeywordArg("val"),
+        ),
+        # pyrefly: ignore [bad-argument-type]
+        pass_dict=patterns,
+        extra_check=scatter_upon_const_tensor_extra_check,
+    )(scatter_upon_const_tensor)
