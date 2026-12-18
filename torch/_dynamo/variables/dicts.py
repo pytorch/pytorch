@@ -1183,20 +1183,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"{', default' if len(args) == 2 else ''})"
             ),
         )
-        value = self.items.get(key)
+        x = args[1] if len(args) == 2 else ConstantVariable.create(None)
+        if isinstance(self, OrderedDictVariable):
+            value = self.items.get(key)
+        else:
+            # dict_setdefault looks the key up and inserts into the slot it found
+            # with a single probe, so the key's __eq__ runs once per collision.
+            size = len(self.items)
+            value = self.items.setdefault(key, x)
+            if len(self.items) != size:
+                tx.output.side_effects.mutation(self)
+                return x
         if value is not None and type(value) is not variables.DeletedVariable:
             return value
-        else:
-            if len(args) == 1:
-                x = ConstantVariable.create(None)
-            else:
-                x = args[1]
-            tx.output.side_effects.mutation(self)
-            if isinstance(self, OrderedDictVariable):
-                # OrderedDict.setdefault looks up, then hashes again to insert.
-                key = HashableTracker(args[0])
-            self.items[key] = x
-            return x
+        tx.output.side_effects.mutation(self)
+        if isinstance(self, OrderedDictVariable):
+            # OrderedDict.setdefault looks up, then hashes again to insert.
+            key = HashableTracker(args[0])
+        self.items[key] = x
+        return x
 
     def dict_reversed(
         self,
