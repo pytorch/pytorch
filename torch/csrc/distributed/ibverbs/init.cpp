@@ -924,6 +924,177 @@ Args:
 Returns:
     QPInfo: Local endpoint descriptor.
 )")
+      .def(
+          "to_init",
+          &QueuePair::toInit,
+          py::arg("port") = 1,
+          py::kw_only(),
+          py::arg("access") = kQpAccess,
+          py::arg("pkey_index") = 0,
+          NoGil(),
+          R"(
+Transition the queue pair from ``RESET`` to ``INIT`` (``ibv_modify_qp``).
+
+Args:
+    port (int): 1-based physical port number (default: ``1``).
+    access (int): Bitmask of :class:`AccessFlags` for permitted remote operations
+        (default: ``DEFAULT_QP_ACCESS``).
+    pkey_index (int): Partition key table index (default: ``0``).
+)")
+      .def(
+          "to_rtr",
+          &QueuePair::toRtr,
+          py::arg("remote"),
+          py::arg("sgid_index"),
+          py::kw_only(),
+          py::arg("mtu") = std::nullopt,
+          py::arg("hop_limit") = 255,
+          py::arg("traffic_class") = 0,
+          py::arg("max_dest_rd_atomic") = std::nullopt,
+          py::arg("min_rnr_timer") = 12,
+          py::arg("sl") = 0,
+          NoGil(),
+          R"(
+Transition the queue pair from ``INIT`` to ``RTR`` (Ready to Receive).
+
+Args:
+    remote (QPInfo): Remote peer's :class:`QPInfo`.
+    sgid_index (int): Local GID table index on the bound port.
+    mtu (int | None): Path :class:`MTU` value (``1`` to ``5``).
+        ``None`` selects ``min(local_active_mtu, remote.mtu)``.
+    hop_limit (int): GRH / IPv6 hop limit (``0`` to ``255``, default: ``255``).
+    traffic_class (int): RoCE / GRH traffic class (DSCP+ECN byte, ``0`` to ``255``, default: ``0``).
+    max_dest_rd_atomic (int | None): Max incoming RDMA reads/atomics handled as responder.
+        ``None`` uses the local device's ``max_qp_rd_atom`` (clamped to ``255``).
+    min_rnr_timer (int): 5-bit InfiniBand minimum RNR NAK timer code (``0`` to ``31``,
+        ``ibv_qp_attr.min_rnr_timer``). Encodes the delay a peer waits after receiving
+        an RNR NAK before retrying: ``0`` = 655.36 ms, ``1`` = 0.01 ms,
+        ``12`` = 0.32 ms (default), ``31`` = 491.52 ms.
+    sl (int): 4-bit InfiniBand Service Level (``0`` to ``15``, default: ``0``).
+)")
+      .def(
+          "to_rts",
+          &QueuePair::toRts,
+          py::arg("psn") = 0,
+          py::kw_only(),
+          py::arg("timeout") = 14,
+          py::arg("retry_cnt") = 7,
+          py::arg("rnr_retry") = 7,
+          py::arg("max_rd_atomic") = std::nullopt,
+          NoGil(),
+          R"(
+Transition the queue pair from ``RTR`` to ``RTS`` (Ready to Send).
+
+Args:
+    psn (int): 24-bit starting send-queue PSN (``0`` to ``0xFFFFFF``, default: ``0``).
+        Must match the ``psn`` advertised to the peer in :meth:`local_info`.
+    timeout (int): 5-bit InfiniBand local ACK timeout exponent (``0`` to ``31``,
+        ``ibv_qp_attr.timeout``). ``0`` means infinite timeout; ``1`` to ``31``
+        specify ``4.096 us * 2**timeout`` (default ``14`` is ~67.1 ms; ``18`` is ~1.07 s).
+    retry_cnt (int): 3-bit transport retry count (``0`` to ``7``, default: ``7``)
+        on ACK timeout or sequence errors before entering error state.
+    rnr_retry (int): 3-bit Receiver Not Ready (RNR) retry count (``0`` to ``7``,
+        default: ``7``). ``0`` to ``6`` specify a finite count; ``7`` means infinite retries.
+    max_rd_atomic (int | None): Max outstanding RDMA reads/atomics initiated by this QP.
+        ``None`` uses the local device's ``max_qp_init_rd_atom`` (clamped to ``255``).
+)")
+      .def(
+          "post_write",
+          &QueuePair::postWrite,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("length"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::kw_only(),
+          py::arg("imm") = std::nullopt,
+          py::arg("signaled") = true,
+          NoGil(),
+          R"(
+Post an RDMA Write (or Write with Immediate) work request (``ibv_post_send``).
+
+Args:
+    wr_id (int): 64-bit caller-chosen work request identifier.
+    local_addr (int): Local IOVA within a registered :class:`MemoryRegion`.
+    length (int): Transfer size in bytes (may be ``0``).
+    lkey (int): Local memory region ``lkey``.
+    remote_addr (int): Remote IOVA within the peer's :class:`MemoryRegion`.
+    rkey (int): Remote memory region ``rkey``.
+    imm (int | None): Optional 32-bit unsigned immediate value in host byte order.
+        When set, posts ``IBV_WR_RDMA_WRITE_WITH_IMM`` and consumes one remote receive WQE.
+    signaled (bool): If ``True`` (default), request a send CQ completion.
+)")
+      .def(
+          "post_read",
+          &QueuePair::postRead,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("length"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::kw_only(),
+          py::arg("signaled") = true,
+          NoGil(),
+          R"(
+Post an RDMA Read work request (``IBV_WR_RDMA_READ``).
+
+Args:
+    wr_id (int): 64-bit caller-chosen work request identifier.
+    local_addr (int): Local destination IOVA.
+    length (int): Positive transfer size in bytes.
+    lkey (int): Local memory region ``lkey``.
+    remote_addr (int): Remote source IOVA.
+    rkey (int): Remote memory region ``rkey``.
+    signaled (bool): If ``True`` (default), request a send CQ completion.
+)")
+      .def(
+          "post_fetch_add",
+          &QueuePair::postFetchAdd,
+          py::arg("wr_id"),
+          py::arg("local_addr"),
+          py::arg("lkey"),
+          py::arg("remote_addr"),
+          py::arg("rkey"),
+          py::arg("add"),
+          py::kw_only(),
+          py::arg("signaled") = true,
+          NoGil(),
+          R"(
+Post a 64-bit atomic Fetch-and-Add work request (``IBV_WR_ATOMIC_FETCH_AND_ADD``).
+
+Writes the previous remote 64-bit value into ``local_addr``.
+
+Args:
+    wr_id (int): 64-bit caller-chosen work request identifier.
+    local_addr (int): Local 8-byte destination IOVA.
+    lkey (int): Local memory region ``lkey``.
+    remote_addr (int): 8-byte-aligned remote target IOVA.
+    rkey (int): Remote memory region ``rkey``.
+    add (int): 64-bit unsigned value to add atomically.
+    signaled (bool): If ``True`` (default), request a send CQ completion.
+)")
+      .def(
+          "post_recv",
+          &QueuePair::postRecv,
+          py::arg("wr_id"),
+          py::arg("addr") = 0,
+          py::arg("length") = 0,
+          py::arg("lkey") = 0,
+          NoGil(),
+          R"(
+Post a receive work request (``ibv_post_recv``).
+
+Required on the responder side to consume incoming ``post_write(..., imm=...)``
+operations. Pass ``length=0`` (the default) for a zero-SGE receive.
+
+Args:
+    wr_id (int): 64-bit caller-chosen work request identifier.
+    addr (int): Local buffer IOVA (ignored when ``length == 0``).
+    length (int): Receive buffer length in bytes (default: ``0``).
+    lkey (int): Local memory region ``lkey`` (ignored when ``length == 0``).
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](QueuePair& qp, py::args) {
         py::gil_scoped_release release;
