@@ -418,6 +418,44 @@ if __name__ == "__main__":
         self.assertLessEqual(util, 100.0)
 
     @unittest.skipIf(not HAS_PYZES, "pyzes is required for this test")
+    def test_utilization_monitors_compute_engine_group(self):
+        # ZES_ENGINE_GROUP_ALL under-reports GPU activity on some drivers
+        # (e.g. ~11% while the compute group is at 96-99%), which makes
+        # torch.xpu.utilization() wrong rather than merely imprecise.
+        # The engine handle must be a compute group when one exists.
+        import pyzes
+        from ctypes import byref, c_uint32
+
+        engine_handle = torch.xpu._get_zes_engine_handle()
+        props = pyzes.zes_engine_properties_t()
+        props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
+        self.assertEqual(
+            pyzes.zesEngineGetProperties(engine_handle, byref(props)),
+            pyzes.ZE_RESULT_SUCCESS,
+        )
+
+        device_handle = torch.xpu._cached_zes_device_infos[0].device_handle
+        count = c_uint32(0)
+        pyzes.zesDeviceEnumEngineGroups(device_handle, byref(count), None)
+        handles = (pyzes.zes_engine_handle_t * count.value)()
+        pyzes.zesDeviceEnumEngineGroups(device_handle, byref(count), handles)
+        has_compute_group = False
+        for eng_handle in handles:
+            eng_props = pyzes.zes_engine_properties_t()
+            eng_props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
+            rc = pyzes.zesEngineGetProperties(eng_handle, byref(eng_props))
+            if rc != pyzes.ZE_RESULT_SUCCESS:
+                continue
+            if eng_props.type in (
+                pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL,
+                pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
+            ):
+                has_compute_group = True
+
+        if has_compute_group:
+            self.assertNotEqual(props.type, pyzes.ZES_ENGINE_GROUP_ALL)
+
+    @unittest.skipIf(not HAS_PYZES, "pyzes is required for this test")
     def test_memory_usage_returns_float(self):
         try:
             mem_usage = torch.xpu.memory_usage()
