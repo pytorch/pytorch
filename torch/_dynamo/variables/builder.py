@@ -3606,10 +3606,75 @@ class VariableBuilder:
                     VariableBuilder(self.tx, inner_source)(inner_value)
                 )
 
+        aot_utils = torch._functorch._aot_autograd.utils
+        hooks = aot_utils.top_saved_tensors_hooks()
+        claimed_keys = (
+            aot_utils.saved_tensors_hooks_input_keys(hooks[0])
+            if aot_utils.saved_tensors_hooks_are_inlineable(hooks)
+            and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            else frozenset()
+        )
+        mark = "_dynamo_saved_tensors_hooks_input"
+        mark_takes_effect = False
+        if claimed_keys and is_traceable_wrapper_subclass(value):
+            # A subclass input is never handed to the hooks (see `owns_storage`),
+            # and its type guards keep its graph from being reused for a plain
+            # tensor, so its mark needs no guard (a serialized subclass does not
+            # carry the mark). An AsyncCollectiveTensor has no type guard, so its
+            # graph would be reused for the plain tensor it resolves to, its
+            # inner tensor: when that carries a claimed key, it must not own its
+            # storage, or it recompiles.
+            inner = getattr(value, "elem", None) if is_polymorphic_act else None
+            if getattr(inner, mark, None) in claimed_keys:
+                guard = functools.partial(
+                    GuardBuilder.OWNS_STORAGE_MATCH, expected=False
+                )
+                install_guard(source.make_guard(guard))
+            if any(getattr(t, mark, None) in claimed_keys for t in (value, inner)):
+                torch._logging.warning_once(
+                    log,
+                    "saved tensors hooks: a marked tensor subclass input is not "
+                    "handed to the hooks",
+                )
+        elif claimed_keys:
+            # The inlined hooks claim keys, so an input's mark (see
+            # `mark_saved_tensors_hooks_input`) decides whether they see it:
+            # guard on its presence and value and, for a claimed key, on
+            # whether the input owns its storage, without which the mark has
+            # no effect. Without such hooks (or under compiled autograd, which
+            # does not inline them) the mark has no effect and needs no guard.
+            if not hasattr(value, mark):
+                install_guard(
+                    source.make_guard(
+                        functools.partial(GuardBuilder.HASATTR, attr=mark)
+                    )
+                )
+            else:
+                install_guard(
+                    AttrSource(source, mark).make_guard(GuardBuilder.EQUALS_MATCH)
+                )
+                if getattr(value, mark) in claimed_keys:
+                    mark_takes_effect = aot_utils.owns_storage(value)
+                    guard = functools.partial(
+                        GuardBuilder.OWNS_STORAGE_MATCH, expected=mark_takes_effect
+                    )
+                    install_guard(source.make_guard(guard))
+                    if not mark_takes_effect:
+                        torch._logging.warning_once(
+                            log,
+                            "saved tensors hooks: a marked input is not handed to "
+                            "the hooks, because it is not a plain strided tensor "
+                            "that densely fills its storage from its beginning to "
+                            "its end (a clone of a strided tensor does)",
+                        )
+                        log.debug("saved tensors hooks: %s not handed", source.name)
+
         self.tx.output.input_source_to_var[source] = tensor_variable
         if "tensor_dict" in tensor_proxy.node.meta:
             raise AssertionError("tensor_dict already exists in tensor_proxy node meta")
         tensor_proxy.node.meta["tensor_dict"] = _extract_tensor_dict(value)
+        if mark_takes_effect:
+            tensor_proxy.node.meta["tensor_dict"][mark] = getattr(value, mark)
 
         # Note: this information is conveyed via subclass_type now
         # type: ignore[attr-defined]

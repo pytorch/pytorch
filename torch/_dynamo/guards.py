@@ -489,6 +489,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___get_current_stream": get_current_stream,
             "___cow_tensor_matches": _cow_tensor_matches,
             "___has_no_tangent": _has_no_tangent,
+            "___owns_storage": torch._functorch._aot_autograd.utils.owns_storage,
             "__math_isnan": math.isnan,
             "__numpy_isnan": None if np is None else np.isnan,
             "inf": float("inf"),
@@ -540,12 +541,15 @@ _LIVE_SAVED_TENSORS_HOOKS = object()
 
 def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | None:
     """
-    What AUTOGRAD_SAVED_TENSORS_HOOKS compares, named by content rather than id.
+    What AUTOGRAD_SAVED_TENSORS_HOOKS compares, named by content rather than id:
+    each hook graph's code, and the keys the pack hook claims for
+    ``torch._dynamo.mark_saved_tensors_hooks_input``.
 
-    A hook graph whose code does not pin down what it computes gets a None part,
-    which a serialized guard never accepts.
+    A hook graph whose code does not pin down what it computes, and malformed
+    claimed keys, get a None part, which a serialized guard never accepts.
     """
     from torch._functorch._aot_autograd.autograd_cache import check_node_safe
+    from torch._functorch._aot_autograd.utils import saved_tensors_hooks_input_keys
 
     if not torch._functorch._aot_autograd.utils.saved_tensors_hooks_are_inlineable(
         hooks
@@ -570,6 +574,14 @@ def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | Non
             parts.append(None)
             continue
         parts.append(h.hexdigest())
+    # The keys the pack hook claims change which inputs it is handed.
+    try:
+        claimed = saved_tensors_hooks_input_keys(hooks[0])
+    except exc.UserError:
+        parts.append(None)
+    else:
+        if claimed:
+            parts.append(hashlib.sha256(repr(sorted(claimed)).encode()).hexdigest())
     return tuple(parts)
 
 
@@ -2388,6 +2400,37 @@ class GuardBuilder(GuardBuilderBase):
             return check_dtensor_spec(x, expected)
 
         code = f"__dtensor_spec_{id(guard_fn)}"
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
+        eval_fn=lambda value, metadata: (
+            isinstance(value, torch.Tensor)
+            and torch._functorch._aot_autograd.utils.owns_storage(value) == metadata
+        ),
+    )
+    def OWNS_STORAGE_MATCH(self, guard: Guard, expected: bool | None = None) -> None:
+        # Whether the tensor is a plain strided tensor that densely fills its
+        # storage from its beginning to its end, which decides whether its
+        # `torch._dynamo.mark_saved_tensors_hooks_input` mark takes effect.
+        # expected is bound into the guard rather than read from the value,
+        # which is a stand-in when the guard is rebuilt from saved state.
+        if expected is None:
+            raise AssertionError("expected must not be None for OWNS_STORAGE_MATCH")
+        owns_storage = torch._functorch._aot_autograd.utils.owns_storage
+
+        def guard_fn(x: object) -> bool:
+            return isinstance(x, torch.Tensor) and owns_storage(x) == expected
+
+        code = [f"___owns_storage({self.arg_ref(guard)}) == {expected!r}"]
+        self._set_guard_export_info(guard, code)
+        # Python: owns_storage reads the storage size, natively for a plain
+        # contiguous tensor (about a microsecond, against about ten for the
+        # full check).
         self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )

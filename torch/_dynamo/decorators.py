@@ -1495,6 +1495,99 @@ def mark_static_address(t: Any, guard: bool = False) -> None:
         t._dynamo_static_input_type = "unguarded"  # type: ignore[attr-defined]
 
 
+@forbid_in_graph
+def mark_saved_tensors_hooks_input(t: Any, /, key: str) -> None:
+    """
+    Marks an input tensor of a compiled graph for the inlined saved tensors
+    hooks that claim ``key``. A pair of hooks claims keys through its pack
+    GraphModule: ``pack_gm.meta["saved_tensors_hooks_input_keys"]``, a tuple,
+    list, set or frozenset of non-empty strings.
+
+    When backward saves the marked input, or a view of it computed from it in
+    the graph, claiming hooks are handed it in every
+    ``torch._functorch.config.saved_tensors_hooks_filtering_mode``, and the
+    saved node gets ``node.meta["saved_tensors_hooks_input"] = True``, which a
+    hook reads through the saved tensor hook context
+    (``torch._functorch._aot_autograd.graph_compile._get_saved_tensor_hook_context()``,
+    private and subject to change). Other hooks see the input as before, and
+    tensors that merely share its storage are not affected.
+
+    The mark is ignored, so the input is treated as unmarked, where PyTorch
+    cannot show that backward may read what the hooks return instead:
+
+    - the input is not a plain tensor that densely fills its storage from its
+      beginning to its end, or the saved view does not fill all of it;
+    - the traced unpack hook does not return a tensor with the saved tensor's
+      dtype, device, conjugate and negative bits, size, strides, storage
+      offset and storage size (with a warning);
+    - the compiled forward writes to the input, in the graph or after it;
+    - an autograd.Function traced by Dynamo saves or stashes the input, itself
+      or as a view: besides ``ctx.saved_tensors``, its backward may read it
+      live (through ctx attributes, other objects or globals), which tracing
+      does not tell apart;
+    - for every input: the compiled backward writes anything in place; a
+      compiled graph changes tensor metadata in place (such as with
+      ``as_strided_`` or ``y.data = x``); an input's metadata changes after
+      the forward (such as with ``transpose_``); a write's target is unknown;
+      or the graph calls an autograd.Function that Dynamo does not trace
+      (``allow_in_graph``).
+
+    Not detected, so backward sees the packed value as for any hooked tensor: a
+    copy of such an input that the compiler removes or recomputes from it
+    (``x * 1.0``, a clone); a tensor that code AOTAutograd traces without
+    Dynamo keeps for backward without saving it (a custom op's
+    ``setup_context``, a C++ autograd kernel, a composite kernel that calls an
+    autograd.Function, or an ``allow_in_graph`` function, through ctx,
+    ``saved_data`` or a closure); and mutations outside the compiled graphs.
+
+    While the inlined hooks claim keys, a graph compiled for a marked tensor is
+    reused only for tensors with the same mark that, for a claimed key, also
+    agree on whether they densely fill their storage, and one compiled for an
+    unmarked tensor is not reused for a marked one. Guard filters that keep
+    only tensor guards, such as ``torch.compiler.keep_tensor_guards_unsafe``,
+    drop these guards too, and with
+    ``torch._dynamo.config.use_recursive_dict_tags_for_guards`` a mark set on a
+    module's tensor after its first compiled call may go unseen.
+
+    Claims are part of the hook pair, like its graphs: Dynamo reads them when
+    it first sees the hooks, and later valid changes have no effect (with a
+    warning), since compiled graphs are reused for the same hook objects;
+    install new hooks instead. Malformed claims raise a Dynamo ``UserError``,
+    which ``fullgraph=True`` surfaces; otherwise PyTorch logs a warning and
+    Dynamo runs the frame eagerly. Marking a tensor again with the same key
+    does nothing; marking it with a different key raises a ``ValueError``.
+
+    As for any hooked tensor, backward sees a handed input as packed during
+    forward, without a version check, and the hooks may be traced more than
+    once. The hooks run as a traced graph, not as Python: side effects such as
+    I/O must be done by custom ops. For a marked tensor the unpack hook is
+    traced before the pack hook is inlined, so the forward graph it sees
+    through the hook context does not contain that tensor's pack nodes yet. A
+    handed input's packed form may be a donated buffer: a second backward with
+    ``retain_graph=True`` then needs
+    ``torch._functorch.config.donated_buffer = False``.
+
+    Only inputs that reach AOTAutograd as plain user inputs are covered, not
+    separately lifted parameters and buffers, tensor subclass inputs,
+    synthetic bases, export or compiled autograd.
+    """
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(
+            f"mark_saved_tensors_hooks_input expects a tensor but received {type(t)}"
+        )
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a string, got {type(key)}")
+    if not key:
+        raise ValueError("key must be a non-empty string")
+    existing = getattr(t, "_dynamo_saved_tensors_hooks_input", None)
+    if existing is not None and existing != key:
+        raise ValueError(
+            f"tensor is already marked with key {existing!r}, "
+            f"cannot mark it with {key!r}"
+        )
+    t._dynamo_saved_tensors_hooks_input = key  # type: ignore[attr-defined]
+
+
 def _patch_einops_symint_compat(einops_mod: Any) -> None:
     """Backport the SymInt lru_cache fix from einops 0.7.0 into einops <= 0.6.1."""
     for name in ("_reconstruct_from_shape", "_prepare_transformation_recipe"):
