@@ -247,3 +247,32 @@ jobs:
           name: docker-builds-artifacts-${{ matrix.docker-image-name }}
           retention-days: 14
           path: ./docker-builds-output-${{ matrix.docker-image-name }}.txt
+
+      # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
+      # layers let it deduplicate what an image shares with its previous builds.
+      # Last, so a failure or a slow push never affects the steps above.
+      - name: Login to Hugging Face Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: cr.hf.co
+          # Ignored by cr.hf.co, the token identifies the user
+          username: pytorch
+          password: ${{ secrets.HF_TOKEN }}
+
+      - name: Push image to Hugging Face (experimental)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          ECR_DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
+          DOCKER_TAG: ${{ steps.tag.outputs.docker-tag }}
+          IMAGE_NAME: ${{ matrix.docker-image-name }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          # The tag is the .ci/docker tree hash, so an existing tag already holds this build
+          SKIP_IF_EXISTS: "1"
+        shell: bash
+        run: |
+          bash .github/scripts/push_to_hf_registry.sh "${ECR_DOCKER_IMAGE}" \
+            "cr.hf.co/pytorch/ci-image:${IMAGE_NAME}-${DOCKER_TAG}" "${IMAGE_NAME}"
