@@ -534,6 +534,10 @@ _f8_f8_bf16_rowwise_grouped_mm(
       const std::optional<Tensor>& bias,
       bool use_fast_accum,
       Tensor& out) {
+  TORCH_CHECK_VALUE(
+      scaled_mm_arch_allowed(/*sm90_only*/ true, /*sm100_only*/ false),
+      "Rowwise grouped GEMM is only supported on CUDA devices with "
+      "compute capability 9.0, or ROCm MI300+");
   // FP8 per-tensor and per-row scaling expect fp32 scales.
   TORCH_CHECK_VALUE(scale_a.scalar_type() == kFloat && scale_b.scalar_type() == kFloat,
       "For grouped FP8 rowwise, both scales must be float32 tensors");
@@ -992,10 +996,6 @@ TORCH_IMPL_FUNC(_scaled_grouped_mm_cuda_v2_out)(
     }
     // RowWise uses in-tree CUTLASS on CUDA and MSLK on ROCm.
     case ScaledGemmImplementation::ROWWISE_ROWWISE: {
-      TORCH_CHECK_VALUE(
-          scaled_mm_arch_allowed(/*sm90_only*/ true, /*sm100_only*/ true),
-          "Rowwise grouped GEMM is only supported on CUDA devices with "
-          "compute capability = [9.0, 10.0], or ROCm MI300+");
       const int scale_multiplier = (mat_a.dim() == 2 && mat_b.dim() == 2) ? offs->size(0) : 1;
       _check_scales_fp8_rowwise(mat_a, scale_a[0], 0 /* dim */ , 0 /* arg_idx */, scale_multiplier);
       _check_scales_fp8_rowwise(mat_b, scale_b[0], 1 /* dim */ , 1 /* arg_idx */, scale_multiplier);
