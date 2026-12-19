@@ -17,6 +17,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_BF16_ATOMICS,
     PLATFORM_SUPPORTS_HALF_ATOMICS,
+    SM80OrLater,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -2937,6 +2938,14 @@ class TestSparseCSRDevice(TestCase):
                                                                                  itertools.product([True, False], repeat=4)):
             run_test(n, k, upper, unitriangular, transpose, zero)
 
+    skip_sampled_addmm_low_precision_pre_sm80 = decorateIf(
+        unittest.skip("Reduced-precision sampled_addmm tests require SM80 or later on CUDA"),
+        lambda p: p["dtype"] in (torch.float16, torch.bfloat16)
+        and torch.device(p["device"]).type == "cuda"
+        and not TEST_WITH_ROCM
+        and not SM80OrLater,
+    )
+
     @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
     @dtypesIfCUDA(*floating_and_complex_types_and(torch.half, torch.bfloat16))
     @dtypesIfXPU(*floating_and_complex_types_and(torch.half, torch.bfloat16))
@@ -2944,11 +2953,8 @@ class TestSparseCSRDevice(TestCase):
                         torch.float64: 1e-8, torch.complex128: 1e-8})
     @toleranceOverride({torch.float16: tol(atol=1e-3, rtol=1.6e-2),
                         torch.bfloat16: tol(atol=1e-2, rtol=1.6e-2)})
+    @skip_sampled_addmm_low_precision_pre_sm80
     def test_sampled_addmm(self, device, dtype):
-        if dtype in (torch.half, torch.bfloat16) and torch.cuda.is_available() and \
-                torch.cuda.get_device_capability()[0] < 8:
-            self.skipTest("cuSPARSE SDDMM fp16/bf16 requires compute capability >= 8.0")
-
         def run_test(c, a, b, op_a, op_b, *, alpha=None, beta=None):
             if dtype.is_complex:
                 alpha = random.random() + 0.3j if alpha is None else alpha
@@ -3031,11 +3037,8 @@ class TestSparseCSRDevice(TestCase):
                         torch.float64: 1e-8, torch.complex128: 1e-8})
     @toleranceOverride({torch.float16: tol(atol=1e-3, rtol=1.6e-2),
                         torch.bfloat16: tol(atol=1e-2, rtol=1.6e-2)})
+    @skip_sampled_addmm_low_precision_pre_sm80
     def test_sampled_addmm_autograd(self, device, dtype):
-        if dtype in (torch.half, torch.bfloat16) and torch.cuda.is_available() and \
-                torch.cuda.get_device_capability()[0] < 8:
-            self.skipTest("cuSPARSE SDDMM fp16/bf16 requires compute capability >= 8.0")
-
         from torch.testing._internal.common_methods_invocations import sample_inputs_sparse_sampled_addmm
 
         samples = list(sample_inputs_sparse_sampled_addmm(None, device, dtype, requires_grad=True))
