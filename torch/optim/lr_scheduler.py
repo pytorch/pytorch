@@ -236,7 +236,16 @@ class LRScheduler:
         raise NotImplementedError
 
     def step(self, epoch: int | None = None) -> None:
-        """Step the scheduler.
+        """Advance the schedule and update each optimizer parameter group's learning rate.
+
+        Each call without arguments increments :attr:`last_epoch` by one, so
+        despite its name it counts calls to this method rather than epochs. For
+        example, with :class:`~torch.optim.lr_scheduler.StepLR` and
+        ``step_size=10``, calling this method after each optimizer step decays
+        the learning rate every 10 optimizer steps, even within a single epoch.
+
+        The optimizer uses the updated learning rates on its next step.
+        Use :meth:`get_last_lr` to inspect them.
 
         Args:
             epoch (int, optional):
