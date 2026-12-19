@@ -8,7 +8,7 @@ import unittest
 import torch
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import run_and_get_code, run_fw_bw_and_get_code
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import (
@@ -16,6 +16,8 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     requires_gpu,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
+from torch.utils.checkpoint import checkpoint
 
 
 # ───────────────────────────────────────────────────────────────
@@ -463,6 +465,30 @@ class TestDropoutAlignRandomEager(InductorTestCase):
         device = torch.device(GPU_TYPE)
         shape = (BATCH, SEQ_LEN, HIDDEN_DIM)
         self._run_primitive_random_parity("randint", device, shape)
+
+    @requires_cuda_and_triton
+    @config.patch(align_random_eager=False, use_rand4x=True)
+    def test_checkpoint_recompute_dropout_mask_differs_from_forward_rand4x(self):
+        # rand4x is used by the 1-D recompute kernel but not the 2-D forward kernel, so
+        # backward applies a different dropout mask (#201046). If assertNotEqual fails,
+        # the recompute is fixed: switch to assertEqual, rename the test and consider
+        # turning use_rand4x back on. If an assertIn fails, the kernels changed and the
+        # test no longer reproduces the bug: update the test, not the flag.
+        device = torch.device(GPU_TYPE)
+
+        def block(t):
+            t = t.transpose(1, 2).contiguous()
+            return torch.nn.functional.dropout(t, DROPOUT_P, training=True)
+
+        fn = torch.compile(lambda t: checkpoint(block, t, use_reentrant=False))
+        x = torch.ones((8, 64, 4096), device=device, requires_grad=True)
+        _set_seed(BASE_SEED)
+        y, (fwd_code, bwd_code) = run_fw_bw_and_get_code(lambda: fn(x))
+        self.assertIn("tl.rand(", fwd_code)
+        self.assertIn("triton_helpers.rand4x", bwd_code)
+        fwd = y != 0
+        rec = x.grad.transpose(1, 2) != 0
+        self.assertNotEqual(rec, fwd)
 
     # ───────────────────────────────────────────────────────────
     # nn.Dropout as primitive RNG consumer (should PASS)
