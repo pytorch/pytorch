@@ -5411,27 +5411,43 @@ def lookup_backend(test_name):
 
 def wrap_test_class(orig_cls):
     dct = orig_cls.__dict__.copy()
+    # Device-instantiated test classes append a `_<device_type>` suffix to each
+    # test method (e.g. `test_function_cuda`). Normalize back to the generic
+    # name so the skip/xfail/backend lookups below, which are keyed on generic
+    # names, still apply to device-specific variants.
+    device_type = (
+        orig_cls._resolved_device_type()
+        if hasattr(orig_cls, "_resolved_device_type")
+        else getattr(orig_cls, "device_type", None)
+    )
+    device_suffix = f"_{device_type}" if device_type else ""
+
+    def generic_name(name):
+        if device_suffix and name.endswith(device_suffix):
+            return name[: -len(device_suffix)]
+        return name
+
     for name in list(dct.keys()):
         fn = dct[name]
-        if not callable(fn) or name in skipped_tests:
+        if not callable(fn) or generic_name(name) in skipped_tests:
             continue
         elif (
-            xfail_re.match(name)
-            or name in xfail_by_backend["ca_eager"]
-            or name in xfail_divergence_from_eager
+            xfail_re.match(generic_name(name))
+            or generic_name(name) in xfail_by_backend["ca_eager"]
+            or generic_name(name) in xfail_divergence_from_eager
         ):
             dct[name] = unittest.expectedFailure
         elif name.startswith("test_"):
-            backend = lookup_backend(name)
+            backend = lookup_backend(generic_name(name))
             if not HAS_GPU_AND_TRITON and backend == "inductor":
                 continue
             compiler_fn = make_compiler_fn(
                 backend=backend,
-                fullgraph=name not in known_graph_breaks_tests,
+                fullgraph=generic_name(name) not in known_graph_breaks_tests,
             )
             ctx_fns = [
                 functools.partial(compiled_autograd._enable, compiler_fn),
-                test_contexts.get(name, contextlib.nullcontext),
+                test_contexts.get(generic_name(name), contextlib.nullcontext),
             ]
             dct[name] = make_wrapped(fn, ctx_fns)
 
@@ -5813,6 +5829,12 @@ FuncTorchHigherOrderOpTestsWithCompiledAutograd = wrap_test_class(
 )
 ActivationCheckpointingTestsWithCompiledAutograd = wrap_test_class(
     test_higher_order_ops.ActivationCheckpointingTests
+)
+globals().update(
+    {
+        device_cls.__name__ + "WithCompiledAutograd": wrap_test_class(device_cls)
+        for device_cls in test_higher_order_ops.get_higher_order_ops_device_test_classes()
+    }
 )
 
 if torch.distributed.is_available() and HAS_GPU_AND_TRITON:
