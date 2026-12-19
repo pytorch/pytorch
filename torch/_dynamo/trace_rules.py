@@ -2332,6 +2332,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch.relu",
         "torch.remainder",
         "torch.renorm",
+        "torch.repeat",
         "torch.repeat_interleave",
         "torch.reshape",
         "torch.resolve_conj",
