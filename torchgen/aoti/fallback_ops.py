@@ -249,4 +249,5 @@ aten_shimified_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = {
     "aten.repeat_interleave.self_Tensor": {"since": "TORCH_VERSION_2_16_0"},
     "aten.repeat_interleave.self_int": {"since": "TORCH_VERSION_2_16_0"},
     "aten.roll.default": {"since": "TORCH_VERSION_2_16_0"},
+    "aten.empty.memory_format": {"since": "TORCH_VERSION_2_17_0"},
 }

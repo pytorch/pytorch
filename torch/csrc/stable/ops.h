@@ -553,11 +553,15 @@ inline uint32_t get_num_threads() {
 ///
 /// Minimum compatible version: PyTorch 2.10.
 ///
+/// @note Targeting PyTorch 2.17 or later via TORCH_TARGET_VERSION reduces
+///       host-side call overhead by using a typed C shim. Targets from 2.10
+///       through 2.16 use boxed dispatch.
+///
 /// @param size The desired size of the output tensor.
 /// @param dtype Optional scalar type for the tensor elements.
 /// @param layout Optional memory layout (e.g., strided, sparse).
 /// @param device Optional device to place the tensor on.
-/// @param pin_memory Optional flag to use pinned memory (for CUDA tensors).
+/// @param pin_memory Optional flag to allocate the CPU tensor in pinned memory.
 /// @param memory_format Optional memory format for the tensor.
 /// @return A new uninitialized tensor with the specified properties.
 inline torch::stable::Tensor empty(
@@ -568,6 +572,35 @@ inline torch::stable::Tensor empty(
     std::optional<bool> pin_memory = std::nullopt,
     std::optional<torch::headeronly::MemoryFormat> memory_format =
         std::nullopt) {
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+  int32_t dtype_val = dtype
+      ? torch::stable::detail::to<int32_t>(torch::stable::detail::from(*dtype))
+      : 0;
+  int32_t layout_val = layout
+      ? torch::stable::detail::to<int32_t>(torch::stable::detail::from(*layout))
+      : 0;
+  int32_t device_type = device
+      ? torch::stable::detail::to<int32_t>(
+            torch::stable::detail::from(device->type()))
+      : 0;
+  int32_t pin_memory_val = pin_memory.value_or(false);
+  int32_t memory_format_val = memory_format
+      ? torch::stable::detail::to<int32_t>(
+            torch::stable::detail::from(*memory_format))
+      : 0;
+  AtenTensorHandle ret0 = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_aten_empty_memory_format(
+      size.data(),
+      static_cast<int64_t>(size.size()),
+      dtype ? &dtype_val : nullptr,
+      layout ? &layout_val : nullptr,
+      device ? &device_type : nullptr,
+      device ? device->index() : 0,
+      pin_memory ? &pin_memory_val : nullptr,
+      memory_format ? &memory_format_val : nullptr,
+      &ret0));
+  return torch::stable::Tensor(ret0);
+#else
   const auto num_args = 6;
   std::array<StableIValue, num_args> stack{
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
@@ -584,6 +617,7 @@ inline torch::stable::Tensor empty(
   STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
       "aten::empty", "memory_format", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
+#endif
 }
 
 /// Stable version of the empty_strided op.
