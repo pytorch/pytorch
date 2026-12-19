@@ -1039,6 +1039,7 @@ elseif(USE_CUDA)
         "${TORCH_SRC_DIR}/csrc/distributed/c10d/cuda/utils.cpp"
         "${_nvshmem_nccl_dir}/NCCLGroupComm.cpp"
         "${_nvshmem_nccl_dir}/NVSHMEMSymmetricMemory.cpp"
+        "${_nvshmem_nccl_dir}/ShmemDeviceState.cpp"
         "${_nvshmem_nccl_dir}/nvshmem_extension.cu"
         "${TORCH_SRC_DIR}/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemoryKernels.cu"
         "${TORCH_SRC_DIR}/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryUtils.cpp"
