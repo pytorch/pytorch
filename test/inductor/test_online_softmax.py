@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import math
 import os
 import unittest
@@ -40,6 +41,130 @@ def _prepare_softmax(x, dim):
     xmax = x.amax(dim=dim, keepdim=True)
     xsum = (x - xmax).exp().sum(dim=dim, keepdim=True)
     return xmax, xsum
+
+
+class _OnlineSoftmaxScheduling(TritonScheduling):
+    """A Triton-like out-of-tree backend that declares online-softmax support."""
+
+    backend_features = OrderedSet(
+        [*TritonScheduling.backend_features, BackendFeature.ONLINE_SOFTMAX]
+    )
+
+
+class _NoOnlineSoftmaxScheduling(TritonScheduling):
+    """A Triton-like out-of-tree backend that does not declare the feature."""
+
+
+@contextlib.contextmanager
+def _registered_backend(device_type, scheduling_cls):
+    """Register ``scheduling_cls`` for ``device_type`` for the scope of a test.
+
+    This simulates an out-of-tree backend (e.g. privateuseone standing in for an
+    NPU). device_codegens and the companion registries are patched so the
+    registration is torn down afterwards and cannot leak into other tests.
+    """
+    from torch._inductor.codegen.common import (
+        custom_backend_codegen_configs,
+        custom_backend_passes,
+        device_codegens,
+        init_backend_registration,
+        register_backend_for_device,
+    )
+
+    init_backend_registration()
+    cpu_codegen = device_codegens["cpu"]
+    with (
+        mock.patch.dict(device_codegens),
+        mock.patch.dict(custom_backend_codegen_configs),
+        mock.patch.dict(custom_backend_passes),
+    ):
+        register_backend_for_device(
+            device_type,
+            scheduling_cls,
+            cpu_codegen.wrapper_codegen,
+            cpu_codegen.cpp_wrapper_codegen,
+            cpu_codegen.fx_wrapper_codegen,
+        )
+        yield
+
+
+class TestOnlineSoftmaxBackendFeature(TestCase):
+    """Online-softmax support is opt-in per backend, never inherited.
+
+    Regression coverage for the backend-feature gate change: ONLINE_SOFTMAX
+    used to live on the shared ``TritonScheduling`` base, so every inheriting
+    backend (mtia, out-of-tree Triton backends, ...) claimed a capability it
+    had not implemented. Support is now declared per device in
+    ``get_backend_features``, and the post-grad gate checks only that feature.
+    """
+
+    # device_type -> (scheduling_with_feature, expected). cuda/xpu get the
+    # feature from the hardcoded branch in get_backend_features; the external
+    # backend gets it from its scheduling class attribute; meta has no
+    # scheduler so it must claim nothing. None means "do not register".
+    @parametrize(
+        "device_type,scheduling_cls,expected",
+        [
+            ("cuda", None, True),
+            ("xpu", None, True),
+            ("meta", None, False),
+            ("cpu", None, False),
+            ("privateuseone", _OnlineSoftmaxScheduling, True),
+            ("privateuseone", _NoOnlineSoftmaxScheduling, False),
+        ],
+    )
+    def test_feature_by_device(self, device_type, scheduling_cls, expected):
+        from torch._inductor.codegen.common import (
+            get_backend_features,
+            has_backend_feature,
+        )
+
+        registration = (
+            _registered_backend(device_type, scheduling_cls)
+            if scheduling_cls is not None
+            else contextlib.nullcontext()
+        )
+        with registration:
+            device = torch.device(device_type)
+            features = get_backend_features(device)
+            self.assertEqual(BackendFeature.ONLINE_SOFTMAX in features, expected)
+            self.assertEqual(
+                has_backend_feature(device, BackendFeature.ONLINE_SOFTMAX),
+                expected,
+            )
+
+    def test_feature_not_declared_on_triton_base(self):
+        class InheritingScheduling(TritonScheduling):
+            pass
+
+        for scheduling in (TritonScheduling, InheritingScheduling):
+            self.assertNotIn(BackendFeature.ONLINE_SOFTMAX, scheduling.backend_features)
+
+    @parametrize("declares_feature", [True, False])
+    def test_gate_checks_feature_not_device_whitelist(self, declares_feature):
+        """The gate must follow the real feature query, not the device name.
+
+        privateuseone is outside the removed cuda/xpu whitelist. Registering a
+        backend that does / does not declare the feature drives
+        prepare_softmax_extra_check through the real has_backend_feature path.
+        """
+        from types import SimpleNamespace
+
+        from torch._inductor.fx_passes import post_grad
+
+        scheduling_cls = (
+            _OnlineSoftmaxScheduling if declares_feature else _NoOnlineSoftmaxScheduling
+        )
+        with _registered_backend("privateuseone", scheduling_cls):
+            meta_val = SimpleNamespace(
+                dtype=torch.float32, device=torch.device("privateuseone")
+            )
+            match = SimpleNamespace(
+                kwargs={"x": SimpleNamespace(meta={"val": meta_val})}
+            )
+            self.assertEqual(
+                post_grad.prepare_softmax_extra_check(match), declares_feature
+            )
 
 
 class TestOnlineSoftmax(TestCase):
@@ -125,9 +250,18 @@ class TestOnlineSoftmax(TestCase):
 
     @inductor_config.patch(force_disable_caches=True)
     def test_no_online_softmax_without_backend_feature(self):
-        features = OrderedSet(TritonScheduling.backend_features)
-        features.discard(BackendFeature.ONLINE_SOFTMAX)
-        with mock.patch.object(TritonScheduling, "backend_features", features):
+        from torch._inductor.codegen import common as codegen_common
+
+        real_get_features = codegen_common.get_backend_features
+
+        def without_online_softmax(device):
+            features = OrderedSet(real_get_features(device))
+            features.discard(BackendFeature.ONLINE_SOFTMAX)
+            return features
+
+        with mock.patch.object(
+            codegen_common, "get_backend_features", without_online_softmax
+        ):
             wrapper_code = self.get_softmax_wrapper(V=2048)
 
         self.assertEqual(wrapper_code.count("for r0_offset in"), 3)
@@ -180,19 +314,30 @@ class TestOnlineSoftmax(TestCase):
         self.assertTrue(same(ref, act, tol=1e-2))
 
         if nrow == 2048 and dim == 0:
-            num_kernels = 2
-            # split reduction may be triggered depending on the device's SM/CU count.
-            # The heuristic in num_splits() in ir.py returns split=1 (no split) when:
-            #   numel_hint >= num_sm * 2 * 32
-            # When dim=0, numel_hint (output size) = ncol (2048)
-            # split is expected only when num_sm > 32
-            props = DeviceProperties.create(torch.device(GPU_TYPE))
-            num_sm = props.multi_processor_count
-            split_not_expected = 2048 >= num_sm * 2 * 32
-            if split_not_expected:
-                num_kernels = 1
+            # Every backend must emit the online-softmax kernel, and at least
+            # one Triton kernel must be generated. This much is portable and
+            # catches the "no online-softmax at all" regression on any device.
+            self.assertIn("online_softmax_reduce", code)
+            self.assertTrue(code.count("def triton") >= 1)
 
-            self.assertTrue(code.count("def triton") >= num_kernels)
+            # On CUDA, multi_processor_count is a real SM count, so the split
+            # reduction heuristic can be predicted exactly and this stays the
+            # only coverage that split reductions still compile. Keep that
+            # device-aware guard here rather than dropping it: with 2048
+            # outputs the heuristic does not split when num_sm * 2 * 32 <=
+            # 2048 (i.e. <= 32 SMs), and splits into two passes otherwise.
+            # Non-CUDA backends report a core count here, which has different
+            # semantics, so the portable assertions above are all we check.
+            if GPU_TYPE == "cuda" and torch.version.hip is None:
+                num_sm = DeviceProperties.create(
+                    torch.device(GPU_TYPE)
+                ).multi_processor_count
+                expected_kernels = 1 if 2048 >= num_sm * 2 * 32 else 2
+                self.assertTrue(
+                    code.count("def triton") >= expected_kernels,
+                    f"expected >= {expected_kernels} Triton kernels for "
+                    f"{num_sm} SMs, got {code.count('def triton')}",
+                )
         else:
             if nrow == 2 and dim == 0:
                 # persistent reduction triggered
@@ -831,6 +976,7 @@ class TestOnlineSoftmaxDevice(TestCase):
 instantiate_device_type_tests(
     TestOnlineSoftmaxDevice, globals(), only_for=GPU_TYPE, allow_xpu=True
 )
+instantiate_parametrized_tests(TestOnlineSoftmaxBackendFeature)
 instantiate_parametrized_tests(TestOnlineSoftmax)
 
 if __name__ == "__main__":
