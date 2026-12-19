@@ -205,6 +205,7 @@ class FSDPParam:
     # so collectives pad it (Shard(0) shards are stored padded)
     needs_nonzero_dim_padding: bool
     sharded_post_forward_size: torch.Size  # ND
+    _padded_sharded_post_forward_numel: int
     contiguous_sharded_post_forward_stride: tuple[int, ...]
     _sharded_param_data: torch.Tensor  # 1D
     sharded_param: nn.Parameter  # ND
@@ -840,6 +841,7 @@ class FSDPParam:
                 param_data.size(),
                 dim=self.fsdp_placement.dim,
             )
+        self._padded_sharded_post_forward_numel = chunks[0].numel()
         self.contiguous_sharded_post_forward_stride = make_contiguous_strides_for(
             self.sharded_post_forward_size
         )
@@ -1104,7 +1106,12 @@ class FSDPParam:
                 f"world size ({shard_world_size})"
             )
         shard_rank = self.post_forward_mesh_info.shard_mesh_rank
-        sharded_numel = numel // shard_world_size
+        # The original mesh may have padded more rows than the post-forward
+        # mesh needs. Only extensions use their own payload size.
+        if hasattr(self._sharded_local_tensor, "fsdp_pre_all_gather"):
+            sharded_numel = numel // shard_world_size
+        else:
+            sharded_numel = self._padded_sharded_post_forward_numel
         self._sharded_post_forward_param_data = (
             self.all_gather_outputs[0].narrow(
                 0, sharded_numel * shard_rank, sharded_numel
