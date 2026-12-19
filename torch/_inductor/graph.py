@@ -38,6 +38,7 @@ from torch._library.utils import get_layout_constraint_tag
 from torch._logging import LazyString, trace_structured
 from torch._prims_common import (
     compute_required_storage_length,
+    is_contiguous_for_memory_format_or_false,
     make_channels_last_strides_for,
 )
 from torch._subclasses.fake_tensor import (
@@ -65,7 +66,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._typing_utils import not_none
 
-from . import config, ir
+from . import config, dependencies, ir
 from .codegen.common import (
     _uses_gpu_cpp_wrapper,
     BackendFeature,
@@ -132,6 +133,7 @@ from .utils import (
     should_assume_input_aligned,
     should_fallback_by_default,
     SUPPORTED_MKLDNN_DEVICES,
+    sympy_dot,
     ValueWithLineMap,
 )
 from .virtualized import NullHandler, V
@@ -371,6 +373,74 @@ def is_mkldnn_conv(node: Node) -> bool:
                 return True
 
     return False
+
+
+def _reinterpret_view_of_unrealized_base(
+    view: ir.BaseView,
+) -> ir.ReinterpretView | None:
+    """
+    Express ``view`` of a not-yet-realized buffer as a ReinterpretView of that
+    buffer's storage, which is what as_strided indexes. The buffer is realized and
+    its layout frozen only when this succeeds; otherwise nothing is changed and
+    None is returned.
+    """
+    views: list[ir.BaseView] = []
+    base: ir.IRNode = view
+    while isinstance(base, ir.BaseView):
+        if isinstance(base, (ir.ReinterpretView, ir.DtypeView)):
+            return None
+        views.append(base)
+        base = base.data
+    # The payloads StorageBox.realize accepts.
+    if not isinstance(base, ir.StorageBox) or not isinstance(
+        base.data, (ir.Pointwise, ir.Reduction, ir.Scan, ir.Sort)
+    ):
+        return None
+    device = base.get_device()
+    origin = base.data.get_origin_node()
+    val = origin.meta.get("val") if origin is not None else None
+    # Such a base would be laid out channels-last; keep the existing path for it.
+    if device is None or (
+        isinstance(val, torch.Tensor)
+        and (
+            is_contiguous_for_memory_format_or_false(
+                val, memory_format=torch.channels_last
+            )
+            or is_contiguous_for_memory_format_or_false(
+                val, memory_format=torch.channels_last_3d
+            )
+        )
+    ):
+        return None
+
+    base_stride = ir.FlexibleLayout.contiguous_strides(base.get_size())
+    index_vars, var_ranges = dependencies.index_vars_squeeze(
+        view.get_size(), prefix="r"
+    )
+    range_vars = index_vars[0]
+    base_index: Sequence[sympy.Expr] = range_vars
+    try:
+        for v in views:
+            base_index = v.make_reindexer()(base_index)
+    except NotImplementedError:
+        return None
+    sizevars = V.graph.sizevars
+    index = sizevars.simplify_with_ranges(
+        sympy_dot(base_index, base_stride), var_ranges
+    )
+    stride = sizevars.stride_vars(index, range_vars)
+    offset = sizevars.offset_var(index, range_vars)
+    if index != sympy_dot(range_vars, stride) + offset:
+        return None
+
+    base.realize()
+    base.data.freeze_layout_with_exact_strides(base_stride)
+    return ir.ReinterpretView(
+        data=base,
+        layout=ir.FixedLayout(
+            device, view.get_dtype(), view.get_size(), stride, offset
+        ),
+    )
 
 
 def _realize_efficient_zerotensor_output(r: ir.IRNode, fx_node: object) -> ir.IRNode:
@@ -2212,9 +2282,12 @@ class GraphLowering(torch.fx.Interpreter):
             # with infallible strides.
             # 2: as_strided ops, we need to make sure its input has same size/stride with
             # eager model to align with eager behavior.
-            as_strided_ops = [
+            storage_indexing_ops = [
                 torch.ops.aten.as_strided.default,
                 torch.ops.aten.as_strided_.default,
+            ]
+            as_strided_ops = [
+                *storage_indexing_ops,
                 torch.ops.aten.as_strided_scatter.default,
                 torch.ops.aten.resize.default,
                 torch.ops.aten.resize_as.default,
@@ -2241,6 +2314,21 @@ class GraphLowering(torch.fx.Interpreter):
             ):
                 # Realize so that outputs are correctly aliased
                 result.realize()
+
+            # as_strided indexes the storage of its input, which for a view is the
+            # storage of the view's base. Express the view over that storage
+            # instead of letting the stride fix-up below copy it into a new
+            # buffer: a copy of an expanded or sliced view does not hold the
+            # base's storage.
+            if (
+                isinstance(result, TensorBox)
+                and isinstance(result.data, ir.BaseView)
+                and not ir.is_storage_and_layout(result)
+                and any(user.target in storage_indexing_ops for user in n.users)
+                and (view := _reinterpret_view_of_unrealized_base(result.data))
+                is not None
+            ):
+                result.data = view
 
             if (is_output or is_input_for_as_strided) and isinstance(
                 n.meta.get("val"), torch.Tensor
