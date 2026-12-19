@@ -43,7 +43,7 @@ import torch._dynamo.config
 import torch.nn
 from torch._C._dynamo import PyNumberSlots
 from torch._guards import Source, TracingContext
-from torch._library.custom_ops import CustomOpDef
+from torch._library.custom_ops import _CUSTOM_OP_DEF_CALL, CustomOpDef
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 from torch.utils._pytree import GetAttrKey, is_structseq_class
@@ -155,6 +155,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -266,6 +267,10 @@ if sys.version_info < (3, 13):
 
 def is_standard_setattr(val: object) -> bool:
     return val in _STANDARD_SETATTRS
+
+
+def is_standard_delattr(val: object) -> bool:
+    return val in _STANDARD_DELATTRS
 
 
 def setattr_hackcheck(
@@ -498,6 +503,30 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
+        # member guards) runs instead of type_setattro. A hook written in C (e.g.
+        # pybind11's metaclass) keeps the generic store and runs on replay.
+        dunder = self.traced_metaclass_setattr(delete=value is None)
+        if dunder is not None:
+            source = self.source and AttrSource(TypeSource(self.source), dunder)
+            fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
+            args = [self, name] if value is None else [self, name, value]
+            return fn.call_function(tx, args, {})
+        return self.type_setattro(tx, name, value)
+
+    def traced_metaclass_setattr(self, delete: bool) -> str | None:
+        """The metaclass __setattr__/__delattr__ name if it is a Python function."""
+        dunder = "__delattr__" if delete else "__setattr__"
+        hook = self.lookup_metaclass_attr(dunder)
+        return dunder if isinstance(hook, types.FunctionType) else None
+
+    def type_setattro(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
@@ -3851,10 +3880,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return func_var.call_function(tx, [obj_var] + args, kwargs)  # type: ignore[arg-type]
         elif (
             isinstance(self.value, CustomOpDef)
-            and type(self.value).__call__ is CustomOpDef.__call__
+            and type(self.value).__call__ is _CUSTOM_OP_DEF_CALL
         ):
             # CustomOpDef.__call__ hands the call to its OpOverload from C. A
-            # subclass with its own __call__ is traced as written.
+            # subclass or patched class with its own __call__ is traced as written.
+            if self.source:
+                if self.cls_source is None:
+                    raise AssertionError(
+                        "cls_source must not be None for CustomOpDef with source"
+                    )
+                source_attr = AttrSource(self.cls_source, "__call__")
+                install_guard(source_attr.make_guard(GuardBuilder.TYPE_MATCH))
             source = self.source and AttrSource(self.source, "_opoverload")
             op = VariableTracker.build(tx, self.value._opoverload, source)
             return op.call_function(tx, args, kwargs)
