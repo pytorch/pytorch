@@ -14,9 +14,9 @@ name: Cherry-pick request review
 #            pull-request content.
 #   review   the model reads the gate's files in the OSDC agent sandbox
 #            (pytorch/ci-infra osdc/modules/agent-sandbox), under the manifest
-#            .github/agent-sandbox/cherry-pick-review.yaml: no shell and no
-#            credential. It returns a verdict that must match the JSON schema
-#            below.
+#            .github/agent-sandbox/cherry-pick-review.yaml: no shell, no
+#            credential, and the release PR's code. It returns a verdict that
+#            must match the JSON schema below.
 #   publish  validates and neutralizes that verdict, applies the deterministic
 #            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
 #            which can lower `likely_approve` to `needs_info` but never raise a
@@ -157,7 +157,8 @@ jobs:
         with:
           name: cp-review-input
           path: cp-review
-      # Each file lands at /workspace/inputs/<name> in the task.
+      # Each file lands at /workspace/inputs/<name> in the task; the task
+      # checks out the first release PR's head, the commit the gate reviewed.
       - name: List the inputs
         id: inputs
         run: |
@@ -167,12 +168,15 @@ jobs:
             find cp-review -maxdepth 1 -type f | sort
             echo "INPUTS_EOF"
           } >> "$GITHUB_OUTPUT"
+          python3 -c 'import json; print("ref=" + json.load(open("cp-review/facts.json"))["release_prs"][0]["head_sha"])' >> "$GITHUB_OUTPUT"
       - name: Review the request
         id: claude
         timeout-minutes: 20
         uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@8152de0160d3ce21a6c79619e4bfd95b050e920c # main
         with:
           manifest: pytorch-pinned/cherry-pick-review
+          repo: pytorch/pytorch
+          ref: ${{ steps.inputs.outputs.ref }}
           task-file: trusted/scripts/cherry_pick_review/prompt.md
           input-files: ${{ steps.inputs.outputs.files }}
           # The manifest denies every tool that writes or reaches out; these
@@ -180,7 +184,7 @@ jobs:
           harness-args: >-
             --effort high
             --max-turns 30
-            --allowedTools "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**)"
+            --allowedTools "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**)"
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
       - name: Record which inputs the model read
         id: transcript
