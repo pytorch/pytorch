@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import copy
+import unittest
 from typing import ClassVar
 
 import torch
@@ -22,22 +23,17 @@ from torch.distributed.pipelining.schedules import (
 )
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
-    requires_accelerator_dist_backend,
-    requires_nccl,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     skipIfRocm,
 )
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-backend = torch.distributed.get_default_backend_for_device(device_type)
 
 
 # MLP Layer
@@ -97,31 +93,45 @@ def loss_fn(y, target, scale=1e-4):
 
 
 class ComposabilityTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        # Probe backend availability before process-group setup: without
+        # this, get_default_backend_for_device raises at class-init time,
+        # before any per-test skip can run (error instead of skip on
+        # accelerators with no registered distributed backend).
+        try:
+            torch.distributed.get_default_backend_for_device(cls.device_type)
+        except (ValueError, KeyError, RuntimeError) as e:
+            raise unittest.SkipTest(
+                f"no distributed backend registered for {cls.device_type}"
+            ) from e
+        super().setUpClass()
+
     @classmethod
     def backend_str(cls, device) -> str:
-        return backend
-
-    @property
-    def device(self) -> torch.device:
-        return torch.device(device_type, self.rank)
+        return torch.distributed.get_default_backend_for_device(device)
 
     # The workers are reused for every test in this class, and each new mesh adds
     # NCCL communicators that hold /dev/shm until the workers exit, so build each
     # distinct mesh once and share it across tests.
     _meshes: ClassVar[dict[tuple, DeviceMesh]] = {}
 
-    @classmethod
-    def _get_mesh(cls, mesh_shape, mesh_dim_names) -> DeviceMesh:
-        key = (mesh_shape, mesh_dim_names)
-        if key not in cls._meshes:
-            cls._meshes[key] = init_device_mesh(
-                device_type, mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names
+    def _get_mesh(self, mesh_shape, mesh_dim_names) -> DeviceMesh:
+        key = (self.device_type, mesh_shape, mesh_dim_names)
+        if key not in self._meshes:
+            self._meshes[key] = init_device_mesh(
+                self.device_type, mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names
             )
-        return cls._meshes[key]
+        return self._meshes[key]
 
-    def _rand_microbatches(self, dp_mesh, num_microbatches, dim, dtype=torch.float32):
+    def _rand_microbatches(
+        self, dp_mesh, num_microbatches, dim, dtype=torch.float32, device=None
+    ):
+        device = device or self.device_type
         full = [
-            torch.rand((num_microbatches, dim), device=self.device, dtype=dtype)
+            torch.rand((num_microbatches, dim), device=device, dtype=dtype)
             for _ in range(dp_mesh.size())
         ]
         local = full[dp_mesh.get_local_rank()]
@@ -130,7 +140,14 @@ class ComposabilityTest(MultiProcContinuousTest):
 
     # build a pipeline stage
     def _build_pp_stage(
-        self, pp_group, full_model, total_layers, apply_dp, stage_idx, num_stages
+        self,
+        pp_group,
+        full_model,
+        total_layers,
+        apply_dp,
+        stage_idx,
+        num_stages,
+        device,
     ):
         # divide the model (e.g. 8 layers) by the number of stages
         layers_per_stage = total_layers // num_stages
@@ -144,19 +161,20 @@ class ComposabilityTest(MultiProcContinuousTest):
         partial_model = nn.Sequential(
             *full_model[offset : (stage_idx + 1) * layers_per_stage]
         )
-        partial_model.to(self.device)
+        partial_model.to(device)
         dp_model = apply_dp(partial_model)
         stage = PipelineStage(
             dp_model,
             stage_idx,
             num_stages,
-            self.device,
+            device,
             group=pp_group,
         )
         return stage, offset
 
     def _build_pp_schedule(
         self,
+        device,
         ScheduleClass,
         num_microbatches,
         pp_group,
@@ -176,6 +194,7 @@ class ComposabilityTest(MultiProcContinuousTest):
                 apply_dp,
                 pp_group.rank(),
                 pp_group.size(),
+                device,
             )
 
             partial_models = [pipeline_stage.submod]
@@ -200,6 +219,7 @@ class ComposabilityTest(MultiProcContinuousTest):
                     apply_dp,
                     pp_group.rank() + n_virtual * i,
                     num_stages,
+                    device,
                 )
                 stages.append(stage)
                 offsets.append(offset)
@@ -213,7 +233,6 @@ class ComposabilityTest(MultiProcContinuousTest):
             )
         return pipeline_schedule, partial_models, offsets
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     @parametrize(
         "ScheduleClass",
@@ -223,13 +242,14 @@ class ComposabilityTest(MultiProcContinuousTest):
             ScheduleInterleavedZeroBubble,
         ],
     )
-    def test_pp_ddp(self, ScheduleClass):
+    def test_pp_ddp(self, device, ScheduleClass):
+        device = torch.device(device).type
         if ScheduleClass == ScheduleInterleavedZeroBubble:
             # TODO: DDP + InterleavedZeroBubble is not currently supported due to issue with DDP reducer not triggering
             # https://github.com/pytorch/pytorch/issues/144530
             return
 
-        torch.get_device_module(device_type).set_device(self.device)
+        torch.get_device_module(device).set_device(torch.device(device, self.rank))
         mesh_shape = (self.world_size // 2, 2)
         mesh_dim_names = ("dp", "pp")
         device_mesh = self._get_mesh(mesh_shape, mesh_dim_names)
@@ -242,10 +262,12 @@ class ComposabilityTest(MultiProcContinuousTest):
         dim = 10
         full_model = nn.ModuleList([MLPModule(dim) for _ in range(total_layers)])
         ref_model = nn.Sequential(*copy.deepcopy(full_model))
-        ref_model.to(self.device)
+        ref_model.to(device)
 
         # Prepare inputs
-        inputs, input_local, _ = self._rand_microbatches(dp_mesh, num_microbatches, dim)
+        inputs, input_local, _ = self._rand_microbatches(
+            dp_mesh, num_microbatches, dim, device=device
+        )
         targets, target_local, _ = self._rand_microbatches(
             dp_mesh, num_microbatches, dim
         )
@@ -255,6 +277,7 @@ class ComposabilityTest(MultiProcContinuousTest):
 
         # Build pipeline stages, apply data parallelism and attach to a schedule
         pipeline_schedule, partial_models, offsets = self._build_pp_schedule(
+            device,
             ScheduleClass,
             num_microbatches,
             pp_group,
@@ -291,7 +314,6 @@ class ComposabilityTest(MultiProcContinuousTest):
                 ref_p = ref_parameters[name]
                 torch.testing.assert_close(p.grad, ref_p.grad)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     @parametrize("dp_type", ["FSDP", "FSDP_MP"])
     @parametrize(
@@ -306,8 +328,9 @@ class ComposabilityTest(MultiProcContinuousTest):
             (ScheduleInterleavedZeroBubble, True),
         ],
     )
-    def test_pp_fsdp(self, dp_type, defer_reduce_grad_wait, ScheduleClass):
-        torch.get_device_module(device_type).set_device(self.device)
+    def test_pp_fsdp(self, device, dp_type, defer_reduce_grad_wait, ScheduleClass):
+        device = torch.device(device).type
+        torch.get_device_module(device).set_device(torch.device(device, self.rank))
         mesh_shape = (self.world_size // 2, 2)
         mesh_dim_names = ("dp", "pp")
         device_mesh = self._get_mesh(mesh_shape, mesh_dim_names)
@@ -323,16 +346,16 @@ class ComposabilityTest(MultiProcContinuousTest):
         dim = 10
         full_model = nn.ModuleList([MLPModule(dim) for _ in range(total_layers)])
         ref_model = nn.Sequential(*copy.deepcopy(full_model))
-        ref_model.to(self.device)
+        ref_model.to(device)
         if dp_type == "FSDP_MP":
             ref_model.to(dtype=mp_dtype)
 
         # Prepare inputs
         inputs, input_local, _ = self._rand_microbatches(
-            dp_mesh, num_microbatches, dim, dtype=mp_dtype
+            dp_mesh, num_microbatches, dim, dtype=mp_dtype, device=device
         )
         targets, target_local, _ = self._rand_microbatches(
-            dp_mesh, num_microbatches, dim, dtype=mp_dtype
+            dp_mesh, num_microbatches, dim, dtype=mp_dtype, device=device
         )
 
         # Apply FSDP to stage module
@@ -352,6 +375,7 @@ class ComposabilityTest(MultiProcContinuousTest):
 
         # Build pipeline stages, apply data parallelism and attach to a schedule
         pipeline_schedule, partial_models, offsets = self._build_pp_schedule(
+            device,
             ScheduleClass,
             num_microbatches,
             pp_group,
@@ -410,12 +434,12 @@ class ComposabilityTest(MultiProcContinuousTest):
                     p.grad.full_tensor(), ref_p.grad, atol=5e-5, rtol=2e-2
                 )
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     @skipIfRocm
     @parametrize("defer_reduce_grad_wait", [False, True])
-    def test_pp_fsdp_outer_gradient_accumulation(self, defer_reduce_grad_wait):
-        torch.get_device_module(device_type).set_device(self.device)
+    def test_pp_fsdp_outer_gradient_accumulation(self, device, defer_reduce_grad_wait):
+        device = torch.device(device).type
+        torch.get_device_module(device).set_device(torch.device(device, self.rank))
         device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
         dp_mesh = device_mesh["dp"]
         pp_group = device_mesh["pp"].get_group()
@@ -424,17 +448,21 @@ class ComposabilityTest(MultiProcContinuousTest):
         num_deferred_steps = 2
         total_steps = num_deferred_steps + 1
         total_microbatches = microbatches_per_step * total_steps
-        model = nn.Sequential(MLPModule(dim)).to(self.device)
+        model = nn.Sequential(MLPModule(dim)).to(device)
         ref_model = copy.deepcopy(model)
-        _, inputs, _ = self._rand_microbatches(dp_mesh, total_microbatches, dim)
-        _, targets, _ = self._rand_microbatches(dp_mesh, total_microbatches, dim)
+        _, inputs, _ = self._rand_microbatches(
+            dp_mesh, total_microbatches, dim, device=device
+        )
+        _, targets, _ = self._rand_microbatches(
+            dp_mesh, total_microbatches, dim, device=device
+        )
 
         def make_schedule(model, n_microbatches):
             for layer in model.children():
                 fully_shard(layer, mesh=dp_mesh, reshard_after_forward=False)
             fully_shard(model, mesh=dp_mesh)
             fully_shard.state(model)._lazy_init()
-            stage = PipelineStage(model, 0, 1, self.device, group=pp_group)
+            stage = PipelineStage(model, 0, 1, device, group=pp_group)
             schedule = _PipelineScheduleRuntime(
                 [stage],
                 n_microbatches=n_microbatches,
@@ -508,19 +536,19 @@ class ComposabilityTest(MultiProcContinuousTest):
         model(inputs[0]).sum().backward()
         self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
 
-    @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(self):
-        torch.get_device_module(device_type).set_device(self.device)
+    def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(self, device):
+        device = torch.device(device).type
+        torch.get_device_module(device).set_device(torch.device(device, self.rank))
         device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
         dp_mesh = device_mesh["dp"]
         pp_group = device_mesh["pp"].get_group()
         models = [
-            fully_shard(nn.Linear(8, 8).to(self.device), mesh=dp_mesh) for _ in range(2)
+            fully_shard(nn.Linear(8, 8).to(device), mesh=dp_mesh) for _ in range(2)
         ]
         share_comm_ctx(models)
         stages = [
-            PipelineStage(model, stage_idx, 2, self.device, group=pp_group)
+            PipelineStage(model, stage_idx, 2, device, group=pp_group)
             for stage_idx, model in enumerate(models)
         ]
         with self.assertRaisesRegex(ValueError, "Do not call share_comm_ctx"):
@@ -531,13 +559,13 @@ class ComposabilityTest(MultiProcContinuousTest):
                 defer_reduce_grad_wait=True,
             )
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     @parametrize("dp_type", ["FSDP", "FSDP_MP"])
-    def test_pp_fsdp_unshard_reshard_runtime(self, dp_type):
+    def test_pp_fsdp_unshard_reshard_runtime(self, device, dp_type):
+        device = torch.device(device).type
         """Test FSDP UNSHARD/RESHARD functionality using _PipelineScheduleRuntime with custom schedules."""
 
-        torch.get_device_module(device_type).set_device(self.device)
+        torch.get_device_module(device).set_device(torch.device(device, self.rank))
         mesh_shape = (self.world_size, 1)
         mesh_dim_names = ("dp", "pp")
         device_mesh = self._get_mesh(mesh_shape, mesh_dim_names)
@@ -573,7 +601,7 @@ class ComposabilityTest(MultiProcContinuousTest):
         partial_model = nn.Sequential(
             *full_model[offset : (stage_idx + 1) * layers_per_stage]
         )
-        partial_model.to(self.device)
+        partial_model.to(device)
         fsdp_model = apply_dp(partial_model)
         distributed_state = fully_shard.state(fsdp_model)
         distributed_state._lazy_init()
@@ -582,7 +610,7 @@ class ComposabilityTest(MultiProcContinuousTest):
             fsdp_model,
             stage_idx,
             num_stages,
-            self.device,
+            device,
             group=pp_group,
         )
 
@@ -629,10 +657,15 @@ class ComposabilityTest(MultiProcContinuousTest):
                     _Action(
                         stage_index=0,  # stage 0 (the only stage)
                         computation_type=comp_type,
-                        microbatch_index=microbatch_index
-                        if comp_type
-                        in (_ComputationType.FORWARD, _ComputationType.FULL_BACKWARD)
-                        else None,
+                        microbatch_index=(
+                            microbatch_index
+                            if comp_type
+                            in (
+                                _ComputationType.FORWARD,
+                                _ComputationType.FULL_BACKWARD,
+                            )
+                            else None
+                        ),
                     )
                     for comp_type in computation_types
                 ]
@@ -663,7 +696,7 @@ class ComposabilityTest(MultiProcContinuousTest):
             [stage], n_microbatches=1, loss_fn=None, scale_grads=False
         )
         runtime.pipeline_order_with_comms = unshard_reshard_schedule
-        dummy_input = torch.randn(1, dim, device=self.device, dtype=mp_dtype)
+        dummy_input = torch.randn(1, dim, device=device, dtype=mp_dtype)
         runtime.step(dummy_input)
 
         # Verify parameters are now sharded again
@@ -686,6 +719,11 @@ class ComposabilityTest(MultiProcContinuousTest):
         check_fsdp_unsharded_state(stage.submod, expected_unsharded=False)
 
 
-instantiate_parametrized_tests(ComposabilityTest)
+instantiate_device_type_tests(
+    ComposabilityTest,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 if __name__ == "__main__":
     run_tests()
