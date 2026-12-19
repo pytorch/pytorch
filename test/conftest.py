@@ -135,7 +135,8 @@ def pytest_addoption(parser: Parser) -> None:
         metavar="N",
         help="Among the auto-applied `multigpu` tests (see pytest_itemcollected), "
         "keep only those declaring an accelerator requirement of at least N GPUs "
-        "via skip_if_lt_x_gpu/requires_world_size; deselect the rest. "
+        "via skip_if_lt_x_gpu/requires_world_size on the test or its class; "
+        "deselect the rest. "
         "0 (default) disables the filter, so runs "
         "without it are unaffected. Layered on top of `-m multigpu` so a "
         "larger-runner config can run just the >2-GPU distributed tests.",
@@ -533,13 +534,17 @@ def _decorator_gpu_requirement(func: object | None) -> int:
 
 def _resolve_gpu_requirement(item: Any) -> int:
     """Accelerators a distributed test declares it needs, read at collection from
-    its decorator stamps (see _decorator_gpu_requirement). 0 when undeclared.
+    the decorator stamps on the test or on its class (see
+    _decorator_gpu_requirement). 0 when undeclared.
 
     Class world_size is not consulted. On a 4-GPU runner a literal 4 is
     indistinguishable from capacity-scaled NUM_DEVICES/DEVICE_COUNT values that
     still run on 2 GPUs.
     """
-    return _decorator_gpu_requirement(_safe_obj(item))
+    return max(
+        _decorator_gpu_requirement(_safe_obj(item)),
+        _decorator_gpu_requirement(getattr(item, "cls", None)),
+    )
 
 
 def pytest_itemcollected(item: Any) -> None:
