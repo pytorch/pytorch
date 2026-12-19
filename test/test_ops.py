@@ -2961,8 +2961,6 @@ fake_backward_mps_xfails = {
     xfail(name, variant, device_type="mps")
     for name, variant in (
         ("_native_batch_norm_legit", ""),
-        ("_segment_reduce", "lengths"),
-        ("_segment_reduce", "offsets"),
         ("cdouble", ""),
         ("double", ""),
         ("float_power", ""),
