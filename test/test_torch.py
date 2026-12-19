@@ -49,7 +49,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     AlwaysWarnTypedStorageRemoval, TEST_WITH_TORCHDYNAMO, xfailIfTorchDynamo,
     xfailIfS390X, set_warn_always_context, decorateIf, isRocmArchAnyOf,
     IS_MACOS, HardwareClassification, instantiate_parametrized_tests,
-    skipIfXpu,
+    skipIfXpu, runWithoutCompiledAutograd,
 )
 from multiprocessing.reduction import ForkingPickler
 from torch.testing._internal.common_device_type import (
@@ -2915,6 +2915,116 @@ class TestTorchDeviceType(TestCase):
         integrated.sum().backward()
         # Check that output maintained correct shape
         self.assertEqual(raw_tensor.shape, raw_tensor.grad.shape)
+
+    def _cumprod_second_order_inputs(self, device, dtype, dim):
+        gen = torch.Generator(device=device).manual_seed(0)
+        x = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+        x[0, 1] = 0
+        x[1, 2] = 0
+        x[1, 4] = 0
+        w = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+        v = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
+
+        def f(inp):
+            return (torch.cumprod(inp, dim) * w).sum()
+
+        return f, x, v
+
+    # Regression tests for https://github.com/pytorch/pytorch/issues/196701:
+    # cumprod_jvp handled zeros of the input with masks, so second derivatives
+    # taken through it dropped the terms that move a zero. The references are
+    # computed in reverse mode only.
+    @skipIfTorchDynamo("nested jacfwd can hit an internal assert in _make_dual under dynamo, depending on what was compiled before")
+    @dtypes(torch.double)
+    @parametrize("dim", [0, 1, -1])
+    def test_cumprod_second_order_forward_ad(self, device, dtype, dim):
+        f, x, _ = self._cumprod_second_order_inputs(device, dtype, dim)
+        hessian = torch.autograd.functional.hessian(f, x)
+        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), hessian, atol=1e-10, rtol=1e-10)
+
+    @skipIfTorchInductor("the reference uses double backward, which aot_autograd does not support")
+    @runWithoutCompiledAutograd("compiled autograd has no compiled_args for the Identity node of _fw_primal")
+    @dtypes(torch.double)
+    @parametrize("dim", [0, 1, -1])
+    def test_cumprod_grad_of_forward_ad(self, device, dtype, dim):
+        f, x, v = self._cumprod_second_order_inputs(device, dtype, dim)
+        xg = x.clone().requires_grad_()
+        grad = torch.autograd.grad(f(xg), xg, create_graph=True)[0]
+        hvp = torch.autograd.grad((grad * v).sum(), xg)[0]
+
+        fwAD = torch.autograd.forward_ad
+        with fwAD.dual_level():
+            tangent = fwAD.unpack_dual(f(fwAD.make_dual(xg, v))).tangent
+        self.assertEqual(torch.autograd.grad(tangent, xg)[0], hvp, atol=1e-10, rtol=1e-10)
+
+        # Only the tangent requires grad: the tangent is linear in it.
+        vg = v.clone().requires_grad_()
+        with fwAD.dual_level():
+            tangent = fwAD.unpack_dual(f(fwAD.make_dual(x, vg))).tangent
+        self.assertEqual(torch.autograd.grad(tangent, vg)[0], grad.detach(), atol=1e-10, rtol=1e-10)
+
+    @dtypes(torch.half, torch.bfloat16)
+    def test_cumprod_jvp_reduced_precision(self, device, dtype):
+        # t / x overflows in half for these inputs, and past a zero it is
+        # multiplied by 0, so it has to be computed in opmath.
+        x = torch.tensor([1e-3, 0, 2], device=device, dtype=dtype)
+        t = torch.tensor([100, 1, 1], device=device, dtype=dtype)
+        x0 = x[0].double()
+        expected = torch.stack((torch.full_like(x0, 100), x0, 2 * x0)).to(dtype)
+        tol = torch.finfo(dtype).eps
+        self.assertEqual(torch.func.jvp(lambda u: torch.cumprod(u, 0), (x,), (t,))[1], expected, atol=0, rtol=tol)
+
+        x = torch.tensor([1e-6, 0, 2], device=device, dtype=dtype)
+        x0 = x[0].double()
+        expected = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 2, 0]], device=device, dtype=torch.double)
+        expected[1:, 1] *= x0
+        self.assertEqual(torch.func.jacfwd(lambda u: torch.cumprod(u, 0))(x), expected.to(dtype), atol=0, rtol=tol)
+
+    @dtypes(torch.float)
+    def test_cumprod_jvp_overflow_past_zero(self, device, dtype):
+        # Past the zero the Jacobian is exactly 0 off column 0, even though the
+        # product of the nonzero entries overflows.
+        x = torch.tensor([0.0] + [2.0] * 129, device=device, dtype=dtype)
+        expected = torch.zeros(130, 130, device=device, dtype=torch.double)
+        expected[:, 0] = 2.0 ** torch.arange(130, device=device, dtype=torch.double)
+        self.assertEqual(torch.func.jacfwd(lambda u: torch.cumprod(u, 0))(x), expected.to(dtype))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @dtypes(torch.double)
+    def test_cumprod_jvp_dynamic_shape(self, device, dtype):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        # The size of dim is not specialized, so one graph serves every size.
+        counter = CompileCounterWithBackend("aot_eager")
+
+        @torch.compile(backend=counter, dynamic=True, fullgraph=True)
+        def jvp(x, t):
+            return torch.func.jvp(lambda u: torch.cumprod(u, 1), (x,), (t,))[1]
+
+        fwAD = torch.autograd.forward_ad
+        for n in (3, 5, 9):
+            x = torch.randn(2, n, device=device, dtype=dtype)
+            x[:, 1] = 0
+            t = torch.randn(2, n, device=device, dtype=dtype)
+            with fwAD.dual_level():
+                expected = fwAD.unpack_dual(torch.cumprod(fwAD.make_dual(x, t), 1)).tangent
+            self.assertEqual(jvp(x, t), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    @dtypes(torch.double, torch.cdouble)
+    def test_cumprod_nested_jvp_polynomial(self, device, dtype):
+        # The repro from https://github.com/pytorch/pytorch/issues/196701:
+        # f is a polynomial in t whose second derivative is exactly 144.
+        def f(t):
+            inp = torch.stack((t, t + 1, 2 - t, t - 1, 2 * t + 1, t + 3)).reshape(2, 3)
+            coef = torch.tensor([[1, 2, 3], [4, 5, 6]], device=device, dtype=dtype)
+            return (torch.cumprod(inp, dim=-1) * coef).sum()
+
+        def df(t):
+            return torch.func.jvp(f, (t,), (torch.ones_like(t),))[1]
+
+        t = torch.tensor(1.0, device=device, dtype=dtype)
+        self.assertEqual(torch.func.jvp(df, (t,), (torch.ones_like(t),))[1], torch.tensor(144.0, device=device, dtype=dtype))
 
     def test_cummax_cummin(self, device):
         def test_ops(op, string_of_function_name, expected_output1, expected_output2):
