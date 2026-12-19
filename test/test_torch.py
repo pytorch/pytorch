@@ -1376,7 +1376,7 @@ class TestTorchDeviceType(TestCase):
                     max_val = torch.iinfo(dtype).max
                 self.assertTrue(res.eq(max_val).all())
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_sparse_mm(self, device):
         # cuSPARSE has deterministic algorithms for these; hipSPARSE does not,
@@ -3340,7 +3340,7 @@ class TestTorchDeviceType(TestCase):
         self.assertFalse(y.is_contiguous())
         self.assertEqual(out, y, atol=0., rtol=0.)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_cumsum_cumprod_last_dim(self, device, dtype):
         # On MI350 and MI450 these rows and 1-D lines cover each ROCm row-scan strategy: a group of
@@ -3401,7 +3401,7 @@ class TestTorchDeviceType(TestCase):
                 x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
             expected = op(x, dim, dtype=dtype)
             if x.nbytes >= 10 * 2**20:
-                torch.cuda.empty_cache()
+                torch.accelerator.empty_cache()
             x = x.to(device)
             self.assertEqual(op(x, dim, dtype=dtype), expected, atol=0, rtol=0)
             # A one-element storage offset misaligns 16-byte vector accesses.
@@ -3411,7 +3411,7 @@ class TestTorchDeviceType(TestCase):
             getattr(x_off, op.__name__ + "_")(dim)
             self.assertEqual(x_off, expected, atol=0, rtol=0)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_cumsum_cumprod_outer_dim(self, device, dtype):
         # On MI350 and MI450, scans along a non-last dim of at least 32 rows (16 on MI450) run a
@@ -3450,7 +3450,7 @@ class TestTorchDeviceType(TestCase):
         # walks its 4 columns with 4 threads, which is too slow for a unit test.
         self._check_cumsum_cumprod_outer_dim(device, dtype, [((2621440, 4), 0)])
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(*floating_types())
     def test_cumsum_cumprod_special_values(self, device, dtype):
         # -inf, inf and nan on lines within one tile and across the tile and chunk boundaries of the
@@ -3477,7 +3477,7 @@ class TestTorchDeviceType(TestCase):
             getattr(x, op.__name__ + "_")(dim)
             self.assertEqual(x, expected, atol=0, rtol=0)
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double, torch.cfloat)
     def test_cumsum_cumprod_no_spurious_overflow(self, device, dtype):
@@ -3522,7 +3522,7 @@ class TestTorchDeviceType(TestCase):
                                 f"{shape} along {dim}: wrong result in [{start}, {start + length})")
             del x, res
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16)
     def test_cumsum_cumprod_unaligned(self, device, dtype):
@@ -3576,7 +3576,7 @@ class TestTorchDeviceType(TestCase):
                     guards = torch.cat((b[:off], b[off + n:]))
                     self.assertTrue(torch.all(guards == guard), f"{shape} along {dim}: guard overwritten")
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.int32, torch.int64, torch.float, torch.double, torch.cfloat)
     def test_cumsum_many_short_rows(self, device, dtype):
@@ -3588,7 +3588,7 @@ class TestTorchDeviceType(TestCase):
         shapes = [(655360, 4)] + [(40000, n) for n in (9, 10, 11, 12, 13, 14, 15, 16, 31, 63, 129, 131, 257, 262, 300)]
         for shape in shapes:
             if shape[0] == 655360:
-                torch.cuda.empty_cache()
+                torch.accelerator.empty_cache()
             x = torch.randint(-3, 4, shape).to(dtype)
             expected = torch.cumsum(x, 1, dtype=dtype)
             out = torch.empty(shape, dtype=dtype, device=device)
@@ -3767,7 +3767,8 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(out, expected)
         self.assertEqual(arena, torch.zeros_like(arena))
 
-    @onlyCUDA
+    @onlyAccelerator
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6707
     @skipIfTorchDynamo("checks native allocations")
     @skipIfTorchInductor("checks native allocations")
     @parametrize("arena_factor,shared_out,src_dtype", ((1, False, torch.float32), (4, False, torch.float32),
@@ -3778,14 +3779,14 @@ class TestTorchDeviceType(TestCase):
         inp = arena[1:n + 1]
         src = torch.full((n,), 7.0, dtype=src_dtype, device=device)
         out = arena[-n - 1:-1] if shared_out else torch.zeros(n, device=device)
-        torch.cuda.synchronize(device)
-        torch.cuda.reset_peak_memory_stats(device)
-        before = torch.cuda.memory_allocated(device)
+        torch.accelerator.synchronize(device)
+        torch.accelerator.reset_peak_memory_stats(device)
+        before = torch.accelerator.memory_allocated(device)
         self.assertIs(torch.ops.aten.copy.out(inp, src, False, out=out), out)
-        torch.cuda.synchronize(device)
+        torch.accelerator.synchronize(device)
         # A dtype conversion needs one view-sized temporary, never a clone of the arena.
         temporary = 0 if src_dtype == inp.dtype else inp.numel() * inp.element_size()
-        self.assertEqual(torch.cuda.max_memory_allocated(device), before + temporary)
+        self.assertEqual(torch.accelerator.max_memory_allocated(device), before + temporary)
         self.assertEqual(out, src.to(inp.dtype))
         self.assertEqual(inp, torch.zeros_like(inp))
 
@@ -4129,7 +4130,7 @@ class TestTorchDeviceType(TestCase):
 
         self.assertEqual(dst, expected)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.uint8, torch.int8, torch.int16, torch.int32, torch.half, torch.bfloat16, torch.float32)
     def test_copy_from_bool(self, device, dtype):
         # Odd rows hold random bytes 0..255, mostly non-canonical bools (2..255),
@@ -4160,7 +4161,7 @@ class TestTorchDeviceType(TestCase):
     # Copies with a contiguous destination row and a strided source (column
     # gathers, transposes below the tiled-transpose size, inner-dim broadcasts),
     # including partial final vectors and layouts that must fall back.
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.uint8, torch.int16, torch.bfloat16, torch.float32, torch.int64, torch.float64, torch.complex64)
     def test_copy_strided_gather(self, device, dtype):
         # make() builds the base tensor on the CPU; each case applies its view to
@@ -4220,7 +4221,7 @@ class TestTorchDeviceType(TestCase):
     # match the CPU conversion bit for bit (NaNs by value), contiguous and
     # strided. Float to integer sources stay in range: out-of-range, NaN and inf
     # conversions to integers are undefined.
-    @onlyCUDA
+    @onlyAccelerator
     def test_copy_converting_pairs(self, device):
         def special(dtype):
             return torch.tensor([float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 1e30, -1e30,
@@ -8411,16 +8412,6 @@ class TestTorchCUDA(TestCase):
             torch.cuda.DoubleTensor([0])
 
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
-    @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
-    def test_zero_dense_emits_memset(self, device):
-        base = torch.ones(64, 96, device=device)
-        with torch.profiler.profile() as prof:
-            base[16:32].zero_()
-            torch.cuda.synchronize()
-        names = tuple(event.key for event in prof.key_averages())
-        self.assertTrue(any("Memset" in name for name in names), names)
-
-    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     def test_zero_strided_emits_fill_kernel(self, device):
         base = torch.ones(64, 96, device=device)
         with torch.profiler.profile() as prof:
@@ -8458,23 +8449,6 @@ class TestTorchCUDA(TestCase):
             torch.cuda.synchronize()
         names = tuple(event.key for event in prof.key_averages())
         self.assertTrue(any("vectorized_elementwise_kernel" in name for name in names), names)
-
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
-                                         (torch.bool, torch.int64),
-                                         (torch.bool, torch.float64)])
-    def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
-        if src_dtype == torch.bool:
-            src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)
-        else:
-            src = make_tensor((1024, 1024), dtype=src_dtype, device=device)
-        torch.cuda.synchronize()
-        with torch.profiler.profile() as prof:
-            dst = src.to(dst_dtype)
-            torch.cuda.synchronize()
-        names = tuple(event.key for event in prof.key_averages())
-        self.assertTrue(any("vectorized_elementwise_kernel" in name for name in names), names)
-        self.assertEqual(dst.cpu(), src.cpu().to(dst_dtype))
 
     @unittest.skipIf(not TEST_CUDNN, "CUDNN not available")
     @skipIfRocm
@@ -8729,6 +8703,40 @@ class TestTorchCUDA(TestCase):
             g.replay()
             for expect, t in zip(expects, out):
                 self.assertTrue(expect.eq(t).all().item())
+
+# Tests that must hold on every accelerator, not just CUDA.
+class TestTorchAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    exact_dtype = True
+
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
+    def test_zero_dense_emits_memset(self, device):
+        base = torch.ones(64, 96, device=device)
+        with torch.profiler.profile() as prof:
+            base[16:32].zero_()
+            torch.accelerator.synchronize()
+        names = tuple(event.key for event in prof.key_averages())
+        self.assertTrue(any("Memset" in name for name in names), names)
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6150
+    @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
+                                         (torch.bool, torch.int64),
+                                         (torch.bool, torch.float64)])
+    def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
+        if src_dtype == torch.bool:
+            src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)
+        else:
+            src = make_tensor((1024, 1024), dtype=src_dtype, device=device)
+        torch.accelerator.synchronize()
+        with torch.profiler.profile() as prof:
+            dst = src.to(dst_dtype)
+            torch.accelerator.synchronize()
+        names = tuple(event.key for event in prof.key_averages())
+        self.assertTrue(any("vectorized_elementwise_kernel" in name for name in names), names)
+        self.assertEqual(dst.cpu(), src.cpu().to(dst_dtype))
+
 
 # Tests that compare a device's computation with the (gold-standard) CPU's.
 class TestDevicePrecision(TestCase):
@@ -13196,6 +13204,7 @@ instantiate_device_type_tests(TestViewOps, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestTensorDeviceOps, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestTorchDeviceType, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestTorchCUDA, globals(), only_for="cuda")
+instantiate_device_type_tests(TestTorchAccelerator, globals(), except_for='cpu', allow_xpu=True)
 instantiate_device_type_tests(TestDevicePrecision, globals(), except_for='cpu', allow_xpu=True)
 instantiate_device_type_tests(TestTorchCPU, globals(), only_for="cpu")
 instantiate_parametrized_tests(TestTorch)

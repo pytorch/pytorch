@@ -49,7 +49,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM, IS_FBCODE, IS_LINUX, IS_WINDOWS, IS_MACOS, MACOS_VERSION, IS_APPLE_M1, TEST_SCIPY,
     torch_to_numpy_dtype_dict, numpy_to_torch_dtype, TEST_WITH_ASAN,
     GRADCHECK_NONDET_TOL, slowTest, TEST_WITH_SLOW,
-    TEST_WITH_TORCHINDUCTOR, skipIfNoTritonDSL, skipIfNoCuteDSL, TEST_XPU,
+    TEST_WITH_TORCHINDUCTOR, skipIfNoTritonDSL, skipIfNoCuteDSL,
     TEST_CUDA, skipIfNoFlyDSL, skipIfRocmArch, MI200_ARCH
 )
 from torch.testing._utils import wrapper_set_seed
@@ -15114,7 +15114,8 @@ op_db: list[OpInfo] = [
            dtypes=all_types_and_complex_and(torch.float16, torch.bfloat16),
            dtypesIfCUDA=floating_and_complex_types_and(torch.float16,
                                                        *[torch.bfloat16]
-                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS or TEST_XPU else []),
+                                                       if PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS else []),
+           dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.uint8, torch.int8, torch.bfloat16),
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
            assert_autodiffed=True,
@@ -15128,7 +15129,7 @@ op_db: list[OpInfo] = [
            decorators=[
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type=('cuda', 'xpu'), active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
+                            device_type='cuda', active_if=not PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS),
                # ROCm intermittently fails the test with standard atol/rtol
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
                             'TestCommon', 'test_noncontiguous_samples', device_type=('cuda', 'xpu'),
@@ -17162,14 +17163,6 @@ op_db: list[OpInfo] = [
                 "test_variant_consistency_jit",
                 device_type="cuda",
             ),
-            # torch-xpu-ops/issues/5020
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', "test_dispatch_symbolic_meta_outplace",
-                         device_type='xpu'),
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', "test_dispatch_meta_outplace",
-                         device_type='xpu'),
-            DecorateInfo(unittest.expectedFailure, 'TestMetaCudaRef', "test_dispatch_symbolic_meta_outplace_all_strides",
-                         device_type='xpu'),
-
         ),
     ),
     OpInfo('nn.functional.avg_pool2d',
@@ -17869,7 +17862,7 @@ op_db: list[OpInfo] = [
         skip_cow_input_backward=True,
         decorators=[
             skipCUDAIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "This platform doesn't support efficient attention"),
-            skipXPU],
+            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/5809"), device_type='xpu')],
         skips=(
             # Checking the scaler value of the philox seed and offset
             DecorateInfo(unittest.expectedFailure, 'TestCompositeCompliance', 'test_operator', device_type=('cuda', 'xpu')),
@@ -17995,13 +17988,6 @@ op_db: list[OpInfo] = [
             # UserWarning not triggered : Resized a non-empty tensor but did not
             # warn about it
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning', device_type='mps'),
-            # torch-xpu-ops/issues/5020
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_symbolic_meta_outplace',
-                         device_type=('xpu',)),
-            DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_meta_outplace',
-                         device_type=('xpu',)),
-            DecorateInfo(unittest.expectedFailure, 'TestMetaCudaRef', 'test_dispatch_symbolic_meta_outplace_all_strides',
-                         device_type=('xpu',)),
         ),
     ),
     UnaryUfuncInfo(
@@ -22499,6 +22485,15 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
             # large reference inputs amplifies it. Both backends are ~1e-2 from float64.
             DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-2, rtol=1e-3)}), "TestCommon",
                          "test_compare_cpu", device_type="cuda", active_if=IS_WINDOWS and TEST_WITH_ROCM),
+            # test_fn_grad_nn_functional_grid_sample_xpu_float64 under inductor:
+            # https://github.com/intel/torch-xpu-ops/issues/6705
+            DecorateInfo(unittest.expectedFailure, "TestBwdGradients", "test_fn_grad",
+                         device_type="xpu", dtypes=(torch.float64,), active_if=TEST_WITH_TORCHINDUCTOR),
+            # test_fn_gradgrad_nn_functional_grid_sample_xpu_float64 under inductor; skip, not
+            # xfail: it can segfault the process when run after test_fn_grad
+            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6706"),
+                         "TestBwdGradients", "test_fn_gradgrad", dtypes=(torch.float64,),
+                         device_type="xpu", active_if=TEST_WITH_TORCHINDUCTOR),
        )),
     # TODO: delete this OpInfo once we add meta support for grid_sampler_3d
     OpInfo(
