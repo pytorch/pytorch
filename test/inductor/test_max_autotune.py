@@ -1586,6 +1586,45 @@ class TestMaxAutotune(TestCase):
     @unittest.skipIf(
         not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
     )
+    @parametrize("case", ("row_store", "row_load", "col_load"))
+    @parametrize("dynamic", (False, True))
+    def test_max_autotune_persistent_tma_unit_dim_output(self, case, dynamic):
+        # A 1-row or 1-column output must use the pointer epilogue, which keeps the
+        # mask of the size-1 dim.
+        M, N = (256, 1) if case == "col_load" else (1, 256)
+        a = torch.randn(M, 1024, dtype=torch.float16, device=GPU_TYPE)
+        w = torch.randn(N, 1024, dtype=torch.float16, device=GPU_TYPE)
+        c = torch.randn(M, N, dtype=torch.float16, device=GPU_TYPE)
+
+        def f(a, w, c):
+            return torch.relu(a @ w.t()) + c
+
+        choice_name_regex = (
+            "blackwell_ws_persistent_tma"
+            if has_datacenter_blackwell_tma_device()
+            else "mm_persistent_tma"
+        )
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                # Else aten.mm with a size-1 output dim decomposes to mul + sum.
+                "coordinate_descent_tuning": False,
+                "triton.enable_persistent_tma_matmul": "1",
+                "triton.native_matmul": False,
+                "triton.enable_template_tma_store": case == "row_store",
+                "triton.enable_tma_load_for_template_epilogue": case != "row_store",
+                "test_configs.autotune_choice_name_regex": choice_name_regex,
+            }
+        ):
+            out, code = run_and_get_code(torch.compile(f, dynamic=dynamic), a, w, c)
+
+        FileCheck().check("triton_tem").run(code[0])
+        torch.testing.assert_close(out, f(a, w, c), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
+    )
     def test_max_autotune_regular_mm_tma_dynamic_outer_dim(self):
         def mm(a, b):
             return torch.mm(a, b)
