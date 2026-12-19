@@ -830,7 +830,7 @@ struct AttentionKernel {
             thread_id());
         cutlass::TensorRef<scalar_t, cutlass::layout::RowMajor> bias_tensor_ref(
             shared_storage.after_mm0.bias.data(),
-            cutlass::layout::RowMajor(MM0::ThreadblockShape::kN));
+            cutlass::layout::RowMajor(MM0::BiasLoader::kSmemStride));
         typename MM0::BiasLoader::SmemTileIterator smem_tile_iter(
             bias_tensor_ref, thread_id());
         MM0::BiasLoader::load(bias_iter, smem_tile_iter);
