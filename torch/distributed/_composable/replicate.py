@@ -131,6 +131,10 @@ class _ReplicateState(_State):
     ) -> Any:
         if self._init_args or self._init_kwargs:
             self.lazy_init()
+        if self._comm_hook_args:
+            # Hooks queued after lazy_init (e.g. via the state directly)
+            # must take effect before this forward's backward.
+            self.register_comm_hook()
         self._ddp.require_backward_grad_sync = not self._no_sync
         DistributedDataParallel._active_ddp_module = self._ddp
         return self._ddp._pre_forward(*args, **kwargs)
@@ -175,7 +179,15 @@ class DDP:
         replicate.state(self)._no_sync = not requires_gradient_sync  # type: ignore[arg-type]
 
     def register_comm_hook(self, *args, **kwargs) -> None:
-        replicate.state(self)._comm_hook_args.append((args, kwargs))  # type: ignore[arg-type]
+        state = replicate.state(self)  # type: ignore[arg-type]
+        if state.has_initialized and hasattr(state, "_ddp"):
+            # lazy_init() already drained the queue on the first forward
+            # and will not run again, so queueing here would silently
+            # drop the hook. Register immediately, as classic DDP allows
+            # registration after forward (before backward).
+            state._ddp.register_comm_hook(*args, **kwargs)
+        else:
+            state._comm_hook_args.append((args, kwargs))
 
 
 @contract(state_cls=_ReplicateState)
