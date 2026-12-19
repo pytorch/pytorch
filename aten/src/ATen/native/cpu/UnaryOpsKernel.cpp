@@ -5,6 +5,7 @@
 #include <limits>
 #include <type_traits>
 
+// CI timing experiment 20261219-r2-aten_cpu; not for landing.
 #include <ATen/Config.h>
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
