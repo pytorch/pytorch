@@ -730,8 +730,8 @@
   result: self_t
 
 - name: frexp.Tensor(Tensor self) -> (Tensor mantissa, Tensor exponent)
-  self: at::ldexp(grad, -exponent)
-  mantissa: at::ldexp(self_t, -exponent)
+  self: frexp_backward(grad, exponent)
+  mantissa: frexp_backward(self_t, exponent)
 
 - name: gather(Tensor self, int dim, Tensor index, *, bool sparse_grad=False) -> Tensor
   self: gather_backward(grad, self, dim, index, sparse_grad)

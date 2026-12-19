@@ -57,7 +57,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
     dtypesIfMPS,
-    dtypesIfXPU,
     expectedFailureMPS,
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -13437,8 +13436,8 @@ class TestAutogradDeviceType(TestCase):
             with set_default_dtype(default_dtype):
                 self._check_frexp_ad(x, g, expected)
 
-        # FP16 subnormal (e=-23): non-ldexp_stub devices must compute 2**23 in
-        # float32 so grad=2**-10 gives 8192 (not inf) and grad=0 gives 0 (not NaN).
+        # FP16 subnormal (e=-23): grad=2**-10 gives 8192 (not inf) and
+        # grad=0 gives 0 (not NaN).
         sub = torch.tensor(
             [2.0**-24, 2.0**-24], dtype=dtype, device=device, requires_grad=True
         )
@@ -13458,22 +13457,20 @@ class TestAutogradDeviceType(TestCase):
             self._check_frexp_ad(x, g, expected)
 
     @dtypes(*floating_types_and(torch.half, torch.bfloat16))
-    @dtypesIfMPS(torch.float16)
-    @dtypesIfXPU(torch.float16)
     def test_frexp_grad_subnormals(self, device, dtype):
-        # MPS and XPU lack ldexp_stub and use a float32 pow(2, other) fallback,
-        # which overflows for bfloat16/float32 subnormal exponents (-132/-148).
         bits_dtype, scale, e0 = {
             torch.float16: (torch.int16, -10, -23),
             torch.bfloat16: (torch.int16, -100, -132),
             torch.float32: (torch.int32, -100, -148),
             torch.float64: (torch.int64, -1000, -1073),
         }[dtype]
-        sub = torch.tensor([1, 2], dtype=bits_dtype, device=device).view(dtype)
+        sub = torch.tensor([1, 2, 1], dtype=bits_dtype, device=device).view(dtype)
         sub = sub.detach().requires_grad_(True)
-        grad_out = torch.full_like(sub, 2.0**scale)
+        grad_out = torch.tensor(
+            [2.0**scale, 2.0**scale, 0.0], dtype=dtype, device=device
+        )
         expected = torch.tensor(
-            [2.0 ** (scale - e0), 2.0 ** (scale - (e0 + 1))],
+            [2.0 ** (scale - e0), 2.0 ** (scale - (e0 + 1)), 0.0],
             dtype=dtype,
             device=device,
         )

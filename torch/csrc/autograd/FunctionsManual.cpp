@@ -14,6 +14,7 @@
 #include <ATen/core/Reduction.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/native/Activation.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/GridSamplerUtils.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/nested/NestedTensorUtils.h>
@@ -5787,6 +5788,21 @@ Tensor log1p_backward(const Tensor& grad, const Tensor& self) {
     return grad * self_p1_conj.reciprocal_();
   }
   return grad / self_p1_conj;
+}
+
+Tensor frexp_backward(const Tensor& grad, const Tensor& exponent) {
+  if (at::native::ldexp_stub.is_device_supported(grad.device().type())) {
+    return at::ldexp(grad, -exponent);
+  }
+  // Devices without ldexp_stub fall back to mul(self, pow(2, other)), which
+  // overflows 2**(-exponent) for subnormal inputs (e.g. 2**23 in fp16, 2**132
+  // in bf16, 2**148 in f32). Splitting -exponent into two halves keeps both
+  // powers normal and exact in grad's dtype.
+  const auto neg_exp = -exponent;
+  const auto half = neg_exp.div(2, /*rounding_mode=*/"trunc");
+  const auto rem = neg_exp - half;
+  const auto two = at::full({}, 2.0, grad.options());
+  return (grad * two.pow(half)) * two.pow(rem);
 }
 
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {
