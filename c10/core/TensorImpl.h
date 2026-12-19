@@ -33,6 +33,7 @@
 #include <c10/util/typeid.h>
 #include <optional>
 
+// CI timing experiment 20261219-r2-c10; not for landing.
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
