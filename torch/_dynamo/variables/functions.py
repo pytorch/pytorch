@@ -1369,11 +1369,17 @@ class LocalGeneratorObjectVariable(VariableTracker):
         code: types.CodeType,
         f_globals: dict[str, Any],
         inline_tracer: "InliningGeneratorInstructionTranslator",
+        name: VariableTracker,
+        qualname: VariableTracker,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.code = code
         self.f_globals = f_globals
+        # gen_new_with_qualname copies the function's __name__/__qualname__
+        # when the generator is created.
+        self.name = name
+        self.qualname = qualname
         self.inline_tracer = inline_tracer
         self.remaining_items: list[VariableTracker] = []
         self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
@@ -1741,7 +1747,13 @@ class LocalGeneratorObjectVariable(VariableTracker):
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
-    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
+    # The generator is reconstructed as a list iterator, so a write to
+    # __name__/__qualname__ could not be replayed.
+    tp_getset = {
+        "gi_frame": GetSet(_gen_getframe, readonly_setter),
+        "__name__": GetSet(lambda self, tx: self.name, unmodeled_setter),
+        "__qualname__": GetSet(lambda self, tx: self.qualname, unmodeled_setter),
+    }
 
 
 class ContextlibContextManagerLocalGeneratorObjectVariable(
@@ -1859,12 +1871,18 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         code = self.vt.get_code()
         f_globals = self.vt.get_globals()
 
+        from .object_protocol import generic_getattr
+
+        name = generic_getattr(tx, self.vt, "__name__")
+        qualname = generic_getattr(tx, self.vt, "__qualname__")
         inline_tracer.inline_call_()
         # calling a generator returns a generator object
         return self.generator_cls(
             code,
             f_globals,
             inline_tracer,  # type: ignore[arg-type]
+            name,
+            qualname,
             source=self.source,
         )
 
