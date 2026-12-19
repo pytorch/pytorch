@@ -334,6 +334,9 @@ sqrt_3
 # torch/headeronly/util/copysign.h
 copysign
 
+# torch/headeronly/util/ulp_difference.h
+ulp_difference
+
 # torch/headeronly/util/Load.h
 load
 
