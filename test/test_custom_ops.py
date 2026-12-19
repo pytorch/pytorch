@@ -1780,6 +1780,162 @@ class TestCustomOp(CustomOpTestCaseBase):
         with TorchRefsMode():
             self.assertEqual(torch._refs.abs(x), expected)
 
+    @skipIfTorchDynamo("recursive dynamo")
+    def test_custom_op_call_compiles_to_the_op(self):
+        # CustomOpDef.__call__ has no Python body to trace; Dynamo must still
+        # trace a call to it as a call to the op, with the arguments as passed.
+        import torch._dynamo.testing
+
+        @torch.library.custom_op(f"{self.test_ns}::call_compiles", mutates_args=())
+        def f(x: Tensor, y: Tensor) -> Tensor:
+            return x + y
+
+        f.register_fake(lambda x, y: torch.empty_like(x))
+        x, y = torch.randn(3), torch.randn(3)
+        backend = torch._dynamo.testing.EagerAndRecordGraphs()
+        fn = torch.compile(lambda a, b: f(a, y=b) * 2, backend=backend, fullgraph=True)
+        self.assertEqual(fn(x, y), (x + y) * 2)
+        graph = backend.graphs[0].graph
+        (node,) = [n for n in graph.nodes if n.target is f._opoverload]
+        self.assertEqual(len(node.args), 1)
+        self.assertEqual(list(node.kwargs), ["y"])
+
+        # Replacing CustomOpDef.__call__ on the class must take effect in
+        # compiled code too, both for already-compiled functions (via guard)
+        # and freshly compiled ones.
+        def wrapped_call(op_self, *args, **kwargs):
+            return op_self._opoverload(*args, **kwargs) + 1
+
+        with unittest.mock.patch.object(
+            torch._library.custom_ops.CustomOpDef, "__call__", wrapped_call
+        ):
+            self.assertEqual(fn(x, y), (x + y + 1) * 2)
+            fn2 = torch.compile(
+                lambda a, b: f(a, y=b) * 2, backend="eager", fullgraph=True
+            )
+            self.assertEqual(fn2(x, y), (x + y + 1) * 2)
+
+    def test_custom_op_signature(self):
+        @torch.library.custom_op(f"{self.test_ns}::signature", mutates_args=())
+        def f(x: Tensor) -> Tensor:
+            return x.clone()
+
+        for enabled in (False, True):
+            f._opoverload._enable_pyobj_dispatch(enabled)
+            self.assertEqual(str(inspect.signature(f)), "(*args, **kwargs)")
+        self.assertIn(
+            "namespace",
+            inspect.signature(torch._library.custom_ops.CustomOpDef).parameters,
+        )
+        # CustomOpDef.__call__ calls _opoverload._op, which is only right while
+        # the OpOverload's own __call__ just calls _op.
+        self.assertIs(type(f._opoverload).__call__, torch._ops.OpOverload.__call__)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_mutated_version_bumps(self):
+        # Each mutated Tensor's version is bumped once, whether or not the op
+        # uses PyObject dispatch.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated", mutates_args={"y", "z", "w"}
+        )
+        def f(
+            x: Tensor,
+            y: Optional[Tensor],
+            z: List[Tensor],
+            w: List[Optional[Tensor]],
+        ) -> None:
+            return
+
+        def make_args():
+            tensors = [torch.randn(3) for _ in range(5)]
+            return (
+                tensors[0],
+                tensors[1],
+                [tensors[2], tensors[3]],
+                [tensors[4], None],
+            )
+
+        def versions(args):
+            return pytree.tree_map_only(torch.Tensor, lambda t: t._version, args)
+
+        results = []
+        for enabled in (True, False):
+            f._opoverload._enable_pyobj_dispatch(enabled)
+            args = make_args()
+            before = versions(args)
+            f(*args)
+            f(args[0], y=args[1], z=args[2], w=args[3])
+            f(args[0], None, args[2], args[3])
+            after = versions(args)
+            results.append(
+                pytree.tree_map(
+                    lambda a, b: a - b if a is not None else None, after, before
+                )
+            )
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], (0, 2, [3, 3], [3, None]))
+
+        # Keyword-only mutated Tensor (torch.Tag.out) preceded by a defaulted
+        # kwarg-only arg: call_args omits `n`, so indexing call_args instead of
+        # all_args (schema order) would miss `out`.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_out",
+            mutates_args={"out"},
+            tags=[torch.Tag.out],
+            schema="(Tensor x, *, int n=0, Tensor(a!) out) -> Tensor(a!)",
+        )
+        def f_out(x: Tensor, *, n: int = 0, out: Tensor) -> Tensor:
+            return out
+
+        out_bumps = []
+        for enabled in (True, False):
+            f_out._opoverload._enable_pyobj_dispatch(enabled)
+            x, out = torch.randn(3), torch.randn(3)
+            before = out._version
+            f_out(x, out=out)
+            out_bumps.append(out._version - before)
+        self.assertEqual(out_bumps, [1, 1])
+
+        # None passed for a non-optional mutated Tensor becomes an undefined
+        # Tensor in C++ and must be skipped, not raise in bump_version.
+        # (PyObject dispatch rejects None for a non-Optional Tensor, so both
+        # iterations exercise the C++ MutationVersionBumpKernel path.)
+        seen_y = []
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_undef", mutates_args={"y"}
+        )
+        def g(x: Tensor, y: Tensor) -> None:
+            seen_y.append(y)
+
+        for enabled in (True, False):
+            g._opoverload._enable_pyobj_dispatch(enabled)
+            g(torch.randn(3), None)
+        self.assertEqual(seen_y, [None, None])
+
+        # Nor again when the next kernel is a C++ one, here the Conjugate
+        # fallback for a conjugated input.
+        bumps = []
+        for enabled in (True, False):
+            f._opoverload._enable_pyobj_dispatch(enabled)
+            x, y = (torch.randn(3, dtype=torch.complex64) for _ in range(2))
+            before = y._version
+            f(x.conj(), y, [], [])
+            bumps.append(y._version - before)
+        self.assertEqual(bumps, [1, 1])
+
+        # Verify the inline MutationVersionBumpKernel branch actually ran:
+        # after bumping inline it recurses with all_args=nullptr, so the
+        # Conjugate C++ fallback is entered via redispatch_boxed.
+        if not torch._C._is_torch_function_mode_enabled():
+            handed_back = []
+            direct = self._make_direct_pyobj_dispatch(f._opoverload, handed_back)
+            x, y = (torch.randn(3, dtype=torch.complex64) for _ in range(2))
+            before = y._version
+            direct(x.conj(), y, [], [])
+            self.assertEqual(y._version - before, 1)
+            self.assertEqual(handed_back, [("redispatch", f._opoverload)])
+
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_torch_function_handoff(self):
         # __torch_function__ handlers must see the same call, and the caller

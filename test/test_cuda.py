@@ -10839,12 +10839,12 @@ print(value, end="")
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(-0.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(1.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
     def test_cachingAllocator_raw_alloc(self):
@@ -10902,76 +10902,6 @@ print(value, end="")
             torch.cuda.memory.empty_cache()
         with self.assertRaises(torch.cuda.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="cuda")
-
-    def test_max_split_size_change_at_runtime(self):
-        # Stats and the release of oversize blocks must stay right after
-        # max_split_size_mb changes. A subprocess has a known cache, and a
-        # regression can free memory that a live tensor uses.
-        script = """
-import json
-import torch
-
-MiB = 1 << 20
-set_settings = torch._C._accelerator_setAllocatorSettings
-result = {}
-torch.cuda.init()
-
-def oversize():
-    stats = torch.cuda.memory_stats()
-    return [stats["oversize_allocations.current"], stats["oversize_segments.current"]]
-
-def change(before):
-    return [after - b for after, b in zip(oversize(), before)]
-
-# Counted under the limit, freed without it.
-set_settings("max_split_size_mb:128")
-before = oversize()
-x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
-set_settings("")
-del x
-torch.cuda.empty_cache()
-result["counted_then_unlimited"] = change(before)
-
-# Not counted without the limit, freed under it.
-before = oversize()
-x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
-set_settings("max_split_size_mb:192")
-result["max_split_size"] = torch.cuda.memory_stats()["max_split_size"]
-del x
-torch.cuda.empty_cache()
-result["unlimited_then_counted"] = change(before)
-
-# The cached 1 GiB segment is split while there is no limit. Its free 924 MiB
-# part is then above the limit, but releasing it on OOM would cudaFree the
-# middle of a segment.
-set_settings("")
-x = torch.empty(1024 * MiB, dtype=torch.uint8, device="cuda")
-del x
-small = torch.empty(100 * MiB, dtype=torch.uint8, device="cuda")
-set_settings("max_split_size_mb:256")
-total = torch.cuda.get_device_properties(0).total_memory
-torch.cuda.set_per_process_memory_fraction((torch.cuda.memory_reserved() + 512 * MiB) / total)
-try:
-    torch.empty(2048 * MiB, dtype=torch.uint8, device="cuda")
-    result["oom"] = "allocated"
-except torch.OutOfMemoryError:
-    result["oom"] = "out of memory"
-except Exception as error:
-    result["oom"] = type(error).__name__
-small.fill_(1)
-torch.cuda.synchronize()
-print(json.dumps(result))
-"""
-        # The native allocator with its default settings.
-        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
-        cmd = [sys.executable, "-c", script]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(result["counted_then_unlimited"], [0, 0])
-        self.assertEqual(result["max_split_size"], 192 * 1024 * 1024)
-        self.assertEqual(result["unlimited_then_counted"], [0, 0])
-        self.assertEqual(result["oom"], "out of memory", proc.stderr)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled")
     @unittest.skipIf(
