@@ -369,7 +369,7 @@ class OpsValue:
     def __invert__(self):
         return ops.bitwise_not(self)
 
-    def __rshfit__(self, n):
+    def __rshift__(self, n):
         return ops.bitwise_right_shift(self, n)
 
     def __lshift__(self, n):
