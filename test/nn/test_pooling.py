@@ -2162,7 +2162,7 @@ torch.{device_type}.synchronize()
     # Only MPS has a deterministic avg_pool3d backward
     @parametrize_test(
         "deterministic",
-        [False, subtest(True, decorators=[expectedFailureCUDA, expectedFailureXPU])],
+        [False, subtest(True, decorators=[expectedFailureXPU])],
     )
     def test_avg_pool3d_backward_above_2_31_outputs(self, device, deterministic):
         # The only backward past 2**31 threads. The input and grad_output are
