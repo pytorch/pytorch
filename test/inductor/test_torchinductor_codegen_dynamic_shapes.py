@@ -164,6 +164,10 @@ test_failures = {
     "test_scatter_empty_index_dynamic_shapes": TestFailure(
         ("cpu", "cuda", "xpu"), is_skip=True
     ),
+    # Zero-class inputs generate no kernels, so there is no dynamic loop to inspect.
+    "test_nll_loss_backward_no_classes_dynamic_shapes": TestFailure(
+        ("cpu", "cuda", "xpu"), is_skip=True
+    ),
     #
     # Failed to find dynamic for loop variable:
     #
