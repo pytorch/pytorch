@@ -63,6 +63,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.fx.passes import graph_drawer
 from torch.fx.traceback import _get_memory_budget_annotation
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils.checkpoint import CheckpointPolicy
 
 from . import config
@@ -1452,7 +1453,7 @@ def _extract_fwd_bwd_modules(
     # These are not directly used in the graph but are required for downstream
     # sizevar assignment
     saved_symbols: OrderedSet[sympy.Symbol] = OrderedSet()
-    saved_sym_nodes_binding = []
+    saved_sym_nodes_binding: OrderedSet[fx.Node] = OrderedSet()
     saved_sym_nodes_derived = []
 
     # Some symbols may already be bound in the directly saved_sym_nodes,
@@ -1461,13 +1462,28 @@ def _extract_fwd_bwd_modules(
         symbol = is_symbol_binding_fx_node(node)
         if symbol:
             saved_symbols.add(symbol)
-            saved_sym_nodes_binding.append(node)
+            saved_sym_nodes_binding.add(node)
         else:
             saved_sym_nodes_derived.append(node)
 
     # Now go through all of the prospective backward inputs and track any
     # other symbols we need to bind
     symbol_bindings = find_symbol_binding_fx_nodes(joint_module.graph)
+    # FX split_module can lift the first placeholder for a replaced size,
+    # leaving its raw name as the only binding in this partition. Use it as
+    # a fallback for a plain backed size, never for a compound expression.
+    for primal in primal_inputs:
+        raw = is_symbol_binding_fx_node(primal)
+        if raw is None or not symbol_is_type(raw, SymT.SIZE):
+            continue
+        size = primal.meta["val"].node.expr
+        if (
+            isinstance(size, sympy.Symbol)
+            and size != raw
+            and symbol_is_type(size, SymT.SIZE)
+        ):
+            symbol_bindings.setdefault(size, primal)
+
     for node in itertools.chain(saved_sym_nodes_derived, saved_values, tangent_inputs):
         if "val" not in node.meta:
             continue
@@ -1489,14 +1505,15 @@ def _extract_fwd_bwd_modules(
             # make_fx usages, so don't choke in this case
             if s not in symbol_bindings:
                 continue
-            saved_sym_nodes_binding.append(symbol_bindings[s])
+            saved_sym_nodes_binding.add(symbol_bindings[s])
         saved_symbols |= new_symbols
 
     # Update saved_sym_nodes that are now reordered to have all bindings at
     # front. This can also be used later on to figure out the position of saved
     # sym nodes in the output of fwd graph.
     saved_sym_nodes.clear()
-    saved_sym_nodes.extend(saved_sym_nodes_binding + saved_sym_nodes_derived)
+    saved_sym_nodes.extend(saved_sym_nodes_binding)
+    saved_sym_nodes.extend(saved_sym_nodes_derived)
 
     if not omit_aot_autograd_runtime:
         # See Note [Activations with no version counter checks in eager]
