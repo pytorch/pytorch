@@ -2902,6 +2902,101 @@ def forward(self, x_1):
             check(dense, (2, 2))
             self.assertEqual(dense.layout, torch.strided)
 
+    @parametrize(
+        "call_op",
+        [
+            subtest(lambda t: aten.cumsum.default(t, 0), name="cumsum"),
+            subtest(lambda t: aten.cumprod.default(t, 0), name="cumprod"),
+            subtest(lambda t: aten.cumsum_.default(t.clone(), 0), name="cumsum_"),
+            subtest(lambda t: aten.cumprod_.default(t.clone(), 0), name="cumprod_"),
+            subtest(
+                lambda t: aten.cumsum.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+                name="cumsum_out",
+            ),
+            subtest(
+                lambda t: aten.cumprod.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+                name="cumprod_out",
+            ),
+        ],
+    )
+    @parametrize("cpp", [False, True])
+    @parametrize("suppress", [False, True])
+    def test_symbolic_cumsum_and_cumprod_preserve_dim_with_hint_one(
+        self, call_op, cpp, suppress
+    ):
+        import torch.fx.experimental._config as sym_cfg
+        from torch._dynamo.source import ConstantSource
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        # Regression test: aten.cumsum/cumprod previously fell back to
+        # _cumsumprod_common on symbolic shapes, broadcasting (s0, 1) <= (s0,)
+        # and collapsing s0 -> 1 under suppress_guards() when hint(s0) == 1.
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp):
+            se = ShapeEnv(specialize_zero_one=False)
+            fm = FakeTensorMode(shape_env=se)
+            if not cpp:
+                fm.cache_enabled = False
+            sym = se.create_symbol(1, source=ConstantSource("s40"))
+            se.var_to_range[sym] = ValueRanges(1, 1000)
+            s40 = se.create_symintnode(sym, hint=1)
+            with fm:
+                with sym_cfg.patch(backed_size_oblivious=True):
+                    t_exp = torch.empty_strided(
+                        (s40,), (1,), dtype=torch.int64, device="cpu"
+                    )
+                    y_exp = call_op(t_exp)
+                guard_ctx = (
+                    se.suppress_guards() if suppress else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    t_ir = torch.empty_strided(
+                        (s40,), (1,), dtype=torch.int64, device="cpu"
+                    ).zero_()
+                    with enable_python_dispatcher():
+                        y_ir = call_op(t_ir)
+            self.assertEqual(y_exp.shape[0].node.expr, sym)
+            self.assertEqual(y_ir.shape[0].node.expr, sym)
+            self.assertEqual(y_ir.dtype, torch.int64)
+            self.assertEqual(se.guards, [])
+            self.assertEqual(se.replacements, {})
+
+    @parametrize("op_name", ["cumsum", "cumprod"])
+    @parametrize("cpp", [False, True])
+    def test_cumsum_and_cumprod_meta_error_checks(self, op_name, cpp):
+        inplace_op = getattr(aten, f"{op_name}_").default
+        out_op = getattr(aten, op_name).out
+        with (
+            torch._dynamo.config.patch(use_cpp_fake_tensor=cpp),
+            FakeTensorMode(),
+        ):
+            x = torch.empty((3, 5), dtype=torch.int32)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Bad in-place call: input tensor dtype int and output tensor dtype float should match",
+            ):
+                inplace_op(x, 1, dtype=torch.float32)
+            with self.assertRaisesRegex(
+                RuntimeError, "Expected out tensor to have dtype"
+            ):
+                out_op(
+                    x,
+                    1,
+                    dtype=torch.int64,
+                    out=torch.empty((0,), dtype=torch.int32),
+                )
+
+    @parametrize("op_name", ["cumsum", "cumprod"])
+    def test_cumsum_and_cumprod_out_meta_device_mismatch(self, op_name):
+        out_op = getattr(aten, op_name).out
+        with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have device"):
+            out_op(torch.empty(3, device="meta"), 0, out=torch.empty(0))
+        with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have device"):
+            out_op(torch.empty(3), 0, out=torch.empty(0, device="meta"))
+
 
 instantiate_parametrized_tests(TestFakeTensor)
 

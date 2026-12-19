@@ -2056,17 +2056,38 @@ int64_t count() {
         self.assertEqual(len(node.args), 1)
         self.assertEqual(list(node.kwargs), ["y"])
 
+        # Replacing CustomOpDef.__call__ on the class must take effect in
+        # compiled code too, both for already-compiled functions (via guard)
+        # and freshly compiled ones.
+        def wrapped_call(op_self, *args, **kwargs):
+            return op_self._opoverload(*args, **kwargs) + 1
+
+        with unittest.mock.patch.object(
+            torch._library.custom_ops.CustomOpDef, "__call__", wrapped_call
+        ):
+            self.assertEqual(fn(x, y), (x + y + 1) * 2)
+            fn2 = torch.compile(
+                lambda a, b: f(a, y=b) * 2, backend="eager", fullgraph=True
+            )
+            self.assertEqual(fn2(x, y), (x + y + 1) * 2)
+
     def test_custom_op_signature(self):
         @torch.library.custom_op(f"{self.test_ns}::signature", mutates_args=())
         def f(x: Tensor) -> Tensor:
             return x.clone()
 
-        self.assertEqual(str(inspect.signature(f)), "(*args, **kwargs)")
+        for enabled in (False, True):
+            f._opoverload._enable_pyobj_dispatch(enabled)
+            self.assertEqual(str(inspect.signature(f)), "(*args, **kwargs)")
+        self.assertIn(
+            "namespace",
+            inspect.signature(torch._library.custom_ops.CustomOpDef).parameters,
+        )
         # CustomOpDef.__call__ calls _opoverload._op, which is only right while
         # the OpOverload's own __call__ just calls _op.
         self.assertIs(type(f._opoverload).__call__, torch._ops.OpOverload.__call__)
 
-    @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
+    @skipIfTorchDynamo("Checks eager _forward_inputs.stack directly")
     def test_register_autograd_forward_inputs_stack(self):
         # The autograd kernel hands forward the keyset and keyword-only args
         # through a per-thread stack; every call must leave it as it was.
@@ -2077,6 +2098,8 @@ int64_t count() {
             if k == 0:
                 raise ValueError("kernel error")
             return x * k
+
+        scale.register_fake(lambda x, *, k=2: torch.empty_like(x))
 
         def setup_context(ctx, inputs, keyword_only_inputs, output):
             if keyword_only_inputs["k"] == 3:
@@ -2091,6 +2114,8 @@ int64_t count() {
         def square(x: Tensor) -> Tensor:
             return x * x
 
+        square.register_fake(lambda x: torch.empty_like(x))
+
         def square_backward(ctx, grad):
             (x,) = ctx.saved_tensors
             return grad * scale(x)  # recorded too, with create_graph=True
@@ -2100,25 +2125,37 @@ int64_t count() {
             setup_context=lambda ctx, inputs, output: ctx.save_for_backward(*inputs),
         )
 
-        depth = len(_forward_inputs.stack)
-        x = torch.randn(3, requires_grad=True)
-        (gx,) = torch.autograd.grad(scale(x, k=4).sum(), x)
-        self.assertEqual(gx, torch.full_like(x, 4.0))
-        self.assertEqual(len(_forward_inputs.stack), depth)
-        for k, msg in ((0, "kernel error"), (3, "setup_context error")):
-            with self.assertRaisesRegex(ValueError, msg):
-                scale(x, k=k)
-            self.assertEqual(len(_forward_inputs.stack), depth)
-        # Under torch.func transforms, apply currently raises before forward
-        # runs, so the autograd kernel has to take its entry back.
-        with self.assertRaisesRegex(RuntimeError, "must override the setup_context"):
-            torch.func.grad(lambda t: scale(t).sum())(torch.randn(3))
-        self.assertEqual(len(_forward_inputs.stack), depth)
-        (g1,) = torch.autograd.grad(square(x).sum(), x, create_graph=True)
-        (g2,) = torch.autograd.grad(g1.sum(), x)
-        self.assertEqual(g1, 2 * x)
-        self.assertEqual(g2, torch.full_like(x, 2.0))
-        self.assertEqual(len(_forward_inputs.stack), depth)
+        sentinel = object()
+        _forward_inputs.stack.append(sentinel)
+        try:
+            depth = len(_forward_inputs.stack)
+
+            def check_stack():
+                self.assertEqual(len(_forward_inputs.stack), depth)
+                self.assertIs(_forward_inputs.stack[-1], sentinel)
+
+            x = torch.randn(3, requires_grad=True)
+            (gx,) = torch.autograd.grad(scale(x, k=4).sum(), x)
+            self.assertEqual(gx, torch.full_like(x, 4.0))
+            check_stack()
+            for k, msg in ((0, "kernel error"), (3, "setup_context error")):
+                with self.assertRaisesRegex(ValueError, msg):
+                    scale(x, k=k)
+                check_stack()
+            # Under torch.func transforms, apply currently raises before forward
+            # runs, so the autograd kernel has to take its entry back.
+            with self.assertRaisesRegex(
+                RuntimeError, "must override the setup_context"
+            ):
+                torch.func.grad(lambda t: scale(t).sum())(torch.randn(3))
+            check_stack()
+            (g1,) = torch.autograd.grad(square(x).sum(), x, create_graph=True)
+            (g2,) = torch.autograd.grad(g1.sum(), x)
+            self.assertEqual(g1, 2 * x)
+            self.assertEqual(g2, torch.full_like(x, 2.0))
+            check_stack()
+        finally:
+            self.assertIs(_forward_inputs.stack.pop(), sentinel)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_mutated_version_bumps(self):
@@ -2153,6 +2190,7 @@ int64_t count() {
             args = make_args()
             before = versions(args)
             f(*args)
+            f(args[0], y=args[1], z=args[2], w=args[3])
             f(args[0], None, args[2], args[3])
             after = versions(args)
             results.append(
@@ -2161,7 +2199,41 @@ int64_t count() {
                 )
             )
         self.assertEqual(results[0], results[1])
-        self.assertEqual(results[0], (0, 1, [2, 2], [2, None]))
+        self.assertEqual(results[0], (0, 2, [3, 3], [3, None]))
+
+        # Keyword-only mutated Tensor (torch.Tag.out) bumps once too.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_out",
+            mutates_args={"out"},
+            tags=[torch.Tag.out],
+            schema="(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
+        )
+        def f_out(x: Tensor, *, out: Tensor) -> Tensor:
+            return out
+
+        out_bumps = []
+        for enabled in (True, False):
+            f_out._opoverload._enable_pyobj_dispatch(enabled)
+            x, out = torch.randn(3), torch.randn(3)
+            before = out._version
+            f_out(x, out=out)
+            out_bumps.append(out._version - before)
+        self.assertEqual(out_bumps, [1, 1])
+
+        # None passed for a non-optional mutated Tensor becomes an undefined
+        # Tensor in C++ and must be skipped, not raise in bump_version.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_undef", mutates_args={"y"}
+        )
+        def g(x: Tensor, y: Tensor) -> None:
+            return
+
+        for enabled in (True, False):
+            g._opoverload._enable_pyobj_dispatch(enabled)
+            x = torch.randn(3)
+            before = x._version
+            g(x, None)
+            self.assertEqual(x._version, before)
 
         # Nor again when the next kernel is a C++ one, here the Conjugate
         # fallback for a conjugated input.
@@ -2173,6 +2245,18 @@ int64_t count() {
             f(x.conj(), y, [], [])
             bumps.append(y._version - before)
         self.assertEqual(bumps, [1, 1])
+
+        # Verify the inline MutationVersionBumpKernel branch actually ran:
+        # after bumping inline it recurses with all_args=nullptr, so the
+        # Conjugate C++ fallback is entered via redispatch_boxed.
+        if not torch.overrides._is_torch_function_mode_enabled():
+            handed_back = []
+            direct = self._make_direct_pyobj_dispatch(f._opoverload, handed_back)
+            x, y = (torch.randn(3, dtype=torch.complex64) for _ in range(2))
+            before = y._version
+            direct(x.conj(), y, [], [])
+            self.assertEqual(y._version - before, 1)
+            self.assertEqual(handed_back, [("redispatch", f._opoverload)])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_torch_function_handoff(self):
@@ -6216,6 +6300,24 @@ with warnings.catch_warnings(record=True) as w:
             out2 = z.cos()
 
         self.assertEqual(called, 1)
+
+    @skipIfTorchDynamo("This test exercises eager tensor subclass dispatch")
+    def test_dispatch_from_optional_tensor_list(self):
+        with torch.library._scoped_library("_torch_testing", "FRAGMENT") as lib:
+            name = "dispatch_from_optional_tensor_list"
+            lib.define(f"{name}(Tensor x, Tensor[]? tensors=None) -> Tensor")
+            lib.impl(name, lambda x, tensors=None: x.clone(), "CPU")
+            lib._register_torch_dispatch_rule(
+                name, TwoTensor, lambda cls, func, types, args, kwargs: args[0].neg()
+            )
+            op = torch.ops._torch_testing.dispatch_from_optional_tensor_list.default
+
+            x = torch.ones(3)
+            self.assertEqual(op(x), x)
+            self.assertEqual(op(x, []), x)
+            self.assertEqual(op(x, [x]), x)
+            # The list is the only source of the Python dispatch key.
+            self.assertEqual(op(x, [TwoTensor(x, x)]), -x)
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_library_register_torch_dispatch_rule_mode(self):

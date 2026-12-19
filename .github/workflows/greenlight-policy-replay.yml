@@ -1,0 +1,38 @@
+# Owner(s): ["module: ci"]
+name: greenlight-policy-replay
+
+# Asks pytorch/test-infra to replay past GreenLight reviews under this PR's
+# .github/greenlight/SKILL.md and under its merge base's, and to comment the
+# comparison here. Runs from main each time greenlight-config-check passes on a
+# pull request, so every new head of the PR (and every re-run) asks again.
+# test-infra skips a PR that does not change SKILL.md, and re-checks the PR, its
+# author's write access and the policy at the PR head before it replays.
+
+on:
+  workflow_run:
+    workflows: [greenlight-config-check]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    # A filter, not a check: a pull request can change or add a workflow of that
+    # name, and test-infra re-checks the PR either way.
+    if: >-
+      github.repository_owner == 'pytorch' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow.path == '.github/workflows/greenlight-config-check.yml'
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: read
+    uses: pytorch/test-infra/.github/workflows/_greenlight-policy-replay-dispatch.yml@main
+    with:
+      head_sha: ${{ github.event.workflow_run.head_sha }}
+      head_owner: ${{ github.event.workflow_run.head_repository.owner.login }}
+      # The dispatch workflow finds the PR against main by its head:
+      # workflow_run lists no PR for a fork's head, and may list several,
+      # in no fixed order, for a branch that backs more than one.
+      head_branch: ${{ github.event.workflow_run.head_branch }}
