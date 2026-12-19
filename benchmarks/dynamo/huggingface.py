@@ -453,6 +453,16 @@ class HuggingfaceRunner(BenchmarkRunner):
             )
 
         unsupported = []
+        # The timer synchronizes one current device for the entire run.
+        if args.devices and len(args.devices) > 1:
+            unsupported.append("multiple --devices")
+        elif args.devices and args.devices[0] not in (
+            "cpu",
+            "cuda",
+            "xpu",
+            torch._C._get_privateuse1_backend_name(),
+        ):
+            unsupported.append(f"--device={args.devices[0]}")
         for flag in (
             "amp",
             "aot_precompile",
@@ -469,6 +479,7 @@ class HuggingfaceRunner(BenchmarkRunner):
             "multiprocess",
             "optimus",
             "quantization",
+            "randomize_input",
             "recompile_profiler",
             "tolerance",
             "trace_on_xla",
@@ -482,6 +493,8 @@ class HuggingfaceRunner(BenchmarkRunner):
             raise ValueError(
                 "--hf-inference-mode=prefill does not support " + ", ".join(unsupported)
             )
+        if args.performance and args.repeat <= 0:
+            raise ValueError("--repeat must be positive")
         if args.iterations_per_run <= 0:
             raise ValueError("--iterations-per-run must be positive for prefill")
         if args.backend is None:
