@@ -591,8 +591,21 @@ class PyBackend : public Backend {
   }
 
   void registerAbortHook(int64_t hook_id, AbortHook hook) override {
-    PYBIND11_OVERRIDE_NAME(
-        void, Backend, "register_abort_hook", registerAbortHook, hook_id, hook);
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "register_abort_hook");
+    if (override) {
+      // Release the GIL when Python invokes the C++ abort hook so background
+      // dump attempts (e.g. FlightRecorder stack symbolization) can acquire it.
+      override(
+          hook_id,
+          hook ? pybind11::object(pybind11::cpp_function(
+                     std::move(hook),
+                     pybind11::call_guard<pybind11::gil_scoped_release>()))
+               : pybind11::none());
+      return;
+    }
+    Backend::registerAbortHook(hook_id, std::move(hook));
   }
 
   void unregisterAbortHook(int64_t hook_id) override {
