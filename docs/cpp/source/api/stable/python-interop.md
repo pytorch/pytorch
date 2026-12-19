@@ -90,3 +90,13 @@ Minimum target and runtime: PyTorch 2.16.
 
 ```{doxygenfunction} torch::stable::string_to_pyobject
 ```
+
+## Generators
+
+Minimum target and runtime: PyTorch 2.16.
+
+```{doxygenfunction} torch::stable::generator_from_pyobject
+```
+
+```{doxygenfunction} torch::stable::generator_to_pyobject
+```

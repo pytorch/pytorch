@@ -2058,12 +2058,15 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             ("topk_weights must be float32", tokens, weights.double(), received, ids),
             ("out_tokens must have at least", tokens, weights, received[:8], ids),
             ("out_topk_idx must be", tokens, weights, received, ids[:8]),
+            ("out_topk_idx must be int64", tokens, weights, received, ids.int()),
         ]
         for error, src, src_weights, dst, dst_ids in dispatch_cases:
             with self.assertRaisesRegex(ValueError, error):
                 ep._nccl_ep_dispatch(handle, src, src_weights, dst, scores, dst_ids)
         with self.assertRaisesRegex(ValueError, "combine output must be"):
             ep._nccl_ep_combine(handle, received, tokens[:8].clone())
+        with self.assertRaisesRegex(ValueError, "multiple of 16 bytes"):
+            ep._nccl_ep_combine(handle, unaligned_received, unaligned)
         with self.assertRaisesRegex(ValueError, "topk_idx must be"):
             switch.create_routing(self._ids()[:, 0], layout="flat")
         with self.assertRaisesRegex(ValueError, "positive power of two"):
@@ -2270,16 +2273,20 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
             self.assertEqual(int(t.item()), expected_sum)
 
             # (b1) Reconfigure itself abandons the old comm on borrow drain timeout.
+            timeout_ms = 150
             borrow = ep._borrow_comm_for_testing(group)
             self.assertIsNotNone(borrow)
             try:
                 with patch.dict(
                     os.environ,
-                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
+                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(timeout_ms)},
                 ):
+                    t0 = time.monotonic()
                     group.reconfigure(
                         self._reconfigure_options(store, group, 3, timeout)
                     ).wait()
+                    elapsed = time.monotonic() - t0
+                self.assertGreaterEqual(elapsed, 0.45 * (timeout_ms / 1000.0))
             finally:
                 borrow.release()
             self.assertNotEqual(backend.comm_ptr, 0)
@@ -2293,10 +2300,11 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
             try:
                 with patch.dict(
                     os.environ,
-                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
+                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(timeout_ms)},
                 ):
                     backend.abort()
                 self.assertEqual(backend.comm_ptr, 0)
+                self.assertEqual(group.get_reconfigure_handle().split(":")[2], "-1")
             finally:
                 borrow.release()
             group.reconfigure(
@@ -2314,6 +2322,184 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
         finally:
             if dist.is_initialized():
                 dist.destroy_process_group()
+
+
+@requires_nccl_ep()
+@unittest.skipIf(torch.cuda.device_count() < 3, "requires at least 3 GPUs")
+class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @property
+    def world_size(self) -> int:
+        return 3
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._spawn_processes()
+
+    def _reconfigure_options(
+        self,
+        store: dist.Store,
+        group: dist.ProcessGroup,
+        uuid: int,
+        ranks: list[int],
+        timeout: timedelta,
+    ) -> ReconfigureOptions:
+        key = f"token_switch_shrink_grow/{uuid}"
+        store.set(f"{key}/{self.rank}", group.get_reconfigure_handle())
+        opts = ReconfigureOptions()
+        opts.uuid = uuid
+        opts.handles = [store.get(f"{key}/{rank}").decode() for rank in ranks]
+        opts.timeout = timeout
+        return opts
+
+    @requires_nccl_version((2, 29), "Need NCCL 2.29+ for shrink/grow reconfigure")
+    @skip_if_lt_x_gpu(3)
+    def test_shrink_grow_reconfigure_after_borrow_abandon_with_registered_memory(self):
+        # Verify TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=1 recovery after borrow
+        # drain-timeout abandon resets reconfigure_uuid_ to -1 with registered
+        # MemPool memory, covering:
+        # (1) single-rank abort + borrow abandon -> 3-rank shrink/grow recovery;
+        # (2) surviving ranks abort + borrow abandon -> 3->2 shrink without
+        #     stale quorum failure, then grow back to 3 ranks;
+        # (3) quorum already formed before borrow fails to drain during
+        #     reconfigure() -> raises instead of shrinking, resets uuid to -1,
+        #     and subsequent handle re-collection recovers.
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        timeout = timedelta(seconds=30)
+        timeout_ms = 150
+        store = dist.FileStore(self.file_name, self.world_size)
+        store.set_timeout(timeout)
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NCCL2_RECONFIGURE_SHRINK_GROW": "1",
+                "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(timeout_ms),
+            },
+        ):
+            dist.init_process_group(
+                backend="nccl2",
+                store=store,
+                rank=self.rank,
+                world_size=self.world_size,
+                timeout=timeout,
+                enable_reconfigure=True,
+                device_id=device,
+            )
+            ep = _import_nccl_ep()
+            try:
+                group = dist.group.WORLD
+                all_ranks = [0, 1, 2]
+                sub_ranks = [0, 1]
+                group.reconfigure(
+                    self._reconfigure_options(store, group, 1, all_ranks, timeout)
+                ).wait()
+                backend = group._get_backend(device)
+                self.assertNotEqual(backend.comm_ptr, 0)
+
+                pool = torch.cuda.MemPool()
+                backend.register_mem_pool(pool)
+                with torch.cuda.use_mem_pool(pool):
+                    live = torch.ones(1024, device=device)
+
+                # (1) Rank 2 abandons via abort() + held borrow; ranks 0 & 1
+                # keep uuid=1 and shrink/grow with rank 2 as a fresh joiner.
+                if self.rank == 2:
+                    borrow = ep._borrow_comm_for_testing(group)
+                    self.assertIsNotNone(borrow)
+                    try:
+                        backend.abort()
+                        self.assertEqual(backend.comm_ptr, 0)
+                        self.assertEqual(
+                            group.get_reconfigure_handle().split(":")[2], "-1"
+                        )
+                    finally:
+                        borrow.release()
+                group.reconfigure(
+                    self._reconfigure_options(store, group, 2, all_ranks, timeout)
+                ).wait()
+                t = torch.tensor([self.rank + 1], device=device)
+                dist.all_reduce(t, group=group)
+                self.assertEqual(int(t.item()), 6)
+
+                # (2) Ranks 0 & 1 both abandon via abort() + held borrow, then
+                # shrink 3 -> 2 under SHRINK_GROW=1. Because abandonNcclComm()
+                # reset uuid to -1, no stale quorum forms and reconfigure works.
+                if self.rank in sub_ranks:
+                    borrow = ep._borrow_comm_for_testing(group)
+                    self.assertIsNotNone(borrow)
+                    try:
+                        backend.abort()
+                        self.assertEqual(backend.comm_ptr, 0)
+                        self.assertEqual(
+                            group.get_reconfigure_handle().split(":")[2], "-1"
+                        )
+                    finally:
+                        borrow.release()
+                    group.reconfigure(
+                        self._reconfigure_options(store, group, 3, sub_ranks, timeout)
+                    ).wait()
+                    t = torch.tensor([self.rank + 1], device=device)
+                    dist.all_reduce(t, group=group)
+                    self.assertEqual(int(t.item()), 3)
+                else:
+                    backend.abort()
+
+                # Grow back to all 3 ranks (uuid=4).
+                group.reconfigure(
+                    self._reconfigure_options(store, group, 4, all_ranks, timeout)
+                ).wait()
+                t = torch.tensor([self.rank + 1], device=device)
+                dist.all_reduce(t, group=group)
+                self.assertEqual(int(t.item()), 6)
+
+                # (3) Quorum [0, 1] is formed before borrow fails to drain
+                # during reconfigure() itself; reconfigure must raise instead
+                # of shrinking and reset uuid to -1 so re-collection recovers.
+                if self.rank in sub_ranks:
+                    opts = self._reconfigure_options(
+                        store, group, 5, sub_ranks, timeout
+                    )
+                    borrow = ep._borrow_comm_for_testing(group)
+                    self.assertIsNotNone(borrow)
+                    try:
+                        t0 = time.monotonic()
+                        with self.assertRaisesRegex(
+                            RuntimeError, "abandoned after a borrow drain timeout"
+                        ):
+                            group.reconfigure(opts).wait()
+                        elapsed = time.monotonic() - t0
+                        self.assertGreaterEqual(elapsed, 0.45 * (timeout_ms / 1000.0))
+                        self.assertEqual(backend.comm_ptr, 0)
+                        self.assertEqual(
+                            group.get_reconfigure_handle().split(":")[2], "-1"
+                        )
+                    finally:
+                        borrow.release()
+
+                    group.reconfigure(
+                        self._reconfigure_options(store, group, 6, sub_ranks, timeout)
+                    ).wait()
+                    t = torch.tensor([self.rank + 1], device=device)
+                    dist.all_reduce(t, group=group)
+                    self.assertEqual(int(t.item()), 3)
+
+                # Rejoin all 3 ranks so destroy_process_group() tears down a
+                # consistent communicator on every rank.
+                group.reconfigure(
+                    self._reconfigure_options(store, group, 7, all_ranks, timeout)
+                ).wait()
+                t = torch.tensor([self.rank + 1], device=device)
+                dist.all_reduce(t, group=group)
+                self.assertEqual(int(t.item()), 6)
+                backend.deregister_mem_pool(pool)
+
+                del live
+                del pool
+            finally:
+                if dist.is_initialized():
+                    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

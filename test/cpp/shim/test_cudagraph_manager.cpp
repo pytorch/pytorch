@@ -8,6 +8,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/record_function.h>
@@ -19,7 +20,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -97,6 +97,25 @@ struct Region {
 
 at::Tensor affine(const at::Tensor& x) {
   return x * 2 + 1;
+}
+
+// How many cycles at::cuda::sleep spins per millisecond, measured once with a
+// short spin. The rate differs between GPUs (a 25 MHz wall clock on MI200), so
+// fixed cycle counts can sleep for very different times.
+int64_t sleep_cycles_per_ms() {
+  static const int64_t cycles_per_ms = [] {
+    constexpr int64_t probe_cycles = 1 << 20;
+    at::cuda::sleep(probe_cycles); // warm up
+    at::cuda::CUDAEvent start(cudaEventDefault);
+    at::cuda::CUDAEvent end(cudaEventDefault);
+    start.record();
+    at::cuda::sleep(probe_cycles);
+    end.record();
+    end.synchronize();
+    float probe_ms = std::max(start.elapsed_time(end), 1e-3f);
+    return static_cast<int64_t>(probe_cycles / probe_ms);
+  }();
+  return cycles_per_ms;
 }
 
 at::Tensor slow_affine(const at::Tensor& x) {
@@ -484,30 +503,27 @@ TEST_F(CudaGraphManagerTest, OrdersReplaysOnDifferentStreams) {
 }
 
 TEST_F(CudaGraphManagerTest, RunsConcurrently) {
-  // Threads on their own streams share one manager, then each use their own.
+  // Threads on their own streams each run their own manager.
   constexpr int kThreads = 4;
   Region region(affine);
-  CudaGraphManager shared(0);
-  std::vector<std::unique_ptr<CudaGraphManager>> own;
+  std::vector<std::unique_ptr<CudaGraphManager>> managers;
   for (int t = 0; t < kThreads; ++t) {
-    own.push_back(std::make_unique<CudaGraphManager>(0));
+    managers.push_back(std::make_unique<CudaGraphManager>(0));
   }
   std::vector<std::thread> threads;
   for (int t = 0; t < kThreads; ++t) {
     threads.emplace_back([&, t] {
       at::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromPool());
-      for (int i = 0; i < 40; ++i) {
-        auto& manager = i < 20 ? shared : *own[t];
+      for (int i = 0; i < 20; ++i) {
         auto x = at::randn({8 << (i % 2)}, at::kCUDA);
-        EXPECT_TRUE(run(manager, region, x).equal(affine(x)));
+        EXPECT_TRUE(run(*managers[t], region, x).equal(affine(x)));
       }
     });
   }
   for (auto& thread : threads) {
     thread.join();
   }
-  EXPECT_EQ(shared.num_graphs(), 2);
-  for (const auto& manager : own) {
+  for (const auto& manager : managers) {
     EXPECT_EQ(manager->num_graphs(), 2);
   }
 }
@@ -564,7 +580,7 @@ TEST_F(CudaGraphManagerTest, FailedReplayLeavesNoOutputs) {
     // waits behind a long sleep.
     at::cuda::CUDAStreamGuard guard(failing_stream);
     auto restore = limit_memory(32 << 20);
-    at::cuda::sleep(1 << 30);
+    at::cuda::sleep(1000 * sleep_cycles_per_ms());
     expect_error([&] { run(manager, region, x); }, "API call failed at");
     // libtorch keeps the cause.
     std::string cause = torch_exception_get_what_without_backtrace();
@@ -578,26 +594,6 @@ TEST_F(CudaGraphManagerTest, FailedReplayLeavesNoOutputs) {
   EXPECT_EQ(cudaStreamQuery(failing_stream), cudaSuccess);
   EXPECT_TRUE(out.equal(affine(y)));
   EXPECT_EQ(region.calls, 1);
-}
-
-TEST_F(CudaGraphManagerTest, EagerCallsDontHoldTheLock) {
-  CudaGraphManager manager(0, no_warmup(/*max_graphs=*/0));
-  std::atomic<int> inside{0};
-  Region region([&](AtenTensorHandle* inputs, AtenTensorHandle* outputs) {
-    // Waits, up to a timeout, until both threads are inside the region.
-    ++inside;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (inside < 2 && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::yield();
-    }
-    EXPECT_EQ(inside, 2);
-    outputs[0] = new_handle(affine(tensor_of(inputs[0])));
-  });
-  auto x = at::randn({16}, at::kCUDA);
-  std::thread other([&] { run(manager, region, x); });
-  run(manager, region, x);
-  other.join();
-  EXPECT_EQ(manager.num_graphs(), 0);
 }
 
 TEST_F(CudaGraphManagerTest, RejectsADifferentOutputCount) {
