@@ -1665,6 +1665,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     mul_rn=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
         cpp=lambda x, y: f"({x}) * ({y})",  # C++ doesn't need special handling
+        cppvec=lambda x, y: f"{x} * {y}",
         triton=lambda x, y: f"({x}) * ({y})"
         if torch.version.hip
         else f"libdevice.mul_rn({x}, {y})",

@@ -2209,10 +2209,28 @@ class TensorVariable(VariableTracker):
         if value is not None and config.enable_dynamo_decompositions:
             from torch._inductor import inductor_prims
 
-            mul_var = _create_internal_torch_function(torch.mul)
             fma_var = _create_internal_torch_function(inductor_prims.fma)
-            product = mul_var.call_function(tx, [tensor1, tensor2], {})
-            result = fma_var.call_function(tx, [product, value, self], {})
+            constant = (
+                value.as_python_constant() if value.is_python_constant() else None
+            )
+            device = self.device if isinstance(self.device, torch.device) else None
+            if all(
+                t.is_tensor() and t.dtype is not None and t.dtype.is_floating_point
+                for t in (self, tensor1, tensor2)
+            ) and inductor_prims.addcmul_uses_single_fma(device, self.dtype, constant):
+                # Integer or bool inputs keep the mul path below: negating
+                # them before promotion would wrap, or raise for bool.
+                # Match ATen's single FMA directly, rather than hoping the
+                # backend contracts mul(tensor1, tensor2) into the FMA.
+                if constant == -1:
+                    tensor1 = _create_internal_torch_function(torch.neg).call_function(
+                        tx, [tensor1], {}
+                    )
+                result = fma_var.call_function(tx, [tensor1, tensor2, self], {})
+            else:
+                mul_var = _create_internal_torch_function(torch.mul)
+                product = mul_var.call_function(tx, [tensor1, tensor2], {})
+                result = fma_var.call_function(tx, [product, value, self], {})
             return self.call_method(tx, "copy_", [result], {})
         return None
 
