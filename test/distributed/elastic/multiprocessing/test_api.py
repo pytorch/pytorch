@@ -50,6 +50,7 @@ class SignalHandlingTest(TestCase):
         # The signal is represented as a number in the string representation
         self.assertIn(f"Process {os.getpid()} got signal: {signum}", str(cm.exception))
 
+    @patch("torch.distributed.elastic.multiprocessing.api.IS_WINDOWS", False)
     @patch("torch.distributed.elastic.multiprocessing.api.threading")
     @patch("torch.distributed.elastic.multiprocessing.api.signal")
     @patch("torch.distributed.elastic.multiprocessing.api.logger")
@@ -95,6 +96,7 @@ class SignalHandlingTest(TestCase):
         mock_stdout_tail.start.assert_called_once()
         mock_stderr_tail.start.assert_called_once()
 
+    @patch("torch.distributed.elastic.multiprocessing.api.IS_WINDOWS", False)
     @patch("torch.distributed.elastic.multiprocessing.api.threading")
     @patch("torch.distributed.elastic.multiprocessing.api.signal")
     @patch("torch.distributed.elastic.multiprocessing.api.logger")
@@ -198,22 +200,21 @@ class SignalHandlingTest(TestCase):
         # Set signals including ones not supported on Windows
         os.environ["TORCHELASTIC_SIGNALS_TO_HANDLE"] = "SIGTERM,SIGHUP,SIGUSR1"
 
-        # Mock signal attributes
+        # SIGHUP and SIGUSR1 do not exist in the signal module on Windows
         mock_signal.SIGTERM = signal.SIGTERM
-        mock_signal.SIGHUP = signal.SIGHUP
-        mock_signal.SIGUSR1 = signal.SIGUSR1
+        del mock_signal.SIGHUP
+        del mock_signal.SIGUSR1
 
         # Mock IS_WINDOWS to be True
         with patch("torch.distributed.elastic.multiprocessing.api.IS_WINDOWS", True):
-            # Mock signal.signal to raise RuntimeError for Windows-unsupported signals
-            def signal_side_effect(sig, handler):
-                if sig in [signal.SIGHUP, signal.SIGUSR1]:
-                    raise RuntimeError("Signal not supported on Windows")
-
-            mock_signal.signal.side_effect = signal_side_effect
-
             # Call the start method
             PContext.start(mock_pcontext)
+
+            # Only SIGTERM is registered and nothing is logged as a failure
+            mock_signal.signal.assert_called_once_with(
+                signal.SIGTERM, _terminate_process_handler
+            )
+            mock_logger.warning.assert_not_called()
 
             # Verify that the info was logged for the unsupported signals
             # Check if any info calls contain the expected messages
@@ -262,6 +263,7 @@ class SignalHandlingTest(TestCase):
         # Verify _start was called
         mock_pcontext._start.assert_called_once()
 
+    @patch("torch.distributed.elastic.multiprocessing.api.IS_WINDOWS", False)
     @patch("torch.distributed.elastic.multiprocessing.api.threading")
     @patch("torch.distributed.elastic.multiprocessing.api.signal")
     @patch("torch.distributed.elastic.multiprocessing.api.logger")
@@ -282,10 +284,6 @@ class SignalHandlingTest(TestCase):
         # Set environment variable to include SIGUSR1 and SIGUSR2
         os.environ["TORCHELASTIC_SIGNALS_TO_HANDLE"] = "SIGUSR1,SIGUSR2"
 
-        # Mock signal attributes to have SIGUSR1 and SIGUSR2
-        mock_signal.SIGUSR1 = signal.SIGUSR1
-        mock_signal.SIGUSR2 = signal.SIGUSR2
-
         # Call the start method
         PContext.start(mock_pcontext)
 
@@ -297,16 +295,16 @@ class SignalHandlingTest(TestCase):
 
         # Verify both SIGUSR1 and SIGUSR2 were registered
         self.assertIn(
-            signal.SIGUSR1, registered_signals, "SIGUSR1 should be registered"
+            mock_signal.SIGUSR1, registered_signals, "SIGUSR1 should be registered"
         )
         self.assertIn(
-            signal.SIGUSR2, registered_signals, "SIGUSR2 should be registered"
+            mock_signal.SIGUSR2, registered_signals, "SIGUSR2 should be registered"
         )
 
         # Verify the correct handler was registered for both signals
         for call in signal_calls:
             sig, handler = call[0]
-            if sig in [signal.SIGUSR1, signal.SIGUSR2]:
+            if sig in [mock_signal.SIGUSR1, mock_signal.SIGUSR2]:
                 self.assertEqual(
                     handler,
                     _terminate_process_handler,
