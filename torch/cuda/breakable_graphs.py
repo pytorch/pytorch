@@ -637,7 +637,7 @@ class breakable_graph:
         self._capture_pool: _GraphPool | None = None
         self._capture_stream: torch.cuda.Stream | None = None
         self._capture_stream_id: int | None = None
-        self._stream_ctx: torch.cuda.StreamContext | None = None
+        self._exit_stack: contextlib.ExitStack | None = None
         self._graph_ctx: torch.cuda.graph | None = None
         self._current_graph: torch.cuda.CUDAGraph | None = None
         self._failure: BaseException | None = None
@@ -735,17 +735,18 @@ class breakable_graph:
                 "BreakableCUDAGraph already owns a captured sequence; call reset() "
                 "first."
             )
-        with _active_captures_lock:
-            if _active_captures:
-                raise RuntimeError(
-                    "another breakable_graph capture is in progress; captures "
-                    "cannot overlap"
-                )
-            _active_captures.add(self)
-        self._cuda_graph._capturing = True
-        # __exit__ does not run if __enter__ raises; undo setup here.
-        stream_ctx = None
-        try:
+        # Undone in reverse order by __exit__, or right away if __enter__ fails.
+        with contextlib.ExitStack() as stack:
+            with _active_captures_lock:
+                if _active_captures:
+                    raise RuntimeError(
+                        "another breakable_graph capture is in progress; captures "
+                        "cannot overlap"
+                    )
+                _active_captures.add(self)
+                self._cuda_graph._capturing = True
+            stack.callback(self._unregister)
+            stack.callback(self._release_capture_state)
             capture_stream = (
                 self._stream
                 if self._stream is not None
@@ -768,9 +769,7 @@ class breakable_graph:
             self._debug_log = _debug_logger()
             if self._debug_log is not None:
                 _ensure_gpu_trace()
-            ctx = torch.cuda.stream(capture_stream)
-            ctx.__enter__()
-            stream_ctx = ctx
+            stack.enter_context(torch.cuda.stream(capture_stream))
             if self._check_input_liveness:
                 # One tracker for all segments, so its dispatch mode is not
                 # popped at breaks and tensors from earlier segments are internal.
@@ -778,16 +777,12 @@ class breakable_graph:
 
                 self._tracker = _CUDAGraphInputLivenessTracker()
                 self._tracker.start()
+                stack.callback(self._tracker.stop)
             self._begin_segment()
             self._capture_stream_id = capture_stream.cuda_stream
-        except BaseException:
-            if stream_ctx is not None:
-                stream_ctx.__exit__(None, None, None)
-            self._release_capture_state()
-            self._unregister()
-            raise
-        self._stream_ctx = stream_ctx
-        self._token = _current_breakable_graph_ctx.set(self)
+            self._token = _current_breakable_graph_ctx.set(self)
+            stack.callback(_current_breakable_graph_ctx.reset, self._token)
+            self._exit_stack = stack.pop_all()
 
     def _unregister(self) -> None:
         self._cuda_graph._capturing = False
@@ -800,13 +795,13 @@ class breakable_graph:
         self._owner_thread = None
         self._capture_pool = None
         self._capture_stream = None
+        self._capture_stream_id = None
         self._failure = None
+        self._token = None
         self._event_stream_ids.clear()
         self._joined_into.clear()
         self._forked_stream_ids.clear()
-        if self._tracker is not None:
-            self._tracker.stop()
-            self._tracker = None
+        self._tracker = None
         self._had_break = False
         self._debug_log = None
 
@@ -816,25 +811,15 @@ class breakable_graph:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        try:
-            graph_ctx = self._graph_ctx
-            if exc_type is not None or self._failure is not None:
-                # Close best-effort; never mask an unwinding exception with an
-                # Exception from cleanup. A note, unlike a warning, cannot be
-                # turned into an exception by the warnings filter.
-                if graph_ctx is not None:
-                    try:
-                        self._exit_graph_ctx(graph_ctx, exc_type, exc_val, exc_tb)
-                    except Exception as e:
-                        if exc_val is None:
-                            raise
-                        exc_val.add_note(f"breakable_graph cleanup also failed: {e!r}")
-                if exc_type is None:
-                    raise RuntimeError(
-                        "breakable_graph capture failed; an exception was caught "
-                        "inside the capture context."
-                    ) from self._failure
-            elif graph_ctx is not None:
+        stack, self._exit_stack = self._exit_stack, None
+        if stack is None:
+            raise AssertionError("breakable_graph exited without being entered")
+        # The stack restores the stream and releases the capture on all three
+        # ways out: a clean exit, an exception from the body, and a failure
+        # caught inside the body.
+        with stack:
+            if exc_type is None and self._failure is None:
+                # Clean exit: end the last segment and publish the sequence.
                 self._end_segment()
                 if self._tracker is not None:
                     self._tracker.stop()
@@ -847,15 +832,20 @@ class breakable_graph:
                     self._debug_log.debug(
                         "captured %d segments", len(self._cuda_graph._segments)
                     )
-        finally:
-            try:
-                stream_ctx, self._stream_ctx = self._stream_ctx, None
-                if stream_ctx is not None:
-                    stream_ctx.__exit__(exc_type, exc_val, exc_tb)
-            finally:
-                self._unregister()
-                self._capture_stream_id = None
-                self._release_capture_state()
-                if self._token is not None:
-                    _current_breakable_graph_ctx.reset(self._token)
-                    self._token = None
+            else:
+                # Close the open segment best-effort; never mask an unwinding
+                # exception with an Exception from cleanup. A note, unlike a
+                # warning, cannot be turned into an exception by the warnings
+                # filter.
+                if self._graph_ctx is not None:
+                    try:
+                        self._exit_graph_ctx(self._graph_ctx, exc_type, exc_val, exc_tb)
+                    except Exception as e:
+                        if exc_val is None:
+                            raise
+                        exc_val.add_note(f"breakable_graph cleanup also failed: {e!r}")
+                if exc_type is None:
+                    raise RuntimeError(
+                        "breakable_graph capture failed; an exception was caught "
+                        "inside the capture context."
+                    ) from self._failure

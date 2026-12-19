@@ -1,5 +1,6 @@
 # Owner(s): ["module: cuda graphs"]
 
+import contextlib
 import contextvars
 import functools
 import gc
@@ -152,6 +153,7 @@ class TestBreakableGraphAPI(TestCase):
 
     def test_cleanup_failure_policy(self):
         ctx = breakable_graph(BreakableCUDAGraph())
+        ctx._exit_stack = contextlib.ExitStack()
         ctx._graph_ctx, ctx._current_graph = Mock(), Mock()
         ctx._graph_ctx.__exit__ = Mock(side_effect=RuntimeError("cleanup"))
         # An Exception from cleanup becomes a note on the original exception.
@@ -161,6 +163,7 @@ class TestBreakableGraphAPI(TestCase):
             original.__notes__,
             ["breakable_graph cleanup also failed: RuntimeError('cleanup')"],
         )
+        ctx._exit_stack = contextlib.ExitStack()
         ctx._graph_ctx, ctx._current_graph = Mock(), Mock()
         ctx._graph_ctx.__exit__ = Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
@@ -1022,25 +1025,23 @@ class TestBreakableCUDAGraph(TestCase):
         graph.replay()
         self.assertEqual(x, torch.ones_like(x))
 
-    def test_stream_restore_failure_still_unregisters(self, device):
+    def test_cleanup_step_failure_still_unregisters(self, device):
         x = torch.ones(8, device=device)
         graph = BreakableCUDAGraph()
+        ambient = torch.cuda.current_stream()
 
-        class FailingExit:
-            def __init__(self, inner):
-                self.inner = inner
-
-            def __exit__(self, *args):
-                self.inner.__exit__(*args)
-                raise KeyboardInterrupt
+        def interrupt():
+            raise KeyboardInterrupt
 
         ctx = breakable_graph(graph)
         with self.assertRaises(KeyboardInterrupt):
             with ctx:
-                ctx._stream_ctx = FailingExit(ctx._stream_ctx)
+                # Runs first on exit; the remaining cleanup steps still run.
+                ctx._exit_stack.callback(interrupt)
                 x.add_(1)
         self.assertFalse(_is_in_breakable_graph())
         self.assertEqual(breakable_graphs._active_captures, set())
+        self.assertEqual(torch.cuda.current_stream(), ambient)
         graph.reset()
         with breakable_graph(graph):
             x.add_(1)
