@@ -24,9 +24,10 @@ Design notes:
 * **Workers never launch kernels by construction**: they call the
   tensor-free ``_compile_*`` functions directly, GPU-blind (arch pinned via
   ``QUACK_ARCH``/``CUTE_DSL_ARCH``, ``CUDA_VISIBLE_DEVICES=""``).
-* **Worker startup is an Inductor-style sidecar**: a ``forkserver`` preloads
+* **Worker startup on Unix is an Inductor-style sidecar**: a ``forkserver`` preloads
   torch/cutlass once (:mod:`quack.cache._pool_preload`, ~13 s) and workers
-  fork from it copy-on-write (~0.1 s each). :func:`_neutral_main` keeps
+  fork from it copy-on-write (~0.1 s each). Windows uses ``spawn``.
+  :func:`_neutral_main` keeps
   multiprocessing child prep from re-executing the user's script.
 * **Failure semantics**: a failed pool compile is never trusted — the
   consumer falls through to an in-process compile so the real exception
@@ -40,14 +41,19 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import importlib
 import os
 import pickle
+import sys
 import threading
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
 from typing import NamedTuple, Optional
+
+if sys.platform == "win32":
+    import torch._vendor.quack.cache._filelock as fcntl
+else:
+    import fcntl
 
 
 class PoolPayload(NamedTuple):
@@ -302,7 +308,7 @@ def _pool_worker(
 
 
 def _make_executor(jobs: int) -> ProcessPoolExecutor:
-    """Build a compile-worker executor (Inductor-style forkserver sidecar).
+    """Build a compile-worker executor (spawn on Windows, forkserver on Unix).
 
     Forkserver + preload: one sidecar process pays the ~13 s torch/cutlass
     import once, workers fork from it in ~0.1 s each (copy-on-write). The
@@ -310,7 +316,8 @@ def _make_executor(jobs: int) -> ProcessPoolExecutor:
     test pool, the autotuner's) fork from the same warm sidecar. Opt out
     with QUACK_ASYNC_COMPILE_START=spawn.
     """
-    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+    default_start = "spawn" if sys.platform == "win32" else "forkserver"
+    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", default_start)
     ctx = get_context(start_method)
     if start_method == "forkserver":
         ctx.set_forkserver_preload(["torch._vendor.quack.cache._pool_preload"])

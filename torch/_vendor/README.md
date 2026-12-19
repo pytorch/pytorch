@@ -58,3 +58,14 @@ Instructions to update the subset of quack being vendored:
     new `quack` reference form
 - Add FlexGEMM deltas as git-format patches to
   `tools/vendoring/quack/flex_gemm_patches` and list them in `series`
+
+The patch series selectively backports the runtime changes from upstream
+[PR #246](https://github.com/Dao-AILab/quack/pull/246), merged as
+`4a7e59e65470a25ee1c995bdca238fd7608295fb`, without changing the pin or dependencies.
+On Windows, the JIT cache and async compiler use upstream's `cache/_filelock.py`
+shim, backed by standard-library `ctypes` bindings to `LockFileEx` / `UnlockFileEx`;
+Unix keeps native `fcntl.flock`. Shared readers, exclusive writers, and nonblocking
+writer probes retain their existing callers. Async workers default to `spawn` on
+Windows and `forkserver` elsewhere, honoring `QUACK_ASYNC_COMPILE_START`. The
+autotuner's atomic disk cache no longer needs Triton; Triton is imported only for
+its benchmark fallback. No additional runtime dependency is needed.

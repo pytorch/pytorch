@@ -124,8 +124,11 @@ class TestQuackFlexGemmPatches(TestCase):
                 f"{name} carries QuACK test hunks; keep them on the upstreaming branch",
             )
             classes = set(re.findall(r"^\+class (\w+)\b", text, flags=re.MULTILINE))
+            allowed_classes = FLEX_GEMM_PATCH_CLASSES
+            if name == "0012-windows-runtime-backport.patch":
+                allowed_classes = {"_OVERLAPPED", "FileCacheManager"}
             self.assertEqual(
-                classes - FLEX_GEMM_PATCH_CLASSES,
+                classes - allowed_classes,
                 set(),
                 f"{name} adds concrete classes; move them to flex_gemm/quack_ops",
             )

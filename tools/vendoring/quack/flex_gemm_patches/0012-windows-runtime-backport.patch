@@ -1,0 +1,180 @@
+From 4a7e59e65470a25ee1c995bdca238fd7608295fb Mon Sep 17 00:00:00 2001
+From: kujin66 <1048361019@qq.com>
+Date: Thu, 10 Dec 2026 23:51:32 +0800
+Subject: [PATCH] Backport Windows runtime support from QuACK #246
+
+Upstream: https://github.com/Dao-AILab/quack/pull/246
+Upstream-commit: 4a7e59e65470a25ee1c995bdca238fd7608295fb
+Upstream-parent: 2f6995361a79cd7d5eed4625730634849e16268e
+
+Selectively backport the runtime changes onto the pinned QuACK 0.6.4 API,
+after the existing FlexGEMM patches. Keep the Windows _filelock.py shim
+byte-for-byte upstream and leave the existing FileLock and writer probe in
+their callers. Unix continues to use native fcntl.
+
+Adaptations: keep PyTorch's get_cache_dir hook and worker/payload integrations;
+inline the platform-specific start-method default into the pinned
+_make_executor rather than importing newer _start_method/prewarm plumbing;
+update the worker-startup documentation. Omit upstream packaging, CI, and
+tests, which are covered by focused PyTorch tests instead. Do not change
+the pin or dependencies.
+---
+diff --git a/quack/autotuner.py b/quack/autotuner.py
+index 410a822a8121..87bbdf8a24dd 100644
+--- a/quack/autotuner.py
++++ b/quack/autotuner.py
+@@ -12,0 +13 @@
++import uuid
+@@ -26,2 +26,0 @@
+-import triton
+-
+@@ -43 +42 @@
+-class FileCacheManager(triton.runtime.cache.FileCacheManager):
++class FileCacheManager:
+@@ -45 +44 @@
+-        super().__init__(key)
++        self.key = key
+@@ -52,0 +52,27 @@
++
++    def _make_path(self, filename) -> str:
++        return os.path.join(self.cache_dir, filename)
++
++    def has_file(self, filename) -> bool:
++        if not self.cache_dir:
++            raise RuntimeError("Could not create or locate cache dir")
++        return os.path.exists(self._make_path(filename))
++
++    def get_file(self, filename) -> Optional[str]:
++        if self.has_file(filename):
++            return self._make_path(filename)
++        return None
++
++    def put(self, data, filename, binary=True) -> str:
++        if not self.cache_dir:
++            raise RuntimeError("Could not create or locate cache dir")
++        binary = isinstance(data, bytes)
++        if not binary:
++            data = str(data)
++        filepath = self._make_path(filename)
++        temp_path = f"{filepath}.tmp.pid_{os.getpid()}_{uuid.uuid4()}"
++        mode = "wb" if binary else "w"
++        with open(temp_path, mode) as f:
++            f.write(data)
++        os.replace(temp_path, filepath)
++        return filepath
+@@ -168,0 +195,2 @@
++            import triton
++
+diff --git a/quack/cache/_filelock.py b/quack/cache/_filelock.py
+new file mode 100644
+index 000000000000..b98c636b0141 100644
+--- /dev/null
++++ b/quack/cache/_filelock.py
+@@ -0,0 +1,67 @@
++"""Shared/exclusive file locks backed by Windows LockFileEx."""
++
++import ctypes
++import errno
++import msvcrt
++from ctypes import wintypes
++
++LOCK_SH = 1
++LOCK_EX = 2
++LOCK_NB = 4
++LOCK_UN = 8
++
++
++class _OVERLAPPED(ctypes.Structure):
++    _fields_ = [
++        ("Internal", ctypes.c_size_t),
++        ("InternalHigh", ctypes.c_size_t),
++        ("Offset", wintypes.DWORD),
++        ("OffsetHigh", wintypes.DWORD),
++        ("hEvent", wintypes.HANDLE),
++    ]
++
++
++_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++_kernel32.LockFileEx.argtypes = [
++    wintypes.HANDLE,
++    wintypes.DWORD,
++    wintypes.DWORD,
++    wintypes.DWORD,
++    wintypes.DWORD,
++    ctypes.POINTER(_OVERLAPPED),
++]
++_kernel32.LockFileEx.restype = wintypes.BOOL
++_kernel32.UnlockFileEx.argtypes = [
++    wintypes.HANDLE,
++    wintypes.DWORD,
++    wintypes.DWORD,
++    wintypes.DWORD,
++    ctypes.POINTER(_OVERLAPPED),
++]
++_kernel32.UnlockFileEx.restype = wintypes.BOOL
++
++
++def flock(fd, operation: int) -> None:
++    """Lock byte zero, including on empty files; locks die with the handle."""
++    if hasattr(fd, "fileno"):
++        fd = fd.fileno()
++    mode = operation & ~LOCK_NB
++    if mode not in (LOCK_SH, LOCK_EX, LOCK_UN):
++        raise ValueError("Specify exactly one of LOCK_SH, LOCK_EX, or LOCK_UN")
++    handle = msvcrt.get_osfhandle(fd)
++    overlapped = _OVERLAPPED()
++    if mode == LOCK_UN:
++        ok = _kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
++        if not ok:
++            error = ctypes.get_last_error()
++            if error == 158:  # ERROR_NOT_LOCKED: POSIX flock(LOCK_UN) is a no-op.
++                return
++            raise ctypes.WinError(error)
++        return
++    flags = (1 if operation & LOCK_NB else 0) | (2 if mode == LOCK_EX else 0)
++    ok = _kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped))
++    if not ok:
++        error = ctypes.get_last_error()
++        if error == 33:  # ERROR_LOCK_VIOLATION: another handle owns the byte range.
++            raise BlockingIOError(errno.EAGAIN, "File lock is held by another handle")
++        raise ctypes.WinError(error)
+diff --git a/quack/cache/async_compile.py b/quack/cache/async_compile.py
+index e3bd69571d80..cb68a757cae8 100644
+--- a/quack/cache/async_compile.py
++++ b/quack/cache/async_compile.py
+@@ -27 +27 @@
+-* **Worker startup is an Inductor-style sidecar**: a ``forkserver`` preloads
++* **Worker startup on Unix is an Inductor-style sidecar**: a ``forkserver`` preloads
+@@ -29 +29,2 @@
+-  fork from it copy-on-write (~0.1 s each). :func:`_neutral_main` keeps
++  fork from it copy-on-write (~0.1 s each). Windows uses ``spawn``.
++  :func:`_neutral_main` keeps
+@@ -43 +43,0 @@
+-import fcntl
+@@ -46,0 +47 @@
++import sys
+@@ -50,0 +52,5 @@
++
++if sys.platform == "win32":
++    import quack.cache._filelock as fcntl
++else:
++    import fcntl
+@@ -305 +311 @@
+-    """Build a compile-worker executor (Inductor-style forkserver sidecar).
++    """Build a compile-worker executor (spawn on Windows, forkserver on Unix).
+@@ -313 +319,2 @@
+-    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
++    default_start = "spawn" if sys.platform == "win32" else "forkserver"
++    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", default_start)
+diff --git a/quack/cache/jit.py b/quack/cache/jit.py
+index 12ce4c0848b4..dc7a524037bf 100644
+--- a/quack/cache/jit.py
++++ b/quack/cache/jit.py
+@@ -19 +18,0 @@
+-import fcntl
+@@ -30,0 +30,5 @@
++
++if sys.platform == "win32":
++    import quack.cache._filelock as fcntl
++else:
++    import fcntl
