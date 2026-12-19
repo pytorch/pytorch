@@ -4,6 +4,7 @@
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cuda/Math.cuh>
@@ -145,16 +146,17 @@ void round_decimals_kernel_cuda(TensorIteratorBase& iter, int64_t decimals) {
       ScalarType::Half, ScalarType::BFloat16,
       iter.dtype(), "round_cuda",
       [&]() {
+        using opmath_t = at::opmath_type<scalar_t>;
         bool neg_flag = false;
-        scalar_t ten_pow_decimals;
         if (decimals < 0) {
           decimals = -decimals;
           neg_flag = true;
         }
-        ten_pow_decimals = static_cast<scalar_t>(std::pow(10, decimals));
+        const auto ten_pow_decimals = static_cast<opmath_t>(std::pow(10, decimals));
         gpu_kernel(iter, [ten_pow_decimals, neg_flag]GPU_LAMBDA(scalar_t a) -> scalar_t {
-          return neg_flag ? std::nearbyint(a / ten_pow_decimals) * ten_pow_decimals
-                          : std::nearbyint(a * ten_pow_decimals) / ten_pow_decimals;
+          const auto x = static_cast<opmath_t>(a);
+          return neg_flag ? nearbyint_wrapper(x / ten_pow_decimals) * ten_pow_decimals
+                          : nearbyint_wrapper(x * ten_pow_decimals) / ten_pow_decimals;
         });
       });
 }
