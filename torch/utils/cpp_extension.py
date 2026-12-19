@@ -1178,6 +1178,15 @@ class BuildExtension(_LazyBuildExt):
                     for m in (include_regex.match(elem) for elem in cmd) if m
                 ]
 
+                # The macros distutils passed to cl.exe (setuptools adds
+                # Py_GIL_DISABLED there for a free-threaded interpreter), as the
+                # ninja path passes them to nvcc, but not cl.exe's own options.
+                cl_options = set(self.compiler.compile_options + self.compiler.compile_options_debug)
+                define_list = [
+                    '-D' + elem[2:] for elem in cmd
+                    if elem.startswith(('-D', '/D')) and elem not in cl_options
+                ]
+
                 if len(src_list) >= 1 and len(obj_list) >= 1:
                     src = src_list[0]
                     obj = obj_list[0]
@@ -1202,7 +1211,7 @@ class BuildExtension(_LazyBuildExt):
                             cflags = _windows_nvcc_host_preprocessor_flags() + cflags
                         for flag in COMMON_MSVC_FLAGS:
                             cflags = ['-Xcompiler', flag] + cflags
-                        cmd = _wrap_compiler([nvcc, '-c', src, '-o', obj] + include_list + cflags)
+                        cmd = _wrap_compiler([nvcc, '-c', src, '-o', obj] + include_list + define_list + cflags)
                     else:
                         if isinstance(self.cflags, dict):
                             cflags = COMMON_MSVC_FLAGS + self.cflags['cxx']
@@ -3291,6 +3300,13 @@ def _write_ninja_file_to_build_library(path,
     if not is_standalone:
         common_cflags.append(f'-DTORCH_EXTENSION_NAME={name}')
         common_cflags.append('-DTORCH_API_INCLUDE_EXTENSION_H')
+
+    # The Windows installer ships one pyconfig.h for the default and the
+    # free-threaded interpreter, so there Py_GIL_DISABLED has to come from the
+    # command line, as setuptools' build_ext does for ahead-of-time builds. See
+    # https://docs.python.org/3/howto/free-threading-extensions.html#windows
+    if IS_WINDOWS and sysconfig.get_config_var('Py_GIL_DISABLED'):
+        common_cflags.append('-DPy_GIL_DISABLED=1')
 
     # Windows does not understand `-isystem` and quotes flags later.
     if IS_WINDOWS:
