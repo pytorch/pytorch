@@ -10069,6 +10069,7 @@ for dtype in (torch.int32, torch.int64):
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
 
+    @torch._inductor.config.patch({"joint_graph_constant_folding": True})
     def test_remove_no_ops_input_metadata_mutation(self):
         def div_one(x):
             y = x / 1
@@ -10091,25 +10092,46 @@ for dtype in (torch.int32, torch.int64):
             return y
 
         for fn in (div_one, mul_one, add_zero, sub_zero):
-            torch._dynamo.reset()
-            x_eager = torch.randn(3, 4, device=self.device)
-            x_compiled = x_eager.clone()
-            eager = fn(x_eager)
-            compiled = torch.compile(fn, backend="inductor")(x_compiled)
-            self.assertEqual(compiled.shape, eager.shape)
-            self.assertEqual(compiled, eager)
-            self.assertEqual(x_compiled.shape, x_eager.shape)
+            with self.subTest(op=fn.__name__):
+                self.common(fn, (torch.randn(3, 4),))
 
-        # Outputs must not be aliased to each other by removing no-ops.
+    @torch._inductor.config.patch({"joint_graph_constant_folding": True})
+    def test_remove_no_ops_preserves_aliasing(self):
         def two_outs(x):
             t = x + 2
             return t / 1, t * 1
 
-        torch._dynamo.reset()
+        def stale_view_input_alias(x):
+            return x.clone().t() * 1
+
+        def stale_view_output_alias(x):
+            t = x + 2
+            return t.clone().view(-1), t * 1
+
         x = torch.randn(3, 4, device=self.device)
-        out1, out2 = torch.compile(two_outs, backend="inductor")(x)
-        self.assertNotEqual(out1.untyped_storage().data_ptr(), out2.untyped_storage().data_ptr())
-        self.assertEqual((out1, out2), two_outs(x))
+        with self.subTest(case="two_outs"):
+            out1, out2 = torch.compile(two_outs, backend="inductor")(x)
+            self.assertNotEqual(
+                out1.untyped_storage().data_ptr(),
+                out2.untyped_storage().data_ptr(),
+            )
+            self.assertEqual((out1, out2), two_outs(x))
+
+        with self.subTest(case="stale_view_input_alias"):
+            out = torch.compile(stale_view_input_alias, backend="inductor")(x)
+            self.assertNotEqual(
+                out.untyped_storage().data_ptr(),
+                x.untyped_storage().data_ptr(),
+            )
+            self.assertEqual(out, stale_view_input_alias(x))
+
+        with self.subTest(case="stale_view_output_alias"):
+            out1, out2 = torch.compile(stale_view_output_alias, backend="inductor")(x)
+            self.assertNotEqual(
+                out1.untyped_storage().data_ptr(),
+                out2.untyped_storage().data_ptr(),
+            )
+            self.assertEqual((out1, out2), stale_view_output_alias(x))
 
     def test_remove_noop_copy(self):
         def fn(x, y):

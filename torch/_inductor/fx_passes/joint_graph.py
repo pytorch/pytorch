@@ -15,11 +15,7 @@ from torch._dynamo.utils import counters
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
-from torch._inductor.fx_utils import (
-    get_node_storage,
-    rank_agnostic_device,
-    rank_agnostic_passes,
-)
+from torch._inductor.fx_utils import rank_agnostic_device, rank_agnostic_passes
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -110,29 +106,15 @@ def remove_no_ops(
     ones: OrderedSet[torch.fx.Node],
 ):
     """
-    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
+    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1).
+    Ops are kept when removing them would create a user-visible input-output
+    or output-output alias (see "Altering Aliasing" in fx_passes/README.md).
     """
-    from .post_grad import _aliased_by_writing_op, _collect_output_storage
+    from .post_grad import _aliased_by_writing_op, _UserVisibleAliasTracker
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
-        input_storages = OrderedSet(
-            get_node_storage(n) for n in graph.find_nodes(op="placeholder")
-        )
-        output_storages = _collect_output_storage(graph)
-        partitioner_tags = [node.meta.get("partitioner_tag") for node in graph.nodes]
-        is_joint_graph = "is_forward" in partitioner_tags and (
-            "is_backward" in partitioner_tags
-            or "must_be_in_backward" in partitioner_tags
-        )
-        # replace_all_uses_with does not update users' meta["val"], so a view of an
-        # erased node still reports the erased node's storage.
-        replaced_storages: dict[int | None, int | None] = {}
-
-        def resolve(storage: int | None) -> int | None:
-            while storage in replaced_storages:
-                storage = replaced_storages[storage]
-            return storage
+        alias_tracker = _UserVisibleAliasTracker(graph)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -188,29 +170,14 @@ def remove_no_ops(
             )
             node_storage = None
             src_storage = None
-            node_is_view = False
             if is_direct_replacement:
-                # AOTAutograd relies on this op preserving a snapshot before the
-                # runtime epilogue mutates the input in-place.
-                if is_joint_graph and replacement.meta.get(
-                    "aot_runtime_epilogue_input_mutation", False
-                ):
-                    return
-
                 # Don't introduce new aliasing between user-visible inputs and
                 # outputs (or between outputs).
-                node_storage = resolve(get_node_storage(node))
-                src_storage = resolve(get_node_storage(replacement))
-                node_is_view = (
-                    node_storage is not None and node_storage == src_storage
-                )
-                if (
-                    not node_is_view
-                    and node_storage in output_storages
-                    and (
-                        src_storage in input_storages
-                        or src_storage in output_storages
-                    )
+                # See fx_passes/README.md ("Altering Aliasing").
+                node_storage = alias_tracker.storage_of(node)
+                src_storage = alias_tracker.storage_of(replacement)
+                if alias_tracker.creates_user_visible_alias(
+                    node_storage, src_storage
                 ):
                     return
             else:
@@ -234,10 +201,7 @@ def remove_no_ops(
             replacement.meta.update(node.meta)
             graph.erase_node(node)
             if is_direct_replacement:
-                if not node_is_view and node_storage is not None:
-                    replaced_storages[node_storage] = src_storage
-                if node_storage in output_storages:
-                    output_storages.add(src_storage)
+                alias_tracker.record_replacement(node_storage, src_storage)
 
         for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
             if len(node.args) == 2:
