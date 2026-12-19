@@ -2525,6 +2525,113 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             failures[0],
         )
 
+    def test_monkeypatched_forward_not_present_recompile_hint(self):
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+            def forward(self, x):
+                return self.lin(x)
+
+        def new_forward(self, x):
+            return self.lin(x) * 2
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2, 2)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        layer.forward = types.MethodType(new_forward, layer)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not ___dict_contains('forward', layer.__dict__)", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward has not been replaced. Dynamo guards "
+            "that the instance does not define its own forward, so adding a "
+            "monkey-patched forward (including a functools.partial) recompiles.)",
+            failures[0],
+        )
+
+    def test_monkeypatched_forward_bound_method_closure_recompile_hint(self):
+        def new_forward1(self, x):
+            return self.lin(x) * 1
+
+        def new_forward2(self, x):
+            return self.lin(x) * 2 + 1
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2, 2)
+        layer.forward = types.MethodType(new_forward1, layer)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        layer.forward = types.MethodType(new_forward2, layer)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(layer.forward.__func__.__code__", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced with a bound method. "
+            "Dynamo guards the underlying function's closure, so replacing it "
+            "with a different function or changing its closure recompiles.)",
+            failures[0],
+        )
+
+    def test_monkeypatched_forward_closure_recompile_hint(self):
+        def new_forward1(x):
+            return x * 1
+
+        def new_forward2(x):
+            return x * 2 + 1
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2, 2)
+        layer.forward = new_forward1
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        layer.forward = new_forward2
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(layer.forward.__code__", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced. Dynamo guards the "
+            "replacement's closure, so replacing it with a different function "
+            "or changing its closure recompiles.)",
+            failures[0],
+        )
+
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
     def test_hooks_outer(self):
         class TestModule(torch.nn.Module):
