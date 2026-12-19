@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #endif
 
+// CI timing experiment 20261219-r2-csrc; not for landing.
 #include <ATen/ATen.h>
 #include <ATen/BlasBackend.h>
 #include <ATen/CachedTensorUtils.h>
