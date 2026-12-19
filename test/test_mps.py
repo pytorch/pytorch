@@ -10123,6 +10123,221 @@ for dtype, tol in {tols}.items():
             ref = torch.ops.aten._fused_rms_norm(x.float(), [N], w.float(), 1e-5)[0].to(dtype)
         self.assertEqual(y, ref, atol=0, rtol=0)
 
+    def test_fused_rms_norm_forward(self):
+        eps = 1e-5
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for N in (7, 64, 4096, 4097):
+                x = torch.randn(3, N, dtype=dtype, device="mps")
+                w = torch.randn(N, dtype=dtype, device="mps")
+                y, rstd = torch.ops.aten._fused_rms_norm(x, [N], w, eps)
+                ref_y = F.rms_norm(x.cpu(), [N], w.cpu(), eps)
+                ref_rstd = torch.rsqrt(x.cpu().float().pow(2).mean(dim=-1, keepdim=True) + eps)
+
+                self.assertEqual(rstd.dtype, torch.float32)
+                self.assertEqual(rstd.shape, (3, 1))
+                self.assertEqual(y.cpu(), ref_y)
+                self.assertEqual(rstd.cpu(), ref_rstd)
+
+                y_nw, rstd_nw = torch.ops.aten._fused_rms_norm(x, [N], None, eps)
+                ref_y_nw = F.rms_norm(x.cpu(), [N], None, eps)
+                self.assertEqual(rstd_nw.dtype, torch.float32)
+                self.assertEqual(rstd_nw.shape, (3, 1))
+                self.assertEqual(y_nw.cpu(), ref_y_nw)
+                self.assertEqual(rstd_nw.cpu(), ref_rstd)
+
+        # Non-contiguous input and multi-dim normalized_shape
+        x_nc = torch.randn(3, 2, 4, 8, dtype=torch.float32, device="mps").transpose(0, 1)
+        self.assertFalse(x_nc.is_contiguous())
+        w_md = torch.randn(4, 8, dtype=torch.float32, device="mps")
+        y_nc, rstd_nc = torch.ops.aten._fused_rms_norm(x_nc, [4, 8], w_md, eps)
+        ref_y_nc = F.rms_norm(x_nc.cpu(), [4, 8], w_md.cpu(), eps)
+        ref_rstd_nc = torch.rsqrt(x_nc.cpu().float().pow(2).mean(dim=(-2, -1), keepdim=True) + eps)
+        self.assertEqual(rstd_nc.dtype, torch.float32)
+        self.assertEqual(rstd_nc.shape, (2, 3, 1, 1))
+        self.assertEqual(y_nc.cpu(), ref_y_nc)
+        self.assertEqual(rstd_nc.cpu(), ref_rstd_nc)
+
+        # eps=None defaults to float32 machine epsilon
+        x_zero = torch.zeros(2, 16, dtype=torch.float32, device="mps")
+        _, rstd_def = torch.ops.aten._fused_rms_norm(x_zero, [16], None, None)
+        expected_rstd_def = torch.full((2, 1), torch.finfo(torch.float32).eps ** -0.5, dtype=torch.float32)
+        self.assertEqual(rstd_def.dtype, torch.float32)
+        self.assertEqual(rstd_def.cpu(), expected_rstd_def)
+
+        # Small eps on float16 all-zero input keeps rstd finite in fp32
+        x_zero_f16 = torch.zeros(2, 16, dtype=torch.float16, device="mps")
+        _, rstd_f16 = torch.ops.aten._fused_rms_norm(x_zero_f16, [16], None, 1e-12)
+        self.assertEqual(rstd_f16.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(rstd_f16).all())
+        self.assertEqual(rstd_f16.cpu(), torch.full((2, 1), 1e6, dtype=torch.float32))
+
+        # Empty tensors: M == 0
+        x_m0 = torch.empty(0, 16, dtype=torch.float32, device="mps")
+        w_m0 = torch.ones(16, dtype=torch.float32, device="mps")
+        y_m0, rstd_m0 = torch.ops.aten._fused_rms_norm(x_m0, [16], w_m0, eps)
+        self.assertEqual(y_m0.shape, (0, 16))
+        self.assertEqual(rstd_m0.shape, (0, 1))
+        self.assertEqual(rstd_m0.dtype, torch.float32)
+
+        # Empty tensors: M > 0, N == 0
+        x_n0 = torch.empty(4, 0, dtype=torch.float32, device="mps")
+        y_n0, rstd_n0 = torch.ops.aten._fused_rms_norm(x_n0, [0], None, eps)
+        self.assertEqual(y_n0.shape, (4, 0))
+        self.assertEqual(rstd_n0.shape, (4, 1))
+        self.assertEqual(rstd_n0.dtype, torch.float32)
+        self.assertTrue(torch.isnan(rstd_n0).all())
+
+        # Mismatched weight dtype or device raises cleanly
+        x_chk = torch.randn(2, 16, dtype=torch.float32, device="mps")
+        w_f16 = torch.ones(16, dtype=torch.float16, device="mps")
+        with self.assertRaises(TypeError):
+            torch.ops.aten._fused_rms_norm(x_chk, [16], w_f16, eps)
+        w_cpu = torch.ones(16, dtype=torch.float32, device="cpu")
+        with self.assertRaises(RuntimeError):
+            torch.ops.aten._fused_rms_norm(x_chk, [16], w_cpu, eps)
+
+    def test_fused_rms_norm_backward(self):
+        eps = 1e-5
+
+        def cpu_ref(x, w, dy, normalized_shape, eps_val):
+            x_ref = x.detach().cpu().float().requires_grad_(True)
+            w_ref = None if w is None else w.detach().cpu().float().requires_grad_(True)
+            y_ref = F.rms_norm(x_ref, normalized_shape, w_ref, eps_val)
+            inputs = (x_ref,) if w_ref is None else (x_ref, w_ref)
+            grads = torch.autograd.grad(y_ref, inputs, dy.detach().cpu().float())
+            return grads[0], (None if w_ref is None else grads[1])
+
+        tols = {
+            torch.float32: (1e-4, 1e-4),
+            torch.float16: (1e-2, 1e-2),
+            torch.bfloat16: (2e-2, 2e-2),
+        }
+
+        # All 4 row-kernel regimes + both dgamma paths (direct & combine) across all 3 dtypes
+        shapes = [
+            (32, 64),      # packed
+            (16, 1024),    # single_row
+            (8, 4097),     # looped
+            (2, 65536),    # split (row_partials + apply)
+            (4, 1024),     # dgamma direct (splits == 1)
+            (4096, 64),    # dgamma combine (splits > 1)
+        ]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            atol, rtol = tols[dtype]
+            for M, N in shapes:
+                x = torch.randn(M, N, dtype=dtype, device="mps")
+                w = torch.randn(N, dtype=dtype, device="mps")
+                dy = torch.randn(M, N, dtype=dtype, device="mps")
+                _, rstd = torch.ops.aten._fused_rms_norm(x, [N], w, eps)
+                dx, dw = torch.ops.aten._fused_rms_norm_backward(dy, x, [N], rstd, w, [True, True])
+                ref_dx, ref_dw = cpu_ref(x, w, dy, [N], eps)
+                self.assertEqual(dx.dtype, dtype)
+                self.assertEqual(dw.dtype, dtype)
+                self.assertEqual(dx.cpu(), ref_dx.to(dtype), atol=atol, rtol=rtol)
+                self.assertEqual(dw.cpu(), ref_dw.to(dtype), atol=atol, rtol=rtol)
+
+        # All 4 grad_input_mask values
+        x = torch.randn(8, 64, dtype=torch.float32, device="mps")
+        w = torch.randn(64, dtype=torch.float32, device="mps")
+        dy = torch.randn(8, 64, dtype=torch.float32, device="mps")
+        _, rstd = torch.ops.aten._fused_rms_norm(x, [64], w, eps)
+        ref_dx, ref_dw = cpu_ref(x, w, dy, [64], eps)
+        for mask in ([True, True], [True, False], [False, True], [False, False]):
+            dx, dw = torch.ops.aten._fused_rms_norm_backward(dy, x, [64], rstd, w, mask)
+            if mask[0]:
+                self.assertIsNotNone(dx)
+                self.assertEqual(dx.cpu(), ref_dx, atol=1e-4, rtol=1e-4)
+            else:
+                self.assertIsNone(dx)
+            if mask[1]:
+                self.assertIsNotNone(dw)
+                self.assertEqual(dw.cpu(), ref_dw, atol=1e-4, rtol=1e-4)
+            else:
+                self.assertIsNone(dw)
+
+        # weight=None with grad_input_mask=[True, True] returns valid dX and None for dgamma
+        _, rstd_nw = torch.ops.aten._fused_rms_norm(x, [64], None, eps)
+        dx_nw, dw_nw = torch.ops.aten._fused_rms_norm_backward(dy, x, [64], rstd_nw, None, [True, True])
+        ref_dx_nw, _ = cpu_ref(x, None, dy, [64], eps)
+        self.assertIsNotNone(dx_nw)
+        self.assertIsNone(dw_nw)
+        self.assertEqual(dx_nw.cpu(), ref_dx_nw, atol=1e-4, rtol=1e-4)
+
+        # Non-contiguous grad_out / input / weight / rstd
+        x_nc = torch.randn(3, 2, 4, 8, dtype=torch.float32, device="mps").transpose(0, 1)
+        dy_nc = torch.randn(3, 2, 4, 8, dtype=torch.float32, device="mps").transpose(0, 1)
+        w_nc = torch.randn(8, 4, dtype=torch.float32, device="mps").transpose(0, 1)
+        self.assertFalse(x_nc.is_contiguous())
+        self.assertFalse(dy_nc.is_contiguous())
+        self.assertFalse(w_nc.is_contiguous())
+        _, rstd_c = torch.ops.aten._fused_rms_norm(x_nc, [4, 8], w_nc, eps)
+        rstd_nc = rstd_c.transpose(0, 1).contiguous().transpose(0, 1)
+        self.assertFalse(rstd_nc.is_contiguous())
+        dx_nc, dw_nc = torch.ops.aten._fused_rms_norm_backward(dy_nc, x_nc, [4, 8], rstd_nc, w_nc, [True, True])
+        ref_dx_nc, ref_dw_nc = cpu_ref(x_nc, w_nc, dy_nc, [4, 8], eps)
+        self.assertEqual(dx_nc.cpu(), ref_dx_nc, atol=1e-4, rtol=1e-4)
+        self.assertEqual(dw_nc.cpu(), ref_dw_nc, atol=1e-4, rtol=1e-4)
+
+        # Small eps=1e-12 on float16 near-zero input where rstd > fp16 max (65504)
+        # while true dX and dgamma remain finite; verify numerical parity vs fp32 CPU ref.
+        x_small = torch.full((4, 64), 1e-5, dtype=torch.float16, device="mps")
+        w_small = torch.ones(64, dtype=torch.float16, device="mps")
+        dy_small = torch.full((4, 64), 1e-3, dtype=torch.float16, device="mps")
+        _, rstd_small = torch.ops.aten._fused_rms_norm(x_small, [64], w_small, 1e-12)
+        self.assertTrue((rstd_small > torch.finfo(torch.float16).max).all())
+        dx_small, dw_small = torch.ops.aten._fused_rms_norm_backward(
+            dy_small, x_small, [64], rstd_small, w_small, [True, True]
+        )
+        ref_dx_small, ref_dw_small = cpu_ref(x_small, w_small, dy_small, [64], 1e-12)
+        self.assertTrue(torch.isfinite(dx_small).all())
+        self.assertTrue(torch.isfinite(dw_small).all())
+        self.assertEqual(dx_small.cpu(), ref_dx_small.to(torch.float16), atol=1e-2, rtol=1e-2)
+        self.assertEqual(dw_small.cpu(), ref_dw_small.to(torch.float16), atol=1e-2, rtol=1e-2)
+
+        # Mixed-dtype backward: float16/bfloat16 input with float32 weight
+        # exercises rms_norm_backward_weight_tiled_{half,bfloat}_float (both direct and combine).
+        for dtype in (torch.float16, torch.bfloat16):
+            atol, rtol = tols[dtype]
+            for M, N in ((4, 1024), (4096, 64)):
+                x_mix = torch.randn(M, N, dtype=dtype, device="mps")
+                w_mix = torch.randn(N, dtype=torch.float32, device="mps")
+                dy_mix = torch.randn(M, N, dtype=dtype, device="mps")
+                _, rstd_mix = torch.ops.aten._fused_rms_norm(x_mix, [N], w_mix.to(dtype), eps)
+                dx_mix, dw_mix = torch.ops.aten._fused_rms_norm_backward(
+                    dy_mix, x_mix, [N], rstd_mix, w_mix, [True, True]
+                )
+                ref_dx_mix, ref_dw_mix = cpu_ref(x_mix, w_mix.to(dtype), dy_mix, [N], eps)
+                self.assertEqual(dx_mix.dtype, dtype)
+                self.assertEqual(dw_mix.dtype, torch.float32)
+                self.assertEqual(dx_mix.cpu(), ref_dx_mix.to(dtype), atol=atol, rtol=rtol)
+                self.assertEqual(dw_mix.cpu(), ref_dw_mix, atol=atol, rtol=rtol)
+
+        # Empty tensor: M == 0 with weight defined returns zeros_like(weight) for dgamma and empty dX
+        x_m0 = torch.empty(0, 16, dtype=torch.float32, device="mps")
+        w_m0 = torch.ones(16, dtype=torch.float32, device="mps")
+        dy_m0 = torch.empty(0, 16, dtype=torch.float32, device="mps")
+        _, rstd_m0 = torch.ops.aten._fused_rms_norm(x_m0, [16], w_m0, eps)
+        dx_m0, dw_m0 = torch.ops.aten._fused_rms_norm_backward(dy_m0, x_m0, [16], rstd_m0, w_m0, [True, True])
+        self.assertEqual(dx_m0.shape, (0, 16))
+        self.assertEqual(dw_m0.shape, (16,))
+        self.assertEqual(dw_m0.cpu(), torch.zeros(16, dtype=torch.float32))
+
+    def test_rms_norm_autograd_uses_fused_mps(self):
+        N = 64
+        x = torch.randn(4, N, dtype=torch.float32, device="mps", requires_grad=True)
+        w = torch.randn(N, dtype=torch.float32, device="mps", requires_grad=True)
+        y = F.rms_norm(x, [N], w, 1e-5)
+        self.assertEqual(y.grad_fn.name(), "FusedRmsNormBackward0")
+        y.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertIsNotNone(w.grad)
+
+        x_nw = torch.randn(4, N, dtype=torch.float32, device="mps", requires_grad=True)
+        y_nw = F.rms_norm(x_nw, [N], None, 1e-5)
+        self.assertEqual(y_nw.grad_fn.name(), "FusedRmsNormBackward0")
+        y_nw.sum().backward()
+        self.assertIsNotNone(x_nw.grad)
+
     # https://github.com/pytorch/pytorch/issues/111374
     def test_lerp_inf(self):
         inf = float("inf")
