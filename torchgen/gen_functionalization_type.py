@@ -565,6 +565,24 @@ def wrap_propagate_mutations_and_return(
     f: NativeFunction, functional_op: NativeFunction, inner_return_var: str
 ) -> str:
     mutable_arg_names = f.func.arguments.mutable_arg_names()
+    # Note [out= variants whose canonical op also mutates inputs]
+    #
+    # For an out= variant, the out arguments are both write-aliased inputs and
+    # the operator's outputs. Its functional variant returns the canonical op's
+    # outputs first, followed by updates for the canonical op's mutated inputs.
+    # When the canonical op also mutates non-out inputs (e.g.
+    # _fused_moving_avg_obs_fq_helper.out, whose canonical op mutates
+    # running_min/running_max/scale/zero_point), pairing the mutable arguments
+    # in plain schema order with the trailing functional returns pairs the out
+    # buffers with the wrong values (out0 would receive scale_out instead of
+    # output, out1 zero_point_out instead of mask). Pair the out arguments with
+    # the leading functional returns and the remaining mutated inputs with the
+    # rest. For inplace ops (no out arguments) and out= ops whose canonical op
+    # has no other mutated inputs, this preserves the previous ordering.
+    out_arg_names = [a.name for a in f.func.arguments.out]
+    non_out_mutable_arg_names = [
+        name for name in mutable_arg_names if name not in out_arg_names
+    ]
     (
         aliased_outer_rets,
         non_aliased_outer_rets,
@@ -595,9 +613,11 @@ def wrap_propagate_mutations_and_return(
         non_aliased_wrapped_ret_names.append(ret_name)
 
     # Next, take all of the mutated outputs from the inner call corresponding to mutated inputs,
-    # and propagate the mutations
+    # and propagate the mutations. The out= arguments come first in the inner returns
+    # (see Note [out= variants whose canonical op also mutates inputs]).
     for outer_arg, inner_ret in zip(
-        mutable_arg_names, non_aliased_inner_rets[len(non_aliased_outer_rets) :]
+        out_arg_names + non_out_mutable_arg_names,
+        non_aliased_inner_rets[len(non_aliased_outer_rets) :],
     ):
         updates.append(
             f"""\

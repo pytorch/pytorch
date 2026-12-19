@@ -422,6 +422,55 @@ def forward(self, arg0_1):
     """,
         )
 
+    def test_out_op_with_mutated_inputs(self):
+        # Regression test for out= variants whose canonical op also mutates
+        # non-out inputs. The functional variant returns the canonical op's
+        # outputs first, so out0/out1 must be mapped to output/mask, not to the
+        # trailing mutated-input updates (scale_out/zero_point_out).
+        # See Note [out= variants whose canonical op also mutates inputs] in
+        # torchgen/gen_functionalization_type.py.
+        def f(
+            self_,
+            observer_on,
+            fake_quant_on,
+            running_min,
+            running_max,
+            scale,
+            zero_point,
+            out0,
+            out1,
+        ):
+            return torch.ops.aten._fused_moving_avg_obs_fq_helper.out(
+                self_,
+                observer_on,
+                fake_quant_on,
+                running_min,
+                running_max,
+                scale,
+                zero_point,
+                0.01,
+                0,
+                255,
+                -1,
+                False,
+                False,
+                out0=out0,
+                out1=out1,
+            )
+
+        self.assert_functionalization(
+            f,
+            torch.randn(4, 4),
+            torch.tensor(1.0),
+            torch.tensor(1.0),
+            torch.zeros(1),
+            torch.zeros(1),
+            torch.ones(1),
+            torch.zeros(1, dtype=torch.int32),
+            torch.empty(4, 4),
+            torch.empty(4, 4, dtype=torch.bool),
+        )
+
     def test_tensor_ctr(self):
         def f(x):
             y = torch.tensor((1, 2, 3))
