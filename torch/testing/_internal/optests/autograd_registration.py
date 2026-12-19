@@ -84,17 +84,25 @@ def autograd_registration_check(op, args, kwargs):
 
     # Determine which AutogradBACKEND key to check
     all_device_types = {arg.device.type for arg in all_tensors}
-    if not all_device_types.issubset(["cpu", "cuda", "xpu"]):
-        # Don't want to support other keys yet
+
+    # Map each device type to its Autograd dispatch key dynamically
+    # (e.g. "cuda" -> "AutogradCUDA", "npu" -> "AutogradPrivateUse1").
+    # This avoids hardcoding a device-type whitelist so that newly integrated
+    # accelerators are supported without modifying this function.
+    autograd_keys = {
+        "Autograd" + torch._C._dispatch_key_for_device(device_type)
+        for device_type in all_device_types
+    }
+
+    # Any mix of distinct accelerator keys is unsupported, regardless of CPU
+    # presence: CPU only lowers the checked key per dispatch priority.
+    accelerator_keys = autograd_keys - {"AutogradCPU"}
+    if len(accelerator_keys) > 1:
         raise NotImplementedError(
-            f"autograd_registration_check: NYI devices other than CPU/CUDA/XPU, got {all_device_types}"
+            f"autograd_registration_check: mixed accelerator device types with "
+            f"different Autograd dispatch keys are not supported, got {all_device_types}"
         )
-    if "cuda" in all_device_types:
-        key = "AutogradCUDA"
-    elif "cpu" in all_device_types:
-        key = "AutogradCPU"
-    elif "xpu" in all_device_types:
-        key = "AutogradXPU"
+    key = next(iter(accelerator_keys), "AutogradCPU")
 
     if torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), key):
         return
