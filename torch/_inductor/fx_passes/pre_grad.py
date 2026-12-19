@@ -758,7 +758,8 @@ class NormalizedMatmulNode:
         if len(self.node.args) > 1:
             return self.node.args[1]  # type: ignore[return-value]
         else:
-            return self.node.kwargs["other"]  # type: ignore[return-value]
+            name = "mat2" if self.node.target is torch.bmm else "other"
+            return self.node.kwargs[name]  # type: ignore[return-value]
 
 
 def check_permute(node: torch.fx.Node) -> bool:
