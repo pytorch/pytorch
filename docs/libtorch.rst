@@ -48,3 +48,7 @@ You can build C++ libtorch.so directly with cmake.  For example, to build a Rele
    cmake --build . --target install
 
 To use release branch v1.6.0, for example, replace ``master`` with ``v1.6.0``.  You will get errors if you do not have needed dependencies such as Python3's PyYAML package.
+
+To choose the accelerator backend explicitly, add one of the variant presets from ``CMakePresets.json`` (``cmake --list-presets`` in the source directory shows them), for example ``--preset=cpu`` for a build without CUDA, ROCm or XPU even when a toolkit is installed
+::
+   cmake --preset=cpu -S ../pytorch -B . -DBUILD_SHARED_LIBS:BOOL=ON -DCMAKE_BUILD_TYPE:STRING=Release -DPYTHON_EXECUTABLE:PATH=`which python3` -DCMAKE_INSTALL_PREFIX:PATH=../pytorch-install

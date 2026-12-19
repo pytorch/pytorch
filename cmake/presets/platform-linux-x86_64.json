@@ -1,0 +1,98 @@
+{
+  "version": 10,
+  "$comment": [
+    "The builds for linux-x86_64. cd-<family> is what the wheels are built with.",
+    "ci-<family> is the CI build: cd-<family> plus what CI changes. Its own settings win over inherited ones.",
+    "profile-ci.json and profile-cd.json include this file when PYTORCH_TARGET_PLATFORM names it."
+  ],
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cd-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ]
+    },
+    {
+      "name": "ci-cpu",
+      "hidden": true,
+      "inherits": [
+        "ci",
+        "cd-cpu"
+      ],
+      "cacheVariables": {
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON"
+      }
+    },
+    {
+      "name": "cd-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda-linux"
+      ]
+    },
+    {
+      "name": "ci-cuda",
+      "hidden": true,
+      "$comment": "Not from CD: USE_MAGMA. The CI image sets USE_SYSTEM_NCCL as well, and each job exports its own TORCH_CUDA_ARCH_LIST.",
+      "inherits": [
+        "ci",
+        "cd-cuda"
+      ],
+      "cacheVariables": {
+        "USE_FBGEMM": "OFF",
+        "USE_MAGMA": null
+      }
+    },
+    {
+      "name": "cd-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "USE_STATIC_CUDNN": "ON",
+        "USE_STATIC_NCCL": "ON",
+        "CAFFE2_STATIC_LINK_CUDA": "ON"
+      }
+    },
+    {
+      "name": "ci-rocm",
+      "hidden": true,
+      "$comment": "Not from CD: USE_STATIC_CUDNN, USE_STATIC_NCCL, CAFFE2_STATIC_LINK_CUDA.",
+      "inherits": [
+        "ci",
+        "cd-rocm"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF",
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON",
+        "USE_STATIC_CUDNN": null,
+        "USE_STATIC_NCCL": null,
+        "CAFFE2_STATIC_LINK_CUDA": null
+      }
+    },
+    {
+      "name": "cd-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ]
+    },
+    {
+      "name": "ci-xpu",
+      "hidden": true,
+      "inherits": [
+        "ci",
+        "cd-xpu"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF",
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON"
+      }
+    }
+  ]
+}

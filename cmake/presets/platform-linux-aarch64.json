@@ -1,0 +1,95 @@
+{
+  "version": 10,
+  "$comment": [
+    "The builds for linux-aarch64. cd-<family> is what the wheels are built with.",
+    "ci-<family> is the CI build: cd-<family> plus what CI changes. Its own settings win over inherited ones.",
+    "profile-ci.json and profile-cd.json include this file when PYTORCH_TARGET_PLATFORM names it."
+  ],
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cd-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd",
+        "linux-aarch64"
+      ],
+      "cacheVariables": {
+        "BLAS": "OpenBLAS"
+      }
+    },
+    {
+      "name": "ci-cpu",
+      "hidden": true,
+      "$comment": "Not from CD: BLAS.",
+      "inherits": [
+        "ci",
+        "cd-cpu"
+      ],
+      "cacheVariables": {
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON",
+        "BLAS": null
+      }
+    },
+    {
+      "name": "cd-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda-linux",
+        "linux-aarch64"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "8.0;9.0;10.0;11.0;12.0",
+        "BLAS": "NVPL"
+      }
+    },
+    {
+      "name": "ci-cuda",
+      "hidden": true,
+      "$comment": "Not from CD: BLAS, USE_MAGMA.",
+      "inherits": [
+        "ci",
+        "cd-cuda"
+      ],
+      "cacheVariables": {
+        "USE_FBGEMM": "OFF",
+        "BLAS": null,
+        "USE_MAGMA": null
+      }
+    },
+    {
+      "name": "cd-rocm",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd-rocm"
+      ]
+    },
+    {
+      "name": "cd-xpu",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd-xpu"
+      ]
+    }
+  ]
+}
