@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import ParamSpec
 
+    from torch.utils._cuda_debug import _CUDAGraphInputLivenessTracker
     from torch.utils._pytree import TreeSpec
 
     from . import _POOL_HANDLE
@@ -274,7 +275,6 @@ def no_graph(
     unchanged (no ``resize_``, ``set_``, ``.data =``, ``t_``
     or ``requires_grad_``) while the graph may be replayed, and the function must
     not keep its arguments past the call or rely on ``record_stream`` for them.
-    ``check_input_liveness`` does not cover these arguments.
     Pytree containers are flattened at capture and rebuilt on each replay, so
     the function's changes to them are lost; other objects are passed as is,
     unchecked.
@@ -344,18 +344,6 @@ def no_graph(
                     f"`{_name(fn)}` must be called on the breakable_graph capture "
                     "stream."
                 )
-            # A segment's end pops the top dispatch mode, which must be its
-            # liveness tracker.
-            g = ctx._current_graph
-            if g is not None and g._tracker is not None:
-                from torch.utils._python_dispatch import _get_current_dispatch_mode
-
-                if _get_current_dispatch_mode() is not g._tracker._dispatch_mode:
-                    raise RuntimeError(
-                        f"`{_name(fn)}` was called inside a dispatch mode entered "
-                        "during the segment; with check_input_liveness, dispatch "
-                        "modes must not span graph breaks."
-                    )
             # Ending the segment destroys the graph that open annotation scopes
             # refer to.
             if ctx._graph_kwargs["enable_annotations"]:
@@ -395,6 +383,10 @@ def no_graph(
                     "breaks are not differentiable. Detach it or call under "
                     "torch.no_grad()."
                 )
+            if ctx._tracker is not None:
+                for leaf in leaves:
+                    if _is_cuda_tensor(leaf):
+                        ctx._tracker.track_external_input(leaf)
             # Record what was checked, before on_capture can change it.
             leaves = [_ReplayTensor(x) if _is_cuda_tensor(x) else x for x in leaves]
 
@@ -479,6 +471,7 @@ class BreakableCUDAGraph:
         self._segments: list[torch.cuda.CUDAGraph | _EagerSegment] = []
         self._pool: _GraphPool | None = None
         self._device: int | None = None
+        self._tracker: _CUDAGraphInputLivenessTracker | None = None
         self._captured = False
         self._capturing = False
 
@@ -523,18 +516,18 @@ class BreakableCUDAGraph:
                 "Called BreakableCUDAGraph.replay() without a preceding successful "
                 "capture."
             )
+        tracker = self._tracker
+        pools = self.pools() if tracker is not None else []
         # Like CUDAGraph.replay, check liveness before launching anything.
-        # Each segment checks again, for inputs freed by earlier eager steps.
-        for segment in self._segments:
-            if (
-                isinstance(segment, torch.cuda.CUDAGraph)
-                and segment._tracker is not None
-            ):
-                segment._tracker.check_alive(segment.pools())
+        if tracker is not None:
+            tracker.check_alive(pools)
         # Graph segments replay on the capture device; run eager ones there too.
         with torch.cuda.device(self._device):
             for segment in self._segments:
                 segment.replay()
+                # Eager steps may free inputs of later segments.
+                if tracker is not None and isinstance(segment, _EagerSegment):
+                    tracker.check_alive(pools)
 
     def reset(self) -> None:
         r"""Release the captured sequence, also after a failed capture."""
@@ -545,6 +538,7 @@ class BreakableCUDAGraph:
         self._segments.clear()
         self._pool = None
         self._device = None
+        self._tracker = None
         self._captured = False
 
 
@@ -582,11 +576,12 @@ class breakable_graph:
             :class:`torch.cuda.graph`, e.g. ``other.pool()``. Defaults to a new
             pool.
         stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
-        capture_error_mode, enable_annotations, annotation_config, check_input_liveness (optional):
+        capture_error_mode, enable_annotations, annotation_config (optional):
             As in :class:`torch.cuda.graph`, applied to each segment.
             With ``enable_annotations``, annotation scopes must not span
-            breaks; with ``check_input_liveness``, dispatch modes entered
-            inside the capture must not span breaks.
+            breaks.
+        check_input_liveness (optional): As in :class:`torch.cuda.graph`, for
+            the whole capture, including the arguments of eager functions.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
@@ -634,8 +629,8 @@ class breakable_graph:
             "capture_error_mode": capture_error_mode,
             "enable_annotations": enable_annotations,
             "annotation_config": annotation_config,
-            "check_input_liveness": check_input_liveness,
         }
+        self._check_input_liveness = check_input_liveness
         self._pool = pool
         self._stream = stream
         self._owner_thread: int | None = None
@@ -651,7 +646,7 @@ class breakable_graph:
         self._forked_stream_ids: set[int] = set()
         self._event_stream_ids: dict[int, set[int]] = {}
         self._joined_into: dict[int, set[int]] = {}
-        self._liveness_outputs: set[int] = set()
+        self._tracker: _CUDAGraphInputLivenessTracker | None = None
         self._had_break = False
 
     def _is_capturing_stream_id(self, stream_id: int) -> bool:
@@ -673,15 +668,7 @@ class breakable_graph:
             stream=self._capture_stream,
             **self._graph_kwargs,
         )
-        try:
-            graph_ctx.__enter__()
-        except BaseException:
-            g._release_python_resources()
-            raise
-        if g._tracker is not None:
-            # With check_input_liveness, tensors from earlier segments are
-            # internal to the capture, not inputs of this segment.
-            g._tracker._internal_outputs.update(self._liveness_outputs)
+        graph_ctx.__enter__()
         self._graph_ctx = graph_ctx
         self._current_graph = g
 
@@ -692,11 +679,9 @@ class breakable_graph:
         try:
             if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
-            self._exit_graph_ctx(graph_ctx, g, None, None, None)
+            self._exit_graph_ctx(graph_ctx, None, None, None)
             # The capture ended, so every fork was joined.
             self._forked_stream_ids.clear()
-            if g._tracker is not None:
-                self._liveness_outputs.update(g._tracker._internal_outputs)
             # The pool actually used: cudaMallocAsync ignores user-created pools.
             self._capture_pool = g.pool()
         except torch.AcceleratorError as e:
@@ -722,7 +707,6 @@ class breakable_graph:
     def _exit_graph_ctx(
         self,
         graph_ctx: torch.cuda.graph,
-        g: torch.cuda.CUDAGraph,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
@@ -735,13 +719,7 @@ class breakable_graph:
                 warnings.filterwarnings(
                     "ignore", "The CUDA Graph is empty", UserWarning
                 )
-            try:
-                graph_ctx.__exit__(exc_type, exc_val, exc_tb)
-            except BaseException:
-                # A failed capture end leaves the liveness tracker pushed, and
-                # reset() cannot reach a segment that never joined the graph.
-                g._release_python_resources()
-                raise
+            graph_ctx.__exit__(exc_type, exc_val, exc_tb)
 
     def _default_capture_stream(self) -> torch.cuda.Stream:
         # Same stream torch.cuda.graph uses when none is given.
@@ -793,6 +771,13 @@ class breakable_graph:
             ctx = torch.cuda.stream(capture_stream)
             ctx.__enter__()
             stream_ctx = ctx
+            if self._check_input_liveness:
+                # One tracker for all segments, so its dispatch mode is not
+                # popped at breaks and tensors from earlier segments are internal.
+                from torch.utils._cuda_debug import _CUDAGraphInputLivenessTracker
+
+                self._tracker = _CUDAGraphInputLivenessTracker()
+                self._tracker.start()
             self._begin_segment()
             self._capture_stream_id = capture_stream.cuda_stream
         except BaseException:
@@ -819,7 +804,9 @@ class breakable_graph:
         self._event_stream_ids.clear()
         self._joined_into.clear()
         self._forked_stream_ids.clear()
-        self._liveness_outputs = set()
+        if self._tracker is not None:
+            self._tracker.stop()
+            self._tracker = None
         self._had_break = False
         self._debug_log = None
 
@@ -830,14 +817,14 @@ class breakable_graph:
         exc_tb: TracebackType | None,
     ) -> None:
         try:
-            graph_ctx, g = self._graph_ctx, self._current_graph
+            graph_ctx = self._graph_ctx
             if exc_type is not None or self._failure is not None:
                 # Close best-effort; never mask an unwinding exception with an
                 # Exception from cleanup. A note, unlike a warning, cannot be
                 # turned into an exception by the warnings filter.
-                if graph_ctx is not None and g is not None:
+                if graph_ctx is not None:
                     try:
-                        self._exit_graph_ctx(graph_ctx, g, exc_type, exc_val, exc_tb)
+                        self._exit_graph_ctx(graph_ctx, exc_type, exc_val, exc_tb)
                     except Exception as e:
                         if exc_val is None:
                             raise
@@ -849,6 +836,9 @@ class breakable_graph:
                     ) from self._failure
             elif graph_ctx is not None:
                 self._end_segment()
+                if self._tracker is not None:
+                    self._tracker.stop()
+                self._cuda_graph._tracker = self._tracker
                 self._cuda_graph._pool = self._capture_pool
                 # The capture stream's context made its device current.
                 self._cuda_graph._device = torch.cuda.current_device()
