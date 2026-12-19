@@ -8,10 +8,17 @@
 
 #include <include/openreg.h>
 
+#include <atomic>
+
 #include "OpenRegFunctions.h"
 #include "OpenRegGenerator.h"
 
 namespace c10::openreg {
+
+// Exposed to Python as torch.ops.openreg._blob_hook_call_counts() for tests.
+inline std::atomic<int64_t> g_from_blob_calls{0};
+inline std::atomic<int64_t> g_to_blob_calls{0};
+
 struct OPENREG_EXPORT OpenRegHooksInterface : public at::PrivateUse1HooksInterface {
   OpenRegHooksInterface() {};
   ~OpenRegHooksInterface() override = default;
@@ -89,6 +96,25 @@ struct OPENREG_EXPORT OpenRegHooksInterface : public at::PrivateUse1HooksInterfa
 
   at::Generator getNewGenerator(DeviceIndex device_index) const override {
     return at::make_generator<OpenRegGeneratorImpl>(device_index);
+  }
+
+  at::TensorBase fromBlob(
+      c10::DataPtr&& data_ptr,
+      std::size_t size_bytes,
+      at::IntArrayRef sizes,
+      at::OptionalIntArrayRef strides,
+      std::optional<int64_t> storage_offset,
+      const at::TensorOptions& options,
+      bool resizeable,
+      c10::Allocator* allocator) const override {
+    g_from_blob_calls++;
+    return at::detail::make_tensor_from_blob(
+        std::move(data_ptr), size_bytes, sizes, strides, storage_offset, options, resizeable, allocator);
+  }
+
+  at::TensorBase toBlob(const at::TensorBase& src) const override {
+    g_to_blob_calls++;
+    return src;
   }
 };
 

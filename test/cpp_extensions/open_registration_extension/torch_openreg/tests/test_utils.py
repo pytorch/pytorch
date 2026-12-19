@@ -76,6 +76,17 @@ class TestDLPack(TestCase):
         self.assertEqual(x_t.shape, y.shape)
         self.assertEqual(x_t, y)
 
+    def test_dlpack_uses_blob_hooks(self):
+        x = torch.randn(4, 5, device="openreg")[1:, 1:]
+        from_before, to_before = torch.ops.openreg._blob_hook_call_counts()
+        y = torch.from_dlpack(torch.utils.dlpack.to_dlpack(x))
+        self.assertEqual(
+            torch.ops.openreg._blob_hook_call_counts(),
+            [from_before + 1, to_before + 1],
+        )
+        self.assertEqual(y.data_ptr(), x.data_ptr())
+        self.assertEqual(y, x)
+
 
 class TestDLPackProtocol(TestCase):
     @parametrize("capsule", [False, True])

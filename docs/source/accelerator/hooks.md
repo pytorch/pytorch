@@ -36,6 +36,8 @@ The tables below list the hooks accelerator vendors should implement when integr
 | `exchangeDevice(DeviceIndex)`      | Atomically exchanges the current device and returns the previous one         | Temporarily switch devices and restore the previous device afterward |
 | `maybeExchangeDevice(DeviceIndex)` | Conditionally exchanges device only if the index is valid                    | Safely attempt device switching with validation                      |
 | `getDLDeviceType()`                | Overrides the PrivateUse1 DLPack device type (defaults to `kDLExtDev`)       | DLPack import/export with unchanged device indices                   |
+| `fromBlob(...)`                    | Builds the tensor for `at::from_blob` (defaults to a plain `TensorImpl`)     | Return a custom `TensorImpl`/`StorageImpl` on DLPack import          |
+| `toBlob(const TensorBase&)`        | Prepares a tensor before DLPack export (defaults to returning it unchanged)  | Convert or reject tensors stored in an internal memory layout        |
 
 ## Implementation
 
