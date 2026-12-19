@@ -1003,7 +1003,7 @@ def _is_runtime_triton_assert_target() -> bool:
 # These ops emit the same code for either index width. Their int32 result on an
 # index-derived input is index-derived too; a comparison returns bool, so its result
 # never is. Any other op with an index-derived input prevents body reuse.
-# See Note [Shared body for the int64 version] in codegen/simd.py.
+# See Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
 _INDEX_DTYPE_AGNOSTIC_OPS = OrderedSet(
     [
         "add",
@@ -2290,7 +2290,7 @@ class CSEVariable:
         self.dtype = dtype
         self.shape = shape
         # Whether this value's dtype follows the kernel's index dtype; see Note [Shared
-        # body for the int64 version] in codegen/simd.py.
+        # body for the int32 and int64 versions] in codegen/simd.py.
         self.index_dtype_derived = False
 
     def __str__(self) -> str:
@@ -2484,7 +2484,7 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
                 # This code was first generated for a value that does not follow the
                 # index dtype, so its earlier uses were not checked against
                 # _INDEX_DTYPE_AGNOSTIC_OPS.
-                V.kernel.mark_body_not_reusable_for_int64(
+                V.kernel.mark_body_not_reusable(
                     "a value that follows the index dtype has the same code as one "
                     "that does not"
                 )
@@ -2541,16 +2541,17 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     newvar_prefix: str = ""
     suffix: str = ""
     overrides: Callable[[], OpsHandler[Any]] | None = None
-    # Only a SIMDKernel whose body the int64 version of a dual kernel reuses sets
-    # these; see SIMDKernel.__init__.
+    # Only a SIMDKernel whose body is generated once for both versions of a dual kernel
+    # sets these; see SIMDKernel.__init__.
     write_index_dtype_as_placeholder: bool = False
-    _body_not_reusable_for_int64_reason: str | None = None
+    _body_not_reusable_reason: str | None = None
 
-    def mark_body_not_reusable_for_int64(self, reason: str) -> None:
-        """Make the int64 version of this kernel generate its own body instead of
-        reusing this one. The first reason given is kept, for the log."""
-        if self._body_not_reusable_for_int64_reason is None:
-            self._body_not_reusable_for_int64_reason = reason
+    def mark_body_not_reusable(self, reason: str) -> None:
+        """Make the int32 and int64 versions of this kernel not reuse this body: both
+        are generated from the nodes instead. The first reason given is kept, for the
+        log."""
+        if self._body_not_reusable_reason is None:
+            self._body_not_reusable_reason = reason
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -3118,7 +3119,7 @@ class CSEProxy(DefaultHandler):
     def _disable_reuse_if_unsafe_index_derived_propagation(
         self, name: str, inputs: Any
     ) -> bool:
-        """In a body that the int64 version reuses, disable that reuse if op name is
+        """In a body generated for both versions, disable its reuse if op name is
         outside _INDEX_DTYPE_AGNOSTIC_OPS and one of inputs follows the index dtype.
 
         Returns whether the op's int32 result follows the index dtype too: True only
@@ -3133,7 +3134,7 @@ class CSEProxy(DefaultHandler):
             return False
         if name in _INDEX_DTYPE_AGNOSTIC_OPS:
             return True
-        self.kernel.mark_body_not_reusable_for_int64(
+        self.kernel.mark_body_not_reusable(
             f"{name} reads a value computed from the index arithmetic"
         )
         return False
