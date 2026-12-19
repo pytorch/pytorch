@@ -26,6 +26,7 @@ import threading
 import time
 import weakref
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, NamedTuple, overload, TYPE_CHECKING, TypeVar
 from unittest.mock import MagicMock
 
@@ -2525,6 +2526,7 @@ class BenchmarkRunner:
                 ):
                     is_same = False
             except Exception:
+                exit_on_tensor_parallel_error(self.args)
                 # Sometimes torch.allclose may throw RuntimeError
                 is_same = False
 
@@ -2674,6 +2676,7 @@ class BenchmarkRunner:
                     ):
                         run_passed = False
                 except Exception:
+                    exit_on_tensor_parallel_error(self.args)
                     # Sometimes torch.allclose may throw RuntimeError
                     run_passed = False
 
@@ -4215,7 +4218,18 @@ def tensor_parallel_backend(args):
 
 
 def is_torchrun_worker():
-    return all(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+    # A failing worker relies on torchrun to terminate its peers. Never start
+    # independent drivers inside a different launcher's worker group.
+    if not torch.distributed.is_available():
+        raise ValueError("--tp-size requires a build with distributed support")
+    keys = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+    if torch.distributed.is_torchelastic_launched():
+        if not all(key in os.environ for key in keys):
+            raise ValueError("incomplete torchrun rank environment")
+        return True
+    if any(key in os.environ for key in keys):
+        raise ValueError("--tp-size requires torchrun when rank variables are set")
+    return False
 
 
 def tensor_parallel_entry(runner, original_dir, args):
@@ -4272,46 +4286,81 @@ def parse_inductor_config(options):
     return values
 
 
-def run_tp_worker_group(script_args, tp_size, timeout, env):
-    """Launch a Python script and its arguments under torchrun, one worker per rank."""
+def run_tp_worker_group(script_args, tp_size, timeout, env, *, shutdown_timeout=30):
+    """Run one supervised torchrun group and reap it before propagating an interrupt."""
+    proc = None
+    pending = None
+    stopping = False
 
-    def on_sigterm(signum, frame):
-        # A normal SIGTERM would exit without forwarding it to torchrun.
+    def interrupt(signum):
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
         raise SystemExit(128 + signum)
 
-    previous_handler = None
-    shutdown_timeout = 30
+    def on_signal(signum, frame):
+        nonlocal pending
+        if stopping or pending is not None:
+            return
+        # Do not interrupt Popen before we have a handle to the child.
+        pending = signum
+        if proc is not None:
+            interrupt(signum)
+
     cmd = [
         sys.executable,
         "-P",
         "-m",
         "torch.distributed.run",
         "--standalone",
+        "--nnodes=1",
+        "--max-restarts=0",
+        "--signals-to-handle=SIGTERM,SIGINT,SIGHUP,SIGQUIT",
         f"--shutdown-timeout={shutdown_timeout}",
         f"--nproc-per-node={tp_size}",
         *script_args,
     ]
-    proc = subprocess.Popen(cmd, env=env)
-    try:
+    # torchrun reads boolean defaults from PET_* even when the driver
+    # requires a script and one distinct local rank per worker.
+    env = env.copy()
+    for key in (
+        "PET_MODULE",
+        "PET_NO_PYTHON",
+        "PET_RUN_PATH",
+        "PET_VIRTUAL_LOCAL_RANK",
+    ):
+        env.pop(key, None)
+    with contextlib.ExitStack() as handlers:
         if threading.current_thread() is threading.main_thread():
-            previous_handler = signal.signal(signal.SIGTERM, on_sigterm)
-        returncode = proc.wait(timeout=timeout)
-    except BaseException:
-        # torchrun forwards SIGTERM to its workers, which run in their own
-        # sessions, and SIGKILLs them after a grace period. Killing torchrun
-        # outright would orphan workers blocked in collectives.
-        proc.terminate()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(sig, on_signal)
+                handlers.callback(signal.signal, sig, previous)
         try:
-            proc.wait(timeout=2 * shutdown_timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        raise
-    finally:
-        if previous_handler is not None:
-            signal.signal(signal.SIGTERM, previous_handler)
+            # Only the driver should receive foreground interrupts. A second
+            # SIGINT could otherwise interrupt torchrun while it reaps workers.
+            proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+            if pending is not None:
+                interrupt(pending)
+            returncode = proc.wait(timeout=timeout)
+        except BaseException:
+            # Let torchrun stop workers in their own sessions before escalating.
+            stopping = True
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2 * shutdown_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            raise
     if returncode:
         raise subprocess.CalledProcessError(returncode, cmd)
+
+
+def tensor_parallel_output_files(filename, performance):
+    paths = [Path(filename)]
+    if performance:
+        paths.append(Path(filename[:-4] + "_compilation_metrics.csv"))
+    return [p for path in paths for p in (path, path.with_suffix(".json"))]
 
 
 def run_model_subprocess(name, script_args, args, env, suite):
@@ -4319,13 +4368,18 @@ def run_model_subprocess(name, script_args, args, env, suite):
     is_tp = args.tp_size > 1
     check_output = is_tp and output_filename is not None and not disable_output
 
-    def read_rows():
-        if not check_output or not os.path.exists(output_filename):
-            return []
-        with open(output_filename) as f:
-            return list(csv.DictReader(f))
-
-    previous_rows = len(read_rows())
+    if check_output:
+        # output_csv can rewrite earlier rows when the header changes.
+        # Keep the small reports for completed models until this group exits.
+        previous = {
+            p: p.read_bytes() if p.exists() else None
+            for p in tensor_parallel_output_files(output_filename, args.performance)
+        }
+        csv_path = Path(output_filename)
+        previous_csv = (previous[csv_path] or b"").decode()
+        previous_rows = sum(
+            1 for _ in csv.DictReader(previous_csv.splitlines(keepends=True))
+        )
     status = None
     timeout = args.timeout * (2 if should_diff_branch(args) else 1)
     try:
@@ -4345,7 +4399,10 @@ def run_model_subprocess(name, script_args, args, env, suite):
     # have exited immediately to avoid hanging peers in a collective.
     needs_failure_row = not is_tp and status == "timeout"
     if check_output:
-        rows = read_rows()[previous_rows:]
+        rows = []
+        if status is None and csv_path.exists():
+            with csv_path.open() as f:
+                rows = list(csv.DictReader(f))[previous_rows:]
         if not rows:
             status = status or "missing_result"
         elif len(rows) != 1 or rows[0].get("name") != name:
@@ -4363,7 +4420,15 @@ def run_model_subprocess(name, script_args, args, env, suite):
                 valid = False
             if not valid:
                 status = status or "performance_failed"
-        needs_failure_row = not any(row.get("name") == name for row in rows)
+        if status is not None:
+            # A worker can report a pass and then crash. Never publish that
+            # pass or let malformed output become a future accuracy baseline.
+            for path, content in previous.items():
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+            needs_failure_row = True
 
     if needs_failure_row:
         write_csv_when_exception(args, name, status)
@@ -4412,13 +4477,8 @@ def main(runner, original_dir=None, args=None):
             torch._dynamo.config.caching_precompile = True
 
         args.init_distributed = args.only and args.multiprocess
-        if args.tp_size > 1:
-            if is_torchrun_worker():
-                tensor_parallel_entry(runner, original_dir, args)
-            else:
-                args.init_distributed = False
-                args.world_size = 1
-                process_entry(0, runner, original_dir, args)
+        if args.tp_size > 1 and is_torchrun_worker():
+            tensor_parallel_entry(runner, original_dir, args)
         elif args.init_distributed:
             # NB: Do NOT query device count before CUDA initialization; we're
             # going to overwrite CUDA_VISIBLE_DEVICES and this will result in
@@ -5351,7 +5411,9 @@ def run(runner, args, original_dir=None):
         if output_filename and not args.retain_output and not args.only:
             output_files = [output_filename]
             if is_tp:
-                output_files.append(os.path.splitext(output_filename)[0] + ".json")
+                output_files = tensor_parallel_output_files(
+                    output_filename, args.performance
+                )
             for filename in output_files:
                 if os.path.exists(filename):
                     os.unlink(filename)

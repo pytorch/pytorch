@@ -86,19 +86,29 @@ class TextGenerationBenchmark(Benchmark):
         model_name,
         device,
         batch_size=1,
-        prompt_length=INPUT_LENGTH,
+        prompt_length=None,
         inference_mode="generate",
-        decode_length=DECODE_LENGTH,
+        decode_length=None,
         dtype=None,
         tp_size=1,
     ):
         if inference_mode not in ("generate", *INFERENCE_PHASES):
             raise ValueError(f"unsupported inference mode: {inference_mode}")
+        if prompt_length is None:
+            prompt_length = TextGenerationBenchmark.INPUT_LENGTH
+        if decode_length is None:
+            decode_length = TextGenerationBenchmark.DECODE_LENGTH
         tokenizer = AutoTokenizer.from_pretrained(model_name)
         if tp_size > 1:
             model = load_tensor_parallel_model(model_name, dtype, tp_size)
+            # HF places the shard on LOCAL_RANK, regardless of the caller's device.
+            device = model.device
         else:
-            model = AutoModelForCausalLM.from_pretrained(model_name, device_map=device)
+            # Older Transformers versions used for generate do not accept dtype.
+            kwargs = {"dtype": dtype} if dtype is not None else {}
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, device_map=device, **kwargs
+            )
         model.eval()
 
         model.generation_config.do_sample = False
@@ -167,6 +177,7 @@ def load_tensor_parallel_model(model_name, dtype, tp_size):
     model = AutoModelForCausalLM.from_pretrained(
         model_name, dtype=dtype, tp_plan=tp_plan, tp_size=tp_size
     )
+    # This hook layout is specific to the pinned Transformers release below.
     tp_module = "transformers.integrations.tensor_parallel"
     tp_forward_hooks = [
         hook
@@ -186,6 +197,7 @@ def load_tensor_parallel_model(model_name, dtype, tp_size):
     return model
 
 
+# See .ci/docker/ci_commit_pins/huggingface-requirements.txt.
 # TextGenerationCacheModel relies on StaticCache internals from this exact release.
 CACHE_TRANSFORMERS_VERSION = "5.14.1"
 
@@ -225,18 +237,18 @@ class TextGenerationCacheModel(torch.nn.Module):
                 )
             num_heads, head_dim = cache_shape
             config = self.model.config.get_text_config(decoder=True)
-            self.cache = StaticCache(
+            cache = StaticCache(
                 config=config,
                 max_cache_len=self.cache_capacity,
             )
-            self.cache.early_initialization(
+            cache.early_initialization(
                 batch_size=self.batch_size,
                 num_heads=num_heads,
                 head_dim=head_dim,
                 dtype=self.model.dtype,
                 device=self.model.device,
             )
-            if any(self.cache.is_linear):
+            if any(cache.is_linear):
                 # KV early initialization skips the hybrid cache's linear layers.
                 # These tensors are shape templates: lazy_initialization allocates
                 # zeroed states for each layer.
@@ -258,20 +270,19 @@ class TextGenerationCacheModel(torch.nn.Module):
                 recurrent_states = conv_states.new_empty(
                     recurrent_shape, dtype=torch.float32
                 )
-                for layer, is_linear in zip(self.cache.layers, self.cache.is_linear):
+                for layer, is_linear in zip(cache.layers, cache.is_linear):
                     if is_linear:
                         layer.lazy_initialization(
                             conv_states=conv_states, recurrent_states=recurrent_states
                         )
-            if not all(
-                initialized
-                for layer, is_linear in zip(self.cache.layers, self.cache.is_linear)
-                if is_linear
-                for initialized in layer.is_conv_states_initialized.values()
-            ):
-                raise RuntimeError(
-                    f"cannot preallocate linear attention cache for {config.model_type}"
-                )
+                        if not (
+                            all(layer.is_conv_states_initialized.values())
+                            and all(layer.is_recurrent_states_initialized.values())
+                        ):
+                            raise RuntimeError(
+                                f"cannot preallocate linear attention cache for {config.model_type}"
+                            )
+            self.cache = cache
         else:
             self.cache.reset()
 
@@ -347,6 +358,8 @@ class InferencePhase:
     # Throughput column and the input whose tokens it counts.
     tokens_column: str
     tokens_input: str
+    # Decode runs one forward per token. Prefill runs one for the entire prompt.
+    steps_input: str | None = None
 
 
 # Keyed by --hf-inference-mode; generate is the default and is not a phase.
@@ -375,12 +388,15 @@ INFERENCE_PHASES = {
         setup_fn=setup_decode,
         tokens_column="output_tokens_per_second",
         tokens_input="decode_ids",
+        steps_input="decode_ids",
     ),
 }
 
 
-TP_MODELS = {
-    "meta-llama/Llama-3.2-1B",
-    "Qwen/Qwen3-0.6B",
-    "Qwen/Qwen3.5-0.8B",
-}
+TP_MODELS = frozenset(
+    {
+        "meta-llama/Llama-3.2-1B",
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen3.5-0.8B",
+    }
+)

@@ -140,18 +140,25 @@ Prefill and decode require `--inference` and a backend. They reject `--amp`,
 `--dynamic-batch-only`, `--dynamic-shapes`, `--enable-activation-checkpointing`,
 `--export`, `--export-aot-inductor`, `--export-nativert`, `--find-batch-sizes`,
 `--fsdp`, `--multiprocess`, `--optimus`, `--quantization`,
-`--recompile-profiler`, `--tolerance`,
+`--randomize-input`, `--recompile-profiler`, `--tolerance`,
 `--trace-on-xla`, `--unbacked-batch-only`, and `--xla`.
+Use one unindexed device per run (for example, `-dcuda` or `-dcpu`) so
+the timer synchronizes the device running the request.
 
 CSV `abs_latency` and `eager_latency` are milliseconds for all
 `--iterations-per-run` requests. Prefill reports `input_tokens_per_second` and
 decode reports `output_tokens_per_second`, both counting all batch elements.
-Rows do not record the inference mode, prompt length, or decode length, so write
-each mode and input size to its own file. Default output and profiler trace
-names get a `_prefill` or `_decode` suffix.
+Single-device CSV rows omit the inference mode, prompt length and decode
+length. Write each mode and input size to its own file. Default output and
+profiler trace names get a `_prefill` or `_decode` suffix. For both single-device
+and tensor-parallel runs, JSON `benchmark.extra_info` includes `phase` and the
+effective `batch_size`, `prompt_length` and `decode_length` (zero for prefill),
+including when the corresponding command-line options are omitted.
 
 With `--log-operator-inputs`, use a separate output directory for each mode and
-input size. Operator logs are named by model, and existing logs are skipped.
+input size. Operator logs are named by model and written next to the resolved
+CSV, including when using a relative `--output` or `--output-directory`.
+Existing logs are skipped.
 
 #### Tensor-parallel prefill and decode
 
@@ -177,12 +184,13 @@ Both phases support `meta-llama/Llama-3.2-1B`, `Qwen/Qwen3-0.6B`, and
 
 Without torchrun, the script launches one `torchrun --standalone
 --nproc-per-node=N` worker group for each selected model (`--only`, or every
-supported model that passes `--filter`). The driver writes a failure row, with
-zero metrics in performance mode, for each group that leaves no result for its
-model, for example because it crashed or timed out. A group that writes
-several rows, an empty accuracy status, or a non-positive or non-finite speedup
-or latency keeps its rows but counts as failed. The driver continues through
-the remaining models, then exits unsuccessfully if any group failed. Reported
+supported model that passes `--filter`). Each group must exit successfully and
+report one row for its model with an accuracy status or a finite positive
+speedup and latency. If the group crashes, times out or leaves invalid output,
+the driver replaces that group's CSV and JSON results with a single failure
+row and its corresponding JSON metrics. Performance failures get zero speedup
+and latency. The driver continues through the remaining models, then exits
+unsuccessfully if any group failed. Reported
 accuracy statuses, including `fail_accuracy`, count as results. To judge them
 with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
 There is no checked-in TP baseline. The checker matches only model names, so a
@@ -234,9 +242,10 @@ The process-group timeout covers hangs that do not raise an exception.
 TP requires `--disable-cudagraphs` and rejects `--backend=cudagraphs` until CUDA
 graphs are validated with it. It also rejects `--caching-precompile`,
 `--compare-model-outputs-with`, `--device-index`, `--diff-branch`,
-`--log-operator-inputs`, `--minify`, `--save-model-outputs-to`,
-`--warm-start-latency`, and multiple `--devices`.
+`--log-operator-inputs`, `--minify`, `--save-model-outputs-to`, and
+`--warm-start-latency`.
 Multi-node runs, several TP groups, and other parallelism styles are
 unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `-dcpu` supports TP diagnostics with `--backend=eager` or
-`--backend=aot_eager`.
+`--backend=aot_eager`. Select a model with `--only` or pass `--no-skip`
+for a CPU sweep. The default CPU skip list excludes all TP models.
