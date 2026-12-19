@@ -311,17 +311,16 @@ TORCH_API void checkLinkLayer(const std::string& rdma_device);
 
 // Reserve a unique init sequence number that ALL ranks of this PG instance
 // agree on. Used as a key prefix for destination exchange so PG re-init under
-// the same group_name cannot read stale destinations from a prior incarnation.
-// Only rank 0 reserves (Store::add) and broadcasts; others read it. Returns the
-// agreed counter value (1-indexed). Pair it with tcclReleaseInitSequence.
-TORCH_API int64_t
-tcclInitSequence(Store& store, int rank, std::chrono::milliseconds timeout);
-
-// Rank 0 deletes the broadcast once init ends: after the RTS barrier, when
-// every rank has read it, or on an error. A PG re-created on the same store
-// then waits for rank 0's new number instead of reading the old one. Other
-// ranks do nothing. Never throws.
-TORCH_API void tcclReleaseInitSequence(Store& store, int rank) noexcept;
+// the same group_name cannot read stale destinations from a prior incarnation,
+// even when a dead rank 0 left its number in the store. Rank 0 reserves
+// (Store::add) and broadcasts it until all size - 1 other ranks have read it;
+// others delete any old broadcast, read rank 0's value and ack. Returns the
+// agreed counter value (1-indexed).
+TORCH_API int64_t tcclInitSequence(
+    Store& store,
+    int rank,
+    int size,
+    std::chrono::milliseconds timeout);
 
 // All-to-all destination exchange. Each rank publishes its
 // num_wires-sized vector of TCCLDestinations under keyPrefix +
