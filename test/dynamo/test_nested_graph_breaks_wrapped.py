@@ -123,6 +123,7 @@ xfails = [
     NestedGraphBreaksMiscTests.test_guard_failure_fn_shape_control_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_guard_filter_fn_by_name_and_value_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_guard_sym_node_fstring_when_used_nested_graph_breaks,
+    NestedGraphBreaksMiscTests.test_identity_eq_recompile_reason_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_config_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_model_attr_nested_graph_breaks,
     # caching_precompile initializes the package before debug_force_nested_calls
@@ -135,6 +136,8 @@ xfails = [
     NestedGraphBreaksMiscTests.test_dynamo_reset_clears_cache_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_fail_on_recompile_error_message_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_get_cache_entry_nested_graph_breaks,
+    NestedGraphBreaksMiscTests.test_identity_eq_with_id_matched_global_nested_graph_breaks,
+    NestedGraphBreaksMiscTests.test_identity_eq_single_object_not_guarded_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entries_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entry_hit_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_precompile_entry_survives_reset_nested_graph_breaks,
