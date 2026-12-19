@@ -2,11 +2,14 @@
 
 import io
 import os
+import stat
 import sys
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, IO
+from unittest import mock, skipUnless
 
 import torch
 import torch.distributed as dist
@@ -133,6 +136,99 @@ class BlobState:
 
 class TestDistributedStateDictSaveLoad(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @skipUnless(os.name == "posix", "requires POSIX checkpoint publication")
+    def test_interrupted_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            unrelated = path / "user.distcp"
+            unrelated.touch()
+            unrelated_legacy = path / "__0_99.distcp"
+            unrelated_legacy.touch()
+            first = {"weight": torch.tensor([1])}
+            second = {"weight": torch.tensor([2])}
+            writer = FileSystemWriter(path)
+            save(first, storage_writer=writer, no_dist=True)
+            with mock.patch.object(
+                writer, "finish", side_effect=OSError("interrupted")
+            ):
+                with self.assertRaisesRegex(CheckpointException, "interrupted"):
+                    save(second, storage_writer=writer, no_dist=True)
+
+            restored = {"weight": torch.empty_like(first["weight"])}
+            load(restored, checkpoint_id=path, no_dist=True)
+            self.assertEqual(restored, first)
+
+            save(second, storage_writer=writer, no_dist=True)
+            load(restored, checkpoint_id=path, no_dist=True)
+            self.assertEqual(restored, second)
+            metadata = FileSystemReader(path).read_metadata()
+            live_files = {item.relative_path for item in metadata.storage_data.values()}
+            self.assertEqual(
+                {file.name for file in path.glob("*.distcp")},
+                live_files | {unrelated.name, unrelated_legacy.name},
+            )
+
+    @skipUnless(os.name == "posix", "requires POSIX checkpoint publication")
+    def test_overwrite_unreadable_metadata_preserves_legacy_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            save({"weight": torch.tensor([1])}, checkpoint_id=path, no_dist=True)
+            (path / ".metadata").write_bytes(b"")
+            second = {"weight": torch.tensor([2])}
+            with self.assertWarnsRegex(
+                UserWarning, "Legacy shard files will be retained"
+            ):
+                save(second, checkpoint_id=path, no_dist=True)
+            self.assertTrue((path / "__0_0.distcp").exists())
+            restored = {"weight": torch.tensor([0])}
+            load(restored, checkpoint_id=path, no_dist=True)
+            self.assertEqual(restored, second)
+
+    @skipUnless(os.name == "posix", "requires POSIX checkpoint publication")
+    def test_overwrite_replace_failure_preserves_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            first = {"weight": torch.tensor([1])}
+            save(first, checkpoint_id=tmp, no_dist=True)
+            with mock.patch("os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(CheckpointException, "replace failed"):
+                    save({"weight": torch.tensor([2])}, checkpoint_id=tmp, no_dist=True)
+
+            restored = {"weight": torch.empty_like(first["weight"])}
+            load(restored, checkpoint_id=tmp, no_dist=True)
+            self.assertEqual(restored, first)
+
+    @skipUnless(os.name == "posix", "requires POSIX checkpoint publication")
+    def test_overwrite_directory_sync_failure_preserves_previous_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            save({"weight": torch.tensor([0])}, checkpoint_id=path, no_dist=True)
+            save({"weight": torch.tensor([1])}, checkpoint_id=path, no_dist=True)
+            old_shards = set(path.glob("*.distcp"))
+            self.assertTrue(old_shards)
+            manifest = path / ".metadata"
+            old_manifest = manifest.read_bytes()
+            fsync = os.fsync
+
+            def fail_after_replace(fd: int) -> None:
+                if (
+                    stat.S_ISDIR(os.fstat(fd).st_mode)
+                    and manifest.read_bytes() != old_manifest
+                ):
+                    raise OSError("directory sync failed")
+                fsync(fd)
+
+            second = {"weight": torch.tensor([2])}
+            with mock.patch("os.fsync", side_effect=fail_after_replace):
+                with self.assertRaisesRegex(
+                    CheckpointException, "directory sync failed"
+                ):
+                    save(second, checkpoint_id=path, no_dist=True)
+
+            self.assertTrue(all(shard.exists() for shard in old_shards))
+            restored = {"weight": torch.empty_like(second["weight"])}
+            load(restored, checkpoint_id=path, no_dist=True)
+            self.assertEqual(restored, second)
 
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_read_write_only_tensor(self, thread_count) -> None:
@@ -288,6 +384,87 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(MultiProcContinuousTest):
         load_state_dict(state_dict=state_dict_to_load_to, storage_reader=fs_reader)
 
         assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
+        dist.barrier()
+
+
+class TestDistributedStateDictSaveLoadNoCollectives(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CPU
+
+    world_size = 2
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "gloo"
+
+    @skipUnless(os.name == "posix", "requires POSIX checkpoint publication")
+    def test_interrupted_overwrite_without_collectives(self) -> None:
+        """With use_collectives=False each rank commits its own metadata and
+        cleans up only its own shards. A failed overwrite on one rank must not
+        disturb another rank's already-committed checkpoint or in-flight shards.
+        """
+        paths = [tempfile.mkdtemp()]
+        dist.broadcast_object_list(paths)
+        path = Path(paths[0])
+        rank = dist.get_rank()
+
+        first_value = rank + 1
+        save(
+            {"weight": torch.tensor([first_value])},
+            checkpoint_id=path,
+            use_collectives=False,
+        )
+        dist.barrier()
+
+        own_shards_before = {f.name for f in path.glob(f"__{rank}_*.distcp")}
+        self.assertTrue(own_shards_before)
+
+        second_value = rank + 10
+        if rank == 1:
+            # Only rank 1's overwrite fails; rank 0's must still succeed normally.
+            # use_collectives=False calls finish() directly, outside _DistWrapper,
+            # so the failure surfaces as the raw OSError, not a wrapped
+            # CheckpointException.
+            with mock.patch("os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    save(
+                        {"weight": torch.tensor([second_value])},
+                        checkpoint_id=path,
+                        use_collectives=False,
+                    )
+            # Match the barrier inside the other rank's successful save.
+            dist.barrier()
+        else:
+            save(
+                {"weight": torch.tensor([second_value])},
+                checkpoint_id=path,
+                use_collectives=False,
+            )
+        dist.barrier()
+
+        restored = {"weight": torch.zeros(1, dtype=torch.int64)}
+        load(restored, checkpoint_id=path)
+        if rank == 0:
+            self.assertEqual(restored["weight"].item(), second_value)
+        else:
+            # Rank 1's overwrite failed: its previously committed checkpoint from
+            # the first save must still be loadable, untorn, with its original
+            # shard files untouched.
+            self.assertEqual(restored["weight"].item(), first_value)
+            own_shards_after = {f.name for f in path.glob(f"__{rank}_*.distcp")}
+            self.assertTrue(own_shards_before.issubset(own_shards_after))
+            self.assertTrue(own_shards_after - own_shards_before)
+        dist.barrier()
+
+        save(
+            {"weight": torch.tensor([second_value])},
+            checkpoint_id=path,
+            use_collectives=False,
+        )
+        metadata = FileSystemReader(path).read_metadata(rank=rank)
+        live_files = {item.relative_path for item in metadata.storage_data.values()}
+        self.assertEqual({f.name for f in path.glob(f"__{rank}_*.distcp")}, live_files)
+        load(restored, checkpoint_id=path)
+        self.assertEqual(restored["weight"], torch.tensor([second_value]))
         dist.barrier()
 
 
