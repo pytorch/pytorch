@@ -11,6 +11,10 @@ import torch
 import torch._dynamo.test_case
 from torch._dynamo import bytecode_analysis, bytecode_transformation
 from torch._dynamo.testing import skipIfNotPy311, skipIfNotPy312
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def coalesced_co_lines(code):
@@ -28,6 +32,7 @@ def coalesced_co_lines(code):
     return result
 
 
+@instantiate_parametrized_tests
 class BytecodeTests(torch._dynamo.test_case.TestCase):
     def test_get_const_index_uses_identity(self):
         first = []
@@ -753,6 +758,22 @@ def fn():
             return x
 
         self.assertEqual(fn(torch.ones(3)), torch.ones(3) + 1)
+
+    @parametrize("arg, added", [(0x123456, 1), (0x12345678, 2)])
+    def test_fix_extended_args_partial_reuse(self, arg, added):
+        create_instruction = bytecode_transformation.create_instruction
+        prefix = create_instruction("EXTENDED_ARG", arg=0)
+        insts = [prefix, create_instruction("LOAD_CONST", arg=arg)]
+
+        self.assertEqual(bytecode_transformation.fix_extended_args(insts), added)
+        self.assertIs(insts[0], prefix)
+
+        # The final pass must keep the offsets assigned after the layout grew.
+        bytecode_transformation.update_offsets(insts)
+        self.assertEqual(bytecode_transformation.fix_extended_args(insts), 0)
+        bytecode_transformation.check_offsets(insts)
+        code, _ = bytecode_transformation.assemble(insts, firstlineno=1)
+        self.assertEqual(int.from_bytes(code[1::2], "big"), arg)
 
     # https://github.com/pytorch/pytorch/issues/160471
     def test_extended_args_starts_line(self):

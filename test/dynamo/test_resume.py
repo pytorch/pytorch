@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import dis
 from unittest import mock
 
 import torch
@@ -47,12 +48,16 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
                 "    return x + 1",
             ]
         )
+        self._check_compiled_src(src, *args)
+
+    def _check_compiled_src(self, src, *args):
         scope = {"torch": torch}
         exec(src, scope)
         fn = scope["fn"]
         cnt = torch._dynamo.testing.CompileCounter()
         self.assertEqual(torch.compile(fn, backend=cnt)(*args), fn(*args))
         self.assertEqual(cnt.frame_count, 2)
+        return scope
 
     def test_graph_break_after_many_with_blocks(self):
         body = ["    with torch.no_grad():\n        x = x + 1"] * 400
@@ -79,13 +84,11 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
                 "        return x - 1",
             ]
         )
-        scope = {"torch": torch}
-        exec(src, scope)
-        fn = scope["fn"]
-        x = torch.ones(2)
-        cnt = torch._dynamo.testing.CompileCounter()
-        self.assertEqual(torch.compile(fn, backend=cnt)(x), fn(x))
-        self.assertEqual(cnt.frame_count, 2)
+        scope = self._check_compiled_src(src, torch.ones(2))
+        (resume,) = [v for k, v in scope.items() if k.startswith("__resume_at")]
+        code = resume.__code__
+        start = dis.Bytecode(code).exception_entries[0].start
+        self.assertEqual(code.co_code[start], dis.EXTENDED_ARG)
 
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):
