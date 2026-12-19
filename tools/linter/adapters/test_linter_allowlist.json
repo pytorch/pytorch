@@ -1,7 +1,6 @@
 [
   "test/ao/sparsity/test_composability.py",
   "test/ao/sparsity/test_sparsifier.py",
-  "test/ao/sparsity/test_structured_sparsifier.py",
   "test/benchmark_utils/test_benchmark_utils.py",
   "test/cpp_extensions/libtorch_agn_2_10_extension/test_version_compatibility.py",
   "test/cpp_extensions/test_libtorch_agnostic.py",
