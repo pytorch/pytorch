@@ -6930,8 +6930,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_read_after_delete(self):
-        # Reading a cell after `del` raises NameError in eager; Dynamo must match
-        # (reads of a deleted cell graph break and fall back to eager).
+        # Reading a deleted cell raises UnboundLocalError in the owning frame
+        # and NameError through a closure, as in eager.
         def fn(x):
             y = x + 1
 
@@ -6939,14 +6939,34 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 return y
 
             del y
-            return g()
+            out = []
+            for read in (lambda: y, g):
+                try:
+                    read()
+                except NameError as e:
+                    out.append((type(e).__name__, str(e)))
+            return x + 1, out
 
-        opt_fn = torch.compile(fn, backend="eager")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(4)
-        with self.assertRaises(NameError):
-            fn(x)
-        with self.assertRaises(NameError):
-            opt_fn(x)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_delete_deref_read_in_owning_frame(self):
+        def fn(x):
+            y = x + 1
+
+            def g():
+                return y
+
+            del y
+            try:
+                return y
+            except UnboundLocalError as e:
+                return x - 1, str(e)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_symint(self):
         def fn(x):
