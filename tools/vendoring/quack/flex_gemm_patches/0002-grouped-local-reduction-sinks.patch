@@ -43,14 +43,14 @@ index b917820..0122c91 100644
 -            if arg is not None:
 +            if arg is not None or op.keep_tensorless:
 diff --git a/quack/epilogue/ops.py b/quack/epilogue/ops.py
-index 153717f..ea24697 100644
+index f8b98b0..221fdd3 100644
 --- a/quack/epilogue/ops.py
 +++ b/quack/epilogue/ops.py
-@@ -321,0 +322,3 @@ class EpiOp:
+@@ -322,0 +323,3 @@ class EpiOp:
 +    # Tensorless ops (a None host argument) stay active and keep their smem
 +    # budget instead of being filtered out by ComposableEpiMixin.
 +    keep_tensorless = False
-@@ -2126,12 +2129,11 @@ class GroupedColStatsBase(EpiOp):
+@@ -2150,12 +2153,11 @@ class GroupedColStatsBase(EpiOp):
 -    The sweep folds each
 -    thread's run into REGISTER accumulators — the register index is static:
 -    rows from the (compile-time) epi_m coordinate, groups by their
@@ -74,7 +74,7 @@ index 153717f..ea24697 100644
 +    per-warp_n partials. The prepass barrier orders those stores before every
 +    consumer warp folds the planes in fixed order, applies ``stat_value``, and
 +    keeps its finalized values in ``rAcc``. No second barrier is needed because
-@@ -2144,8 +2146,8 @@ class GroupedColStatsBase(EpiOp):
+@@ -2168,8 +2170,8 @@ class GroupedColStatsBase(EpiOp):
 -    Default host schema: a 1-D host tensor whose length is the group width
 -    (a real per-group resource like an rmsnorm weight, or a dummy that only
 -    fixes the width). Stats-only subclasses just set ``combine`` and define
@@ -91,7 +91,7 @@ index 153717f..ea24697 100644
 +    methods / ``begin``/``begin_loop``/``fn_prepare``, keeping the stats state
 +    from ``stats_begin``/``stats_slice`` as element 0 of their state
 +    (``fn_sink_flush`` reads it there).
-@@ -2157 +2159,6 @@ class GroupedColStatsBase(EpiOp):
+@@ -2181 +2183,6 @@ class GroupedColStatsBase(EpiOp):
 -    def _combine_op(self):
 +    def stats_identity(self):
 +        """Identity value for register and shared-memory statistic slots."""
@@ -99,21 +99,21 @@ index 153717f..ea24697 100644
 +
 +    def stats_combine_fn(self):
 +        """Binary operator used for every local, lane, and warp-plane fold."""
-@@ -2159,0 +2167,3 @@ class GroupedColStatsBase(EpiOp):
+@@ -2183,0 +2191,3 @@ class GroupedColStatsBase(EpiOp):
 +    def _combine_op(self):
 +        return self.stats_combine_fn()
 +
-@@ -2161 +2171 @@ class GroupedColStatsBase(EpiOp):
+@@ -2185 +2195 @@ class GroupedColStatsBase(EpiOp):
 -        return {"add": 0.0, "max": -math.inf}[self.combine]
 +        return self.stats_identity()
-@@ -2255,3 +2265,3 @@ class GroupedColStatsBase(EpiOp):
+@@ -2279,3 +2289,3 @@ class GroupedColStatsBase(EpiOp):
 -        """Coordinate partition, row-broadcast reference layout, lane/warp
 -        geometry, and zeroed accumulators (+ barrier) — everything the fold
 -        and read-back need."""
 +        """Coordinate partition, row/column-broadcast reference layouts, lane/warp
 +        geometry, and identity-filled accumulators (+ barrier) — everything the
 +        fold and read-back need."""
-@@ -2262,3 +2272,5 @@ class GroupedColStatsBase(EpiOp):
+@@ -2286,3 +2296,5 @@ class GroupedColStatsBase(EpiOp):
 -        tDrM_ref = ctx.partition_for_epilogue_fn(
 -            cute.make_rmem_tensor(
 -                cute.make_layout((ctx.tile_M, ctx.tile_N), stride=(1, 0)), Float32
@@ -122,27 +122,27 @@ index 153717f..ea24697 100644
 +                cute.make_rmem_tensor(
 +                    cute.make_layout((ctx.tile_M, ctx.tile_N), stride=stride), Float32
 +                )
-@@ -2265,0 +2278 @@ class GroupedColStatsBase(EpiOp):
+@@ -2289,0 +2302 @@ class GroupedColStatsBase(EpiOp):
 +            for stride in ((1, 0), (0, 1))
-@@ -2269 +2282 @@ class GroupedColStatsBase(EpiOp):
+@@ -2293 +2306 @@ class GroupedColStatsBase(EpiOp):
 -            tDrM_ref = ctx.tiled_copy_r2s.retile(tDrM_ref)
 +            tDrRefs = tuple(ctx.tiled_copy_r2s.retile(ref) for ref in tDrRefs)
-@@ -2271 +2284,4 @@ class GroupedColStatsBase(EpiOp):
+@@ -2295 +2308,4 @@ class GroupedColStatsBase(EpiOp):
 -        ref_layout = cute.group_modes(tDrM_ref, 3, cute.rank(tDrM_ref))[None, None, None, 0].layout
 +        ref_layouts = tuple(
 +            cute.group_modes(ref, 3, cute.rank(ref))[None, None, None, 0].layout for ref in tDrRefs
 +        )
 +        ref_layout = ref_layouts[0]
-@@ -2288,2 +2304 @@ class GroupedColStatsBase(EpiOp):
+@@ -2312,2 +2328 @@ class GroupedColStatsBase(EpiOp):
 -        smem_warps_n = const_expr(cute.size(smem_tensor, mode=[2]))
 -        assert warps_in_N == smem_warps_n, (
 +        assert warps_in_N == const_expr(cute.size(smem_tensor, mode=[2])), (
-@@ -2299,0 +2315 @@ class GroupedColStatsBase(EpiOp):
+@@ -2323,0 +2339 @@ class GroupedColStatsBase(EpiOp):
 +        identity = const_expr(self.stats_identity())
-@@ -2305 +2321 @@ class GroupedColStatsBase(EpiOp):
+@@ -2329 +2345 @@ class GroupedColStatsBase(EpiOp):
 -                sFlat[i] = Float32(self._fold_identity())
 +                sFlat[i] = Float32(identity)
-@@ -2308,3 +2324,6 @@ class GroupedColStatsBase(EpiOp):
+@@ -2332,3 +2348,6 @@ class GroupedColStatsBase(EpiOp):
 -        # Register-resident statistics for the sweep: (rows_total, group ordinals).
 -        # Static indexing requires each thread's per-subtile run to lie in one
 -        # group, and subtile/group boundaries to nest.
@@ -152,13 +152,13 @@ index 153717f..ea24697 100644
 +        # interleaved M64 layouts. Static indexing requires each thread's
 +        # per-subtile run to lie in one group, and subtile/group boundaries to
 +        # nest.
-@@ -2319,2 +2338,3 @@ class GroupedColStatsBase(EpiOp):
+@@ -2343,2 +2362,3 @@ class GroupedColStatsBase(EpiOp):
 -        rows_sub = const_expr(
 -            cute.size(layout_utils.convert_layout_zero_stride(ref_layout, ref_layout), mode=[0])
 +        slot_coords = tuple(
 +            (cute.crd2idx(i, ref_layouts[0]), cute.crd2idx(i, ref_layouts[1]))
 +            for i in range(cute.size(ref_layout))
-@@ -2322,14 +2342,28 @@ class GroupedColStatsBase(EpiOp):
+@@ -2346,14 +2366,28 @@ class GroupedColStatsBase(EpiOp):
 -        n_ords = const_expr(ctx.tile_N // max(group_cols, n_e))
 -        rStats = cute.make_rmem_tensor((rows_sub * epi_m_cnt, n_ords), Float32)
 -        rStats.fill(self._fold_identity())
@@ -201,7 +201,7 @@ index 153717f..ea24697 100644
 +        )
 +        assert lanes_in_N % lanes_per_group == 0, (
 +            "grouped stats need N-lane subgroups to partition the warp layout"
-@@ -2336,0 +2371,13 @@ class GroupedColStatsBase(EpiOp):
+@@ -2360,0 +2395,13 @@ class GroupedColStatsBase(EpiOp):
 +        n_visits = const_expr(ctx.tile_N // max(group_cols, n_e))
 +        rAcc = cute.make_rmem_tensor((rows_sub * epi_m_cnt, n_visits, groups_per_run), Float32)
 +        rAcc.fill(identity)
@@ -215,28 +215,28 @@ index 153717f..ea24697 100644
 +            lanes_per_group,
 +        )
 +        return (smem_tensor, tDcC, ref_layout, group_cols, lane_info, rAcc, geom)
-@@ -2340 +2387 @@ class GroupedColStatsBase(EpiOp):
+@@ -2364 +2411 @@ class GroupedColStatsBase(EpiOp):
 -        smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[:7]
 +        smem_tensor, tDcC, ref_layout, group_cols, lane_info, rAcc, geom = state
-@@ -2343 +2390 @@ class GroupedColStatsBase(EpiOp):
+@@ -2367 +2414 @@ class GroupedColStatsBase(EpiOp):
 -        # the group's thread-relative visit ordinal from epi_n.
 +        # the N visit from epi_n.
-@@ -2345 +2392 @@ class GroupedColStatsBase(EpiOp):
+@@ -2369 +2416 @@ class GroupedColStatsBase(EpiOp):
 -        ord_n = const_expr((epi_coord[1] * n_e) // max(group_cols, n_e))
 +        visit_n = const_expr((epi_coord[1] * n_e) // max(group_cols, n_e))
-@@ -2352 +2399 @@ class GroupedColStatsBase(EpiOp):
+@@ -2376 +2423 @@ class GroupedColStatsBase(EpiOp):
 -            rStats,
 +            rAcc,
-@@ -2354 +2401,2 @@ class GroupedColStatsBase(EpiOp):
+@@ -2378 +2425,2 @@ class GroupedColStatsBase(EpiOp):
 -            ord_n,
 +            visit_n,
 +            geom,
-@@ -2360 +2408 @@ class GroupedColStatsBase(EpiOp):
+@@ -2384 +2432 @@ class GroupedColStatsBase(EpiOp):
 -        statistics at static (row, ordinal) slots — no smem and no shuffles
 +        statistics at static (row, visit, group) slots — no smem and no shuffles
-@@ -2362 +2409,0 @@ class GroupedColStatsBase(EpiOp):
+@@ -2386 +2433,0 @@ class GroupedColStatsBase(EpiOp):
 -        combine = self._combine_op()
-@@ -2364,6 +2411,4 @@ class GroupedColStatsBase(EpiOp):
+@@ -2388,6 +2435,4 @@ class GroupedColStatsBase(EpiOp):
 -        ref_layout, group_cols = stats[2], stats[3]
 -        rStats, row_base, ord_n = stats[5], stats[6], stats[7]
 -        x_mn = layout_utils.convert_layout_zero_stride(frag, ref_layout)
@@ -247,7 +247,7 @@ index 153717f..ea24697 100644
 +        combine_fn = const_expr(self.stats_combine_fn())
 +        identity = const_expr(self.stats_identity())
 +        num_rows, group_slots, groups_per_run = geom[0], geom[4], geom[5]
-@@ -2371,4 +2416,6 @@ class GroupedColStatsBase(EpiOp):
+@@ -2395,4 +2440,6 @@ class GroupedColStatsBase(EpiOp):
 -            partial = Float32(self._fold_identity())
 -            for c in cutlass.range(num_cols, unroll_full=True):
 -                partial = combine(partial, x_mn[r, c])
@@ -258,10 +258,10 @@ index 153717f..ea24697 100644
 +                for j in cutlass.range_constexpr(len(slots)):
 +                    partial = combine_fn(partial, frag[slots[j]])
 +                rAcc[row_base + r, visit_n, g] = combine_fn(rAcc[row_base + r, visit_n, g], partial)
-@@ -2379 +2426 @@ class GroupedColStatsBase(EpiOp):
+@@ -2403 +2450 @@ class GroupedColStatsBase(EpiOp):
 -        group (fixed tree), retain a finalized register value immediately when
 +        subgroup (fixed tree), retain a finalized register value immediately when
-@@ -2383,4 +2430,6 @@ class GroupedColStatsBase(EpiOp):
+@@ -2407,4 +2454,6 @@ class GroupedColStatsBase(EpiOp):
 -        smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[0][:7]
 -        lanes_in_N, warps_in_N, warp_n_idx, is_lane_n_leader = lane_info
 -        rows_sub, n_e, epi_m_cnt, n_ords = geom
@@ -272,14 +272,14 @@ index 153717f..ea24697 100644
 +        groups_per_run, lanes_per_group = geom[5], geom[6]
 +        combine_fn = const_expr(self.stats_combine_fn())
 +        e_per_visit = const_expr(max(1, group_cols // n_e))
-@@ -2388,4 +2437,2 @@ class GroupedColStatsBase(EpiOp):
+@@ -2412,4 +2461,2 @@ class GroupedColStatsBase(EpiOp):
 -            for o in cutlass.range_constexpr(n_ords):
 -                c_mn = layout_utils.convert_layout_zero_stride(
 -                    tDcC[None, None, None, (em, o * e_per_ord)], ref_layout
 -                )
 +            for visit in cutlass.range_constexpr(n_visits):
 +                coords = tDcC[None, None, None, (em, visit * e_per_visit)]
-@@ -2393,15 +2440,11 @@ class GroupedColStatsBase(EpiOp):
+@@ -2417,15 +2464,11 @@ class GroupedColStatsBase(EpiOp):
 -                    partial = rStats[em * rows_sub + r, o]
 -                    if const_expr(lanes_in_N > 1):
 -                        partial = cute.arch.warp_reduction(
@@ -306,10 +306,10 @@ index 153717f..ea24697 100644
 +                        coord = coords[const_expr(geom[4][r][g][0])]
 +                        if cute.arch.lane_idx() % lanes_per_group == 0:
 +                            smem_tensor[coord[0], coord[1] // group_cols, warp_n_idx] = total
-@@ -2419 +2462 @@ class GroupedColStatsBase(EpiOp):
+@@ -2443 +2486 @@ class GroupedColStatsBase(EpiOp):
 -        applies ``stat_value``, and overwrites its thread-private rStats.
 +        applies ``stat_value``, and overwrites its thread-private rAcc.
-@@ -2422,5 +2465,4 @@ class GroupedColStatsBase(EpiOp):
+@@ -2446,5 +2489,4 @@ class GroupedColStatsBase(EpiOp):
 -        smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = stats[:7]
 -        warps_in_N = lane_info[1]
 -        rows_sub, n_e, epi_m_cnt, n_ords = geom
@@ -319,14 +319,14 @@ index 153717f..ea24697 100644
 +        rows_sub, n_e, epi_m_cnt, n_visits = geom[:4]
 +        groups_per_run = geom[5]
 +        e_per_visit = const_expr(max(1, group_cols // n_e))
-@@ -2428,4 +2470,2 @@ class GroupedColStatsBase(EpiOp):
+@@ -2452,4 +2494,2 @@ class GroupedColStatsBase(EpiOp):
 -            for o in cutlass.range_constexpr(n_ords):
 -                c_mn = layout_utils.convert_layout_zero_stride(
 -                    tDcC[None, None, None, (em, o * e_per_ord)], ref_layout
 -                )
 +            for visit in cutlass.range_constexpr(n_visits):
 +                coords = tDcC[None, None, None, (em, visit * e_per_visit)]
-@@ -2433,9 +2473,20 @@ class GroupedColStatsBase(EpiOp):
+@@ -2457,9 +2497,20 @@ class GroupedColStatsBase(EpiOp):
 -                    coord = c_mn[r, 0]
 -                    group = coord[1] // group_cols
 -                    total = smem_tensor[coord[0], group, 0]
@@ -356,9 +356,9 @@ index 153717f..ea24697 100644
 +
 +    # --- Stats-only defaults: the host arg fixes the group width; the value
 +    # port broadcasts a per-row function of the finalized statistic.
-@@ -2464,0 +2516 @@ class GroupedColStatsBase(EpiOp):
+@@ -2488,0 +2540 @@ class GroupedColStatsBase(EpiOp):
 +        """Broadcast finalized register statistics over their source groups."""
-@@ -2466,11 +2518,18 @@ class GroupedColStatsBase(EpiOp):
+@@ -2490,11 +2542,18 @@ class GroupedColStatsBase(EpiOp):
 -        c_cur, ref_layout = stats[1], stats[2]
 -        out = cute.make_rmem_tensor(c_cur.layout.shape, Float32)
 -        out_mn = layout_utils.convert_layout_zero_stride(out, ref_layout)
@@ -388,7 +388,7 @@ index 153717f..ea24697 100644
 +                slots = const_expr(group_slots[r][g])
 +                for j in cutlass.range_constexpr(len(slots)):
 +                    out[slots[j]] = value
-@@ -2510,2 +2569,2 @@ class GroupedColStatsOut(EpiOp):
+@@ -2534,2 +2593,2 @@ class GroupedColStatsOut(EpiOp):
 -        """Buffer shape from the sibling's group width (its 1-D arg length):
 -        (l?, m, n/width), with the groups nesting in N and in the tile."""
 +        """Buffer shape from the sibling's group width (its arg): (l?, m, n/width),
