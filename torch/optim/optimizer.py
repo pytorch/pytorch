@@ -103,6 +103,42 @@ def _get_value(x: torch.Tensor | float) -> torch.Tensor | float:
         return x.item() if isinstance(x, torch.Tensor) else x
 
 
+@overload
+def _maybe_upcast_scalar(x: torch.Tensor, param_dtype: torch.dtype) -> torch.Tensor: ...
+
+
+@overload
+def _maybe_upcast_scalar(x: float, param_dtype: torch.dtype) -> float: ...
+
+
+def _maybe_upcast_scalar(
+    x: torch.Tensor | float, param_dtype: torch.dtype
+) -> torch.Tensor | float:
+    # When parameters are float64/complex128 and default_dtype is float32,
+    # scalar state tensors (e.g. step) are stored in float32. In eager mode
+    # _get_value() converts them to Python float (64-bit), whereas in compiled
+    # or capturable paths they remain float32 tensors, causing step-derived
+    # constants (e.g. bias corrections) to lose precision. Upcast them to
+    # float64 for math without mutating the stored state dtype.
+    if (
+        param_dtype in (torch.float64, torch.complex128)
+        and isinstance(x, torch.Tensor)
+        and x.dtype != torch.float64
+    ):
+        return x.to(torch.float64)
+    return x
+
+
+def _maybe_upcast_scalars(
+    xs: list[torch.Tensor], params: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    if any(p.dtype in (torch.float64, torch.complex128) for p in params):
+        return [
+            _maybe_upcast_scalar(x, p.dtype) for x, p in zip(xs, params, strict=True)
+        ]
+    return xs
+
+
 def _stack_if_compiling(
     x: Sequence[torch.Tensor | float],
 ) -> torch.Tensor | Sequence[torch.Tensor | float]:

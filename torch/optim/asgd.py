@@ -15,6 +15,7 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
     _params_doc,
     _to_scalar,
     _use_grad_for_differentiable,
@@ -255,10 +256,11 @@ def _single_tensor_asgd(
             grad = grad.add(param, alpha=weight_decay)
 
         if capturable:
-            param.mul_(1 - lambd * eta)
-            param.addcmul_(grad, eta, value=-1)  # update parameter
+            eta_value = _maybe_upcast_scalar(eta, param.dtype)
+            param.mul_(1 - lambd * eta_value)
+            param.addcmul_(grad, eta_value, value=-1)  # update parameter
         else:
-            eta_value = _get_value(eta)
+            eta_value = _maybe_upcast_scalar(_get_value(eta), param.dtype)
             param.mul_(1 - lambd * eta_value)  # decay term
             param.add_(grad, alpha=-eta_value)  # type: ignore[arg-type]  # update parameter
 
@@ -269,10 +271,11 @@ def _single_tensor_asgd(
             ax.copy_(param)
 
         if capturable:
-            eta.copy_(lr / ((1 + lambd * lr * step_t) ** alpha))
-            mu.copy_(1 / torch.maximum(step_t - t0, torch.ones_like(step_t)))
+            step = _maybe_upcast_scalar(step_t, param.dtype)
+            eta.copy_(lr / ((1 + lambd * lr * step) ** alpha))
+            mu.copy_(1 / torch.maximum(step - t0, torch.ones_like(step)))
         else:
-            step = _get_value(step_t)
+            step = _maybe_upcast_scalar(_get_value(step_t), param.dtype)
             new_eta = torch.as_tensor(lr / ((1 + lambd * lr * step) ** alpha))
             eta.copy_(new_eta)
             new_mu = torch.as_tensor(1 / max(1, step - t0))
