@@ -59,6 +59,25 @@ def _worker(rank, world, rendezvous):
                 torch.testing.assert_close(list_output, expected)
                 torch.testing.assert_close(strided_input, original)
 
+        if world == 4:
+            # Exercise multi-packet transfers and an independent all-to-all in
+            # flight. Both operations use Gloo alltoall slots on the same group.
+            inputs = [
+                torch.arange(world * 262144, dtype=torch.float32) + rank,
+                torch.arange(world * 17, dtype=torch.float64) - rank,
+            ]
+            outputs = [torch.empty_like(x.chunk(world)[rank]) for x in inputs]
+            work = dist.group.WORLD.reduce_scatter_single_coalesced(outputs, inputs)
+            send = torch.arange(world) + rank * world
+            recv = torch.empty_like(send)
+            dist.all_to_all_single(recv, send, async_op=True).wait()
+            work.wait()
+            torch.testing.assert_close(recv, torch.arange(world) * world + rank)
+            for x, y in zip(inputs, outputs, strict=True):
+                expected = x.clone()
+                dist.all_reduce(expected)
+                torch.testing.assert_close(y, expected.chunk(world)[rank])
+
         # Scalar list elements and empty tensors are valid on the fallback.
         scalar = torch.empty(())
         dist.reduce_scatter(

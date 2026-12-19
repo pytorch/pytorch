@@ -31,7 +31,7 @@
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
 #include <c10/util/thread_name.h>
-#include <gloo/reduce_scatter.h>
+#include <gloo/alltoall.h>
 #include <gloo/rendezvous/context.h>
 #include <gloo/rendezvous/prefix_store.h>
 #include <limits>
@@ -1606,9 +1606,6 @@ class LambdaWork : public Work {
   c10::intrusive_ptr<c10::ivalue::Future> resultFuture_;
 };
 
-// Native CPU reduce-scatter uses Gloo halving-doubling instead of
-// reducing all elements on every rank. Reserve slots in caller order,
-// before workers can execute collectives out of order.
 bool canUseNativeReduceScatter(
     const at::Tensor& output,
     const at::Tensor& input,
@@ -1631,13 +1628,14 @@ bool canUseNativeReduceScatter(
       reduceOp == ReduceOp::MAX;
 }
 
-class AsyncNativeReduceScatterWork : public ProcessGroupGloo::AsyncWork {
+class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
  public:
-  AsyncNativeReduceScatterWork(
+  AsyncReduceScatterWork(
       std::shared_ptr<gloo::Context> context,
       const std::vector<at::Tensor>& outputs,
-      const std::vector<at::Tensor>& buffers,
+      const std::vector<at::Tensor>& inputs,
       ReduceOp reduceOp,
+      uint32_t tag,
       uint64_t seq,
       std::chrono::milliseconds timeout)
       : ProcessGroupGloo::AsyncWork(
@@ -1647,40 +1645,14 @@ class AsyncNativeReduceScatterWork : public ProcessGroupGloo::AsyncWork {
             seq,
             timeout,
             "gloo:reduce_scatter",
-            buffers),
+            inputs),
         outputs_(outputs),
-        buffers_(buffers),
-        reduceOp_(std::move(reduceOp)) {
-    algorithms_.reserve(buffers_.size());
-    for (const auto i : c10::irange(buffers_.size())) {
-      auto& buffer = buffers_[i];
-      TORCH_INTERNAL_ASSERT(buffer.is_contiguous());
-      const auto count = static_cast<int>(buffer.numel());
-      const auto recvCount = static_cast<int>(outputs_[i].numel());
-      // The result is stored at the start of buffer, not at rank offset.
-      std::vector<int> recvCounts(context_->size, recvCount);
-      if (buffer.scalar_type() == at::kFloat) {
-        algorithms_.push_back(
-            std::make_unique<gloo::ReduceScatterHalvingDoubling<float>>(
-                context_,
-                std::vector<float*>{buffer.data_ptr<float>()},
-                count,
-                recvCounts,
-                function<float>()));
-      } else {
-        algorithms_.push_back(
-            std::make_unique<gloo::ReduceScatterHalvingDoubling<double>>(
-                context_,
-                std::vector<double*>{buffer.data_ptr<double>()},
-                count,
-                recvCounts,
-                function<double>()));
-      }
-    }
-  }
+        inputs_(inputs),
+        reduceOp_(std::move(reduceOp)),
+        tag_(tag) {}
 
   const std::vector<at::Tensor> getInputTensors() override {
-    return buffers_;
+    return inputs_;
   }
 
   const std::vector<at::Tensor> getOutputTensors() override {
@@ -1688,38 +1660,45 @@ class AsyncNativeReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   }
 
   void run() override {
-    for (const auto i : c10::irange(buffers_.size())) {
-      algorithms_[i]->run();
-      auto reduced = buffers_[i].narrow(0, 0, outputs_[i].size(0));
-      if (reduceOp_ == ReduceOp::AVG) {
-        reduced.div_(context_->size);
+    for (const auto i : c10::irange(inputs_.size())) {
+      if (inputs_[i].scalar_type() == at::kFloat) {
+        reduceScatter<float>(inputs_[i], outputs_[i]);
+      } else {
+        reduceScatter<double>(inputs_[i], outputs_[i]);
       }
-      outputs_[i].copy_(reduced);
     }
   }
 
  private:
   template <typename T>
-  const gloo::ReductionFunction<T>* function() const {
-    switch (reduceOp_) {
-      case ReduceOp::SUM:
-      case ReduceOp::AVG:
-        return gloo::ReductionFunction<T>::sum;
-      case ReduceOp::PRODUCT:
-        return gloo::ReductionFunction<T>::product;
-      case ReduceOp::MIN:
-        return gloo::ReductionFunction<T>::min;
-      case ReduceOp::MAX:
-        return gloo::ReductionFunction<T>::max;
-      default:
-        TORCH_CHECK(false, "unsupported Gloo native reduce-scatter op");
+  void reduceScatter(at::Tensor& input, at::Tensor& output) {
+    // Route each chunk to its owner. The receive buffer holds one contribution
+    // from each rank in rank order, and doubles as the reduction workspace.
+    auto received = at::empty_like(input);
+    gloo::AlltoallOptions opts(context_);
+    opts.setTag(tag_);
+    opts.setTimeout(getTimeout());
+    setInput<T>(opts, input);
+    setOutput<T>(opts, received);
+    gloo::alltoall(opts);
+
+    const auto count = output.numel();
+    auto* data = received.mutable_data_ptr<T>();
+    const auto reduce = toFunction<T>(reduceOp_);
+    for (const auto rank : c10::irange(1, context_->size)) {
+      reduce(data, data, data + rank * count, count);
     }
+    auto result = received.narrow(0, 0, output.size(0));
+    if (reduceOp_ == ReduceOp::AVG) {
+      result.div_(context_->size);
+    }
+    output.copy_(result);
   }
 
   std::vector<at::Tensor> outputs_;
-  std::vector<at::Tensor> buffers_;
+  std::vector<at::Tensor> inputs_;
   ReduceOp reduceOp_;
-  std::vector<std::unique_ptr<gloo::Algorithm>> algorithms_;
+  const uint32_t tag_;
 };
 
 } // namespace
@@ -1750,27 +1729,34 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     auto inputShape = inputTensors[i].sizes().vec();
     auto outputShape = outputTensors[i].sizes().vec();
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());
+    TORCH_CHECK(
+        !outputShape.empty(),
+        "reduce_scatter_single requires non-scalar output");
+    TORCH_CHECK_EQ(inputShape.size(), outputShape.size());
     TORCH_CHECK_EQ(outputShape[0] * worldSize, inputShape[0]);
     for (const auto j : c10::irange(1, outputShape.size())) {
       TORCH_CHECK_EQ(outputShape[j], inputShape[j]);
     }
     useNative &= canUseNativeReduceScatter(
         outputTensors[i], inputTensors[i], opts.reduceOp, opts.timeout);
-    buffers.push_back(inputTensors[i].clone());
+  }
+  // Alltoall reads its input. Only the in-place AllReduce fallback needs
+  // a private copy when the original storage is already contiguous.
+  buffers.reserve(inputTensors.size());
+  for (const auto& input : inputTensors) {
+    buffers.push_back(
+        useNative ? input.resolve_neg().contiguous() : input.clone());
   }
   if (useNative) {
-    for (auto& buffer : buffers) {
-      buffer = buffer.contiguous();
-    }
-    // Reserve all Gloo slots before enqueueing asynchronous work.
     const auto tag = nextTag();
     auto context = getContext(tag);
     ++seq_;
-    auto work = c10::make_intrusive<AsyncNativeReduceScatterWork>(
+    auto work = c10::make_intrusive<AsyncReduceScatterWork>(
         std::move(context),
         outputTensors,
         buffers,
         opts.reduceOp,
+        tag,
         seq_,
         opts.timeout);
     enqueue(work);
@@ -2450,31 +2436,20 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
   assertInputTensorListSizeEqualsWorldSize(
       invalidArgument, inputs[0].size(), worldSize);
 
-  // Flatten list-style CPU inputs, preserving the legacy path for unsupported
-  // dtypes, layouts, reduction operations, and per-collective timeouts.
-  bool useNative = true;
-  for (const auto& chunk : inputs[0]) {
-    useNative &= chunk.dtype() == outputs[0].dtype() &&
-        chunk.sizes() == outputs[0].sizes() &&
-        canUseNativeReduceScatter(
-                     outputs[0], chunk, opts.reduceOp, opts.timeout);
-  }
-  useNative &= outputs[0].numel() <= std::numeric_limits<int>::max() /
-          (static_cast<int64_t>(worldSize) * outputs[0].element_size());
-  if (useNative) {
-    std::vector<at::Tensor> buffers{at::cat(inputs[0], 0)};
-    const auto tag = nextTag();
-    auto context = getContext(tag);
-    ++seq_;
-    auto work = c10::make_intrusive<AsyncNativeReduceScatterWork>(
-        std::move(context),
-        outputs,
-        buffers,
-        opts.reduceOp,
-        seq_,
-        opts.timeout);
-    enqueue(work);
-    return work;
+  // Uneven chunks still need the per-chunk AllReduce fallback.
+  const auto& chunks = inputs[0];
+  auto& output = outputs[0];
+  const auto maxElements = std::numeric_limits<int>::max() /
+      (static_cast<int64_t>(worldSize) * output.element_size());
+  if (output.numel() <= maxElements &&
+      std::all_of(chunks.begin(), chunks.end(), [&](const auto& chunk) {
+        return chunk.dtype() == output.dtype() &&
+            chunk.sizes() == output.sizes() &&
+            canUseNativeReduceScatter(
+                   output, chunk, opts.reduceOp, opts.timeout);
+      })) {
+    auto flat = at::cat(chunks, 0);
+    return reduce_scatter_single(output, flat, opts);
   }
 
   std::vector<at::Tensor> buffers;
