@@ -133,7 +133,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
-    aten.embedding_dense_backward,  # we fall back on xpu
+    aten.embedding_dense_backward,  # we conditionally fall back on xpu and cuda
     aten.native_layer_norm,  # we fall back on mtia
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
@@ -402,11 +402,45 @@ def _lerp_tensor(
     return torch.addcmul(base, w, diff, value=1)
 
 
+def _should_fallback_cuda_embedding_dense_backward(
+    grad_output: torch.Tensor,
+    indices: torch.Tensor,
+    num_weights: int | torch.SymInt,
+) -> bool:
+    if (
+        not grad_output.is_cuda
+        or grad_output.dtype not in (torch.float16, torch.bfloat16)
+        # Not measured on ROCm yet.
+        or torch.version.hip is not None
+        or not torch.cuda._is_compiled()
+    ):
+        return False
+
+    fallback = config.unbacked_symint_fallback
+    num_weights_hint = optimization_hint(num_weights, fallback=fallback)
+    embedding_dim_hint = optimization_hint(grad_output.shape[-1], fallback=fallback)
+    num_indices_hint = optimization_hint(indices.numel(), fallback=fallback)
+
+    # decomp_embedding_dense_backward allocates a full [V, D] fp32 buffer and
+    # casts the whole table back to fp16/bf16. ATen's CUDA kernels write
+    # directly into fp16/bf16 (avoiding fp32 storage for untouched rows), but
+    # pad rows to a 32-lane warp and allocate O(min(N, V) * D) partials plus
+    # O(N) sort scratch on large N. Fall back when rows fill at least one warp,
+    # updates are sparse enough to avoid large partials, and skipping untouched
+    # rows saves >= 32 MiB of fp32 scratch.
+    return (
+        embedding_dim_hint >= 32
+        and 0 <= num_indices_hint * 3 <= num_weights_hint * 2
+        and (num_weights_hint - num_indices_hint) * embedding_dim_hint * 4
+        >= 32 * 1024 * 1024
+    )
+
+
 @register_decomposition([aten.embedding_dense_backward])
 def _embedding_dense_backward(
     grad_output: torch.Tensor,
     indices: torch.Tensor,
-    num_weights: int,
+    num_weights: int | torch.SymInt,
     padding_idx: int,
     scale_grad_by_freq: bool,
 ) -> torch.Tensor:
@@ -418,6 +452,10 @@ def _embedding_dense_backward(
     # that sums in a different order than the eager kernel, so compiled results
     # would differ from eager.
     if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
+    if _should_fallback_cuda_embedding_dense_backward(
+        grad_output, indices, num_weights
+    ):
         return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
