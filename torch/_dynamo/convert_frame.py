@@ -155,6 +155,7 @@ from .utils import (
     get_hook_for_recompile_user_context,
     get_metrics_context,
     increment_frame,
+    is_accelerator_initialized,
     LazyString,
     orig_code_map,
     reset_graph_break_dup_checker,
@@ -652,6 +653,8 @@ def trace_frame(
     accelerator = torch.accelerator.current_accelerator(check_available=True)
     if (
         accelerator is not None
+        # An uninitialized device can't be capturing; don't initialize it here.
+        and is_accelerator_initialized(accelerator)
         and torch.accelerator.current_stream().is_capturing()
         and not _in_hop_compile()
     ):
