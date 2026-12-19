@@ -741,38 +741,44 @@ def _post_backward_hook(
 
         _post_backward_reshard(state, handle)
         if not state._sync_gradients:
+            handle._has_unreduced_no_sync_grad = True
             if handle._use_orig_params:
                 handle._reset_is_grad_none()
                 handle._use_unsharded_grad_views()
             return
+        handle._has_unreduced_no_sync_grad = False
+        _post_backward_reduce(state, handle)
 
-        # Wait for all ops in the current stream (e.g. gradient computation) to
-        # finish before reduce-scattering the gradient
-        if not torch.distributed._functional_collectives.is_torchdynamo_compiling():
-            state._post_backward_stream.wait_stream(
-                state._device_handle.current_stream()
-            )
 
-        with state._device_handle.stream(state._post_backward_stream):
-            autograd_computed_grad = flat_param.grad.data
-            if (
-                not _low_precision_hook_enabled(state)
-                and flat_param.grad.dtype != handle._reduce_dtype
-                # If we are forcing full precision but communicating grads
-                # (i.e. model.eval() + full precision in eval was configured), don't downcast gradient.
-                and not handle._force_full_precision
-            ):
-                flat_param.grad.data = flat_param.grad.to(handle._reduce_dtype)
-            if handle.uses_sharded_strategy:
-                _reduce_grad(state, handle)
-            else:
-                _reduce_grad_no_shard(state, handle)
-            # Since the unsharded gradient is produced in the computation
-            # stream and consumed in the post-backward stream, inform the
-            # caching allocator (before it goes out of scope)
-            _no_dispatch_record_stream(
-                autograd_computed_grad, state._post_backward_stream
-            )
+@no_type_check
+def _post_backward_reduce(
+    state: _FSDPState,
+    handle: FlatParamHandle,
+) -> None:
+    flat_param = handle.flat_param
+    # Wait for all ops in the current stream (e.g. gradient computation) to
+    # finish before reduce-scattering the gradient
+    if not torch.distributed._functional_collectives.is_torchdynamo_compiling():
+        state._post_backward_stream.wait_stream(state._device_handle.current_stream())
+
+    with state._device_handle.stream(state._post_backward_stream):
+        autograd_computed_grad = flat_param.grad.data
+        if (
+            not _low_precision_hook_enabled(state)
+            and flat_param.grad.dtype != handle._reduce_dtype
+            # If we are forcing full precision but communicating grads
+            # (i.e. model.eval() + full precision in eval was configured), don't downcast gradient.
+            and not handle._force_full_precision
+        ):
+            flat_param.grad.data = flat_param.grad.to(handle._reduce_dtype)
+        if handle.uses_sharded_strategy:
+            _reduce_grad(state, handle)
+        else:
+            _reduce_grad_no_shard(state, handle)
+        # Since the unsharded gradient is produced in the computation
+        # stream and consumed in the post-backward stream, inform the
+        # caching allocator (before it goes out of scope)
+        _no_dispatch_record_stream(autograd_computed_grad, state._post_backward_stream)
 
 
 def _post_backward_reshard_only_hook(
@@ -1098,6 +1104,26 @@ def _post_backward_final_callback(
     root_state = state
 
     if root_state._sync_gradients:
+        for fsdp_state in state._all_fsdp_states:
+            handle = fsdp_state._handle
+            if (
+                handle
+                and fsdp_state._sync_gradients
+                and handle._has_unreduced_no_sync_grad
+            ):
+                handle._has_unreduced_no_sync_grad = False
+                flat_param = handle.flat_param
+                if flat_param.grad is not None:
+                    fsdp_state.training_state = TrainingState.FORWARD_BACKWARD
+                    handle._training_state = HandleTrainingState.BACKWARD_POST
+                    _reshard(
+                        fsdp_state,
+                        handle,
+                        _should_free_in_backward(fsdp_state, handle),
+                    )
+                    _post_backward_reduce(fsdp_state, handle)
+                else:
+                    flat_param._post_backward_called = False
         current_stream = state._device_handle.current_stream()
         # TODO (rohan-varma): this also waits for the overlapped optimizer step to finish
         # since it currently runs in the post-backward stream. That can be
