@@ -566,7 +566,7 @@ class TestWhatIsPosted(unittest.TestCase):
             self.summary_of("non-blocking: tidy."), "\u26aa non-blocking: tidy."
         )
         self.assertEqual(
-            self.summary_of("**Non-blocking**: x."), "\u26aa **Non-blocking**: x."
+            self.summary_of("**Non-blocking**: x."), "\u26aa Non-blocking: x."
         )
         # Talking about something non-blocking is not the label.
         self.assertEqual(
@@ -709,6 +709,50 @@ class TestWhatIsPosted(unittest.TestCase):
                 self.assertEqual(lines[1:-2], ["", *message.split(chr(10))])
                 self.assertEqual(lines[-2], "")
                 self.assertTrue(lines[-1].startswith("<sub>[Report this finding]"))
+
+    def test_paragraph_breaks_are_preserved_in_blocking_and_folded_comments(self):
+        # Multi-sentence first paragraph followed by a blank-line paragraph break.
+        msg = "First sentence. Second sentence.\n\nFix: change X to Y."
+        head, rest = post_review.split_headline(msg)
+        self.assertEqual(head, "First sentence.")
+        self.assertEqual(rest, "Second sentence.\n\nFix: change X to Y.")
+
+        folded = post_review.comment_body(
+            {"path": "a.py", "line": 1, "severity": "minor", "message": msg},
+            blocking=False,
+        )
+        self.assertIn("Second sentence.\n\nFix: change X to Y.", folded)
+
+        # Single newline stays a single newline (no spurious blank line inserted).
+        _, rest_single = post_review.split_headline("First. Second.\nLine two.")
+        self.assertEqual(rest_single, "Second.\nLine two.")
+
+        # Blocking findings keep blank lines between paragraphs intact.
+        blocking = post_review.comment_body(
+            {"path": "a.py", "line": 1, "severity": "major", "message": msg},
+            blocking=True,
+        )
+        self.assertEqual(
+            blocking,
+            "\U0001f534 First sentence. Second sentence.\n\nFix: change X to Y.",
+        )
+
+    def test_bold_on_a_folded_findings_first_line_is_dropped(self):
+        msg = "**Tests skip in CI.** They need SM 9.0.\n\nFix: use **`skipIfNoCuda`**."
+        body = post_review.comment_body(
+            {"path": "a.py", "line": 1, "severity": "minor", "message": msg},
+            blocking=False,
+        )
+        self.assertIn("<summary>\u26aa Non-blocking: Tests skip in CI.</summary>", body)
+        self.assertIn("They need SM 9.0.\n\nFix: use **`skipIfNoCuda`**.", body)
+        # Bold that defuses a mention or reference stays.
+        for msg in ("**Ask @**bob** first.** Rest.", "**See #**12**.** Rest."):
+            with self.subTest(msg=msg):
+                body = post_review.comment_body(
+                    {"path": "a.py", "line": 1, "severity": "minor", "message": msg},
+                    blocking=False,
+                )
+                self.assertNotRegex(body, r"@[A-Za-z0-9]|#[0-9]")
 
     def test_permalink_path_is_percent_encoded(self):
         path = neutralize_path("docs/a b/@x#1.md")
