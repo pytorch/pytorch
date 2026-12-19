@@ -3245,7 +3245,9 @@ class aot_inductor:
     # Experimental.  Controls automatic precompiling of common AOTI include files.
     precompile_headers: bool = not is_fbcode()
 
-    # Embed generated kernel binary files into model.so
+    # Embed generated kernel binary files into model.so.
+    # None defaults to False on GPU and True for CPU Triton kernels (statically
+    # linking host assembly into wrapper.so unless package_cpp_only is True).
     embed_kernel_binary: bool | None = None
 
     # Generate kernel files that support multiple archs.

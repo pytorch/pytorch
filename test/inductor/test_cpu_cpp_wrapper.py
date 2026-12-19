@@ -84,6 +84,7 @@ class TestCppWrapper(InductorTestCase):
             "compile_threads": 1,
             "triton.autotune_at_compile_time": True,
             "aot_inductor.compile_wrapper_opt_level": "O0",
+            "aot_inductor.embed_kernel_binary": False,
         }
     )
     @parametrize("num_cpu_threads", (None, 0, 2, 4))
@@ -157,6 +158,402 @@ class TestCppWrapper(InductorTestCase):
                 self.assertTrue(recorded_launchers)
         finally:
             torch.set_num_threads(previous_threads)
+            triton.runtime.driver.set_active(previous_driver)
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU,
+        "requires CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "triton",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    def test_inductor_generated_triton_cpu_aoti(self):
+        import zipfile
+
+        import triton
+        from triton.backends.cpu import driver as cpu_driver
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y, zero_d_scale, item_scale):
+                # Exercises Inductor-generated pointwise + reduction kernels,
+                # unwrapped 0-d CPU tensor input (`zero_d_scale`), and an
+                # unbacked float scalar (`item_scale.item()`).
+                z = (x.clone() + y) * zero_d_scale + item_scale.item()
+                return z, z.sum(dim=-1)
+
+        previous_driver = triton.runtime.driver.active
+        triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+        try:
+            x = torch.randn(4, 32, dtype=torch.float32)
+            y = torch.randn(4, 32, dtype=torch.float32)
+            w = torch.tensor(2.5, dtype=torch.float32)
+            s = torch.tensor(0.333, dtype=torch.float32)
+            dyn_b = torch.export.Dim("batch", min=0, max=64)
+            dynamic_shapes = ({0: dyn_b}, {0: dyn_b}, None, None)
+            model = Model()
+            with fresh_cache():
+                package = AOTIRunnerUtil.compile(
+                    model, (x, y, w, s), dynamic_shapes=dynamic_shapes
+                )
+                with zipfile.ZipFile(package, "r") as zf:
+                    wrapper_cpp_names = [
+                        n for n in zf.namelist() if n.endswith(".wrapper.cpp")
+                    ]
+                    self.assertEqual(len(wrapper_cpp_names), 1)
+                    wrapper_cpp = zf.read(wrapper_cpp_names[0]).decode("utf-8")
+                    self.assertIn("call_triton_", wrapper_cpp)
+                    self.assertIn(
+                        "if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;",
+                        wrapper_cpp,
+                    )
+                compiled = AOTIRunnerUtil.load_package(package)
+                for b in (4, 9, 0):
+                    tx = torch.randn(b, 32, dtype=torch.float32)
+                    ty = torch.randn(b, 32, dtype=torch.float32)
+                    tw = torch.tensor(1.75, dtype=torch.float32)
+                    ts = torch.tensor(0.333, dtype=torch.float32)
+                    expected = model(tx, ty, tw, ts)
+                    actual = compiled(tx, ty, tw, ts)
+                    self.assertEqual(actual, expected)
+        finally:
+            triton.runtime.driver.set_active(previous_driver)
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU,
+        "requires CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "triton",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    def test_triton_op_multi_mutating_reinplace_cpu_aoti(self):
+        import triton
+        import triton.language as tl
+        from triton.backends.cpu import driver as cpu_driver
+
+        @triton.jit
+        def multi_mut_kernel(
+            x_ptr, out1_ptr, out2_ptr, scratch_ptr, n_elements, BLOCK: tl.constexpr
+        ):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elements
+            x = tl.load(x_ptr + idx, mask=mask, other=0.0)
+            tl.store(scratch_ptr + idx, x * 2.0, mask=mask)
+            s = tl.load(scratch_ptr + idx, mask=mask, other=0.0)
+            tl.store(out1_ptr + idx, s + 1.0, mask=mask)
+            tl.store(out2_ptr + idx, s - 1.0, mask=mask)
+
+        with torch.library._scoped_library("test_cpu_triton_aoti", "FRAGMENT"):
+
+            @torch.library.triton_op(
+                "test_cpu_triton_aoti::multi_mut",
+                mutates_args=("out1", "out2", "scratch"),
+            )
+            def multi_mut(
+                x: torch.Tensor,
+                out1: torch.Tensor,
+                out2: torch.Tensor,
+                scratch: torch.Tensor,
+            ) -> None:
+                n = x.numel()
+                torch.library.wrap_triton(multi_mut_kernel)[(triton.cdiv(n, 16),)](
+                    x, out1, out2, scratch, n, BLOCK=16
+                )
+
+            @multi_mut.register_fake
+            def _(x, out1, out2, scratch):
+                return None
+
+            class Model(torch.nn.Module):
+                def forward(self, x):
+                    # Pass `base` both as a mutated arg and as a live value used
+                    # afterward so Inductor reinplace must emit an aten.clone
+                    # CPU Triton kernel alongside the triton_op.
+                    base = x + 1.0
+                    out1 = base.clone()
+                    out2 = torch.empty_like(x)
+                    scratch = torch.empty_like(x)
+                    torch.ops.test_cpu_triton_aoti.multi_mut(base, out1, out2, scratch)
+                    return out1 + base, out2
+
+            previous_driver = triton.runtime.driver.active
+            triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+            try:
+                inputs = (torch.arange(64, dtype=torch.float32),)
+                model = Model()
+                with fresh_cache():
+                    package = AOTIRunnerUtil.compile(model, inputs)
+                    compiled = AOTIRunnerUtil.load_package(package)
+                    self.assertEqual(compiled(*inputs), model(*inputs))
+            finally:
+                triton.runtime.driver.set_active(previous_driver)
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU,
+        "requires CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "cpp",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    def test_user_defined_triton_cpu_optional_none_and_typed_scalars(self):
+        import zipfile
+
+        import triton
+        import triton.language as tl
+        from triton.backends.cpu import driver as cpu_driver
+
+        @triton.jit
+        def optional_bias_kernel(
+            x_ptr,
+            bias_ptr,
+            out_ptr,
+            n_elements,
+            scale,
+            add_one,
+            BLOCK: tl.constexpr,
+        ):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elements
+            x = tl.load(x_ptr + idx, mask=mask, other=0.0)
+            if bias_ptr is not None:
+                x = x + tl.load(bias_ptr + idx, mask=mask, other=0.0)
+            y = x * scale
+            if add_one:
+                y = y + 1.0
+            tl.store(out_ptr + idx, y, mask=mask)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                out = torch.empty_like(x)
+                n = x.numel()
+                torch.library.wrap_triton(optional_bias_kernel)[(triton.cdiv(n, 16),)](
+                    x, None, out, n, 2.5, True, BLOCK=16
+                )
+                return out
+
+        previous_driver = triton.runtime.driver.active
+        triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+        try:
+            inputs = (torch.arange(32, dtype=torch.float32),)
+            model = Model()
+            with fresh_cache():
+                package = AOTIRunnerUtil.compile(model, inputs)
+                with zipfile.ZipFile(package, "r") as zf:
+                    wrapper_cpp_names = [
+                        n for n in zf.namelist() if n.endswith(".wrapper.cpp")
+                    ]
+                    self.assertEqual(len(wrapper_cpp_names), 1)
+                    wrapper_cpp = zf.read(wrapper_cpp_names[0]).decode("utf-8")
+                    self.assertIn("nullptr", wrapper_cpp)
+                    self.assertIn("int32_t _triton_arg_", wrapper_cpp)
+                compiled = AOTIRunnerUtil.load_package(package)
+                self.assertEqual(compiled(*inputs), inputs[0] * 2.5 + 1.0)
+        finally:
+            triton.runtime.driver.set_active(previous_driver)
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU,
+        "requires CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "cpp",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    @parametrize("num_cpu_threads", (1, 2))
+    def test_cpu_triton_aoti_static_link_single_so(self, num_cpu_threads):
+        import shutil
+        import subprocess
+        import tempfile
+        import zipfile
+
+        import triton
+        import triton.language as tl
+        from triton.backends.cpu import driver as cpu_driver
+
+        @triton.jit
+        def scale_add_kernel(x_ptr, out_ptr, n_elements, scale, BLOCK: tl.constexpr):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elements
+            x = tl.load(x_ptr + idx, mask=mask, other=0.0)
+            tl.store(out_ptr + idx, x * scale + 1.0, mask=mask)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                # Two distinct specializations of the same @triton.jit function
+                # (BLOCK=16 and BLOCK=32) verify objcopy symbol disambiguation
+                # when statically linking both into one AOTI wrapper .so.
+                mid = torch.empty_like(x)
+                out = torch.empty_like(x)
+                n = x.numel()
+                torch.library.wrap_triton(scale_add_kernel)[(triton.cdiv(n, 16),)](
+                    x, mid, n, 2.0, BLOCK=16, num_cpu_threads=num_cpu_threads
+                )
+                torch.library.wrap_triton(scale_add_kernel)[(triton.cdiv(n, 32),)](
+                    mid, out, n, 3.0, BLOCK=32, num_cpu_threads=num_cpu_threads
+                )
+                return out
+
+        previous_driver = triton.runtime.driver.active
+        triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+        try:
+            inputs = (torch.arange(64, dtype=torch.float32),)
+            with fresh_cache():
+                package = AOTIRunnerUtil.compile(Model(), inputs)
+                with zipfile.ZipFile(package, "r") as zf:
+                    names = zf.namelist()
+                    so_files = [n for n in names if n.endswith(".so")]
+                    # Only the main wrapper .so (and optional abicompat .so):
+                    # zero sidecar kernel.so / launcher.so files.
+                    sidecar_sos = [
+                        n
+                        for n in so_files
+                        if not n.endswith(".wrapper.so")
+                        and not n.endswith(".wrapper_abicompat.so")
+                    ]
+                    self.assertEqual(
+                        sidecar_sos, [], f"unexpected sidecar .so: {so_files}"
+                    )
+
+                    wrapper_cpp_names = [n for n in names if n.endswith(".wrapper.cpp")]
+                    self.assertEqual(len(wrapper_cpp_names), 1)
+                    wrapper_cpp = zf.read(wrapper_cpp_names[0]).decode("utf-8")
+                    self.assertIn(
+                        'extern "C" __attribute__((visibility("hidden"))) void __aoti_cpu_triton_',
+                        wrapper_cpp,
+                    )
+                    self.assertNotIn("loadCpuTritonKernel(", wrapper_cpp)
+                    self.assertNotIn("loadCpuTritonLauncher(", wrapper_cpp)
+                    if num_cpu_threads == 1:
+                        self.assertNotIn("#pragma omp parallel for", wrapper_cpp)
+                    else:
+                        self.assertIn(
+                            f"#pragma omp parallel for schedule(static) num_threads({num_cpu_threads})",
+                            wrapper_cpp,
+                        )
+
+                    nm = shutil.which("nm")
+                    if nm is not None and sys.platform == "linux":
+                        for so_name in so_files:
+                            with tempfile.NamedTemporaryFile(suffix=".so") as f:
+                                f.write(zf.read(so_name))
+                                f.flush()
+                                dynsyms = subprocess.check_output(
+                                    [nm, "-D", "--defined-only", f.name], text=True
+                                )
+                                leaked = [
+                                    line
+                                    for line in dynsyms.splitlines()
+                                    if "__aoti_cpu_triton_" in line
+                                ]
+                                self.assertEqual(leaked, [])
+
+                compiled = AOTIRunnerUtil.load_package(package)
+                expected = (inputs[0] * 2.0 + 1.0) * 3.0 + 1.0
+                self.assertEqual(compiled(*inputs), expected)
+        finally:
+            triton.runtime.driver.set_active(previous_driver)
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU or not config.is_fbcode(),
+        "requires fbcode CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "cpp",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    def test_cpu_triton_aoti_static_link_sleef_math(self):
+        import shutil
+        import subprocess
+        import tempfile
+        import zipfile
+
+        import triton
+        import triton.language as tl
+        from triton.backends.cpu import driver as cpu_driver
+        from triton.language.extra import libdevice
+
+        @triton.jit
+        def sleef_math_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elements
+            x = tl.load(x_ptr + idx, mask=mask, other=1.0)
+            y = tl.exp(x) + tl.log(x + 1.5) + libdevice.tanh(x)
+            tl.store(out_ptr + idx, y, mask=mask)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                out = torch.empty_like(x)
+                n = x.numel()
+                torch.library.wrap_triton(sleef_math_kernel)[(triton.cdiv(n, 64),)](
+                    x, out, n, BLOCK=64, vec_lib="libsleef", num_cpu_threads=1
+                )
+                return out
+
+        previous_driver = triton.runtime.driver.active
+        triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+        try:
+            inputs = (torch.linspace(0.1, 2.0, 128, dtype=torch.float32),)
+            with fresh_cache():
+                package = AOTIRunnerUtil.compile(Model(), inputs)
+                with zipfile.ZipFile(package, "r") as zf:
+                    so_names = [
+                        n
+                        for n in zf.namelist()
+                        if n.endswith((".wrapper.so", ".wrapper_abicompat.so"))
+                    ]
+                    self.assertGreaterEqual(len(so_names), 1)
+                    readelf = shutil.which("readelf")
+                    nm = shutil.which("nm")
+                    self.assertIsNotNone(readelf)
+                    self.assertIsNotNone(nm)
+                    for so_name in so_names:
+                        so_bytes = zf.read(so_name)
+                        with tempfile.NamedTemporaryFile(suffix=".so") as f:
+                            f.write(so_bytes)
+                            f.flush()
+                            needed = subprocess.check_output(
+                                [readelf, "-d", f.name], text=True
+                            )
+                            self.assertNotIn("libsleef", needed)
+                            dynsyms = subprocess.check_output(
+                                [nm, "-D", "--defined-only", f.name], text=True
+                            )
+                            sleef_exports = [
+                                line for line in dynsyms.splitlines() if "Sleef" in line
+                            ]
+                            self.assertEqual(sleef_exports, [])
+                            defined_syms = subprocess.check_output(
+                                [nm, "--defined-only", f.name], text=True
+                            )
+                            self.assertIn("Sleef_", defined_syms)
+
+                compiled = AOTIRunnerUtil.load_package(package)
+                x = inputs[0]
+                expected = torch.exp(x) + torch.log(x + 1.5) + torch.tanh(x)
+                self.assertEqual(compiled(x), expected, atol=1e-5, rtol=1e-5)
+        finally:
             triton.runtime.driver.set_active(previous_driver)
 
     def _check_freed_before_next_call(self, code, calls):

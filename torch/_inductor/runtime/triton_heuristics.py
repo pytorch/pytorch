@@ -2707,9 +2707,9 @@ class CachingAutotuner(KernelInterface):
     def save_cpu_kernel(self, launcher):
         """AOTI counterpart of save_gpu_kernel for CPU Triton kernels.
 
-        Captures the kernel and launcher `.so` files into
-        `CpuTritonKernelCache` for `CppWrapperCpu` to dlopen at runtime.
-        Triton CPU backend needs to emit `run_from_nativert`.
+        Captures host assembly (`asm`) for static linking into the AOTI `.so`
+        by default, and retains kernel/launcher `.so` bytes for the dynamic
+        `dlopen` fallback (`embed_kernel_binary=False` or `package_cpp_only`).
         """
         from torch._inductor.codecache import CpuTritonKernelCache
 
@@ -2718,12 +2718,14 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("kernel_name can not be None")
 
         compiled = launcher.bin
+        kernel_asm = compiled.asm.get("asm")
         kernel_bytes = compiled.asm.get("so")
         launcher_bytes = compiled.asm.get("launcher.so")
-        if kernel_bytes is None or launcher_bytes is None:
+        if kernel_asm is None and (kernel_bytes is None or launcher_bytes is None):
             raise RuntimeError(
-                f"CPU AOTI requires a Triton CPU backend that emits a launcher "
-                f"`.so` exporting `run_from_nativert`; kernel '{key}' has "
+                f"CPU AOTI requires a Triton CPU backend that emits host "
+                f"assembly (`asm`) or a launcher `.so` exporting "
+                f"`run_from_nativert`; kernel '{key}' has "
                 f"compiled.asm keys {list(compiled.asm.keys())}."
             )
         kernel_symbol = (
@@ -2732,6 +2734,32 @@ class CachingAutotuner(KernelInterface):
             else compiled.metadata["name"]
         )
         signature = compiled.src.signature
+        src_constants = getattr(compiled.src, "constants", None) or {}
+        sig_names = list(signature.keys())
+        constant_names: list[str] = []
+        for const_key in src_constants:
+            if isinstance(const_key, str):
+                constant_names.append(const_key)
+            elif isinstance(const_key, int) and 0 <= const_key < len(sig_names):
+                constant_names.append(sig_names[const_key])
+            elif (
+                isinstance(const_key, tuple)
+                and len(const_key) == 1
+                and isinstance(const_key[0], int)
+                and 0 <= const_key[0] < len(sig_names)
+            ):
+                constant_names.append(sig_names[const_key[0]])
+            else:
+                # Fall back to the dynamic launcher rather than risking a
+                # misaligned direct extern "C" signature on an unknown key shape.
+                if kernel_bytes is not None and launcher_bytes is not None:
+                    kernel_asm = None
+                    constant_names = []
+                    break
+                raise RuntimeError(
+                    f"Unsupported Triton constant key {const_key!r} for "
+                    f"embedded CPU Triton kernel '{key}'."
+                )
         num_cpu_threads = (
             compiled.metadata.num_cpu_threads
             if hasattr(compiled.metadata, "num_cpu_threads")
@@ -2743,9 +2771,14 @@ class CachingAutotuner(KernelInterface):
             key,
             kernel_bytes=kernel_bytes,
             launcher_bytes=launcher_bytes,
+            kernel_asm=kernel_asm,
             kernel_symbol=kernel_symbol,
             signature=signature,
+            constant_names=constant_names,
             num_cpu_threads=num_cpu_threads,
+            def_args=launcher.def_args,
+            kernel_config=config_to_dict(launcher.config),
+            inductor_meta=self.inductor_meta,
         )
         self.cpu_kernel_saved = True
 
