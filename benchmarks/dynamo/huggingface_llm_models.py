@@ -72,11 +72,13 @@ class TextGenerationBenchmark(Benchmark):
         model_name,
         device,
         batch_size=1,
-        prompt_length=INPUT_LENGTH,
+        prompt_length=None,
         inference_mode="generate",
     ):
         if inference_mode not in ("generate", "prefill"):
             raise ValueError(f"unsupported inference mode: {inference_mode}")
+        if prompt_length is None:
+            prompt_length = TextGenerationBenchmark.INPUT_LENGTH
         tokenizer = AutoTokenizer.from_pretrained(model_name)
         model = AutoModelForCausalLM.from_pretrained(model_name, device_map=device)
         model.eval()
@@ -111,6 +113,7 @@ class TextGenerationBenchmark(Benchmark):
         return model, example_inputs
 
 
+# See .ci/docker/ci_commit_pins/huggingface-requirements.txt.
 # TextGenerationPrefillModel relies on StaticCache internals from this exact release.
 PREFILL_TRANSFORMERS_VERSION = "5.14.1"
 
@@ -142,18 +145,18 @@ class TextGenerationPrefillModel(torch.nn.Module):
                 )
             num_heads, head_dim = cache_shape
             config = self.model.config.get_text_config(decoder=True)
-            self.cache = StaticCache(
+            cache = StaticCache(
                 config=config,
                 max_cache_len=self.cache_capacity,
             )
-            self.cache.early_initialization(
+            cache.early_initialization(
                 batch_size=self.batch_size,
                 num_heads=num_heads,
                 head_dim=head_dim,
                 dtype=self.model.dtype,
                 device=self.model.device,
             )
-            if any(self.cache.is_linear):
+            if any(cache.is_linear):
                 # KV early initialization skips the hybrid cache's linear layers.
                 # These tensors are shape templates: lazy_initialization allocates
                 # zeroed states for each layer.
@@ -175,20 +178,19 @@ class TextGenerationPrefillModel(torch.nn.Module):
                 recurrent_states = conv_states.new_empty(
                     recurrent_shape, dtype=torch.float32
                 )
-                for layer, is_linear in zip(self.cache.layers, self.cache.is_linear):
+                for layer, is_linear in zip(cache.layers, cache.is_linear):
                     if is_linear:
                         layer.lazy_initialization(
                             conv_states=conv_states, recurrent_states=recurrent_states
                         )
-            if not all(
-                initialized
-                for layer, is_linear in zip(self.cache.layers, self.cache.is_linear)
-                if is_linear
-                for initialized in layer.is_conv_states_initialized.values()
-            ):
-                raise RuntimeError(
-                    f"cannot preallocate linear attention cache for {config.model_type}"
-                )
+                        if not (
+                            all(layer.is_conv_states_initialized.values())
+                            and all(layer.is_recurrent_states_initialized.values())
+                        ):
+                            raise RuntimeError(
+                                f"cannot preallocate linear attention cache for {config.model_type}"
+                            )
+            self.cache = cache
         else:
             self.cache.reset()
 
