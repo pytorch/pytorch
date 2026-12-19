@@ -76,8 +76,22 @@ template<typename T>
 inline std::tuple<dim3, dim3> getCatGridRocm(unsigned int max_elements_per_tensor,
   ptrdiff_t nTensors) {
   constexpr unsigned int threads_per_block = 256;
-  constexpr unsigned int elements_per_thread = 8;
   constexpr unsigned int max_tb_per_sm = 32;
+
+  // The grid is sized for the largest input in every one of its nTensors rows, so
+  // the launched footprint, not out.numel(), is what 4 vs 8 elements per thread
+  // trades off. A ragged cat of one large and many tiny inputs has a large
+  // footprint and must keep 8: 4 doubles the number of empty blocks.
+  constexpr unsigned int small_launch_elements_per_thread = 4;
+  constexpr unsigned int large_launch_elements_per_thread = 8;
+  constexpr uint64_t small_launch_bytes = 8ull * 1024 * 1024;
+
+  const uint64_t launch_bytes = static_cast<uint64_t>(max_elements_per_tensor) *
+      static_cast<uint64_t>(nTensors) * sizeof(T);
+  const unsigned int elements_per_thread =
+      launch_bytes <= small_launch_bytes
+          ? small_launch_elements_per_thread
+          : large_launch_elements_per_thread;
 
   unsigned int max_threads = ceil_div(max_elements_per_tensor, elements_per_thread);
   unsigned int thread_blocks = ceil_div(max_threads, threads_per_block);
@@ -777,7 +791,7 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       if (inputs[i+batchCounter].get().numel() > 0) {
         dimSize = inputs[i+batchCounter].get().size(dimension);
         if (isInOutAligned) {
-          auto t = inputs[i+batchCounter].get();
+          const Tensor& t = inputs[i+batchCounter].get();
           // similarly to output stride, we cannot trust stride value to
           // determine slice size if the corresponding dimension is 1
           // we have to multiply all the subsequent sizes
