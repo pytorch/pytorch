@@ -5404,13 +5404,11 @@ class RemovableHandleVariable(VariableTracker):
     @staticmethod
     def create(
         hooked_tensor: "TensorVariable | None" = None,
-        unhooked_proxy: torch.fx.Proxy | None = None,
         hook_proxy: torch.fx.Proxy | None = None,
     ) -> "RemovableHandleVariable":
         return RemovableHandleVariable(
             mutation_type=ValueMutationNew(),
             hooked_tensor=hooked_tensor,
-            unhooked_proxy=unhooked_proxy,
             hook_proxy=hook_proxy,
         )
 
@@ -5422,7 +5420,6 @@ class RemovableHandleVariable(VariableTracker):
         # Set instead of idx for a hook on an intermediate tensor, which is
         # registered in the graph by a register_hook_op node (hook_proxy).
         hooked_tensor: "TensorVariable | None" = None,
-        unhooked_proxy: torch.fx.Proxy | None = None,
         hook_proxy: torch.fx.Proxy | None = None,
         **kwargs: Any,
     ) -> None:
@@ -5430,7 +5427,6 @@ class RemovableHandleVariable(VariableTracker):
         self.mutation_type = mutation_type
         self.idx = idx
         self.hooked_tensor = hooked_tensor
-        self.unhooked_proxy = unhooked_proxy
         self.hook_proxy = hook_proxy
 
     def remove(
@@ -5449,11 +5445,7 @@ class RemovableHandleVariable(VariableTracker):
         return variables.ConstantVariable.create(None)
 
     def _remove_intermediate_hook(self, tx: "InstructionTranslatorBase") -> None:
-        if (
-            self.hooked_tensor is None
-            or self.unhooked_proxy is None
-            or self.hook_proxy is None
-        ):
+        if self.hooked_tensor is None or self.hook_proxy is None:
             raise AssertionError("expected an intermediate tensor hook to remove")
         hook_tracer = self.hook_proxy.tracer
         if hook_tracer is not tx.output.current_tracer:
@@ -5469,11 +5461,14 @@ class RemovableHandleVariable(VariableTracker):
             )
         # register_hook_op returns its input, so dropping the node and
         # rerouting its users is the same as never registering the hook.
+        # Read the input from args[0] rather than saving it at registration:
+        # removing an earlier hook on the same tensor reroutes that arg.
         hook_node = self.hook_proxy.node
-        hook_node.replace_all_uses_with(self.unhooked_proxy.node)
+        input_node = hook_node.args[0]
+        hook_node.replace_all_uses_with(input_node)
         hook_tracer.remove_node(hook_node)
-        if self.hooked_tensor.proxy is self.hook_proxy:
-            self.hooked_tensor.proxy = self.unhooked_proxy
+        if self.hooked_tensor.proxy.node is hook_node:
+            self.hooked_tensor.proxy = hook_tracer.proxy(input_node)
 
     tp_methods = {"remove": Method(remove)}
 

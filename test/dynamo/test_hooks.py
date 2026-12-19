@@ -16,7 +16,11 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     preserves_device_selection,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 from torch.utils.hooks import RemovableHandle
 
 
@@ -44,6 +48,7 @@ class ClassWithVal:
         self.val = val
 
 
+@instantiate_parametrized_tests
 class HooksTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -356,6 +361,25 @@ class HooksTests(torch._dynamo.test_case.TestCase):
         x_compiled = torch.ones(2, requires_grad=True)
         torch.compile(fn, backend="aot_eager", fullgraph=True)(x_compiled).backward()
         self.assertEqual(x_eager.grad, x_compiled.grad)
+
+    @parametrize("order", [(0, 1), (1, 0)])
+    def test_remove_two_hooks_on_intermediate(self, order):
+        def fn(x):
+            y = x * 2
+            handles = [
+                y.register_hook(lambda g: g * 3),
+                y.register_hook(lambda g: g + 100),
+            ]
+            z = y * 5
+            for i in order:
+                handles[i].remove()
+            return z.sum()
+
+        x = torch.ones(2, requires_grad=True)
+        backend = torch._dynamo.testing.EagerAndRecordGraphs()
+        torch.compile(fn, backend=backend, fullgraph=True)(x).backward()
+        self.assertEqual(x.grad, torch.full((2,), 10.0))
+        self.assertNotIn("register_hook", backend.graphs[0].code)
 
     def test_register_hook_identity_alias_fullgraph(self):
         def fn(x):
