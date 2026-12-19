@@ -1,3 +1,4 @@
+# Owner(s): ["oncall: distributed"]
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
@@ -7,34 +8,21 @@
 import os
 import tempfile
 import unittest
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _expected(op, world):
-    values = range(1, world + 1)
-    if op == dist.ReduceOp.SUM:
-        return sum(values)
-    if op == dist.ReduceOp.AVG:
-        return sum(values) / world
-    if op == dist.ReduceOp.PRODUCT:
-        product = 1
-        for value in values:
-            product *= value
-        return product
-    if op == dist.ReduceOp.MIN:
-        return 1
-    if op == dist.ReduceOp.MAX:
-        return world
-    raise AssertionError(op)
-
-
 def _worker(rank, world, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=world
+        "gloo",
+        init_method="file://" + rendezvous,
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=30),
     )
     try:
         for dtype in (torch.float32, torch.float64):
@@ -45,43 +33,41 @@ def _worker(rank, world, rendezvous):
                 dist.ReduceOp.MIN,
                 dist.ReduceOp.MAX,
             ):
-                data = torch.full((world * 6, 5), rank + 1, dtype=dtype)
-                original = data.clone()
-                output = torch.empty((6, 5), dtype=dtype)
-                work = dist.reduce_scatter_tensor(output, data, op=op, async_op=True)
-                work.wait()
-                torch.testing.assert_close(
-                    output, torch.full_like(output, _expected(op, world))
+                # Vary both destination and element to detect wrong offsets and strides.
+                data = (
+                    torch.arange(world * 15, dtype=dtype).reshape(world * 3, 5)
+                    + rank
+                    + 1
                 )
+                original = data.clone()
+                expected = data.clone()
+                dist.all_reduce(expected, op=op)
+                expected = expected.chunk(world)[rank]
+                output = torch.empty_like(expected)
+                dist.reduce_scatter_single(output, data, op=op, async_op=True).wait()
+                torch.testing.assert_close(output, expected)
                 torch.testing.assert_close(data, original)
 
-                # The native path copies contiguous storage, retaining layout semantics.
-                strided_input = torch.full(
-                    (5, world * 6), rank + 1, dtype=dtype
-                ).t()
-                strided_output = torch.empty((5, 6), dtype=dtype).t()
-                assert not strided_input.is_contiguous()
-                assert not strided_output.is_contiguous()
-                dist.reduce_scatter_tensor(
-                    strided_output, strided_input, op=op, async_op=True
-                ).wait()
-                torch.testing.assert_close(
-                    strided_output,
-                    torch.full_like(strided_output, _expected(op, world)),
-                )
+                strided_input = data.t().contiguous().t()
+                strided_output = torch.empty((5, 3), dtype=dtype).t()
+                dist.reduce_scatter_single(strided_output, strided_input, op=op)
+                torch.testing.assert_close(strided_output, expected)
 
-                chunks = [
-                    torch.full((6, 5), rank + 1, dtype=dtype)
-                    for _ in range(world)
-                ]
-                list_output = torch.empty((6, 5), dtype=dtype)
-                dist.reduce_scatter(
-                    list_output, chunks, op=op, async_op=True
-                ).wait()
-                torch.testing.assert_close(
-                    list_output,
-                    torch.full_like(list_output, _expected(op, world)),
-                )
+                chunks = list(strided_input.chunk(world))
+                list_output = torch.empty_like(expected)
+                dist.reduce_scatter(list_output, chunks, op=op, async_op=True).wait()
+                torch.testing.assert_close(list_output, expected)
+                torch.testing.assert_close(strided_input, original)
+
+        # Scalar list elements and empty tensors are valid on the fallback.
+        scalar = torch.empty(())
+        dist.reduce_scatter(
+            scalar, [torch.tensor(float(rank + i)) for i in range(world)]
+        )
+        torch.testing.assert_close(
+            scalar, torch.tensor(float(sum(range(world)) + rank * world))
+        )
+        dist.reduce_scatter_single(torch.empty(0), torch.empty(0))
 
         # Integer bitwise ops must continue through the existing fallback.
         bits = torch.full((world * 6,), rank + 1, dtype=torch.int32)
@@ -94,27 +80,29 @@ def _worker(rank, world, rendezvous):
             bits_output, torch.full_like(bits_output, expected_bits)
         )
 
-        # Slot reservation and progress of two simultaneous asynchronous operations.
-        first = torch.full((world * 4,), rank + 1, dtype=torch.float64)
-        second = torch.full((world * 4,), 2 * (rank + 1), dtype=torch.float64)
-        first_out = torch.empty(4, dtype=torch.float64)
-        second_out = torch.empty(4, dtype=torch.float64)
-        w1 = dist.reduce_scatter_tensor(first_out, first, async_op=True)
-        w2 = dist.reduce_scatter_tensor(second_out, second, async_op=True)
-        w2.wait()
-        w1.wait()
-        total = sum(range(1, world + 1))
-        torch.testing.assert_close(
-            first_out, torch.full_like(first_out, total)
-        )
-        torch.testing.assert_close(
-            second_out, torch.full_like(second_out, 2 * total)
-        )
+        # Drop input references and wait in reverse submission order.
+        pending = []
+        for i in range(8):
+            result = torch.empty(7)
+            work = dist.reduce_scatter_single(
+                result,
+                torch.arange(world * 7, dtype=torch.float32) + rank + i,
+                async_op=True,
+            )
+            pending.append((work, result))
+        for i in reversed(range(len(pending))):
+            work, result = pending[i]
+            work.wait()
+            expected = (
+                torch.arange(7, dtype=torch.float32) + rank * 7 + i
+            ) * world + sum(range(world))
+            torch.testing.assert_close(result, expected)
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+@unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "Gloo required")
 class TestGlooNativeReduceScatter(unittest.TestCase):
     def _run_world(self, world):
         with tempfile.TemporaryDirectory(prefix="gloo-rs-") as directory:
@@ -125,14 +113,10 @@ class TestGlooNativeReduceScatter(unittest.TestCase):
                 join=True,
             )
 
-    def test_two_ranks(self):
-        self._run_world(2)
-
-    def test_three_ranks(self):
-        self._run_world(3)
-
-    def test_four_ranks(self):
-        self._run_world(4)
+    def test_world_sizes(self):
+        for world in (1, 2, 3, 4, 5, 7, 8):
+            with self.subTest(world=world):
+                self._run_world(world)
 
 
 if __name__ == "__main__":

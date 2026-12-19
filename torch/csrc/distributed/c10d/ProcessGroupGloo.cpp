@@ -32,9 +32,9 @@
 #include <c10/util/irange.h>
 #include <c10/util/thread_name.h>
 #include <gloo/reduce_scatter.h>
-#include <limits>
 #include <gloo/rendezvous/context.h>
 #include <gloo/rendezvous/prefix_store.h>
+#include <limits>
 
 namespace c10d {
 
@@ -1617,11 +1617,9 @@ bool canUseNativeReduceScatter(
   const auto dtype = input.scalar_type();
   if (timeout != kUnsetTimeout ||
       (dtype != at::kFloat && dtype != at::kDouble) ||
-      input.device().type() != at::kCPU ||
-      output.device().type() != at::kCPU ||
-      input.layout() != at::kStrided ||
-      output.layout() != at::kStrided ||
-      input.numel() == 0 ||
+      input.device().type() != at::kCPU || output.device().type() != at::kCPU ||
+      input.layout() != at::kStrided || output.layout() != at::kStrided ||
+      input.dim() == 0 || input.numel() == 0 ||
       input.numel() >
           static_cast<int64_t>(
               std::numeric_limits<int>::max() / input.element_size()) ||
@@ -2459,10 +2457,9 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
     useNative &= chunk.dtype() == outputs[0].dtype() &&
         chunk.sizes() == outputs[0].sizes() &&
         canUseNativeReduceScatter(
-            outputs[0], chunk, opts.reduceOp, opts.timeout);
+                     outputs[0], chunk, opts.reduceOp, opts.timeout);
   }
-  useNative &= outputs[0].numel() <=
-      std::numeric_limits<int>::max() /
+  useNative &= outputs[0].numel() <= std::numeric_limits<int>::max() /
           (static_cast<int64_t>(worldSize) * outputs[0].element_size());
   if (useNative) {
     std::vector<at::Tensor> buffers{at::cat(inputs[0], 0)};
