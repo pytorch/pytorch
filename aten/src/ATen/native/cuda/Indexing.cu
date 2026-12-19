@@ -1966,7 +1966,24 @@ void index_add_cuda_impl(const Tensor& self, int64_t dim, const Tensor& index, c
       indices.emplace_back();
     }
     indices.emplace_back(index.to(at::kLong));
-    result.index_put_(indices, source * alpha, true);
+
+    // Pass `source` directly when `* alpha` is a no-op. Keep the multiply when
+    // `source` aliases `result` (it snapshots values `index_put_` overwrites),
+    // and for bool/complex/FP8/uint16+ (promotion, Inf*1 NaN, mul_cuda error).
+    const auto source_dtype = source.scalar_type();
+    const bool is_real_float =
+        (source_dtype == at::kHalf || source_dtype == at::kBFloat16 ||
+         source_dtype == at::kFloat || source_dtype == at::kDouble);
+    const bool is_standard_int =
+        (source_dtype == at::kByte || source_dtype == at::kChar ||
+         source_dtype == at::kShort || source_dtype == at::kInt ||
+         source_dtype == at::kLong);
+    const bool alpha_is_one = (alpha.isIntegral(false) ||
+                               (is_real_float && alpha.isFloatingPoint())) &&
+        alpha.equal(1);
+    const bool skip_alpha_mul = (is_real_float || is_standard_int) &&
+        alpha_is_one && !result.is_alias_of(source);
+    result.index_put_(indices, skip_alpha_mul ? source : source * alpha, true);
     return;
   }
 
