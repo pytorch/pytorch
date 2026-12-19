@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import operator
 from contextlib import contextmanager
 from unittest import mock
 
@@ -8,8 +9,9 @@ from torch._inductor import ir
 from torch._inductor.decomposition import _foreach_lerp_scalar
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings, promote_constants
+from torch._inductor.ops_handler import MockHandler
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.virtualized import V
+from torch._inductor.virtualized import OpsValue, V
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import (
@@ -58,6 +60,40 @@ class TestInductorOps(TestCase):
         view = torch.ops.inductor._reinterpret_tensor(x, [2, 4], [4, 1], 4)
         x_storage._swap_data_ptr_(y_storage)
         self.assertEqual(view, y_data[1:3])
+
+    def test_ops_value_operators(self):
+        x = OpsValue("x")
+        binary_cases = (
+            (operator.add, "x + 2"),
+            (operator.sub, "x - 2"),
+            (operator.mul, "x * 2"),
+            (operator.truediv, "x / 2"),
+            (operator.floordiv, "x // 2"),
+            (operator.mod, "x % 2"),
+            (operator.pow, "x ** 2"),
+            (operator.lt, "x < 2"),
+            (operator.le, "x <= 2"),
+            (operator.eq, "x == 2"),
+            (operator.ne, "x != 2"),
+            (operator.gt, "x > 2"),
+            (operator.ge, "x >= 2"),
+            (operator.and_, "ops.bitwise_and(x, 2)"),
+            (operator.or_, "ops.bitwise_or(x, 2)"),
+            (operator.xor, "ops.bitwise_xor(x, 2)"),
+            (operator.lshift, "ops.bitwise_left_shift(x, 2)"),
+            (operator.rshift, "ops.bitwise_right_shift(x, 2)"),
+        )
+        unary_cases = (
+            (operator.neg, "-x"),
+            (operator.invert, "ops.bitwise_not(x)"),
+        )
+        with V.set_ops_handler(MockHandler()):
+            for op, expected in binary_cases:
+                with self.subTest(op=op.__name__):
+                    self.assertEqual(str(op(x, 2)), expected)
+            for op, expected in unary_cases:
+                with self.subTest(op=op.__name__):
+                    self.assertEqual(str(op(x)), expected)
 
 
 _SCALAR_ROUNDING_CASES = (
