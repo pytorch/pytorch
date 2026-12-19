@@ -3143,6 +3143,15 @@ class aot_inductor:
     # flag to decide whether to create a submodule for constant graph.
     use_runtime_constant_folding: bool = False
 
+    # With use_runtime_constant_folding, keep views of weights (and chains of
+    # them, e.g. permute then expand) in the main graph when nothing folded
+    # reads the weight. Folded, each such view is a constant-graph output that
+    # has to own its storage, so it is materialized as a copy while the weight
+    # stays loaded for the next fold. Multi-output views (split, chunk,
+    # unbind) are not kept. Off by default: a kept view is recreated on every
+    # run, and one with a storage offset can lose alignment hints.
+    runtime_constant_folding_keep_views: bool = False
+
     # Whether to run the slow max-autotune passes and combo-kernel
     # benchmarking for the constant-folding graph. That graph runs once at
     # model load to pre-transform weights, so benchmarking many kernel

@@ -47,7 +47,11 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
-from torch._inductor.select_algorithm import TritonTemplate
+from torch._inductor.select_algorithm import (
+    AlgorithmSelectorCache,
+    ExternKernelCaller,
+    TritonTemplate,
+)
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
     get_code,
@@ -477,6 +481,16 @@ def run_profiled(fn):
     launch_names = ("cudaGraphLaunch", "hipGraphLaunch")
     launched = any(n in e.name for e in prof.events() for n in launch_names)
     return result, launched
+
+
+def _slow_aten_lookup(self, choices, name, key, benchmark, hint_override=None):
+    """Stands in for AlgorithmSelectorCache.lookup: ATen choices look slow, so
+    autotuning picks a template whenever one is offered."""
+    timings = benchmark(choices) if benchmark is not None else {}
+    return {
+        choice: timing * 1e6 if isinstance(choice, ExternKernelCaller) else timing
+        for choice, timing in timings.items()
+    }
 
 
 class AOTInductorTestsTemplate:
@@ -1139,7 +1153,6 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         # must not happen to a weight that runtime constant folding computes.
         if self.device != "cpu":
             raise unittest.SkipTest("CPP GEMM template is CPU only")
-        from torch._inductor import select_algorithm
 
         class Model(torch.nn.Module):
             def __init__(self, device):
@@ -1151,15 +1164,6 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
                 return torch.matmul(x, w)
 
-        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
-            timings = benchmark(choices) if benchmark is not None else {}
-            return {
-                choice: timing * 1e6
-                if isinstance(choice, select_algorithm.ExternKernelCaller)
-                else timing
-                for choice, timing in timings.items()
-            }
-
         example_inputs = (torch.randn(16, 16, device=self.device),)
         with (
             config.patch(
@@ -1169,9 +1173,49 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                     "aot_inductor.use_runtime_constant_folding": True,
                 }
             ),
-            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
+            patch.object(AlgorithmSelectorCache, "lookup", _slow_aten_lookup),
         ):
             self.check_model(Model(self.device), example_inputs)
+
+    def test_cpp_gemm_template_runtime_constant_update(self):
+        # Nor may it pack a weight that update_constant_buffer can replace,
+        # whether the GEMM reads the weight directly or through a view that
+        # the main graph keeps.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPP GEMM template is CPU only")
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.randn(16, 16, device=device)
+
+            def forward(self, x):
+                return x @ self.w, x @ self.w.t()
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        with (
+            torch.no_grad(),
+            config.patch(
+                {
+                    "always_keep_tensor_constants": True,
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CPP,ATEN",
+                    "aot_inductor.use_runtime_constant_folding": True,
+                    "aot_inductor.runtime_constant_folding_keep_views": True,
+                }
+            ),
+            patch.object(AlgorithmSelectorCache, "lookup", _slow_aten_lookup),
+        ):
+            so_path = AOTIRunnerUtil.legacy_compile(
+                model=model, example_inputs=example_inputs
+            )
+
+        runner = AOTIRunnerUtil.legacy_load_runner(self.device, so_path)
+        model.w = torch.randn(16, 16, device=self.device)
+        runner.update_constant_buffer({"L__self___w": model.w}, False, True)
+        x = torch.randn(16, 16, device=self.device)
+        self.assertEqual(model(x), tuple(runner.run([x])))
 
     def test_const_graph_autotune_opt_in(self):
         # The constant-folding graph runs once at model load, so by default
@@ -1296,6 +1340,103 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         runner.swap_constant_buffer()
         new_output = runner_call(test_inputs)
         self.assertEqual(expected, new_output)
+
+    @common_utils.parametrize("keep_views", [False, True])
+    def test_constant_folding_keep_views(self, keep_views):
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.randn(8, 4, device=device)
+                self.w_a = torch.randn(4, 4, device=device)
+                self.w_b = torch.randn(4, 4, device=device)
+
+            def forward(self, x):
+                w_ab = torch.stack([self.w_a, self.w_b]).transpose(1, 2)
+                return x @ self.w.t(), torch.matmul(x, w_ab)
+
+        model = Model(self.device)
+        example_inputs = (torch.randn(4, 4, device=self.device),)
+        with (
+            torch.no_grad(),
+            config.patch(
+                {
+                    "always_keep_tensor_constants": True,
+                    "aot_inductor.use_runtime_constant_folding": True,
+                    "aot_inductor.runtime_constant_folding_keep_views": keep_views,
+                }
+            ),
+        ):
+            so_path, code = run_and_get_cpp_code(
+                AOTIRunnerUtil.legacy_compile,
+                model=model,
+                example_inputs=example_inputs,
+            )
+        folded = set(re.findall(r'"(_FOLDED_CONST_\w+)"', code))
+        # The transposed stack, a view of a computed value, is folded either
+        # way; only w.t(), a view of a weight, moves to the main graph.
+        self.assertEqual(len(folded), 1 if keep_views else 2)
+        if keep_views:
+            # Only the constant graph is checked: outside fbcode the main graph
+            # also has clones, for GPU inputs that are misaligned at run time.
+            FileCheck().check("::_const_run_impl(").check_not(
+                "aoti_torch_clone_preserve_strides("
+            ).check("::run_impl(").run(code)
+
+        runner = AOTIRunnerUtil.legacy_load_runner(self.device, so_path)
+
+        def runner_call(x):
+            return runner.run([x])
+
+        x = torch.randn(4, 4, device=self.device)
+        self.assertEqual(model(x), tuple(runner_call(x)))
+
+        def new_weights():
+            weights = {
+                "L__self___w": torch.randn(8, 4, device=self.device),
+                "L__self___w_a": torch.randn(4, 4, device=self.device),
+                "L__self___w_b": torch.randn(4, 4, device=self.device),
+            }
+            model.w = weights["L__self___w"]
+            model.w_a = weights["L__self___w_a"]
+            model.w_b = weights["L__self___w_b"]
+            return weights
+
+        # The views read the updated originals; the stack is folded again.
+        runner.update_constant_buffer(new_weights(), False, True)
+        self.assertEqual(model(x), tuple(runner_call(x)))
+
+        # The inactive buffer is folded on the first run after the swap.
+        runner.update_constant_buffer(new_weights(), True, True)
+        runner.swap_constant_buffer()
+        self.assertEqual(model(x), tuple(runner_call(x)))
+
+    def test_constant_folding_keep_views_weight_also_folded(self):
+        # w stays folded for the sum, so moving w[0] to the main graph would
+        # make all of w a folded output instead of the one row.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                # A buffer, so that both uses below read the same constant.
+                self.register_buffer("w", torch.randn(8, 4, device=device))
+
+            def forward(self, x):
+                return x + self.w[0], x * self.w.sum(0)
+
+        example_inputs = (torch.randn(4, device=self.device),)
+        folded = {}
+        for keep_views in (False, True):
+            with config.patch(
+                {
+                    "aot_inductor.use_runtime_constant_folding": True,
+                    "aot_inductor.runtime_constant_folding_keep_views": keep_views,
+                }
+            ):
+                _, code = run_and_get_cpp_code(
+                    AOTIRunnerUtil.compile, Model(self.device), example_inputs
+                )
+                self.check_model(Model(self.device), example_inputs)
+            folded[keep_views] = set(re.findall(r'"(_FOLDED_CONST_\w+)"', code))
+        self.assertEqual(folded[False], folded[True])
 
     @skip_if_device(lambda device: device != "cuda", "requires CUDA")
     @skipIfCachingAllocatorDisabled
