@@ -1023,6 +1023,24 @@ class TestConfigImplications(TestCase):
             self.assertIs(entry.user_override.get(), False)
         self.assertFalse(target.enabled)
 
+    def test_implication_source_rejects_wrong_scalar_type(self):
+        cfg = self._make_config(
+            "enabled = Config(default=False, implies={True: {'flag': True}})\n"
+            "level = Config(default=0, implies={1: {'verbose': True}})\n"
+            "flag = False\nverbose = False"
+        )
+        with self.assertRaisesRegex(TypeError, "implication source enabled"):
+            cfg.enabled = 1
+        self.assertIs(cfg.enabled, False)
+        with self.assertRaisesRegex(TypeError, "implication source level"):
+            with cfg.patch(enabled=True, level=True):
+                pass
+        self.assertIs(cfg.enabled, False)
+        self.assertEqual(cfg.level, 0)
+        with cfg.patch(enabled=True, level=1):
+            self.assertTrue(cfg.flag)
+            self.assertTrue(cfg.verbose)
+
     def test_source_subclass_is_rejected(self):
         class Mode(str):
             __slots__ = ()

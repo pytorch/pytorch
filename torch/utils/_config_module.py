@@ -444,10 +444,14 @@ def _matches_implication_type(value: object, value_type: Any) -> bool:
     return type(value) is value_type
 
 
-def _validate_implication_source(name: str, value: object) -> None:
+def _validate_implication_source(name: str, value: object, value_type: Any) -> None:
     if type(value) not in (bool, int, str, type(None)):
         raise TypeError(
             f"implication source {name} requires a plain bool, int, str, or None; got {type(value).__name__}"
+        )
+    if not _matches_implication_type(value, value_type):
+        raise TypeError(
+            f"implication source {name} expected {value_type}, got {value!r}"
         )
 
 
@@ -471,13 +475,14 @@ def _install_implications(
     for source, entry in config.items():
         if not entry.implies:
             continue
-        _validate_implication_source(source, entry.default)
+        source_type = resolve_type(source)
+        _validate_implication_source(source, entry.default, source_type)
         for value in (entry.env_value_default, entry.env_value_force):
             if value is not _UNSET_SENTINEL:
-                _validate_implication_source(source, value)
+                _validate_implication_source(source, value, source_type)
         edges[source] = set()
         for condition, targets in entry.implies.items():
-            if not _matches_implication_type(condition, resolve_type(source)):
+            if not _matches_implication_type(condition, source_type):
                 raise TypeError(
                     f"invalid implication condition {condition!r} for {source}: expected {entry.value_type}"
                 )
@@ -731,7 +736,9 @@ class ConfigModule(ModuleType):
                     if isinstance(module, _ImplicationConfigModule):
                         changed.setdefault(module, set()).add(key)
                         if key in module._implication_sources:
-                            _validate_implication_source(key, value)
+                            _validate_implication_source(
+                                key, value, module._config[key].value_type
+                            )
                     if isinstance(module, ConfigModule):
                         entry = module._config[key]
                         # Snapshot before later alias imports can change this value.
