@@ -3,13 +3,20 @@
 #include <c10/core/DeviceType.h>
 #include <c10/util/Exception.h>
 
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace c10::CachingAllocator {
@@ -24,6 +31,8 @@ constexpr size_t kSmallSize = 1048576;
 constexpr size_t kMinLargeAlloc = 10485760;
 // round up large allocations to 2 MiB
 constexpr size_t kRoundLarge = 2097152;
+// number of roundup_power2_divisions intervals, from 1 MiB to 64 GiB
+constexpr size_t kRoundUpPowerOfTwoIntervals = 16;
 
 // A utility class for tokenizing allocator configuration strings into discrete
 // parts. For example, the config string:
@@ -165,6 +174,203 @@ struct ConfigEntry {
 // not checked.
 C10_API std::vector<ConfigEntry> parseConfigEntries(const std::string& env);
 
+// Typed allocator settings, keyed by option name as in a config string. See
+// getAllocatorSettingsDict(). The getter returns integers as uint64_t, so that
+// every value a config string accepts can be read back. A set also takes
+// int64_t, so that a negative integer is a bad value and not a bad type.
+// std::monostate is an unlimited size.
+using SettingKey = std::variant<uint64_t, std::string>;
+using SettingScalar =
+    std::variant<std::monostate, bool, int64_t, uint64_t, double, std::string>;
+using SettingDict = std::map<SettingKey, SettingScalar>;
+using SettingValue = std::variant<
+    std::monostate,
+    bool,
+    int64_t,
+    uint64_t,
+    double,
+    std::string,
+    SettingDict>;
+using Settings = std::map<std::string, SettingValue>;
+
+// Applies a checked setting value. It must not throw, so that a set can check
+// every value before it applies any.
+using SettingUpdate = std::function<void()>;
+
+// `value` is a SettingValue or a SettingScalar.
+template <typename T, typename Value>
+T settingAs(const std::string& key, const Value& value, const char* expected) {
+  const T* result = std::get_if<T>(&value);
+  TORCH_CHECK_TYPE(result, "Allocator option '", key, "' must be ", expected);
+  return *result;
+}
+
+// setAllocatorSettingsDict() stores a non-negative int64_t as uint64_t, so an
+// int64_t here is negative.
+template <typename Value>
+uint64_t settingUnsigned(
+    const std::string& key,
+    const Value& value,
+    const char* expected) {
+  TORCH_CHECK_VALUE(
+      !std::holds_alternative<int64_t>(value),
+      "Allocator option '",
+      key,
+      "' must be ",
+      expected);
+  return settingAs<uint64_t>(key, value, expected);
+}
+
+template <typename Value>
+double settingDouble(const std::string& key, const Value& value) {
+  double result = 0;
+  if (const auto* integer = std::get_if<uint64_t>(&value)) {
+    result = static_cast<double>(*integer);
+  } else if (const auto* negative = std::get_if<int64_t>(&value)) {
+    result = static_cast<double>(*negative);
+  } else {
+    result = settingAs<double>(key, value, "a number");
+  }
+  TORCH_CHECK_VALUE(
+      std::isfinite(result), "Allocator option '", key, "' must be finite");
+  return result;
+}
+
+// One option of an allocator config. `prepare` checks a new value and returns
+// the update that applies it, `parse` does the same for the value in a config
+// string entry, and `get` returns the current value. The option builders below
+// make `parse` from `prepare`, so both check a value the same way.
+template <typename Config>
+struct ConfigOption {
+  using Prepare = std::function<
+      SettingUpdate(Config&, const std::string&, const SettingValue&)>;
+  std::function<SettingUpdate(Config&, const ConfigEntry&)> parse;
+  std::function<SettingValue(const Config&)> get;
+  Prepare prepare;
+};
+
+template <typename Config>
+using ConfigOptions = std::unordered_map<std::string, ConfigOption<Config>>;
+
+template <typename Config, typename Field>
+ConfigOption<Config> boolOption(Field Config::* field) {
+  typename ConfigOption<Config>::Prepare prepare =
+      [field](Config& config, const std::string& key, const SettingValue& value)
+      -> SettingUpdate {
+    const bool parsed = settingAs<bool>(key, value, "a bool");
+    return [&config, field, parsed] { config.*field = parsed; };
+  };
+  return {
+      [prepare](Config& config, const ConfigEntry& entry) {
+        return prepare(config, entry.key, entry.toBool());
+      },
+      [field](const Config& config) -> SettingValue {
+        return static_cast<bool>(config.*field);
+      },
+      prepare};
+}
+
+// A size option in units of `unit` bytes. If `unlimited`, SIZE_MAX bytes is
+// std::monostate. `check` gets the new size in bytes. A config string caps a
+// size that is too large instead of raising.
+template <typename Config, typename Field>
+ConfigOption<Config> sizeOption(
+    Field Config::* field,
+    size_t unit,
+    bool unlimited,
+    std::function<void(size_t)> check = nullptr) {
+  constexpr size_t kUnlimited = std::numeric_limits<size_t>::max();
+  typename ConfigOption<Config>::Prepare prepare =
+      [field, unit, unlimited, check = std::move(check)](
+          Config& config,
+          const std::string& key,
+          const SettingValue& value) -> SettingUpdate {
+    size_t bytes = kUnlimited;
+    if (!unlimited || !std::holds_alternative<std::monostate>(value)) {
+      const auto count = settingUnsigned(
+          key,
+          value,
+          unlimited ? "a non-negative integer or None"
+                    : "a non-negative integer");
+      TORCH_CHECK_VALUE(
+          count <= kUnlimited / unit,
+          "Allocator option '",
+          key,
+          "' is too large");
+      bytes = count * unit;
+      if (check) {
+        check(bytes);
+      }
+    }
+    return [&config, field, bytes] { config.*field = bytes; };
+  };
+  return {
+      [prepare, unit](Config& config, const ConfigEntry& entry) {
+        const uint64_t count = std::min(entry.toSizeT(), kUnlimited / unit);
+        return prepare(config, entry.key, count);
+      },
+      [field, unit, unlimited](const Config& config) -> SettingValue {
+        const size_t bytes = config.*field;
+        if (unlimited && bytes == kUnlimited) {
+          return std::monostate{};
+        }
+        return uint64_t{bytes / unit};
+      },
+      prepare};
+}
+
+// A floating point option. `check` gets the new value.
+template <typename Config, typename Field>
+ConfigOption<Config> doubleOption(
+    Field Config::* field,
+    std::function<void(double)> check) {
+  typename ConfigOption<Config>::Prepare prepare =
+      [field, check = std::move(check)](
+          Config& config,
+          const std::string& key,
+          const SettingValue& value) -> SettingUpdate {
+    const double parsed = settingDouble(key, value);
+    check(parsed);
+    return [&config, field, parsed] { config.*field = parsed; };
+  };
+  return {
+      [prepare](Config& config, const ConfigEntry& entry) {
+        return prepare(config, entry.key, entry.toDouble());
+      },
+      [field](const Config& config) -> SettingValue {
+        return static_cast<double>(config.*field);
+      },
+      prepare};
+}
+
+template <typename Config>
+void getOptionSettings(
+    const Config& config,
+    const ConfigOptions<Config>& options,
+    Settings& settings) {
+  for (const auto& [key, option] : options) {
+    settings.emplace(key, option.get(config));
+  }
+}
+
+// Checks and removes the options in `settings` that `options` has, and appends
+// the updates that apply them.
+template <typename Config>
+void prepareOptionSettings(
+    Config& config,
+    const ConfigOptions<Config>& options,
+    Settings& settings,
+    std::vector<SettingUpdate>& updates) {
+  for (auto it = settings.begin(); it != settings.end();) {
+    if (auto option = options.find(it->first); option != options.end()) {
+      updates.push_back(option->second.prepare(config, it->first, it->second));
+      it = settings.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 /**
  * Note [AcceleratorAllocatorConfig design]
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -228,16 +434,16 @@ class C10_API AcceleratorAllocatorConfig {
   // MB) to the nearest power-of-2 boundary.
   static size_t roundup_power2_divisions(size_t size);
 
-  // Returns the vector of division factors used for rounding up allocation
+  // Returns a copy of the division factors used for rounding up allocation
   // sizes. These divisions apply to size intervals between 1MB and 64GB.
-  static const std::vector<size_t>& roundup_power2_divisions() {
-    return instance().roundup_power2_divisions_;
+  static std::vector<size_t> roundup_power2_divisions() {
+    const auto& divisions = instance().roundup_power2_divisions_;
+    return std::vector<size_t>(divisions.begin(), divisions.end());
   }
 
   // Returns the threshold that triggers garbage collection when the ratio of
-  // used memory to maximum allowed memory exceeds this value. The default is 0,
-  // meaning no garbage collection is triggered. The value should be in the
-  // range (0.0, 1.0).
+  // used memory to maximum allowed memory exceeds this value. The value is in
+  // [0, 1); the default, 0, means no garbage collection is triggered.
   static double garbage_collection_threshold() {
     return instance().garbage_collection_threshold_;
   }
@@ -361,27 +567,17 @@ class C10_API AcceleratorAllocatorConfig {
       const std::vector<ConfigEntry>& entries,
       const std::string& settings);
 
+  // The current value of each option. See getAllocatorSettingsDict().
+  void getSettings(Settings& settings) const;
+
+  // Checks and removes the options in `settings` that this config has, and
+  // appends the updates that apply them. See setAllocatorSettingsDict().
+  void prepareSettings(Settings& settings, std::vector<SettingUpdate>& updates);
+
  private:
   AcceleratorAllocatorConfig();
 
-  using EntryParser = void (AcceleratorAllocatorConfig::*)(const ConfigEntry&);
-  // Maps each config key to the function that parses its value.
-  static const std::unordered_map<std::string, EntryParser>& entryParsers();
-
-  /* Internal functions for device allocator */
-
-  void parseLargeSegmentSize(const ConfigEntry& entry);
-  void parseMaxSplitSize(const ConfigEntry& entry);
-  void parseMaxNonSplitRoundingSize(const ConfigEntry& entry);
-  void parseGarbageCollectionThreshold(const ConfigEntry& entry);
-  void parseRoundUpPower2Divisions(const ConfigEntry& entry);
-  void parseExpandableSegments(const ConfigEntry& entry);
-
-  /* Internal functions for host allocator */
-
-  void parsePinnedUseBackgroundThreads(const ConfigEntry& entry);
-  void parsePinnedMaxRoundThreshold(const ConfigEntry& entry);
-  void parsePinnedMaxCachedSize(const ConfigEntry& entry);
+  static const ConfigOptions<AcceleratorAllocatorConfig>& options();
 
   /* The following members are specifically used for the device allocator. */
 
@@ -394,7 +590,8 @@ class C10_API AcceleratorAllocatorConfig {
   std::atomic<size_t> max_non_split_rounding_size_;
   // Used to store how memory allocations of different sizes should be rounded
   // up to the nearest power of 2 divisions.
-  std::vector<size_t> roundup_power2_divisions_;
+  std::array<std::atomic<size_t>, kRoundUpPowerOfTwoIntervals>
+      roundup_power2_divisions_{};
   // The threshold that triggers garbage collection when the ratio of used
   // memory to maximum allowed memory exceeds this value.
   std::atomic<double> garbage_collection_threshold_{0};
@@ -407,9 +604,11 @@ class C10_API AcceleratorAllocatorConfig {
   std::atomic<bool> pinned_use_background_threads_{false};
 
   // Above this threshold, don't round allocations to power-of-2.
-  size_t pinned_max_round_threshold_{std::numeric_limits<size_t>::max()};
+  std::atomic<size_t> pinned_max_round_threshold_{
+      std::numeric_limits<size_t>::max()};
   // Above this threshold, don't cache blocks in the free list.
-  size_t pinned_max_cached_size_{std::numeric_limits<size_t>::max()};
+  std::atomic<size_t> pinned_max_cached_size_{
+      std::numeric_limits<size_t>::max()};
 
   /* The following members are used for both device and host allocator. */
 
@@ -418,15 +617,24 @@ class C10_API AcceleratorAllocatorConfig {
   std::string last_allocator_settings_;
 };
 
-C10_API inline void setAllocatorSettings(const std::string& env) {
-  const auto entries = parseConfigEntries(env);
-  AcceleratorAllocatorConfig::instance().parseArgs(entries, env);
-  AcceleratorAllocatorConfig::callDeviceConfigParserHook(env, entries);
-}
+C10_API void setAllocatorSettings(const std::string& env);
 
 C10_API inline std::string getAllocatorSettings() {
   return AcceleratorAllocatorConfig::instance().last_allocator_settings();
 }
+
+// Returns every option that setAllocatorSettingsDict() can set, with the value
+// in effect, including defaults. Sizes are in MiB, as in a config string.
+C10_API Settings getAllocatorSettingsDict();
+
+// Sets the options in `settings` and leaves the others unchanged, unlike
+// setAllocatorSettings(env). As in a config string, a larger
+// large_segment_size_mb also raises max_non_split_rounding_mb unless it is
+// given. Every value is checked before any is applied.
+// getAllocatorSettings() keeps returning the last config string. Allocators
+// read the options without a lock, so an allocation during a set can see some
+// options changed and others not yet.
+C10_API void setAllocatorSettingsDict(Settings settings);
 
 struct DeviceConfigParserHookRegistry {
   // `hook` takes (env, entries) or only env; see ConfigParserHook.
