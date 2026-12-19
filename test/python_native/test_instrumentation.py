@@ -708,18 +708,46 @@ def _is_instrumented(decos, jit_deco, instrument_deco, combined_deco):
     )
 
 
+def _triton_device_helpers(tree):
+    """Names of ``@triton.jit`` helpers only called inside other Triton functions.
+
+    Triton uses ``@triton.jit`` for both launchable kernels and inlined device
+    helpers. Device helpers cannot be wrapped in ``InstrumentedTritonKernel``
+    (Triton requires raw ``JITFunction`` targets for in-kernel calls) and have
+    no independent compile cache or ``fn[grid]`` launch site.
+    """
+    triton_fns = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            decos = _decorator_names(node)
+            if "triton.jit" in decos or "instrumented_triton_cache" in decos:
+                triton_fns[node.name] = node
+    called_in_triton = set()
+    for fn_node in triton_fns.values():
+        for sub in ast.walk(fn_node):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                called_in_triton.add(sub.func.id)
+    launched = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            launched.add(node.value.id)
+    return (called_in_triton & triton_fns.keys()) - launched
+
+
 def _scan_for_missing_instrumentation(source, label):
     """Return (violations, n_compile_sites) for one Python source string.
 
     A compile site is any function carrying a DSL rule's ``jit_decorator`` or
-    its ``combined_decorator``. A violation is such a site that isn't fully
-    instrumented (see :func:`_is_instrumented`).
+    its ``combined_decorator`` (excluding Triton device helpers that are only
+    inlined into other Triton functions). A violation is such a site that isn't
+    fully instrumented (see :func:`_is_instrumented`).
     ``n_compile_sites`` lets callers assert the scan saw something rather than
     passing vacuously.
     """
     violations = []
     n_compile_sites = 0
     tree = ast.parse(source, filename=label)
+    triton_helpers = _triton_device_helpers(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
@@ -727,6 +755,8 @@ def _scan_for_missing_instrumentation(source, label):
         for dsl, jit_deco, instrument_deco, combined_deco in _DSL_INSTRUMENTATION_RULES:
             jit_decos = (jit_deco,) if isinstance(jit_deco, str) else jit_deco
             if any(deco in decos for deco in jit_decos) or combined_deco in decos:
+                if dsl == "triton" and node.name in triton_helpers:
+                    continue
                 n_compile_sites += 1
                 if not _is_instrumented(
                     decos, jit_deco, instrument_deco, combined_deco
@@ -902,6 +932,16 @@ class TestInstrumentationCoverage(TestCase):
         )
         self.assertEqual(jit_n, 1)
         self.assertEqual(len(jit_v), 1)
+
+        helper_src = (
+            "@triton.jit\ndef _helper(x):\n    return x\n"
+            "@instrumented_triton_cache('aten::x')\ndef _k(x):\n    return _helper(x)\n"
+        )
+        helper_v, helper_n = _scan_for_missing_instrumentation(
+            helper_src, "<triton-helper-ok>"
+        )
+        self.assertEqual(helper_n, 1)
+        self.assertEqual(helper_v, [])
 
     def test_no_raw_cute_compile_calls(self):
         # Every cute.compile() must be decorated or use the shared helper to be cached and
