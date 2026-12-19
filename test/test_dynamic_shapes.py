@@ -31,6 +31,7 @@ from torch.fx.experimental.symbolic_shapes import (
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
+    ConstraintViolationError,
     DimConstraints,
     DimDynamic,
     expect_true,
@@ -6665,7 +6666,7 @@ def forward(self, arg0_1: "i64[1][1]cpu", arg1_1: "Sym(u1)", arg2_1: "i64[u1][1]
     def test_shape_id_runtime_assertion_on_mismatch(self):
         """
         Test that shape_id with different actual sizes at runtime
-        raises an assertion error during tracing. This ensures that duck shaping
+        raises a ConstraintViolationError. This ensures that duck shaping
         violations are caught rather than silently producing incorrect results.
         """
 
@@ -6683,16 +6684,15 @@ def forward(self, arg0_1: "i64[1][1]cpu", arg1_1: "Sym(u1)", arg2_1: "i64[u1][1]
         result = compiled_func(x1, y1)
         self.assertTrue(torch.allclose(result, x1 + y1))
 
-        # Now pass tensors with different batch sizes but same shape_id
-        # This triggers recompilation, and during tracing the torch._check
-        # equality assertion will fail because the sizes don't match
+        # Now pass tensors with different batch sizes but same shape_id.
+        # This triggers recompilation.
         x2 = torch.rand(4, 3)
         y2 = torch.rand(5, 3)  # Different batch size!
         torch._dynamo.decorators.mark_unbacked(x2, 0, shape_id="batch")
         torch._dynamo.decorators.mark_unbacked(y2, 0, shape_id="batch")
 
-        # Should raise an AssertionError during guard building because batch sizes don't match
-        with self.assertRaises(AssertionError):
+        # Rejected during guard building because batch sizes don't match
+        with self.assertRaisesRegex(ConstraintViolationError, "violates a constraint"):
             compiled_func(x2, y2)
 
     @skipIfTorchDynamo("mark_unbacked is not traceable")
