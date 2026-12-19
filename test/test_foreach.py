@@ -16,6 +16,7 @@ from torch.testing._comparison import default_tolerances
 from torch.testing._internal.common_cuda import (
     _get_torch_cuda_version,
     PLATFORM_SUPPORTS_GROUPED_GEMM,
+    SM90OrLater,
 )
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
@@ -2215,6 +2216,64 @@ instantiate_device_type_tests(TestForeachMixedDtypeCUDA, globals(), only_for="cu
 # occupancy, which these tests read to build lists on either side of the split.
 class TestForeachSplitCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    @skipIfTorchDynamo("Inspects CUDA graph edges from eager operators")
+    @largeTensorTest("1GB")
+    @parametrize("case", ["blocks_full", "tensors_full"])
+    def test_foreach_mul_programmatic_launch(self, device, case):
+        if not SM90OrLater or not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            self.skipTest("requires SM90+ and cuda-bindings")
+        from torch.cuda._utils import (
+            _check_cuda_bindings,
+            _ensure_cuda_bindings_version,
+        )
+
+        try:
+            _ensure_cuda_bindings_version(13000, "requires cuda-bindings 13+")
+        except RuntimeError as e:
+            self.skipTest(str(e))
+        from cuda.bindings import driver as drv
+
+        # Force three launches by filling either limit in MultiTensorApply.cuh.
+        large_args = _get_torch_cuda_version() >= (13, 0)
+        if case == "tensors_full":
+            stride = 1191 if large_args else 110
+            x = torch.zeros(3 * stride, device=device)
+            tensors = list(x.split(1))
+        else:
+            stride = (2240 if large_args else 320) * 65536
+            x = torch.zeros(2 * stride + 1, device=device, dtype=torch.half)
+            tensors = [x]
+        tensors.append(x.new_empty(0))
+
+        def update():
+            x.add_(1)
+            torch._foreach_mul_(tensors, 2.0)
+            return x[::stride] + 1
+
+        expected = x.new_full((3,), 3)
+        self.assertEqual(update(), expected)
+        x.zero_()
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            result = update()
+        graph.replay()
+        self.assertEqual(result, expected)
+
+        raw = graph.raw_cuda_graph()
+        _, _, _, count = _check_cuda_bindings(drv.cuGraphGetEdges(raw, 0))
+        src, dst, edges, _ = _check_cuda_bindings(drv.cuGraphGetEdges(raw, count))
+        self.assertEqual(count, 4)
+        pdl = (
+            drv.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+            int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC),
+        )
+        # The producer and consumer must keep their full dependencies.
+        interior = set(map(int, src)) & set(map(int, dst))
+        for a, b, edge in zip(src, dst, edges, strict=True):
+            internal = int(a) in interior and int(b) in interior
+            expected_edge = pdl if internal else (0, 0)
+            self.assertEqual((edge.from_port, int(edge.type)), expected_edge)
 
     def test_short_list_split_matches_unsplit(self, device):
         # multi_tensor_apply splits the tensors of a list with few chunks into
