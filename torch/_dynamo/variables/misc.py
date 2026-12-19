@@ -1870,7 +1870,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1913,8 +1917,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
