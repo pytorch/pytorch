@@ -454,6 +454,7 @@ inductor_override_kwargs["cpu"] = {
     # High atol due to precision loss
     ("nn.functional.interpolate.bicubic", f32): {"atol": 5e-3, "rtol": 0},
     ("add", f16): {"atol": 2e-3, "rtol": 0.002},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("_softmax_backward_data", f16): {
         "reference_in_float": False,
         "atol": 0.008,
@@ -491,6 +492,7 @@ inductor_override_kwargs["cuda"] = {
     ("asin", f16): {"reference_in_float": True},
     ("atanh", f16): {"reference_in_float": True},
     "cauchy": {"reference_in_float": True},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("cummax", f16): {"atol": 5e-4, "rtol": 0.002},
     ("cumsum", f16): {"reference_in_float": True},
     "cumprod": {"reference_in_float": True, "atol": 7e-5, "rtol": 0.002},
@@ -630,6 +632,7 @@ inductor_override_kwargs["xpu"] = {
     ("asin", f32): {"reference_in_float": True, "atol": 1e-4, "rtol": 1e-4},
     ("atanh", f16): {"reference_in_float": True},
     "cauchy": {"reference_in_float": True},
+    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
     ("cummax", f16): {"atol": 5e-4, "rtol": 0.002},
     ("cumsum", f16): {"reference_in_float": True},
     "cumprod": {"reference_in_float": True, "atol": 7e-5, "rtol": 0.002},

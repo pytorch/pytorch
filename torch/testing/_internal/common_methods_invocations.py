@@ -2401,7 +2401,17 @@ def sample_inputs_block_diag(op_info, device, dtype, requires_grad, **kwargs):
             make_arg_non_complex = partial(make_tensor, dtype=non_complex_dtype, device=device, requires_grad=requires_grad)
             yield SampleInput(make_arg_non_complex(shape), args=tuple(make_arg(s) for s in other_shapes))
 
-def sample_inputs_cdist(op_info, device, dtype, requires_grad, **kwargs):
+def sample_inputs_cdist(
+    op_info,
+    device,
+    dtype,
+    requires_grad,
+    *,
+    compute_modes=("use_mm_for_euclid_dist", "donot_use_mm_for_euclid_dist"),
+    ps=(1.0, 2.0, 3.0, 1.5, 2.5, float("inf")),
+    include_empty=True,
+    **kwargs,
+):
     small_S = 2
     test_cases = (
         ((S, S, 2), (S, S + 1, 2)),
@@ -2411,22 +2421,25 @@ def sample_inputs_cdist(op_info, device, dtype, requires_grad, **kwargs):
         ((2, 3, 5), (2, 3, 5)),
         ((1, 2, 3), (1, 2, 3)),
         ((1, 1), (S, 1)),
-        ((0, 5), (4, 5)),
-        ((4, 5), (0, 5)),
-        ((0, 4, 5), (3, 5)),
-        ((4, 5), (0, 3, 5)),
-        ((0, 4, 5), (1, 3, 5)),
-        ((1, 4, 5), (0, 3, 5)),
         # Using S here would make this one test take 9s
         ((small_S, small_S, small_S + 1, 2), (small_S, small_S, small_S + 2, 2)),
         ((small_S, 1, 1, small_S), (1, small_S, small_S)),
         ((1, 1, small_S), (small_S, 1, small_S, small_S)),
     )
+    if include_empty:
+        test_cases += (
+            ((0, 5), (4, 5)),
+            ((4, 5), (0, 5)),
+            ((0, 4, 5), (3, 5)),
+            ((4, 5), (0, 3, 5)),
+            ((0, 4, 5), (1, 3, 5)),
+            ((1, 4, 5), (0, 3, 5)),
+        )
 
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
-    for cm in ['use_mm_for_euclid_dist', 'donot_use_mm_for_euclid_dist']:
-        # p < 1 omitted: too singular for gradgradcheck; see test_cdist_gradgrad_small_p.
-        for p in [1., 2., 3., 1.5, 2.5, float("inf")]:
+    # p < 1 omitted: too singular for gradgradcheck; see test_cdist_gradgrad_small_p.
+    for cm in compute_modes:
+        for p in ps:
             for t1_size, t2_size in test_cases:
                 # The args should never be non-contiguous as this is not supported in the backward
                 yield SampleInput(make_arg(t1_size), make_arg(t2_size), p, cm)
@@ -13597,6 +13610,29 @@ op_db: list[OpInfo] = [
            supports_gradgrad=True,
            assert_autodiffed=False,
            sample_inputs_func=sample_inputs_cdist,
+           skips=(
+               DecorateInfo(toleranceOverride(
+                   {
+                       torch.float16: tol(atol=1e-3, rtol=2e-2),
+                       torch.float32: tol(atol=1.6e-5, rtol=1.6e-6),
+                   }),
+                   'TestConsistency', device_type='mps'),
+           )),
+    OpInfo('cdist',
+           variant_test_name='euclid_mm',
+           dtypes=floating_types_and(torch.float16, torch.bfloat16),
+           supports_out=False,
+           supports_gradgrad=True,
+           supports_forward_ad=True,
+           supports_fwgrad_bwgrad=True,
+           assert_autodiffed=False,
+           # Empty shapes dispatch to _cdist_forward even in use_mm_for_euclid_dist mode.
+           sample_inputs_func=partial(
+               sample_inputs_cdist,
+               compute_modes=("use_mm_for_euclid_dist",),
+               ps=(2.0,),
+               include_empty=False,
+           ),
            skips=(
                DecorateInfo(toleranceOverride(
                    {
