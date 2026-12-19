@@ -547,6 +547,10 @@ def emit_inplace_or_view_body(fn: NativeFunctionWithDifferentiabilityInfo) -> li
         )
         for r in cpp.return_names(f):
             inplace_view_body.append(f"increment_version({r});")
+        if str(f.func.name.name) == "set_":
+            inplace_view_body.append(
+                "torch::autograd::impl::reset_gradient_edge_after_set(self);"
+            )
     else:
         if get_view_info(f) is None:
             raise AssertionError("Expected view info to be non-None")
