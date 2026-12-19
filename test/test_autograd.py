@@ -8622,6 +8622,163 @@ Done""",
         checkpoint(Test.apply, a, b, use_reentrant=False).backward()
         self.assertIs(b, x_backward)
 
+    @parametrize("nested", [False, True])
+    def test_checkpointing_recomputes_forward_grad(self, nested):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        def run(checkpointed):
+            x = torch.arange(1.0, 5.0, requires_grad=True)
+            dx = torch.arange(5.0, 9.0, requires_grad=True)
+            weight = torch.tensor(1.7, requires_grad=True)
+            tangents = []
+
+            def inner(x):
+                y = x * weight
+                tangent = fwAD.unpack_dual(y).tangent
+                if tangent is not None:
+                    tangents.append(StorageWeakRef(tangent.untyped_storage()))
+                return y.square()
+
+            def fn(x):
+                if nested and checkpointed:
+                    return checkpoint(inner, x.sin(), use_reentrant=False)
+                return inner(x.sin() if nested else x)
+
+            with fwAD.dual_level():
+                x_dual = fwAD.make_dual(x, dx)
+                if checkpointed:
+                    out = checkpoint(fn, x_dual, use_reentrant=False)
+                    self.assertEqual(len(tangents), 1)
+                    self.assertTrue(tangents[0].expired())
+                else:
+                    out = fn(x_dual)
+                    self.assertEqual(len(tangents), 1)
+                    self.assertFalse(tangents[0].expired())
+
+                primal, tangent = fwAD.unpack_dual(out)
+                reverse = torch.autograd.grad(
+                    out.sum(), (x, weight), retain_graph=True, create_graph=True
+                )
+                forward_over_reverse = tuple(fwAD.unpack_dual(g).tangent for g in reverse)
+                reverse_over_forward = torch.autograd.grad(
+                    tangent.sum(), (x, dx, weight)
+                )
+                return primal, tangent, forward_over_reverse, reverse_over_forward
+
+        self.assertEqual(run(True), run(False))
+
+    def test_checkpointing_does_not_reuse_expired_forward_grad_level(self):
+        x = torch.tensor(2.0, requires_grad=True)
+        factor = torch.tensor(3.0, requires_grad=True)
+
+        def fn(x):
+            return x * dual_factor
+
+        with fwAD.dual_level():
+            dual_factor = fwAD.make_dual(factor, torch.tensor(7.0))
+            out = checkpoint(fn, x, use_reentrant=False)
+
+        with fwAD.dual_level():
+            dual_factor = fwAD.make_dual(factor, torch.tensor(11.0))
+            (grad,) = torch.autograd.grad(out, x)
+            primal, tangent = fwAD.unpack_dual(grad)
+            self.assertEqual(primal, factor)
+            self.assertIsNone(tangent)
+
+    @parametrize("with_tangent", [False, True])
+    @parametrize("with_user_alias", [False, True])
+    def test_selective_checkpointing_with_forward_ad(self, with_tangent, with_user_alias):
+        def run(use_checkpoint):
+            x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+            weight = torch.tensor([[1.0, -2.0], [1.0, 1.0]])
+
+            def fn(a):
+                if with_user_alias:
+                    a = torch.ops.aten.alias.default(a)
+                return a.mm(weight).sin()
+
+            with fwAD.dual_level():
+                value = fwAD.make_dual(x, torch.ones_like(x)) if with_tangent else x
+                if use_checkpoint:
+                    out = checkpoint(
+                        fn,
+                        value,
+                        use_reentrant=False,
+                        context_fn=partial(
+                            create_selective_checkpoint_contexts,
+                            [torch.ops.aten.mm.default, torch.ops.aten.alias.default],
+                        ),
+                    )
+                else:
+                    out = fn(value)
+                (grad,) = torch.autograd.grad(out.sum(), x)
+                return fwAD.unpack_dual(out), fwAD.unpack_dual(grad)
+
+        self.assertEqual(run(True), run(False))
+
+    @skipIfTorchDynamo("asserts eager selective checkpoint cache consumption")
+    @parametrize("with_tangent", [False, True])
+    @parametrize("with_user_alias", [False, True])
+    @parametrize("early_stop", [False, True])
+    @parametrize("op", ["matmul", "exp", "nested_sin"])
+    def test_selective_checkpointing_with_forward_ad_eager_cache(
+        self, with_tangent, with_user_alias, early_stop, op
+    ):
+        from torch.utils.checkpoint import _CONSUMED
+
+        alias = torch.ops.aten.alias.default
+
+        def run(use_checkpoint):
+            x = torch.tensor([[0.1, 0.2], [0.3, 0.4]], requires_grad=True)
+            weight = torch.tensor([[1.0, -2.0], [1.0, 1.0]])
+            replay_mode = None
+
+            def fn(a):
+                if with_user_alias:
+                    a = alias(a)
+                if op == "exp":
+                    return a.exp()
+                if op == "nested_sin":
+                    return a.sin().sin()
+                return a.mm(weight).sin()
+
+            def context_fn():
+                nonlocal replay_mode
+                record_mode, replay_mode = create_selective_checkpoint_contexts(
+                    [torch.ops.aten.mm.default, alias]
+                )
+                return record_mode, replay_mode
+
+            with fwAD.dual_level():
+                value = fwAD.make_dual(x, torch.ones_like(x)) if with_tangent else x
+                if use_checkpoint:
+                    out = checkpoint(
+                        fn,
+                        value,
+                        use_reentrant=False,
+                        context_fn=context_fn,
+                        early_stop=early_stop,
+                    )
+                else:
+                    out = fn(value)
+                (grad,) = torch.autograd.grad(out.sum(), x)
+                if use_checkpoint and with_user_alias:
+                    # The user's alias should still be served from the cache.
+                    self.assertIs(replay_mode.storage[alias][0], _CONSUMED)
+                return fwAD.unpack_dual(out), fwAD.unpack_dual(grad)
+
+        self.assertEqual(run(True), run(False))
+
+    def test_saved_tensor_hooks_preserve_original_forward_grad(self):
+        x = torch.arange(1.0, 5.0, requires_grad=True)
+        dx = torch.arange(5.0, 9.0)
+        with fwAD.dual_level():
+            dual = fwAD.make_dual(x, dx)
+            with torch.autograd.graph.saved_tensors_hooks(lambda x: x.detach(), lambda x: x):
+                out = dual.square().sum()
+            (grad,) = torch.autograd.grad(out, x)
+            self.assertEqual(fwAD.unpack_dual(grad).tangent, 2 * dx)
+
     def test_checkpointing_without_reentrant_correct_grad(self):
         """
         Verifies that correct gradients are calculated for checkpoint
