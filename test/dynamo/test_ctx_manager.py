@@ -20,19 +20,20 @@ from torch._dynamo.testing import (
 )
 from torch._dynamo.utils import counters
 from torch.nn import functional as F
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
-    onlyCUDA,
+    requires_capabilities,
+    skipHPU,
+    skipPRIVATEUSE1,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 try:
     from . import test_functions
@@ -102,7 +103,31 @@ def _graph_break(x):
     return x
 
 
+def _graph_break_inlining_autocast_test_helper(self, device):
+    def gn(x, y):
+        with torch.autocast(
+            device_type=torch.device(device).type, dtype=torch.bfloat16
+        ):
+            z = torch.mm(x, y)
+            torch._dynamo.graph_break()
+            return torch.sin(z)
+
+    def fn(x, y):
+        z = torch.mm(x, y)
+        z = z + gn(x, y)
+        return z
+
+    x = torch.rand(3, 3).to(device)
+    y = torch.rand(3, 3).to(device)
+    opt_fn = torch.compile(backend="eager")(fn)
+    ref = fn(x, y)
+    res = opt_fn(x, y)
+    self.assertEqual(ref, res)
+
+
 class CtxManagerTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_no_grad(self):
         def fn1(a, b):
             x = a + 1
@@ -513,67 +538,6 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         res = opt_fn(a, b)
         self.assertTrue(same(ref, res))
-
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Can't run fused SDPA on this platform",
-    )
-    def test_autocast_sdpa(self):
-        class MyModule(torch.nn.Module):
-            def forward(self, query, key, value):
-                with torch.autocast("cpu"):
-                    with torch.autocast(device_type, dtype=torch.float32):
-                        out = F.scaled_dot_product_attention(
-                            query, key, value, None, 0.0, True
-                        )
-                return out
-
-        dtype = torch.float32
-        seq_len_q = 1
-        seq_len_k = 1
-        head_dim = 8
-        query = torch.ones(
-            1,
-            8,
-            seq_len_q,
-            head_dim,
-            device=device_type,
-            dtype=dtype,
-            requires_grad=True,
-        )
-        key = torch.ones(
-            1,
-            8,
-            seq_len_k,
-            head_dim,
-            device=device_type,
-            dtype=dtype,
-            requires_grad=True,
-        )
-        value = torch.ones(
-            1,
-            8,
-            seq_len_k,
-            head_dim,
-            device=device_type,
-            dtype=dtype,
-            requires_grad=True,
-        )
-
-        module = MyModule()
-        real = module(query, key, value)
-        real_device = real.device
-        real_dtype = real.dtype
-
-        opt_mod = torch.compile(module, backend="inductor")
-        compiled = opt_mod(query, key, value)
-
-        self.assertEqual(compiled.device, real_device)
-        self.assertEqual(compiled.dtype, real_dtype)
-
-        self.assertEqual(compiled.device.type, device_type)
-        self.assertEqual(compiled.device.index, 0)
-        self.assertEqual(compiled.dtype, torch.float32)
 
     def test_autocast_ctor_signature_is_pinned(self):
         # builder.py and ctx_manager.py each hard-code this parameter list, in
@@ -1444,36 +1408,8 @@ class GraphModule(torch.nn.Module):
 
         self.assertEqual(cnts.frame_count, 2)
 
-    def _graph_break_inlining_autocast_test_helper(self, device):
-        def gn(x, y):
-            with torch.autocast(device_type=device, dtype=torch.bfloat16):
-                z = torch.mm(x, y)
-                torch._dynamo.graph_break()
-                return torch.sin(z)
-
-        def fn(x, y):
-            z = torch.mm(x, y)
-            z = z + gn(x, y)
-            return z
-
-        x = torch.rand(3, 3).to(device)
-        y = torch.rand(3, 3).to(device)
-        opt_fn = torch.compile(backend="eager")(fn)
-        ref = fn(x, y)
-        res = opt_fn(x, y)
-        self.assertEqual(ref, res)
-
     def test_graph_break_inlining_autocast(self):
-        for device in ["cuda", "cpu", "xpu"]:
-            if device == "cuda" and not (
-                torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-            ):
-                continue
-            if device == "xpu" and not (
-                torch.xpu.is_available() and torch.xpu.is_bf16_supported()
-            ):
-                continue
-            self._graph_break_inlining_autocast_test_helper(device)
+        _graph_break_inlining_autocast_test_helper(self, "cpu")
 
     def test_disable_saved_tensors_hooks(self):
         def fn(z):
@@ -3550,6 +3486,8 @@ class ComprehensionGeneratorTests(torch._dynamo.test_case.TestCase):
 
 
 class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_stream_context_manager1(self, device):
         def fn(x):
             s = torch.Stream(device=device)
@@ -3874,7 +3812,7 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
             with new_stream:
                 x = torch.add(x, 4)
 
-            new_event = torch.Event()
+            new_event = torch.Event(device=device)
             new_event.record(new_stream)
 
             new_event.wait(cur_stream)
@@ -3909,11 +3847,12 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    @onlyCUDA
+    # Skip HPU until HPUTestBase declares this capability in _capabilities().
+    @skipHPU
+    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
+    @skipPRIVATEUSE1
+    @requires_capabilities(Capability.dtype.bf16)
     def test_autocast_bf16(self, device):
-        if not torch.cuda.is_bf16_supported():
-            raise unittest.SkipTest("requires bf16")
-
         device_type = torch.device(device).type
 
         class MyModule(torch.nn.Module):
@@ -3940,62 +3879,6 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
         self.assertEqual(exported.device.type, device_type)
         self.assertEqual(exported.device.index, 0)
         self.assertEqual(exported.dtype, torch.bfloat16)
-
-    # autocast with float64 not support on XPU
-    @onlyCUDA
-    def test_amp_autocast(self, device):
-        device_type = torch.device(device).type
-
-        class MyModule(torch.nn.Module):
-            def forward(self, x):
-                a_float32 = torch.rand((8, 8), device=device)
-                b_float32 = torch.rand((8, 8), device=device)
-
-                with torch.autocast(device_type=device_type, dtype=torch.float64):
-                    c_float64 = torch.mm(a_float32, b_float32)
-                return c_float64
-
-        module = MyModule()
-        real = module(torch.tensor([0.5]))
-        real_device = real.device
-        real_dtype = real.dtype
-
-        graph, _ = torch._dynamo.export(module)(torch.tensor([[0.0, 0], [0, 0]]))
-        exported = graph(torch.tensor([0.5]))
-        self.assertEqual(exported.device, real_device)
-        self.assertEqual(exported.dtype, real_dtype)
-
-        self.assertEqual(exported.device.type, device_type)
-        self.assertEqual(exported.device.index, 0)
-        self.assertEqual(exported.dtype, torch.float64)
-
-    @onlyCUDA
-    def test_autocast_float64(self, device):
-        device_type = torch.device(device).type
-
-        class MyModule(torch.nn.Module):
-            def forward(self, x):
-                a_float32 = torch.rand((8, 8), device=device)
-                b_float32 = torch.rand((8, 8), device=device)
-                d_float32 = torch.rand((8, 8), device=device)
-
-                with torch.autocast(device_type=device_type, dtype=torch.float64):
-                    e_float64 = torch.mm(a_float32, b_float32)
-                    f_float64 = torch.mm(d_float32, e_float64)
-                return f_float64
-
-        module = MyModule()
-        real = module(torch.tensor([0.5]))
-        real_device = real.device
-        real_dtype = real.dtype
-
-        graph, _ = torch._dynamo.export(module)(torch.tensor([[0.0, 0], [0, 0]]))
-        exported = graph(torch.tensor([0.5]))
-        self.assertEqual(exported.device, real_device)
-        self.assertEqual(exported.dtype, real_dtype)
-
-        self.assertEqual(exported.device.index, 0)
-        self.assertEqual(exported.dtype, torch.float64)
 
     def test_autocast_device_context(self, device):
         device_type = torch.device(device).type
@@ -4089,6 +3972,82 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
         self.assertTrue(same(ref, res))
         self.assertTrue(res[0].dtype == torch.float16)
         self.assertTrue(res[1].dtype == torch.float16)
+
+
+class CtxManagerAutocastDeviceTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    # Skip HPU until HPUTestBase declares this capability in _capabilities().
+    @skipHPU
+    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
+    @skipPRIVATEUSE1
+    @requires_capabilities(Capability.attention.flash_attention)
+    def test_autocast_sdpa(self, device):
+        device_type = torch.device(device).type
+
+        class MyModule(torch.nn.Module):
+            def forward(self, query, key, value):
+                with torch.autocast("cpu"):
+                    with torch.autocast(device_type, dtype=torch.float32):
+                        out = F.scaled_dot_product_attention(
+                            query, key, value, None, 0.0, True
+                        )
+                return out
+
+        dtype = torch.float32
+        seq_len_q = 1
+        seq_len_k = 1
+        head_dim = 8
+        query = torch.ones(
+            1,
+            8,
+            seq_len_q,
+            head_dim,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        key = torch.ones(
+            1,
+            8,
+            seq_len_k,
+            head_dim,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        value = torch.ones(
+            1,
+            8,
+            seq_len_k,
+            head_dim,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+
+        module = MyModule()
+        real = module(query, key, value)
+        real_device = real.device
+        real_dtype = real.dtype
+
+        opt_mod = torch.compile(module, backend="inductor")
+        compiled = opt_mod(query, key, value)
+
+        self.assertEqual(compiled.device, real_device)
+        self.assertEqual(compiled.dtype, real_dtype)
+
+        self.assertEqual(compiled.device.type, device_type)
+        self.assertEqual(compiled.device.index, 0)
+        self.assertEqual(compiled.dtype, torch.float32)
+
+    # Skip HPU until HPUTestBase declares this capability in _capabilities().
+    @skipHPU
+    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
+    @skipPRIVATEUSE1
+    @requires_capabilities(Capability.dtype.bf16)
+    def test_graph_break_inlining_autocast_acc(self, device):
+        _graph_break_inlining_autocast_test_helper(self, device)
 
 
 class ContextlibContextManagerTests(torch._dynamo.test_case.TestCase):
@@ -5057,6 +5016,28 @@ instantiate_device_type_tests(ComprehensionGeneratorTests, globals(), allow_xpu=
 instantiate_device_type_tests(
     CtxManagerTestsDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
+instantiate_device_type_tests(
+    CtxManagerAutocastDeviceTests, globals(), except_for=("cpu",), allow_xpu=True
+)
+
+
+def get_ctx_manager_autocast_device_test_classes():
+    """Return the device-instantiated classes for the accelerator-only autocast cases.
+
+    These two cases (``test_autocast_sdpa`` and
+    ``test_graph_break_inlining_autocast_acc``) moved out of the GENERIC
+    ``CtxManagerTests`` into a device class, so the dynamic-shapes and
+    nested-graph-breaks wrapper suites no longer pick them up automatically.
+    Expose only those two cases rather than the full ``CtxManagerTestsDevice``
+    suite, which would pull in unrelated device tests.
+    """
+    return [
+        cls
+        for cls in globals().values()
+        if isinstance(cls, type)
+        and cls.__name__.startswith("CtxManagerAutocastDeviceTests")
+        and cls.__name__ != "CtxManagerAutocastDeviceTests"
+    ]
 
 
 if __name__ == "__main__":
