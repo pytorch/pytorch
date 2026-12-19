@@ -10604,6 +10604,16 @@ def sample_inputs_pdist(op_info, device, dtype, requires_grad, **kwargs):
     # p < 1 omitted: too singular for gradgradcheck; see test_pdist_gradgrad_small_p.
     yield from (SampleInput(make_input((S, S)), kwargs=dict(p=p)) for p in (1.0, 2.0, 10.0, float("inf")))
 
+def error_inputs_pdist(op_info, device, **kwargs):
+    make_input = partial(make_tensor, device=device, dtype=torch.float32)
+
+    yield ErrorInput(SampleInput(make_input((S,))),
+                     error_regex="pdist only supports 2D tensors, got: 1D")
+    yield ErrorInput(SampleInput(make_tensor((S, S), device=device, dtype=torch.int64)),
+                     error_regex="pdist only supports floating-point dtypes")
+    yield ErrorInput(SampleInput(make_input((S, S)), kwargs=dict(p=-1.0)),
+                     error_regex="pdist only supports non-negative p values")
+
 def reference_pdist(input, p=2):
     pdist = scipy.spatial.distance.pdist
     if p == 0:
@@ -23057,6 +23067,7 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
         "nn.functional.pdist",
         ref=reference_pdist,
         sample_inputs_func=sample_inputs_pdist,
+        error_inputs_func=error_inputs_pdist,
         dtypes=floating_types(),
         supports_out=False,
         supports_gradgrad=True,
