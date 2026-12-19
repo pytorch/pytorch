@@ -91,7 +91,12 @@ from .functions import (
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import (
+    guard_mro_absent,
+    mro_attr_source,
+    mro_lookup,
+    python_constant_repr_impl,
+)
 from .user_defined import (
     call_random_fn,
     is_standard_delattr,
@@ -233,6 +238,17 @@ class SuperVariable(VariableTracker):
                         )
                     return resolved_getattr, source
 
+        if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
+            # super_getattro falls back to PyObject_GenericGetAttr on the super
+            # object, which has no such attribute either.
+            if type_to_use_source:
+                stop = len(search_mro)
+                guard_mro_absent(
+                    tx, type_to_use, type_to_use_source, name, stop, start_index
+                )
+            msg = f"'super' object has no attribute '{name}'"
+            kwargs = {"name": variables.ConstantVariable.create(name)}
+            raise_observed_exception(AttributeError, tx, args=[msg], kwargs=kwargs)
         unimplemented(
             gb_type="Unable to resolve super getattr",
             context="",
@@ -1870,7 +1886,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1913,8 +1933,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
