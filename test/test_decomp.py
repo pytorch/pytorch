@@ -1741,6 +1741,12 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 1)
         self.assertEqual(ref.dtype, res.dtype)
 
+        grad = torch.randn(4, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.randn(4, device=device)
+        ref = torch.ops.aten.threshold_backward(grad, input_tensor, 0.3)
+        res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 0.3)
+        self.assertEqual(ref.dtype, res.dtype)
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_weight_norm_interface(self, device):

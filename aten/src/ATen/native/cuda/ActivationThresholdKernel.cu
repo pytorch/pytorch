@@ -22,11 +22,12 @@ namespace {
 template <typename scalar_t>
 void threshold_kernel_impl(
     TensorIteratorBase& iter,
-    scalar_t threshold,
+    at::opmath_type<scalar_t> threshold,
     scalar_t value) {
+  using opmath_t = at::opmath_type<scalar_t>;
   gpu_kernel_with_scalars(
       iter, [=] GPU_LAMBDA(scalar_t x, scalar_t other) -> scalar_t {
-        return x <= threshold ? value : other;
+        return static_cast<opmath_t>(x) <= threshold ? value : other;
       });
 }
 
@@ -41,7 +42,9 @@ static void threshold_kernel_cuda(
       "threshold_cuda",
       [&] {
         threshold_kernel_impl<scalar_t>(
-            iter, threshold.to<scalar_t>(), value.to<scalar_t>());
+            iter,
+            threshold.to<at::opmath_type<scalar_t>>(),
+            value.to<scalar_t>());
       });
 }
 

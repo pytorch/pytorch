@@ -238,7 +238,12 @@ def hardswish_backward(grad_output: Tensor, self: Tensor) -> Tensor:
 
 @register_decomposition(aten.threshold_backward)
 @out_wrapper("grad_input")
+@pw_cast_for_opmath
 def threshold_backward(grad_output: Tensor, self: Tensor, threshold: float):
+    # For floating inputs, compare in opmath (compute) dtype to match the CPU
+    # and CUDA kernels, which cast self to opmath_t before comparing against
+    # the float threshold. Comparing in the low-precision input dtype would
+    # round the threshold (e.g. bf16(0.3) == 0.30078125 vs threshold=0.3).
     return torch.where(self <= threshold, 0, grad_output)
 
 
