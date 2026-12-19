@@ -11563,6 +11563,9 @@ class MultiOutput(ExternKernel):
         )
 
     def get_inputs_that_alias_output(self) -> Sequence[str]:
+        parent = self.inputs[0]
+        if isinstance(parent, InvokeSubgraph):
+            return parent.get_output_aliases(self.indices[0][1])
         return [
             inp.get_name()
             for inp in self.inputs
@@ -12093,6 +12096,41 @@ class Subgraph(IRNode):
     inductor_config_patches: dict[str, Any] | None = None
     graph: GraphLowering | None = None
 
+    @cache_on_self
+    def output_alias_indices(self) -> list[tuple[list[int], OrderedSet[int]]]:
+        # A partitioned forward can return saved inputs or duplicate its outputs
+        # for backward. Compute the relationships once for all calls to this body.
+        if self.graph is None:
+            raise AssertionError("Expected a lowered subgraph")
+        inputs = {name: i for i, name in enumerate(self.graph.graph_input_names)}
+        by_storage: dict[str, list[int]] = {}
+        aliases: list[tuple[list[int], OrderedSet[int]]] = []
+        for i, output in enumerate(self.graph.graph_outputs):
+            operands: list[int] = []
+            siblings: OrderedSet[int] = OrderedSet()
+            aliases.append((operands, siblings))
+            if isinstance(output, (ShapeAsConstantBuffer, NoneAsConstantBuffer)):
+                continue
+            # Views use their storage's name. Nested calls and fallback outputs
+            # can reach other buffers through additional alias edges.
+            pending = [output.get_name()]
+            seen: OrderedSet[str] = OrderedSet()
+            while pending:
+                name = pending.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                if name in inputs:
+                    operands.append(inputs[name])
+                previous = by_storage.setdefault(name, [])
+                for j in previous:
+                    siblings.add(j)
+                    aliases[j][1].add(i)
+                previous.append(i)
+                if (buffer := self.graph.name_to_buffer.get(name)) is not None:
+                    pending.extend(buffer.get_inputs_that_alias_output())
+        return aliases
+
 
 def _has_aliased_buffers(buffers: Sequence[IRNode]) -> bool:
     buffers = [
@@ -12127,6 +12165,16 @@ class InvokeSubgraph(ExternKernel):
 
     def get_subgraphs(self) -> list[Subgraph]:
         return [self.subgraph] if self.subgraph else []
+
+    @cache_on_self_and_args("InvokeSubgraph")
+    def get_output_aliases(self, index: int) -> list[str]:
+        """Outer operands and sibling outputs sharing this output's storage."""
+        if self.subgraph is None or self.outputs is None:
+            raise AssertionError("Expected a lowered invoke_subgraph body")
+        operands, siblings = self.subgraph.output_alias_indices()[index]
+        return [self.input_name(i) for i in operands] + [
+            self.outputs[i].get_name() for i in siblings
+        ]
 
     @classmethod
     def create(
