@@ -12,8 +12,7 @@ Gated by config.aten_distributed_optimizations.allow_comms_decompositions.
 
 import logging
 import operator
-from collections import defaultdict
-from typing import NamedTuple
+from typing import NamedTuple, TypeGuard
 
 import torch
 import torch.fx as fx
@@ -71,22 +70,24 @@ def _is_2d_transpose(node: fx.Node) -> bool:
     """True if node is aten.t, permute([1,0]), or transpose(0,1) on a 2D input."""
     if node.op != "call_function":
         return False
+    if node.target is aten.t.default:
+        is_t = True
+    elif node.target is aten.permute.default:
+        dims = node.args[1] if len(node.args) > 1 else None
+        is_t = isinstance(dims, (list, tuple)) and list(dims) == [1, 0]
+    elif node.target is aten.transpose.int and len(node.args) >= 3:
+        d0, d1 = node.args[1], node.args[2]
+        is_t = (d0, d1) in ((0, 1), (1, 0), (-2, -1), (-1, -2))
+    else:
+        return False
+    if not is_t:
+        return False
     inp_val = (
         node.args[0].meta.get("val")
         if node.args and isinstance(node.args[0], fx.Node)
         else None
     )
-    if inp_val is not None and inp_val.dim() != 2:
-        return False
-    if node.target is aten.t.default:
-        return True
-    if node.target is aten.permute.default:
-        dims = node.args[1] if len(node.args) > 1 else None
-        return isinstance(dims, (list, tuple)) and list(dims) == [1, 0]
-    if node.target is aten.transpose.int and len(node.args) >= 3:
-        d0, d1 = node.args[1], node.args[2]
-        return (d0, d1) in ((0, 1), (1, 0), (-2, -1), (-1, -2))
-    return False
+    return not isinstance(inp_val, torch.Tensor) or inp_val.dim() == 2
 
 
 def is_gram_mm(node: fx.Node) -> bool:
@@ -120,6 +121,28 @@ class AllGatherInfo(NamedTuple):
     entry_node: fx.Node
 
 
+# Ops that un-gather, slice, or re-index the sharded dimension.
+_ANCESTOR_STOP_OPS = (
+    aten.split.Tensor,
+    aten.split_copy.Tensor,
+    aten.split_with_sizes.default,
+    aten.split_with_sizes_copy.default,
+    aten.select.int,
+    aten.select_copy.int,
+    aten.unbind.int,
+    aten.unbind_copy.int,
+    aten.narrow.default,
+    aten.narrow_copy.default,
+    aten.slice_copy.Tensor,
+    aten.gather.default,
+    aten.index.Tensor,
+    aten.index_select.default,
+    aten.masked_select.default,
+    aten.embedding.default,
+    aten.chunk.default,
+)
+
+
 def find_all_gather_ancestor(
     node: fx.Node, max_depth: int = 30
 ) -> AllGatherInfo | None:
@@ -137,37 +160,49 @@ def find_all_gather_ancestor(
         if n in visited or depth > max_depth or n.op == "placeholder":
             continue
         visited.add(n)
+        if n.op == "call_function":
+            if n.target is c10d.wait_tensor.default:
+                ag_node = n.args[0]
+                if (
+                    isinstance(ag_node, fx.Node)
+                    and ag_node.target is c10d.all_gather_into_tensor.default
+                    # Configs are specific to the all_gather.
+                    and get_collective_config(ag_node) is None
+                ):
+                    # all_gather_into_tensor(shard, world_size, group_name)
+                    shard, group_name = ag_node.args[0], ag_node.args[2]
+                    if isinstance(shard, fx.Node) and isinstance(group_name, str):
+                        entry_node = n
+                        if len(n.users) == 1:
+                            (only_user,) = n.users
+                            if (
+                                only_user.op == "call_function"
+                                and only_user.target is aten.slice.Tensor
+                            ):
+                                entry_node = only_user
+                        return AllGatherInfo(
+                            shard=shard,
+                            group_name=group_name,
+                            ag_node=ag_node,
+                            wait_node=n,
+                            entry_node=entry_node,
+                        )
+                # Do not traverse past a wait_tensor into an earlier collective.
+                continue
+            if get_collective_type(n) != "" or n.target in _ANCESTOR_STOP_OPS:
+                continue
+            if n.target is aten.slice.Tensor:
+                src = n.args[0] if n.args else None
+                # Only traverse the optional FSDP entry slice directly on wait_tensor.
+                if not (
+                    isinstance(src, fx.Node)
+                    and src.op == "call_function"
+                    and src.target is c10d.wait_tensor.default
+                    and len(src.users) == 1
+                ):
+                    continue
         for inp in n.all_input_nodes:
             queue.append((inp, depth + 1))
-        if n.op != "call_function" or n.target is not c10d.wait_tensor.default:
-            continue
-        ag_node = n.args[0]
-        if (
-            not isinstance(ag_node, fx.Node)
-            or ag_node.target is not c10d.all_gather_into_tensor.default
-            # Configs are specific to the all_gather.
-            or get_collective_config(ag_node) is not None
-        ):
-            continue
-        # all_gather_into_tensor(shard, world_size, group_name)
-        shard, group_name = ag_node.args[0], ag_node.args[2]
-        if not isinstance(shard, fx.Node) or not isinstance(group_name, str):
-            continue
-        entry_node = n
-        if len(n.users) == 1:
-            (only_user,) = n.users
-            if (
-                only_user.op == "call_function"
-                and only_user.target is aten.slice.Tensor
-            ):
-                entry_node = only_user
-        return AllGatherInfo(
-            shard=shard,
-            group_name=group_name,
-            ag_node=ag_node,
-            wait_node=n,
-            entry_node=entry_node,
-        )
     return None
 
 
@@ -216,12 +251,29 @@ def find_split_getitem(
     return None
 
 
+def _static_shape(val: object) -> tuple[int, ...] | None:
+    """Return concrete int shape if val is a Tensor with all-int dims, else None."""
+    if not isinstance(val, torch.Tensor):
+        return None
+    dims: list[int] = []
+    for d in val.shape:
+        if not _is_int_arg(d):
+            return None
+        dims.append(d)
+    return tuple(dims)
+
+
+def _is_int_arg(val: object) -> TypeGuard[int]:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _is_reduction(node: fx.Node) -> bool:
     """True if node is a reduction op (sum, mean, norm, etc.)."""
+    if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+        return False
     return (
-        node.op == "call_function"
-        and isinstance(node.target, torch._ops.OpOverload)
-        and torch.Tag.reduction in node.target.tags
+        torch.Tag.reduction in node.target.tags
+        or node.target is aten.frobenius_norm.dim
     )
 
 
@@ -229,99 +281,137 @@ def _is_l2_norm_op(node: fx.Node) -> bool:
     """True if node computes an L2 (Frobenius) norm."""
     if node.op != "call_function":
         return False
-    if node.target in (aten.frobenius_norm.dim, aten.norm.Scalar):
+    if node.target is aten.frobenius_norm.dim:
         return True
-    if node.target in (aten.linalg_vector_norm.default, aten.norm.ScalarOpt_dim):
-        ord_arg = node.args[1] if len(node.args) > 1 else 2
-        return ord_arg in (2, 2.0)
+    if node.target in (
+        aten.linalg_vector_norm.default,
+        aten.norm.ScalarOpt_dim,
+        aten.norm.Scalar,
+    ):
+        kw_key = "ord" if node.target is aten.linalg_vector_norm.default else "p"
+        ord_arg = node.args[1] if len(node.args) > 1 else node.kwargs.get(kw_key, 2)
+        return ord_arg in (2, 2.0) and not isinstance(ord_arg, bool)
     return False
 
 
-# Reductions whose global result decomposes from per-shard results
-# via all_reduce: L2 norms (pow2 + sum + sqrt), sums (sum).
-# Unknown reductions cause the transform to bail out entirely.
-_DECOMPOSABLE_REDUCTIONS = (
-    aten.sum.default,
-    aten.sum.dim_IntList,
-    aten.linalg_vector_norm.default,
-    aten.norm.ScalarOpt_dim,
-    aten.norm.Scalar,
-    aten.frobenius_norm.dim,
+# Non-pointwise ops that preserve elementwise positions without changing shape.
+_SHARD_PRESERVING_OPS = (
+    aten._to_copy.default,
+    aten.alias.default,
+    aten.detach.default,
+    aten.copy.default,
 )
 
 
+def _is_shard_preserving_elementwise(node: fx.Node) -> bool:
+    """True if node is a functional elementwise/cast/copy op."""
+    if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    if node.target._schema.is_mutable:
+        return False
+    if node.target in _SHARD_PRESERVING_OPS:
+        return True
+    return (
+        torch.Tag.pointwise in node.target.tags
+        and torch.Tag.nondeterministic_seeded not in node.target.tags
+    )
+
+
 def _valid_entry_slice(node: fx.Node) -> bool:
-    val = node.meta.get("val")
+    shape = _static_shape(node.meta.get("val"))
     dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
     start = node.args[2] if len(node.args) > 2 else node.kwargs.get("start", 0)
     end = node.args[3] if len(node.args) > 3 else node.kwargs.get("end", None)
     step = node.args[4] if len(node.args) > 4 else node.kwargs.get("step", 1)
     if (
-        not isinstance(val, torch.Tensor)
-        or not isinstance(dim, int)
-        or not isinstance(start, int)
-        or not isinstance(step, int)
-        or (end is not None and not isinstance(end, int))
+        shape is None
+        or len(shape) == 0
+        or not _is_int_arg(dim)
+        or not _is_int_arg(start)
+        or not _is_int_arg(step)
+        or (end is not None and not _is_int_arg(end))
     ):
         return False
     return (
-        -val.dim() <= dim < val.dim()
-        and dim % val.dim() == 0
+        -len(shape) <= dim < len(shape)
+        and dim % len(shape) == 0
         and start == 0
         and step == 1
-        and (end is None or end >= int(val.shape[0]))
+        and (end is None or end >= shape[0])
     )
 
 
-def _reduction_includes_sharded_dim(node: fx.Node) -> bool:
-    """True if a reduction reduces over dim 0 (the sharded dimension).
+def _reduction_dims_and_keepdim(
+    node: fx.Node, ndim: int
+) -> tuple[set[int], bool] | None:
+    """Extract normalized reduced dims and keepdim for known reduction ops."""
+    if node.target in (aten.sum.default, aten.norm.Scalar):
+        return (set(range(ndim)), False)
 
-    Returns False for reductions over only non-sharded dims. Unknown reduction
-    ops are assumed to include the sharded dim so the caller bails out.
-    """
-    if not _is_reduction(node):
-        return False
-
-    def _dims_include_zero(dims: object) -> bool:
-        if isinstance(dims, int):
-            dims = [dims]
-        elif not isinstance(dims, (list, tuple)):
-            return True
-        inp = node.args[0] if node.args else None
-        inp_val = inp.meta.get("val") if isinstance(inp, fx.Node) else None
-        ndim: int = inp_val.dim() if inp_val is not None else 2
-        return any(int(d) % ndim == 0 for d in dims)
-
-    # Norms with dim arg
-    if node.target in (
-        aten.linalg_vector_norm.default,
-        aten.norm.ScalarOpt_dim,
+    if node.target in (aten.linalg_vector_norm.default, aten.norm.ScalarOpt_dim):
+        dims = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", None)
+        keepdim = (
+            node.args[3] if len(node.args) > 3 else node.kwargs.get("keepdim", False)
+        )
+    elif node.target in (
         aten.frobenius_norm.dim,
+        aten.sum.dim_IntList,
+        aten.mean.dim,
+        aten.amax.default,
+        aten.amin.default,
     ):
-        dims = node.args[2] if len(node.args) > 2 else None
-        return dims is None or _dims_include_zero(dims)
+        dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
+        keepdim = (
+            node.args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
+        )
+    else:
+        return None
 
-    # sum/mean with dim arg
-    if node.target in (aten.sum.dim_IntList, aten.mean.dim):
-        dims = node.args[1] if len(node.args) > 1 else None
-        return dims is None or _dims_include_zero(dims)
-
-    if len(node.args) > 1 and isinstance(node.args[1], (int, list, tuple)):
-        return _dims_include_zero(node.args[1])
-    return True
+    if not isinstance(keepdim, bool):
+        return None
+    if dims is None or dims == [] or dims == ():
+        return (set(range(ndim)), keepdim)
+    dims_list: list[int] = []
+    if _is_int_arg(dims):
+        dims_list.append(dims)
+    elif isinstance(dims, (list, tuple)):
+        for d in dims:
+            if not _is_int_arg(d):
+                return None
+            dims_list.append(d)
+    else:
+        return None
+    if any(not (-ndim <= d < ndim) for d in dims_list):
+        return None
+    return ({d % ndim for d in dims_list}, keepdim)
 
 
 def _gram_shape_is_decomposable(gram_node: fx.Node, gathered_rows: int) -> bool:
-    """True if the Gram output shape doesn't depend on the gathered row count.
+    """True if the Gram contracts along the gathered dim and its output doesn't.
 
     X.T @ X = sum(Xi.T @ Xi) only when the contraction dim is the sharded
-    dim. If any output dim equals gathered_rows, the decomposition is invalid.
+    dim. If the contraction dim doesn't equal gathered_rows or any output dim
+    equals gathered_rows, the decomposition is invalid.
     """
-    mm_val = gram_node.meta.get("val")
-    if mm_val is None:
+    mm_shape = _static_shape(gram_node.meta.get("val"))
+    a = gram_node.args[0] if len(gram_node.args) > 0 else None
+    b = gram_node.args[1] if len(gram_node.args) > 1 else None
+    a_shape = _static_shape(a.meta.get("val")) if isinstance(a, fx.Node) else None
+    b_shape = _static_shape(b.meta.get("val")) if isinstance(b, fx.Node) else None
+    if (
+        mm_shape is None
+        or a_shape is None
+        or b_shape is None
+        or len(mm_shape) != 2
+        or len(a_shape) != 2
+        or len(b_shape) != 2
+    ):
         return False
     return (
-        int(mm_val.shape[0]) != gathered_rows and int(mm_val.shape[1]) != gathered_rows
+        a_shape[1] == gathered_rows
+        and b_shape[0] == gathered_rows
+        and mm_shape[0] != gathered_rows
+        and mm_shape[1] != gathered_rows
     )
 
 
@@ -362,25 +452,279 @@ def _collect_split_path_chain(start: fx.Node, stop: fx.Node) -> OrderedSet[fx.No
     return OrderedSet(n for n in chain if n in path)
 
 
-def _has_unsupported_sharded_reduction(
-    chain: OrderedSet[fx.Node], gram_set: OrderedSet[fx.Node]
-) -> bool:
-    """True if chain contains a reduction over dim 0 we can't correct."""
+class _ChainAnalysis(NamedTuple):
+    gram_mms: list[fx.Node]
+    sharded_reductions: list[fx.Node]
+    sharded_dim: dict[fx.Node, int | None]
+
+
+def _propagate_transpose_sharded_dim(
+    node: fx.Node, inp_sdim: int, ndim: int
+) -> int | None:
+    """Map sharded_dim across t, transpose.int, or permute."""
+    if node.target is aten.t.default:
+        return (1 - inp_sdim) if ndim == 2 else None
+    if node.target is aten.transpose.int and len(node.args) >= 3:
+        d0, d1 = node.args[1], node.args[2]
+        if not (_is_int_arg(d0) and _is_int_arg(d1)):
+            return None
+        if not (-ndim <= d0 < ndim and -ndim <= d1 < ndim):
+            return None
+        d0, d1 = d0 % ndim, d1 % ndim
+        if inp_sdim == d0:
+            return d1
+        if inp_sdim == d1:
+            return d0
+        return inp_sdim
+    if node.target is aten.permute.default and len(node.args) >= 2:
+        dims = node.args[1]
+        if not isinstance(dims, (list, tuple)) or len(dims) != ndim:
+            return None
+        norm_dims: list[int] = []
+        for d in dims:
+            if not _is_int_arg(d) or not (-ndim <= d < ndim):
+                return None
+            norm_dims.append(d % ndim)
+        if len(set(norm_dims)) != ndim:
+            return None
+        return norm_dims.index(inp_sdim)
+    return None
+
+
+def _analyze_sharded_chain(
+    chain: OrderedSet[fx.Node], entry_node: fx.Node, gathered_rows: int
+) -> _ChainAnalysis | None:
+    """Track sharded_dim provenance in topological order across the pre-split chain.
+
+    Starts with sharded_dim[entry_node] = 0 (inputs outside chain are None, i.e.
+    replicated) and propagates through known shard-preserving ops. Collects every
+    decomposable sharded Gram mm and sharded L2-norm/sum reduction in chain, and
+    returns None if any op on a sharded tensor cannot be safely rewritten.
+    """
+    sharded_dim: dict[fx.Node, int | None] = {entry_node: 0}
+    gram_mms: list[fx.Node] = []
+    sharded_reductions: list[fx.Node] = []
+
     for node in chain:
-        if node in gram_set:
+        if node is entry_node:
             continue
-        if not _reduction_includes_sharded_dim(node):
-            continue
-        if _is_l2_norm_op(node) or node.target in (
-            aten.sum.default,
-            aten.sum.dim_IntList,
+        if (
+            node.op != "call_function"
+            or get_collective_type(node) != ""
+            or is_wait_tensor(node)
         ):
+            return None
+
+        input_nodes = node.all_input_nodes
+        sharded_inputs = [
+            inp for inp in input_nodes if sharded_dim.get(inp) is not None
+        ]
+
+        # Purely replicated subgraphs stay replicated and need no collective.
+        if not sharded_inputs:
+            if is_gram_mm(node):
+                a, b = node.args[0], node.args[1]
+                if not (isinstance(a, fx.Node) and isinstance(b, fx.Node)):
+                    return None
+                mm_shape = _static_shape(node.meta.get("val"))
+                a_shape = _static_shape(a.meta.get("val"))
+                b_shape = _static_shape(b.meta.get("val"))
+                if (
+                    mm_shape is None
+                    or a_shape is None
+                    or b_shape is None
+                    or len(mm_shape) != 2
+                    or len(a_shape) != 2
+                    or len(b_shape) != 2
+                ):
+                    return None
+            sharded_dim[node] = None
             continue
+
+        out_shape = _static_shape(node.meta.get("val"))
+        if out_shape is None:
+            return None
+
+        if node.target in (
+            aten.t.default,
+            aten.transpose.int,
+            aten.permute.default,
+        ):
+            if len(input_nodes) != 1 or not isinstance(node.args[0], fx.Node):
+                return None
+            inp = node.args[0]
+            inp_shape = _static_shape(inp.meta.get("val"))
+            inp_sdim = sharded_dim.get(inp)
+            if inp_shape is None or inp_sdim is None:
+                return None
+            out_sdim = _propagate_transpose_sharded_dim(node, inp_sdim, len(inp_shape))
+            if (
+                out_sdim is None
+                or out_sdim >= len(out_shape)
+                or out_shape[out_sdim] != gathered_rows
+            ):
+                return None
+            sharded_dim[node] = out_sdim
+            continue
+
+        if node.target is aten.mm.default:
+            if len(node.args) < 2:
+                return None
+            a, b = node.args[0], node.args[1]
+            if not (isinstance(a, fx.Node) and isinstance(b, fx.Node)):
+                return None
+            a_shape = _static_shape(a.meta.get("val"))
+            b_shape = _static_shape(b.meta.get("val"))
+            if (
+                a_shape is None
+                or b_shape is None
+                or len(a_shape) != 2
+                or len(b_shape) != 2
+                or len(out_shape) != 2
+            ):
+                return None
+            sa, sb = sharded_dim.get(a), sharded_dim.get(b)
+            if sa == 1 and sb == 0:
+                if not is_gram_mm(node) or not _gram_shape_is_decomposable(
+                    node, gathered_rows
+                ):
+                    return None
+                gram_mms.append(node)
+                sharded_dim[node] = None
+                continue
+            if sa == 0 and sb is None:
+                if a_shape[0] != gathered_rows or out_shape[0] != gathered_rows:
+                    return None
+                sharded_dim[node] = 0
+                continue
+            if sa is None and sb == 1:
+                if b_shape[1] != gathered_rows or out_shape[1] != gathered_rows:
+                    return None
+                sharded_dim[node] = 1
+                continue
+            return None
+
+        if node.target is aten.addmm.default:
+            if len(node.args) < 3:
+                return None
+            bias, a, b = node.args[0], node.args[1], node.args[2]
+            if not (
+                isinstance(bias, fx.Node)
+                and isinstance(a, fx.Node)
+                and isinstance(b, fx.Node)
+            ):
+                return None
+            bias_shape = _static_shape(bias.meta.get("val"))
+            a_shape = _static_shape(a.meta.get("val"))
+            b_shape = _static_shape(b.meta.get("val"))
+            if (
+                bias_shape is None
+                or a_shape is None
+                or b_shape is None
+                or len(a_shape) != 2
+                or len(b_shape) != 2
+                or len(out_shape) != 2
+                or len(bias_shape) > 2
+            ):
+                return None
+            sa, sb = sharded_dim.get(a), sharded_dim.get(b)
+            if sa == 0 and sb is None:
+                if a_shape[0] != gathered_rows or out_shape[0] != gathered_rows:
+                    return None
+                mm_sdim = 0
+            elif sa is None and sb == 1:
+                if b_shape[1] != gathered_rows or out_shape[1] != gathered_rows:
+                    return None
+                mm_sdim = 1
+            else:
+                return None
+            bias_sdim = sharded_dim.get(bias)
+            aligned_bias_dim = mm_sdim - (2 - len(bias_shape))
+            if bias_sdim is not None:
+                if (
+                    aligned_bias_dim != bias_sdim
+                    or bias_shape[bias_sdim] != gathered_rows
+                ):
+                    return None
+            elif aligned_bias_dim >= 0 and bias_shape[aligned_bias_dim] != 1:
+                return None
+            sharded_dim[node] = mm_sdim
+            continue
+
+        if _is_reduction(node):
+            if len(input_nodes) != 1 or not isinstance(node.args[0], fx.Node):
+                return None
+            inp = node.args[0]
+            inp_shape = _static_shape(inp.meta.get("val"))
+            inp_sdim = sharded_dim.get(inp)
+            if inp_shape is None or inp_sdim is None:
+                return None
+            red_info = _reduction_dims_and_keepdim(node, len(inp_shape))
+            if red_info is None:
+                return None
+            reduced_dims, keepdim = red_info
+            if inp_sdim in reduced_dims:
+                if not (
+                    _is_l2_norm_op(node)
+                    or node.target in (aten.sum.default, aten.sum.dim_IntList)
+                ):
+                    logger.debug(
+                        "decomp_gram: unsupported reduction %s (%s)",
+                        node.name,
+                        node.target,
+                    )
+                    return None
+                sharded_reductions.append(node)
+                sharded_dim[node] = None
+                continue
+            out_sdim = (
+                inp_sdim
+                if keepdim
+                else inp_sdim - sum(1 for d in reduced_dims if d < inp_sdim)
+            )
+            if not (0 <= out_sdim < len(out_shape)) or (
+                out_shape[out_sdim] != gathered_rows
+            ):
+                return None
+            sharded_dim[node] = out_sdim
+            continue
+
+        if _is_shard_preserving_elementwise(node):
+            out_ndim = len(out_shape)
+            inp0 = sharded_inputs[0]
+            inp0_shape = _static_shape(inp0.meta.get("val"))
+            inp0_sdim = sharded_dim[inp0]
+            if inp0_shape is None or inp0_sdim is None or len(inp0_shape) > out_ndim:
+                return None
+            out_sdim = inp0_sdim + (out_ndim - len(inp0_shape))
+            if not (0 <= out_sdim < out_ndim) or out_shape[out_sdim] != gathered_rows:
+                return None
+            for inp in input_nodes:
+                inp_shape = _static_shape(inp.meta.get("val"))
+                if inp_shape is None or len(inp_shape) > out_ndim:
+                    return None
+                aligned_dim = out_sdim - (out_ndim - len(inp_shape))
+                inp_sdim = sharded_dim.get(inp)
+                if inp_sdim is not None:
+                    if aligned_dim != inp_sdim or inp_shape[inp_sdim] != gathered_rows:
+                        return None
+                elif aligned_dim >= 0 and inp_shape[aligned_dim] != 1:
+                    return None
+            sharded_dim[node] = out_sdim
+            continue
+
         logger.debug(
-            "decomp_gram: unsupported reduction %s (%s)", node.name, node.target
+            "decomp_gram: unsupported op %s (%s) on sharded tensor",
+            node.name,
+            node.target,
         )
-        return True
-    return False
+        return None
+
+    return _ChainAnalysis(
+        gram_mms=gram_mms,
+        sharded_reductions=sharded_reductions,
+        sharded_dim=sharded_dim,
+    )
 
 
 def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
@@ -400,8 +744,8 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
     graph = gm.graph
     transformed = 0
 
-    # Find Gram mms and trace each to its all_gather source
-    ag_to_grams: dict[fx.Node, list[fx.Node]] = defaultdict(list)
+    # Anchor candidate all_gathers on Gram mms; all Gram mms inside each
+    # candidate's pre-split chain are then discovered via forward analysis.
     ag_infos: dict[fx.Node, AllGatherInfo] = {}
 
     for mm_node in graph.find_nodes(op="call_function", target=aten.mm.default):
@@ -410,57 +754,79 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
         info = find_all_gather_ancestor(gram_source(mm_node))
         if info is None:
             continue
-        ag_to_grams[info.ag_node].append(mm_node)
         ag_infos[info.ag_node] = info
 
-    for ag_node, gram_mms in ag_to_grams.items():
-        info = ag_infos[ag_node]
-
-        # ag must feed only its wait. The wait may have multiple users when no
-        # slice wraps it (the gathered tensor feeds the chain directly); those
-        # users are validated to stay inside the dependent chain below.
-        if len(ag_node.users) != 1:
+    for ag_node, info in ag_infos.items():
+        # ag must still be live and feed only its wait. The wait may have
+        # multiple users when no slice wraps it (the gathered tensor feeds the
+        # chain directly); those users are validated inside chain below.
+        if ag_node._erased or len(ag_node.users) != 1:
             continue
 
-        rank = _resolve_process_group(GroupName(info.group_name)).rank()
+        shard = ag_node.args[0] if ag_node.args else None
+        if not isinstance(shard, fx.Node) or shard._erased:
+            continue
+
+        pg = _resolve_process_group(GroupName(info.group_name))
+        rank = pg.rank()
+        world_size = pg.size()
         split_result = find_split_getitem(info.entry_node, rank=rank)
         if split_result is None:
             continue
         split_node, getitem_node = split_result
 
         split_size = split_node.args[1] if len(split_node.args) > 1 else None
-        if not isinstance(split_size, int):
+        if not _is_int_arg(split_size):
             continue
 
-        # Validate: gathered rows must differ from shard rows
-        entry_val = info.entry_node.meta.get("val")
-        shard_val = (
-            info.shard.meta.get("val") if isinstance(info.shard, fx.Node) else None
-        )
-        if entry_val is None or shard_val is None:
+        # Validate: gathered rows must strictly exceed shard rows.
+        entry_shape = _static_shape(info.entry_node.meta.get("val"))
+        shard_shape = _static_shape(shard.meta.get("val"))
+        if (
+            entry_shape is None
+            or shard_shape is None
+            or len(entry_shape) == 0
+            or len(shard_shape) == 0
+        ):
             continue
-        gathered_rows = int(entry_val.shape[0])
-        shard_rows = int(shard_val.shape[0])
-        if gathered_rows == shard_rows:
+        gathered_rows = entry_shape[0]
+        shard_rows = shard_shape[0]
+        if gathered_rows <= shard_rows:
             continue
         if info.entry_node is not info.wait_node and not _valid_entry_slice(
             info.entry_node
         ):
             continue
 
-        valid_grams = [
-            mm for mm in gram_mms if _gram_shape_is_decomposable(mm, gathered_rows)
-        ]
+        pre_split = split_node.args[0] if split_node.args else None
+        if not isinstance(pre_split, fx.Node):
+            continue
+        pre_split_shape = _static_shape(pre_split.meta.get("val"))
+        if (
+            pre_split_shape is None
+            or len(pre_split_shape) == 0
+            or pre_split_shape[0] != gathered_rows
+        ):
+            continue
 
-        if len(valid_grams) < _MIN_GRAM_MMS:
+        # Verify the rewritten region is closed over the path to split.
+        chain = _collect_split_path_chain(info.entry_node, split_node)
+        if any(u is not split_node and u not in chain for n in chain for u in n.users):
+            continue
+
+        analysis = _analyze_sharded_chain(chain, info.entry_node, gathered_rows)
+        if analysis is None or analysis.sharded_dim.get(pre_split) != 0:
+            continue
+
+        gram_mms = analysis.gram_mms
+        if len(gram_mms) < _MIN_GRAM_MMS:
             logger.debug(
                 "decomp_gram: skip %s -- %d < %d decomposable Gram mms",
                 ag_node.name,
-                len(valid_grams),
+                len(gram_mms),
                 _MIN_GRAM_MMS,
             )
             continue
-        gram_mms = valid_grams
 
         # Even split: all getitems must have the same shape (SPMD constraint)
         all_getitems = [
@@ -478,42 +844,42 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
             )
             continue
 
-        shapes = [
-            tuple(int(d) for d in u.meta["val"].shape)
-            for u in all_getitems
-            if u.meta.get("val") is not None
-        ]
-        if len(OrderedSet(shapes)) > 1:
+        shapes: list[tuple[int, ...]] = []
+        has_non_static = False
+        for u in all_getitems:
+            if u.meta.get("val") is None:
+                continue
+            u_shape = _static_shape(u.meta["val"])
+            if u_shape is None:
+                has_non_static = True
+                break
+            shapes.append(u_shape)
+        if has_non_static or len(OrderedSet(shapes)) > 1:
             logger.debug("decomp_gram: skip -- uneven split shapes %s", shapes[:3])
             continue
 
-        getitem_val = getitem_node.meta.get("val")
-        if getitem_val is None:
+        getitem_shape = _static_shape(getitem_node.meta.get("val"))
+        if getitem_shape is None or len(getitem_shape) == 0:
             continue
-        expected_rows = int(getitem_val.shape[0])
+        expected_rows = getitem_shape[0]
+        if (
+            expected_rows > shard_rows
+            or split_size != expected_rows
+            or expected_rows * world_size != gathered_rows
+        ):
+            continue
+
+        # === Transform ===
 
         # Shard trimming for FSDP padding
-        replacement: fx.Node = info.shard
+        replacement: fx.Node = shard
         if expected_rows < shard_rows:
             with graph.inserting_before(info.entry_node):
                 replacement = graph.call_function(
                     aten.slice.Tensor,
-                    args=(info.shard, 0, 0, expected_rows),
+                    args=(shard, 0, 0, expected_rows),
                 )
                 _retrace_node_meta(replacement)
-        elif expected_rows > shard_rows:
-            continue
-
-        # Verify the rewritten region is closed over the path to split.
-        chain = _collect_split_path_chain(info.entry_node, split_node)
-        if any(u is not split_node and u not in chain for n in chain for u in n.users):
-            continue
-
-        gram_set: OrderedSet[fx.Node] = OrderedSet(gram_mms)
-        if _has_unsupported_sharded_reduction(chain, gram_set):
-            continue
-
-        # === Transform ===
 
         info.entry_node.replace_all_uses_with(replacement)
 
@@ -521,9 +887,7 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
             _insert_all_reduce_wait(graph, mm_node, info.group_name)
 
         # Correct reductions over the sharded dim
-        for node in list(chain):
-            if node in gram_set or not _reduction_includes_sharded_dim(node):
-                continue
+        for node in analysis.sharded_reductions:
             if _is_l2_norm_op(node):
                 # L2: global = sqrt(all_reduce_sum(local^2))
                 with graph.inserting_before(node.next):
@@ -539,18 +903,16 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
                 for user in list(node.users):
                     if user is not sq:
                         user.replace_input_with(node, corrected)
-            elif _is_reduction(node):
+            else:
                 _insert_all_reduce_wait(graph, node, info.group_name)
 
         # Result is already shard-sized, bypass split+getitem
-        pre_split = split_node.args[0]
-        if not isinstance(pre_split, fx.Node):
-            raise AssertionError(f"split input must be fx.Node, got {pre_split}")
         getitem_node.replace_all_uses_with(pre_split)
 
-        # Retrace meta["val"] for nodes whose shapes changed
+        # Retrace meta["val"] for nodes whose shapes changed; all rewritten
+        # users of info.entry_node strictly follow info.entry_node.
         affected: OrderedSet[fx.Node] = OrderedSet([replacement])
-        n = replacement.next
+        n = info.entry_node.next
         while n is not None and n is not split_node:
             if n.op == "call_function" and any(
                 inp in affected for inp in n.all_input_nodes
@@ -561,7 +923,7 @@ def decomp_gram_matrix_all_gather(gm: fx.GraphModule) -> fx.GraphModule:
 
         # entry_node may be the wait itself; dedup so we don't erase twice.
         for dead in OrderedSet(
-            [getitem_node, split_node, info.entry_node, info.wait_node, ag_node]
+            [*all_getitems, split_node, info.entry_node, info.wait_node, ag_node]
         ):
             if len(dead.users) == 0:
                 graph.erase_node(dead)
