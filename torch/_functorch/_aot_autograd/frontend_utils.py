@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import warnings
 from contextlib import contextmanager
 from typing import Any, cast, TYPE_CHECKING
@@ -21,7 +22,12 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from .. import config
 from .descriptors import BufferAOTInput, DifferentiableAOTInput, ParamAOTInput
 from .schemas import ActInputPath, AOTConfig, FakifiedFlatArgs
-from .utils import get_loaded_async_collective_tensor_type
+from .utils import (
+    get_loaded_async_collective_tensor_type,
+    saved_tensors_hooks_are_inlineable,
+    saved_tensors_hooks_input_keys,
+    top_saved_tensors_hooks,
+)
 
 
 if TYPE_CHECKING:
@@ -31,6 +37,7 @@ if TYPE_CHECKING:
     from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 
+log = logging.getLogger(__name__)
 static_inputs_log = torch._logging.getArtifactLogger(
     __name__, "cudagraph_static_inputs"
 )
@@ -239,12 +246,27 @@ def construct_fake_mode(
     return (fake_mode, shape_env)
 
 
+def _calls_untraced_autograd_function(mod: torch.fx.GraphModule) -> bool:
+    """Whether `mod` calls an autograd.Function that Dynamo put in the graph
+    without tracing it (``allow_in_graph``)."""
+    # Imported here: this module is imported before torch._dynamo.
+    from torch._dynamo.variables.misc import produce_trampoline_autograd_apply
+
+    return any(
+        node.op == "call_function"
+        and getattr(node.target, "_origin", None) is produce_trampoline_autograd_apply
+        for gm in mod.modules()
+        if isinstance(gm, torch.fx.GraphModule)
+        for node in gm.graph.nodes
+    )
+
+
 def _try_get_metadata_from_dynamo(
     mod: torch.nn.Module,
     param_keys: KeysView[str],
     full_args_num: int,
     full_args_descs: list[DifferentiableAOTInput],
-) -> tuple[list[torch._guards.Source | None] | None, list[int]]:
+) -> tuple[list[torch._guards.Source | None] | None, list[int], list[int]]:
     """
     Metadata is forwarded from Dynamo to AOTDispatch via special fields on GraphModule.
     We first verify that `mod` does come from Dynamo, then we handle cases where
@@ -253,6 +275,9 @@ def _try_get_metadata_from_dynamo(
     Returns:
         aot_autograd_arg_pos_to_source: used to dedup params and their guards
         static_input_indices: used to identify static inputs for cudagraphs
+        saved_tensors_hooks_input_indices: user-argument positions (not offset
+            by lifted params) of inputs whose mark for the inlined saved tensors
+            hooks takes effect (Dynamo keeps only those marks)
     """
     # Note [Assumption on Dynamo Metadata]
     # This function assumes a graph module from dynamo provides `dynamo_compiled_id`,
@@ -262,7 +287,7 @@ def _try_get_metadata_from_dynamo(
 
     if not (isinstance(mod, torch.fx.GraphModule) and "dynamo_compile_id" in mod.meta):
         # graph was not captured by dynamo
-        return None, []
+        return None, [], []
 
     if not hasattr(mod, "_param_name_to_source"):
         # is from export
@@ -271,7 +296,7 @@ def _try_get_metadata_from_dynamo(
             for i, node in enumerate(full_args_descs)
             if isinstance(node, (ParamAOTInput, BufferAOTInput))
         ]
-        return None, static_input_indices
+        return None, static_input_indices, []
 
     # We now know this came from dynamo, and (1) we care about guards,
     # so setting up aot_autograd_arg_pos_to_source for downstream dedup guards
@@ -284,6 +309,7 @@ def _try_get_metadata_from_dynamo(
 
     aot_autograd_arg_pos_to_source: list[torch._guards.Source | None] = []
     static_input_indices = []
+    input_marks: dict[int, str] = {}
     # Collect the new inputs lifted by aotdispatch
     for i, name in enumerate(param_keys):
         if name not in param_name_to_source:
@@ -331,12 +357,44 @@ def _try_get_metadata_from_dynamo(
             static_inputs_log.debug(
                 "Non-static input pos %s for source %s", actual_pos, source_name
             )
+        if mark := node.meta.get("tensor_dict", {}).get(
+            "_dynamo_saved_tensors_hooks_input"
+        ):
+            input_marks[pos] = mark
+
+    saved_tensors_hooks_input_indices: list[int] = []
+    if input_marks:
+        # Dynamo keeps a mark the hooks it traced under claim; the hooks inlined
+        # here must claim it too, since a backend may install others.
+        hooks = top_saved_tensors_hooks()
+        claimed_keys = (
+            saved_tensors_hooks_input_keys(hooks[0])
+            if saved_tensors_hooks_are_inlineable(hooks)
+            else frozenset()
+        )
+        # AOTAutograd traces such a Function as is, without the flags that keep
+        # the inputs it saves or stashes (see `_marked_inputs_kept_as_is`).
+        if claimed_keys and _calls_untraced_autograd_function(mod):
+            torch._logging.warning_once(
+                log,
+                "saved tensors hooks: marked inputs are treated as unmarked, "
+                "because the graph calls an autograd.Function that Dynamo does "
+                "not trace (allow_in_graph)",
+            )
+            claimed_keys = frozenset()
+        saved_tensors_hooks_input_indices = [
+            pos for pos, mark in input_marks.items() if mark in claimed_keys
+        ]
 
     if full_args_num != len(aot_autograd_arg_pos_to_source):
         raise AssertionError(
             f"full_args_num={full_args_num} != len(aot_autograd_arg_pos_to_source)={len(aot_autograd_arg_pos_to_source)}"
         )
-    return aot_autograd_arg_pos_to_source, static_input_indices
+    return (
+        aot_autograd_arg_pos_to_source,
+        static_input_indices,
+        saved_tensors_hooks_input_indices,
+    )
 
 
 @contextmanager

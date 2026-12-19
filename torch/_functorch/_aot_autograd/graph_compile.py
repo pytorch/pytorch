@@ -18,9 +18,9 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.utils._pytree as pytree
@@ -43,6 +43,7 @@ from torch._guards import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
@@ -68,7 +69,13 @@ from .autograd_cache import (
     should_use_remote_autograd_cache,
 )
 from .codegen import aggregate_runtime_wrapper_sources
-from .descriptors import AOTInput, AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
+from .descriptors import (
+    AOTInput,
+    AOTOutput,
+    ForwardTokenAOTInput,
+    PlainAOTInput,
+    PlainAOTOutput,
+)
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .input_output_analysis import (
     _storage_overlap_partition,
@@ -120,6 +127,7 @@ from .utils import (
     make_boxed_func,
     maybe_wrap_compiled_graph,
     simple_wraps,
+    storage_span,
     strict_zip,
     unlift_tokens,
 )
@@ -174,6 +182,9 @@ def maybe_skip_decompose(aot_config: AOTConfig) -> Generator[AOTConfig, None, No
 #
 # As for now in context we expose forward graph, backward graph and current saved node,
 # which contains node.meta with additional information about that fx.Node.
+# A saved tensor handed to the hooks for a graph input marked with
+# `torch._dynamo.mark_saved_tensors_hooks_input` has
+# node.meta["saved_tensors_hooks_input"] = True.
 # Warning: This API may change without backward compatibility.
 @contextmanager
 def _saved_tensor_hook_context(state: dict[str, Any]) -> Generator[None, None, None]:
@@ -1690,6 +1701,7 @@ def maybe_inline_graph_saved_tensors_hooks(
     inner_meta: ViewAndMutationMeta,
     aot_config: AOTConfig,
     static_input_indices: list[int],
+    marked_kept_as_is: set[AOTInput] | None = None,
 ) -> None:
     if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
         return
@@ -1785,6 +1797,123 @@ def maybe_inline_graph_saved_tensors_hooks(
         fw_g_inputs = fw_g.find_nodes(op="placeholder")
         exclude_set = {fw_g_inputs[i].name for i in static_input_indices}
 
+    def _filtered_out(saved: torch.fx.Node) -> bool:
+        return ((allow_set is not None) and (saved.name not in allow_set)) or (
+            (exclude_set is not None) and (saved.name in exclude_set)
+        )
+
+    # Saved tensors that are a marked input or a view of it (by graph lineage,
+    # see `_marked_input_of`, not by storage, which other inputs may share) and
+    # densely fill its storage reach the hooks in every mode, flagged with
+    # node.meta["saved_tensors_hooks_input"], unless their unpack hook changes
+    # their layout (see `_same_layout`). Dynamo marks only inputs that densely
+    # fill their storage. A view that covers only part of it is not handed
+    # over: the hooks would see it as if it owned its storage, so they could not
+    # restore the rest.
+    # A caller that did not decide on the joint graph which marked inputs must
+    # stay the user's tensor (see `_marked_inputs_kept_as_is`) hands none.
+    marked = (
+        set(aot_config.saved_tensors_hooks_input_indices or ())
+        if marked_kept_as_is is not None
+        else set()
+    )
+    marked_spans: dict[torch.fx.Node, Any] = {}
+    for n in fw_g.find_nodes(op="placeholder") if marked else ():
+        val = n.meta.get("val")
+        desc = n.meta.get("desc")
+        if (
+            isinstance(val, torch.Tensor)
+            and val.layout == torch.strided
+            and isinstance(desc, PlainAOTInput)
+            and desc.idx in marked
+            and desc not in (marked_kept_as_is or ())
+        ):
+            marked_spans[n] = storage_span(val)
+    # A marked input the forward graph writes to must stay the user's tensor,
+    # so it is treated as unmarked (AOTAutograd guards which inputs alias each
+    # other). With any write in backward (a backward input mutation `copy_`s
+    # into the saved input) no input is marked, so that this does not depend
+    # on how AOTAutograd tracks inputs mutated in backward; nor with in-place
+    # view ops (such as as_strided_), which make storage identity unreliable.
+    # Mutations AOTAutograd applies after the forward were found on the joint
+    # graph (see `_marked_inputs_kept_as_is`).
+    mutated: set[torch.fx.Node] = set()
+    reason = ""
+    if marked_spans:
+        written = _mutated_storages(fw_g)
+        bw_written = _mutated_storages(bw_g)
+        if written is None or bw_written is None:
+            mutated = set(marked_spans)
+            reason = "a write's target has no known storage"
+        elif bw_written:
+            mutated = set(marked_spans)
+            reason = "the compiled backward writes to inputs"
+        elif _changes_metadata(fw_module) or _changes_metadata(bw_module):
+            mutated = set(marked_spans)
+            reason = "a compiled graph changes tensor metadata in place"
+        else:
+            mutated = {
+                n
+                for n in marked_spans
+                if StorageWeakRef(n.meta["val"].untyped_storage()) in written
+            }
+            reason = "the compiled forward writes to them"
+    if mutated:
+        torch._logging.warning_once(
+            log,
+            "saved tensors hooks: marked inputs are treated as unmarked, because %s",
+            reason,
+        )
+    for n in mutated:
+        marked_spans.pop(n, None)
+    # Saved tensors hooked only because they are marked.
+    mark_only: set[str] = set()
+    not_owning: list[str] = []
+    saved_for_bw = cast(Sequence[torch.fx.Node], fw_outs_saved_for_bw)
+    for saved in saved_for_bw if marked_spans else ():
+        # A tensor stashed on an autograd.Function's ctx is read live in
+        # backward (no version check), so it must stay the user's tensor.
+        if not isinstance(saved, torch.fx.Node) or saved.meta.get(
+            "saved_tensor_with_no_vc_check", False
+        ):
+            continue
+        val = saved.meta.get("val")
+        if not (isinstance(val, torch.Tensor) and val.layout == torch.strided):
+            continue
+        marked_input = _marked_input_of(saved)
+        if (
+            marked_input is None
+            or marked_input not in marked_spans
+            or not torch._C._has_storage(val)
+            or StorageWeakRef(val.untyped_storage())
+            != StorageWeakRef(marked_input.meta["val"].untyped_storage())
+        ):
+            continue
+        span = marked_spans[marked_input]
+        if not (
+            statically_known_true(val.storage_offset() == 0)
+            and statically_known_true(storage_span(val) == span)
+            and is_non_overlapping_and_dense_or_false(val)
+        ):
+            not_owning.append(saved.name)
+            continue
+        saved.meta["saved_tensors_hooks_input"] = True
+        if _filtered_out(saved):
+            mark_only.add(saved.name)
+        if allow_set is not None:
+            allow_set.add(saved.name)
+        if exclude_set is not None:
+            exclude_set.discard(saved.name)
+    if not_owning:
+        counters["aot_autograd"]["saved_tensors_hooks_input_kept"] += len(not_owning)
+        torch._logging.warning_once(
+            log,
+            "saved tensors hooks: marked inputs or views of them are not handed "
+            "to the hooks as marked, because they do not densely fill the input's "
+            "storage from its beginning to its end",
+        )
+        log.debug("saved tensors hooks: not handed: %s", ", ".join(not_owning))
+
     if (allow_set is not None) and (not allow_set):
         # This means we have empty whitelist,
         # No donated (intermediate) saved.
@@ -1796,11 +1925,6 @@ def maybe_inline_graph_saved_tensors_hooks(
         structured_logs.append(f"mode:{mode}")
         structured_logs.append(f"allow_set:{allow_set}")
         structured_logs.append(f"exclude_set:{exclude_set}")
-
-    def _filtered_out(saved: torch.fx.Node) -> bool:
-        return ((allow_set is not None) and (saved.name not in allow_set)) or (
-            (exclude_set is not None) and (saved.name in exclude_set)
-        )
 
     hooked: set[torch.fx.Node] = {
         saved
@@ -1825,6 +1949,8 @@ def maybe_inline_graph_saved_tensors_hooks(
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     bw_order = {n: i for i, n in enumerate(bw_g.nodes)}
 
+    # Marked saved tensors whose unpack hook changes their layout.
+    changed_layout: list[str] = []
     # pyrefly: ignore [not-iterable]
     for saved in fw_outs_saved_for_bw:
         if _filtered_out(saved):  # type: ignore[arg-type]
@@ -1839,40 +1965,74 @@ def maybe_inline_graph_saved_tensors_hooks(
         def _get_extra_info() -> dict[str, Any]:
             return {"_fw_graph": fw_g, "_bw_graph": bw_g, "_node": saved}
 
-        with _saved_tensor_hook_context(_get_extra_info()):
-            pack_gm = prepare_hook_gm(aot_config, pack_hook_gm, (val,))
-            pack_g = pack_gm.graph
-            maybe_log_graph(
-                pack_gm,
-                f"saved_tensors_pack_hook {saved.name}",  # type: ignore[union-attr]
-                aot_config,
-                lambda: f"aot_saved_tensors_hooks_pack {saved.name}",  # type: ignore[union-attr]
-                structured_logs,
+        def _trace_pack() -> tuple[torch.fx.Graph, Any]:
+            with _saved_tensor_hook_context(_get_extra_info()):
+                pack_gm = prepare_hook_gm(aot_config, pack_hook_gm, (val,))
+                maybe_log_graph(
+                    pack_gm,
+                    f"saved_tensors_pack_hook {saved.name}",  # type: ignore[union-attr]
+                    aot_config,
+                    lambda: f"aot_saved_tensors_hooks_pack {saved.name}",  # type: ignore[union-attr]
+                    structured_logs,
+                )
+                # Extract pack_out_val from the traced graph's output-node meta.
+                # `pack_g` is what gets inlined into the joint graph below via
+                # `node_copy`, so its output meta uses the same symbols the
+                # inlined nodes carry -- no identity mismatch, no need to re-run
+                # the hook to get an "example value".
+                pack_out_val = pytree.tree_map_only(
+                    torch.fx.Node,
+                    lambda n: n.meta["val"],
+                    _materialize_fx_output_containers(
+                        pack_gm.graph.output_node().args[0]
+                    ),
+                )
+            requires_sc_handling = any(
+                is_traceable_wrapper_subclass(x)
+                for x in pytree.tree_leaves(pack_out_val)
             )
+            if requires_sc_handling:
+                raise NotImplementedError(
+                    "Tensor subclasses in GraphModule saved tensors hooks are not supported"
+                    "You can workaround it by manually returning subclass's inner tensors"
+                    " in the pack hook, and reconstructing the subclass in the unpack hook"
+                )
+            return pack_gm.graph, pack_out_val
 
-            # Extract pack_out_val from the traced graph's output-node meta.
-            # `pack_g` is what gets inlined into the joint graph below via
-            # `node_copy`, so its output meta uses the same symbols the
-            # inlined nodes carry -- no identity mismatch, no need to re-run
-            # the hook to get an "example value".
-            pack_out_args = _materialize_fx_output_containers(
-                pack_g.output_node().args[0]
-            )
-            pack_out_val = pytree.tree_map_only(
-                torch.fx.Node,
-                lambda n: n.meta["val"],
-                pack_out_args,
-            )
+        def _trace_unpack(pack_out_val: Any) -> torch.fx.Graph:
+            with _saved_tensor_hook_context(_get_extra_info()):
+                unpack_gm = prepare_hook_gm(aot_config, unpack_hook_gm, (pack_out_val,))
+                maybe_log_graph(
+                    unpack_gm,
+                    f"saved_tensors_unpack_hook {saved.name}",  # type: ignore[union-attr]
+                    aot_config,
+                    lambda: f"aot_saved_tensors_hooks_unpack {saved.name}",  # type: ignore[union-attr]
+                    structured_logs,
+                )
+            return unpack_gm.graph
 
-        requires_sc_handling = any(
-            is_traceable_wrapper_subclass(x) for x in pytree.tree_leaves(pack_out_val)
-        )
-        if requires_sc_handling:
-            raise NotImplementedError(
-                "Tensor subclasses in GraphModule saved tensors hooks are not supported"
-                "You can workaround it by manually returning subclass's inner tensors"
-                " in the pack hook, and reconstructing the subclass in the unpack hook"
-            )
+        pack_g, pack_out_val = _trace_pack()
+        unpack_g = None
+        if saved.meta.get("saved_tensors_hooks_input", False):  # type: ignore[union-attr]
+            # Whether a marked input is handed depends on what the unpack hook
+            # returns, so for it the unpack hook is traced first.
+            unpack_g = _trace_unpack(pack_out_val)
+            leaves = pytree.tree_leaves(unpack_g.output_node().args)
+            if (
+                len(leaves) == 1
+                and isinstance(leaves[0], torch.fx.Node)
+                and _same_layout(val, leaves[0].meta.get("val"))
+            ):
+                counters["aot_autograd"]["saved_tensors_hooks_input_handed"] += 1
+            else:
+                counters["aot_autograd"]["saved_tensors_hooks_input_kept"] += 1
+                changed_layout.append(saved.name)  # type: ignore[union-attr]
+                del saved.meta["saved_tensors_hooks_input"]  # type: ignore[union-attr]
+                if saved.name in mark_only:  # type: ignore[union-attr]
+                    fw_outs_packed_tensors.append(saved)
+                    continue
+                pack_g, pack_out_val = _trace_pack()
+                unpack_g = None
 
         # Install pack hook graph as eiplogue of fw_module.
         # Saved tensor output becomes input of pack hook graph.
@@ -1889,7 +2049,8 @@ def maybe_inline_graph_saved_tensors_hooks(
                 f"expected exactly 1 pack_g_input, got {len(pack_g_inputs)}"
             )
         env = {pack_g_inputs[0]: saved}
-        fw_pack_out_args = None
+        # A pack hook may return a falsy constant, such as None or 0.
+        fw_pack_out_args = no_output = object()
         saved_n = saved
         if not isinstance(saved_n, torch.fx.Node):
             raise AssertionError(f"saved tensor must be a Node, got {type(saved_n)}")
@@ -1911,7 +2072,7 @@ def maybe_inline_graph_saved_tensors_hooks(
                     fw_g.erase_node(new_n)
 
         env.clear()
-        if not fw_pack_out_args:
+        if fw_pack_out_args is no_output:
             raise AssertionError("fw_pack_out_args must not be empty")
         fw_outs_bw_ins_node_names = []
         for out_idx, _n in enumerate(pytree.tree_leaves(fw_pack_out_args)):
@@ -1958,16 +2119,8 @@ def maybe_inline_graph_saved_tensors_hooks(
         # Install unpack hook graph as a prologue of backward graph
         # Saved tensors inputs are replaced with packed tensors and packed sym scalars.
         # The saved tensors inputs usages in the graph are replaced with unpack hook graph outputs.
-        with _saved_tensor_hook_context(_get_extra_info()):
-            unpack_gm = prepare_hook_gm(aot_config, unpack_hook_gm, (pack_out_val,))
-            unpack_g = unpack_gm.graph
-            maybe_log_graph(
-                unpack_gm,
-                f"saved_tensors_unpack_hook {saved.name}",  # type: ignore[union-attr]
-                aot_config,
-                lambda: f"aot_saved_tensors_hooks_unpack {saved.name}",  # type: ignore[union-attr]
-                structured_logs,
-            )
+        if unpack_g is None:
+            unpack_g = _trace_unpack(pack_out_val)
 
         def find_saved_in_bw_inputs(
             bw_inputs: list[torch.fx.Node],
@@ -2084,6 +2237,14 @@ def maybe_inline_graph_saved_tensors_hooks(
     bw_ins_saved_syms = bw_new_ins[:_fw_num_s]
     bw_ins_saved_tensors = bw_new_ins[_fw_num_s : _fw_num_s + _fw_num_t]
 
+    if changed_layout:
+        torch._logging.warning_once(
+            log,
+            "saved tensors hooks: marked inputs or views of them are not handed "
+            "to the hooks as marked, because the unpack hook changes their layout "
+            "(see torch._dynamo.mark_saved_tensors_hooks_input)",
+        )
+        log.debug("saved tensors hooks: layout changed: %s", ", ".join(changed_layout))
     fw_t_names = [n.name for n in fw_outs_saved_tensors]
     bw_t_names = [n.name for n in bw_ins_saved_tensors]
     fw_s_names = [n.name for n in fw_outs_saved_syms]
@@ -2271,6 +2432,159 @@ def _log_fw_bw_graphs(
     return fw_module_str, bw_module_str
 
 
+def _marked_input_of(node: torch.fx.Node, /) -> torch.fx.Node | None:
+    """The placeholder that `node` is, or is a view of through view ops of their
+    first argument (including the outputs of multi-output ones, and
+    `_unsafe_view`, which aliases its input without saying so); None if
+    neither."""
+    while node.op == "call_function":
+        if node.target is operator.getitem:
+            src = node.args[0]
+            if not isinstance(src, torch.fx.Node) or src.op != "call_function":
+                return None
+            node = src
+        target = node.target
+        src = node.args[0] if node.args else None
+        if not (
+            isinstance(target, torch._ops.OpOverload)
+            and isinstance(src, torch.fx.Node)
+            and (
+                target is torch.ops.aten._unsafe_view.default
+                or (target.is_view and target._schema.arguments[0].alias_info)
+            )
+        ):
+            return None
+        node = src
+    return node if node.op == "placeholder" else None
+
+
+def _marked_inputs_kept_as_is(
+    joint_graph: torch.fx.Graph,
+    primals: list[torch.fx.Node],
+    input_info: list[Any],
+    marked: set[int],
+    /,
+) -> set[AOTInput]:
+    """The descriptors of the marked inputs (see
+    `torch._dynamo.mark_saved_tensors_hooks_input`) that must stay the user's
+    tensor, found on the joint graph, whose `primals` match `input_info` one
+    to one (the partitioner adds RNG state inputs after them): every marked
+    input if an input's metadata changes, those whose data is written in or
+    after the forward, and those that a Dynamo-traced autograd.Function saves
+    or stashes, itself or as a view, which its backward may read live (the
+    partitioner may save the input and recompute the view in backward, and
+    Inductor's joint graph passes may drop the view's flag)."""
+    descs: dict[torch.fx.Node, AOTInput] = {
+        n: desc
+        for n in primals
+        if isinstance(desc := n.meta.get("desc"), PlainAOTInput) and desc.idx in marked
+    }
+    if not descs:
+        return set()
+    if any(i.mutates_metadata for i in input_info):
+        kept = set(descs.values())
+        reason = "the forward changes an input's metadata"
+    else:
+        kept = {
+            descs[n]
+            for n, info in zip(primals, input_info)
+            if n in descs and info.mutates_data
+        }
+        reason = "the forward writes to them"
+    if kept:
+        torch._logging.warning_once(
+            log,
+            "saved tensors hooks: marked inputs are treated as unmarked, because %s",
+            reason,
+        )
+    for node in joint_graph.nodes:
+        if node.meta.get("saved_tensor_with_no_vc_check", False) or node.meta.get(
+            "autograd_function_saved_tensor", False
+        ):
+            read = _marked_input_of(node)
+            if read is not None and read in descs:
+                torch._logging.warning_once(
+                    log,
+                    "saved tensors hooks: a marked input that an autograd.Function "
+                    "saves or stashes is treated as unmarked",
+                )
+                kept.add(descs[read])
+    return kept
+
+
+def _mutated_storages(*graphs: torch.fx.Graph) -> set[StorageWeakRef] | None:
+    """The storages of the tensors that ops in `graphs` write to, or None if
+    some write's target has no known storage. Only `OpOverload` writes are
+    looked at, since these graphs are functionalized."""
+    storages = set()
+    for graph in graphs:
+        for node in graph.nodes:
+            op = node.target
+            if node.op != "call_function" or not isinstance(op, torch._ops.OpOverload):
+                continue
+            args, kwargs = node.args, node.kwargs
+            for i, arg in enumerate(op._schema.arguments):
+                # resize_storage_bytes_ frees or grows its argument's storage
+                # without marking it as written (see
+                # `fixme_incorrect_inductor_schema_op`).
+                if (arg.alias_info is None or not arg.alias_info.is_write) and not (
+                    i == 0 and op is torch.ops.inductor.resize_storage_bytes_.default
+                ):
+                    continue
+                value = args[i] if i < len(args) else kwargs.get(arg.name)
+                for leaf in pytree.tree_leaves(value):
+                    if not isinstance(leaf, torch.fx.Node):
+                        continue
+                    val = leaf.meta.get("val")
+                    if not (
+                        isinstance(val, torch.Tensor) and val.layout == torch.strided
+                    ):
+                        return None
+                    storages.add(StorageWeakRef(val.untyped_storage()))
+    return storages
+
+
+def _changes_metadata(module: torch.fx.GraphModule, /) -> bool:
+    """Whether `module` changes a tensor's metadata in place: an in-place view
+    op, or `shallow_copy_data_` (`y.data = x`), which is not tagged as one."""
+    return contain_metadata_mutation_ops(module) or any(
+        True
+        for _ in module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.shallow_copy_data_.default
+        )
+    )
+
+
+def _same_layout(a: torch.Tensor, b: Any, /) -> bool:
+    """Whether `b` is a plain strided tensor with the metadata of `a` that ops
+    can read: dtype, device, conjugate and negative bits, size, strides,
+    storage offset and storage size (that of `a`'s marked input, which `a`
+    spans)."""
+    if (
+        not isinstance(b, torch.Tensor)
+        or b.layout != torch.strided
+        or is_traceable_wrapper_subclass(b)
+        or not torch._C._has_storage(b)
+    ):
+        return False
+    if (a.dtype, a.device, a.is_conj(), a.is_neg(), a.dim()) != (
+        b.dtype,
+        b.device,
+        b.is_conj(),
+        b.is_neg(),
+        b.dim(),
+    ):
+        return False
+    pairs = [
+        *zip(a.size(), b.size()),
+        *zip(a.stride(), b.stride()),
+        (a.storage_offset(), b.storage_offset()),
+    ]
+    if StorageWeakRef(a.untyped_storage()) != StorageWeakRef(b.untyped_storage()):
+        pairs.append((storage_span(a), b.untyped_storage().nbytes()))
+    return all(statically_known_true(x == y) for x, y in pairs)
+
+
 def _partition_joint_graph_into_fw_bw(
     fx_g: torch.fx.GraphModule,
     joint_inputs: list[Any] | tuple[list[Any], list[Any]],
@@ -2279,7 +2593,7 @@ def _partition_joint_graph_into_fw_bw(
     aot_config: AOTConfig,
     # pyrefly: ignore [implicit-any]
     partition_fn: Callable,
-) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule, int]:
+) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule, int, set[AOTInput]]:
     # See Note: [Partitioner handling for Subclasses, Part 1]
     # See Note: [Recomputing subclass mutation handling]
     mutated_inp_runtime_indices = compute_inner_mutated_inp_indices_from_subclass_meta(
@@ -2325,6 +2639,12 @@ def _partition_joint_graph_into_fw_bw(
             and info.mutation_type == MutationType.MUTATED_OUT_GRAPH
         ):
             node.meta["aot_runtime_epilogue_input_mutation"] = True
+    marked_kept_as_is = _marked_inputs_kept_as_is(
+        fx_g.graph,
+        primals,
+        inner_input_info,
+        set(aot_config.saved_tensors_hooks_input_indices or ()),
+    )
 
     # fx_g's primals are the unwrapped inputs, whose static positions are in
     # inner_meta.
@@ -2346,7 +2666,7 @@ def _partition_joint_graph_into_fw_bw(
         fw_metadata.graphsafe_rng_state_index = rng_device.index
         fw_metadata.graphsafe_rng_device = rng_device
 
-    return fw_module, bw_module, num_inner_fwd_outputs
+    return fw_module, bw_module, num_inner_fwd_outputs, marked_kept_as_is
 
 
 def _joint_inputs_for_forward(
@@ -2640,7 +2960,7 @@ def _aot_stage2a_partition(
     with torch.no_grad():
         context = torch._C._DisableAutocast if disable_amp else nullcontext
         with context(), track_graph_compiling(aot_config, "joint"):
-            fw_module, bw_module, num_inner_fwd_outputs = (
+            fw_module, bw_module, num_inner_fwd_outputs, marked_kept_as_is = (
                 _partition_joint_graph_into_fw_bw(
                     fx_g,
                     joint_inputs,
@@ -2672,6 +2992,7 @@ def _aot_stage2a_partition(
                 inner_meta,
                 aot_config,
                 inner_meta.static_input_indices,
+                marked_kept_as_is,
             )
             num_fw_outs_saved_for_bw, num_symints_saved_for_bw = (
                 _categorize_saved_tensors_for_backward(

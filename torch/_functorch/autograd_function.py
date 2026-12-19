@@ -843,6 +843,13 @@ class AutogradFunctionApply(HigherOrderOperator):
                     if idx not in saved_for_backward_idx:
                         for proxy in _get_proxies(t):
                             proxy.node.meta["saved_tensor_with_no_vc_check"] = True
+                # Every tensor backward reads from forward, also one it gets from
+                # ctx.saved_tensors: eager backward may also read it live, through
+                # ctx attributes, other objects or globals, which tracing does not
+                # tell apart (see torch._dynamo.mark_saved_tensors_hooks_input).
+                for t in saved_values:
+                    for proxy in _get_proxies(t):
+                        proxy.node.meta["autograd_function_saved_tensor"] = True
 
                 return output
 
