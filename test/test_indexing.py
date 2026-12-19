@@ -2858,19 +2858,25 @@ class TestIndexingCUDA(TestCase):
         self, device, reduction_kind, grad_alignment
     ):
         self._skip_unless_sorted_index_add_arch()
-        num_indices = 1000000
+        # Non-multiple of 8 so the long first-pass scalar tail loop also runs.
+        num_indices = 1000003
         inner_size = 128
         if reduction_kind == "compact":
             index, _ = self._runs_of_512_index(num_indices, device)
         else:
             index = torch.zeros(num_indices, device=device, dtype=torch.int64)
         num_rows = int(index.max().item()) + 1
-        # A bf16 running sum of 512 equal values stalls at 256 * value.
-        feature_values = (
-            torch.arange(inner_size, device=device).remainder(4) + 1
-        ) * 0.25
-        grad = feature_values.to(torch.bfloat16).expand(num_indices, inner_size)
-        grad = grad.contiguous()
+        # In bf16, 1.0 + 2^-8 == 1.0, so any bf16 running sum stalls even
+        # inside an 8-way unrolled 512-row chunk (64 rows per partial lane),
+        # whereas fp32 accumulation gives 9.0 per 512-row chunk (exact in bf16)
+        # instead of 8.0. Set the 3 scalar-tail rows large enough that skipping
+        # the tail loop changes the bf16 output.
+        pos_in_chunk = torch.arange(num_indices, device=device) % 512
+        row_values = torch.zeros(num_indices, device=device, dtype=torch.bfloat16)
+        row_values[pos_in_chunk < 8] = 1.0
+        row_values[(pos_in_chunk >= 8) & (pos_in_chunk < 264)] = 1.0 / 256.0
+        row_values[-3:] = 64.0
+        grad = row_values.unsqueeze(1).expand(num_indices, inner_size).contiguous()
         if grad_alignment == "misaligned":
             grad = self._misaligned_copy(grad)
         source = torch.zeros(
@@ -2879,8 +2885,13 @@ class TestIndexingCUDA(TestCase):
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        counts = torch.bincount(index, minlength=num_rows).double()
-        expected = (counts.unsqueeze(1) * feature_values.double()).to(torch.bfloat16)
+        expected_rows = torch.zeros(num_rows, device=device, dtype=torch.float64)
+        expected_rows.index_add_(0, index, row_values.double())
+        expected = (
+            expected_rows.to(torch.bfloat16)
+            .unsqueeze(1)
+            .expand(num_rows, inner_size)
+        )
 
         ran_sorted = self._ran_sorted_index_add(
             lambda: source.index_select(0, index).backward(grad)
