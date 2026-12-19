@@ -516,6 +516,7 @@ endfunction()
 
 include(CheckCXXCompilerFlag)
 include(CheckCCompilerFlag)
+include(CheckCompilerFlag)
 include(CheckLinkerFlag)
 
 ##############################################################################
@@ -552,6 +553,15 @@ function(append_c_flag_if_supported flag outputvar)
 
     check_c_compiler_flag("${new_flag}" ${_FLAG_NAME})
     if(${_FLAG_NAME})
+        string(APPEND ${outputvar} " ${flag}")
+        set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+function(append_cuda_flag_if_supported flag outputvar)
+    string(MAKE_C_IDENTIFIER "HAS_CUDA${flag}" _has_flag)
+    check_compiler_flag(CUDA "${flag}" ${_has_flag})
+    if(${_has_flag})
         string(APPEND ${outputvar} " ${flag}")
         set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
     endif()
@@ -613,6 +623,33 @@ function(torch_optimize_layout_if_enabled tgt)
   endif()
 
   if(USE_LLVM_BOLT)
+    set(_bolt_compile_flags
+      "-fno-plt" # shows a perf boost in NVIDIA internal CI
+      "-fno-jump-tables" # disable jump tables since BOLT skips such functions
+      "-fno-reorder-blocks-and-partition" # required by BOLT when using GCC>=8
+    )
+    foreach(_flag IN LISTS _bolt_compile_flags)
+      set(_c_flag "")
+      append_c_flag_if_supported("${_flag}" _c_flag)
+      if(NOT "${_c_flag}" STREQUAL "")
+        target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C>:${_flag}>")
+      endif()
+
+      set(_cxx_flag "")
+      append_cxx_flag_if_supported("${_flag}" _cxx_flag)
+      if(NOT "${_cxx_flag}" STREQUAL "")
+        target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_flag}>")
+      endif()
+
+      if(USE_CUDA)
+        set(_cuda_flag "")
+        append_cuda_flag_if_supported("-Xcompiler=${_flag}" _cuda_flag)
+        if(NOT "${_cuda_flag}" STREQUAL "")
+          target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_flag}>")
+        endif()
+      endif()
+    endforeach()
+
     # BOLT needs --emit-relocs. This flag increases the binary size so we
     # scope it to bolt optimized targets rather than applying globally.
     target_link_options_if_supported(${tgt} "--emit-relocs")
