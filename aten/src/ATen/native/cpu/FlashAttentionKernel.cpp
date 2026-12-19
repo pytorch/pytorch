@@ -630,16 +630,6 @@ void cpu_flash_attention(
             qk_data,
             kvBlockSize);
         }
-        // Apply causal mask, fill unused with -inf
-        if (is_causal && num_keys - n <= kvSplitSize) {
-          for (const auto row : c10::irange(qBlockSize)) {
-            int64_t last_col = m + row - n;
-            accum_t* row_ptr = qk_data + row * kvBlockSize;
-            fill_stub(row_ptr + last_col + 1,
-                -std::numeric_limits<accum_t>::infinity(),
-                kvBlockSize - last_col - 1);
-          }
-        }
         // Update attention weights with attention mask
         // And apply scaling factor
         // qk <- qk * scaling + attn_mask
@@ -678,20 +668,28 @@ void cpu_flash_attention(
         // Update coefficients with Softmax
         accum_t tmp_max = 0, tmp_sum = 0, exp_tmp = 0;
         for (int64_t row = 0; row < qBlockSize; ++row) {
+          accum_t* qk_row = qk_data + row * kvBlockSize;
+          // The causal mask is applied after scaling: -inf * scale is NaN for
+          // scale == 0 and +inf for scale < 0.
+          int64_t num_unmasked = (is_causal && num_keys - n <= kvSplitSize)
+              ? std::min(m + row - n + 1, kvBlockSize)
+              : kvBlockSize;
           if (has_attn_mask) {
+            fill_stub(qk_row + num_unmasked,
+                -std::numeric_limits<accum_t>::infinity(),
+                kvBlockSize - num_unmasked);
             // max per row
             tmp_max = at::vec::reduce_all<accum_t>(
                 [](Vec& x, Vec& y) { return at::vec::maximum(x, y); },
-                qk_data + row * kvBlockSize,
+                qk_row,
                 kvBlockSize);
           } else {
             // apply scaling factor and max per row in fusion
             _mul_reduce_max_fusion_kernel(
-                qk_data + row * kvBlockSize,
-                scaling_factor,
-                kvBlockSize,
-                qk_data + row * kvBlockSize,
-                tmp_max);
+                qk_row, scaling_factor, num_unmasked, qk_row, tmp_max);
+            fill_stub(qk_row + num_unmasked,
+                -std::numeric_limits<accum_t>::infinity(),
+                kvBlockSize - num_unmasked);
           }
           tmp_max = qk_max_data[row] > tmp_max ? qk_max_data[row] : tmp_max;
           if (tmp_max == -std::numeric_limits<accum_t>::infinity()) {
