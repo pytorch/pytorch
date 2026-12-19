@@ -2977,6 +2977,69 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.tensor([1.0, 2.0, 3.0])
         self.assertEqual(f(x), x + 1)
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize(
+        "message",
+        [
+            subtest(None, name="default_msg"),
+            subtest("all must be positive", name="custom_msg"),
+            subtest('x must be "positive"\\n', name="quoted_msg"),
+            subtest("invalid\tvalue: \u03b1", name="tab_unicode_msg"),
+            subtest("x" * 300, name="long_msg"),
+        ],
+    )
+    @parametrize("backend", ["eager", "inductor"])
+    def test_check_tensor_all_no_graph_break(self, message, backend):
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            torch._check_tensor_all(x > 0, message)
+            return x + 1
+
+        x = torch.tensor([1.0, 2.0, 3.0])
+        self.assertEqual(f(x), x + 1)
+        self.assertEqual(cnt.frame_count, 1)
+        expected = re.escape(message or "Expected cond to be True")
+        with self.assertRaisesRegex(RuntimeError, expected):
+            f(torch.tensor([1.0, -2.0, 3.0]))
+        self.assertEqual(f(torch.empty(0)), torch.empty(0))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("message", ["", "a\x00b"])
+    @parametrize("backend", ["eager", "inductor"])
+    def test_check_tensor_all_message_matches_eager(self, message, backend):
+        def f(x):
+            torch._check_tensor_all(x > 0, message)
+            return x + 1
+
+        x = torch.tensor([1.0, -2.0, 3.0])
+        with self.assertRaises(RuntimeError) as eager_cm:
+            f(x)
+        with self.assertRaises(RuntimeError) as compiled_cm:
+            torch.compile(f, backend=backend)(x)
+        self.assertEqual(str(compiled_cm.exception), str(eager_cm.exception))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("inlined", [False, True])
+    def test_check_tensor_all_in_try_block(self, inlined):
+        def check(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+
+        def f(x):
+            try:
+                if inlined:
+                    check(x)
+                else:
+                    torch._check_tensor_all(x > 0, "all must be positive")
+            except RuntimeError:
+                return x - 1
+            return x + 1
+
+        compiled = torch.compile(f, backend="eager")
+        for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
+            self.assertEqual(compiled(x), f(x))
+
     def test_check_tensor_predicate_raises_clear_error(self):
         @torch.compile(backend="eager")
         def f(x):
@@ -22511,6 +22574,24 @@ class TestCustomFunction(torch.testing._internal.common_utils.TestCase):
 
 
 class MiscTestsDevice(torch._inductor.test_case.TestCase):
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("backend", ["eager", "inductor"])
+    def test_check_tensor_all_no_graph_break(self, device, backend):
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x + 1
+
+        x = torch.tensor([1.0, 2.0, 3.0], device=device)
+        self.assertEqual(f(x), x + 1)
+        self.assertEqual(cnt.frame_count, 1)
+        with self.assertRaisesRegex(RuntimeError, "all must be positive"):
+            f(torch.tensor([1.0, -2.0, 3.0], device=device))
+        self.assertEqual(f(x), x + 1)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_rand(self, device):
         cnts = torch._dynamo.testing.CompileCounter()
         device = device
