@@ -3053,10 +3053,10 @@ def destroy_process_group(
                                         groups including the default one will
                                         be destroyed.
 
-    If any ``TokenSwitchNCCL`` groups are active on the destroyed process
-    group(s), their collective NCCL EP teardown runs before backend shutdown.
-    If EP release fails, affected groups are aborted and the first EP release
-    error is re-raised after teardown completes.
+    If any NCCL EP groups are active on the destroyed process group(s), their
+    collective NCCL EP teardown runs before backend shutdown. If EP release
+    fails, affected groups are aborted and the first EP release error is
+    re-raised after teardown completes.
     """
     global _world
 
