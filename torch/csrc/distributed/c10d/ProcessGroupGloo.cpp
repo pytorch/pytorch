@@ -4,6 +4,7 @@
 
 #ifdef USE_C10D_GLOO
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/functional.h>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
@@ -1609,18 +1610,15 @@ class LambdaWork : public Work {
 bool canUseNativeReduceScatter(
     const at::Tensor& output,
     const at::Tensor& input,
-    const ReduceOp& reduceOp,
-    std::chrono::milliseconds timeout) {
+    const ReduceOp& reduceOp) {
+  // Timeouts are rank-local and must never select the collective. Limit the
+  // exchange to the floating types validated for local reduction. Gloo's
+  // math.h reduction loops use an int index within each destination chunk.
   const auto dtype = input.scalar_type();
-  if (timeout != kUnsetTimeout ||
-      (dtype != at::kFloat && dtype != at::kDouble) ||
-      input.device().type() != at::kCPU || output.device().type() != at::kCPU ||
-      input.layout() != at::kStrided || output.layout() != at::kStrided ||
-      input.dim() == 0 || input.numel() == 0 ||
-      input.numel() >
-          static_cast<int64_t>(
-              std::numeric_limits<int>::max() / input.element_size()) ||
-      output.numel() > std::numeric_limits<int>::max()) {
+  if ((dtype != at::kFloat && dtype != at::kDouble) || !input.is_cpu() ||
+      !output.is_cpu() || input.layout() != at::kStrided ||
+      output.layout() != at::kStrided || input.dim() == 0 ||
+      input.numel() == 0 || output.numel() > std::numeric_limits<int>::max()) {
     return false;
   }
   return reduceOp == ReduceOp::SUM || reduceOp == ReduceOp::AVG ||
@@ -1661,11 +1659,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
 
   void run() override {
     for (const auto i : c10::irange(inputs_.size())) {
-      if (inputs_[i].scalar_type() == at::kFloat) {
-        reduceScatter<float>(inputs_[i], outputs_[i]);
-      } else {
-        reduceScatter<double>(inputs_[i], outputs_[i]);
-      }
+      AT_DISPATCH_FLOATING_TYPES(
+          inputs_[i].scalar_type(), "gloo_reduce_scatter", [&] {
+            reduceScatter<scalar_t>(inputs_[i], outputs_[i]);
+          });
     }
   }
 
@@ -1738,14 +1735,27 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
       TORCH_CHECK_EQ(outputShape[j], inputShape[j]);
     }
     useNative &= canUseNativeReduceScatter(
-        outputTensors[i], inputTensors[i], opts.reduceOp, opts.timeout);
+        outputTensors[i], inputTensors[i], opts.reduceOp);
   }
-  // Alltoall reads its input. Only the in-place AllReduce fallback needs
-  // a private copy when the original storage is already contiguous.
   buffers.reserve(inputTensors.size());
-  for (const auto& input : inputTensors) {
+  for (const auto i : c10::irange(inputTensors.size())) {
+    // The worker reads contiguous inputs asynchronously. Snapshot any input
+    // an earlier output might overwrite before its exchange starts.
+    const auto& input = inputTensors[i];
+    if (!useNative) {
+      buffers.push_back(input.clone());
+      continue;
+    }
+    const bool overlaps = std::any_of(
+        outputTensors.begin(),
+        outputTensors.begin() + i,
+        [&](const auto& output) {
+          return at::get_overlap_status(input, output) !=
+              at::MemOverlapStatus::No;
+        });
     buffers.push_back(
-        useNative ? input.resolve_neg().contiguous() : input.clone());
+        overlaps ? input.clone(at::MemoryFormat::Contiguous)
+                 : input.resolve_neg().contiguous());
   }
   if (useNative) {
     const auto tag = nextTag();
@@ -2439,14 +2449,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
   // Uneven chunks still need the per-chunk AllReduce fallback.
   const auto& chunks = inputs[0];
   auto& output = outputs[0];
-  const auto maxElements = std::numeric_limits<int>::max() /
-      (static_cast<int64_t>(worldSize) * output.element_size());
-  if (output.numel() <= maxElements &&
-      std::all_of(chunks.begin(), chunks.end(), [&](const auto& chunk) {
+  if (std::all_of(chunks.begin(), chunks.end(), [&](const auto& chunk) {
         return chunk.dtype() == output.dtype() &&
             chunk.sizes() == output.sizes() &&
-            canUseNativeReduceScatter(
-                   output, chunk, opts.reduceOp, opts.timeout);
+            canUseNativeReduceScatter(output, chunk, opts.reduceOp);
       })) {
     auto flat = at::cat(chunks, 0);
     return reduce_scatter_single(output, flat, opts);
