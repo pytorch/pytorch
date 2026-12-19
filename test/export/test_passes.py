@@ -10,6 +10,7 @@ import operator
 import unittest
 from re import escape
 from unittest import mock
+from itertools import product
 
 import torch
 from functorch.experimental.control_flow import cond
@@ -599,6 +600,24 @@ class TestPasses(TestCase):
             op_overload = getattr(getattr(torch.ops.aten, name), overload)
             if torch.Tag.core in op_overload.tags and is_view_op(op_overload._schema):
                 self.assertIsNotNone(get_view_copy_of_view_op(op_overload._schema))
+
+    def test_replace_view_ops_slice_unbounded(self)->None:
+        class M(torch.nn.Module):
+            def forward(self, x, a, b):
+                return x[a.item(): b.item()]
+
+        inputs = (torch.randn(12, 6), torch.tensor(1), torch.tensor(5))
+        ep = torch.export.export(M(), inputs,  strict=False)
+        ep = ep._transform_do_not_use(ReplaceViewOpsWithViewCopyOpsPass())
+
+        (_expr, ) = [n.meta["val"].shape[0].node.expr for n in ep.graph.nodes if n.target == torch.ops.aten.slice_copy.Tensor]
+        _a, _b = [n.meta["val"].node.expr for n in ep.graph.nodes if n.target == torch.ops.aten.item.default]
+
+        for s, e in product(range(-13, 15, 3), range(-13, 15, 3)):
+            _r1 = M()(inputs[0], torch.tensor(s), torch.tensor(e)).shape[0]
+            _r2 = int(_expr.subs({_a:s, _b:e}))
+            with self.subTest(s=s, e=e):
+                self.assertEqual(_r1, _r2)
 
     def test_custom_obj_tuple_out(self):
         class MyModule(torch.nn.Module):
