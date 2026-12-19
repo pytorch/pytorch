@@ -7596,6 +7596,10 @@ class ShapeEnv:
             res = self.replace(k)
             if not res.is_number:
                 new_divisible.add(k)
+                # simplify() looks up the replaced Mod. Keep both names so
+                # an equivalent guard won't invalidate all FloorDiv axioms.
+                if isinstance(res, Mod) and res != k:
+                    new_divisible.add(res)
 
         self.divisible = new_divisible
         self._update_version_counter()
