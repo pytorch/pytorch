@@ -2225,6 +2225,26 @@ class DeviceCachingAllocator {
               format_size(alloc_size) + ".";
         }
       }
+#ifdef USE_ROCM
+      // On ROCm (e.g. RDNA 4 / gfx12xx with Resizable BAR on Linux kernels
+      // lacking amdgpu TLB-invalidation fix 566ed98e48be), enabling
+      // expandable_segments:True can silently corrupt live tensors (see
+      // pytorch/pytorch#204212). Avoid recommending it blindly in the OOM
+      // hint on ROCm.
+      constexpr const char* kExpandableSegmentsHint =
+          " If reserved but unallocated memory is large, see documentation for"
+          " Memory Management "
+          " (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)."
+          " Note: on ROCm, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+          " requires a kernel with amdgpu TLB invalidation fix 566ed98e48be"
+          " on RDNA 4 GPUs with Resizable BAR (see pytorch/pytorch#204212).";
+#else
+      constexpr const char* kExpandableSegmentsHint =
+          " If reserved but unallocated memory is large try setting"
+          " PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid"
+          " fragmentation.  See documentation for Memory Management "
+          " (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)";
+#endif
       TORCH_CHECK_WITH(
           OutOfMemoryError,
           false,
@@ -2260,10 +2280,7 @@ class DeviceCachingAllocator {
                        " number of streams); reduce it via"
                        " PYTORCH_CUDA_ALLOC_CONF expandable_segments_reserve /"
                        " expandable_segments_reserve_by_class.")
-              : " If reserved but unallocated memory is large try setting"
-                " PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid"
-                " fragmentation.  See documentation for Memory Management "
-                " (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+              : kExpandableSegmentsHint,
           expandable_reserve_msg,
           params.custom_allocator_failed
               ? " The custom allocator backing this MemPool returned nullptr."
