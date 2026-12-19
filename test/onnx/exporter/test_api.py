@@ -8,6 +8,8 @@ import io
 import logging
 import os
 
+import onnx
+
 from onnxscript import FLOAT, opset18 as op
 
 import torch
@@ -462,6 +464,43 @@ class TestExportAPIDynamo(common_utils.TestCase):
             dynamo=True,
         )
         onnx_testing.assert_onnx_program(onnx_program)
+
+
+class TestExportAPITorchScript(common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_sdpa_bool_mask_preserves_query_dtype(self):
+        class AttentionNorm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = torch.nn.LayerNorm(8)
+
+            def forward(self, x, mask):
+                attn = torch.nn.functional.scaled_dot_product_attention(
+                    x, x, x, attn_mask=mask
+                )
+                return self.norm(attn)
+
+        x = torch.randn(1, 2, 4, 8, dtype=torch.float16)
+        mask = torch.ones(4, 4, dtype=torch.bool).tril()
+        buffer = io.BytesIO()
+        torch.onnx.export(
+            AttentionNorm().half(),
+            (x, mask),
+            buffer,
+            dynamo=False,
+            opset_version=20,
+            do_constant_folding=False,
+        )
+        model = onnx.load_model_from_string(buffer.getvalue())
+        graph = onnx.shape_inference.infer_shapes(model).graph
+        norm = next(node for node in graph.node if node.op_type == "LayerNormalization")
+        norm_input = next(
+            value for value in graph.value_info if value.name == norm.input[0]
+        )
+        self.assertEqual(
+            norm_input.type.tensor_type.elem_type, onnx.TensorProto.FLOAT16
+        )
 
 
 class TestCustomTranslationTable(common_utils.TestCase):
