@@ -66,6 +66,8 @@ Tensor cartesian_prod(TensorList tensors) {
   if (tensors.size() == 1) {
     return tensors[0];
   }
+  TORCH_CHECK(
+      !tensors.empty(), "cartesian_prod expects a non-empty TensorList");
   std::vector<Tensor> grids = at::meshgrid(tensors, "ij");
   for(Tensor &t : grids) {
     t = t.flatten();

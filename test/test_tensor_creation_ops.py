@@ -1569,29 +1569,6 @@ class TestTensorCreation(TestCase):
         y = x[2:]
         self.assertEqual(int(y), 3)
 
-    def test_meshgrid_empty(self, device):
-        self.assertEqual(torch.meshgrid(indexing='ij'), ())
-        self.assertEqual(torch.meshgrid([], indexing='xy'), ())
-        self.assertEqual(torch.meshgrid(), ())
-        self.assertEqual(torch.meshgrid([]), ())
-        with self.assertRaisesRegex(RuntimeError,
-                                    'indexing must be one of "xy" or "ij"'):
-            torch.meshgrid(indexing='foo')
-        with self.assertRaisesRegex(RuntimeError,
-                                    'indexing must be one of "xy" or "ij"'):
-            torch.meshgrid([], indexing='foo')
-        with self.assertRaisesRegex(RuntimeError,
-                                    'indexing must be one of "xy" or "ij"'):
-            torch._refs.meshgrid([], indexing='foo')
-        aten_empty = torch.ops.aten.meshgrid([], indexing='ij')
-        self.assertEqual(aten_empty, [])
-        self.assertEqual(torch._refs.meshgrid([], indexing='ij'), aten_empty)
-
-        def scripted_meshgrid_empty():
-            return torch.meshgrid([], indexing='ij')
-
-        self.assertEqual(torch.jit.script(scripted_meshgrid_empty)(), ())
-
     def test_meshgrid_unsupported_indexing(self, device):
         with self.assertRaisesRegex(RuntimeError,
                                     'indexing must be one of "xy" or "ij"'):
@@ -1768,6 +1745,10 @@ class TestTensorCreation(TestCase):
         # test single input
         prod = torch.cartesian_prod(b)
         self.assertEqual(b, prod)
+
+        with self.assertRaisesRegex(
+                RuntimeError, "cartesian_prod expects a non-empty TensorList"):
+            torch.cartesian_prod()
 
     def test_combinations(self, device):
         a = torch.tensor([1, 2, 3], device=device)
@@ -3568,6 +3549,37 @@ class TestTensorCreationGeneric(TestCase):
     def test_uint64_scalar_constructor_rejects_negative(self):
         with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
             torch.tensor([-1], dtype=torch.uint64)
+
+    def test_meshgrid_empty(self):
+        for result in (
+            torch.meshgrid(indexing='ij'),
+            torch.meshgrid([], indexing='xy'),
+            torch.meshgrid(),
+            torch.meshgrid([]),
+        ):
+            self.assertIs(type(result), tuple)
+            self.assertEqual(result, ())
+        with self.assertRaisesRegex(RuntimeError,
+                                    'indexing must be one of "xy" or "ij"'):
+            torch.meshgrid(indexing='foo')
+        with self.assertRaisesRegex(RuntimeError,
+                                    'indexing must be one of "xy" or "ij"'):
+            torch.meshgrid([], indexing='foo')
+        with self.assertRaisesRegex(RuntimeError,
+                                    'indexing must be one of "xy" or "ij"'):
+            torch._refs.meshgrid([], indexing='foo')
+        aten_empty = torch.ops.aten.meshgrid([], indexing='ij')
+        self.assertEqual(aten_empty, [])
+        self.assertEqual(torch._refs.meshgrid([], indexing='ij'), aten_empty)
+        # No positional args: tensors == (), which the ref guard exists for.
+        self.assertEqual(torch._refs.meshgrid(indexing='ij'), aten_empty)
+
+        def scripted_meshgrid_empty():
+            return torch.meshgrid([], indexing='ij')
+
+        scripted = torch.jit.script(scripted_meshgrid_empty)()
+        self.assertIs(type(scripted), list)
+        self.assertEqual(scripted, [])
 
 class TestTensorCreationCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
