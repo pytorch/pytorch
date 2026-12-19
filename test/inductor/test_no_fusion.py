@@ -69,7 +69,13 @@ class NoFusionTests(TestCase):
         self.assertEqual(out, fn(*args))
 
     @skipCPUIf(True, "Triton GEMM templates are GPU-only")
-    @config.patch(max_autotune=True, max_autotune_gemm_backends="TRITON")
+    # Without benchmark_template_fusion the epilogue is fused unconditionally
+    # instead of only when the fused kernel benchmarks faster.
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="TRITON",
+        benchmark_template_fusion=False,
+    )
     def test_template_epilogue_not_fused(self, device):
         if not is_big_gpu():
             self.skipTest("Triton GEMM templates need a big GPU")
