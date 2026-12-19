@@ -78,12 +78,18 @@ class TestTokenSwitchAllocations(TestCase):
         token_grads, score_grads = token_switch._combine_backward_sync_fake(
             None, tokens, scores, 4, 2
         )
-        self.assertEqual(output.shape, (4, 512))
-        self.assertEqual(token_grads.shape, (4, 512))
-        self.assertTrue(torch.isnan(output).all())
-        self.assertTrue(torch.isnan(token_grads).all())
-        self.assertEqual(score_grads.shape, (4, 2))
-        self.assertEqual(torch.count_nonzero(score_grads), 0)
+        q_output = token_switch._combine_quantized_sync_fake(None, tokens, 4)
+        q_token_grads, q_score_grads = (
+            token_switch._combine_backward_quantized_sync_fake(
+                None, tokens, scores, 4, 2
+            )
+        )
+        for buf in (output, token_grads, q_output, q_token_grads):
+            self.assertEqual(buf.shape, (4, 512))
+            self.assertTrue(torch.isnan(buf).all())
+        for buf in (score_grads, q_score_grads):
+            self.assertEqual(buf.shape, (4, 2))
+            self.assertEqual(torch.count_nonzero(buf), 0)
 
     @parametrize("name", ["dispatch_quantized", "dispatch_backward"])
     def test_receive_initialization_schema_defaults_to_safe_padding(self, name):

@@ -140,12 +140,18 @@ class _NCCLEPObject(CustomClassBase):
 register_custom_class(_NCCLEPObject, typ="symbolic")
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class Routing:
-    _opaque_handle: _NCCLEPObject
+    handle: object
     topk_idx: torch.Tensor
-    layout: str = "flat"
-    _per_expert_token_counts: torch.Tensor | None = None
+    layout: str = "flat"  # "flat" | "expert_major"
+
+
+@dataclass(frozen=True, init=False, repr=False, eq=False, kw_only=True)
+class _NCCLRouting(Routing):
+    __slots__ = ("_opaque_handle", "_per_expert_token_counts")
+    _opaque_handle: _NCCLEPObject
+    _per_expert_token_counts: torch.Tensor | None
 
     def __init__(
         self,
@@ -153,19 +159,64 @@ class Routing:
         topk_idx: torch.Tensor,
         layout: str = "flat",
         *,
-        per_expert_token_counts: torch.Tensor | None = None,
-    ):
-        opaque_handle = (
-            handle if isinstance(handle, _NCCLEPObject) else _NCCLEPObject(handle)
-        )
-        object.__setattr__(self, "_opaque_handle", opaque_handle)
+        _opaque_handle: _NCCLEPObject | None = None,
+        _per_expert_token_counts: torch.Tensor | None = None,
+    ) -> None:
+        if _opaque_handle is not None and (
+            handle is _opaque_handle or handle is _opaque_handle.value
+        ):
+            opaque = _opaque_handle
+            counts = _per_expert_token_counts
+        else:
+            opaque = (
+                handle if isinstance(handle, _NCCLEPObject) else _NCCLEPObject(handle)
+            )
+            counts = None if _opaque_handle is not None else _per_expert_token_counts
+        object.__setattr__(self, "_opaque_handle", opaque)
+        object.__setattr__(self, "_per_expert_token_counts", counts)
         object.__setattr__(self, "topk_idx", topk_idx)
         object.__setattr__(self, "layout", layout)
-        object.__setattr__(self, "_per_expert_token_counts", per_expert_token_counts)
+
+    def __copy__(self) -> _NCCLRouting:
+        return self
 
     @property
-    def handle(self) -> object:
+    def handle(self) -> object:  # type: ignore[override]
         return self._opaque_handle.native()
+
+    def __repr__(self) -> str:
+        return (
+            f"_NCCLRouting(handle={self._opaque_handle!r}, "
+            f"topk_idx={self.topk_idx!r}, layout={self.layout!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _NCCLRouting:
+            return NotImplemented
+        return (
+            self._opaque_handle is other._opaque_handle
+            and self.topk_idx is other.topk_idx
+            and self.layout == other.layout
+            and self._per_expert_token_counts is other._per_expert_token_counts
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self._opaque_handle,
+                self.topk_idx,
+                self.layout,
+                self._per_expert_token_counts,
+            )
+        )
+
+
+def _nccl_opaque_handle(routing: Routing) -> _NCCLEPObject:
+    if not isinstance(routing, _NCCLRouting):
+        raise TypeError(
+            "TokenSwitchNCCL requires a routing created by TokenSwitchNCCL.create_routing"
+        )
+    return routing._opaque_handle
 
 
 @torch.library.custom_op(
@@ -188,18 +239,21 @@ def _create_routing_op(
     native_layouts = {"flat": ep.Layout.FLAT, "expert_major": ep.Layout.EXPERT_MAJOR}
     if layout not in native_layouts:
         raise ValueError(f"Unsupported NCCL EP routing layout: {layout}")
-    # Native code writes the counts; clone so this functional op leaves its input intact.
     counts = (
-        per_expert_token_counts.clone() if per_expert_token_counts is not None else None
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
     )
     handle = ep._NcclEpHandle.create(
-        group.native(), topk_idx, counts, native_layouts[layout], alignment
+        group.native(), topk_idx.contiguous(), counts, native_layouts[layout], alignment
     )
     return _NCCLEPObject(handle), counts
 
 
 @_create_routing_op.register_fake
 def _create_routing_fake(group, topk_idx, per_expert_token_counts, layout, alignment):
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP routing layout: {layout}")
     counts = (
         torch.empty_like(per_expert_token_counts)
         if per_expert_token_counts is not None
@@ -217,11 +271,19 @@ def _create_routing_fake(group, topk_idx, per_expert_token_counts, layout, align
         "(torch.distributed._token_switch._NCCLEPObject, Tensor?)"
     ),
 )
-def _update_routing_op(handle, topk_idx, per_expert_token_counts):
+def _update_routing_op(
+    handle: _NCCLEPObject,
+    topk_idx: torch.Tensor,
+    per_expert_token_counts: torch.Tensor | None,
+) -> tuple[_NCCLEPObject, torch.Tensor | None]:
     counts = (
-        per_expert_token_counts.clone() if per_expert_token_counts is not None else None
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
     )
-    _import_nccl_ep()._nccl_ep_update_handle(handle.value, topk_idx, counts)
+    _import_nccl_ep()._nccl_ep_update_handle(
+        handle.value, topk_idx.contiguous(), counts
+    )
     handle.versions[0] += 1
     return _NCCLEPObject(handle.value, handle.versions), counts
 
@@ -236,73 +298,12 @@ def _update_routing_fake(handle, topk_idx, per_expert_token_counts):
     return _NCCLEPObject(), counts
 
 
-@torch.library.custom_op(
-    "_nccl_ep::dispatch_out",
-    mutates_args=("out_tokens", "out_topk_weights", "out_topk_idx"),
-)
-def _dispatch_op(
-    handle: _NCCLEPObject,
-    tokens: torch.Tensor,
-    topk_weights: torch.Tensor,
-    out_tokens: torch.Tensor,
-    out_topk_weights: torch.Tensor | None,
-    out_topk_idx: torch.Tensor | None,
-) -> None:
-    _import_nccl_ep()._nccl_ep_dispatch(
-        handle.native(),
-        tokens,
-        topk_weights,
-        out_tokens,
-        out_topk_weights,
-        out_topk_idx,
-    )
-
-
-@torch.library.custom_op("_nccl_ep::combine_out", mutates_args=("out_tokens",))
-def _combine_op(
-    handle: _NCCLEPObject,
-    expert_tokens: torch.Tensor,
-    out_tokens: torch.Tensor,
-) -> None:
-    _import_nccl_ep()._nccl_ep_combine(handle.native(), expert_tokens, out_tokens)
-
-
-@torch.library.custom_op(
-    "_nccl_ep::dispatch_backward_out", mutates_args=("out_tokens",)
-)
-def _dispatch_backward_op(
-    handle: _NCCLEPObject,
-    grad_tokens: torch.Tensor,
-    out_tokens: torch.Tensor,
-) -> None:
-    _import_nccl_ep()._nccl_ep_dispatch_backward(
-        handle.native(), grad_tokens, out_tokens
-    )
-
-
-@torch.library.custom_op(
-    "_nccl_ep::combine_backward_out",
-    mutates_args=("out_tokens", "out_topk_weights"),
-)
-def _combine_backward_op(
-    handle: _NCCLEPObject,
-    grad_tokens: torch.Tensor,
-    grad_topk_weights: torch.Tensor,
-    out_tokens: torch.Tensor,
-    out_topk_weights: torch.Tensor,
-) -> None:
-    _import_nccl_ep()._nccl_ep_combine_backward(
-        handle.native(), grad_tokens, grad_topk_weights, out_tokens, out_topk_weights
-    )
-
-
-@_dispatch_op.register_fake
-@_combine_op.register_fake
-@_dispatch_backward_op.register_fake
-@_combine_backward_op.register_fake
-def _out_op_fake(*args, **kwargs) -> None:
-    # Output metadata is already supplied by the caller's buffers.
-    return None
+def _check_not_compiling_out() -> None:
+    if torch.compiler.is_compiling():
+        raise NotImplementedError(
+            "TokenSwitchNCCL out= calls are not supported under torch.compile; "
+            "use functional dispatch()/combine() without out= instead."
+        )
 
 
 @torch.library.custom_op(
@@ -331,18 +332,14 @@ def _dispatch_sync_op(
 
 
 @_dispatch_sync_op.register_fake
-def _dispatch_sync_fake(
-    handle, tokens, topk_weights, capacity, layout, *, initialize_tokens=True
-):
+def _dispatch_sync_fake(handle, tokens, topk_weights, capacity, layout):
     if layout not in ("flat", "expert_major"):
         raise ValueError(f"Unsupported NCCL EP dispatch layout: {layout}")
     weights_shape = (
         (capacity,) if layout == "expert_major" else (capacity, topk_weights.shape[1])
     )
-    # Callers opting out must mask unused receive rows.
-    allocate_tokens = tokens.new_zeros if initialize_tokens else tokens.new_empty
     return (
-        allocate_tokens(capacity, tokens.shape[1]),
+        tokens.new_zeros(capacity, tokens.shape[1]),
         topk_weights.new_zeros(weights_shape),
         tokens.new_full((capacity, topk_weights.shape[1]), -1, dtype=torch.int64)
         if layout == "flat"
@@ -433,24 +430,31 @@ def _dispatch_sync_setup_context(ctx, inputs, output):
     ctx.handle = handle
     ctx.num_tokens = tokens.shape[0]
     ctx.top_k = topk_weights.shape[1]
+    ctx.token_dtype = tokens.dtype
+    ctx.weight_dtype = topk_weights.dtype
     ctx.capacity = output[0].shape[0]
-    ctx.needs_weight_grad = ctx.needs_input_grad[2]
 
 
 def _dispatch_sync_backward(ctx, grad_tokens, grad_weights, grad_ids):
-    if not ctx.needs_weight_grad:
+    if grad_tokens is None:
+        raise NotImplementedError(
+            "TokenSwitch dispatch backward requires a gradient for received tokens"
+        )
+    grad_tokens = grad_tokens.to(ctx.token_dtype).contiguous()
+    if not ctx.needs_input_grad[2]:
         token_grads = _combine_sync_op(
-            ctx.handle, grad_tokens.contiguous(), ctx.num_tokens, ctx.capacity
+            ctx.handle, grad_tokens, ctx.num_tokens, ctx.capacity
         )
         return None, token_grads, None, None, None
     if grad_weights is None:
         raise NotImplementedError(
-            "TokenSwitch dispatch backward requires received topk_weights"
+            "TokenSwitch dispatch backward requires a gradient for received "
+            "topk_weights when topk_weights requires grad"
         )
     token_grads, weight_grads = _combine_backward_sync_op(
         ctx.handle,
-        grad_tokens.contiguous(),
-        grad_weights.contiguous(),
+        grad_tokens,
+        grad_weights.to(ctx.weight_dtype).contiguous(),
         ctx.num_tokens,
         ctx.top_k,
     )
@@ -462,7 +466,7 @@ def _combine_sync_setup_context(ctx, inputs, output):
     ctx.handle = handle
     ctx.expert_rows = expert_tokens.shape[0]
     ctx.expert_dtype = expert_tokens.dtype
-    ctx.capacity = max(capacity, ctx.expert_rows)
+    ctx.capacity = torch.sym_max(capacity, ctx.expert_rows)
 
 
 def _combine_sync_backward(ctx, grad_tokens):
@@ -481,7 +485,6 @@ _combine_sync_op.register_autograd(
 
 # Communication and routing updates share native state without data edges, so
 # keep them in program order. Ordering also keeps them out of rematerialization.
-# The mutating *_out ops cannot be registered as ordered effects.
 for _op in (
     _create_routing_op,
     _update_routing_op,
@@ -493,28 +496,148 @@ for _op in (
     _op.register_effect(torch.library.EffectType.ORDERED)
 
 
-def _validate_quantized_scales(tokens, scales, max_token_bytes=None):
-    if scales.ndim != 2 or tokens.ndim != 2 or scales.shape[0] != tokens.shape[0]:
-        raise ValueError("scales must be 2D with one row per token row")
-    if scales.dtype not in (
-        torch.uint8,
-        torch.float32,
-        torch.float16,
-        torch.bfloat16,
-        torch.float8_e4m3fn,
-        torch.float8_e5m2,
-    ):
-        raise ValueError("unsupported scale dtype")
+_QUANTIZED_SCALE_DTYPES = (
+    torch.uint8,
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
+
+
+def _validate_quantized_scales(
+    tokens: torch.Tensor,
+    scales: torch.Tensor,
+    max_token_bytes: int | None = None,
+) -> None:
+    compiling = torch.compiler.is_compiling()
+    torch._check_value(
+        scales.ndim == 2,
+        "scales must be 2D with one row per token row"
+        if compiling
+        else lambda: (
+            f"scales must be 2D with one row per token row, got tokens "
+            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
+        ),
+    )
+    torch._check_value(
+        tokens.ndim == 2,
+        "scales must be 2D with one row per token row"
+        if compiling
+        else lambda: (
+            f"scales must be 2D with one row per token row, got tokens "
+            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
+        ),
+    )
+    torch._check_value(
+        scales.shape[0] == tokens.shape[0],
+        "scales must be 2D with one row per token row"
+        if compiling
+        else lambda: (
+            f"scales must be 2D with one row per token row, got tokens "
+            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
+        ),
+    )
+    if scales.dtype not in _QUANTIZED_SCALE_DTYPES:
+        raise ValueError(
+            f"unsupported scale dtype {scales.dtype}; expected one of "
+            f"{_QUANTIZED_SCALE_DTYPES}"
+        )
     scale_row_bytes = scales.shape[1] * scales.element_size()
-    if not scales.is_contiguous() or scale_row_bytes == 0 or scale_row_bytes % 16:
-        raise ValueError("contiguous scale rows must be nonempty and 16-byte aligned")
+    torch._check_value(
+        scales.is_contiguous(),
+        "contiguous scale rows must be a positive multiple of 16 bytes"
+        if compiling
+        else lambda: (
+            f"contiguous scale rows must be a positive multiple of 16 bytes, "
+            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
+        ),
+    )
+    torch._check_value(
+        scale_row_bytes > 0,
+        "contiguous scale rows must be a positive multiple of 16 bytes"
+        if compiling
+        else lambda: (
+            f"contiguous scale rows must be a positive multiple of 16 bytes, "
+            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
+        ),
+    )
+    torch._check_value(
+        scale_row_bytes % 16 == 0,
+        "contiguous scale rows must be a positive multiple of 16 bytes"
+        if compiling
+        else lambda: (
+            f"contiguous scale rows must be a positive multiple of 16 bytes, "
+            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
+        ),
+    )
     if max_token_bytes is not None:
         token_row_bytes = tokens.shape[1] * tokens.element_size()
-        if token_row_bytes + scale_row_bytes > max_token_bytes:
-            raise ValueError(
+        torch._check_value(
+            token_row_bytes + scale_row_bytes <= max_token_bytes,
+            "quantized dispatch rows exceed max_token_bytes"
+            if compiling
+            else lambda: (
                 f"quantized dispatch rows are {token_row_bytes} + {scale_row_bytes} "
                 f"bytes, above max_token_bytes ({max_token_bytes})"
-            )
+            ),
+        )
+
+
+def _validate_combine_quantized_tokens(
+    tokens: torch.Tensor,
+    max_token_bytes: int | None = None,
+) -> None:
+    compiling = torch.compiler.is_compiling()
+    torch._check_value(
+        tokens.ndim == 2,
+        "MXFP8 combine requires 2D BF16 tokens"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine requires 2D BF16 tokens, got "
+            f"{tokens.dtype} {tuple(tokens.shape)}"
+        ),
+    )
+    torch._check_value(
+        tokens.dtype == torch.bfloat16,
+        "MXFP8 combine requires 2D BF16 tokens"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine requires 2D BF16 tokens, got "
+            f"{tokens.dtype} {tuple(tokens.shape)}"
+        ),
+    )
+    hidden_size = tokens.shape[1]
+    torch._check_value(
+        hidden_size > 0,
+        "MXFP8 combine hidden size must be a positive multiple of 512"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine hidden size must be a positive multiple of 512, "
+            f"got {hidden_size}"
+        ),
+    )
+    torch._check_value(
+        hidden_size % 512 == 0,
+        "MXFP8 combine hidden size must be a positive multiple of 512"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine hidden size must be a positive multiple of 512, "
+            f"got {hidden_size}"
+        ),
+    )
+    if max_token_bytes is not None:
+        row_bytes = hidden_size + hidden_size // 32
+        torch._check_value(
+            row_bytes <= max_token_bytes,
+            "MXFP8 combine rows exceed max_token_bytes"
+            if compiling
+            else lambda: (
+                f"MXFP8 combine rows are {row_bytes} bytes, above "
+                f"max_token_bytes ({max_token_bytes})"
+            ),
+        )
 
 
 @torch.library.custom_op(
@@ -549,9 +672,9 @@ def _dispatch_quantized_sync_op(
     received, weights, ids, received_scales = outputs
     _import_nccl_ep()._nccl_ep_dispatch_quantized(
         handle.native(),
-        tokens,
+        tokens.contiguous(),
         scales,
-        topk_weights,
+        topk_weights.contiguous(),
         received,
         received_scales,
         weights,
@@ -565,15 +688,20 @@ def _dispatch_quantized_sync_fake(
     handle, tokens, scales, topk_weights, capacity, layout, *, initialize_tokens=True
 ):
     _validate_quantized_scales(tokens, scales)
-    received, weights, ids = _dispatch_sync_fake(
-        handle,
-        tokens,
-        topk_weights,
-        capacity,
-        layout,
-        initialize_tokens=initialize_tokens,
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP dispatch layout: {layout}")
+    weights_shape = (
+        (capacity,) if layout == "expert_major" else (capacity, topk_weights.shape[1])
     )
-    return received, weights, ids, scales.new_zeros(capacity, scales.shape[1])
+    allocate_tokens = tokens.new_zeros if initialize_tokens else tokens.new_empty
+    return (
+        allocate_tokens(capacity, tokens.shape[1]),
+        topk_weights.new_zeros(weights_shape),
+        tokens.new_full((capacity, topk_weights.shape[1]), -1, dtype=torch.int64)
+        if layout == "flat"
+        else None,
+        scales.new_zeros(capacity, scales.shape[1]),
+    )
 
 
 @torch.library.custom_op("_nccl_ep::combine_quantized", mutates_args=())
@@ -583,17 +711,17 @@ def _combine_quantized_sync_op(
     num_tokens: int,
 ) -> torch.Tensor:
     output = _combine_quantized_sync_fake(handle, expert_tokens, num_tokens)
-    _import_nccl_ep()._nccl_ep_combine_quantized(handle.native(), expert_tokens, output)
+    _import_nccl_ep()._nccl_ep_combine_quantized(
+        handle.native(), expert_tokens.contiguous(), output
+    )
     return output
 
 
 @_combine_quantized_sync_op.register_fake
 def _combine_quantized_sync_fake(handle, expert_tokens, num_tokens):
-    if expert_tokens.ndim != 2 or expert_tokens.dtype != torch.bfloat16:
-        raise ValueError("MXFP8 combine requires 2D BF16 tokens")
-    if expert_tokens.shape[1] == 0 or expert_tokens.shape[1] % 512:
-        raise ValueError("MXFP8 combine hidden size must be a positive multiple of 512")
-    return expert_tokens.new_zeros(num_tokens, expert_tokens.shape[1])
+    _validate_combine_quantized_tokens(expert_tokens)
+    # Native MXFP8 combine writes every source row, including zero-contribution rows.
+    return expert_tokens.new_empty(num_tokens, expert_tokens.shape[1])
 
 
 @torch.library.custom_op("_nccl_ep::dispatch_backward_quantized", mutates_args=())
@@ -607,7 +735,7 @@ def _dispatch_backward_quantized_sync_op(
         handle, grad_tokens, scales, capacity
     )
     _import_nccl_ep()._nccl_ep_dispatch_backward_quantized(
-        handle.native(), grad_tokens, scales, *outputs
+        handle.native(), grad_tokens.contiguous(), scales, *outputs
     )
     return outputs
 
@@ -634,7 +762,10 @@ def _combine_backward_quantized_sync_op(
         handle, grad_tokens, grad_topk_weights, num_tokens, top_k
     )
     _import_nccl_ep()._nccl_ep_combine_backward_quantized(
-        handle.native(), grad_tokens, grad_topk_weights, *outputs
+        handle.native(),
+        grad_tokens.contiguous(),
+        grad_topk_weights.contiguous(),
+        *outputs,
     )
     return outputs
 
@@ -644,8 +775,26 @@ def _combine_backward_quantized_sync_fake(
     handle, grad_tokens, grad_topk_weights, num_tokens, top_k
 ):
     output = _combine_quantized_sync_fake(handle, grad_tokens, num_tokens)
-    if grad_topk_weights.dtype != torch.float32:
-        raise ValueError("routing-score gradients must use float32")
+    torch._check_value(
+        grad_topk_weights.dtype == torch.float32,
+        lambda: (
+            f"routing-score gradients must use float32, got {grad_topk_weights.dtype}"
+        ),
+    )
+    torch._check_value(
+        grad_topk_weights.ndim in (1, 2),
+        lambda: (
+            f"grad_topk_weights must be 1D or 2D with {grad_tokens.shape[0]} rows "
+            f"matching grad_tokens, got {tuple(grad_topk_weights.shape)}"
+        ),
+    )
+    torch._check_value(
+        grad_topk_weights.shape[0] == grad_tokens.shape[0],
+        lambda: (
+            f"grad_topk_weights must be 1D or 2D with {grad_tokens.shape[0]} rows "
+            f"matching grad_tokens, got {tuple(grad_topk_weights.shape)}"
+        ),
+    )
     return output, grad_topk_weights.new_zeros(num_tokens, top_k)
 
 
@@ -678,7 +827,8 @@ class _DispatchAutograd(torch.autograd.Function):
         )
         ctx.ts = ts
         ctx.routing = routing
-        ctx.needs_weight_grad = ctx.needs_input_grad[3]
+        ctx.token_dtype = tokens.dtype
+        ctx.weight_dtype = topk_weights.dtype
         ctx.has_received_weights = out_topk_weights is not None
         return out_tokens, out_topk_weights, out_topk_idx
 
@@ -686,28 +836,35 @@ class _DispatchAutograd(torch.autograd.Function):
     # pyrefly: ignore [bad-override]
     def backward(
         ctx: Any,
-        grad_out_tokens: torch.Tensor,
+        grad_out_tokens: torch.Tensor | None,
         grad_out_topk_weights: torch.Tensor | None,
         grad_out_topk_idx: torch.Tensor | None,
     ) -> tuple[None, None, torch.Tensor, torch.Tensor | None, None]:
-        if not ctx.has_received_weights or not ctx.needs_weight_grad:
+        if grad_out_tokens is None:
+            raise NotImplementedError(
+                "TokenSwitch dispatch backward requires a gradient for received tokens"
+            )
+        grad_out_tokens = grad_out_tokens.to(ctx.token_dtype).contiguous()
+        if not ctx.has_received_weights or not ctx.needs_input_grad[3]:
             grad_tokens = grad_out_tokens.new_zeros(
                 ctx.routing.topk_idx.shape[0], grad_out_tokens.shape[-1]
             )
-            ctx.ts._combine(ctx.routing, grad_out_tokens.contiguous(), grad_tokens)
+            ctx.ts._combine(ctx.routing, grad_out_tokens, grad_tokens)
             return None, None, grad_tokens, None, None
         if grad_out_topk_weights is None:
             raise NotImplementedError(
-                "TokenSwitch dispatch backward requires received topk_weights"
+                "TokenSwitch dispatch backward requires a gradient for received "
+                "topk_weights when topk_weights requires grad"
             )
+        grad_out_topk_weights = grad_out_topk_weights.to(ctx.weight_dtype).contiguous()
         grad_tokens = grad_out_tokens.new_zeros(
             ctx.routing.topk_idx.shape[0], grad_out_tokens.shape[-1]
         )
         grad_weights = grad_out_topk_weights.new_zeros(ctx.routing.topk_idx.shape)
         ctx.ts._dispatch_backward(
             ctx.routing,
-            grad_out_tokens.contiguous(),
-            grad_out_topk_weights.contiguous(),
+            grad_out_tokens,
+            grad_out_topk_weights,
             grad_tokens,
             grad_weights,
         )
@@ -929,8 +1086,18 @@ class TokenSwitchNCCL(TokenSwitch):
 
     The dispatch output layout is chosen per routing via
     :meth:`create_routing`'s ``layout`` argument.
+    All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
+    rows, even when the actual receive count is smaller. ``num_experts``,
+    ``max_dispatch_tokens_per_rank``, ``max_recv_tokens_per_rank``, and
+    ``max_token_bytes`` must lie in ``(0, UINT_MAX]``, ``num_experts`` must be
+    divisible by the process group world size with
+    ``ncclTeamLsa(comm).nRanks * (num_experts // world_size)`` a multiple of 4
+    (for example, 4 experts per rank), and dispatch/combine token rows and
+    storage pointers must be 16-byte aligned.
 
     Callers must serialize conflicting host access to mutable routing state.
+    ``ht_flow`` selects the NCCL EP high-throughput transport flow
+    (``"auto"``, ``"push_pull"``, or ``"pull_push"``).
     Native operations use the caller's current CUDA stream. Routing creation,
     updates, dispatch, combine and their backward passes share staging buffers
     across all routing handles in a group. Use one stream per group, or
@@ -1030,7 +1197,7 @@ class TokenSwitchNCCL(TokenSwitch):
         return (
             tokens.new_zeros(max_recv_tokens, H),
             topk_weights.new_zeros(max_recv_tokens, K),
-            tokens.new_zeros(max_recv_tokens, K, dtype=torch.int64),
+            tokens.new_full((max_recv_tokens, K), -1, dtype=torch.int64),
         )
 
     def create_routing(
@@ -1044,7 +1211,8 @@ class TokenSwitchNCCL(TokenSwitch):
         """Create expert routing for this phase; pass to :meth:`dispatch` / :meth:`combine`.
 
         ``layout`` (required) controls the dispatch output memory layout:
-        ``"flat"`` or ``"expert_major"``.
+        ``"flat"`` or ``"expert_major"``. ``alignment`` sets the row-count
+        alignment per local expert in ``"expert_major"`` layout (default ``1``).
         """
         if layout not in self._layout_map:
             raise ValueError(
@@ -1059,11 +1227,11 @@ class TokenSwitchNCCL(TokenSwitch):
         )
         if per_expert_token_counts is not None:
             per_expert_token_counts.copy_(counts)
-        return Routing(
+        return _NCCLRouting(
             handle=handle,
             topk_idx=topk_idx,
             layout=layout,
-            per_expert_token_counts=per_expert_token_counts,
+            _per_expert_token_counts=per_expert_token_counts,
         )
 
     def update_routing(
@@ -1084,18 +1252,19 @@ class TokenSwitchNCCL(TokenSwitch):
         In a torch.compile region that updates routing, use the functional
         dispatch and combine calls so the compiler preserves their ordering.
         """
+        opaque_handle = _nccl_opaque_handle(routing)
         if per_expert_token_counts is None and routing.layout == "flat":
             per_expert_token_counts = routing._per_expert_token_counts
         handle, counts = _update_routing_op(
-            routing._opaque_handle, topk_idx, per_expert_token_counts
+            opaque_handle, topk_idx, per_expert_token_counts
         )
         if per_expert_token_counts is not None:
             per_expert_token_counts.copy_(counts)
-        return Routing(
+        return _NCCLRouting(
             handle=handle,
             topk_idx=topk_idx,
             layout=routing.layout,
-            per_expert_token_counts=per_expert_token_counts,
+            _per_expert_token_counts=per_expert_token_counts,
         )
 
     def _dispatch(
@@ -1107,15 +1276,19 @@ class TokenSwitchNCCL(TokenSwitch):
         out_topk_weights: torch.Tensor | None,
         out_topk_idx: torch.Tensor | None,
     ) -> None:
+        _check_not_compiling_out()
         capacity = self._max_recv_tokens_per_rank
         for tensor in (out_tokens, out_topk_weights, out_topk_idx):
-            if tensor is not None and tensor.ndim > 0 and tensor.shape[0] < capacity:
-                raise ValueError(
-                    f"NCCL EP dispatch outputs require at least {capacity} rows "
-                    f"(max_recv_tokens_per_rank), got {tensor.shape[0]}"
+            if tensor is not None and tensor.ndim > 0:
+                torch._check_value(
+                    tensor.shape[0] >= capacity,
+                    lambda t=tensor: (
+                        f"NCCL EP dispatch outputs require at least {capacity} rows "
+                        f"(max_recv_tokens_per_rank), got {t.shape[0]}"
+                    ),
                 )
-        _dispatch_op(
-            routing._opaque_handle,
+        _import_nccl_ep()._nccl_ep_dispatch(
+            _nccl_opaque_handle(routing).native(),
             tokens,
             topk_weights,
             out_tokens,
@@ -1129,8 +1302,9 @@ class TokenSwitchNCCL(TokenSwitch):
         expert_tokens: torch.Tensor,
         out_tokens: torch.Tensor,
     ) -> None:
-        _combine_op(
-            routing._opaque_handle,
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_combine(
+            _nccl_opaque_handle(routing).native(),
             expert_tokens,
             out_tokens,
         )
@@ -1141,7 +1315,10 @@ class TokenSwitchNCCL(TokenSwitch):
         grad_tokens: torch.Tensor,
         out_expert_grads: torch.Tensor,
     ) -> None:
-        _dispatch_backward_op(routing._opaque_handle, grad_tokens, out_expert_grads)
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_dispatch_backward(
+            _nccl_opaque_handle(routing).native(), grad_tokens, out_expert_grads
+        )
 
     def _dispatch_backward(
         self,
@@ -1151,8 +1328,9 @@ class TokenSwitchNCCL(TokenSwitch):
         out_token_grads: torch.Tensor,
         out_topk_weight_grads: torch.Tensor,
     ) -> None:
-        _combine_backward_op(
-            routing._opaque_handle,
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_combine_backward(
+            _nccl_opaque_handle(routing).native(),
             grad_recv_tokens,
             grad_recv_topk_weights,
             out_token_grads,
@@ -1173,14 +1351,20 @@ class TokenSwitchNCCL(TokenSwitch):
             return super().dispatch(routing, tokens, topk_weights, out=out)
         if max_recv_tokens is None:
             raise ValueError("max_recv_tokens is required when out= is not provided")
-        if max_recv_tokens < self._max_recv_tokens_per_rank:
-            raise ValueError(
-                f"NCCL EP dispatch outputs require at least "
-                f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
-                f"got {max_recv_tokens}"
-            )
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
         return _dispatch_sync_op(
-            routing._opaque_handle,
+            _nccl_opaque_handle(routing),
             tokens,
             topk_weights,
             max_recv_tokens,
@@ -1197,7 +1381,7 @@ class TokenSwitchNCCL(TokenSwitch):
         if out is not None:
             return super().combine(routing, expert_tokens, out=out)
         return _combine_sync_op(
-            routing._opaque_handle,
+            _nccl_opaque_handle(routing),
             expert_tokens,
             routing.topk_idx.shape[0],
             self._max_recv_tokens_per_rank,
@@ -1213,20 +1397,30 @@ class TokenSwitchNCCL(TokenSwitch):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Forward physical token and scale rows without converting their values.
 
-        Scales may contain an arbitrary aligned row width, including opaque
-        sideband bytes. This raw transport has no autograd formula. A logical
+        Returns ``(received, weights, ids, received_scales)``. ``scales`` must
+        be 2D, contiguous, 16-byte row-aligned, and have a supported scale
+        dtype (``uint8``, ``float32``, ``float16``, ``bfloat16``,
+        ``float8_e4m3fn``, or ``float8_e5m2``); its width may carry arbitrary
+        aligned sideband bytes provided ``token_row_bytes + scale_row_bytes <=
+        max_token_bytes``. This raw transport has no autograd formula: a logical
         quantized training layer must define its own surrogate derivative and
         choose forward and backward transport independently.
         """
-        if max_recv_tokens < self._max_recv_tokens_per_rank:
-            raise ValueError(
-                f"NCCL EP dispatch outputs require at least "
-                f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
-                f"got {max_recv_tokens}"
-            )
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
         _validate_quantized_scales(tokens, scales, self._max_token_bytes)
         return _dispatch_quantized_sync_op(
-            routing._opaque_handle,
+            _nccl_opaque_handle(routing),
             tokens,
             scales,
             topk_weights,
@@ -1241,11 +1435,15 @@ class TokenSwitchNCCL(TokenSwitch):
     ) -> torch.Tensor:
         """Combine BF16 rows using native MXFP8 communication.
 
-        The native expert-major local-permute path quantizes internally and
-        returns BF16. This raw operation has no implicit autograd formula.
+        Requires 2D BF16 ``expert_tokens`` with hidden size ``H % 512 == 0``
+        and ``H + H // 32 <= max_token_bytes``, and is incompatible with
+        ``ht_flow="pull_push"``. The native expert-major local-permute path
+        quantizes internally and returns BF16. This raw operation has no
+        implicit autograd formula.
         """
+        _validate_combine_quantized_tokens(expert_tokens, self._max_token_bytes)
         return _combine_quantized_sync_op(
-            routing._opaque_handle,
+            _nccl_opaque_handle(routing),
             expert_tokens,
             routing.topk_idx.shape[0],
         )
@@ -1257,16 +1455,26 @@ class TokenSwitchNCCL(TokenSwitch):
         scales: torch.Tensor,
         max_recv_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Redispatch raw token-gradient and scale rows without score metadata."""
-        if max_recv_tokens < self._max_recv_tokens_per_rank:
-            raise ValueError(
-                f"NCCL EP dispatch outputs require at least "
-                f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
-                f"got {max_recv_tokens}"
-            )
+        """Reverse :meth:`combine_quantized` using quantized dispatch transport.
+
+        Redispatches raw token-gradient and scale rows without score metadata,
+        returning ``(grad_data, grad_scales)``.
+        """
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
         _validate_quantized_scales(grad_tokens, scales, self._max_token_bytes)
         return _dispatch_backward_quantized_sync_op(
-            routing._opaque_handle, grad_tokens, scales, max_recv_tokens
+            _nccl_opaque_handle(routing), grad_tokens, scales, max_recv_tokens
         )
 
     def combine_backward_quantized(
@@ -1275,9 +1483,17 @@ class TokenSwitchNCCL(TokenSwitch):
         grad_tokens: torch.Tensor,
         grad_topk_weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return BF16 token gradients and FP32 scores in one MXFP8 combine."""
+        """Reverse :meth:`dispatch_quantized` using MXFP8 combine transport.
+
+        Returns BF16 token gradients and FP32 routing-score gradients in one
+        MXFP8 combine. Requires 2D BF16 ``grad_tokens`` with ``H % 512 == 0``
+        and ``H + H // 32 <= max_token_bytes``, FP32 ``grad_topk_weights``
+        matching ``grad_tokens.shape[0]``, and is incompatible with
+        ``ht_flow="pull_push"``.
+        """
+        _validate_combine_quantized_tokens(grad_tokens, self._max_token_bytes)
         return _combine_backward_quantized_sync_op(
-            routing._opaque_handle,
+            _nccl_opaque_handle(routing),
             grad_tokens,
             grad_topk_weights,
             routing.topk_idx.shape[0],
