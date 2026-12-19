@@ -778,8 +778,22 @@ def _unlift_exported_program_lifted_states(
         node.target: node for node in ep.graph.nodes if node.op == "placeholder"
     }
 
+    orig_placeholder_names = [
+        node.name for node in ep.graph.nodes if node.op == "placeholder"
+    ]
+
     new_gm = torch.fx.GraphModule(ep.graph_module, copy.deepcopy(ep.graph))
     new_gm.meta.update(ep.graph_module.meta)
+    # deepcopy re-derives node names, so a placeholder whose name shadows a
+    # Python builtin (e.g. a user input named "max") is renamed ("max_1"), while
+    # the signature still refers to the original name.
+    placeholder_renames = {
+        old_name: node.name
+        for old_name, node in zip(
+            orig_placeholder_names, new_gm.graph.find_nodes(op="placeholder")
+        )
+        if old_name != node.name
+    }
     ep = copy.copy(ep)
     ep._graph_signature = ExportGraphSignature(
         ep._graph_signature.input_specs, ep._graph_signature.output_specs
@@ -809,19 +823,19 @@ def _unlift_exported_program_lifted_states(
         for in_spec in ep.graph_signature.input_specs
     ]
 
-    mutated_outputs: list[str | None] = [
-        (
-            out_spec.target
-            if out_spec.kind
-            in (
-                OutputKind.BUFFER_MUTATION,
-                OutputKind.USER_INPUT_MUTATION,
-                OutputKind.PARAMETER_MUTATION,
+    mutated_outputs: list[str | None] = []
+    for out_spec in ep.graph_signature.output_specs:
+        if out_spec.kind == OutputKind.USER_INPUT_MUTATION:
+            mutated_outputs.append(
+                placeholder_renames.get(out_spec.target, out_spec.target)
             )
-            else None
-        )
-        for out_spec in ep.graph_signature.output_specs
-    ]
+        elif out_spec.kind in (
+            OutputKind.BUFFER_MUTATION,
+            OutputKind.PARAMETER_MUTATION,
+        ):
+            mutated_outputs.append(out_spec.target)
+        else:
+            mutated_outputs.append(None)
 
     for node in new_gm.graph.nodes:
         source_node = None
