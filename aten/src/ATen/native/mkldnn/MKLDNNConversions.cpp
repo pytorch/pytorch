@@ -282,12 +282,15 @@ static Tensor mkldnn_reorder_linear_weight(
   if (batch_size_opt.has_value()) {
     input_size = {batch_size_opt.value(), in_features};
   }
+  mkldnn::Attr op_attr;
+  set_fp16_reduced_precision_accumulation(op_attr, self.scalar_type());
   auto packed_desc = mkldnn::inner_product_forward_expected_weights_desc(
       {out_features, in_features},
       input_size,
       /* weight dtype */ dtype,
       /* src dtype */ dtype,
-      dnnl::prop_kind::forward_inference);
+      dnnl::prop_kind::forward_inference,
+      op_attr);
   mkldnn::MkldnnMemory result;
   result.init(packed_desc);
   result.feed_from(w);

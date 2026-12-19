@@ -174,6 +174,7 @@ mkldnn_gemm(
   }
   if (bf32_usable) op_attr.set_fpmath_mode(dnnl_fpmath_mode_bf16); // bf32 path
   if (tf32_usable) op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32); // tf32 path
+  if (fp16_usable) set_fp16_reduced_precision_accumulation(op_attr, at::kHalf);
 
   // NOTE: View as c-contiguous to avoid extra reordering in mkldnn
   // Use identity: C = AB <=> C^T = B^T A^T
@@ -395,6 +396,7 @@ void mkldnn_matmul(
   if (beta != 0.0f) op_attr = mkldnn::Attr::fuse_sum();
   if (bf32_usable) op_attr.set_fpmath_mode(dnnl_fpmath_mode_bf16); // bf32 path
   if (tf32_usable) op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32); // tf32 path
+  set_fp16_reduced_precision_accumulation(op_attr, mat1.scalar_type());
   // If alpha = 0, dose not need actually do gemm computation
   if (alpha == 0)
     return;
