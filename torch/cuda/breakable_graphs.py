@@ -14,6 +14,7 @@ from typing import Any, overload, TYPE_CHECKING, TypeGuard
 import torch
 
 from . import _gpu_trace
+from .graphs import graph as _graph
 
 
 if TYPE_CHECKING:
@@ -430,6 +431,13 @@ def force_no_graph() -> None:
     """
 
 
+class _SegmentGraph(_graph):
+    # Capture only records, so segments after a break skip the device-wide
+    # sync and cache flush that the first segment ran.
+    def _free_memory(self) -> None:
+        pass
+
+
 class _EagerSegment:
     r"""Eager replay step: a ``no_graph`` function and its recorded arguments,
     with ``replay()``/``reset()`` like :class:`torch.cuda.CUDAGraph`.
@@ -658,7 +666,8 @@ class breakable_graph:
 
     def _begin_segment(self) -> None:
         g = torch.cuda.CUDAGraph()
-        graph_ctx = torch.cuda.graph(
+        graph_cls = _SegmentGraph if self._had_break else torch.cuda.graph
+        graph_ctx = graph_cls(
             g,
             pool=self._capture_pool,
             stream=self._capture_stream,
