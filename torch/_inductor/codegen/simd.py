@@ -5442,7 +5442,9 @@ class SIMDScheduling(BaseScheduling):
             else:
                 if share_body:
                     if not isinstance(kernel, SIMDKernel):
-                        _log_body_not_reusable("a multi-kernel")
+                        _log_body_not_reusable(
+                            f"{type(kernel).__name__}, not a single SIMDKernel"
+                        )
                     # The body generated with placeholders need not be the flag-off
                     # kernel's, so the int32 version is generated again without them.
                     # A discarded build is not a generated kernel.
