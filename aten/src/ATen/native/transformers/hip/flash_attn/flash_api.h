@@ -200,6 +200,8 @@ mha_varlen_fwd_ck(
     std::optional<at::Tensor>&
         seqused_k, // b. If given, only this many elements of each batch
                    // element's keys are used.
+    const std::optional<at::Tensor>&
+        block_table_, // b x max_num_blocks_per_seq. k and v are paged when set.
     int max_seqlen_q,
     const int max_seqlen_k,
     const float p_dropout,
@@ -210,7 +212,8 @@ mha_varlen_fwd_ck(
     int window_size_right,
     const bool return_softmax,
     std::optional<at::Generator> gen_,
-    const std::optional<at::Tensor>& attn_bias_);
+    const std::optional<at::Tensor>& attn_bias_,
+    const int num_splits); // 0 picks the split count; > 1 needs block_table_
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd_ck(
     const at::Tensor& dout, // batch_size x seqlen_q x num_heads, x head_size_og
@@ -334,7 +337,7 @@ mha_varlen_fwd(
         seqused_k, // b. If given, only this many elements of each batch
                    // element's keys are used.
     std::optional<at::Tensor>&
-        block_table_, // Not used on ROCm. Keeping for parity with CUDA
+        block_table_, // Only consumed by the CK backend
     std::optional<at::Tensor>& alibi_slopes_, // num_heads or b x num_heads
     int max_seqlen_q,
     const int max_seqlen_k,
@@ -346,7 +349,8 @@ mha_varlen_fwd(
     int window_size_right,
     const float softcap,
     const bool return_softmax,
-    std::optional<at::Generator> gen_) {
+    std::optional<at::Generator> gen_,
+    int num_splits = 0) {
 #if defined(USE_ROCM_CK_SDPA)
   if (at::globalContext().getROCmFAPreferredBackend() ==
       at::ROCmFABackend::Ck) {
@@ -359,6 +363,7 @@ mha_varlen_fwd(
         cu_seqlens_q,
         cu_seqlens_k,
         seqused_k,
+        block_table_,
         max_seqlen_q,
         max_seqlen_k,
         p_dropout,
@@ -369,9 +374,13 @@ mha_varlen_fwd(
         ck_window_size(window_size_right),
         return_softmax,
         gen_,
-        dummy_attn_bias); // Not used in flash attention
+        dummy_attn_bias, // Not used in flash attention
+        num_splits);
   }
 #endif
+  TORCH_CHECK(
+      num_splits >= 0 && num_splits <= 1,
+      "num_splits must be 0 or 1 for the AOTriton backend");
   return mha_varlen_fwd_aot(
       q,
       k,

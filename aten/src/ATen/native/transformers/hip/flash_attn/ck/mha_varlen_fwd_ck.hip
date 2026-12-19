@@ -187,6 +187,135 @@ fmha_fwd_args get_ck_fmha_varlen_fwd_args(bool has_lse,
     return args;
 }
 
+fmha_fwd_splitkv_traits get_ck_fmha_varlen_fwd_splitkv_traits(const mask_info &mask,
+                                                             std::string dtype,
+                                                             int head_size)
+{
+    return fmha_fwd_splitkv_traits{head_size,
+                                   head_size,
+                                   dtype,
+                                   true, // is_group_mode
+                                   true, // is_v_rowmajor
+                                   false, // has_logits_soft_cap
+                                   mask.type,
+                                   bias_enum::no_bias,
+                                   true, // has_lse
+                                   false, // do_fp8_static_quant
+                                   false}; // has_sink
+}
+
+// Same split choice as the CK example runner (num_splits_heuristic): use one split
+// when the grid already fills the device, else the smallest split count within 85%
+// of the best wave efficiency.
+static int choose_num_splits(int batch, int num_heads, int max_seqlen_q, int max_splits)
+{
+    constexpr int kM0 = 64; // m tile of the generated split-KV kernels
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    const int blocks_per_cu = props->warpSize == 32 ? 4 : 2;
+    const int num_cus = props->multiProcessorCount * blocks_per_cu;
+    const int grid_blocks = batch * num_heads * ck_tile::integer_divide_ceil(max_seqlen_q, kM0);
+    if (grid_blocks == 0 || grid_blocks >= 0.8f * num_cus) { return 1; }
+    max_splits = std::min(max_splits, num_cus);
+    std::vector<float> efficiency;
+    float max_efficiency = 0.f;
+    for (int splits = 1; splits <= max_splits; ++splits) {
+        const float waves = float(grid_blocks * splits) / num_cus;
+        efficiency.push_back(waves / std::ceil(waves));
+        max_efficiency = std::max(max_efficiency, efficiency.back());
+    }
+    for (int splits = 1; splits <= max_splits; ++splits) {
+        if (efficiency[splits - 1] >= 0.85f * max_efficiency) { return splits; }
+    }
+    return 1;
+}
+
+fmha_fwd_splitkv_args get_ck_fmha_varlen_fwd_splitkv_args(const mask_info &mask,
+                                                          // sizes
+                                                          const int b,
+                                                          const int max_seqlen_q,
+                                                          const int h,
+                                                          const int h_k,
+                                                          const int d,
+                                                          const int num_splits,
+                                                          // device pointers
+                                                          const at::Tensor q,
+                                                          const at::Tensor k,
+                                                          const at::Tensor v,
+                                                          const at::Tensor seqlens_q,
+                                                          const at::Tensor seqlens_k,
+                                                          const std::optional<at::Tensor> &seqused_k,
+                                                          const at::Tensor block_table,
+                                                          at::Tensor out,
+                                                          at::Tensor softmax_lse,
+                                                          at::Tensor softmax_lse_accum,
+                                                          at::Tensor out_accum,
+                                                          float softmax_scale)
+{
+    // k, v: (num_blocks, page_block_size, nheads_k, d)
+    // lse_accum: (nheads, num_splits, total_q)
+    // out_accum: (nheads, num_splits, total_q, d)
+    fmha_fwd_splitkv_args args{};
+    args.q_ptr = q.data_ptr();
+    args.k_ptr = k.data_ptr();
+    args.v_ptr = v.data_ptr();
+    args.bias_ptr = nullptr;
+    args.lse_acc_ptr = softmax_lse_accum.data_ptr();
+    args.o_acc_ptr = out_accum.data_ptr();
+    args.lse_ptr = softmax_lse.data_ptr();
+    args.o_ptr = out.data_ptr();
+    args.block_table_ptr = block_table.data_ptr();
+    args.batch_stride_block_table = block_table.stride(0);
+    args.page_block_size = k.size(1);
+    args.is_gappy = false;
+    args.cache_batch_idx = nullptr;
+    args.seqstart_q_ptr = seqlens_q.data_ptr();
+    args.seqstart_k_ptr = seqlens_k.data_ptr();
+    args.seqlen_k_ptr = seqused_k.has_value() ? seqused_k->data_ptr() : nullptr;
+    args.sink_ptr = nullptr;
+    args.seqlen_q = q.size(0);
+    args.seqlen_k = 0;
+    args.batch = b;
+    args.max_seqlen_q = max_seqlen_q;
+    args.hdim_q = d;
+    args.hdim_v = d;
+    args.nhead_q = h;
+    args.nhead_k = h_k;
+    args.num_splits = num_splits;
+    args.scale_s = softmax_scale;
+    args.scale_p = 1;
+    args.scale_o = 1;
+    args.logits_soft_cap = 0.0f;
+    args.stride_q = q.stride(0);
+    args.stride_k = k.stride(1);
+    args.stride_v = v.stride(1);
+    args.stride_bias = 0;
+    args.stride_o_acc = out_accum.stride(2);
+    args.stride_o = out.stride(0);
+    args.nhead_stride_q = q.stride(1);
+    args.nhead_stride_k = k.stride(2);
+    args.nhead_stride_v = v.stride(2);
+    args.nhead_stride_bias = 0;
+    args.nhead_stride_lse = softmax_lse.stride(0);
+    args.nhead_stride_lse_acc = softmax_lse_accum.stride(0);
+    args.nhead_stride_o_acc = out_accum.stride(0);
+    args.nhead_stride_o = out.stride(1);
+    args.batch_stride_q = 0;
+    args.batch_stride_k = k.stride(0);
+    args.batch_stride_v = v.stride(0);
+    args.batch_stride_bias = 0;
+    args.batch_stride_lse = 0;
+    args.batch_stride_lse_acc = 0;
+    args.batch_stride_o_acc = 0;
+    args.batch_stride_o = 0;
+    args.split_stride_lse_acc = softmax_lse_accum.stride(1);
+    args.split_stride_o_acc = out_accum.stride(1);
+    args.window_size_left = mask.left;
+    args.window_size_right = mask.right;
+    args.sink_size = 0;
+    args.mask_type = static_cast<ck_tile::index_t>(mask.type);
+    return args;
+}
+
 // The CK group-mode kernel writes the dropout randval of sequence i, head h at
 // rows cu_seqlens_q[i] .. cu_seqlens_q[i+1] of the packed
 // {num_heads, total_q, max_seqlen_k} buffer, columns 0 .. len_k_i (seqused_k[i]
@@ -236,6 +365,7 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
                   const at::Tensor &cu_seqlens_q,  // b+1
                   const at::Tensor &cu_seqlens_k,  // b+1
                   std::optional<at::Tensor> &seqused_k,
+                  const std::optional<at::Tensor> &block_table_, // b x max_num_blocks_per_seq
                   int max_seqlen_q,
                   const int max_seqlen_k,
                   const float p_dropout,
@@ -246,7 +376,8 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
                   int window_size_right,
                   const bool return_dropout_randval,
                   std::optional<at::Generator> gen_,
-                  const std::optional<at::Tensor>& attn_bias_)
+                  const std::optional<at::Tensor>& attn_bias_,
+                  const int num_splits)
 {
     auto q_dtype = q.dtype();
     TORCH_CHECK(q_dtype == at::kHalf || q_dtype == at::kBFloat16,
@@ -263,9 +394,22 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     CHECK_DEVICE(cu_seqlens_q);
     CHECK_DEVICE(cu_seqlens_k);
 
-    // TODO - Support paged_KV
-    // const bool paged_KV = block_table_.has_value();
-    // TORCH_CHECK(!paged_KV, "CK does not support paged_KV yet");
+    const bool paged_KV = block_table_.has_value();
+    if (paged_KV) {
+        TORCH_CHECK(k.dim() == 4 && v.dim() == 4,
+                    "paged k and v must be (num_blocks, page_block_size, num_heads_k, head_size)");
+        TORCH_CHECK(seqused_k.has_value(), "CK paged KV requires seqused_k");
+        TORCH_CHECK(block_table_->dim() == 2, "block_table must be 2D");
+        TORCH_CHECK(block_table_->dtype() == at::kInt, "block_table must have dtype int32");
+        CHECK_DEVICE(block_table_.value());
+        TORCH_CHECK(block_table_->stride(-1) == 1, "block_table must have contiguous last dimension");
+        TORCH_CHECK(k.size(1) > 0 && k.size(1) % 128 == 0,
+                    "CK paged KV requires a positive page size that is a multiple of 128");
+        TORCH_CHECK(p_dropout == 0.f && !return_dropout_randval, "CK paged KV does not support dropout");
+        TORCH_CHECK(!attn_bias_.has_value(), "CK paged KV does not support attn_bias");
+    }
+    TORCH_CHECK(num_splits >= 0 && num_splits <= 128, "num_splits must be in [0, 128]");
+    TORCH_CHECK(paged_KV || num_splits <= 1, "CK supports num_splits > 1 only with paged KV");
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -278,10 +422,10 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     const int batch_size = cu_seqlens_q.numel() - 1;
     int num_heads = sizes[1];
     const int head_size_og = sizes[2];
-    const int num_heads_k = k.size(1);
-
-    const int max_num_blocks_per_seq = 0;
-    const int num_blocks = 0;
+    const int num_heads_k = paged_KV ? k.size(2) : k.size(1);
+    const int num_blocks = paged_KV ? k.size(0) : 0;
+    const int page_block_size = paged_KV ? k.size(1) : 0;
+    const int max_num_blocks_per_seq = paged_KV ? block_table_->size(1) : 0;
 
     if (max_seqlen_q == 1 && !attn_bias_.has_value()) { is_causal = false; }  // causal=true is the same as causal=false in this case
 
@@ -290,7 +434,7 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     // H/t Daniel Haziza
 
     const int total_q = q.size(0);
-    const int total_k = k.size(0);
+    const int total_k = paged_KV ? 0 : k.size(0);
 
     // batch_size is cu_seqlens_q.numel() - 1, so an empty cu_seqlens makes it negative.
     TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least one element");
@@ -318,8 +462,14 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
     CHECK_SHAPE(q, total_q, num_heads, head_size_og);
-    CHECK_SHAPE(k, total_k, num_heads_k, head_size_og);
-    CHECK_SHAPE(v, total_k, num_heads_k, head_size_og);
+    if (paged_KV) {
+        CHECK_SHAPE(k, num_blocks, page_block_size, num_heads_k, head_size_og);
+        CHECK_SHAPE(v, num_blocks, page_block_size, num_heads_k, head_size_og);
+        CHECK_SHAPE(block_table_.value(), batch_size, max_num_blocks_per_seq);
+    } else {
+        CHECK_SHAPE(k, total_k, num_heads_k, head_size_og);
+        CHECK_SHAPE(v, total_k, num_heads_k, head_size_og);
+    }
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
     if (seqused_k.has_value()) {
@@ -441,34 +591,70 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         ck_tile::stream_config stream_config{stream};
 
-        auto traits =
-            get_ck_fmha_varlen_fwd_traits(mask, q_dtype_str, head_size_8x, has_dropout, has_lse, attn_bias_.has_value());
+        if (paged_KV) {
+            TORCH_CHECK(has_lse, "CK paged KV always computes the softmax LSE");
+            const int splits = num_splits > 0
+                ? num_splits
+                : choose_num_splits(batch_size, num_heads, max_seqlen_q, 128);
+            auto f32_opts = opts.dtype(at::kFloat);
+            auto softmax_lse_accum = at::empty({num_heads, splits, total_q}, f32_opts);
+            auto out_accum = at::empty({num_heads, splits, total_q, head_size_8x}, f32_opts);
 
-        auto args =
-            get_ck_fmha_varlen_fwd_args(
-                has_lse,
-                return_dropout_randval,
-                mask,
-                batch_size,
-                max_seqlen_q,
-                num_heads,
-                num_heads_k,
-                head_size_8x,
-                q_padded,
-                k_padded,
-                v_padded,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                seqused_k,
-                attn_bias,
-                out,
-                softmax_lse,
-                p,
-                softmax_scale,
-                p_dropout,
-                drop_seed_offset);
-        float t = fmha_fwd(traits, args, stream_config);
-        TORCH_CHECK(t >= 0, "invalid argument for fmha_fwd");
+            auto splitkv_traits =
+                get_ck_fmha_varlen_fwd_splitkv_traits(mask, q_dtype_str, head_size_8x);
+            auto splitkv_args =
+                get_ck_fmha_varlen_fwd_splitkv_args(
+                    mask,
+                    batch_size,
+                    max_seqlen_q,
+                    num_heads,
+                    num_heads_k,
+                    head_size_8x,
+                    splits,
+                    q_padded,
+                    k_padded,
+                    v_padded,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    seqused_k,
+                    block_table_.value(),
+                    out,
+                    softmax_lse,
+                    softmax_lse_accum,
+                    out_accum,
+                    softmax_scale);
+            float t = fmha_fwd_splitkv(splitkv_traits, splitkv_args, stream_config);
+            TORCH_CHECK(t >= 0, "invalid argument for fmha_fwd_splitkv");
+        } else {
+            auto traits =
+                get_ck_fmha_varlen_fwd_traits(mask, q_dtype_str, head_size_8x, has_dropout, has_lse, attn_bias_.has_value());
+
+            auto args =
+                get_ck_fmha_varlen_fwd_args(
+                    has_lse,
+                    return_dropout_randval,
+                    mask,
+                    batch_size,
+                    max_seqlen_q,
+                    num_heads,
+                    num_heads_k,
+                    head_size_8x,
+                    q_padded,
+                    k_padded,
+                    v_padded,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    seqused_k,
+                    attn_bias,
+                    out,
+                    softmax_lse,
+                    p,
+                    softmax_scale,
+                    p_dropout,
+                    drop_seed_offset);
+            float t = fmha_fwd(traits, args, stream_config);
+            TORCH_CHECK(t >= 0, "invalid argument for fmha_fwd");
+        }
     }
     else {
         // No kernel ran. Both are empty when batch_size == 0; when only max_seqlen_k is 0
