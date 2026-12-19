@@ -24,10 +24,6 @@ from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
-    skipIfXpu,
-    subtest,
-    TEST_XPU,
-    xfailIf,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -188,7 +184,7 @@ class BaseLookupTableTest(TestCase):
         return config
 
 
-@unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU not available")
+@unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and triton")
 @instantiate_parametrized_tests
 class TestLookupTable(BaseLookupTableTest):
     """Consolidated tests for lookup table functionality"""
@@ -210,7 +206,6 @@ class TestLookupTable(BaseLookupTableTest):
             )
             self.assertEqual(result, {})
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_successful_lookup_with_template_filtering(self):
         """Test successful lookup that filters configs by template_id"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -267,7 +262,6 @@ class TestLookupTable(BaseLookupTableTest):
             )
             self.assertEqual(result, {})
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_validation_error(self):
         """Test validation error for invalid config"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -299,7 +293,6 @@ class TestLookupTable(BaseLookupTableTest):
             )
             self.assertEqual(result, {})  # Should return empty dict for CPU
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_multiple_calls_work(self):
         """Test that calling lookup functions multiple times works correctly"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -338,7 +331,6 @@ class TestLookupTable(BaseLookupTableTest):
             self.assertEqual(len(result3["triton"]), 1)
             self.assertEqual(len(result4["tma"]), 1)
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_batch_lookup_mixed_entries(self):
         """Test batch lookup where some templates have entries and others don't"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -371,20 +363,19 @@ class TestLookupTable(BaseLookupTableTest):
             self.assertEqual(result["triton"][0]["BLOCK_M"], 128)
             self.assertEqual(result["tma"][0]["BLOCK_M"], 256)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5442
     @parametrize(
         "config_hash,template_hash,expected_kept",
         [
             # Hash matching (config kept)
-            subtest(("hash123", "hash123", True), decorators=[xfailIf(TEST_XPU)]),
+            ("hash123", "hash123", True),
             # Hash mismatch (config filtered)
             ("hash123", "hash456", False),
             # Config without hash (config kept)
-            subtest((None, "hash123", True), decorators=[xfailIf(TEST_XPU)]),
+            (None, "hash123", True),
             # Template without hash (config kept)
-            subtest(("hash123", None, True), decorators=[xfailIf(TEST_XPU)]),
+            ("hash123", None, True),
             # Both None (config kept)
-            subtest((None, None, True), decorators=[xfailIf(TEST_XPU)]),
+            (None, None, True),
         ],
     )
     def test_template_hash_checking(self, config_hash, template_hash, expected_kept):
@@ -421,7 +412,6 @@ class TestLookupTable(BaseLookupTableTest):
                 # Config was filtered out due to hash mismatch
                 self.assertEqual(result, {})
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_template_hash_checking_disabled(self):
         """Test that hash checking is skipped when config flag is disabled"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -455,7 +445,6 @@ class TestLookupTable(BaseLookupTableTest):
             # template_hash should still be removed from returned config
             self.assertNotIn("template_hash", result["triton"][0])
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_template_hash_mixed_scenarios(self):
         """Test mixed hash scenarios with multiple configs"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -501,7 +490,6 @@ class TestLookupTable(BaseLookupTableTest):
             for config in result["triton"]:
                 self.assertNotIn("template_hash", config)
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     @parametrize(
         "config_hash,description",
         [
@@ -565,13 +553,13 @@ class TestLookupTable(BaseLookupTableTest):
         "table_has_device_key,lookup_device_matches,expected_found",
         [
             # Device-specific key in table, same device -> found
-            subtest((True, True, True), decorators=[xfailIf(TEST_XPU)]),
+            (True, True, True),
             # Device-specific key in table, different device -> not found
             (True, False, False),
             # Device-agnostic key in table, same device -> found
-            subtest((False, True, True), decorators=[xfailIf(TEST_XPU)]),
+            (False, True, True),
             # Device-agnostic key in table, different device -> found (device-agnostic)
-            subtest((False, False, True), decorators=[xfailIf(TEST_XPU)]),
+            (False, False, True),
         ],
     )
     def test_device_key_lookup_scenarios(
@@ -588,7 +576,7 @@ class TestLookupTable(BaseLookupTableTest):
         class TableKeyChoices(LookupTableChoices):
             @staticmethod
             def _get_device_key(device):
-                if device.type not in ["cuda", "xpu"]:
+                if device.type != GPU_TYPE:
                     return None
                 return "device_1"  # Always device_1 for table key generation
 
@@ -612,7 +600,7 @@ class TestLookupTable(BaseLookupTableTest):
             class TestChoices(LookupTableChoices):
                 @staticmethod
                 def _get_device_key(device):
-                    if device.type not in ["cuda", "xpu"]:
+                    if device.type != GPU_TYPE:
                         return None
                     return "device_1"
 
@@ -621,7 +609,7 @@ class TestLookupTable(BaseLookupTableTest):
             class TestChoices(LookupTableChoices):
                 @staticmethod
                 def _get_device_key(device):
-                    if device.type not in ["cuda", "xpu"]:
+                    if device.type != GPU_TYPE:
                         return None
                     return "device_2"
 
@@ -648,7 +636,6 @@ class TestLookupTable(BaseLookupTableTest):
                 lambda msg: f"{msg}\nShould return empty dict when expected_found={expected_found}",
             )
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_device_key_priority(self):
         """Test that device-specific keys take priority over device-agnostic keys"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -693,7 +680,6 @@ class TestLookupTable(BaseLookupTableTest):
                 "Should use device-specific config when both exist",
             )
 
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5442
     def test_make_lookup_key_variants(self):
         """Test the make_lookup_key_variants helper function"""
         kernel_inputs = self.create_mock_mm_kernel_inputs()
@@ -889,9 +875,6 @@ class BaseE2ELookupTableTest(BaseLookupTableTest):
 
 
 @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU not available")
-@skipIfXpu(
-    msg="Lookup table device key not supported on XPU: https://github.com/intel/torch-xpu-ops/issues/5443"
-)
 @instantiate_parametrized_tests
 class TestLookupTableE2E(BaseE2ELookupTableTest):
     """E2E tests for lookup table functionality"""
