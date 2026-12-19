@@ -175,8 +175,33 @@ single-GPU-to-TP memory savings.
 Both phases support `meta-llama/Llama-3.2-1B`, `Qwen/Qwen3-0.6B`, and
 `Qwen/Qwen3.5-0.8B`.
 
-Launch it with torchrun, one worker per GPU. `--only` is required and
-`WORLD_SIZE` must equal `N` on one node:
+```
+./benchmarks/dynamo/huggingface.py --performance --inference --bfloat16 \
+  --backend=inductor --nopython --disable-cudagraphs --hf-inference-mode=decode \
+  --tp-size=2 --prompt-length=1000 --decode-length=128 --batch-size=1 \
+  --only=Qwen/Qwen3-0.6B
+```
+
+Without torchrun, the script launches one `torchrun --standalone
+--nproc-per-node=N` worker group for each selected model (`--only`, or every
+supported model that passes `--filter`). Each group must exit successfully and
+report one row for its model with an accuracy status or a finite positive
+speedup and latency. If the group crashes, times out or leaves invalid output,
+the driver replaces that group's CSV and JSON results with a single failure
+row and its corresponding JSON metrics. Performance failures get zero speedup
+and latency. The driver continues through the remaining models, then exits
+unsuccessfully if any group failed. Reported
+accuracy statuses, including `fail_accuracy`, count as results. To judge them
+with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
+There is no checked-in TP baseline. The checker matches only model names, so a
+single-device CSV would silently compare different workloads.
+
+The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
+cleanup. Set `--timeout` below any outer job deadline and allow at least 60
+seconds for shutdown before forcibly stopping the driver.
+
+The script can also run as a torchrun worker directly, which
+requires `--only` and `WORLD_SIZE == N` on one node:
 
 ```
 torchrun --nproc-per-node=2 benchmarks/dynamo/huggingface.py --performance \
@@ -222,4 +247,5 @@ graphs are validated with it. It also rejects `--caching-precompile`,
 Multi-node runs, several TP groups, and other parallelism styles are
 unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `-dcpu` supports TP diagnostics with `--backend=eager` or
-`--backend=aot_eager`.
+`--backend=aot_eager`. Select a model with `--only` or pass `--no-skip`
+for a CPU sweep. The default CPU skip list excludes all TP models.
