@@ -257,6 +257,29 @@ def download_artifacts_and_extract_csvs(urls):
 
 def write_filtered_csvs(root_path, dataframes):
     for (suite, phase), df in dataframes.items():
+        if suite == TP_SUITE:
+            # Failed jobs also upload reports. Only a completed comparison can
+            # replace a known baseline, never a launcher or worker failure.
+            if not {"name", "accuracy", "phase", "tp_size"}.issubset(df.columns):
+                print(f"Warning: ignoring incomplete {suite} {phase} report")
+                continue
+            valid = (
+                (df["phase"] == phase)
+                & (df["tp_size"] == 2)
+                & df["accuracy"].isin(
+                    ["pass", "fail_accuracy", "eager_two_runs_differ"]
+                )
+                & df["name"].fillna("").str.strip().ne("")
+                & ~df["name"].duplicated(keep=False)
+            )
+            if not valid.all():
+                skipped = df.loc[~valid, "name"].tolist()
+                print(
+                    f"Warning: ignoring invalid {suite} {phase} results for {skipped}"
+                )
+                df = df.loc[valid].copy()
+            if df.empty:
+                continue
         out_fn = os.path.join(root_path, f"{suite}_{phase}.csv")
         # Read existing CSV and merge with new data to preserve entries
         # from shards that failed to download
