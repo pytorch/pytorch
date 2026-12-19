@@ -911,11 +911,17 @@ class TestPythonPytree(TestCase):
             )
 
         with self.assertWarnsRegex(UserWarning, "already registered"):
-            python_pytree._register_pytree_node(
-                DummyType,
-                lambda dummy: ([dummy.x, dummy.y], None),
-                lambda xs, _: DummyType(*xs),
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*torch\.utils\._pytree\._register_pytree_node",
+                    category=FutureWarning,
+                )
+                python_pytree._register_pytree_node(
+                    DummyType,
+                    lambda dummy: ([dummy.x, dummy.y], None),
+                    lambda xs, _: DummyType(*xs),
+                )
 
     def test_import_pytree_doesnt_import_optree(self):
         # importing torch.utils._pytree shouldn't import optree.
