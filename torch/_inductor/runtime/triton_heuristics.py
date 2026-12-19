@@ -1146,6 +1146,8 @@ class CachingAutotuner(KernelInterface):
                     )
                 xblock = triton_config.kwargs.get("XBLOCK", 1)
                 total_block = (self.size_hints["x"] + xblock - 1) // xblock
+                for prefix in self.inductor_meta.get("grid_only_dims", ()):
+                    total_block *= self.size_hints[prefix]
             # Tunable reduction blocks. Combo's per-subkernel kwargs are suffixed
             # (R0_BLOCK_0, R1_BLOCK_0, R0_BLOCK_1, ...); persistent/pointwise
             # sub-kernels carry no R*_BLOCK kwarg so they drop out naturally. Same
@@ -4324,20 +4326,22 @@ def _cached_autotune(
         reset_to_zero_arg_names.extend(triton_meta.pop("reset_to_zero"))
 
     def decorator(fn):
-        # Remove XBLOCK from config if it's not a function argument.
-        # This way, coordinate descent tuning will not try to tune it.
-        #
-        # Context: When TritonKernel.no_x_dim is True, we hardcode XBLOCK to 1.
+        # Remove grid-only block args (e.g. XBLOCK when no_x_dim, or YBLOCK /
+        # Z0_BLOCK when grid_only_dims) if they are not function arguments, so
+        # coordinate descent tuning will not try to tune them.
         import inspect
 
-        if "XBLOCK" not in inspect.signature(fn.fn).parameters:
-            for tconfig in configs:
-                if "XBLOCK" in tconfig.kwargs:
-                    if tconfig.kwargs["XBLOCK"] != 1:
-                        raise AssertionError(
-                            f"Expected XBLOCK == 1 when not in fn params, got {tconfig.kwargs['XBLOCK']}"
-                        )
-                    tconfig.kwargs.pop("XBLOCK")
+        fn_params = inspect.signature(fn.fn).parameters
+        for block_arg in ("XBLOCK", "YBLOCK", "Z0_BLOCK"):
+            if block_arg not in fn_params:
+                for tconfig in configs:
+                    if block_arg in tconfig.kwargs:
+                        if tconfig.kwargs[block_arg] != 1:
+                            raise AssertionError(
+                                f"Expected {block_arg} == 1 when not in fn params, "
+                                f"got {tconfig.kwargs[block_arg]}"
+                            )
+                        tconfig.kwargs.pop(block_arg)
 
         if inductor_meta.get("profile_bandwidth"):
             return debug_autotuner_cls(
@@ -5410,15 +5414,22 @@ def _add_extra_autotune_configs(
         return configs
     extra = []
     replace = False
+    grid_only_dims = OrderedSet(inductor_meta.get("grid_only_dims", ()))
     for kwargs in inductor_meta.get("extra_autotune_configs", ()):
         blocks = {}
         for name, size in kwargs.items():
             if name.endswith("BLOCK"):
                 prefix = block_to_prefix(name)
+                if prefix in grid_only_dims:
+                    continue
                 max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
                 blocks[prefix] = min(size, size_hints[prefix], max_block)
-        # Persistent reductions load whole rows.
-        full_rows = [n for p, n in size_hints.items() if p not in blocks]
+        # Persistent reductions load whole rows (grid-only axes have block 1).
+        full_rows = [
+            n
+            for p, n in size_hints.items()
+            if p not in blocks and p not in grid_only_dims
+        ]
         if math.prod(blocks.values()) * math.prod(full_rows) > TRITON_MAX_TENSOR_NUMEL:
             continue
         if any(

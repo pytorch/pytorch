@@ -47,9 +47,10 @@ from ..optimize_indexing import (
     indexing_dtype_strength_reduction,
 )
 from ..runtime.coordinate_descent_tuner import CoordescTuner
-from ..runtime.hints import DeviceProperties, InductorMeta
+from ..runtime.hints import DeviceProperties, InductorMeta, ReductionHint
 from ..runtime.runtime_utils import (
     ceildiv,
+    get_max_y_grid,
     green_text,
     last_power_of_2,
     next_power_of_2,
@@ -609,6 +610,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     allow_block_ptr: bool = False
     # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
     optional: bool = False
+    supports_grid_only_dims: bool = False
     # pyrefly: ignore [bad-override]
     kernel_name: str
 
@@ -623,6 +625,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         mix_order_reduction: bool = False,
         mix_order_row_groups: int = 1,
         split_as_grid_reduction: int | None = None,
+        grid_only_dims: tuple[str, ...] = (),
         # Force the index dtype (int32 or int64) instead of choosing it from the
         # sizes. Choosing int32 normally adds a guard that every size fits in int32;
         # forcing it adds no guard, so the caller has to check the sizes before
@@ -680,6 +683,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             if self.persistent_reduction:
                 raise AssertionError("split_as_grid_reduction requires a looped kernel")
         self.no_x_dim = split_as_grid_reduction is not None or self.want_no_x_dim()
+        self.grid_only_dims: frozenset[str] = frozenset(grid_only_dims)
+        if self.grid_only_dims:
+            if self.cooperative_reduction:
+                raise AssertionError("grid_only_dims requires a non-cooperative kernel")
+            if self.mix_order_reduction:
+                raise AssertionError("grid_only_dims requires a non-mix-order kernel")
         self.code_hash: str | None = None
         # Info to enable multiple store_output calls for epilogue subtiling
         self.store_output_ctr = itertools.count()
@@ -832,14 +841,16 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             }
 
         grid_dims = tuple(reversed(pointwise_tensor_dims))
+        excluded_pw = set(self.grid_only_dims)
         if no_x_dim:
-            # `x` becomes a grid-only axis: it keeps its grid dim but has no tensor
-            # dim. Any other pointwise dims keep theirs. For kernels whose only
-            # pointwise dim is `x` this is identical to dropping them all.
-            tensor_dims = (
-                *(dim for dim in pointwise_tensor_dims if dim != "x"),
-                *reduction_dims,
+            excluded_pw.add("x")
+        if excluded_pw:
+            # Grid-only pointwise axes keep their grid dim but have no tensor
+            # dim. Any remaining pointwise dims keep theirs.
+            active_pw = tuple(
+                dim for dim in pointwise_tensor_dims if dim not in excluded_pw
             )
+            tensor_dims = active_pw if no_r_dim else active_pw + reduction_dims
         elif no_r_dim:
             tensor_dims = pointwise_tensor_dims
         else:
@@ -5252,6 +5263,12 @@ class SIMDScheduling(BaseScheduling):
                 "features": kernel_features,
                 "tiling_scores": tiling_score,
             }
+            if unflattened := self._unflatten_split_column_reduction_tiling(
+                kernel_features, tiling, tiling_score
+            ):
+                tiling, tiling_score, grid_only_dims = unflattened
+                kernel_kwargs["tiling_scores"] = tiling_score
+                kernel_kwargs["grid_only_dims"] = grid_only_dims
             if index_dtype is not None:
                 kernel_kwargs["override_index_dtype"] = index_dtype
             if optimization_hint_overrides is not None:
@@ -7101,6 +7118,121 @@ class SIMDScheduling(BaseScheduling):
 
         return cls.create_tiling([*kept, split], [reduction_numel])
 
+    def _unflatten_split_column_reduction_tiling(
+        self,
+        features: SIMDKernelFeatures,
+        tiling: dict[str, sympy.Expr],
+        tiling_scores: dict[str, sympy.Expr] | None,
+    ) -> (
+        tuple[dict[str, sympy.Expr], dict[str, sympy.Expr] | None, tuple[str, ...]]
+        | None
+    ):
+        """Map the uncoalesced split/outer dims of a stage-1 split column reduction
+        onto block-uniform grid-only dims (y / z0_), keeping the coalesced column
+        dim on x with the same [XBLOCK, R0_BLOCK] tile shape and reduction order."""
+        if (
+            not self.kernel_type.supports_grid_only_dims
+            or config.triton.prefer_nd_tiling
+            or features.get_grid_split() is not None
+            or len(get_pointwise_prefixes(tiling)) != 1
+            or len(get_reduction_prefixes(tiling)) != 1
+            or V.graph.sizevars.statically_known_equals(features.reduction_numel, 1)
+            or get_max_tiles(default=3) < 2
+            or V.choices.should_use_cooperative_reduction(
+                V.graph.get_current_device_or_throw(),
+                features.numel,
+                features.reduction_numel,
+            )
+        ):
+            return None
+
+        if features.get_reduction_hint(tiling_scores) != ReductionHint.OUTER:
+            return None
+
+        node_schedule = features.node_schedule
+        sizevars = V.graph.sizevars
+        target_node = None
+        for node in EnableReduction.filter(node_schedule):
+            if (
+                isinstance(node.node, ir.ComputedBuffer)
+                and node.node._is_split_reduction_stage1
+                and node.node._grid_split_factor is None
+            ):
+                target_node = node
+                break
+        if target_node is None:
+            return None
+
+        pw_ranges = [
+            rng
+            for rng in target_node.get_ranges()[0]
+            if not sizevars.statically_known_equals(rng, 1)
+        ]
+        if len(pw_ranges) < 2:
+            return None
+
+        col = pw_ranges[-1]
+        outer = pw_ranges[:-1]
+        if not sizevars.statically_known_equals(
+            sympy_product(outer) * col, features.numel
+        ):
+            return None
+
+        coalesce = features.coalesce_analysis
+        if coalesce is not None:
+            iter_vars = tuple(coalesce.norm_read_writes.index_vars)
+            if len(iter_vars) < 2:
+                return None
+            if coalesce.coalesced_by_var.get(iter_vars[-1], 0) <= 0:
+                return None
+            if any(coalesce.coalesced_by_var.get(v, 0) > 0 for v in iter_vars[:-1]):
+                return None
+            if not sizevars.statically_known_equals(
+                coalesce.norm_read_writes.var_ranges[iter_vars[-1]], col
+            ):
+                return None
+
+        total_x_hint = sizevars.optimization_hint(features.numel, fallback=1)
+        col_hint = sizevars.optimization_hint(col, fallback=1)
+        min_col = (
+            32
+            if total_x_hint <= 32768
+            else min(256, max(64, next_power_of_2(total_x_hint // 4096)))
+        )
+        if col_hint < min_col:
+            return None
+
+        candidates: list[dict[str, sympy.Expr]] = []
+        if len(outer) >= 2 and get_max_tiles(default=3) >= 3:
+            z0 = sympy_product(outer[:-1])
+            y = outer[-1]
+            max_grid = get_max_y_grid()
+            if sizevars.statically_known_leq(
+                y, max_grid
+            ) and sizevars.statically_known_leq(z0, max_grid):
+                candidates.append(
+                    self.create_tiling([z0, y, col], [features.reduction_numel])
+                )
+        candidates.append(
+            self.create_tiling([sympy_product(outer), col], [features.reduction_numel])
+        )
+
+        for cand in candidates:
+            if self.tiling_is_compatible(
+                node_schedule, features.numel, features.reduction_numel, cand
+            ):
+                grid_only_dims = tuple(
+                    p for p in get_pointwise_prefixes(cand) if p != "x"
+                )
+                new_scores: dict[str, sympy.Expr] | None = None
+                if tiling_scores is not None:
+                    new_scores = {
+                        **dict.fromkeys(grid_only_dims, sympy.S.Zero),
+                        **tiling_scores,
+                    }
+                return cand, new_scores, grid_only_dims
+        return None
+
     @classmethod
     def select_tiling_with_memory(
         cls,
@@ -7302,6 +7434,11 @@ class SIMDScheduling(BaseScheduling):
                 features.coalesce_analysis,
             )
             kernel_kwargs: dict[str, Any] = {}
+            if unflattened := self._unflatten_split_column_reduction_tiling(
+                features, tiling, tiling_scores
+            ):
+                tiling, tiling_scores, grid_only_dims = unflattened
+                kernel_kwargs["grid_only_dims"] = grid_only_dims
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
