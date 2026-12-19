@@ -3,10 +3,14 @@
 import contextlib
 import json
 import math
+import os
 import re
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
+import warnings
 
 import torch
 
@@ -5039,14 +5043,21 @@ print("tunableop_keys_ok")
     def test_honor_sm_carveout(self, device) -> None:
         torch.manual_seed(42)
 
-        x = torch.randn(8192, 2048, device=device, dtype=torch.float32)
-        y = torch.randn(8192, 2048, device=device, dtype=torch.float32).t()
+        M = 8192
+        N = 8192
+        if torch.version.hip:
+            M = 2048
+            N = 2048
+        x = torch.randn(M, 2048, device=device, dtype=torch.float32)
+        y = torch.randn(N, 2048, device=device, dtype=torch.float32).t()
         x_scales = tensor_to_scale(x, e4m3_type, dim=1).reciprocal()
         y_scales = tensor_to_scale(y, e4m3_type, dim=0).reciprocal()
         x_fp8 = to_fp8_saturated(x / x_scales, e4m3_type)
         y_fp8 = to_fp8_saturated(y / y_scales, e4m3_type)
 
         cu_count = torch.cuda.get_device_properties().multi_processor_count
+        # Stay within [1, cu_count - 1] on any device
+        carveout_size = max(1, cu_count // 4)
 
         # Warm up so hipBLASLt's one-time init kernel does not appear in the profile trace below.
         scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
@@ -5059,10 +5070,13 @@ print("tunableop_keys_ok")
                 torch._C._set_sm_carveout_experimental(0)
                 self.assertEqual(torch._C._get_sm_carveout_experimental(), 0)
                 scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
-                torch._C._set_sm_carveout_experimental(66)
-                self.assertEqual(torch._C._get_sm_carveout_experimental(), 66)
-                scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
-                torch._C._set_sm_carveout_experimental(None)
+                try:
+                    torch._C._set_sm_carveout_experimental(carveout_size)
+                    self.assertEqual(torch._C._get_sm_carveout_experimental(), carveout_size)
+                    scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
+                finally:
+                    # Reset even if a call above fails, so the carveout does not leak into later tests.
+                    torch._C._set_sm_carveout_experimental(None)
                 self.assertIsNone(torch._C._get_sm_carveout_experimental())
                 scaled_mm_wrap(x_fp8, y_fp8, scale_a=x_scales, scale_b=y_scales, out_dtype=torch.bfloat16)
 
@@ -5085,21 +5099,41 @@ print("tunableop_keys_ok")
                     kernels = [evt for evt in trace if evt.get("cat") == "kernel" and evt.get("args", {}).get("External id") == ext_id]
                     self.assertTrue(kernels, f"no kernel recorded for _scaled_mm External id {ext_id}")
                     gemms.append(max(kernels, key=lambda evt: float(evt.get("dur", 0.0))))
-                # The ROCm carveout is a CU-masked stream. The carved GEMM runs slower on
-                # fewer CUs, but that ordering depends on whatever else is on the GPU
-                # (it inverted next to a co-tenant process locally), so the durations
-                # are only reported; the assertions check that the carved call ran on a
-                # different stream and the others returned to the original one.
                 durations = [float(evt.get("dur", 0.0)) for evt in gemms]
                 info = f"cu_count={cu_count} durations(us) no_carveout={durations[0]} carveout_0={durations[1]} carveout={durations[2]} no_carveout_again={durations[3]}"
-                no_carveout, carveout_0, carveout, no_carveout_again = [int(evt.get("tid", 0)) for evt in gemms]
-                self.assertTrue(no_carveout == no_carveout_again, info)
-                self.assertTrue(no_carveout == carveout_0, info)
-                self.assertTrue(no_carveout != carveout, info)
-                self.assertTrue(carveout_0 != carveout, info)
+                tids = [int(evt.get("tid", 0)) for evt in gemms]
+                if _get_torch_rocm_version() >= (10, 0):
+                    # On ROCm 10.0+, the carveout sets SM_COUNT_TARGET which may change the
+                    # number of workgroups launched. Check that all kernels run on the same
+                    # stream and the initial grid matches the grid after clearing the carveout.
+                    self.assertEqual(len(set(tids)), 1, info)
+                    for evt in gemms:
+                        self.assertIn("grid", evt.get("args", {}))
+                    grids = [math.prod(evt["args"]["grid"]) for evt in gemms]
+                    no_carveout, carveout_0, carveout_set, no_carveout_again = grids
+                    self.assertEqual(no_carveout, no_carveout_again, info)
+                    # The target does not guarantee that fewer workgroups will be launched.
+                    # On gfx950, this test size should launch fewer workgroups when carveout is set.
+                    if torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
+                        if carveout_set >= no_carveout:
+                            warnings.warn(
+                                f"gfx950 carveout grid was not smaller: carveout_set={carveout_set} "
+                                f"no_carveout={no_carveout}. {info}",
+                                UserWarning,
+                                stacklevel=1,
+                            )
+                else:
+                    # On ROCm < 10.0, the carveout uses a CU-masked stream. Check that the
+                    # carved call ran on a different stream and the others returned to the
+                    # original one.
+                    no_carveout, carveout_0, carveout, no_carveout_again = tids
+                    self.assertTrue(no_carveout == no_carveout_again, info)
+                    self.assertTrue(no_carveout == carveout_0, info)
+                    self.assertTrue(no_carveout != carveout, info)
+                    self.assertTrue(carveout_0 != carveout, info)
             else:
                 with open(f.name) as file:
-                    no_carveout, carveout_0, carveout_66, no_carveout_again = [
+                    no_carveout, carveout_0, carveout_set, no_carveout_again = [
                         math.prod(evt.get("args", {}).get("grid", []))
                         for evt in json.load(file)["traceEvents"]
                         if evt.get("cat", "") == "kernel"
@@ -5109,12 +5143,107 @@ print("tunableop_keys_ok")
                 if SM100OrLater:
                     # expected failure
                     # CUTLASS only supports SM carveout via green contexts on SM100
-                    self.assertEqual(no_carveout, carveout_66)
-                    self.assertEqual(carveout_66, carveout_0)
+                    self.assertEqual(no_carveout, carveout_set)
+                    self.assertEqual(carveout_set, carveout_0)
                 else:
                     # correct behavior
-                    self.assertNotEqual(no_carveout, carveout_66)
-                    self.assertNotEqual(carveout_66, carveout_0)
+                    self.assertNotEqual(no_carveout, carveout_set)
+                    self.assertNotEqual(carveout_set, carveout_0)
+
+    @skipCUDAIfNotRocm
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    def test_sm_carveout_hipblaslt_sm_count_target(self, device) -> None:
+        # The SM carveout reaches hipBLASLt as the matmul descriptor attribute
+        # HIPBLASLT_MATMUL_DESC_SM_COUNT_TARGET = cu_count - carveout. The target does
+        # not guarantee a change in the launched grid, so check the value hipBLASLt
+        # receives instead. hipBLASLt logs each hipblasLtMatmulDescSetAttribute call
+        # with HIPBLASLT_LOG_MASK=16 (API trace). It reads the mask once, when its
+        # first API call runs, so the calls run in a fresh process that has it set.
+        if _get_torch_rocm_version() < (10, 0):
+            self.skipTest("SM carveout is passed as SM_COUNT_TARGET only on ROCm 10.0 or later")
+        cu_count = torch.cuda.get_device_properties(device).multi_processor_count
+        carveout = max(1, cu_count // 4)
+        script = r"""
+import torch
+
+torch.cuda.set_device(__DEVICE__)
+dtype = __DTYPE__
+x = torch.randn(256, 256, device="cuda", dtype=torch.float32).to(dtype)
+y = torch.randn(256, 256, device="cuda", dtype=torch.float32).to(dtype).t()
+scale = torch.ones((), device="cuda", dtype=torch.float32)
+
+def run(label, carveout):
+    print(f"STEP {label}", flush=True)
+    torch._C._set_sm_carveout_experimental(carveout)
+    torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+
+run("no_carveout", None)
+run("carveout_0", 0)
+run("carveout", __CARVEOUT__)
+run("no_carveout_again", None)
+print("DONE", flush=True)
+"""
+        script = (
+            script.replace("__DEVICE__", repr(device))
+            .replace("__DTYPE__", repr(e4m3_type))
+            .replace("__CARVEOUT__", str(carveout))
+        )
+        env = dict(os.environ, HIPBLASLT_LOG_MASK="16")
+        for var in ("HIPBLASLT_LOG_LEVEL", "HIPBLASLT_LOG_FILE"):
+            env.pop(var, None)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout[-4000:])
+        self.assertIn("DONE", proc.stdout)
+
+        # hipBLASLt logs the attribute value through a void*, so it is printed in hex:
+        # "... attr=MATMUL_DESC_SM_COUNT_TARGET ... bufData=0x<value>".
+        sm_count_target = re.compile(r"attr=MATMUL_DESC_SM_COUNT_TARGET\b.*?bufData=(0x[0-9a-fA-F]+)")
+        targets = {}
+        step = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("STEP "):
+                step = line[len("STEP "):]
+                targets[step] = []
+            elif step is not None:
+                match = sm_count_target.search(line)
+                if match:
+                    targets[step].append(int(match.group(1), 16))
+
+        info = f"cu_count={cu_count} sm_count_target per step={targets}\n{proc.stdout[-4000:]}"
+        # The attribute is only set while a carveout is set.
+        self.assertEqual(targets["no_carveout"], [], info)
+        self.assertEqual(targets["carveout_0"], [cu_count], info)
+        self.assertEqual(targets["carveout"], [cu_count - carveout], info)
+        self.assertEqual(targets["no_carveout_again"], [], info)
+
+    @skipCUDAIfNotRocm
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    def test_sm_carveout_bounds_rocm(self, device) -> None:
+        if _get_torch_rocm_version() < (10, 0):
+            self.skipTest("SM carveout bounds check applies to SM_COUNT_TARGET on ROCm 10.0 or later")
+        cu_count = torch.cuda.get_device_properties(device).multi_processor_count
+        x = torch.randn(256, 256, device=device, dtype=torch.float32).to(e4m3_type)
+        y = torch.randn(256, 256, device=device, dtype=torch.float32).to(e4m3_type).t()
+        scale = torch.ones((), device=device, dtype=torch.float32)
+
+        try:
+            torch._C._set_sm_carveout_experimental(cu_count)
+            with self.assertRaisesRegex(RuntimeError, r"SM carveout must be between 0 and \d+"):
+                torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+
+            torch._C._set_sm_carveout_experimental(cu_count - 1)
+            torch._scaled_mm(x, y, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+        finally:
+            torch._C._set_sm_carveout_experimental(None)
 
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
