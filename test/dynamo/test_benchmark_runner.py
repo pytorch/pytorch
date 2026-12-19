@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCUDA,
 )
-from torch.testing._internal.common_distributed import MultiProcessTestCase
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -36,14 +36,19 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_SLOW,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# Skips before setUp spawns workers. The inductor_benchmark_runner CI config sets
-# PYTORCH_TEST_WITH_SLOW=1.
-launches_processes = unittest.skipIf(
-    not TEST_WITH_SLOW, "launches processes; set PYTORCH_TEST_WITH_SLOW=1"
+if torch.distributed.is_available():
+    from torch.testing._internal.common_distributed import MultiProcessTestCase
+else:
+    # The distributed classes are skipped, but their bases must still resolve.
+    MultiProcessTestCase = TestCase
+
+BENCHMARK_CI = TEST_CONFIG in ("inductor_benchmark_runner", "inductor_distributed")
+launches_processes = unittest.skipUnless(
+    BENCHMARK_CI or TEST_WITH_SLOW, "launches processes; set PYTORCH_TEST_WITH_SLOW=1"
 )
 # Bind the namespace package explicitly: some CI images install pysbd, whose wheel
 # ships a regular top-level `benchmarks` package that would shadow the repo's.
@@ -58,13 +63,8 @@ requires_distributed = unittest.skipIf(
 
 
 def _require_transformers():
-    # The inductor_benchmark_runner CI jobs supply the pinned transformers for these
-    # tests, so a skip there would hide a pin bump.
-    unavailable = (
-        AssertionError
-        if TEST_CONFIG == "inductor_benchmark_runner"
-        else unittest.SkipTest
-    )
+    # Dedicated jobs must fail on a missing or mismatched dependency.
+    unavailable = AssertionError if BENCHMARK_CI else unittest.SkipTest
     try:
         version = importlib.metadata.version("transformers")
     except importlib.metadata.PackageNotFoundError:
@@ -322,6 +322,19 @@ class BenchmarkRunnerTests(TestCase):
         for call in timed.call_args_list:
             self.assertIs(call.kwargs["group"], group)
             self.assertIs(call.kwargs["setup_fn"], setup)
+
+    @requires_distributed
+    def test_tp_worker_requires_torchrun(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(common.is_torchrun_worker())
+            os.environ.update(RANK="0", LOCAL_RANK="0", WORLD_SIZE="2")
+            with self.assertRaisesRegex(ValueError, "requires torchrun"):
+                common.is_torchrun_worker()
+            os.environ["TORCHELASTIC_RUN_ID"] = "test"
+            self.assertTrue(common.is_torchrun_worker())
+            del os.environ["LOCAL_RANK"]
+            with self.assertRaisesRegex(ValueError, "incomplete torchrun"):
+                common.is_torchrun_worker()
 
     @requires_distributed
     @skipIfTorchDynamo("parse_args is slow to trace")
@@ -671,10 +684,13 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         [
             ("--amp", "does not support --amp"),
             ("--dynamic-shapes", "does not support --dynamic-shapes"),
+            ("--randomize-input", "does not support --randomize-input"),
+            ("-dcuda", "does not support multiple --devices"),
             ("--trace-on-xla", "does not support --trace-on-xla"),
             ("--multiprocess", "does not support --multiprocess"),
             ("--batch-size=0", "--batch-size must be positive"),
             ("--prompt-length=0", "--prompt-length must be positive"),
+            ("--repeat=0", "--repeat must be positive"),
             ("--iterations-per-run=0", "--iterations-per-run must be positive"),
         ],
     )
@@ -683,6 +699,12 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         runner = self.huggingface.HuggingfaceRunner()
         with self.assertRaisesRegex(ValueError, message):
             runner.validate_args(self._runner_args(extra, mode=mode))
+
+    def test_reject_indexed_device_for_timing(self):
+        args = self._runner_args()
+        args.devices = ["cuda:1"]
+        with self.assertRaisesRegex(ValueError, "does not support --device=cuda:1"):
+            self.huggingface.HuggingfaceRunner().validate_args(args)
 
     @parametrize("version", ("5.0.0", "5.14.2"))
     def test_prefill_requires_transformers_version(self, version):
@@ -710,6 +732,23 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         with mock.patch.dict(sys.modules, {"transformers": transformers}):
             spec.loader.exec_module(module)
         self.assertIn("Qwen/Qwen3-0.6B", module.HF_LLM_MODELS)
+
+    @parametrize("dtype", (None, torch.float32))
+    def test_generate_forwards_only_explicit_dtype(self, dtype):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
+        with (
+            mock.patch.object(
+                llm.AutoTokenizer, "from_pretrained", return_value=tokenizer
+            ),
+            mock.patch.object(llm.AutoModelForCausalLM, "from_pretrained") as load,
+        ):
+            llm.TextGenerationBenchmark.get_model_and_inputs("tiny", "cpu", dtype=dtype)
+        if dtype is None:
+            load.assert_called_once_with("tiny", device_map="cpu")
+        else:
+            load.assert_called_once_with("tiny", device_map="cpu", dtype=dtype)
 
     def test_invalid_inference_mode_does_not_download(self):
         from benchmarks.dynamo import huggingface_llm_models as llm
@@ -792,7 +831,9 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         args.filter, args.exclude, args.exclude_exact = ["."], ["^$"], []
         runner.args = args
         with mock.patch.dict(
-            self.huggingface.BATCH_SIZE_KNOWN_MODELS, {name: 8}, clear=True
+            self.huggingface.BATCH_SIZE_KNOWN_MODELS,
+            {name: 8, "openai/whisper-tiny": 8},
+            clear=True,
         ):
             self.assertEqual(list(runner.iter_model_names(args)), [name])
         args.only = name
@@ -844,14 +885,13 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
     def test_requested_input_dimensions(self, mode, prompt_length):
         runner = self.huggingface.HuggingfaceRunner()
         extra = () if prompt_length is None else (f"--prompt-length={prompt_length}",)
-        runner.args = self._runner_args("--batch-size=3", *extra, mode=mode)
+        runner.args = self._runner_args(*extra, mode=mode)
         with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
-            _, _, _, inputs, batch_size = runner.load_model(
+            _, _, _, inputs, _ = runner.load_model(
                 "cpu", "Qwen/Qwen3-0.6B", batch_size=3
             )
         expected_length = prompt_length or 1000
         self.assertEqual(inputs["input_ids"].shape, (3, expected_length))
-        self.assertEqual(batch_size, 3)
         self.assertEqual(
             runner.get_model_metadata(inputs),
             {
@@ -1064,6 +1104,7 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(cache_lengths, expected)
         self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
         self.assertEqual(int(row["batch_size"]), 2)
+        self.assertTrue(records)
         for record in records:
             info = record["benchmark"]["extra_info"]
             self.assertEqual(info["batch_size"], 2)
@@ -1149,7 +1190,6 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             ("--diff-branch=x", "does not support --diff-branch"),
             ("--log-operator-inputs", "does not support --log-operator-inputs"),
             ("--minify", "does not support --minify"),
-            ("-dcuda", "does not support multiple --devices"),
         ],
     )
     def test_invalid_tp_options(self, extra, message):
@@ -1276,7 +1316,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             self.assertRaisesRegex(ValueError, "needs 2 CUDA devices, found 1"),
         ):
             runner.validate_args(args)
-        args.devices = ["cuda:1"]
+        args.devices = ["xpu"]
         with self.assertRaisesRegex(ValueError, "supports only -dcuda or -dcpu"):
             runner.validate_args(args)
 
@@ -1331,7 +1371,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         if accuracy:
             args.performance, args.accuracy = False, True
         runner.validate_args(args)
-        torchrun_env = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+        torchrun_env = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")
         env = {
             key: value for key, value in os.environ.items() if key not in torchrun_env
         }
@@ -1409,14 +1449,33 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             self.assertEqual(float(success["speedup"]), 1)
 
 
+def _cache_tensors(model):
+    return [
+        (layer.conv_states[0], layer.recurrent_states[0])
+        if is_linear
+        else (layer.keys, layer.values)
+        for layer, is_linear in zip(model.cache.layers, model.cache.is_linear)
+    ]
+
+
 class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
-    def _cache_tensors(self, model):
-        return [
-            (layer.conv_states[0], layer.recurrent_states[0])
-            if is_linear
-            else (layer.keys, layer.values)
-            for layer, is_linear in zip(model.cache.layers, model.cache.is_linear)
-        ]
+    def test_prefill_retries_failed_cache_setup(self, device):
+        from transformers import StaticCache
+
+        model = self._make_model("Qwen3_5", device)
+        inputs = torch.zeros((2, 4), dtype=torch.long, device=device)
+        with (
+            mock.patch.object(
+                StaticCache,
+                "early_initialization",
+                side_effect=RuntimeError("setup failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "setup failed"),
+        ):
+            model.prepare_for_prefill(inputs)
+        self.assertIsNone(model.cache)
+        model.prepare_for_prefill(inputs)
+        self.assertEqual(model(inputs).shape, (2, 32))
 
     @parametrize("model_type", ("Llama", "Gemma2", "Qwen3", "Qwen3_5"))
     @parametrize("length", (4, 7))
@@ -1447,7 +1506,6 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
             # Stop after prefill while retaining generate's full cache capacity.
             generated = native.generate(
                 **inputs,
-                max_new_tokens=benchmark.OUTPUT_LENGTH,
                 return_dict_in_generate=True,
                 stopping_criteria=StoppingCriteriaList([lambda *args, **kwargs: True]),
             )
@@ -1603,7 +1661,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(compiled_functions, ["forward"])
 
     @onlyCUDA
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton are required")
+    @requires_cuda_and_triton
     @parametrize(
         "model_type, cudagraphs",
         [
@@ -1630,7 +1688,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
             ),
         ):
             model.prepare_for_prefill(inputs)
-            cache = self._cache_tensors(model)
+            cache = _cache_tensors(model)
             pointers = [
                 (first.data_ptr(), second.data_ptr()) for first, second in cache
             ]
@@ -1645,7 +1703,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
                 self.assertEqual(int(model.cache.get_seq_length()), 0)
                 self.assertEqual(compiled(inputs), expected)
                 self.assertEqual(int(model.cache.get_seq_length()), 4)
-                cache = self._cache_tensors(model)
+                cache = _cache_tensors(model)
                 self.assertEqual(cache, expected_cache)
                 actual_pointers = [(k.data_ptr(), v.data_ptr()) for k, v in cache]
                 self.assertEqual(actual_pointers, pointers)
@@ -1656,7 +1714,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(counters["inductor"]["cudagraph_skips"], skips_before)
 
     @onlyCUDA
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton are required")
+    @requires_cuda_and_triton
     @parametrize(
         "model_type, cudagraphs",
         [
@@ -1674,7 +1732,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         model = self._make_model(model_type, device)
         inputs = self._decode_inputs(device)
         expected = _run_phase("decode", model, inputs)
-        pointers = [(k.data_ptr(), v.data_ptr()) for k, v in self._cache_tensors(model)]
+        pointers = [(k.data_ptr(), v.data_ptr()) for k, v in _cache_tensors(model)]
         # Also resets the cudagraph trees, so the manager only holds this test's graphs.
         torch._dynamo.reset()
         skips_before = counters["inductor"]["cudagraph_skips"]
@@ -1684,7 +1742,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         ):
             for _ in range(3):
                 self.assertEqual(_run_phase("decode", model, inputs), expected)
-                cache = self._cache_tensors(model)
+                cache = _cache_tensors(model)
                 actual_pointers = [(k.data_ptr(), v.data_ptr()) for k, v in cache]
                 self.assertEqual(actual_pointers, pointers)
         if cudagraphs:
@@ -1699,10 +1757,17 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
 def _tp_device():
     """Device for two-rank TP tests: Hugging Face shards onto the accelerator, if any."""
     accelerator = torch.accelerator.current_accelerator()
-    if accelerator is None:
+    if accelerator is None and torch.distributed.is_gloo_available():
         return "cpu"
-    if accelerator.type == "cuda" and torch.cuda.device_count() >= 2:
+    if (
+        accelerator is not None
+        and accelerator.type == "cuda"
+        and torch.cuda.device_count() >= 2
+        and torch.distributed.is_nccl_available()
+    ):
         return "cuda"
+    if TEST_CONFIG == "inductor_distributed":
+        raise AssertionError("tensor parallel tests require two GPUs with NCCL")
     return None
 
 
@@ -1715,6 +1780,8 @@ class TestTensorParallelHarness(MultiProcessTestCase):
         return 2
 
     def setUp(self):
+        if not torch.distributed.is_gloo_available():
+            raise unittest.SkipTest("requires Gloo")
         super().setUp()
         self._spawn_processes()
 
@@ -1785,12 +1852,14 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
         return 2
 
     def setUp(self):
-        super().setUp()
         _require_transformers()
         if _tp_device() != self.device_type:
-            raise unittest.SkipTest("requires no accelerator or two CUDA devices")
+            raise unittest.SkipTest(
+                "requires CPU with Gloo or two CUDA devices with NCCL"
+            )
         if "backend_inductor" in self._testMethodName and self.device_type != "cuda":
             raise unittest.SkipTest("Inductor TP requires CUDA/NCCL")
+        super().setUp()
         self._spawn_processes()
 
     def _init_process_group(self, device):
@@ -1952,6 +2021,8 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
         ):
             torch._dynamo.reset()
             counter = CompileCounterWithBackend(backend)
+            eager_length = int(model.cache.get_seq_length())
+            eager_cache = [(k.clone(), v.clone()) for k, v in _cache_tensors(model)]
             compiled = model.copy_sharing_weights()
             compiled.forward = torch.compile(
                 compiled.forward, backend=counter, fullgraph=True
@@ -1965,16 +2036,14 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
                 changed_inputs = {
                     key: (value + 1) % 32 for key, value in mode_inputs.items()
                 }
-                self.assertEqual(
-                    request(compiled, changed_inputs),
-                    request(model, changed_inputs),
-                    **tolerance,
-                )
+                actual = request(compiled, changed_inputs)
+                # Check isolation before the next eager request resets the cache.
+                self.assertEqual(int(model.cache.get_seq_length()), eager_length)
+                self.assertEqual(_cache_tensors(model), eager_cache)
+                self.assertEqual(actual, request(model, changed_inputs), **tolerance)
             self.assertEqual(counter.frame_count, 1)
             (graph,) = counter.graphs
             self.assertIn("_c10d_functional.all_reduce", graph.code)
-            # The compiled copy has its own cache and leaves the eager model's alone.
-            self.assertIsNot(compiled.cache, model.cache)
 
     def test_tp_broadcast_padded_decode_ids(self, device):
         device = self._init_process_group(device)
@@ -2045,6 +2114,35 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
 @skipIfTorchDynamo("checks benchmark result files")
 class TestTensorParallelResults(TestCase):
+    def test_interrupt_during_worker_startup(self):
+        previous = {
+            sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
+        proc = mock.Mock()
+
+        def start(*args, **kwargs):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return proc
+
+        def wait(timeout=None):
+            if timeout is not None:
+                # A second interrupt must not prevent escalation or reaping.
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                raise subprocess.TimeoutExpired("torchrun", timeout)
+
+        proc.wait.side_effect = wait
+        with (
+            mock.patch.object(subprocess, "Popen", side_effect=start),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            common.run_tp_worker_group(["test.py"], 2, 5, {})
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_has_calls([mock.call(timeout=60), mock.call()])
+        for sig, handler in previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
+
     def test_single_worker_timeout(self):
         args = common.parse_args(
             ["--performance", "--inference", "--timeout=10", "--diff-branch=other"]
@@ -2100,8 +2198,9 @@ class TestTensorParallelResults(TestCase):
             self.assertFalse(succeeded)
             with open(common.output_filename) as f:
                 (row,) = csv.DictReader(f)
-        # The worker's row is kept, without an added failure row.
         self.assertEqual(row["name"], "model")
+        self.assertEqual(float(row["speedup"]), 0.0)
+        self.assertEqual(float(row["abs_latency"]), 0.0)
         self.assertEqual(signpost.call_args.kwargs["error"], "performance_failed")
 
     @parametrize("tp", (False, True))
@@ -2285,6 +2384,12 @@ class TestTensorParallelResults(TestCase):
                         ["dev", "name", "batch_size", *headers],
                         ["cpu", name, 1, *fields],
                     )
+            if case == "late_crash" and not accuracy:
+                common.write_outputs(
+                    common.output_filename[:-4] + "_compilation_metrics.csv",
+                    ["name", "compile_time"],
+                    ["model", 3.0],
+                )
             if case in ("crash", "late_crash"):
                 raise subprocess.CalledProcessError(3, "torchrun")
             if case == "timeout":
@@ -2303,6 +2408,7 @@ class TestTensorParallelResults(TestCase):
             mock.patch.object(common, "output_signpost") as signpost,
             mock.patch.object(common, "run_tp_worker_group", side_effect=worker),
         ):
+            common.write_csv_when_exception(args, "earlier", "timeout")
             expected = case == "pass" or (accuracy and case == "reported_failure")
             succeeded = common.run_model_subprocess(
                 "model", [], args, {}, "huggingface"
@@ -2326,20 +2432,18 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(signpost.call_args.kwargs["error"], status)
             with open(common.output_filename) as f:
                 rows = list(csv.DictReader(f))
-            expected_rows = 2 if case in ("duplicate", "wrong_model") else 1
-            self.assertEqual(len(rows), expected_rows)
-            self.assertIn("model", [row["name"] for row in rows])
-            if case == "wrong_model":
-                self.assertEqual([row["name"] for row in rows], ["other", "model"])
-                failure = rows[-1]
-                self.assertEqual(failure["batch_size"], "0")
+            self.assertEqual([row["name"] for row in rows], ["earlier", "model"])
+            self.assertEqual(list(Path(tmp).glob("*_compilation_metrics.*")), [])
+            if not expected:
+                self.assertEqual(rows[-1]["batch_size"], "0")
                 if accuracy:
-                    self.assertEqual(failure["accuracy"], "invalid_results")
+                    self.assertEqual(rows[-1]["accuracy"], status)
                 else:
-                    self.assertEqual(float(failure["speedup"]), 0.0)
-                    self.assertEqual(float(failure["abs_latency"]), 0.0)
+                    self.assertEqual(float(rows[-1]["speedup"]), 0.0)
+                    self.assertEqual(float(rows[-1]["abs_latency"]), 0.0)
             with open(os.path.join(tmp, "results.json")) as f:
                 records = [json.loads(line) for line in f]
+            self.assertEqual(len(records), 2 if accuracy else 4)
             rows_by_name = {row["name"]: row for row in rows}
             self.assertEqual(
                 {record["model"]["name"] for record in records}, set(rows_by_name)
