@@ -47,6 +47,7 @@ from torch.testing._internal.common_utils import (
     gradcheck,
     HardwareClassification,
     is_iterable_of_tensors,
+    noncontiguous_like,
     numpy_to_torch_dtype_dict,
     parametrize,
     run_tests,
@@ -2005,6 +2006,26 @@ class TestUnaryUfuncsCpuOnly(TestCase):
         for i in range(x_flat.numel()):
             ref_flat[i] = torch.special.logit(x_flat[i : i + 1], eps=eps)
         self.assertEqual(got, ref)
+
+    # Contiguous inputs take the vectorized kernel and non-contiguous ones the
+    # scalar kernel; both must keep the sign of zero. 139 elements give full
+    # vectors plus a masked tail for every vector width.
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("lo", [-0.0, 0.0])
+    @parametrize("hi", [-0.0, 0.0])
+    def test_clamp_signed_zero_vectorized_matches_scalar(self, device, dtype, lo, hi):
+        x = torch.tensor([-1.0, -0.0, 0.0, 1.0], dtype=dtype, device=device).repeat(35)[:-1]
+        x_noncontig = noncontiguous_like(x)
+        for name, fn, bounds in (
+            ("clamp", torch.clamp, (lo, hi)),
+            ("clamp_min", torch.clamp_min, (lo,)),
+            ("clamp_max", torch.clamp_max, (hi,)),
+        ):
+            with self.subTest(op=name):
+                actual = fn(x, *bounds)
+                expected = fn(x_noncontig, *bounds)
+                self.assertEqual(actual, expected)
+                self.assertEqual(torch.signbit(actual), torch.signbit(expected))
 
 
 class TestUnaryUfuncsDeviceType(TestCase):
