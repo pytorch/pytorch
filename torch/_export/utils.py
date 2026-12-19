@@ -7,7 +7,7 @@ import json
 import math
 import operator
 import re
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from inspect import ismethod, Parameter
@@ -1055,7 +1055,7 @@ def _name_hoo_subgraph_placeholders(gm: torch.fx.GraphModule) -> None:
     # propagate names
     for subgraph, hoo_phs in subgraph_ph_tuples:
         name_map: dict[str, str] = {}
-        find_available: dict[str, int] = defaultdict(int)
+        find_available: dict[str, int] = Counter()
         used_names: set[str] = set()
         for i, node in enumerate(subgraph.graph.nodes):
             if i < len(hoo_phs):  # placeholder, retain name
@@ -1162,7 +1162,7 @@ def placeholder_naming_pass(
             raise RuntimeError(f"Pytree key of type {type(x)} not handled for {x}")
 
     name_map: dict[str, str] = {}
-    find_available: dict[str, int] = defaultdict(int)
+    find_available: dict[str, int] = Counter()
     used_names: set[str] = set()
 
     # map user input names with mod.forward() signature

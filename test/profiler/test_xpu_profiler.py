@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from collections import defaultdict
+from collections import Counter
 
 import torch
 from torch.profiler import DeviceType
@@ -60,7 +60,7 @@ class XpuProfilerTest(TestCase):
             for _ in range(10):
                 t.zero_()
 
-        events = defaultdict(int)
+        events = Counter()
         for event in p.events():
             events[event.device_type] += 1
 
@@ -82,8 +82,8 @@ class XpuProfilerTest(TestCase):
             self.assertTrue(isinstance(trace_events, list))
             self.assertTrue(len(trace_events) > 0)
 
-            count_names = defaultdict(int)
-            count_cats = defaultdict(int)
+            count_names = Counter()
+            count_cats = Counter()
             for event in trace_events:
                 self.assertTrue("ph" in event)
                 self.assertTrue("name" in event)

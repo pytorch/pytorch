@@ -421,10 +421,10 @@ class TestGenericPytree(TestCase):
             self.assertIsInstance(unflattened, defaultdict)
 
         run_test(defaultdict(list, {}))
-        run_test(defaultdict(int, {"a": 1}))
-        run_test(defaultdict(int, {"abcdefg": torch.randn(2, 3)}))
-        run_test(defaultdict(int, {1: torch.randn(2, 3)}))
-        run_test(defaultdict(int, {"a": 1, "b": 2, "c": torch.randn(2, 3)}))
+        run_test(defaultdict(int, {"a": 1}))  # noqa: B910
+        run_test(defaultdict(int, {"abcdefg": torch.randn(2, 3)}))  # noqa: B910
+        run_test(defaultdict(int, {1: torch.randn(2, 3)}))  # noqa: B910
+        run_test(defaultdict(int, {"a": 1, "b": 2, "c": torch.randn(2, 3)}))  # noqa: B910
 
     @parametrize(
         "pytree,gen_expected_fn",
@@ -643,7 +643,7 @@ class TestGenericPytree(TestCase):
     def test_tree_map_dict_order(self, pytree):
         d = {"b": 2, "a": 1, "c": 3}
         od = OrderedDict([("b", 2), ("a", 1), ("c", 3)])
-        dd = defaultdict(int, {"b": 2, "a": 1, "c": 3})
+        dd = defaultdict(int, {"b": 2, "a": 1, "c": 3})  # noqa: B910
         for tree in (d, od, dd):
             result = pytree.tree_map(lambda x: x, tree)
             self.assertEqual(
@@ -1694,7 +1694,7 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
             dict: {"foo": 1, "bar": 2},
             namedtuple: namedtuple("ANamedTuple", ["x", "y"])(1, 2),
             OrderedDict: OrderedDict([("foo", 1), ("bar", 2)]),
-            defaultdict: defaultdict(int, {"foo": 1, "bar": 2}),
+            defaultdict: defaultdict(int, {"foo": 1, "bar": 2}),  # noqa: B910
             deque: deque([1, 2, 3]),
             torch.Size: torch.Size([1, 2, 3]),
             immutable_dict: immutable_dict({"foo": 1, "bar": 2}),

@@ -23,7 +23,7 @@ import unittest
 import warnings
 import weakref
 from abc import ABC
-from collections import defaultdict, namedtuple
+from collections import Counter, namedtuple
 from collections.abc import Iterator
 from copy import deepcopy
 from enum import Enum, IntEnum
@@ -10113,7 +10113,7 @@ class ReproTestsDevice(torch._dynamo.test_case.TestCase):
         class TrackingMode(TorchDispatchMode):
             def __init__(self):
                 super().__init__()
-                self.ops_counter = defaultdict(int)
+                self.ops_counter = Counter()
 
             def __torch_dispatch__(self, func, types, args=(), kwargs=None):
                 if kwargs is None:
