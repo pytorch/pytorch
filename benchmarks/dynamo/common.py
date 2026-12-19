@@ -2025,6 +2025,14 @@ class BenchmarkRunner:
     def get_accuracy_check_runs(self, name):
         return 1
 
+    def validate_args(self, args):
+        if args.hf_inference_mode == "prefill":
+            raise ValueError(
+                "--hf-inference-mode=prefill requires the huggingface suite"
+            )
+        if args.prompt_length is not None:
+            raise ValueError("--prompt-length requires the huggingface suite")
+
     def get_workload(self, example_inputs, *, is_performance=False):
         # Suites may retain a different accuracy workload, such as forward vs generate.
         return BenchmarkWorkload(self.model_iter_fn)
@@ -3458,6 +3466,17 @@ def parse_args(args=None):
         "--batch-size", "--batch_size", type=int, help="batch size for benchmarking"
     )
     parser.add_argument(
+        "--hf-inference-mode",
+        choices=("generate", "prefill"),
+        default="generate",
+        help="Inference workload for registered Hugging Face generation models.",
+    )
+    parser.add_argument(
+        "--prompt-length",
+        type=int,
+        help="Uniform prompt length for Hugging Face prefill benchmarks (default: 1000).",
+    )
+    parser.add_argument(
         "--iterations", type=int, default=2, help="how many iterations to run"
     )
     parser.add_argument(
@@ -3980,6 +3999,12 @@ def parse_args(args=None):
         "--inference", action="store_true", help="Performs inference"
     )
     parsed = parser.parse_args(args)
+    if parsed.inductor:
+        parsed.backend = "inductor"
+    elif parsed.optimus:
+        parsed.backend = "optimus"
+    elif parsed.quantization:
+        parsed.backend = "torchao"
     if parsed.batch_invariant and not parsed.accuracy:
         parser.error("--batch-invariant requires --accuracy")
     if parsed.dashboard and parsed.performance:
@@ -4033,6 +4058,7 @@ def main(runner, original_dir=None, args=None):
     if original_dir:
         os.chdir(original_dir)
     args = parse_args() if not args else parse_args(args)
+    runner.validate_args(args)
     if args.baseline:
         args.baseline = os.path.abspath(args.baseline)
 
@@ -4325,20 +4351,6 @@ def run(runner, args, original_dir=None):
     args.exclude = args.exclude or [r"^$"]
     args.exclude_exact = args.exclude_exact or []
 
-    if args.inductor:
-        if args.backend is not None:
-            raise AssertionError(f"--inductor conflicts with --backend={args.backend}")
-        args.backend = "inductor"
-    if args.optimus:
-        if args.backend is not None:
-            raise AssertionError(f"--optimus conflicts with --backend={args.backend}")
-        args.backend = "optimus"
-    if args.quantization:
-        if args.backend is not None:
-            raise AssertionError(
-                f"--quantization conflicts with --backend={args.backend}"
-            )
-        args.backend = "torchao"
     if args.dynamic_batch_only:
         args.dynamic_shapes = True
         torch._dynamo.config.assume_static_by_default = True
@@ -4733,6 +4745,9 @@ def run(runner, args, original_dir=None):
 
     if args.output:
         output_filename = args.output
+    elif args.hf_inference_mode == "prefill" and output_filename:
+        stem, ext = os.path.splitext(output_filename)
+        output_filename = f"{stem}_prefill{ext}"
 
     if output_filename:
         if args.output_directory:
@@ -4775,6 +4790,8 @@ def run(runner, args, original_dir=None):
                 args.profiler_trace_name = "inductor"
             else:
                 args.profiler_trace_name = "profile"
+            if args.hf_inference_mode == "prefill":
+                args.profiler_trace_name += "_prefill"
         else:
             args.profiler_trace_name = args.profiler_trace_name
 
@@ -4962,8 +4979,14 @@ def run(runner, args, original_dir=None):
                     )
 
             if args.log_operator_inputs:
+                workload = runner.get_workload(example_inputs)
                 log_operator_inputs(
-                    model, example_inputs, runner.model_iter_fn, name, args
+                    model,
+                    example_inputs,
+                    workload.iter_fn,
+                    name,
+                    args,
+                    setup_fn=workload.setup_fn,
                 )
                 continue
 
@@ -5043,9 +5066,13 @@ def run(runner, args, original_dir=None):
         print_summary(output_filename, print_dataframe=args.print_dataframe_summary)
 
 
-def log_operator_inputs(model, example_inputs, model_iter_fn, name, args):
+def log_operator_inputs(
+    model, example_inputs, model_iter_fn, name, args, *, setup_fn=None
+):
     mode = "training" if args.training else "eval"
-    output = os.path.join(os.path.dirname(args.output), f"{name}_{mode}.txt")
+    output = os.path.join(
+        os.path.dirname(output_filename), f"{artifact_safe_name(name)}_{mode}.txt"
+    )
 
     # TODO - add option for coalescing inputs over multiple runs
     if os.path.exists(output):
@@ -5065,12 +5092,17 @@ def log_operator_inputs(model, example_inputs, model_iter_fn, name, args):
         model_fake = copy.deepcopy(model)
         example_inputs_fake = copy.deepcopy(example_inputs)
     try:
-        with fake_tensor_mode, operator_mode:
-            model_iter_fn(model_fake, example_inputs_fake, collect_outputs=False)
+        with fake_tensor_mode:
+            if setup_fn is not None:
+                setup_fn(model_fake, example_inputs_fake)
+            with operator_mode:
+                model_iter_fn(model_fake, example_inputs_fake, collect_outputs=False)
     except Exception as e:
         print(f"{name} failed to run with fake tensors, trying real. Exception: {e}")
         operator_mode = OperatorInputsMode()
         try:
+            if setup_fn is not None:
+                setup_fn(model, example_inputs)
             with operator_mode:
                 model_iter_fn(model, example_inputs, collect_outputs=False)
         except Exception as e2:
