@@ -1170,7 +1170,8 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython range_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/rangeobject.c#L572
-        return hash(self.as_python_constant()), False
+        # Symbolic bounds are specialized, as SymNodeVariable.tp_hash_impl does.
+        return hash(self._specialize_bounds().as_python_constant()), False
 
 
 class ListVariable(BaseListVariable):  # noqa: RVT001

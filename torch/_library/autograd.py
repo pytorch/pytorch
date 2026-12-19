@@ -36,7 +36,7 @@ class _ForwardInputs(threading.local):
     before forward instead of running functorch's Python code in between."""
 
     def __init__(self) -> None:
-        self.stack: list[tuple[_C.DispatchKeySet, dict[str, Any]]] = []
+        self.stack: list[tuple[type, _C.DispatchKeySet, dict[str, Any]]] = []
 
 
 _forward_inputs = _ForwardInputs()
@@ -70,7 +70,13 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
             return op.redispatch(keyset & _C._after_autograd_keyset, *args, **kwargs)
 
     def forward(ctx, *args):
-        keyset, kwargs = _forward_inputs.stack.pop()
+        stack = _forward_inputs.stack
+        if not stack or stack[-1][0] is not Generated:
+            raise RuntimeError(
+                f"Unexpected call to {op}'s autograd Function.forward without "
+                "a matching autograd dispatch"
+            )
+        _, keyset, kwargs = stack.pop()
         with _C._AutoDispatchBelowAutograd():
             pyobj_dispatcher = op._pyobj_dispatcher
             if pyobj_dispatcher is not None:
@@ -177,7 +183,7 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
         # kernel] in torch/csrc/utils/python_dispatch.cpp.
         if _C.is_grad_enabled() and _C._any_requires_grad(*args):
             stack = _forward_inputs.stack
-            entry = (keyset, keyword_only_args)
+            entry = (Generated, keyset, keyword_only_args)
             try:
                 stack.append(entry)
                 result = Generated.apply(*args)  # type: ignore[attr-defined]
