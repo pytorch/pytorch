@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
     from torch.types import IntLikeType
 
 
@@ -930,6 +931,26 @@ def unique(
     return uniques, inverse
 
 
+def _create_unbacked_storage_offset(shape_env: ShapeEnv) -> torch.SymInt:
+    """
+    Allocate the storage offset of a view taken at a data-dependent index of
+    unknown sign (see meta_select and slice_forward).
+
+    A composite traced as one node may apply further steps to the view, so
+    the symbol need not reach the node's output as a bare symbol. E.g. Dynamo
+    traces ``x[u0:, u1:]`` as one ``operator.getitem``: the second slice
+    replaces the first one's offset (advanced indexing likewise drops it, and
+    a later static index folds it into ``u + c``). Mark it ignorable, so it
+    is bound if found and otherwise left unbound instead of raising
+    PendingUnbackedSymbolNotFound. Note that an unbound symbol folded into the
+    output's offset is still unsupported where Dynamo must lift it, e.g. when
+    such a view is passed to a higher-order op.
+    """
+    storage_offset = shape_env.create_unbacked_symint()
+    shape_env.ignorable_fresh_unbacked_symbols.append(storage_offset.node._expr)
+    return storage_offset
+
+
 @register_op_impl(aten.select.int)
 def meta_select(
     fake_mode: FakeTensorMode,
@@ -977,7 +998,7 @@ def meta_select(
 
         # index is data-dependent, we do not know which index we are accessing it could be index or index+size!
         # we assign a new data-dependent symbol for the storage offset.
-        new_storage_offset = fake_mode.shape_env.create_unbacked_symint()
+        new_storage_offset = _create_unbacked_storage_offset(fake_mode.shape_env)
 
     del new_size[dim]
     del new_stride[dim]
@@ -1751,7 +1772,7 @@ def slice_forward(
     else:
         if shape_env is None:
             raise AssertionError("Must have shape_env to create symint")
-        storage_offset = shape_env.create_unbacked_symint()
+        storage_offset = _create_unbacked_storage_offset(shape_env)
         torch._check(storage_offset >= 0)
 
     sizes[dim] = new_size  # type: ignore[unsupported-operation]

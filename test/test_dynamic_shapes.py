@@ -4299,6 +4299,31 @@ class TestGuardsExpressions(TestCase):
 
             shape_env.check_equal(replay_shape_env_events(shape_env.events))
 
+    def test_ignorable_fresh_unbacked_symbols_replay(self):
+        # select/slice at a data-dependent index mark their fresh storage
+        # offset ignorable (#207456). Like the pending list, the ignorable list
+        # is per-op state that events don't record, so it must not break
+        # replay, including when marked under ignore_fresh_unbacked_symbols()
+        # (e.g. Dynamo's __setitem__).
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.recording import replay_shape_env_events
+
+        shape_env = ShapeEnv(should_record_events=True)
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.empty(4, 5)
+            u0 = shape_env.create_unbacked_symint()
+            with shape_env.ignore_fresh_unbacked_symbols():
+                x[u0] = 0
+                x[u0:, u0:] = 0
+            shape_env.check_equal(replay_shape_env_events(shape_env.events))
+
+            y = x[u0]
+            self.assertIn(
+                y.storage_offset().node.expr,
+                shape_env.ignorable_fresh_unbacked_symbols,
+            )
+            shape_env.check_equal(replay_shape_env_events(shape_env.events))
+
     def test_deserialize_symexpr_unregistered_symbol_is_descriptive(self):
         # name_to_symbol is a hand-maintained index across every mint site, so a
         # site that forgets to register is reachable by omission. Such a symbol
@@ -5544,6 +5569,95 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
     @torch._inductor.config.patch("cpp_wrapper", True)
     def test_slice_with_tensor_indices_cpp_wrapper(self):
         self.test_slice_with_tensor_indices()
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_slice_with_multiple_tensor_indices(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # Dynamo traces x[i:, j:] as a single getitem node that runs one slice
+        # per dim. Each data-dependent start of unknown sign gets a fresh
+        # unbacked storage offset, and the next slice replaces it, so it is
+        # missing from the getitem output. This used to raise
+        # PendingUnbackedSymbolNotFound.
+        def reported(x):
+            v = torch.nn.functional.avg_pool2d(x, 2, stride=1)
+            _, idx = torch.max(v.view(1, -1), 1)
+            my = (idx // 8) * 2
+            mx = (idx % 8) * 2
+            return x[:, :, my : (my + 7), mx : (mx + 7)]
+
+        def make_input(r, c):
+            # Pooling window (r, c) of the first plane is the max: idx = 9r + c.
+            x = torch.arange(600, dtype=torch.float32).reshape(2, 3, 10, 10) * 1e-4
+            x[0, 0, r : r + 2, c : c + 2] = 10
+            return x
+
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(reported, fullgraph=True, backend=cnt)
+        # Full 7x7 window, window clipped at the edge, start out of range.
+        for (r, c), shape in [
+            ((1, 0), (2, 3, 7, 7)),
+            ((1, 1), (2, 3, 7, 6)),
+            ((8, 8), (2, 3, 0, 7)),
+        ]:
+            x = make_input(r, c)
+            out = fn(x)
+            self.assertEqual(out.shape, shape)
+            self.assertEqual(out, reported(x))
+        self.assertEqual(cnt.frame_count, 1)
+
+        def f(x, i, j):
+            return x[i:, j:]
+
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(f, fullgraph=True, backend=cnt)
+        x = torch.randn(4, 5)
+        for i, j in [(1, 2), (-3, -2), (0, 0), (-100, 100), (2, -1)]:
+            args = (x, torch.tensor([i]), torch.tensor([j]))
+            self.assertEqual(fn(*args), f(*args))
+        self.assertEqual(cnt.frame_count, 1)
+        # The output's sizes and storage offset are still bound; only the
+        # replaced intermediate storage offset is not.
+        getitem = next(
+            n for n in cnt.graphs[0].graph.nodes if n.target is operator.getitem
+        )
+        self.assertEqual(
+            sorted(
+                pytree.keystr(p) for p in getitem.meta["unbacked_bindings"].values()
+            ),
+            [".size()[0]", ".size()[1]", ".storage_offset()"],
+        )
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_getitem_multiple_unbacked_indices(self):
+        # https://github.com/pytorch/pytorch/issues/207456
+        # Like test_slice_with_multiple_tensor_indices, with selects and with
+        # any indexing step after a data-dependent slice/select in the same
+        # getitem: a static index folds the fresh storage offset into e.g.
+        # u1 + 1 and advanced indexing returns a new tensor, so the offset
+        # cannot be bound from the getitem output either.
+        idx = torch.tensor([0, 2])
+        cases = {
+            "select, select": lambda x, i, j: x[i.item(), j.item()],
+            "slice, select": lambda x, i, j: x[i.item() :, j.item()],
+            "select, slice": lambda x, i, j: x[i.item(), j.item() :],
+            "select, static select": lambda x, i, j: x[i.item(), 1],
+            "slice, static slice": lambda x, i, j: x[i.item() :, 1:],
+            "slice, advanced index": lambda x, i, j: x[i.item() :, idx],
+            # select runs before advanced indexing, whatever the source order
+            "select, advanced index": lambda x, i, j: x[idx, j.item()],
+        }
+        x = torch.randn(4, 5)
+        for name, f in cases.items():
+            with self.subTest(name):
+                cnt = CompileCounterWithBackend("inductor")
+                fn = torch.compile(f, fullgraph=True, backend=cnt)
+                # select needs in-range indices: -4 <= i < 4, -5 <= j < 5
+                for i, j in [(1, 2), (-4, -5), (3, 4), (-1, 0)]:
+                    args = (x, torch.tensor([i]), torch.tensor([j]))
+                    self.assertEqual(fn(*args), f(*args))
+                self.assertEqual(cnt.frame_count, 1)
 
     @fresh_cache()
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
