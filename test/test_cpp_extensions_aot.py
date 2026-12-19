@@ -166,6 +166,21 @@ class TestCppExtensionAOTCUDA(common.TestCase):
 
     @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
     @unittest.skipIf(not TEST_CUDA, "CUDA not found")
+    def test_cuda_extension_uses_current_stream(self):
+        from torch_test_cpp_extension import cuda as cuda_extension
+
+        x = torch.zeros(100, device="cuda", dtype=torch.float32)
+        y = torch.zeros(100, device="cuda", dtype=torch.float32)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            # Delays the zero fill of the output, so a kernel launched on any
+            # other stream runs before it and is overwritten.
+            torch.cuda._sleep(int(50 * common.get_cycles_per_ms()))
+            z = cuda_extension.sigmoid_add(x, y).cpu()
+        self.assertEqual(z, torch.ones_like(z))
+
+    @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
+    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
     @unittest.skipIf(
         os.getenv("USE_NINJA", "0") == "0" and torch.version.hip is None,
         "cuda extension with dlink requires ninja to build (except on ROCm)",

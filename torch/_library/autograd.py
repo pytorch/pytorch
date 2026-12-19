@@ -25,12 +25,20 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
     name: str = f"GeneratedBackwardFor_{op._namespace}_{op._opname}_{op._overloadname}"
 
     schema = op._schema
+    # Cache schema.arguments once: each access builds new Argument objects.
+    arguments = schema.arguments
     is_out_op = utils.is_out(op)
-    has_kwarg_only_args = utils.has_kwarg_only_args(op._schema)
-    num_positional_args = sum(not a.kwarg_only for a in schema.arguments)
+    positional_defaults = tuple(a.default_value for a in arguments if not a.kwarg_only)
+    kwarg_only_defaults = {a.name: a.default_value for a in arguments if a.kwarg_only}
+    num_positional_args = len(positional_defaults)
+    has_kwarg_only_args = bool(kwarg_only_defaults)
     has_tensorlist_like_args = any(
-        utils.is_tensorlist_like_type(a.type)
-        for a in (*schema.arguments, *schema.returns)
+        utils.is_tensorlist_like_type(a.type) for a in (*arguments, *schema.returns)
+    )
+    # A list default is mutable, so each call must get its own via fill_defaults.
+    has_list_default = any(
+        isinstance(d, list)
+        for d in (*positional_defaults, *kwarg_only_defaults.values())
     )
 
     @dataclass
@@ -39,9 +47,11 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
         keyword_only_args: dict[str, Any]
 
     def redispatch_no_grad(keyset, args, kwargs):
+        pyobj_dispatcher = op._pyobj_dispatcher
+        if pyobj_dispatcher is not None:
+            return pyobj_dispatcher.redispatch_below_autograd(keyset, *args, **kwargs)
         with _C._AutoDispatchBelowAutograd():
-            result = op.redispatch(keyset & _C._after_autograd_keyset, *args, **kwargs)
-            return result
+            return op.redispatch(keyset & _C._after_autograd_keyset, *args, **kwargs)
 
     def forward(ctx, *args):
         metadata = args[-1]
@@ -50,7 +60,15 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
         with _C._AutoDispatchBelowAutograd():
             keyset = metadata.keyset
             kwargs = metadata.keyword_only_args
-            result = op.redispatch(keyset & _C._after_autograd_keyset, *args, **kwargs)
+            pyobj_dispatcher = op._pyobj_dispatcher
+            if pyobj_dispatcher is not None:
+                result = pyobj_dispatcher.redispatch_below_autograd(
+                    keyset, *args, **kwargs
+                )
+            else:
+                result = op.redispatch(
+                    keyset & _C._after_autograd_keyset, *args, **kwargs
+                )
             if info._setup_context_fn:
                 # The Dispatcher will remove args that are equal to their default
                 # values from (args, kwargs). We're going to add it back so that
@@ -62,7 +80,14 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                 # adds a new default arg, then they must update
                 # their setup_context (along with the rest of their operator
                 # registrations)
-                args, kwargs = utils.fill_defaults(op._schema, args, kwargs)
+                if has_list_default:
+                    args, kwargs = utils.fill_defaults(schema, args, kwargs)
+                else:
+                    args = (*args, *positional_defaults[len(args) :])
+                    # kwargs only holds kwarg-only arguments: the Dispatcher
+                    # passes every other one positionally.
+                    if has_kwarg_only_args:
+                        kwargs = {**kwarg_only_defaults, **kwargs}
 
                 if has_kwarg_only_args:
                     info._setup_context_fn(
@@ -141,6 +166,9 @@ def make_autograd_impl(op: _ops.OpOverload, info: InfoProtocol) -> Callable:
                 )
             return redispatch_no_grad(keyset, args, keyword_only_args)
 
+        # For a custom_op, the dispatcher usually takes the no-grad branch
+        # itself, without calling this; see Note [Skipping custom_op's Autograd
+        # kernel] in torch/csrc/utils/python_dispatch.cpp.
         if _C.is_grad_enabled() and _C._any_requires_grad(*args):
             result = Generated.apply(*args, Metadata(keyset, keyword_only_args))  # type: ignore[attr-defined]
         else:

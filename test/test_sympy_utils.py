@@ -6,6 +6,7 @@ import math
 import pickle
 import sys
 from collections.abc import Callable
+from unittest import mock
 
 import sympy
 
@@ -25,6 +26,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._sympy.functions import (
+    CeilDiv,
     CeilToInt,
     FloorDiv,
     FloorToInt,
@@ -37,6 +39,7 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
     OpaqueUnaryFn_cos,
     PythonMod,
+    RoundToInt,
     RShift,
     BitwiseFn_bitwise_and,
     simple_floordiv_gcd,
@@ -1020,11 +1023,15 @@ class TestSympySolve(TestCase):
     @parametrize_relational_types(sympy.Eq, sympy.Ne)
     def test_multiplication_division(self, op):
         a, b, c = self._create_integer_symbols()
+        pos = sympy.Symbol("pos", integer=True, positive=True)
 
         cases = [
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
-            (op(a * b, c), c / b),
+            (op(a * pos, c), c / pos),
+            # 'b' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * b, c), None),
+            (op(a * b + b, 0), None),
         ]
 
         self._test_cases(cases, a, op)
@@ -1034,6 +1041,7 @@ class TestSympySolve(TestCase):
         a, b, _ = self._create_integer_symbols()
         intneg = sympy.Symbol("neg", integer=True, negative=True)
         intpos = sympy.Symbol("pos", integer=True, positive=True)
+        intnonneg = sympy.Symbol("nonneg", integer=True, nonnegative=True)
 
         cases = [
             # Divide/multiply both sides by positive number.
@@ -1045,6 +1053,8 @@ class TestSympySolve(TestCase):
             (op(a * b, 1), None),
             (op(a / b, 1), None),
             (op(a * b * intpos, 1), None),
+            # 'nonneg' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * intnonneg, 1), None),
         ]
 
         mirror_cases = [
@@ -1059,6 +1069,27 @@ class TestSympySolve(TestCase):
 
         self._test_cases(cases, a, op)
         self._test_cases(mirror_cases, a, mirror_op)
+
+    @parametrize_relational_types()
+    def test_multiplication_division_with_bounds(self, op):
+        a, b, c = self._create_integer_symbols()
+
+        def bounds(expr):
+            return bound_sympy(expr, {b: ValueRanges(1, 5)})
+
+        cases = [
+            # 'b' is positive by its range.
+            (op(a * b, c), c / b),
+            # 'b - 1' may be zero.
+            (op(a * (b - 1), c), None),
+        ]
+        mirror_cases = [
+            # '-b' is negative by its range.
+            (op(a * -b, c), -c / b),
+        ]
+
+        self._test_cases(cases, a, op, bounds=bounds)
+        self._test_cases(mirror_cases, a, mirror_rel_op(op), bounds=bounds)
 
     @parametrize_relational_types()
     def test_floordiv(self, op):
@@ -1208,6 +1239,13 @@ class TestSympyFunctions(TestCase):
             with self.subTest(rounding=rounding):
                 self.assertIs(rounding(integer_symbol), integer_symbol)
 
+    def test_ceil_div_piecewise(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = sympy.Piecewise((s, s < 10), (s + 1, True))
+        expr = CeilDiv(base, 16)
+        for n in (7, 9, 10, 16, 31, 40):
+            self.assertEqual(expr.subs(s, n), math.ceil(base.subs(s, n) / 16))
+
     def test_trunc_to_int_preserves_integer_composite_canonicalization(self):
         integer_symbol = sympy.Symbol("integer_symbol", integer=True)
         addition = integer_symbol + 1
@@ -1293,6 +1331,40 @@ class TestSympyFunctions(TestCase):
         self.assertIsInstance(TorchSymMin(128 * x, 512 * x), TorchSymMin)
         self.assertIsInstance(TorchSymMax(128 * x, 512 * x), TorchSymMax)
 
+    def test_gcd_cancellation_avoids_simplify(self):
+        # https://github.com/pytorch/pytorch/issues/206153: sympy.simplify
+        # recurses into the arguments of every nested function, so dividing out
+        # the gcd with it was exponential in the nesting depth of sizes like this.
+        s = sympy.Symbol("s", integer=True, positive=True)
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        size = s
+        for _ in range(3):
+            size = 4 * CeilToInt(IntTrueDiv(size - 1, 2) + 1.0) - 1
+
+        def fail_simplify(expr):
+            raise AssertionError(f"unexpected sympy.simplify({expr})")
+
+        sympy.core.cache.clear_cache()
+        with mock.patch.object(sympy, "simplify", fail_simplify):
+            self.assertEqual(FloorDiv(4 * x * size, 8 * size), FloorDiv(x, 2))
+            self.assertEqual(
+                ModularIndexing(4 * x * size, 8 * size, 16), ModularIndexing(x, 2, 16)
+            )
+            # Polynomial gcd from sympy.gcd that does not divide term by term.
+            self.assertEqual(FloorDiv(s * x + x, 2 * s + 2), FloorDiv(x, 2))
+            self.assertEqual(
+                ModularIndexing(s * x + x, 2 * s + 2, 16), ModularIndexing(x, 2, 16)
+            )
+            # Factored products stay factored.
+            factored = x * (s + 1)
+            self.assertEqual(FloorDiv(2 * factored, 4).args, (factored, 2))
+            self.assertEqual(ModularIndexing(2 * factored, 4, 16).args, (factored, 2, 16))
+            # Common factors are pulled out of a sum, so the period check still
+            # sees that x*(s + 1) and (s + 2)*(x + 1) are multiples of the modulus.
+            self.assertEqual(ModularIndexing(s**2 * x + s * x, s, s + 1), 0)
+            base = (s + 1) ** 2 * (x + 1) + (s + 1) * (x + 1)
+            self.assertEqual(ModularIndexing(base, s + 1, s + 2), 0)
+
     def test_modular_indexing_does_not_strip_unproven_nonnegative_term(self):
         q0 = sympy.Symbol("q0", integer=True, nonnegative=True)
         n = sympy.Symbol("n", integer=True, positive=True)
@@ -1325,6 +1397,24 @@ class TestSympyFunctions(TestCase):
 
         self.assertIs(TruncToInt(sympy.Float(0.0)), sympy.S.Zero)
         self.assertEqual(TruncToInt(sympy.Integer(2**60 + 1)), 2**60 + 1)
+
+    def test_rounding_to_int_large_rational(self):
+        n = 2**58
+        below = sympy.Rational(sys.maxsize - 1, 32)
+        above = sympy.Rational(sys.maxsize + 3, 32)
+        half = sympy.Rational(2**55 + 3, 2)
+        cases = [
+            (FloorToInt, below, n - 1),
+            (FloorToInt, -above, -n - 1),
+            (CeilToInt, above, n + 1),
+            (CeilToInt, -below, -n + 1),
+            (TruncToInt, below, n - 1),
+            (TruncToInt, -below, -n + 1),
+            (RoundToInt, half, 2**54 + 2),
+            (RoundToInt, -half, -(2**54) - 2),
+        ]
+        for fn, arg, expected in cases:
+            self.assertEqual(fn(arg), expected, msg=f"{fn.__name__}({arg})")
 
 
 class TestSingletonInt(TestCase):
