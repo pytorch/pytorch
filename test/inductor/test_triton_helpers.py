@@ -90,32 +90,20 @@ if HAS_GPU:
         NORMAL: tl.constexpr,
     ):
         offsets = tl.arange(0, BLOCK_SIZE)
+        reduced_offsets = tl.arange(0, (BLOCK_SIZE + 3) // 4)
 
-        if BLOCK_SIZE >= 4 and BLOCK_SIZE % 4 == 0:
-            quarter_block_size: tl.constexpr = BLOCK_SIZE // 4
-            reduced_offsets = tl.arange(0, quarter_block_size)
-
-            if NORMAL:
-                helper = randn4x(seed, offsets, BLOCK_SIZE)
-                r0, r1, r2, r3 = tl.randn4x(seed, reduced_offsets)
-            else:
-                helper = rand4x(seed, offsets, BLOCK_SIZE)
-                r0, r1, r2, r3 = tl.rand4x(seed, reduced_offsets)
-
-            tl.store(expected_result_ptr + 4 * reduced_offsets, r0)
-            tl.store(expected_result_ptr + 4 * reduced_offsets + 1, r1)
-            tl.store(expected_result_ptr + 4 * reduced_offsets + 2, r2)
-            tl.store(expected_result_ptr + 4 * reduced_offsets + 3, r3)
+        if NORMAL:
+            helper = randn4x(seed, offsets)
+            r0, r1, r2, r3 = tl.randn4x(seed, reduced_offsets)
         else:
-            if NORMAL:
-                helper = randn4x(seed, offsets, BLOCK_SIZE)
-                expected = tl.randn(seed, offsets)
-            else:
-                helper = rand4x(seed, offsets, BLOCK_SIZE)
-                expected = tl.rand(seed, offsets)
+            helper = rand4x(seed, offsets)
+            r0, r1, r2, r3 = tl.rand4x(seed, reduced_offsets)
 
-            tl.store(expected_result_ptr + offsets, expected)
-
+        base = 4 * reduced_offsets
+        tl.store(expected_result_ptr + base, r0, mask=base < BLOCK_SIZE)
+        tl.store(expected_result_ptr + base + 1, r1, mask=base + 1 < BLOCK_SIZE)
+        tl.store(expected_result_ptr + base + 2, r2, mask=base + 2 < BLOCK_SIZE)
+        tl.store(expected_result_ptr + base + 3, r3, mask=base + 3 < BLOCK_SIZE)
         tl.store(helper_result_ptr + offsets, helper)
 
     @triton.jit
@@ -124,13 +112,16 @@ if HAS_GPU:
         result_ptr,
         BLOCK_SIZE: tl.constexpr,
         NORMAL: tl.constexpr,
+        BASE: tl.constexpr = 0,
+        STRIDE: tl.constexpr = 1,
     ):
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        idx = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = BASE + idx * STRIDE
         if NORMAL:
-            result = randn4x(seed, offsets, BLOCK_SIZE)
+            result = randn4x(seed, offsets)
         else:
-            result = rand4x(seed, offsets, BLOCK_SIZE)
-        tl.store(result_ptr + offsets, result)
+            result = rand4x(seed, offsets)
+        tl.store(result_ptr + idx, result)
 
     @triton.jit
     def test_kernel_minimum_maximum(
@@ -431,6 +422,27 @@ class Random4xTest(TestCase):
 
         torch.testing.assert_close(helper_result, expected_result, atol=0, rtol=0)
 
+    def _run_random_4x_arbitrary_offsets(self, normal: bool) -> None:
+        device = torch.device(GPU_TYPE)
+        block_size, stride, base = 16, 65, 3
+        full = torch.empty(2048, dtype=torch.float32, device=device)
+        strided = torch.empty(block_size, dtype=torch.float32, device=device)
+
+        test_kernel_random_4x_distribution[(8,)](
+            1234, full, BLOCK_SIZE=256, NORMAL=normal
+        )
+        test_kernel_random_4x_distribution[(1,)](
+            1234,
+            strided,
+            BLOCK_SIZE=block_size,
+            NORMAL=normal,
+            BASE=base,
+            STRIDE=stride,
+        )
+        torch.testing.assert_close(
+            strided, full[base : base + block_size * stride : stride], atol=0, rtol=0
+        )
+
     @requires_gpu()
     def test_rand4x_order(self) -> None:
         self._run_random_4x_order(normal=False, block_size=16)
@@ -448,12 +460,20 @@ class Random4xTest(TestCase):
         self._run_random_4x_order(normal=True, block_size=8)
 
     @requires_gpu()
-    def test_rand4x_fallback_block_size_2(self) -> None:
+    def test_rand4x_order_block_size_2(self) -> None:
         self._run_random_4x_order(normal=False, block_size=2)
 
     @requires_gpu()
-    def test_randn4x_fallback_block_size_2(self) -> None:
+    def test_randn4x_order_block_size_2(self) -> None:
         self._run_random_4x_order(normal=True, block_size=2)
+
+    @requires_gpu()
+    def test_rand4x_arbitrary_offsets(self) -> None:
+        self._run_random_4x_arbitrary_offsets(normal=False)
+
+    @requires_gpu()
+    def test_randn4x_arbitrary_offsets(self) -> None:
+        self._run_random_4x_arbitrary_offsets(normal=True)
 
     def _run_random_4x_block_size_stability(self, normal: bool) -> None:
         device = torch.device(GPU_TYPE)
