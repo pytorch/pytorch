@@ -2532,7 +2532,9 @@ class TensorVariable(VariableTracker):
             ]
             self.proxy = hooked_proxy
             self.synchronize_attributes(tx)
-            return variables.RemovableHandleVariable.create()
+            return variables.RemovableHandleVariable.create(
+                hooked_tensor=self, hook_proxy=hooked_proxy
+            )
 
         handle_variable = variables.RemovableHandleVariable.create()
         tx.output.side_effects.register_hook(self, hook, handle_variable, name)
