@@ -74,6 +74,7 @@ from torch._dynamo.debug_utils import (
     extra_deps,
     extra_imports,
     generate_config_string,
+    generate_custom_op_libraries_string,
     generate_env_vars_string,
     helper_for_dump_minify,
     InputReader,
@@ -581,8 +582,7 @@ from math import inf
 import torch._inductor.inductor_prims
 {distributed_imports}
 {triton_imports}
-
-{generate_config_string(stable_output=stable_output)}
+{generate_custom_op_libraries_string(stable_output=stable_output)}{generate_config_string(stable_output=stable_output)}
 
 isolate_fails_code_str = None
 
