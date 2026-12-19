@@ -4664,7 +4664,7 @@ In-place version of :meth:`~Tensor.sigmoid`
 add_docstr_all(
     "logit",
     r"""
-logit() -> Tensor
+logit(eps=None) -> Tensor
 
 See :func:`torch.logit`
 """,
@@ -4673,7 +4673,7 @@ See :func:`torch.logit`
 add_docstr_all(
     "logit_",
     r"""
-logit_() -> Tensor
+logit_(eps=None) -> Tensor
 
 In-place version of :meth:`~Tensor.logit`
 """,
