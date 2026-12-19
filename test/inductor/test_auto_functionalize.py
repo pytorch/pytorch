@@ -461,6 +461,107 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
             f(*eager_args)
             self.assertEqual(compiled_args, eager_args)
 
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
+    def test_auto_functionalize_optional_tensorlist_with_none_old(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            torch.library.define(
+                "mylib::foo",
+                "(Tensor(a!)?[] xs) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+                lib=lib,
+            )
+
+            @torch.library.impl("mylib::foo", "cpu", lib=lib)
+            @torch._dynamo.disable
+            def foo_impl(xs):
+                for i, x in enumerate(xs):
+                    if x is not None:
+                        x.add_(i + 1)
+
+            def f(x, y):
+                torch.ops.mylib.foo([None, x, None, y])
+
+            orig_args = (torch.randn(3), torch.randn(3))
+
+            [aot_eager_args, _, graph_aot] = self.run_aot_eager(f, orig_args)
+            [inductor_args, _, graph_inductor] = self.run_inductor(f, orig_args)
+            eager_args = pytree.tree_map_only(torch.Tensor, torch.clone, orig_args)
+            f(*eager_args)
+
+            self.assertEqual(aot_eager_args, eager_args)
+            self.assertEqual(inductor_args, eager_args)
+
+            if torch._dynamo.config.assume_static_by_default:
+                self.assertExpectedInline(
+                    graph_aot,
+                    """\
+def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu"):
+        auto_functionalized = torch.ops.higher_order.auto_functionalized(torch.ops.mylib.foo.default, xs = [None, arg0_1, None, arg1_1])
+        getitem_1 = auto_functionalized[1];  auto_functionalized = None
+        getitem_3: "f32[3][1]cpu" = getitem_1[1]
+        getitem_5: "f32[3][1]cpu" = getitem_1[3];  getitem_1 = None
+        copy_: "f32[3][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_3);  arg0_1 = getitem_3 = copy_ = None
+        copy__1: "f32[3][1]cpu" = torch.ops.aten.copy_.default(arg1_1, getitem_5);  arg1_1 = getitem_5 = copy__1 = None
+        return ()""",
+                    ignore_comments=True,
+                    ignore_empty_lines=True,
+                )
+                self.assertExpectedInline(
+                    graph_inductor,
+                    """\
+def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu"):
+        foo_default = torch.ops.mylib.foo.default([None, arg0_1, None, arg1_1]);  foo_default = None
+        copy_: "f32[3][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
+        copy__1: "f32[3][1]cpu" = torch.ops.aten.copy_.default(arg1_1, arg1_1);  arg1_1 = copy__1 = None
+        return ()""",
+                    ignore_comments=True,
+                    ignore_empty_lines=True,
+                )
+
+    @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
+    @parametrize("case, num_clones", [("all_none", 0), ("repeated", 2)])
+    def test_auto_functionalize_optional_tensorlist_reinplace_old(
+        self, case, num_clones
+    ):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            # Returns a Tensor so that the all-None call isn't dead code.
+            torch.library.define(
+                "mylib::foo",
+                "(Tensor(a!)?[] xs, Tensor y) -> Tensor",
+                tags=torch.Tag.pt2_compliant_tag,
+                lib=lib,
+            )
+
+            @torch.library.impl("mylib::foo", "cpu", lib=lib)
+            @torch._dynamo.disable
+            def foo_impl(xs, y):
+                # v1 clones each slot separately and keeps only the last write to a
+                # repeated tensor, so write the same value to every slot.
+                for x in xs:
+                    if x is not None:
+                        x.copy_(y)
+                return y + 1
+
+            @torch.library.register_fake("mylib::foo", lib=lib)
+            def foo_abstract(xs, y):
+                return torch.empty_like(y)
+
+            def f(x, y):
+                xs = [None, None] if case == "all_none" else [x, None, x]
+                return torch.ops.mylib.foo(xs, y)
+
+            orig_args = (torch.randn(3), torch.randn(3))
+
+            [aot_eager_args, aot_eager_out, _] = self.run_aot_eager(f, orig_args)
+            [inductor_args, inductor_out, graph] = self.run_inductor(f, orig_args)
+            eager_args = pytree.tree_map_only(torch.Tensor, torch.clone, orig_args)
+            eager_out = f(*eager_args)
+
+            self.assertEqual((aot_eager_args, aot_eager_out), (eager_args, eager_out))
+            self.assertEqual((inductor_args, inductor_out), (eager_args, eager_out))
+            # A list that holds the same tensor twice can't be reinplaced.
+            self.assertEqual(graph.count("aten.clone"), num_clones)
+
     @torch._dynamo.config.patch(
         capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
     )
