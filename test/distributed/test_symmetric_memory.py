@@ -4237,11 +4237,13 @@ class SymmMemCleanupTest(TestCase):
         )
 
     @skipIf(not _HAS_CUDA_BINDINGS, "requires cuda.bindings")
-    def test_nccl_window_keeps_original_mapping(self, device):
+    @parametrize("handle_first", [False, True])
+    def test_nccl_window_keeps_original_mapping(self, device, handle_first):
+        first, second = ("handle", "tensor") if handle_first else ("tensor", "handle")
         self._run_cleanup(
             device,
             "NCCL",
-            """
+            f"""
             from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
 
             dist.init_process_group(
@@ -4251,9 +4253,9 @@ class SymmMemCleanupTest(TestCase):
             # Check the original allocation, not NCCL's separate peer mapping.
             ptr = tensor.data_ptr()
             base, size = _check_cuda_bindings(drv.cuMemGetAddressRange(ptr))
-            del tensor
+            del {first}
             live = drv.cuMemGetAddressRange(ptr)
-            del handle
+            del {second}
             released = drv.cuMemGetAddressRange(ptr)
             dist.destroy_process_group()
 

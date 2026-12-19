@@ -36,14 +36,19 @@ static StoreExchange storeExchange = StoreExchange("NCCLAllocation");
 
 // Keep the original address reserved until the last peer info has torn down
 // its window, even if a rendezvous handle outlives the allocating tensor.
-struct NCCLAllocationOwner {
+struct NCCLAllocationRef : public c10::intrusive_ptr_target {
   void* alloc_base;
   int device_idx;
 
-  NCCLAllocationOwner(void* alloc_base, int device_idx)
+  NCCLAllocationRef(void* alloc_base, int device_idx)
       : alloc_base(alloc_base), device_idx(device_idx) {}
 
-  ~NCCLAllocationOwner() {
+  NCCLAllocationRef(const NCCLAllocationRef&) = delete;
+  NCCLAllocationRef& operator=(const NCCLAllocationRef&) = delete;
+  NCCLAllocationRef(NCCLAllocationRef&&) = delete;
+  NCCLAllocationRef& operator=(NCCLAllocationRef&&) = delete;
+
+  ~NCCLAllocationRef() override {
     if (should_skip_cuda_cleanup(device_idx)) {
       return;
     }
@@ -51,7 +56,7 @@ struct NCCLAllocationOwner {
     // Single free for the combined buffer + signal pad region.
     ncclResult_t res = ncclMemFree(alloc_base);
     if (res != ncclSuccess) {
-      LOG(WARNING) << "ncclMemFree failed in NCCLAllocationOwner dtor: "
+      LOG(WARNING) << "ncclMemFree failed in NCCLAllocationRef dtor: "
                     << ncclGetErrorString(res);
     }
   }
@@ -61,13 +66,12 @@ struct NCCLAllocation {
   // Combined ncclMemAlloc region. Layout (signal pad first):
   //   [0, buffer_offset)                            - signal pad
   //   [buffer_offset, buffer_offset + buffer_size)  - user data buffer
-  // buffer_offset equals the signal pad size (already 16-aligned). alloc_base is
-  // the ncclMemAlloc base (== signal pad base); alloc() hands back
-  // `alloc_base + buffer_offset` (the data buffer).
-  std::shared_ptr<NCCLAllocationOwner> owner;
+  // owner->alloc_base points to the signal pad. alloc() returns the user
+  // buffer at owner->alloc_base + buffer_offset, after the aligned signal pad.
+  c10::intrusive_ptr<NCCLAllocationRef> owner;
   // Size of the user-visible data buffer in bytes, as requested by alloc().
   size_t buffer_size;
-  // Byte offset from alloc_base to the start of the user buffer; the signal pad
+  // Byte offset from owner->alloc_base to the user buffer; the signal pad
   // occupies [0, buffer_offset).
   size_t buffer_offset;
   int device_idx;
@@ -81,7 +85,7 @@ struct NCCLAllocation {
       size_t buffer_size,
       size_t buffer_offset,
       int device_idx)
-      : owner(std::make_shared<NCCLAllocationOwner>(alloc_base, device_idx)),
+      : owner(c10::make_intrusive<NCCLAllocationRef>(alloc_base, device_idx)),
         buffer_size(buffer_size),
         buffer_offset(buffer_offset),
         device_idx(device_idx) {}
@@ -450,7 +454,7 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
 #endif
 
  private:
-  std::shared_ptr<NCCLAllocationOwner> owner_;
+  c10::intrusive_ptr<NCCLAllocationRef> owner_;
   size_t buffer_size_;
   // Byte offset from the allocation base to the start of the user buffer; the
   // signal pad occupies [0, buffer_offset_).
