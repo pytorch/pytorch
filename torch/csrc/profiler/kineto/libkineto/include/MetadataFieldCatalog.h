@@ -198,7 +198,9 @@ inline constexpr MetadataField<uint64_t> kNumberWaitEvents{
 inline constexpr MetadataField<uint64_t> kOverheadApiId{"overhead api id"};
 inline constexpr MetadataField<uint64_t> kOverheadCost{"overhead cost"};
 inline constexpr MetadataField<uint64_t> kOverheadCount{"overhead count"};
+inline constexpr MetadataField<uint64_t> kRecvSize{"Recv size"};
 inline constexpr MetadataField<int64_t> kReturnCode{"Return_code"};
+inline constexpr MetadataField<uint64_t> kSendSize{"Send size"};
 inline constexpr MetadataField<uint64_t> kSourceLineNumber{
     "source_line_number"};
 inline constexpr MetadataField<int64_t> kStream{"stream"};
