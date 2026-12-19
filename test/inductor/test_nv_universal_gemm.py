@@ -4643,14 +4643,37 @@ class TestNVUniversalGemmLaunchContract(TestCase):
         workspace=0,
         offset=0,
         static=False,
+        work_strategy=None,
+        impl_overrides=None,
+        use_tma_store=True,
+        swizzle=(1, 2, 4, 8),
     ):
-        from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
-            PersistentDenseGemmOperator,
-        )
-
         from torch._inductor.codegen.nv_universal_gemm.nv_universal_gemm import (
             NVUniversalGemmCaller,
         )
+
+        try:
+            from cutlass.operators.metadata.design.tile_scheduler import (
+                NoRasterizationMetadata,
+                TileSwizzleRasterizationMetadata,
+            )
+            from cutlass.operators.providers.cutedsl.gemm.sm100_dense_gemm_universal import (
+                Sm100DenseGemmUniversalOperator as DenseGemmOperator,
+            )
+
+            rasterization = (
+                NoRasterizationMetadata()
+                if swizzle is None
+                else TileSwizzleRasterizationMetadata(swizzle_size=swizzle)
+            )
+        except ImportError:
+            from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
+                PersistentDenseGemmOperator as DenseGemmOperator,
+            )
+
+            if work_strategy is not None:
+                self.skipTest("Requires the universal GEMM provider in operators 0.4")
+            rasterization = SimpleNamespace()
 
         m, n, k = (
             values if static else (sympy.Symbol(name, integer=True) for name in "mnk")
@@ -4681,21 +4704,77 @@ class TestNVUniversalGemmLaunchContract(TestCase):
         metadata = SimpleNamespace(
             operands=SimpleNamespace(A=operand, B=operand, out=operand),
             design=SimpleNamespace(
-                tile_shape=(64, 128, 64), cluster_shape=(1, 2, 1), use_2cta_mma=False
+                tile_shape=(64, 128, 64),
+                cluster_shape=(1, 2, 1),
+                use_2cta_mma=False,
+                use_tma_store=use_tma_store,
+                tile_scheduler=SimpleNamespace(rasterization=rasterization),
             ),
         )
         if provider is None:
-            caller.kernel = object.__new__(PersistentDenseGemmOperator)
+            caller.kernel = object.__new__(DenseGemmOperator)
             caller.kernel._metadata = metadata
         else:
             caller.kernel = provider(metadata=metadata)
-        caller.kernel.impl = SimpleNamespace(use_clc_dynamic_scheduler=clc)
+        if (
+            type(caller.kernel).__name__ == "Sm100DenseGemmUniversalOperator"
+            or work_strategy is not None
+        ):
+            caller.kernel.impl = SimpleNamespace(
+                **{
+                    "work_strategy": work_strategy or ("clc" if clc else "static"),
+                    "split_k": 1,
+                    "reduction_strategy": "none",
+                    "cluster_shape_mn": (1, 2),
+                    "fallback_cluster_shape_mn": (1, 2),
+                    **(impl_overrides or {}),
+                }
+            )
+        else:
+            caller.kernel.impl = SimpleNamespace(use_clc_dynamic_scheduler=clc)
         subs = {} if static else dict(zip((m, n, k), values, strict=True))
         with V.set_graph_handler(SimpleNamespace(unaligned_buffers=set())):
             return all(
                 sympy.sympify(condition).xreplace(subs) is sympy.true
                 for condition, _ in caller._guarded_requirements()
             )
+
+    def test_universal_static_grid_limit(self):
+        self.assertTrue(
+            self._launch_ok((64, 65534 * 128, 8), static=True, work_strategy="grid")
+        )
+        self.assertFalse(
+            self._launch_ok((64, 8388608, 8), static=True, work_strategy="grid")
+        )
+
+    @parametrize(
+        "settings",
+        (
+            {
+                "impl_overrides": {
+                    "split_k": 2,
+                    "reduction_strategy": "cluster-splitk",
+                },
+                "use_tma_store": False,
+            },
+            {
+                "work_strategy": "static",
+                "impl_overrides": {"fallback_cluster_shape_mn": (1, 1)},
+            },
+            {"use_tma_store": False},
+            {"swizzle": (4,)},
+        ),
+    )
+    def test_unmodeled_universal_provider_declines(self, settings):
+        options = {"work_strategy": "grid", **settings}
+        with self.assertRaisesRegex(ValueError, "no symbolic launch contract"):
+            self._launch_ok((64, 1280, 128), **options)
+
+    @parametrize("swizzle", (None, (1,)))
+    def test_universal_symbolic_grid(self, swizzle):
+        self.assertTrue(
+            self._launch_ok((64, 128, 8), work_strategy="grid", swizzle=swizzle)
+        )
 
     @parametrize("clc", (False, True))
     def test_grid_y_limit(self, clc):

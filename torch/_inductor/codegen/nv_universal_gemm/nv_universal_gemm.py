@@ -7,6 +7,7 @@ high-performance GEMM kernels for NVIDIA GPUs.
 """
 
 import contextlib
+import functools
 import itertools
 import math
 import re
@@ -102,6 +103,51 @@ class GemmVariant(Enum):
 
             return DENSE_GEMM_REDUCTION_CAPABILITIES.supports_contract(plan)
         return False
+
+
+@functools.cache
+def _launch_audited_providers() -> dict[GemmVariant, tuple[type, ...]]:
+    from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_blockscaled_gemm_kernel import (
+        VendoredDenseBlockScaledGemmEFC,
+        VendoredDenseBlockScaledGemmKernel,
+    )
+    from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_gemm_efc_kernel import (
+        VendoredDenseGemmEFCOperator,
+    )
+
+    try:
+        from cutlass.operators.providers.cutedsl.gemm.sm100_dense_gemm_universal import (
+            Sm100DenseGemmUniversalOperator as dense,
+        )
+    except ImportError:  # <= 0.3
+        from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
+            PersistentDenseGemmOperator as dense,
+        )
+    try:
+        from cutlass.operators.providers.cutedsl.gemm.sm100_blockscaled_static_persistent import (
+            Sm100BlockscaledStaticPersistentOperator as blockscaled,
+        )
+    except ImportError:  # <= 0.3
+        from cutlass.operators.providers.cutedsl.gemm.sm100_dense_blockscaled_static_persistent import (
+            PersistentDenseBlockScaledGemmOperator as blockscaled,
+        )
+    try:
+        from cutlass.operators.providers.cutedsl.index_ptr_grouped_gemm.sm100_contiguous_offset_2d3d_dense_gemm import (
+            Sm100ContiguousOffset2D3DDenseGemmOperator as grouped,
+        )
+    except ImportError:  # <= 0.3
+        from cutlass.operators.providers.cutedsl.gemm.sm100_contiguous_offset_2d3d_dense_gemm import (
+            ContiguousOffset2D3DGemmDenseOperator as grouped,
+        )
+    return {
+        GemmVariant.GEMM: (dense, VendoredDenseGemmEFCOperator),
+        GemmVariant.SCALED_GEMM: (
+            blockscaled,
+            VendoredDenseBlockScaledGemmKernel,
+            VendoredDenseBlockScaledGemmEFC,
+        ),
+        GemmVariant.GROUPED_GEMM: (grouped,),
+    }
 
 
 class NVUniversalGemmBenchmarkRequest(GPUDeviceBenchmarkMixin, BenchmarkRequest):
@@ -671,24 +717,6 @@ class NVUniversalGemmCaller(ChoiceCaller):
 
     def _kernel_launch_checks(self):
         """Launch requirements shared by dense, block-scaled and grouped GEMM."""
-        from cutlass.operators.providers.cutedsl.gemm.sm100_contiguous_offset_2d3d_dense_gemm import (
-            ContiguousOffset2D3DGemmDenseOperator,
-        )
-        from cutlass.operators.providers.cutedsl.gemm.sm100_dense_blockscaled_static_persistent import (
-            PersistentDenseBlockScaledGemmOperator,
-        )
-        from cutlass.operators.providers.cutedsl.gemm.sm100_persistent import (
-            PersistentDenseGemmOperator,
-        )
-
-        from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_blockscaled_gemm_kernel import (
-            VendoredDenseBlockScaledGemmEFC,
-            VendoredDenseBlockScaledGemmKernel,
-        )
-        from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_gemm_efc_kernel import (
-            VendoredDenseGemmEFCOperator,
-        )
-
         geometry = list(self._operand_constraints())
         for _, _, constraint, dtype, offset in (geometry[0], geometry[1], geometry[-1]):
             if constraint.ptr_alignment_bytes < 16:
@@ -737,20 +765,13 @@ class NVUniversalGemmCaller(ChoiceCaller):
             for size, stride, _, _, offset in geometry
             for value in (*size, *stride, offset)
         )
-        providers = {
-            GemmVariant.GEMM: (
-                PersistentDenseGemmOperator,
-                VendoredDenseGemmEFCOperator,
-            ),
-            GemmVariant.SCALED_GEMM: (
-                PersistentDenseBlockScaledGemmOperator,
-                VendoredDenseBlockScaledGemmKernel,
-                VendoredDenseBlockScaledGemmEFC,
-            ),
-            GemmVariant.GROUPED_GEMM: (ContiguousOffset2D3DGemmDenseOperator,),
-        }
-        audited = type(self.kernel) in providers[self.variant]
-        clc = audited and getattr(self.kernel.impl, "use_clc_dynamic_scheduler", False)
+        audited = type(self.kernel) in _launch_audited_providers()[self.variant]
+        impl = self.kernel.impl
+        work_strategy = getattr(impl, "work_strategy", None)
+        clc = audited and (
+            getattr(impl, "use_clc_dynamic_scheduler", False) or work_strategy == "clc"
+        )
+        direct_grid = clc or (audited and work_strategy == "grid")
         if symbolic:
             # supports() only saw hinted examples and runtime launches skip it
             # (assume_supported_args), so only providers whose launch contract is
@@ -759,7 +780,27 @@ class NVUniversalGemmCaller(ChoiceCaller):
             # example is not a bound.
             if not audited or self.workspace_size != 0:
                 raise ValueError("NVGEMM provider has no symbolic launch contract")
-        elif not clc:
+            if work_strategy is not None:
+                design = self.kernel.metadata.design
+                swizzle = getattr(
+                    design.tile_scheduler.rasterization, "swizzle_size", None
+                )
+                # Universal split-K, fallback clusters, and non-TMA stores need
+                # additional symbolic contracts. Without performance controls,
+                # only singleton swizzle domains can force grid padding.
+                if (
+                    impl.split_k != 1
+                    or impl.reduction_strategy != "none"
+                    or impl.fallback_cluster_shape_mn != impl.cluster_shape_mn
+                    or not design.use_tma_store
+                    or (
+                        isinstance(swizzle, tuple)
+                        and len(swizzle) == 1
+                        and swizzle[0] != 1
+                    )
+                ):
+                    raise ValueError("NVGEMM provider has no symbolic launch contract")
+        elif not direct_grid:
             # With static shapes supports() saw the real sizes, and the static
             # scheduler's grid is capped by occupancy.
             return
@@ -774,9 +815,9 @@ class NVUniversalGemmCaller(ChoiceCaller):
         if self.variant == GemmVariant.GROUPED_GEMM:
             clusters_m += groups
         clusters = clusters_m * clusters_n * batch
-        # The CLC scheduler launches the tile grid directly: x = M CTAs and
-        # y = N CTAs, each rounded up to the cluster shape, and z = batch.
-        # supports() does not check this, even for static shapes. Symbolic shapes
+        # Direct-grid schedulers can launch x = M CTAs and y = N CTAs, each
+        # rounded up to the cluster shape, and z = batch. Older providers do not
+        # check this in supports(), even for static shapes. Symbolic shapes
         # apply it to every audited provider, since the grid layout of other
         # SDK versions is unverified. CUDA allows x < 2**31, y and z <= 65535.
         yield (
@@ -795,7 +836,7 @@ class NVUniversalGemmCaller(ChoiceCaller):
             "NVGEMM tiled problem exceeds its indexing range",
         )
         if clc:
-            # CLC can flatten the cluster count into CUDA's grid-z dimension.
+            # Legacy CLC can flatten clusters into CUDA's grid-z dimension.
             yield (
                 sympy.Le(clusters, 65535),
                 "NVGEMM CLC problem exceeds CUDA grid capacity",
