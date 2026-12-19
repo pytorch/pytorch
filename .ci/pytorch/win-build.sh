@@ -44,6 +44,10 @@ set -ex -o pipefail
 
 "$SCRIPT_HELPERS_DIR"/build_pytorch.bat
 
+# The vector tests are built but not installed in the wheel.
+mkdir -p "$PYTORCH_FINAL_PACKAGE_DIR/bin"
+cp build/bin/vec_test_all_types_*.exe "$PYTORCH_FINAL_PACKAGE_DIR/bin/"
+
 assert_git_not_dirty
 
 echo "BUILD PASSED"
