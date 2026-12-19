@@ -1445,6 +1445,8 @@ static PyObject* pyobject_redispatch_vectorcall(
         name);
     return nullptr;
   }
+  // Use pybind11's caster directly so type-checking and unboxing happen in one
+  // lookup on this hot redispatch path (instead of py::isinstance + py::cast).
   py::detail::make_caster<c10::DispatchKeySet> key_set_caster;
   if (!key_set_caster.load(py::handle(args[0]), /*convert=*/false)) {
     PyErr_Format(
@@ -2019,11 +2021,19 @@ void initDispatchBindings(PyObject* module) {
           py::arg("name"))
       .def(
           "register_mutation_version_bump",
-          [](const py::object& self,
-             const char* name,
-             std::vector<size_t> mutated_args) {
+          [](const py::object& self, const char* name) {
             HANDLE_TH_ERRORS
             auto& lib = self.cast<torch::Library&>();
+            const auto op_name = lib._resolve(name);
+            const auto op = c10::Dispatcher::singleton().findSchemaOrThrow(
+                op_name.name.c_str(), op_name.overload_name.c_str());
+            const auto& schema = op.schema();
+            std::vector<size_t> mutated_args;
+            for (const auto i : c10::irange(schema.arguments().size())) {
+              if (schema.is_mutable({c10::SchemaArgType::input, i})) {
+                mutated_args.push_back(i);
+              }
+            }
             lib.impl(
                 name,
                 c10::DispatchKey::ADInplaceOrView,
@@ -2033,8 +2043,7 @@ void initDispatchBindings(PyObject* module) {
             END_HANDLE_TH_ERRORS_PYBIND
           },
           "",
-          py::arg("name"),
-          py::arg("mutated_args"));
+          py::arg("name"));
 
   m.def(
       "_dispatch_library",
