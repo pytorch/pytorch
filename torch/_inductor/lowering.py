@@ -69,9 +69,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
-from .analyze_preserves_zero_mask import DTypeContainer
 from .decomposition import decompositions, get_decompositions
-from .dtype_propagation import DtypePropagationOpsHandler
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -111,7 +109,7 @@ from .utils import (
     sympy_product,
     use_scatter_fallback,
 )
-from .virtualized import ops, V
+from .virtualized import ops, OpsValue, V
 
 
 if TYPE_CHECKING:
@@ -377,13 +375,11 @@ def _get_pointwise_device(
     return device
 
 
-# fp64 ops that are slow per GPU thread. A 0-D CPU scalar expression that uses
-# one is computed once on CPU. Cheap ops (mul, add, sub, neg) stay inlined.
-_EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
+# fp64 ops that are slow per GPU thread and supported directly in both the
+# Python (`math`) and C++ (`<cmath>`) wrappers. Cheap ops (mul, add, sub, neg)
+# stay inlined when they appear without an expensive fp64 op.
+_HOST_SCALAR_UNARY_EXPENSIVE_OPS: frozenset[str] = frozenset(
     (
-        "pow",
-        "truediv",
-        "div_rn",
         "reciprocal",
         "sqrt",
         "rsqrt",
@@ -400,7 +396,6 @@ _EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
         "asin",
         "acos",
         "atan",
-        "atan2",
         "sinh",
         "cosh",
         "tanh",
@@ -410,105 +405,200 @@ _EXPENSIVE_FP64_SCALAR_OPS: frozenset[str] = frozenset(
         "sigmoid",
         "erf",
         "erfc",
-        "erfinv",
-        "lgamma",
-        "digamma",
+    )
+)
+
+_HOST_SCALAR_BINARY_EXPENSIVE_OPS: frozenset[str] = frozenset(
+    (
+        "pow",
+        "truediv",
+        "div_rn",
+        "atan2",
         "hypot",
         "fmod",
         "remainder",
-        # Special functions that Triton and the C++ backend both implement.
-        "erfcx",
-        "i0",
-        "i1",
-        "modified_bessel_i0",
-        "modified_bessel_i1",
-        "bessel_j0",
-        "bessel_j1",
-        "bessel_y0",
-        "bessel_y1",
         "ldexp",
     )
 )
 
+_HOST_SCALAR_UNARY_CHEAP_FP64_OPS: frozenset[str] = frozenset(
+    ("neg", "abs", "floor", "ceil", "trunc", "round")
+)
+_HOST_SCALAR_PRED_FP64_OPS: frozenset[str] = frozenset(("isinf", "isnan"))
+_HOST_SCALAR_BINARY_CHEAP_FP64_OPS: frozenset[str] = frozenset(
+    ("add", "sub", "mul", "maximum", "minimum")
+)
+_HOST_SCALAR_CMP_OPS: frozenset[str] = frozenset(("eq", "ne", "lt", "le", "gt", "ge"))
+_HOST_SCALAR_BOOL_BINARY_OPS: frozenset[str] = frozenset(
+    ("logical_and", "logical_or", "bitwise_and", "bitwise_or", "bitwise_xor")
+)
+_HOST_SCALAR_DTYPES: frozenset[torch.dtype] = frozenset(
+    (torch.float64, torch.float32, torch.int64, torch.int32, torch.bool)
+)
 
-class _ExpensiveFp64OpDetector(DefaultHandler):
-    """Ops handler that detects expensive fp64 ops in a 0-D CPU scalar Pointwise.
 
-    Same dtype-only walk as `RecordLowPrecisionOps` (no codegen).
+class _UnsupportedHostScalar(Exception):
+    """Internal sentinel raised when a 0-D CPU Pointwise cannot be lowered to HostScalar."""
+
+
+class _HostScalarExtractor(DefaultHandler):
+    """Ops handler that extracts a 0-D CPU Pointwise into a `HostScalarExpr`.
+
+    Raises `_UnsupportedHostScalar` on any op, dtype, or non-scalar load that
+    the wrapper cannot evaluate directly.
     """
 
     def __init__(self) -> None:
-        self._dtype_prop = DtypePropagationOpsHandler()
-        self.found = False
+        self.has_expensive_fp64 = False
+        self.inputs: dict[str, ir.IRNode] = {}
+        self.free_symbols: OrderedSet[sympy.Symbol] = OrderedSet()
+
+    def load(self, name: str, index: sympy.Expr) -> ir.HostScalarExpr:
+        if index != 0 or not V.graph.is_zero_dim_cpu_buffer(name):
+            raise _UnsupportedHostScalar
+        buf = V.graph.try_get_buffer(name)
+        dtype = V.graph.get_dtype(name)
+        if buf is None or dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        if name not in self.inputs:
+            self.inputs[name] = buf
+        return ir.HostScalarExpr("load", (name,), dtype)
+
+    def constant(self, value: Any, dtype: torch.dtype) -> ir.HostScalarExpr:
+        if dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        return ir.HostScalarExpr("const", (value,), dtype)
+
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> ir.HostScalarExpr:
+        if dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        self.free_symbols.update(expr.free_symbols)
+        return ir.HostScalarExpr("sym", (expr,), dtype)
+
+    value_expr = index_expr
+
+    def to_dtype(
+        self,
+        x: Any,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype | None = None,
+        use_compute_types: bool = True,
+    ) -> ir.HostScalarExpr:
+        if isinstance(x, OpsValue):
+            x = x.value
+        if not isinstance(x, ir.HostScalarExpr) or dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        if x.dtype == dtype:
+            return x
+        return ir.HostScalarExpr("cast", (x,), dtype)
 
     def masked(self, mask: Any, body: Callable[[], Any], other: Any) -> Any:
-        # The masked body's ops still run (e.g. F.pad lowers to ops.masked).
-        return body().value
+        raise _UnsupportedHostScalar
 
     def indirect_indexing(self, *args: Any, **kwargs: Any) -> sympy.Expr:
-        # Concrete index values do not affect which ops run.
-        return sympy.S.Zero
+        raise _UnsupportedHostScalar
 
-    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        out_dtype = getattr(self._dtype_prop, name)(*args, **kwargs)
-        if name in _EXPENSIVE_FP64_SCALAR_OPS and any(
-            d == torch.float64 for d in pytree.tree_leaves(out_dtype)
-        ):
-            self.found = True
-        return pytree.tree_map(
-            lambda d: DTypeContainer(d) if isinstance(d, torch.dtype) else d,
-            out_dtype,
-        )
+    def _default(
+        self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> ir.HostScalarExpr:
+        if kwargs:
+            raise _UnsupportedHostScalar
+        unwrapped = tuple(a.value if isinstance(a, OpsValue) else a for a in args)
+        if not all(isinstance(a, ir.HostScalarExpr) for a in unwrapped):
+            raise _UnsupportedHostScalar
+        args = unwrapped
+
+        if name in _HOST_SCALAR_UNARY_EXPENSIVE_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            self.has_expensive_fp64 = True
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_BINARY_EXPENSIVE_OPS:
+            if len(args) != 2 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            if name == "ldexp":
+                if args[1].dtype not in (torch.int64, torch.int32):
+                    raise _UnsupportedHostScalar
+            elif args[1].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            self.has_expensive_fp64 = True
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_UNARY_CHEAP_FP64_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_PRED_FP64_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in _HOST_SCALAR_BINARY_CHEAP_FP64_OPS:
+            if (
+                len(args) != 2
+                or args[0].dtype != torch.float64
+                or args[1].dtype != torch.float64
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_CMP_OPS:
+            if len(args) != 2 or args[0].dtype != args[1].dtype:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in _HOST_SCALAR_BOOL_BINARY_OPS:
+            if (
+                len(args) != 2
+                or args[0].dtype != torch.bool
+                or args[1].dtype != torch.bool
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in ("logical_not", "bitwise_not"):
+            if len(args) != 1 or args[0].dtype != torch.bool:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr("logical_not", args, torch.bool)
+
+        if name == "where":
+            if (
+                len(args) != 3
+                or args[0].dtype != torch.bool
+                or args[1].dtype != torch.float64
+                or args[2].dtype != torch.float64
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        raise _UnsupportedHostScalar
 
 
-def _has_expensive_fp64_scalar_compute(pw: ir.Pointwise, device: torch.device) -> bool:
-    """Return True if a 0-D CPU Pointwise runs an expensive fp64 op."""
-    detector = _ExpensiveFp64OpDetector()
-    with (
-        patch.object(ir.FlexibleLayout, "allow_indexing", True),
-        # Dtype propagation for casts (e.g. to fp16) reads the graph's current device.
-        V.graph.set_current_device(device),
-        V.set_ops_handler(detector),
-    ):
-        pw.inner_fn(())
-    return detector.found
-
-
-@functools.lru_cache(maxsize=8)
-def _probe_cpp_compiler(
-    get_compiler: Callable[[], str],
-    cxx_key: tuple[str | None, ...] | str | None,
-    cross_target: str | None,
-    package_cpp_only: bool | None,
-    env_cxx: str | None,
-) -> bool:
-    from .exc import InvalidCxxCompiler
-
-    # `get_cpp_compiler` also raises RuntimeError for unsupported Windows MSVC or
-    # MinGW setups. Caching the boolean avoids re-spawning compiler subprocesses on
-    # every scalar when no compiler is available.
+def _try_extract_host_scalar(
+    pw: ir.Pointwise, device: torch.device
+) -> tuple[ir.HostScalarExpr, list[ir.IRNode], OrderedSet[sympy.Symbol]] | None:
+    """Extract a 0-D CPU Pointwise with an expensive fp64 op into a HostScalarExpr."""
+    if pw.get_dtype() not in _HOST_SCALAR_DTYPES:
+        return None
+    extractor = _HostScalarExtractor()
     try:
-        get_compiler()
-    except (InvalidCxxCompiler, RuntimeError):
-        return False
-    return True
-
-
-def _has_cpp_compiler() -> bool:
-    """Return True if Inductor finds a C++ compiler for CPU kernels."""
-    from .cpp_builder import get_cpp_compiler
-
-    cxx = config.cpp.cxx
-    cxx_key: tuple[str | None, ...] | str | None = (
-        tuple(cxx) if isinstance(cxx, (list, tuple)) else cxx
-    )
-    return _probe_cpp_compiler(
-        get_cpp_compiler,
-        cxx_key,
-        config.aot_inductor.cross_target_platform,
-        config.aot_inductor.package_cpp_only,
-        os.environ.get("CXX"),
-    )
+        with (
+            patch.object(ir.FlexibleLayout, "allow_indexing", True),
+            V.graph.set_current_device(device),
+            V.set_ops_handler(extractor),
+        ):
+            expr = pw.inner_fn(())
+    except _UnsupportedHostScalar:
+        return None
+    if isinstance(expr, OpsValue):
+        expr = expr.value
+    if not extractor.has_expensive_fp64 or not isinstance(expr, ir.HostScalarExpr):
+        return None
+    if expr.dtype != pw.get_dtype():
+        expr = ir.HostScalarExpr("cast", (expr,), pw.get_dtype())
+    return expr, list(extractor.inputs.values()), extractor.free_symbols
 
 
 def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
@@ -522,15 +612,14 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     A 0-D CPU expression read by a GPU Triton kernel:
 
         reads non-scalar CPU storage (v[0] * 2.0)  -> realized on CPU
-        runs an expensive fp64 op (s ** -0.5)      -> realized on CPU, computed once
+        runs an expensive fp64 op (s ** -0.5)      -> computed once in the wrapper
         only cheap ops (1.0 - lr * wd)             -> inlined into the GPU kernel
 
-    The expensive-op case also needs:
+    Wrapper hoisting also requires:
     (a) `config.hoist_fp64_cpu_scalar_compute` on and a GPU Triton backend,
-    (b) the C++ CPU backend and a C++ compiler,
-    (c) CUDA graphs off,
-    (d) no FX wrapper, which runs only Triton kernels, and
-    (e) a value that changes between calls: reads a 0-D CPU buffer or uses a symbol.
+    (b) CUDA graphs off (the wrapper only runs during capture),
+    (c) no FX wrapper (which launches only Triton kernels), and
+    (d) a value that changes between calls: reads a 0-D CPU buffer or uses a symbol.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -563,25 +652,23 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
             # `register_buffer` raises.
             from .graph import GraphLowering
 
-            can_hoist_to_cpu = (
+            can_hoist_to_wrapper = (
                 config.hoist_fp64_cpu_scalar_compute
                 # Unwrapping 0-D CPU buffers (`should_unwrap_unspec_arg`) is
                 # Triton-only; non-Triton GPU backends would pass a CPU pointer.
                 and is_gpu(device.type)
                 and is_triton(device)
-                and not config.disable_cpp_codegen
-                and config.cpu_backend == "cpp"
                 and isinstance(V.graph, GraphLowering)
                 # The FX wrapper (WrapperFxCodegen) launches only Triton kernels.
                 and not (config.fx_wrapper or V.graph.fx_wrapper)
-                # A hoisted CPU kernel passes a CPU buffer into the CUDA graph,
-                # which fails to capture or replays a stale scalar.
+                # Under CUDA graphs the wrapper runs once during capture, so a
+                # wrapper-computed changing scalar would replay a stale value.
                 and not config.triton.cudagraphs
                 and not (V.graph.aot_mode and config.aot_inductor.cudagraphs)
             )
 
             if (
-                can_hoist_to_cpu
+                can_hoist_to_wrapper
                 and isinstance(x.data, ir.StorageBox)
                 and isinstance(x.data.data, ir.Pointwise)
                 # Hoist only values that change between calls: the expression
@@ -590,15 +677,26 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
                     any(V.graph.is_zero_dim_cpu_buffer(name) for name in read_names)
                     or bool(x.data.data.inner_fn_free_symbols())
                 )
-                and _has_expensive_fp64_scalar_compute(x.data.data, device)
-                # Last: the compiler probe can spawn a `g++ --version` subprocess.
-                and _has_cpp_compiler()
             ):
-                x.realize()
-                # `realize` wrapped the Pointwise in a ComputedBuffer. Its `make_loader`
-                # inlines a buffer that reads no other buffer (a symbol-only
-                # expression), which would undo the hoist for every consumer.
-                cast(ir.ComputedBuffer, x.data.data).never_inline = True
+                extracted = _try_extract_host_scalar(x.data.data, device)
+                if extracted is not None:
+                    expr, inputs, free_symbols = extracted
+                    pw = x.data.data
+                    hs = ir.HostScalar(
+                        dtype=pw.get_dtype(),
+                        inputs=inputs,
+                        expr=expr,
+                        free_symbols=free_symbols,
+                    )
+                    hs.name = V.graph.register_buffer(hs)
+                    V.graph.register_operation(hs)
+                    V.graph.never_reuse_but_free_buffers.add(hs.name)
+                    hs.origins = x.data.origins
+                    hs.origin_node = pw.get_origin_node()
+                    hs.traceback = pw.get_traceback()
+                    # Mutate the shared StorageBox in place so all consumers
+                    # reuse this single wrapper-computed scalar.
+                    x.data.data = hs
         return x
     if has_free_unbacked_symbols(x.get_size()):
         return x

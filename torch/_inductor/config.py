@@ -2054,7 +2054,7 @@ _raise_error_for_testing = False
 _use_fp64_for_unbacked_floats: bool = not is_fbcode()
 
 # Compute a 0-D CPU scalar expression with an expensive fp64 op (an optimizer's
-# `(1 - beta2 ** step) ** -0.5`) once in a C++ CPU kernel, instead of in every
+# `(1 - beta2 ** step) ** -0.5`) once in the wrapper, instead of in every
 # thread of the GPU kernel that reads it. See `lowering.maybe_copy_cpu_scalar`.
 hoist_fp64_cpu_scalar_compute: bool = (
     os.environ.get("TORCHINDUCTOR_HOIST_FP64_CPU_SCALAR_COMPUTE", "1") == "1"

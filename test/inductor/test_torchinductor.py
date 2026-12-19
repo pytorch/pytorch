@@ -21275,8 +21275,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         capture_scalar_outputs=True,
     )
     @config.patch(force_disable_caches=True)
-    def test_fp64_cpu_scalar_compute_hoisted_to_cpu(self, case, dtype):
-        # An expensive fp64 op on a CPU scalar runs once in a C++ kernel instead
+    def test_fp64_cpu_scalar_compute_hoisted_to_wrapper(self, case, dtype):
+        # An expensive fp64 op on a CPU scalar runs once in the wrapper instead
         # of in every GPU thread. Each case: function, two scalar inputs, and the
         # fp64 op that leaves the Triton kernel.
         def fp64(value):
@@ -21313,7 +21313,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(out, fn(x, scalar))
         triton_kernels = [kernel for kernel in kernels if "def triton_" in kernel]
         self.assertEqual(len(triton_kernels), 1)
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
         self.assertNotIn(hoisted_op, triton_kernels[0].split("def triton_", 1)[1])
 
         # A new scalar reuses the one dynamic graph.
@@ -21335,16 +21335,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         torch._inductor.metrics.generated_kernel_count = 0
         cfn = torch.compile(fn, backend="inductor", fullgraph=True)
+        out, (code,) = run_and_get_code(cfn, x, 0.25)
 
-        self.assertEqual(cfn(x, 0.25), fn(x, 0.25))
+        self.assertEqual(out, fn(x, 0.25))
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertNotIn("host_scalar_ops", code)
 
     @skip_if_cpu
     @requires_gpu_and_triton
     @unittest.skipIf(IS_FBCODE, "fbcode ignores config.cpp.cxx")
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
-    @config.patch({"force_disable_caches": True, "cpp.cxx": ("no-such-cxx",)})
-    def test_fp64_cpu_scalar_without_cpp_compiler_stays_inlined(self):
+    @config.patch(
+        {
+            "force_disable_caches": True,
+            "cpp.cxx": ("no-such-cxx",),
+            "disable_cpp_codegen": True,
+        }
+    )
+    def test_fp64_cpu_scalar_hoists_without_cpp_compiler(self):
         if config.cpp_wrapper:
             self.skipTest("cpp_wrapper needs a C++ compiler")
 
@@ -21360,34 +21368,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(out, fn(x, 0.25))
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
         self.assertNotIn("cpp_fused", code)
-
-    @skip_if_cpu
-    @requires_gpu_and_triton
-    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
-    @config.patch(force_disable_caches=True)
-    def test_fp64_cpu_scalar_compiler_runtime_error_cached_and_inlined(self):
-        if config.cpp_wrapper:
-            self.skipTest("cpp_wrapper needs a C++ compiler")
-
-        # Windows MSVC/MinGW checks raise RuntimeError from get_cpp_compiler;
-        # the probe must keep the op inlined and cache the failure across scalars.
-        def fn(t, s0, s1):
-            return t * (s0**-0.5) + t * (s1**-0.5)
-
-        x = torch.randn(64, 64, device=GPU_TYPE, dtype=torch.float32)
-
-        torch._inductor.metrics.generated_kernel_count = 0
-        with patch(
-            "torch._inductor.cpp_builder.get_cpp_compiler",
-            side_effect=RuntimeError("unsupported compiler locale"),
-        ) as mock_get_compiler:
-            cfn = torch.compile(fn, backend="inductor", fullgraph=True)
-            out, (code,) = run_and_get_code(cfn, x, 0.25, 0.5)
-
-        self.assertEqual(out, fn(x, 0.25, 0.5))
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
-        self.assertNotIn("cpp_fused", code)
-        self.assertEqual(mock_get_compiler.call_count, 1)
+        self.assertNotIn("libdevice.pow", code.split("def triton_", 1)[1])
 
     @skip_if_cpu
     @requires_gpu_and_triton
@@ -21430,47 +21411,71 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 cfn = torch.compile(
                     fn, backend="inductor", dynamic=True, fullgraph=True
                 )
-                self.assertEqual(cfn(x), fn(x))
+                if setting == "hoist_off":
+                    out, (code,) = run_and_get_code(cfn, x)
+                    self.assertEqual(out, fn(x))
+                    self.assertIn("libdevice.pow", code)
+                else:
+                    self.assertEqual(cfn(x), fn(x))
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
     @skip_if_cpu
     @requires_gpu_and_triton
     @config.patch(force_disable_caches=True)
-    def test_fp64_cpu_scalar_special_functions_hoisted_to_cpu(self):
-        # Each fp64 special function of a CPU scalar runs once in a C++ kernel,
-        # so no Triton kernel calls libdevice.
-        def fn(t, s, n):
-            special_functions = (
-                torch.special.erfcx,
-                torch.special.i0,
-                torch.special.i1,
-                torch.special.modified_bessel_i0,
-                torch.special.modified_bessel_i1,
-                torch.special.bessel_j0,
-                torch.special.bessel_j1,
-                torch.special.bessel_y0,
-                torch.special.bessel_y1,
-                lambda s: torch.ldexp(s, n),
-            )
-            return [t * special_function(s) for special_function in special_functions]
-
-        x = torch.randn(64, 64, device=GPU_TYPE, dtype=torch.float32)
-        s = torch.tensor(0.25, dtype=torch.float64)
-        n = torch.tensor(3)
-
-        torch._inductor.metrics.generated_kernel_count = 0
-        cfn = torch.compile(fn, backend="inductor", fullgraph=True)
-        out, kernels = run_and_get_kernels(cfn, x, s, n)
-
-        self.assertEqual(out, fn(x, s, n))
-        triton_kernels = [kernel for kernel in kernels if "def triton_" in kernel]
-        self.assertGreaterEqual(len(triton_kernels), 1)
-        self.assertGreater(
-            torch._inductor.metrics.generated_kernel_count, len(triton_kernels)
-        )
-        for triton_kernel in triton_kernels:
-            self.assertNotIn("libdevice", triton_kernel.split("def triton_", 1)[1])
+    def test_fp64_cpu_scalar_ieee754_edge_cases(self):
+        # Wrapper scalar ops must match ATen IEEE-754 inf/nan/sign semantics
+        # instead of raising Python ValueError/OverflowError/ZeroDivisionError.
+        x = torch.ones(4, 4, device=GPU_TYPE, dtype=torch.float64)
+        cases = [
+            ("div_0_0", lambda t, a, b: t * (a / b), 0.0, 0.0),
+            ("div_1_neg0", lambda t, a, b: t * (a / b), 1.0, -0.0),
+            ("pow_neg_half", lambda t, a, b: t * (a**b), -2.0, 0.5),
+            ("pow_neg0_neg3", lambda t, a, b: t * (a**b), -0.0, -3.0),
+            ("exp_overflow", lambda t, a, b: t * torch.exp(a), 1000.0, 0.0),
+            ("log_zero", lambda t, a, b: t * torch.log(a), 0.0, 0.0),
+            ("sqrt_neg", lambda t, a, b: t * torch.sqrt(a), -1.0, 0.0),
+            ("rem_neg", lambda t, a, b: t * torch.remainder(a, b), -5.3, 2.0),
+            ("rem_pos_neg", lambda t, a, b: t * torch.remainder(a, b), 5.3, -2.0),
+            ("rem_neg_exact", lambda t, a, b: t * torch.remainder(a, b), -6.0, 3.0),
+            ("rem_neg0_pos", lambda t, a, b: t * torch.remainder(a, b), -0.0, 5.0),
+            ("rem_pos_neg_exact", lambda t, a, b: t * torch.remainder(a, b), 6.0, -3.0),
+            ("rem_pos0_neg", lambda t, a, b: t * torch.remainder(a, b), 0.0, -0.5),
+            ("ceil_neg_half", lambda t, a, b: t * (1.0 / torch.ceil(a)), -0.5, 0.0),
+            ("trunc_neg_half", lambda t, a, b: t * (1.0 / torch.trunc(a)), -0.5, 0.0),
+            ("round_neg_small", lambda t, a, b: t * (1.0 / torch.round(a)), -0.4, 0.0),
+            (
+                "max_neg0_pos0",
+                lambda t, a, b: t * (1.0 / torch.maximum(a, b)),
+                -0.0,
+                0.0,
+            ),
+            (
+                "min_pos0_neg0",
+                lambda t, a, b: t * (1.0 / torch.minimum(a, b)),
+                0.0,
+                -0.0,
+            ),
+            (
+                "max_nan",
+                lambda t, a, b: t * torch.maximum(a**0.5, b),
+                -1.0,
+                1.0,
+            ),
+            ("erf_erfc", lambda t, a, b: t * (torch.erf(a) + torch.erfc(b)), 0.5, 1.5),
+        ]
+        for case_name, fn, av, bv in cases:
+            with self.subTest(case=case_name):
+                torch._dynamo.reset()
+                a = torch.tensor(av, dtype=torch.float64)
+                b = torch.tensor(bv, dtype=torch.float64)
+                cfn = torch.compile(fn, backend="inductor", fullgraph=True)
+                out, (code,) = run_and_get_code(cfn, x, a, b)
+                ref = fn(x, a, b)
+                self.assertEqual(out, ref, equal_nan=True)
+                if not torch.isnan(ref).any():
+                    self.assertEqual(torch.signbit(out), torch.signbit(ref))
+                self.assertNotIn("cpp_fused", code)
 
     @skip_if_cpu
     @requires_cuda_and_triton
@@ -21486,8 +21491,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 "a CPU buffer input skips CUDA graphs without graph partition"
             )
 
-        # Under CUDA graphs the expression stays in the GPU kernel, so the graph
-        # gets no CPU kernel that would skip the capture or replay a stale scalar.
+        # Under CUDA graphs the expression stays in the GPU kernel, so a
+        # wrapper-computed scalar does not skip capture or replay a stale value.
         class Scale(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -21536,7 +21541,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.assertEqual(out, fn(a, b, 3))
         self.assertEqual(out[-1].device.type, "cpu")
-        self.assertEqual(len(set(re.findall(r"cpp_fused_\w+", code))), 1)
         self.assertNotIn("libdevice.pow", code)
         self.assertNotIn(".copy_(", code)
 

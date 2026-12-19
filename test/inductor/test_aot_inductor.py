@@ -12338,8 +12338,8 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         class SymbolicScale(torch.nn.Module):
             def forward(self, x):
-                # An fp64 pow of a symbol stays in the CUDA kernel: a CPU kernel
-                # that computes it once can't be captured into the CUDA graph.
+                # An fp64 pow of a symbol stays in the CUDA kernel: a
+                # wrapper-computed scalar would bake a stale value into the CUDA graph.
                 scale = torch.full((), x.shape[0], dtype=torch.float64) ** -0.5
                 return x * scale
 

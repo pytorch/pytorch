@@ -2488,6 +2488,126 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # record in unbacked_symbol_decls so we won't generate a declaration of the symbol again
         self.unbacked_symbol_decls.add(str(node.sym))
 
+    def codegen_host_scalar(self, node: ir.HostScalar) -> None:
+        """Emit C++ `<cmath>` scalar math in the wrapper for a hoisted 0-D CPU expression."""
+        self.include_extra_header("cmath")
+        self.include_extra_header("limits")
+
+        name = node.get_name()
+        in_vars: dict[str, str] = {}
+        for i, inp in enumerate(node.inputs):
+            in_var = f"{name}_in_{i}"
+            self.codegen_tensor_item(inp.get_dtype(), inp.codegen_reference(), in_var)
+            in_vars[inp.get_name()] = in_var
+
+        def render_const(val: Any, dtype: torch.dtype) -> str:
+            if dtype == torch.bool:
+                return "true" if val else "false"
+            if dtype == torch.int64:
+                ival = int(val)
+                if ival == -(1 << 63):
+                    return "std::numeric_limits<int64_t>::min()"
+                return f"static_cast<int64_t>({ival}LL)"
+            if dtype == torch.int32:
+                ival = int(val)
+                if ival == -(1 << 31):
+                    return "std::numeric_limits<int32_t>::min()"
+                return f"static_cast<int32_t>({ival})"
+            ctype = DTYPE_TO_CPP[dtype]
+            fval = float(val)
+            if math.isnan(fval):
+                return f"std::numeric_limits<{ctype}>::quiet_NaN()"
+            if math.isinf(fval):
+                inf_expr = f"std::numeric_limits<{ctype}>::infinity()"
+                return inf_expr if fval > 0 else f"(-{inf_expr})"
+            if fval == 0.0 and math.copysign(1.0, fval) < 0:
+                return f"static_cast<{ctype}>(-0.0)"
+            return f"static_cast<{ctype}>({repr(fval)})"
+
+        def render_node(
+            expr: ir.HostScalarExpr, render: Callable[[ir.HostScalarExpr], str]
+        ) -> str:
+            op = expr.op
+            if op == "load":
+                return in_vars[expr.args[0]]
+            if op == "const":
+                return render_const(expr.args[0], expr.dtype)
+            if op == "sym":
+                raw = cexpr(V.graph.sizevars.simplify(expr.args[0]))
+                return f"static_cast<{DTYPE_TO_CPP[expr.dtype]}>({raw})"
+            if op == "cast":
+                return (
+                    f"static_cast<{DTYPE_TO_CPP[expr.dtype]}>({render(expr.args[0])})"
+                )
+            if op == "neg":
+                return f"(-({render(expr.args[0])}))"
+            if op == "abs":
+                return f"std::fabs({render(expr.args[0])})"
+            if op == "logical_not":
+                return f"(!({render(expr.args[0])}))"
+            if op in ("truediv", "div_rn"):
+                return f"(({render(expr.args[0])}) / ({render(expr.args[1])}))"
+            if op == "reciprocal":
+                return f"(1.0 / ({render(expr.args[0])}))"
+            if op == "rsqrt":
+                return f"(1.0 / std::sqrt({render(expr.args[0])}))"
+            if op == "sigmoid":
+                return f"(1.0 / (1.0 + std::exp(-({render(expr.args[0])}))))"
+            if op == "ldexp":
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return f"std::ldexp({a}, static_cast<int>({b}))"
+            if op == "remainder":
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return (
+                    "([](double a, double b) { "
+                    "double r = std::fmod(a, b); "
+                    "return (r != 0.0 && (r < 0.0) != (b < 0.0)) ? r + b : r; "
+                    f"}})({a}, {b})"
+                )
+            if op == "maximum":
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return (
+                    "([](double a, double b) { "
+                    "return (std::isnan(a) || std::isnan(b)) "
+                    "? std::numeric_limits<double>::quiet_NaN() : ((a < b) ? b : a); "
+                    f"}})({a}, {b})"
+                )
+            if op == "minimum":
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return (
+                    "([](double a, double b) { "
+                    "return (std::isnan(a) || std::isnan(b)) "
+                    "? std::numeric_limits<double>::quiet_NaN() : ((b < a) ? b : a); "
+                    f"}})({a}, {b})"
+                )
+            if op == "where":
+                cond, a, b = (render(c) for c in expr.args)
+                return f"(({cond}) ? ({a}) : ({b}))"
+            if op in self._HOST_SCALAR_INFIX_OPS:
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return f"(({a}) {self._HOST_SCALAR_INFIX_OPS[op][1]} ({b}))"
+            if op in self._HOST_SCALAR_FUNC_OPS:
+                cpp_fn = self._HOST_SCALAR_FUNC_OPS[op][1]
+                if cpp_fn is not None:
+                    rendered_args = ", ".join(render(c) for c in expr.args)
+                    return f"{cpp_fn}({rendered_args})"
+            raise RuntimeError(f"Unsupported HostScalarExpr op: {op}")
+
+        val_var = f"{name}_val"
+        expr_str = self._render_host_scalar_expr(
+            node,
+            render_node,
+            lambda tmp_var, expr, res: self.writeline(
+                f"const {DTYPE_TO_CPP[expr.dtype]} {tmp_var} = {res};"
+            ),
+        )
+        self.writeline(
+            f"const {DTYPE_TO_CPP[node.get_dtype()]} {val_var} = {expr_str};"
+        )
+        self.writeline(
+            f"RAIIAtenTensorHandle {name} = scalar_to_tensor_handle({val_var});"
+        )
+
     def codegen_dynamic_select_index(self, node, clamp):
         index_cpp_str = self.val_to_arg_str_for_prim_type(node.index, int)
         size_cpp_str = self.val_to_arg_str_for_prim_type(node.size, int)

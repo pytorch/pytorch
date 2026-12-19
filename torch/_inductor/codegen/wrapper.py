@@ -9,6 +9,7 @@ import dis
 import functools
 import inspect
 import logging
+import math
 import operator
 import os
 import re
@@ -2737,6 +2738,9 @@ class PythonWrapperCodegen(CodeGen):
             OrderedSet()
         )  # str of sympy.Symbol
         self.computed_sizes: OrderedSet[sympy.Symbol] = OrderedSet()
+        # HostScalar buffers kept as raw Python scalars (no 0-D tensor wrapper).
+        self.host_scalar_vars: OrderedSet[str] = OrderedSet()
+        self._imported_host_scalar_ops: bool = False
         self.launcher_fn_name = None
         # This function can be overridden to change the launcher name
         self.set_launcher_fn_name()
@@ -4798,6 +4802,216 @@ class PythonWrapperCodegen(CodeGen):
         # define the variable and assign it None
         self.writeline(f"{node.get_name()} = None")
 
+    _HOST_SCALAR_INFIX_OPS: dict[str, tuple[str, str]] = {
+        "add": ("+", "+"),
+        "sub": ("-", "-"),
+        "mul": ("*", "*"),
+        "eq": ("==", "=="),
+        "ne": ("!=", "!="),
+        "lt": ("<", "<"),
+        "le": ("<=", "<="),
+        "gt": (">", ">"),
+        "ge": (">=", ">="),
+        "logical_and": ("and", "&&"),
+        "logical_or": ("or", "||"),
+        "bitwise_and": ("and", "&&"),
+        "bitwise_or": ("or", "||"),
+        "bitwise_xor": ("!=", "!="),
+    }
+
+    # Op name -> (Python `_hs.<fn>`, C++ `<cmath>` spelling or None if custom).
+    _HOST_SCALAR_FUNC_OPS: dict[str, tuple[str, str | None]] = {
+        "pow": ("host_pow", "std::pow"),
+        "truediv": ("host_div", None),
+        "div_rn": ("host_div", None),
+        "reciprocal": ("host_reciprocal", None),
+        "sqrt": ("host_sqrt", "std::sqrt"),
+        "rsqrt": ("host_rsqrt", None),
+        "exp": ("host_exp", "std::exp"),
+        "exp2": ("host_exp2", "std::exp2"),
+        "expm1": ("host_expm1", "std::expm1"),
+        "log": ("host_log", "std::log"),
+        "log2": ("host_log2", "std::log2"),
+        "log10": ("host_log10", "std::log10"),
+        "log1p": ("host_log1p", "std::log1p"),
+        "sin": ("host_sin", "std::sin"),
+        "cos": ("host_cos", "std::cos"),
+        "tan": ("host_tan", "std::tan"),
+        "asin": ("host_asin", "std::asin"),
+        "acos": ("host_acos", "std::acos"),
+        "atan": ("host_atan", "std::atan"),
+        "atan2": ("host_atan2", "std::atan2"),
+        "sinh": ("host_sinh", "std::sinh"),
+        "cosh": ("host_cosh", "std::cosh"),
+        "tanh": ("host_tanh", "std::tanh"),
+        "asinh": ("host_asinh", "std::asinh"),
+        "acosh": ("host_acosh", "std::acosh"),
+        "atanh": ("host_atanh", "std::atanh"),
+        "sigmoid": ("host_sigmoid", None),
+        "erf": ("host_erf", "std::erf"),
+        "erfc": ("host_erfc", "std::erfc"),
+        "hypot": ("host_hypot", "std::hypot"),
+        "fmod": ("host_fmod", "std::fmod"),
+        "remainder": ("host_remainder", None),
+        "ldexp": ("host_ldexp", None),
+        "floor": ("host_floor", "std::floor"),
+        "ceil": ("host_ceil", "std::ceil"),
+        "trunc": ("host_trunc", "std::trunc"),
+        "round": ("host_round", "std::nearbyint"),
+        "maximum": ("host_maximum", None),
+        "minimum": ("host_minimum", None),
+        "isinf": ("host_isinf", "std::isinf"),
+        "isnan": ("host_isnan", "std::isnan"),
+    }
+
+    def _is_host_scalar_only_for_triton(self, name: str) -> bool:
+        from ..scheduler import OutputNode
+
+        if self.preserve_zero_dim_tensor_args:
+            return False
+        if (
+            name not in V.graph.zero_dim_cpu_tensor_list
+            or name in V.graph.mutated_buffers
+            or V.graph.scheduler is None
+            or name not in V.graph.scheduler.name_to_buf
+        ):
+            return False
+        users = V.graph.scheduler.name_to_buf[name].users
+        if not users:
+            return False
+        for user in users:
+            user_node = user.node
+            if isinstance(user_node, OutputNode):
+                return False
+            if isinstance(getattr(user_node, "node", None), ir.HostScalar):
+                continue
+            if not (user_node.is_gpu() and not user_node.is_extern()):
+                return False
+        return True
+
+    def _render_host_scalar_expr(
+        self,
+        node: ir.HostScalar,
+        render_node: Callable[
+            [ir.HostScalarExpr, Callable[[ir.HostScalarExpr], str]], str
+        ],
+        emit_tmp: Callable[[str, ir.HostScalarExpr, str], None],
+    ) -> str:
+        """Render a `HostScalarExpr` DAG once per shared subexpression."""
+        name = node.get_name()
+        ref_counts: dict[int, int] = {}
+
+        def count_refs(expr: ir.HostScalarExpr) -> None:
+            eid = id(expr)
+            ref_counts[eid] = ref_counts.get(eid, 0) + 1
+            if ref_counts[eid] == 1 and expr.op not in ("load", "const", "sym"):
+                for child in expr.args:
+                    count_refs(child)
+
+        count_refs(node.expr)
+        memo: dict[int, str] = {}
+        tmp_idx = 0
+
+        def render(expr: ir.HostScalarExpr) -> str:
+            nonlocal tmp_idx
+            eid = id(expr)
+            if eid in memo:
+                return memo[eid]
+            res = render_node(expr, render)
+            if ref_counts[eid] > 1 and expr.op not in ("load", "const", "sym"):
+                tmp_var = f"{name}_t{tmp_idx}"
+                tmp_idx += 1
+                emit_tmp(tmp_var, expr, res)
+                res = tmp_var
+            memo[eid] = res
+            return res
+
+        return render(node.expr)
+
+    def codegen_host_scalar(self, node: ir.HostScalar) -> None:
+        """Emit Python scalar math in the wrapper for a hoisted 0-D CPU expression."""
+        if not self._imported_host_scalar_ops:
+            self.imports.writeline(
+                "from torch._inductor.runtime import host_scalar_ops as _hs"
+            )
+            self._imported_host_scalar_ops = True
+
+        name = node.get_name()
+        in_refs = {inp.get_name(): inp.codegen_reference() for inp in node.inputs}
+
+        def render_const(val: Any, dtype: torch.dtype) -> str:
+            if dtype == torch.bool:
+                return "True" if val else "False"
+            if dtype in (torch.int64, torch.int32):
+                return repr(int(val))
+            fval = float(val)
+            if math.isnan(fval):
+                return "float('nan')"
+            if math.isinf(fval):
+                return "float('inf')" if fval > 0 else "float('-inf')"
+            if fval == 0.0 and math.copysign(1.0, fval) < 0:
+                return "-0.0"
+            return repr(fval)
+
+        def render_node(
+            expr: ir.HostScalarExpr, render: Callable[[ir.HostScalarExpr], str]
+        ) -> str:
+            op = expr.op
+            if op == "load":
+                buf_name = expr.args[0]
+                ref = in_refs[buf_name]
+                return ref if buf_name in self.host_scalar_vars else f"{ref}.item()"
+            if op == "const":
+                return render_const(expr.args[0], expr.dtype)
+            if op == "sym":
+                raw = pexpr(V.graph.sizevars.simplify(expr.args[0]))
+                if expr.dtype == torch.float64:
+                    return f"float({raw})"
+                if expr.dtype == torch.float32:
+                    return f"_hs.host_cast_fp32(float({raw}))"
+                if expr.dtype == torch.bool:
+                    return f"bool({raw})"
+                return f"_hs.host_cast_int({raw}, {expr.dtype})"
+            if op == "cast":
+                c_str = render(expr.args[0])
+                if expr.dtype == torch.float64:
+                    return f"float({c_str})"
+                if expr.dtype == torch.float32:
+                    return f"_hs.host_cast_fp32({c_str})"
+                if expr.dtype == torch.bool:
+                    return f"bool({c_str})"
+                return f"_hs.host_cast_int({c_str}, {expr.dtype})"
+            if op == "neg":
+                return f"(-({render(expr.args[0])}))"
+            if op == "abs":
+                return f"abs({render(expr.args[0])})"
+            if op == "logical_not":
+                return f"(not ({render(expr.args[0])}))"
+            if op == "where":
+                cond, a, b = (render(c) for c in expr.args)
+                return f"({a} if {cond} else {b})"
+            if op in self._HOST_SCALAR_INFIX_OPS:
+                a, b = render(expr.args[0]), render(expr.args[1])
+                return f"({a} {self._HOST_SCALAR_INFIX_OPS[op][0]} {b})"
+            if op in self._HOST_SCALAR_FUNC_OPS:
+                py_fn = self._HOST_SCALAR_FUNC_OPS[op][0]
+                rendered_args = ", ".join(render(c) for c in expr.args)
+                return f"_hs.{py_fn}({rendered_args})"
+            raise RuntimeError(f"Unsupported HostScalarExpr op: {op}")
+
+        expr_str = self._render_host_scalar_expr(
+            node,
+            render_node,
+            lambda tmp_var, _expr, res: self.writeline(f"{tmp_var} = {res}"),
+        )
+        if self._is_host_scalar_only_for_triton(name):
+            self.host_scalar_vars.add(name)
+            self.writeline(f"{name} = {expr_str}")
+        else:
+            self.writeline(
+                f"{name} = torch.scalar_tensor({expr_str}, dtype={node.get_dtype()}, device='cpu')"
+            )
+
     def _coor_device_type_str(self, device: torch.device) -> str:
         """Render a device for the benchmark harness rank-agnostically: the bare device type
         (no rank-specific index), so it is byte-identical across ranks. cpu/meta have no index
@@ -5790,7 +6004,12 @@ class PythonWrapperCodegen(CodeGen):
         def wrap_arg(arg):
             if isinstance(arg, str):
                 # dynamo wraps unspec variable as 0d CPU tensor, need convert to scalar
-                return arg + ".item()" if should_unwrap_unspec_arg(arg) else arg
+                return (
+                    arg + ".item()"
+                    if should_unwrap_unspec_arg(arg)
+                    and arg not in self.host_scalar_vars
+                    else arg
+                )
             elif isinstance(arg, (int, float, bool, SymbolicCallArg)):
                 return str(arg)
             else:
@@ -6687,7 +6906,7 @@ class PythonWrapperCodegen(CodeGen):
         if (
             isinstance(
                 buffer.get_defining_op(),
-                (ir.ExternKernelAlloc, ir.MultiOutput),
+                (ir.ExternKernelAlloc, ir.MultiOutput, ir.HostScalar),
             )
             and not buffer.should_allocate()
         ):

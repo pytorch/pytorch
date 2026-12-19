@@ -4325,8 +4325,8 @@ class ExternKernelSchedulerNode(BaseSchedulerNode):
         """
         if not isinstance(self.node, ir.ExternKernel):
             raise AssertionError("expected self.node to be an ir.ExternKernel")
-        # MultiOutput and DynamicScalar launch no kernels.
-        if isinstance(self.node, (ir.MultiOutput, ir.DynamicScalar)):
+        # MultiOutput, DynamicScalar, and HostScalar launch no kernels.
+        if isinstance(self.node, (ir.MultiOutput, ir.DynamicScalar, ir.HostScalar)):
             return None
         lowering_node = self.node.get_lowering_fx_node()
         if lowering_node is None:
