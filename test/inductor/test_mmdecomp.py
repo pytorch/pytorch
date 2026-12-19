@@ -13,7 +13,7 @@ from torch.fx.experimental.symbolic_shapes import (
     ShapeEnv,
     StatelessSymbolicContext,
 )
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -22,10 +22,8 @@ from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
-    IS_WINDOWS,
     parametrize,
     run_tests,
-    TEST_XPU,
 )
 from torch.utils._triton import has_triton
 
@@ -149,7 +147,7 @@ class TestDecomp(NNTestCase):
     @parametrize(
         "dtype",
         [torch.float, torch.float16, torch.bfloat16]
-        if SM80OrLater or TEST_XPU
+        if PLATFORM_SUPPORTS_BF16
         else [torch.float],
     )
     @parametrize("m", [256, 4096])
@@ -194,7 +192,7 @@ class TestDecomp(NNTestCase):
     @parametrize(
         "dtype",
         [torch.float, torch.float16, torch.bfloat16]
-        if SM80OrLater or TEST_XPU
+        if PLATFORM_SUPPORTS_BF16
         else [torch.float],
     )
     @parametrize("m", [256, 4096])
@@ -269,7 +267,7 @@ class TestDecomp(NNTestCase):
     @unittest.skipUnless(has_triton(), "Triton not available")
     @parametrize(
         "dtype",
-        [torch.float, torch.bfloat16] if SM80OrLater or TEST_XPU else [torch.float],
+        [torch.float, torch.bfloat16] if PLATFORM_SUPPORTS_BF16 else [torch.float],
     )
     @parametrize("bs", [1, 2, 4, 10])
     def test_batched_mm(self, device, dtype, bs):
@@ -593,6 +591,4 @@ instantiate_parametrized_tests(TestDecompOnlyCpu)
 
 
 if __name__ == "__main__":
-    # We don't support torch.compile() on Windows
-    if not IS_WINDOWS:
-        run_tests()
+    run_tests()
