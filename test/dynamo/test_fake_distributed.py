@@ -576,6 +576,24 @@ class TestFakeDistributedP2PSubgroup(DynamoTestCase):
         self.assertIn("['isend', 'irecv'], [1, 1],", graph)
         self.assertNotIn("[2, 2]", graph)
 
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_mixed_groups_rejected(self):
+        # Regression test for #210180: eager batch_isend_irecv raises
+        # ValueError("All ops need to use the same group.") for mixed
+        # groups; the compiled rewrite must not silently lower all ops
+        # under the first op's group.
+        other_group = dist.new_group([0, 1])
+        @torch.compile(fullgraph=True, backend="eager")
+        def fn(send_tensor, recv_tensor):
+            ops = [
+                dist.P2POp(dist.isend, send_tensor, group_peer=1, group=other_group),
+                dist.P2POp(dist.irecv, recv_tensor, group_peer=1, group=self.subgroup),
+            ]
+            for w in dist.batch_isend_irecv(ops):
+                w.wait()
+        with self.assertRaisesRegex(Exception, "All ops need to use the same group"):
+            fn(torch.ones(10), torch.zeros(10))
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
