@@ -573,6 +573,8 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce(
       operationTimeout(opts.timeout),
       config);
   work->setOutputs(tensors);
+  work->inPlaceAllReduce_ = opts.asyncOp && !coalescing_batch_ &&
+      !getGraphCaptureMode() && tensor.is_same(tensors.front());
   return work;
 }
 

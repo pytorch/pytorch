@@ -44,6 +44,7 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
@@ -796,6 +797,65 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             dist.new_group(backend="cpu:gloo", device_id=self.device)
 
 
+@unittest.skipUnless(TEST_CUDA and not TEST_WITH_ROCM, "requires CUDA")
+class ProcessGroupNCCL2SingleRankWorkLifetimeTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @contextlib.contextmanager
+    def _native_group(self) -> Iterator[torch.device]:
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("requires the native CUDA caching allocator")
+        if os.getenv("PYTORCH_NO_CUDA_MEMORY_CACHING") == "1":
+            self.skipTest("requires enabled CUDA memory caching")
+
+        device = torch.device("cuda", 0)
+        with torch.cuda.device(device):
+            dist.init_process_group(
+                "nccl2",
+                rank=0,
+                world_size=1,
+                store=dist.HashStore(),
+                device_id=device,
+                timeout=timedelta(seconds=30),
+            )
+            try:
+                yield device
+            finally:
+                try:
+                    torch.cuda.synchronize(device)
+                finally:
+                    dist.destroy_process_group()
+
+    @requires_nccl()
+    def test_all_reduce_future_releases_in_place_input(self) -> None:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        with self._native_group() as device:
+            tensor = torch.ones(16, device=device)
+            storage = StorageWeakRef(tensor.untyped_storage())
+            work = dist.all_reduce(tensor, async_op=True)
+            future = work.get_future()
+            del tensor, work, future
+            self.assertTrue(
+                storage.expired(), "in-place all-reduce retained its input storage"
+            )
+
+    @requires_nccl()
+    def test_all_gather_future_keeps_input_only_storage(self) -> None:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        with self._native_group() as device:
+            tensor = torch.ones(16, device=device)
+            outputs = [torch.empty_like(tensor)]
+            storage = StorageWeakRef(tensor.untyped_storage())
+            work = dist.all_gather(outputs, tensor, async_op=True)
+            future = work.get_future()
+            del tensor, work, future
+            self.assertFalse(
+                storage.expired(), "all-gather released its input-only storage"
+            )
+
+
 @instantiate_parametrized_tests
 class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
     @property
@@ -816,6 +876,100 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             os.remove(self.file_name)
         except OSError:
             pass
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("wrapped", [False, True])
+    def test_ddp_hook_releases_compressed_storage(self, dtype, wrapped) -> None:
+        if dtype == torch.bfloat16:
+            if TEST_WITH_ROCM:
+                self.skipTest("BF16 DDP compression is covered on CUDA")
+            # Check both devices before either rank enters a collective.
+            for rank in range(self.world_size):
+                with torch.cuda.device(rank):
+                    if not torch.cuda.is_bf16_supported(including_emulation=False):
+                        self.skipTest("requires BF16 support on both CUDA devices")
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("early release uses the native CUDA caching allocator")
+        if os.getenv("PYTORCH_NO_CUDA_MEMORY_CACHING") == "1":
+            self.skipTest("requires enabled CUDA memory caching")
+        if wrapped and not dist.is_gloo_available():
+            self.skipTest("the DETAIL wrapper requires Gloo")
+
+        from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        compress_hook = (
+            default_hooks.fp16_compress_hook
+            if dtype == torch.float16
+            else default_hooks.bf16_compress_hook
+        )
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        debug_level = dist.get_debug_level()
+        dist.set_debug_level(dist.DebugLevel.DETAIL if wrapped else dist.DebugLevel.OFF)
+        try:
+            with mock.patch.dict(os.environ, {"TORCH_NCCL_BLOCKING_WAIT": "0"}):
+                dist.init_process_group(
+                    "nccl2",
+                    world_size=self.world_size,
+                    rank=self.rank,
+                    store=dist.FileStore(self.file_name, self.world_size),
+                    device_id=device,
+                )
+            group = dist.group.WORLD
+            self.assertEqual(
+                dist.is_gloo_available()
+                and isinstance(
+                    group._get_backend(device),
+                    dist.distributed_c10d._ProcessGroupWrapper,
+                ),
+                wrapped,
+            )
+            all_reduce = dist.all_reduce
+            observations = []
+
+            def track_all_reduce(tensor, *, group, async_op):
+                self.assertEqual(tensor.dtype, dtype)
+                self.assertTrue(async_op)
+                storage = StorageWeakRef(tensor.untyped_storage())
+                before = group._get_sequence_number_for_group()
+                work = all_reduce(tensor, group=group, async_op=True)
+                after = group._get_sequence_number_for_group()
+                self.assertEqual(after, before + 1)
+                observations.append((storage, after))
+                return work
+
+            def hook(group, bucket):
+                # Keep only a weak storage reference. Mock call history would
+                # otherwise retain the compressed tensor.
+                with mock.patch.object(dist, "all_reduce", new=track_all_reduce):
+                    return compress_hook(group, bucket)
+
+            model = torch.nn.parallel.DistributedDataParallel(
+                torch.nn.Linear(256, 256, bias=False, device=device),
+                device_ids=[self.rank],
+                process_group=group,
+                forward_sync_buffers=False,
+                gradient_as_bucket_view=True,
+            )
+            model.register_comm_hook(group, hook)
+            x = torch.full((1, 256), self.rank + 1.0, device=device)
+            model(x).sum().backward()
+            self.assertEqual(len(observations), 1)
+            storage, seq = observations[0]
+            self.assertEqual(group._get_sequence_number_for_group(), seq)
+            self.assertTrue(
+                storage.expired(), f"{dtype} hook retained compressed storage"
+            )
+            grad = model.module.weight.grad
+            minimum, maximum = torch.aminmax(grad)
+            self.assertEqual((minimum.item(), maximum.item()), (1.5, 1.5))
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            dist.set_debug_level(debug_level)
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
