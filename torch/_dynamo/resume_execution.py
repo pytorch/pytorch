@@ -144,6 +144,18 @@ def _try_except_tf_mode_template(dummy: Any) -> None:
 class ReenterWith:
     stack_index: int
     target_values: tuple[object, ...] | None = None
+    use_existing: bool = False
+
+    def _create_context(self, *, is_resume: bool) -> list[Instruction]:
+        if self.use_existing:
+            return []
+        insts: list[Instruction] = []
+        if not is_resume or sys.version_info < (3, 14):
+            _initial_push_null(insts)
+        args = self.target_values or ()
+        insts.extend(create_load_const(val) for val in args)
+        insts.extend(create_call_function(len(args), False))
+        return insts
 
     def try_except_torch_function_mode(
         self, code_options: CodeOptions, cleanup: list[Instruction]
@@ -178,10 +190,6 @@ class ReenterWith:
         finally:
             exit context
         """
-        # NOTE: we assume that TOS is a context manager CLASS!
-        load_args: list[Instruction] = []
-        if self.target_values:
-            load_args = [create_load_const(val) for val in self.target_values]
         ctx_name = unique_id(f"___context_manager_{self.stack_index}")
         if ctx_name not in code_options["co_varnames"]:
             code_options["co_varnames"] += (ctx_name,)
@@ -189,15 +197,8 @@ class ReenterWith:
             if name not in code_options["co_names"]:
                 code_options["co_names"] += (name,)
 
-        create_ctx: list[Instruction] = []
-        _initial_push_null(create_ctx)
-        create_ctx.extend(
-            [
-                *load_args,
-                *create_call_function(len(load_args), False),
-                create_instruction("STORE_FAST", argval=ctx_name),
-            ]
-        )
+        create_ctx = self._create_context(is_resume=False)
+        create_ctx.append(create_instruction("STORE_FAST", argval=ctx_name))
 
         def _template(ctx: AbstractContextManager[Any], dummy: Any) -> None:
             ctx.__enter__()
@@ -220,21 +221,7 @@ class ReenterWith:
         with ctx(args):
             (rest)
         """
-        # NOTE: we assume that TOS is a context manager CLASS!
-        load_args: list[Instruction] = []
-        if self.target_values:
-            load_args = [create_load_const(val) for val in self.target_values]
-
-        create_ctx: list[Instruction] = []
-        # Do not push NULL in Python 3.14+ since the NULL should be on the symbolic stack.
-        if sys.version_info < (3, 14):
-            _initial_push_null(create_ctx)
-        create_ctx.extend(
-            [
-                *load_args,
-                *create_call_function(len(load_args), False),
-            ]
-        )
+        create_ctx = self._create_context(is_resume=True)
 
         def _template(ctx: AbstractContextManager[Any], dummy: Any) -> None:
             with ctx:
@@ -477,7 +464,9 @@ class ContinueExecutionCache:
             stack_ctx_vars_d = dict(stack_ctx_vars)  # type: ignore[var-annotated,arg-type]
             for i in range(nstack + len(null_idxes)):
                 if null_i < len(null_idxes) and null_idxes[null_i] == i:
-                    prefix.append(create_instruction("PUSH_NULL"))
+                    # On 3.14 the exit callable's NULL normally feeds the constructor.
+                    if i not in hooks or not hooks[i].use_existing:
+                        prefix.append(create_instruction("PUSH_NULL"))
                     null_i += 1
                 else:
                     prefix.append(
