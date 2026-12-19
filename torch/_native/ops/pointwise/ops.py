@@ -610,7 +610,7 @@ def _sinc(x: StorageScalar) -> ComputeScalar:
 def _heaviside(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
     x, y = _opmath(x), _opmath(y)
     z = x.__class__(0)
-    return y if x == z else (x.__class__(1) if x > z else z)
+    return x if x != x else (y if x == z else (x.__class__(1) if x > z else z))
 
 
 @cute.jit
