@@ -9,15 +9,16 @@
 #include <c10/util/Logging.h>
 #include <c10/util/env.h>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_dev_cap.hpp>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
@@ -92,27 +93,84 @@ class TORCH_API NCCLDevCommManager {
   }
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
 
+  // Per-communicator lease coordinating lock-free consumer borrows with
+  // producer teardown. Bit 63 marks retirement; bits 0..62 hold active borrows.
+  struct CommLease {
+    static constexpr uint64_t kRetiringMask = uint64_t{1} << 63;
+
+    CommLease(ncclComm_t c, uint64_t g, bool nb) noexcept
+        : comm(c), generation(g), nonblocking(nb) {}
+
+    ncclComm_t comm;
+    uint64_t generation;
+    std::atomic<bool> nonblocking;
+    std::atomic<uint64_t> state{0};
+    std::mutex wait_mutex;
+    std::condition_variable wait_cv;
+
+    bool try_acquire() noexcept {
+      uint64_t cur = state.load(std::memory_order_acquire);
+      while ((cur & kRetiringMask) == 0) {
+        if (state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void release() noexcept {
+      const uint64_t prev = state.fetch_sub(1, std::memory_order_acq_rel);
+      if ((prev & kRetiringMask) != 0 && (prev & ~kRetiringMask) == 1) {
+        std::lock_guard<std::mutex> lock(wait_mutex);
+        wait_cv.notify_all();
+      }
+    }
+
+    template <typename TimeoutFn>
+    bool retire_and_drain_lazy(TimeoutFn&& get_timeout) {
+      const uint64_t prev =
+          state.fetch_or(kRetiringMask, std::memory_order_acq_rel);
+      if ((prev & ~kRetiringMask) == 0) {
+        return true;
+      }
+      const auto timeout = get_timeout();
+      std::unique_lock<std::mutex> lock(wait_mutex);
+      return wait_cv.wait_for(lock, timeout, [&] {
+        return (state.load(std::memory_order_acquire) & ~kRetiringMask) == 0;
+      });
+    }
+
+    bool retire_and_drain(std::chrono::milliseconds timeout) {
+      return retire_and_drain_lazy([timeout] { return timeout; });
+    }
+
+    bool is_live() const noexcept {
+      return (state.load(std::memory_order_acquire) & kRetiringMask) == 0;
+    }
+  };
+
   // RAII lease keeping a borrowed host communicator from being destroyed or
   // aborted by its producer until the consumer finishes using it (or the
   // producer's bounded drain timeout expires).
   class CommBorrowGuard {
    public:
     CommBorrowGuard() = default;
-    CommBorrowGuard(NCCLDevCommManager* manager, ncclComm_t comm) noexcept
-        : manager_(manager), comm_(comm) {}
+    explicit CommBorrowGuard(std::shared_ptr<CommLease> lease) noexcept
+        : lease_(std::move(lease)) {}
 
     CommBorrowGuard(const CommBorrowGuard&) = delete;
     CommBorrowGuard& operator=(const CommBorrowGuard&) = delete;
 
-    CommBorrowGuard(CommBorrowGuard&& other) noexcept
-        : manager_(std::exchange(other.manager_, nullptr)),
-          comm_(std::exchange(other.comm_, nullptr)) {}
+    CommBorrowGuard(CommBorrowGuard&&) noexcept = default;
 
     CommBorrowGuard& operator=(CommBorrowGuard&& other) noexcept {
       if (this != &other) {
         release();
-        manager_ = std::exchange(other.manager_, nullptr);
-        comm_ = std::exchange(other.comm_, nullptr);
+        lease_ = std::move(other.lease_);
       }
       return *this;
     }
@@ -122,49 +180,100 @@ class TORCH_API NCCLDevCommManager {
     }
 
     ncclComm_t comm() const noexcept {
-      return comm_;
+      return lease_ ? lease_->comm : nullptr;
+    }
+
+    uint64_t generation() const noexcept {
+      return lease_ ? lease_->generation : 0;
+    }
+
+    bool nonblocking() const noexcept {
+      return lease_ ? lease_->nonblocking.load(std::memory_order_acquire)
+                    : false;
+    }
+
+    const std::shared_ptr<CommLease>& lease() const noexcept {
+      return lease_;
     }
 
     explicit operator bool() const noexcept {
-      return manager_ != nullptr && comm_ != nullptr;
+      return lease_ != nullptr;
     }
 
     void release() noexcept {
-      if (manager_ != nullptr && comm_ != nullptr) {
-        auto* manager = std::exchange(manager_, nullptr);
-        auto comm = std::exchange(comm_, nullptr);
-        manager->release_borrow(comm);
+      if (auto lease = std::exchange(lease_, nullptr)) {
+        lease->release();
       }
     }
 
    private:
-    NCCLDevCommManager* manager_{nullptr};
-    ncclComm_t comm_{nullptr};
+    std::shared_ptr<CommLease> lease_;
   };
 
-  // Attempt to borrow the registered host communicator for `group_name`.
-  // Returns std::nullopt if no comm is registered, if `expected_comm` is
-  // non-null and does not match, or if the comm is retiring.
+  // Attempt to borrow the currently registered host communicator and its
+  // monotonic generation for `group_name`. Returns std::nullopt if no comm is
+  // registered or if the comm is retiring.
+  std::optional<CommBorrowGuard> try_borrow_comm(
+      const std::string& group_name) {
+    std::shared_ptr<CommLease> lease;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = comm_registry_.find(group_name);
+      if (it == comm_registry_.end() || it->second == nullptr ||
+          it->second->comm == nullptr) {
+        return std::nullopt;
+      }
+      lease = it->second;
+    }
+    if (!lease->try_acquire()) {
+      return std::nullopt;
+    }
+    return CommBorrowGuard(std::move(lease));
+  }
+
+  // Attempt to borrow the registered host communicator for `group_name` only if
+  // both its pointer and monotonic generation match `(expected_comm,
+  // expected_generation)`. Eliminates pointer-ABA reuse across reconfigure().
   std::optional<CommBorrowGuard> try_borrow_comm(
       const std::string& group_name,
-      ncclComm_t expected_comm = nullptr) {
+      ncclComm_t expected_comm,
+      uint64_t expected_generation) {
+    if (expected_comm == nullptr || expected_generation == 0) {
+      return std::nullopt;
+    }
+    std::shared_ptr<CommLease> lease;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = comm_registry_.find(group_name);
+      if (it == comm_registry_.end() || it->second == nullptr ||
+          it->second->comm != expected_comm ||
+          it->second->generation != expected_generation) {
+        return std::nullopt;
+      }
+      lease = it->second;
+    }
+    if (!lease->try_acquire()) {
+      return std::nullopt;
+    }
+    return CommBorrowGuard(std::move(lease));
+  }
+
+  // Check without bumping active borrow count that `(expected_comm,
+  // expected_generation)` is still the live registered comm.
+  bool has_live_comm(
+      const std::string& group_name,
+      ncclComm_t expected_comm,
+      uint64_t expected_generation) {
+    if (expected_comm == nullptr || expected_generation == 0) {
+      return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = group_to_comm_.find(group_name);
-    if (it == group_to_comm_.end()) {
-      return std::nullopt;
+    auto it = comm_registry_.find(group_name);
+    if (it == comm_registry_.end() || it->second == nullptr) {
+      return false;
     }
-    ncclComm_t comm = it->second;
-    if (comm == nullptr) {
-      return std::nullopt;
-    }
-    if (expected_comm != nullptr && comm != expected_comm) {
-      return std::nullopt;
-    }
-    if (retiring_comms_.find(comm) != retiring_comms_.end()) {
-      return std::nullopt;
-    }
-    ++active_borrows_[comm];
-    return CommBorrowGuard(this, comm);
+    return it->second->comm == expected_comm &&
+        it->second->generation == expected_generation && it->second->is_live();
   }
 
   // Get a host-side NCCL communicator for a group.
@@ -174,29 +283,28 @@ class TORCH_API NCCLDevCommManager {
   // @throws TORCH_CHECK if the communicator is not found
   ncclComm_t get_comm(const std::string& group_name) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = group_to_comm_.find(group_name);
-    if (it == group_to_comm_.end()) {
+    auto it = comm_registry_.find(group_name);
+    if (it == comm_registry_.end() || it->second == nullptr) {
       TORCH_CHECK(
           false,
           "NCCL host communicator for group ",
           group_name,
           " not found. Have you rendezvoused any tensor with this group?");
     }
-    return it->second;
+    return it->second->comm;
   }
 
 #ifdef USE_ROCM
   uint64_t get_comm_generation(const std::string& group_name, ncclComm_t comm) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto comm_it = group_to_comm_.find(group_name);
-    auto generation_it = group_to_comm_generation_.find(group_name);
+    auto comm_it = comm_registry_.find(group_name);
     TORCH_CHECK(
-        comm_it != group_to_comm_.end() && comm_it->second == comm &&
-            generation_it != group_to_comm_generation_.end(),
+        comm_it != comm_registry_.end() && comm_it->second != nullptr &&
+            comm_it->second->comm == comm,
         "ROCm NCCL communicator registration for group '",
         group_name,
         "' changed before its generation was read");
-    return generation_it->second;
+    return comm_it->second->generation;
   }
 
   bool comm_registration_is_live(
@@ -204,20 +312,20 @@ class TORCH_API NCCLDevCommManager {
       ncclComm_t comm,
       uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto comm_it = group_to_comm_.find(group_name);
-    auto generation_it = group_to_comm_generation_.find(group_name);
-    return comm_it != group_to_comm_.end() && comm_it->second == comm &&
-        generation_it != group_to_comm_generation_.end() &&
-        generation_it->second == generation;
+    auto comm_it = comm_registry_.find(group_name);
+    return comm_it != comm_registry_.end() && comm_it->second != nullptr &&
+        comm_it->second->comm == comm &&
+        comm_it->second->generation == generation;
   }
 
   bool comm_has_device_api_support(
       const std::string& group_name,
       ncclComm_t comm) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto comm_it = group_to_comm_.find(group_name);
+    auto comm_it = comm_registry_.find(group_name);
     auto support_it = group_to_device_api_support_.find(group_name);
-    return comm_it != group_to_comm_.end() && comm_it->second == comm &&
+    return comm_it != comm_registry_.end() && comm_it->second != nullptr &&
+        comm_it->second->comm == comm &&
         support_it != group_to_device_api_support_.end() && support_it->second;
   }
 
@@ -314,12 +422,12 @@ class TORCH_API NCCLDevCommManager {
   // entry before the prior PG's destructor runs (e.g. restart-after-error).
   // Producers must retire their entry before invalidating the communicator;
   // destructor cleanup remains a fallback.
-  void register_comm(const std::string& group_name, ncclComm_t comm) {
+  void register_comm(
+      const std::string& group_name,
+      ncclComm_t comm,
+      bool nonblocking = false) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto registered_comm = group_to_comm_.find(group_name);
-    [[maybe_unused]] const bool is_new_registration =
-        registered_comm == group_to_comm_.end() ||
-        registered_comm->second != comm;
+    auto registered_comm = comm_registry_.find(group_name);
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
     // Device communicators are built from a specific host comm, so a
     // replacement invalidates every one of them. Drop them here or
@@ -333,8 +441,9 @@ class TORCH_API NCCLDevCommManager {
     // that retire before invalidating their comm (nccl2, and ProcessGroupNCCL
     // on ROCm) rule that out; on CUDA, ProcessGroupNCCL keeps the entry of a
     // destroyed comm, so a successor after destroy_process_group can reach it.
-    if (registered_comm != group_to_comm_.end() &&
-        registered_comm->second != comm) {
+    if (registered_comm != comm_registry_.end() &&
+        registered_comm->second != nullptr &&
+        registered_comm->second->comm != comm) {
       devcomm_registry_.erase(group_name);
     }
 #endif
@@ -371,18 +480,26 @@ class TORCH_API NCCLDevCommManager {
     group_to_capture_allocation_support_[group_name] =
         capture_allocation_support;
 #endif
-    group_to_comm_[group_name] = comm;
-    auto borrow_it = active_borrows_.find(comm);
-    if (borrow_it == active_borrows_.end() || borrow_it->second == 0) {
-      retiring_comms_.erase(comm);
+    if (registered_comm != comm_registry_.end() &&
+        registered_comm->second != nullptr &&
+        registered_comm->second->comm == comm &&
+        registered_comm->second->is_live()) {
+      registered_comm->second->nonblocking.store(
+          nonblocking, std::memory_order_release);
+      return;
     }
-#ifdef USE_ROCM
-    if (is_new_registration ||
-        group_to_comm_generation_.find(group_name) ==
-            group_to_comm_generation_.end()) {
-      group_to_comm_generation_[group_name] = next_comm_generation_++;
+    if (!retiring_leases_.empty()) {
+      std::erase_if(retiring_leases_, [](const auto& entry) {
+        return entry.second == nullptr ||
+            (entry.second->state.load(std::memory_order_acquire) &
+             ~CommLease::kRetiringMask) == 0;
+      });
     }
-#endif
+    if (registered_comm != comm_registry_.end()) {
+      stash_if_borrows_active_locked(registered_comm->second);
+    }
+    comm_registry_[group_name] =
+        std::make_shared<CommLease>(comm, ++next_comm_generation_, nonblocking);
   }
 
   // Unregister `group_name` on this manager's device. Safe to call when
@@ -402,11 +519,14 @@ class TORCH_API NCCLDevCommManager {
   // identity-safe overload below.
   void unregister_comm(const std::string& group_name) {
     std::lock_guard<std::mutex> lock(mutex_);
-    group_to_comm_.erase(group_name);
+    auto it = comm_registry_.find(group_name);
+    if (it != comm_registry_.end()) {
+      stash_if_borrows_active_locked(it->second);
+      comm_registry_.erase(it);
+    }
 #ifdef USE_ROCM
     group_to_device_api_support_.erase(group_name);
     group_to_capture_allocation_support_.erase(group_name);
-    group_to_comm_generation_.erase(group_name);
 #endif
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
     devcomm_registry_.erase(group_name);
@@ -414,39 +534,56 @@ class TORCH_API NCCLDevCommManager {
   }
 
   // Drop the entry only if the currently registered comm is still `comm`.
-  // Delayed cleanup for an old process group is therefore a no-op after a
-  // same-name successor has registered. Marks `comm` as retiring and waits up
-  // to TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC (default 5000ms) for active
-  // borrows to release. Returns true if drained, false if timed out.
+  // Used by producers that want to retire their comm before destroying or
+  // aborting it without clobbering a successor that already replaced it.
+  // Waits up to TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC (default 5000ms)
+  // for active consumer borrows of that lease to finish. Returns true if
+  // drained (or if `comm` is not currently registered for `group_name`), or
+  // false on timeout (in which case the caller should skip destroying or
+  // aborting `comm` to avoid use-after-free).
   bool unregister_comm(const std::string& group_name, ncclComm_t comm) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    auto it = group_to_comm_.find(group_name);
-    if (it != group_to_comm_.end() && it->second == comm) {
-      group_to_comm_.erase(it);
-#ifdef USE_ROCM
-      group_to_device_api_support_.erase(group_name);
-      group_to_capture_allocation_support_.erase(group_name);
-      group_to_comm_generation_.erase(group_name);
-#endif
-#ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
-      devcomm_registry_.erase(group_name);
-#endif
-    }
     if (comm == nullptr) {
       return true;
     }
-    retiring_comms_.insert(comm);
-    const auto timeout = comm_borrow_drain_timeout();
-    const bool drained = borrow_cv_.wait_for(lock, timeout, [&] {
-      auto borrow_it = active_borrows_.find(comm);
-      return borrow_it == active_borrows_.end() || borrow_it->second == 0;
-    });
-    if (drained) {
-      active_borrows_.erase(comm);
-      retiring_comms_.erase(comm);
-      return true;
+    std::shared_ptr<CommLease> lease;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = comm_registry_.find(group_name);
+      if (it != comm_registry_.end() && it->second != nullptr &&
+          it->second->comm == comm) {
+        lease = std::move(it->second);
+        const uint64_t prev = lease->state.fetch_or(
+            CommLease::kRetiringMask, std::memory_order_acq_rel);
+        comm_registry_.erase(it);
+#ifdef USE_ROCM
+        group_to_device_api_support_.erase(group_name);
+        group_to_capture_allocation_support_.erase(group_name);
+#endif
+#ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
+        devcomm_registry_.erase(group_name);
+#endif
+        if ((prev & ~CommLease::kRetiringMask) == 0) {
+          return true;
+        }
+        retiring_leases_[comm] = lease;
+      } else {
+        auto rit = retiring_leases_.find(comm);
+        if (rit == retiring_leases_.end() || rit->second == nullptr) {
+          return true;
+        }
+        lease = rit->second;
+      }
     }
-    return false;
+    const bool drained =
+        lease->retire_and_drain_lazy(comm_borrow_drain_timeout);
+    if (drained) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto rit = retiring_leases_.find(comm);
+      if (rit != retiring_leases_.end() && rit->second == lease) {
+        retiring_leases_.erase(rit);
+      }
+    }
+    return drained;
   }
 
 #ifdef USE_ROCM
@@ -459,15 +596,13 @@ class TORCH_API NCCLDevCommManager {
       ncclComm_t comm,
       uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = group_to_comm_.find(group_name);
-    auto generation_it = group_to_comm_generation_.find(group_name);
-    if (it != group_to_comm_.end() && it->second == comm &&
-        generation_it != group_to_comm_generation_.end() &&
-        generation_it->second == generation) {
-      group_to_comm_.erase(it);
+    auto it = comm_registry_.find(group_name);
+    if (it != comm_registry_.end() && it->second != nullptr &&
+        it->second->comm == comm && it->second->generation == generation) {
+      stash_if_borrows_active_locked(it->second);
+      comm_registry_.erase(it);
       group_to_device_api_support_.erase(group_name);
       group_to_capture_allocation_support_.erase(group_name);
-      group_to_comm_generation_.erase(generation_it);
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
       devcomm_registry_.erase(group_name);
 #endif
@@ -497,8 +632,8 @@ class TORCH_API NCCLDevCommManager {
       for (auto& [group_name, group_map] : devcomm_registry_) {
         // Find the host communicator for the group.
         // Device communicators need the host communicator for destruction.
-        auto comm_it = group_to_comm_.find(group_name);
-        if (comm_it != group_to_comm_.end()) {
+        auto comm_it = comm_registry_.find(group_name);
+        if (comm_it != comm_registry_.end() && comm_it->second != nullptr) {
           // Destroy each device communicator in this group
           for (auto& [_, devcomm] : group_map) {
             // Destroy the device communicator using the host communicator
@@ -512,7 +647,7 @@ class TORCH_API NCCLDevCommManager {
             c10::cuda::CUDAStreamCaptureModeGuard capture_mode_guard{
                 cudaStreamCaptureModeRelaxed};
 #endif
-            ncclDevCommDestroy(comm_it->second, &devcomm);
+            ncclDevCommDestroy(comm_it->second->comm, &devcomm);
           }
         }
       }
@@ -544,17 +679,30 @@ class TORCH_API NCCLDevCommManager {
   // Mutex to protect the registry maps.
   std::mutex mutex_;
 
-  // A map from process group name to the host-side NCCL communicator.
-  // The host communicator is required for creating and destroying device
-  // communicators. It should be registered before any device communicators
-  // for the same group.
-  std::unordered_map<std::string, ncclComm_t> group_to_comm_;
+  // Map from process group name to the active host-side NCCL communicator
+  // lease. Each lease owns its monotonic generation and lock-free borrow state,
+  // preventing pointer-ABA collisions across reconfigure().
+  void stash_if_borrows_active_locked(const std::shared_ptr<CommLease>& lease) {
+    if (lease == nullptr || lease->comm == nullptr) {
+      return;
+    }
+    const uint64_t prev = lease->state.fetch_or(
+        CommLease::kRetiringMask, std::memory_order_acq_rel);
+    if ((prev & ~CommLease::kRetiringMask) != 0) {
+      retiring_leases_[lease->comm] = lease;
+    }
+  }
+
+  std::unordered_map<std::string, std::shared_ptr<CommLease>> comm_registry_;
+  // Leases still draining (or abandoned after drain timeout), keyed by raw
+  // ncclComm_t so concurrent or repeat unregister_comm() calls observe the
+  // same drain state instead of returning true prematurely.
+  std::unordered_map<ncclComm_t, std::shared_ptr<CommLease>> retiring_leases_;
+  uint64_t next_comm_generation_{0};
 
 #ifdef USE_ROCM
   std::unordered_map<std::string, bool> group_to_device_api_support_;
   std::unordered_map<std::string, bool> group_to_capture_allocation_support_;
-  std::unordered_map<std::string, uint64_t> group_to_comm_generation_;
-  uint64_t next_comm_generation_{1};
   cudaStream_t capture_setup_stream_{nullptr};
   std::mutex capture_setup_mutex_;
 #endif
@@ -588,36 +736,15 @@ class TORCH_API NCCLDevCommManager {
         }
       } catch (...) {
       }
-      LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
-                   << *env << "' (expected 0.." << kMaxTimeoutMs
-                   << "), falling back to " << kDefaultTimeoutMs << "ms";
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true, std::memory_order_relaxed)) {
+        LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
+                     << *env << "' (expected 0.." << kMaxTimeoutMs
+                     << "), falling back to " << kDefaultTimeoutMs << "ms";
+      }
     }
     return std::chrono::milliseconds(kDefaultTimeoutMs);
   }
-
-  void release_borrow(ncclComm_t comm) noexcept {
-    bool should_notify = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      auto it = active_borrows_.find(comm);
-      if (it != active_borrows_.end()) {
-        if (it->second <= 1) {
-          active_borrows_.erase(it);
-          should_notify = true;
-        } else {
-          --it->second;
-        }
-      }
-    }
-    if (should_notify) {
-      borrow_cv_.notify_all();
-    }
-  }
-
-  // Comm-borrow lease state (appended after existing members).
-  std::condition_variable borrow_cv_;
-  std::unordered_map<ncclComm_t, size_t> active_borrows_;
-  std::unordered_set<ncclComm_t> retiring_comms_;
 };
 
 } // namespace c10d::symmetric_memory
