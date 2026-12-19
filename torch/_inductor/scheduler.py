@@ -672,9 +672,14 @@ class MixOrderReduction:
         GPUs, as they were tuned on B200."""
         return (
             config.triton.mix_order_reduction_row_groups
-            and device.type == "cuda"
-            and torch.version.hip is None
+            and MixOrderReduction.is_nvidia_gpu(device)
         )
+
+    @staticmethod
+    def is_nvidia_gpu(device: torch.device) -> bool:
+        """Return whether device is an NVIDIA GPU, the only GPUs that run row groups
+        and column-chunked mix-order kernels."""
+        return device.type == "cuda" and torch.version.hip is None
 
     @classmethod
     def get_row_groups(
@@ -966,9 +971,12 @@ class MixOrderReduction:
     def fits_mix_order_kernel(
         cls, contiguous_node: BaseSchedulerNode, other_node: BaseSchedulerNode
     ) -> bool:
-        """Return whether the row side gets a persistent reduction and the outer side's
+        """Return whether the row side fits the mix-order kernel and the outer side's
         reductions support partials. These checks add no Dynamo guards."""
-        # Make sure a persistent reduction will be generated
+        # The mix-order kernel is a persistent reduction over the rows, so the row
+        # reductions need a hint that allows one. Codegen decides later whether wide
+        # column sums make it a column-chunked looped reduction instead (see Note
+        # [Column-chunked mix-order kernels] in codegen/simd.py).
         if any(
             subnode.node.data.reduction_hint  # type: ignore[union-attr]
             not in (
@@ -980,9 +988,11 @@ class MixOrderReduction:
         ):
             return False
 
-        # rnumel so large that we will not generated persistent reduction
-        # We don't see real use cases with dynamic ncol. But if we do,
-        # we should call evaluete_expr here which adds guards.
+        # The cap was set for the persistent kernel, whose rows must fit in registers.
+        # Column-chunked kernels could take wider rows, but none were tuned or tested
+        # past 16384 columns, so the cap stays; it is a candidate to revisit. We don't
+        # see real use cases with dynamic ncol. But if we do, we should call
+        # evaluate_expr here, which adds guards.
         ncol = cls.get_numel_rnumel(contiguous_node)[1]
         if not V.graph.sizevars.statically_known_leq(ncol, 1024 * 16):
             return False
