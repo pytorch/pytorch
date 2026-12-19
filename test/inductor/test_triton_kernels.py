@@ -7705,6 +7705,254 @@ if HAS_GPU:
         setattr(MutationTests, name, fn)
 
 
+def make_needs_real_inputs_test(fn):
+    @requires_gpu
+    def test_fn(self):
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            generate_ttir,
+            identify_needs_real_inputs,
+        )
+
+        kernel, inputs, needs_real_inputs, *ttir_ops = fn()
+        # The kernel exercises the analysis of these TTIR ops.
+        for op_name in ttir_ops:
+            ttir_module, _ = generate_ttir(kernel, inputs, {}, debug=True)
+            self.assertIn(op_name, str(ttir_module))
+        # A failed analysis also returns True, with a warning.
+        with self.assertNoLogs("torch._dynamo", level="WARNING"):
+            result = identify_needs_real_inputs(kernel, inputs, {})
+        self.assertEqual(result, needs_real_inputs)
+
+    return test_fn
+
+
+if HAS_GPU:
+
+    @triton.jit(noinline=True)
+    def helper_load_noinline(ptr):
+        return tl.load(ptr)
+
+    @triton.jit(noinline=True)
+    def helper_branch_on_load(flag_ptr):
+        if tl.load(flag_ptr) != 0:
+            return 1
+        return 0
+
+
+class NeedsRealInputsTests(torch._inductor.test_case.TestCase):
+    # Whether a kernel can fault on the generated inputs of compile-time
+    # autotuning: it addresses memory with data it loaded.
+
+    @make_needs_real_inputs_test
+    def test_elementwise():
+        @triton.jit
+        def kernel(in_ptr, out_ptr, n, BLOCK: "tl.constexpr"):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            tl.store(out_ptr + offs, tl.load(in_ptr + offs, mask=mask) + 1, mask=mask)
+
+        t = torch.randn(64)
+        return kernel, {"in_ptr": t, "out_ptr": t, "n": 64, "BLOCK": 16}, False
+
+    @make_needs_real_inputs_test
+    def test_loaded_mask():
+        @triton.jit
+        def kernel(in_ptr, flag_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            offs = tl.arange(0, BLOCK)
+            mask = tl.load(flag_ptr + offs) != 0
+            x = tl.load(in_ptr + offs, mask=mask, other=0.0)
+            tl.store(out_ptr + offs, x, mask=mask)
+
+        t = torch.randn(16)
+        flag = torch.zeros(16, dtype=torch.int32)
+        return (
+            kernel,
+            {"in_ptr": t, "flag_ptr": flag, "out_ptr": t, "BLOCK": 16},
+            False,
+        )
+
+    @make_needs_real_inputs_test
+    def test_accumulator_loop():
+        @triton.jit
+        def kernel(in_ptr, out_ptr, n, BLOCK: "tl.constexpr"):
+            offs = tl.arange(0, BLOCK)
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for start in range(0, n, BLOCK):
+                acc += tl.load(in_ptr + start + offs)
+            tl.store(out_ptr + offs, acc)
+
+        t = torch.randn(64)
+        return kernel, {"in_ptr": t, "out_ptr": t, "n": 64, "BLOCK": 16}, False
+
+    @make_needs_real_inputs_test
+    def test_gather():
+        @triton.jit
+        def kernel(in_ptr, idx_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            offs = tl.arange(0, BLOCK)
+            tl.store(out_ptr + offs, tl.load(in_ptr + tl.load(idx_ptr + offs)))
+
+        t = torch.randn(16)
+        idx = torch.zeros(16, dtype=torch.int64)
+        return (
+            kernel,
+            {"in_ptr": t, "idx_ptr": idx, "out_ptr": t, "BLOCK": 16},
+            True,
+        )
+
+    @make_needs_real_inputs_test
+    def test_scatter():
+        @triton.jit
+        def kernel(in_ptr, idx_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            offs = tl.arange(0, BLOCK)
+            tl.store(out_ptr + tl.load(idx_ptr + offs), tl.load(in_ptr + offs))
+
+        t = torch.randn(16)
+        idx = torch.zeros(16, dtype=torch.int64)
+        return (
+            kernel,
+            {"in_ptr": t, "idx_ptr": idx, "out_ptr": t, "BLOCK": 16},
+            True,
+        )
+
+    @make_needs_real_inputs_test
+    def test_loaded_loop_bounds():
+        @triton.jit
+        def kernel(in_ptr, offsets_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            pid = tl.program_id(0)
+            start = tl.load(offsets_ptr + pid)
+            end = tl.load(offsets_ptr + pid + 1)
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for i in range(start, end, BLOCK):
+                acc += tl.load(in_ptr + i + tl.arange(0, BLOCK))
+            tl.store(out_ptr + pid * BLOCK + tl.arange(0, BLOCK), acc)
+
+        t = torch.randn(64)
+        offsets = torch.zeros(5, dtype=torch.int32)
+        return (
+            kernel,
+            {"in_ptr": t, "offsets_ptr": offsets, "out_ptr": t, "BLOCK": 16},
+            True,
+        )
+
+    @make_needs_real_inputs_test
+    def test_loop_carried_index():
+        @triton.jit
+        def kernel(next_ptr, in_ptr, out_ptr, n):
+            idx = 0
+            for _ in range(n):
+                idx = tl.load(next_ptr + idx)
+            tl.store(out_ptr, tl.load(in_ptr + idx))
+
+        t = torch.randn(16)
+        next_idx = torch.zeros(16, dtype=torch.int32)
+        return (
+            kernel,
+            {"next_ptr": next_idx, "in_ptr": t, "out_ptr": t, "n": 4},
+            True,
+        )
+
+    @make_needs_real_inputs_test
+    def test_loaded_while_condition():
+        @triton.jit
+        def kernel(flag_ptr, out_ptr):
+            i = 0
+            while tl.load(flag_ptr + i) != 0:
+                i += 1
+            tl.store(out_ptr + i, 1.0)
+
+        flag = torch.zeros(16, dtype=torch.int32)
+        return kernel, {"flag_ptr": flag, "out_ptr": torch.randn(16)}, True
+
+    @make_needs_real_inputs_test
+    def test_index_from_noinline_call():
+        @triton.jit
+        def kernel(idx_ptr, in_ptr, out_ptr):
+            tl.store(out_ptr, tl.load(in_ptr + helper_load_noinline(idx_ptr)))
+
+        t = torch.randn(16)
+        idx = torch.zeros(1, dtype=torch.int64)
+        return kernel, {"idx_ptr": idx, "in_ptr": t, "out_ptr": t}, True
+
+    @make_needs_real_inputs_test
+    def test_device_assert():
+        @triton.jit
+        def kernel(in_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            offs = tl.arange(0, BLOCK)
+            x = tl.load(in_ptr + offs)
+            tl.device_assert(x >= 0)
+            tl.store(out_ptr + offs, x)
+
+        t = torch.randn(16)
+        return kernel, {"in_ptr": t, "out_ptr": t, "BLOCK": 16}, True, "tt.assert"
+
+    @make_needs_real_inputs_test
+    def test_index_through_branch_argument():
+        # A `return` inside the `if` lowers it to cf blocks, and `i` reaches the
+        # store as an argument of the block after the `if`.
+        @triton.jit
+        def kernel(idx_ptr, in_ptr, out_ptr, flag, n):
+            if flag == 0:
+                i = tl.load(idx_ptr)
+            else:
+                if flag == 3:
+                    return
+                i = n
+            tl.store(out_ptr, tl.load(in_ptr + i))
+
+        t = torch.randn(16)
+        idx = torch.zeros(1, dtype=torch.int32)
+        inputs = {"idx_ptr": idx, "in_ptr": t, "out_ptr": t, "flag": 2, "n": 5}
+        return kernel, inputs, True, "cf.br"
+
+    @make_needs_real_inputs_test
+    def test_loaded_early_return():
+        @triton.jit
+        def kernel(flag_ptr, in_ptr, out_ptr, BLOCK: "tl.constexpr"):
+            if tl.load(flag_ptr) == 0:
+                return
+            offs = tl.arange(0, BLOCK)
+            tl.store(out_ptr + offs, tl.load(in_ptr + offs))
+
+        t = torch.randn(16)
+        flag = torch.zeros(1, dtype=torch.int32)
+        inputs = {"flag_ptr": flag, "in_ptr": t, "out_ptr": t, "BLOCK": 16}
+        return kernel, inputs, False, "cf.cond_br"
+
+    @make_needs_real_inputs_test
+    def test_index_from_loaded_branch_in_call():
+        @triton.jit
+        def kernel(flag_ptr, out_ptr):
+            tl.store(out_ptr + helper_branch_on_load(flag_ptr), 1.0)
+
+        flag = torch.zeros(1, dtype=torch.int32)
+        inputs = {"flag_ptr": flag, "out_ptr": torch.randn(16)}
+        return kernel, inputs, True, "tt.call", "cf.cond_br"
+
+    @make_needs_real_inputs_test
+    def test_index_from_loaded_if():
+        @triton.jit
+        def kernel(flag_ptr, out_ptr):
+            i = 0
+            if tl.load(flag_ptr) != 0:
+                i = 1
+            tl.store(out_ptr + i, 1.0)
+
+        flag = torch.zeros(1, dtype=torch.int32)
+        inputs = {"flag_ptr": flag, "out_ptr": torch.randn(16)}
+        return kernel, inputs, True, "scf.if"
+
+    @make_needs_real_inputs_test
+    def test_index_from_scalar_if():
+        @triton.jit
+        def kernel(out_ptr, flag):
+            i = 0
+            if flag != 0:
+                i = 1
+            tl.store(out_ptr + i, 1.0)
+
+        return kernel, {"out_ptr": torch.randn(16), "flag": 2}, False, "scf.if"
+
+
 class CustomOpTests(torch._inductor.test_case.TestCase):
     """Tests for custom ops wrapping triton kernels"""
 
