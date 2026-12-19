@@ -6582,52 +6582,32 @@ def get_tensors_from(args, kwargs):
                [v for v in kwargs.values() if isinstance(v, Tensor)])
 
 
-# Returns scalar tensor representation of a list of integer byte values
-def bytes_to_scalar(byte_list: list[int], dtype: torch.dtype, device: torch.device):
-    dtype_to_ctype: dict[torch.dtype, Any] = {
-        torch.int8: ctypes.c_int8,
-        torch.uint8: ctypes.c_uint8,
-        torch.uint16: ctypes.c_uint16,
-        torch.uint32: ctypes.c_uint32,
-        torch.uint64: ctypes.c_uint64,
-        torch.int16: ctypes.c_int16,
-        torch.int32: ctypes.c_int32,
-        torch.int64: ctypes.c_int64,
-        torch.bool: ctypes.c_bool,
-        torch.float32: ctypes.c_float,
-        torch.complex64: ctypes.c_float,
-        torch.float64: ctypes.c_double,
-        torch.complex128: ctypes.c_double,
-    }
-    ctype = dtype_to_ctype[dtype]
-    num_bytes = ctypes.sizeof(ctype)
-
-    def check_bytes(byte_list):
-        for byte in byte_list:
-            if not (0 <= byte <= 255):
-                raise AssertionError(f"byte value out of range: expected 0 <= byte <= 255, got {byte}")
-
-    if dtype.is_complex:
-        if len(byte_list) != (num_bytes * 2):
+# Returns scalar tensor representation of a sequence of integer byte values
+def bytes_to_scalar(
+    byte_list: Sequence[int], dtype: torch.dtype, device: torch.device | str
+) -> Tensor:
+    byte_list = list(byte_list)
+    expected_len = dtype.itemsize
+    if len(byte_list) != expected_len:
+        raise AssertionError(
+            f"expected len(byte_list) == {expected_len}"
+            f"{' for complex dtype' if dtype.is_complex else ''}, got {len(byte_list)}"
+        )
+    for byte in byte_list:
+        if not (0 <= byte <= 255):
             raise AssertionError(
-                f"expected len(byte_list) == {num_bytes * 2} for complex dtype, got {len(byte_list)}"
+                f"byte value out of range: expected 0 <= byte <= 255, got {byte}"
             )
-        check_bytes(byte_list)
-        real = ctype.from_buffer((ctypes.c_byte * num_bytes)(
-            *byte_list[:num_bytes])).value
-        imag = ctype.from_buffer((ctypes.c_byte * num_bytes)(
-            *byte_list[num_bytes:])).value
-        res = real + 1j * imag
-    else:
-        if len(byte_list) != num_bytes:
-            raise AssertionError(
-                f"expected len(byte_list) == {num_bytes}, got {len(byte_list)}"
-            )
-        check_bytes(byte_list)
-        res = ctype.from_buffer((ctypes.c_byte * num_bytes)(
-            *byte_list)).value
 
-    return torch.tensor(res, device=device, dtype=dtype)
+    # Copy raw bytes into a fresh uint8 tensor and reinterpret as the target
+    # dtype so all bit patterns (e.g. sNaN, non-canonical qNaN payloads on
+    # RISC-V, -0.0, and complex inf/NaN components) are preserved without
+    # aliasing input UntypedStorage slices.
+    return (
+        torch.tensor(byte_list, dtype=torch.uint8, device=device)
+        .view(dtype=dtype)
+        .squeeze(0)
+    )
 
 
 def copy_func(f):

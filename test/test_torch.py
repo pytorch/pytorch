@@ -23,6 +23,7 @@ import types
 import pickle
 import textwrap
 import subprocess
+import struct
 import weakref
 import sys
 import copyreg
@@ -177,8 +178,9 @@ class TestTorchDeviceType(TestCase):
     @onlyNativeDeviceTypes
     @slowTestIf(IS_WINDOWS)
     @dtypes(torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64,
-            torch.bool, torch.float32, torch.complex64, torch.float64,
-            torch.complex128, torch.uint16, torch.uint32, torch.uint64)
+            torch.bool, torch.float16, torch.bfloat16, torch.float32,
+            torch.complex64, torch.float64, torch.complex128,
+            torch.uint16, torch.uint32, torch.uint64)
     def test_bytes_to_scalar(self, device, dtype):
         def rand_byte():
             if dtype == torch.bool:
@@ -188,10 +190,54 @@ class TestTorchDeviceType(TestCase):
 
         element_size = torch._utils._element_size(dtype)
 
-        for _ in range(10):
-            bytes_list = [rand_byte() for _ in range(element_size)]
+        edge_cases = {
+            torch.float16: [
+                list(struct.pack("=H", 0x7C01)),  # sNaN
+                list(struct.pack("=H", 0x7E12)),  # non-canonical qNaN payload
+                list(struct.pack("=H", 0x8000)),  # -0.0
+            ],
+            torch.bfloat16: [
+                list(struct.pack("=H", 0x7F81)),  # sNaN
+                list(struct.pack("=H", 0x7FC5)),  # non-canonical qNaN payload
+                list(struct.pack("=H", 0x8000)),  # -0.0
+            ],
+            torch.float32: [
+                list(struct.pack("=I", 0x7F800001)),  # sNaN
+                list(struct.pack("=I", 0x7FC01234)),  # non-canonical qNaN payload
+                list(struct.pack("=I", 0x80000000)),  # -0.0
+            ],
+            torch.float64: [
+                list(struct.pack("=Q", 0x7FF0000000000001)),  # sNaN
+                list(struct.pack("=Q", 0x7FF8000012345678)),  # non-canonical qNaN payload
+                list(struct.pack("=Q", 0x8000000000000000)),  # -0.0
+            ],
+            torch.complex64: [
+                list(struct.pack("=II", 0x7F800001, 0x7FC01234)),  # sNaN + qNaN payload
+                list(struct.pack("=II", 0x3F800000, 0x7F800000)),  # 1.0 + inf*j
+                list(struct.pack("=II", 0x80000000, 0x3F800000)),  # -0.0 + 1.0j
+            ],
+            torch.complex128: [
+                list(struct.pack("=QQ", 0x7FF0000000000001, 0x7FF8000012345678)),
+                list(struct.pack("=QQ", 0x3FF0000000000000, 0x7FF0000000000000)),
+                list(struct.pack("=QQ", 0x8000000000000000, 0x3FF0000000000000)),
+            ],
+        }
+
+        samples = [
+            [rand_byte() for _ in range(element_size)] for _ in range(10)
+        ] + edge_cases.get(dtype, [])
+
+        for bytes_list in samples:
             scalar = bytes_to_scalar(bytes_list, dtype, device)
-            self.assertEqual(scalar.storage().untyped().tolist(), bytes_list)
+            self.assertEqual(scalar.shape, ())
+            self.assertEqual(scalar.dtype, dtype)
+            self.assertEqual(scalar.untyped_storage().tolist(), bytes_list)
+
+        # Ensure UntypedStorage slices do not alias the source storage
+        src = torch.zeros(2, dtype=dtype, device=device)
+        src_bytes = src.untyped_storage()[:element_size]
+        scalar_from_storage = bytes_to_scalar(src_bytes, dtype, device)
+        self.assertNotEqual(scalar_from_storage.data_ptr(), src.data_ptr())
 
     @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.complex64, torch.complex128)
