@@ -383,7 +383,13 @@ class TokenSwitchNCCL(TokenSwitch):
     The dispatch output layout is chosen per routing via
     :meth:`create_routing`'s ``layout`` argument.
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
-    rows, even when the actual receive count is smaller.
+    rows, even when the actual receive count is smaller. ``num_experts``,
+    ``max_dispatch_tokens_per_rank``, ``max_recv_tokens_per_rank``, and
+    ``max_token_bytes`` must lie in ``(0, UINT_MAX]``, ``num_experts`` must be
+    divisible by the process group world size with
+    ``ncclTeamLsa(comm).nRanks * (num_experts // world_size)`` a multiple of 4
+    (for example, 4 experts per rank), and dispatch/combine token rows and
+    storage pointers must be 16-byte aligned.
 
     Native operations use the caller's current CUDA stream. Routing creation,
     dispatch, combine and their backward passes share staging buffers

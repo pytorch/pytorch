@@ -371,8 +371,13 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   bool inQuorum = newRank < quorum.size;
   std::vector<int> excluded;
   if (inQuorum) {
+    ncclComm_t currentComm = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      currentComm = nccl_comm_;
+    }
     TORCH_CHECK(
-        nccl_comm_ && init_state_ == InitializationState::INITIALIZED,
+        currentComm && init_state_ == InitializationState::INITIALIZED,
         "nccl2 reconfigure handle names communicator ",
         reconfigure_uuid_.load(std::memory_order_acquire),
         " but it is not initialized");
@@ -482,15 +487,20 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
              "communicator borrow did not drain before timeout";
       abandonNcclComm();
     } else {
-      detachMemoryHook();
-      if (nccl_comm_ && !alreadyRevoked &&
+      ncclComm_t comm = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        comm = nccl_comm_;
+      }
+      if (comm && !alreadyRevoked &&
           (workStatus == WorkNCCL::WorkStatus::NOT_STARTED ||
            workStatus == WorkNCCL::WorkStatus::INPROGRESS)) {
         NCCL_CHECK_IGNORE(
             nccl_api_,
-            nccl_api_->commRevoke(nccl_comm_),
+            nccl_api_->commRevoke(comm),
             "NCCL commRevoke failed during reconfigure");
       }
+      detachMemoryHook();
       {
         std::lock_guard<std::mutex> lock(memory_registration_mutex_);
         oldComm = std::exchange(nccl_comm_, nullptr);
@@ -569,7 +579,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   }
   {
     std::lock_guard newCommLock(revoke_mutex_);
+    std::lock_guard<std::mutex> regLock(memory_registration_mutex_);
     nccl_comm_ = newComm;
+    comm_nonblocking_ = (config.blocking == 0);
   }
 
   // The old comm is aborted, so its kernels no longer use the queued inputs.

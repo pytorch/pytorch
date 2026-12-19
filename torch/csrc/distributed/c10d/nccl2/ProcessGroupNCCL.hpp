@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -75,6 +76,8 @@ TORCH_API void abortCommIgnoringErrors(
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
+TORCH_API void pinAbandonedChildCommSlot(std::shared_ptr<ncclComm_t> slot);
+
 TORCH_API void waitForNcclChildComm(
     NcclApi& nccl_api,
     ncclComm_t parent_comm,
@@ -82,7 +85,8 @@ TORCH_API void waitForNcclChildComm(
     ncclResult_t status,
     bool expect_child,
     std::chrono::milliseconds timeout,
-    std::string_view operation);
+    std::string_view operation,
+    std::function<bool()> on_parent_abort = nullptr);
 
 // A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
 struct CoalescedBatchResult;
@@ -658,10 +662,13 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // abort), it makes no NCCL calls.
   void detachMemoryHook();
   // Clears nccl_comm_, resets reconfigure_uuid_, and detaches memory hooks
-  // without calling NCCL teardown on an abandoned communicator.
-  void abandonNcclComm();
-  // Aborts nccl_comm_, then drops every registration and window.
-  void abortCommAndDetachMemory(
+  // without calling NCCL teardown on an abandoned communicator. Returns the
+  // previous nccl_comm_ (if any) so callers can retire it after detaching.
+  ncclComm_t abandonNcclComm();
+  // Retires nccl_comm_, aborts it (or abandons it on borrow drain timeout),
+  // then drops every registration and window. Returns true iff commAbort
+  // completed without throwing.
+  bool abortCommAndDetachMemory(
       std::chrono::milliseconds timeout,
       std::string_view operation,
       bool ignoreErrors);
@@ -672,9 +679,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // initNcclResources() and the comm-teardown paths, respectively.
   void publishComm();
   bool retireComm();
+  bool retireComm(ncclComm_t comm);
 
   // Member variables (port of TorchCommNCCL).
   ncclComm_t nccl_comm_{};
+  bool comm_nonblocking_{false};
   at::Device device_;
   int comm_size_{};
   // NOTE: the rank is stored in the inherited c10d::Backend::rank_ (set in the
@@ -745,11 +754,12 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
-  // Guards memoryRegistrationHandles_ and registeredMemPools_:
+  // Guards nccl_comm_, memoryRegistrationHandles_, and registeredMemPools_:
   // register/deregister_address run on allocator threads while window ops look
-  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
-  // registration does not call NCCL on a communicator that is being aborted.
-  std::mutex memory_registration_mutex_;
+  // segments up on the main thread. Teardown clears nccl_comm_ under this lock
+  // before destroying or aborting it, so registration does not call NCCL on a
+  // communicator that is being torn down.
+  mutable std::mutex memory_registration_mutex_;
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address
@@ -764,7 +774,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // the owner of a hook may be un/registering on another thread -- a
   // FlightRecorderHook unregisters from its destructor, i.e. whenever Python
   // drops the handle.
-  std::unordered_map<int64_t, std::shared_ptr<::c10d::AbortHook>> abortHooks_;
+  std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
   // Active coalescing batch (port of BackendWrapper). Engaged between

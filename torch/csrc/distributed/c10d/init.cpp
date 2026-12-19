@@ -3470,8 +3470,7 @@ Arguments:
               R"(
 Register ``hook``, a callable taking no arguments, to run before the backend
 aborts on a timeout or error, e.g. to capture debug state. Only some backends
-support abort hooks (see ``supports_abort_hooks``); others raise. The ``nccl2``
-and ``nccl-lazy`` backends also run abort hooks on explicit ``abort()`` calls.
+support abort hooks (see ``supports_abort_hooks``); others raise.
 
 A single failure may run the hook more than once, possibly concurrently from
 different threads, so it must be idempotent. A hook that should only run once
@@ -3705,8 +3704,7 @@ Unsupported backends ignore this call. This API is experimental and subject to c
               R"(
 Register ``hook``, a callable taking no arguments, to run before the backend
 aborts on a timeout or error, e.g. to capture debug state. Only some backends
-support abort hooks (see ``supports_abort_hooks``); others raise. The ``nccl2``
-and ``nccl-lazy`` backends also run abort hooks on explicit ``abort()`` calls.
+support abort hooks (see ``supports_abort_hooks``); others raise.
 
 A single failure may run the hook more than once, possibly concurrently from
 different threads, so it must be idempotent. A hook that should only run once
