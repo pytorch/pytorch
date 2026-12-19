@@ -1696,7 +1696,7 @@ class VariableBuilder:
             )
         elif (
             isinstance(value, types.MethodType)
-            and value.__name__ in ("shuffle", "sample", "seed")
+            and getattr(value, "__name__", None) in ("shuffle", "sample", "seed")
             and isinstance(value.__self__, random.Random)
             and RandomVariable.is_supported_random_obj(value.__self__)
         ):
@@ -5774,17 +5774,21 @@ class SourcelessBuilder:
             )
         elif isinstance(value, types.MethodType):
             if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod
-                if getattr(value.__self__, value.__func__.__name__) != value:
-                    raise AssertionError(
-                        f"Classmethod lookup mismatch: {value.__func__.__name__} on {value.__self__}"
-                    )
-                cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
-                try:
-                    # pyrefly: ignore[bad-argument-type]
-                    return cls_obj_vt.tp_getattro_impl(tx, value.__func__.__name__)
-                except NotImplementedError:
-                    pass  # failthrough to unimplemented branch
+                # value is a classmethod, looked up again on its class by
+                # name. A non-function __func__ may have no __name__ (e.g. a
+                # functools.partial) or one naming another attribute (e.g.
+                # classmethod(len)); both reach the unsupported graph break.
+                func_name = getattr(value.__func__, "__name__", None)
+                if (
+                    func_name is not None
+                    and getattr(value.__self__, func_name, None) == value
+                ):
+                    cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
+                    try:
+                        # pyrefly: ignore[bad-argument-type]
+                        return cls_obj_vt.tp_getattro_impl(tx, func_name)
+                    except NotImplementedError:
+                        pass  # failthrough to unimplemented branch
             else:
                 # Instance method - look up the VT for __self__ via side
                 # effects. Build a sourceless receiver only for allowlisted
