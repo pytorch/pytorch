@@ -804,16 +804,16 @@ def _sparse_csr_segment_reduction_helper(
                 )
             # all intervals new_crow_indices[i] - new_crow_indices[i-1] are 1
             # except for where crow_indices[i] == crow_indices[i-1] where the interval remains as 0
+            nonempty_rows = torch.diff(crow_indices) != 0
             new_crow_indices = torch.cat(
-                (
-                    crow_indices.new_zeros(1),
-                    torch.cumsum(torch.diff(crow_indices) != 0, 0),
-                ),
-                0,
+                (crow_indices.new_zeros(1), torch.cumsum(nonempty_rows, 0)), 0
             )
-            new_nnz = new_crow_indices[-1]
-            new_col_indices = col_indices.new_zeros(new_nnz)  # type: ignore[call-overload]
-            new_values = torch._segment_reduce(values, reduce, offsets=crow_indices)  # type: ignore[attr-defined]
+            new_nnz = int(new_crow_indices[-1])
+            new_col_indices = col_indices.new_zeros(new_nnz)
+            # _segment_reduce yields one value per row, including empty rows
+            row_values = torch._segment_reduce(values, reduce, offsets=crow_indices)  # type: ignore[attr-defined]
+            nonempty_row_ids = torch.nonzero_static(nonempty_rows, size=new_nnz)
+            new_values = row_values.index_select(0, nonempty_row_ids.squeeze(1))
             new_shape = [mask_input.size(0), 1]
     else:
         if len(dims) != 2:
@@ -829,7 +829,7 @@ def _sparse_csr_segment_reduction_helper(
             new_values = torch.empty(0, dtype=output_dtype)
         new_col_indices = col_indices.new_zeros(nnz)
         new_crow_indices = torch.tensor([0, nnz])
-        new_shape = [1, nnz]
+        new_shape = [1, min(1, mask_input.size(1))]
 
     return torch.sparse_csr_tensor(
         new_crow_indices,
