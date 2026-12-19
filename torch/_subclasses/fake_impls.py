@@ -2606,8 +2606,14 @@ def register_fast_op_impl(
 def infer_size(
     a: Sequence[IntLikeType], b: Sequence[IntLikeType]
 ) -> tuple[IntLikeType, ...]:
-    from torch.fx.experimental.symbolic_shapes import guard_or_false
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        guarding_hint_or_throw,
+        has_guarding_hint,
+        is_nested_int,
+    )
 
+    backed_so = torch.fx.experimental._config.backed_size_oblivious
     dimsA = len(a)
     dimsB = len(b)
     ndim = max(dimsA, dimsB)
@@ -2618,6 +2624,23 @@ def infer_size(
         dimB = dimsB - 1 - offset
         sizeA = a[dimA] if dimA >= 0 else 1
         sizeB = b[dimB] if dimB >= 0 else 1
+
+        # Under backed_size_oblivious, specialize a backed hint-1 dim when
+        # paired with a non-1 hint (matching _refs._broadcast_shapes), while
+        # leaving a (1, 1) pair unspecialized to unify below.
+        if (
+            backed_so
+            and not is_nested_int(sizeA)
+            and not is_nested_int(sizeB)
+            and has_guarding_hint(sizeA)
+            and has_guarding_hint(sizeB)
+        ):
+            hintA = guarding_hint_or_throw(sizeA)
+            hintB = guarding_hint_or_throw(sizeB)
+            if hintA == 1 and hintB != 1:
+                torch._check(sizeA == 1)
+            if hintB == 1 and hintA != 1:
+                torch._check(sizeB == 1)
 
         # NB: It is very important to test for broadcasting, before testing
         # sizeA == sizeB.  This is because the broadcasting tests are likely
@@ -2658,14 +2681,6 @@ def make_fast_binary_impl(
             return slow("native fast path fallback")
 
         count_label("attempt fast")
-
-        if (
-            type_promotion_kind == ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL
-            and torch.fx.experimental._config.backed_size_oblivious
-        ):
-            # Workaround for https://github.com/pytorch/pytorch/issues/206411;
-            # remove once infer_size handles backed size-1 broadcasts.
-            return slow("backed size oblivious")
 
         # Fast path (based off of TensorIterator fast path).
         # Unfortunately, there is no way to easily deduplicate

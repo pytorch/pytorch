@@ -2608,7 +2608,7 @@ def forward(self, x_1):
         with mode:
             x = torch.empty(size, 3)
             y = torch.empty(other_size, 3)
-        self._check_fast_ne(mode, x, y, "slow backed size oblivious")
+        self._check_fast_ne(mode, x, y, "fast is_contiguous")
 
     def _check_fast_ne(self, mode, x, y, label, *, symbolic=True):
         from torch._subclasses import fake_impls
@@ -2633,6 +2633,75 @@ def forward(self, x_1):
             self.assertEqual(actual.stride(), expected.stride())
             self.assertEqual(actual.storage_offset(), expected.storage_offset())
             self.assertIs(maybe_get_fake_mode(actual), mode)
+
+    @skipIfCppFakeTensor(
+        "C++ FakeTensor infer_size_impl does not handle backed_size_oblivious yet"
+    )
+    def test_fast_binary_backed_size_oblivious_broadcast(self):
+
+        def make_sym(shape_env, name, val):
+            source = LocalSource(name)
+            sym = shape_env.create_symbol(
+                val, source, DimDynamic.DYNAMIC, do_not_specialize_zero_one=True
+            )
+            return shape_env.create_symintnode(sym, hint=val, source=source)
+
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            shape_env = ShapeEnv(specialize_zero_one=False)
+            mode = FakeTensorMode(shape_env=shape_env)
+            s_one_left = make_sym(shape_env, "s_one_left", 1)
+            s_one_right = make_sym(shape_env, "s_one_right", 1)
+            s_one_b = make_sym(shape_env, "s_one_b", 1)
+            s_four = make_sym(shape_env, "s_four", 4)
+            s_pair_a = make_sym(shape_env, "s_pair_a", 1)
+            s_pair_b = make_sym(shape_env, "s_pair_b", 1)
+
+            with mode:
+                # Backed hint-1 broadcast against concrete non-1 and backed non-1.
+                self.assertEqual(
+                    torch.ops.aten.add.Tensor(
+                        torch.empty(s_one_left, 3), torch.empty(4, 3)
+                    ).shape,
+                    (4, 3),
+                )
+                self.assertEqual(
+                    torch.ops.aten.add.Tensor(
+                        torch.empty(4, 3), torch.empty(s_one_right, 3)
+                    ).shape,
+                    (4, 3),
+                )
+                self.assertEqual(
+                    torch.ops.aten.add.Tensor(
+                        torch.empty(s_one_b, 3), torch.empty(s_four, 3)
+                    ).shape,
+                    (s_four, 3),
+                )
+                # Regression guard: two backed hint-1 dims unify without specializing either to 1.
+                out = torch.ops.aten.add.Tensor(
+                    torch.empty(s_pair_a, 3), torch.empty(s_pair_b, 3)
+                )
+                self.assertTrue(statically_known_true(out.shape[0] == s_pair_a))
+                self.assertEqual(out.shape[1], 3)
+
+            self.assertTrue(statically_known_true(s_one_left == 1))
+            self.assertTrue(statically_known_true(s_one_right == 1))
+            self.assertTrue(statically_known_true(s_one_b == 1))
+            # s_pair_a and s_pair_b were unified cleanly rather than pinned to 1.
+            self.assertFalse(statically_known_true(s_pair_a == 1))
+            self.assertFalse(statically_known_true(s_pair_b == 1))
+            self.assertEqual(s_pair_a.node.expr, s_pair_b.node.expr)
+            self.assertIn(s_pair_b.node.expr, shape_env.replacements.values())
+
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+
+            @torch.compile(backend="eager", fullgraph=True)
+            def infer_fn(x, y):
+                return torch._C._infer_size(x.shape, y.shape)
+
+            x, y = torch.randn(1, 3), torch.randn(4, 3)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(y, 0)
+            self.assertEqual(infer_fn(x, y), (4, 3))
 
     def test_nanmean_out(self):
         # Regression test to ensure we don't error out.
