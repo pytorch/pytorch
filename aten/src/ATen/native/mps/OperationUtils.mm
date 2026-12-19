@@ -32,6 +32,11 @@
 #include <mach-o/getsect.h>
 
 namespace at::native::mps {
+
+// Transposed ternary dispatch: a 32-wide x tile coalesces the output and the contiguous operands, and each
+// threadgroup gets at most 256 threads; the grid still has one thread per element, so large ops fill the GPU.
+static constexpr NSUInteger kTransposedTileX = 32;
+static constexpr NSUInteger kTransposedThreadgroupSize = 256;
 /**
  * Computes distance from lowest to highest element offset in given tensor.
  */
@@ -1728,10 +1733,14 @@ void MetalShaderLibrary::exec_ternary_kernel(TensorIteratorBase& iter,
           transposed |= ndim > 1 && strides[1] > 0 && strides[0] > strides[1];
         }
         if (transposed) {
-          const auto tg_x = std::min<NSUInteger>(32, dim0);
-          const auto tg_y = std::min({8UL, dim1, [binaryPSO maxTotalThreadsPerThreadgroup] / tg_x});
+          // When dim 0 or dim 1 is narrower than the 32x8 tile, the rest of the threadgroup goes to dims 1 and 2,
+          // or a batch of 3x3 matrices would run 9-thread groups.
+          const auto tg_size = std::min(kTransposedThreadgroupSize, [binaryPSO maxTotalThreadsPerThreadgroup]);
+          const auto tg_x = std::min(kTransposedTileX, dim0);
+          const auto tg_y = std::min(tg_size / tg_x, dim1);
+          const auto tg_z = std::min(tg_size / (tg_x * tg_y), dim2);
           [computeEncoder dispatchThreads:MTLSizeMake(dim0, dim1, dim2)
-                    threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
         } else {
           mtl_dispatch3DJob(computeEncoder, binaryPSO, dim0, dim1, dim2);
         }
