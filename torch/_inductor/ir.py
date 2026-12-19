@@ -11563,6 +11563,9 @@ class MultiOutput(ExternKernel):
         )
 
     def get_inputs_that_alias_output(self) -> Sequence[str]:
+        parent = self.inputs[0]
+        if isinstance(parent, InvokeSubgraph):
+            return parent.get_output_aliases(self.indices[0][1])
         return [
             inp.get_name()
             for inp in self.inputs
@@ -12093,6 +12096,41 @@ class Subgraph(IRNode):
     inductor_config_patches: dict[str, Any] | None = None
     graph: GraphLowering | None = None
 
+    @cache_on_self
+    def output_alias_indices(self) -> list[tuple[list[int], OrderedSet[int]]]:
+        # A partitioned forward can return saved inputs or duplicate its outputs
+        # for backward. Compute the relationships once for all calls to this body.
+        if self.graph is None:
+            raise AssertionError("Expected a lowered subgraph")
+        inputs = {name: i for i, name in enumerate(self.graph.graph_input_names)}
+        by_storage: dict[str, list[int]] = {}
+        aliases: list[tuple[list[int], OrderedSet[int]]] = []
+        for i, output in enumerate(self.graph.graph_outputs):
+            operands: list[int] = []
+            siblings: OrderedSet[int] = OrderedSet()
+            aliases.append((operands, siblings))
+            if isinstance(output, (ShapeAsConstantBuffer, NoneAsConstantBuffer)):
+                continue
+            # Views use their storage's name. Nested calls and fallback outputs
+            # can reach other buffers through additional alias edges.
+            pending = [output.get_name()]
+            seen: OrderedSet[str] = OrderedSet()
+            while pending:
+                name = pending.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                if name in inputs:
+                    operands.append(inputs[name])
+                previous = by_storage.setdefault(name, [])
+                for j in previous:
+                    siblings.add(j)
+                    aliases[j][1].add(i)
+                previous.append(i)
+                if (buffer := self.graph.name_to_buffer.get(name)) is not None:
+                    pending.extend(buffer.get_inputs_that_alias_output())
+        return aliases
+
 
 def _has_aliased_buffers(buffers: Sequence[IRNode]) -> bool:
     buffers = [
@@ -12101,6 +12139,21 @@ def _has_aliased_buffers(buffers: Sequence[IRNode]) -> bool:
     ]
     # assuming the same buffer is represented by the same IRNode object
     return len(OrderedSet(id(buffer) for buffer in buffers)) < len(buffers)
+
+
+def _mark_unaligned_subgraph_output(
+    multi_output: MultiOutput, subgraph_outputs: Sequence[tuple[Subgraph, IRNode]]
+) -> None:
+    # The MultiOutput's layout has offset 0 relative to the tensor the subgraph
+    # returns, so record when that tensor is unaligned, as fallback outputs do.
+    for subgraph, output in subgraph_outputs:
+        if subgraph.graph is None:
+            raise AssertionError("Expected a lowered subgraph")
+        with V.set_graph_handler(subgraph.graph):
+            unaligned = is_unaligned(output)
+        if unaligned:
+            V.graph.unaligned_buffers.add(multi_output.get_name())
+            return
 
 
 @ir_dataclass(frozen=False)
@@ -12127,6 +12180,16 @@ class InvokeSubgraph(ExternKernel):
 
     def get_subgraphs(self) -> list[Subgraph]:
         return [self.subgraph] if self.subgraph else []
+
+    @cache_on_self_and_args("InvokeSubgraph")
+    def get_output_aliases(self, index: int) -> list[str]:
+        """Outer operands and sibling outputs sharing this output's storage."""
+        if self.subgraph is None or self.outputs is None:
+            raise AssertionError("Expected a lowered invoke_subgraph body")
+        operands, siblings = self.subgraph.output_alias_indices()[index]
+        return [self.input_name(i) for i in operands] + [
+            self.outputs[i].get_name() for i in siblings
+        ]
 
     @classmethod
     def create(
@@ -12210,6 +12273,12 @@ class InvokeSubgraph(ExternKernel):
                 with V.set_graph_handler(subgraph.graph):
                     subgraph.graph.run(*fake_operands)
 
+        # One lowered body serves all call sites. A later call may pass a
+        # misaligned view even when the first call's fake inputs were aligned.
+        for name, operand in zip(subgraph.graph.graph_input_names, operands):
+            if is_unaligned(operand):
+                subgraph.graph.unaligned_buffers.add(name)
+
         outputs = subgraph.graph.graph_outputs
 
         # Find the device - operands could be integers from shapes, so we can't
@@ -12242,19 +12311,22 @@ class InvokeSubgraph(ExternKernel):
                 if device is None:
                     raise AssertionError("Expected device is not None")
 
-                return MultiOutput(
+                multi_output = MultiOutput(
                     FixedLayout(
                         device=device,
                         dtype=output.get_dtype(),
                         size=output.get_size(),
                         stride=output.get_stride(),
-                        offset=output.get_layout().offset,
+                        # The returned tensor already starts at the view's offset.
+                        offset=0,
                         is_pinned=output.get_layout().is_pinned,
                     ),
                     invoke_subgraph,  # type: ignore[has-type]
                     [(list, ind)],
                     skip_size_stride_alignment_checks=True,
                 )
+                _mark_unaligned_subgraph_output(multi_output, [(subgraph, output)])
+                return multi_output
 
         outs = [create_output(output, i) for i, output in enumerate(outputs)]
         invoke_subgraph.outputs = outs  # type: ignore[assignment]
@@ -12467,7 +12539,8 @@ class Switch(ExternKernel):
                     dtype=output.get_dtype(),
                     size=[_maybe_expr(sz) for sz in merged_output.size()],
                     stride=[_maybe_expr(sz) for sz in merged_output.stride()],
-                    offset=output.get_layout().offset,
+                    # The returned tensor already starts at the view's offset.
+                    offset=0,
                     is_pinned=output.get_layout().is_pinned,
                 ),
                 switch,
@@ -12481,6 +12554,9 @@ class Switch(ExternKernel):
         ]
 
         switch.outputs = outputs  # type: ignore[assignment]
+        for i, multi_output in enumerate(outputs):
+            branch_outs = [(b, outs[i]) for b, outs in zip(branches, branch_outputs)]
+            _mark_unaligned_subgraph_output(multi_output, branch_outs)
 
         from torch._higher_order_ops.utils import (
             check_input_alias_and_mutation_return_outputs,
@@ -12717,6 +12793,14 @@ class WhileLoop(ExternKernel):
         cond_outputs = cond_fn.graph.graph_outputs
         body_outputs = body_fn.graph.graph_outputs
 
+        # Each carry feeds both subgraphs again on the next iteration.
+        for idx, output in enumerate(body_outputs):
+            with V.set_graph_handler(body_fn.graph):
+                unaligned = is_unaligned(output)
+            if unaligned or is_unaligned(carried_inputs_[idx]):
+                for graph in (cond_fn.graph, body_fn.graph):
+                    graph.unaligned_buffers.add(graph.graph_input_names[idx])
+
         if _has_aliased_buffers(body_outputs):
             raise AssertionError(
                 "Output aliasing is currently not supported in compiled torch.while_loop. "
@@ -12844,11 +12928,13 @@ class WhileLoop(ExternKernel):
                             dtype=output.get_dtype(),
                             size=output.get_size(),
                             stride=output.get_stride(),
-                            offset=output.get_layout().offset,
+                            # The returned tensor already starts at the view's offset.
+                            offset=0,
                         ),
                         while_loop,
                         [(list, idx)],
                     )
+                    _mark_unaligned_subgraph_output(multi_out, [(body_fn, output)])
                     while_loop.outputs.append(multi_out)
                     all_outputs.append(multi_out)
 
