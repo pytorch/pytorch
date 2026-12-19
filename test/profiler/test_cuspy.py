@@ -1446,7 +1446,7 @@ class TestCuspyRecordsCUDA(TestCase):
             columns, 1, {}, [], event_id, (wait_off, wait_ids)
         )
         self.assertIsNotNone(result)
-        specs, _gfx, stage_cols, _extra, _launch, _tables, _panel, meta = result
+        specs, _gfx, stage_cols, _extra, _launch, _tables, _panel, meta, *_ = result
         name_by_iid = {iid: name for iid, name, _cat in specs}
         self.assertEqual(name_by_iid[5], "EventRecord")
         self.assertEqual(name_by_iid[6], "HostNode")
@@ -1848,8 +1848,7 @@ class TestCuspyRecordsCUDA(TestCase):
             render_op_lane = {}  # correlation (render event_id) -> (device, lane_id)
             for i in range(len(ts)):
                 niid = int(name_iid[i])
-                # kernels/annotations carry a name_iid into the global table; memcpy/memset
-                # fall back to the stage spec name ("Memcpy"/"Memset").
+                # Named events use the global table; memsets fall back to the stage name.
                 name = name_table[niid - 1] if niid else name_by_iid[int(stage[i])]
                 label = name_by_iid[int(stream_iid[i])]
                 lane_id = int(label[1 : label.index("]")])
@@ -4688,6 +4687,853 @@ cuspy_core.enable_hes_early()
             p.returncode, 0, f"subprocess failed:\nstdout={p.stdout}\nstderr={p.stderr}"
         )
         self.assertIn("OK", p.stdout)
+
+
+@instantiate_parametrized_tests
+class TestCuspyPftrace(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "annotation",
+        [
+            None,
+            {
+                "record_function": "copy_region",
+                "memory bandwidth (GB/s)": "annotation",
+            },
+        ],
+    )
+    @parametrize(
+        "suffix, include_copy_kinds",
+        [("json", True), ("pftrace.gz", True), ("pftrace.gz", False)],
+    )
+    @parametrize(
+        "copy_bytes, durations_ns, expected",
+        [
+            ([4096, 1024], [2000, 2000], [2.048, 0.512]),
+            ([1, 1], [3, 10**12], [1 / 3, 1e-12]),
+            ([0], [1000], [0.0]),
+            ([4096], [0], [None]),
+            ([1024, 4096, 4096], [2000, 0, -1000], [0.512, None, None]),
+        ],
+    )
+    def test_pftrace_memcpy_bandwidth(
+        self, annotation, suffix, include_copy_kinds, copy_bytes, durations_ns, expected
+    ):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        n = len(copy_bytes)
+        starts = np.arange(n, dtype=np.int64) * 10000 + 1000
+        columns = {
+            key: np.full(n, value, dtype=np.int64)
+            for key, value in {
+                "device_id": 0,
+                "context_id": 1,
+                "stream_id": 7,
+                "correlation_id": 50,
+                "graph_id": 0,
+                "graph_node_id": 0,
+                "copy_kind": 1,
+                "src_kind": 2,
+                "dst_kind": 3,
+                "flags": 0,
+                "channel": 0,
+                "channel_type": 0,
+            }.items()
+        }
+        columns.update(
+            {
+                "start_ns": starts,
+                "end_ns": starts + np.array(durations_ns, dtype=np.int64),
+                "bytes": np.array(copy_bytes, dtype=np.int64),
+                "annotation": np.array([annotation] * n, dtype=object),
+            }
+        )
+        if not include_copy_kinds:
+            for key in ("copy_kind", "src_kind", "dst_kind"):
+                columns.pop(key)
+        window = {"columns": {"gpu_memcpy": columns}, "user_annotations": {}}
+        key = "memory bandwidth (GB/s)"
+        with tempfile.TemporaryDirectory() as directory:
+            cpu_path = os.path.join(directory, "cpu.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            output_path = os.path.join(directory, "out." + suffix)
+            merge_trace_window_into_chrome_trace(cpu_path, output_path, window)
+            if suffix == "json":
+                with open(output_path) as f:
+                    events = json.load(f)["traceEvents"]
+                extras = [e["args"] for e in events if e.get("cat") == "gpu_memcpy"]
+            else:
+                extras = list(
+                    _pftrace_render_stage_extra(_pftrace_packets(output_path)).values()
+                )
+
+        self.assertEqual(len(extras), n)
+        for args, num_bytes, bandwidth in zip(extras, copy_bytes, expected):
+            self.assertEqual(int(args["bytes"]), num_bytes)
+            if bandwidth is None:
+                self.assertNotIn(key, args)
+            else:
+                self.assertEqual(float(args[key]), bandwidth)
+                if suffix == "json":
+                    self.assertIsInstance(args[key], float)
+            if annotation is not None:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @staticmethod
+    def _copy_render_columns():
+        import numpy as np
+
+        def columns(starts, stream):
+            ts = np.array(starts, dtype=np.int64)
+            return {
+                "start_ns": ts,
+                "end_ns": ts + 100,
+                "device_id": np.zeros(len(ts), dtype=np.int64),
+                "stream_id": np.full(len(ts), stream, dtype=np.int64),
+            }
+
+        kernel = columns([100, 300], 7)
+        kernel["name"] = np.array(["kernel_a", "kernel_a"], dtype=object)
+        copies = columns([500, 700, 900, 1100], 8)
+        copies.update(
+            {
+                "bytes": np.full(4, 4096, dtype=np.int64),
+                "copy_kind": np.array([1, 1, 8, 8], dtype=np.int64),
+                "src_kind": np.array([2, 2, 3, 3], dtype=np.int64),
+                "dst_kind": np.full(4, 3, dtype=np.int64),
+            }
+        )
+        return {
+            "kernel": kernel,
+            "gpu_memcpy": copies,
+            "gpu_memset": columns([1300], 9),
+        }
+
+    @staticmethod
+    def _copy_render_payload(columns):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _build_render_stages
+
+        n = sum(len(c["start_ns"]) for c in columns.values())
+        names = []
+        render = _build_render_stages(
+            columns,
+            1,
+            {},
+            names,
+            np.arange(1, n + 1, dtype=np.uint64),
+            (np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.uint64)),
+        )
+        return names, render
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("bytes_mode", ["present", "missing", "none"])
+    @parametrize("annotated", [False, True])
+    def test_pftrace_copy_bandwidth_native(self, bytes_mode, annotated):
+        import numpy as np
+
+        from torch._C._profiler import _cuspy as native
+        from torch.profiler._cuspy import trace
+
+        columns = self._copy_render_columns()
+        copies = columns["gpu_memcpy"]
+        copies["bytes"] = np.array([1, 1, 0, 4096], dtype=np.int64)
+        copies["end_ns"] = copies["start_ns"] + np.array(
+            [3, 10**12, 100, 0], dtype=np.int64
+        )
+        include_bytes = bytes_mode == "present"
+        if bytes_mode == "missing":
+            copies.pop("bytes")
+        elif bytes_mode == "none":
+            copies["bytes"] = None
+        if annotated:
+            copies["annotation"] = np.array(
+                [{"record_function": "copy_region"}] * 4, dtype=object
+            )
+        with patch.object(
+            trace,
+            "_memory_bandwidth_args",
+            side_effect=AssertionError("Python bandwidth"),
+        ):
+            names, render = self._copy_render_payload(columns)
+        self.assertEqual(render[9], (2, 4) if include_bytes else None)
+        if not annotated:
+            self.assertEqual(render[7][1], b"")
+        raw = gzip.decompress(native.encode_pftrace(0, [], names, [], [], render))
+        packets = [v for fn, _wt, v in _pb_fields(raw) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(set(extras), set(range(1, 8)))
+        expected = {3: 1 / 3, 4: 1e-12, 5: 0.0} if include_bytes else {}
+        for event_id, args in extras.items():
+            key = "memory bandwidth (GB/s)"
+            if event_id in expected:
+                self.assertEqual(float(args[key]), expected[event_id])
+            else:
+                self.assertNotIn(key, args)
+        if include_bytes:
+            self.assertEqual(extras[5]["bytes"], "0")
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "rows, message",
+        [
+            ((0,), "2-tuple"),
+            ((0, 1, 2), "2-tuple"),
+            ((-1, 1), "nonnegative"),
+            ((0, -1), "nonnegative"),
+            ((8, 0), "exceeds"),
+            ((6, 2), "exceeds"),
+        ],
+    )
+    def test_pftrace_copy_bandwidth_invalid_range(self, rows, message):
+        from torch._C._profiler import _cuspy as native
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        render = (*render[:9], rows)
+        with self.assertRaisesRegex(ValueError, message):
+            native.encode_pftrace(0, [], names, [], [], render)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize("include_copies", [False, True])
+    def test_render_copy_metadata_fast_path(self, include_copies):
+        from torch.profiler._cuspy import trace
+
+        columns = self._copy_render_columns()
+        if not include_copies:
+            columns = {"kernel": columns["kernel"]}
+        with patch.object(trace, "_memcpy_name", wraps=trace._memcpy_name) as naming:
+            names, render = self._copy_render_payload(columns)
+        self.assertEqual(naming.call_count, 2 if include_copies else 0)
+        self.assertEqual(render[7][1], b"")
+        self.assertEqual(render[7][0].tolist(), [0] * (len(render[2][0]) + 1))
+        expected = ["kernel_a", "kernel_a"]
+        if include_copies:
+            expected += [
+                "Memcpy HtoD (Pinned -> Device)",
+                "Memcpy HtoD (Pinned -> Device)",
+                "Memcpy DtoD (Device -> Device)",
+                "Memcpy DtoD (Device -> Device)",
+                None,
+            ]
+        self.assertEqual(
+            [names[i - 1] if i else None for i in render[2][7].tolist()], expected
+        )
+        self.assertEqual(len(render[8]), 3 if include_copies else 0)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize("shape", [(1,), (4, 1)])
+    def test_render_copy_metadata_invalid_shape(self, shape):
+        import numpy as np
+
+        columns = self._copy_render_columns()
+        columns["gpu_memcpy"]["src_kind"] = np.zeros(shape, dtype=np.int64)
+        with self.assertRaisesRegex(ValueError, "one value per event"):
+            self._copy_render_payload(columns)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @parametrize(
+        "kind_rows, expected_ids, added_names",
+        [
+            ([], [], []),
+            (
+                [(8, 3, 3), (1, 2, 3), (8, 3, 3), (2, 3, 2)],
+                [3, 2, 3, 4],
+                ["Memcpy DtoD (Device -> Device)", "Memcpy DtoH (Device -> Pinned)"],
+            ),
+            (
+                [(255, 255, 255), (0, 99, 99)],
+                [3, 3],
+                ["Memcpy <unknown> (Unrecognized -> Unrecognized)"],
+            ),
+            (
+                [(999, 999, 999), (-1, -1, -1)],
+                [3, 3],
+                ["Memcpy <unknown> (Unrecognized -> Unrecognized)"],
+            ),
+        ],
+    )
+    def test_memcpy_names_preserve_first_seen_ids(
+        self, kind_rows, expected_ids, added_names
+    ):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _intern_memcpy_names
+
+        columns = [
+            np.array([row[i] for row in kind_rows], dtype=np.int64) for i in range(3)
+        ]
+        names = ["existing", "Memcpy HtoD (Pinned -> Device)"]
+        expected_names = names + added_names
+        name_to_iid = {name: i for i, name in enumerate(names)}
+        ids = _intern_memcpy_names(columns, name_to_iid, names)
+        self.assertEqual(ids.tolist(), expected_ids)
+        self.assertEqual(ids.dtype, np.dtype(np.uint64))
+        self.assertEqual(names, expected_names)
+        self.assertEqual(
+            name_to_iid, {name: i for i, name in enumerate(expected_names)}
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("annotated", [False, True])
+    @parametrize("missing_src", [False, True])
+    def test_pftrace_copy_metadata_mixed_stages(self, annotated, missing_src):
+        import numpy as np
+
+        columns = self._copy_render_columns()
+        copies = columns["gpu_memcpy"]
+        if missing_src:
+            del copies["src_kind"]
+        if annotated:
+            copies["annotation"] = np.array(
+                [{"record_function": "copy_region", "copy kind": "annotation"}] * 4,
+                dtype=object,
+            )
+        names, render = self._copy_render_payload(columns)
+        encoded = gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+        )
+        packets = [v for fn, _wt, v in _pb_fields(encoded) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(len(extras), 7)
+        for event_id in (1, 2, 7):
+            for key in ("copy kind", "src kind", "dst kind"):
+                self.assertNotIn(key, extras[event_id])
+        for event_id, direction, source in (
+            (3, "HtoD", "pinned"),
+            (4, "HtoD", "pinned"),
+            (5, "DtoD", "device"),
+            (6, "DtoD", "device"),
+        ):
+            args = extras[event_id]
+            self.assertEqual(args["copy kind"], direction)
+            self.assertEqual(args["dst kind"], "device")
+            self.assertEqual(args["bytes"], "4096")
+            if missing_src:
+                self.assertNotIn("src kind", args)
+            else:
+                self.assertEqual(args["src kind"], source)
+            if annotated:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "entry, message",
+        [
+            (("copy kind", 0, None), "4-tuple"),
+            (("copy kind", -1, (1,), {}), "offset must be nonnegative"),
+            (("copy kind", 1, (7,), {}), "values exceed the render-stage rows"),
+            (("copy kind", 0, (2, 2), {}), "values must be one-dimensional"),
+        ],
+    )
+    def test_pftrace_copy_metadata_invalid_column(self, entry, message):
+        import numpy as np
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        if len(entry) == 4:
+            key, offset, shape, mapping = entry
+            spec = (key, offset, np.zeros(shape, np.int64), mapping)
+        else:
+            spec = (entry[0], entry[1], np.zeros(1, np.int64))
+        render = (*render[:8], [spec])
+        with self.assertRaisesRegex(ValueError, message):
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    def test_pftrace_copy_metadata_sparse_enum_names(self):
+        import numpy as np
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        values = np.array([-1, 0, 5, 300, 999], dtype=np.int64)
+        mapping = {-1: "neg", 0: "zero", 5: "", 300: "high"}
+        render = (*render[:8], [("custom kind", 1, values, mapping)])
+        encoded = gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(0, [], names, [], [], render)
+        )
+        packets = [v for fn, _wt, v in _pb_fields(encoded) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(
+            [extras[eid]["custom kind"] for eid in range(2, 7)],
+            ["neg", "zero", "", "high", "999"],
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "annotation",
+        [None, {"record_function": "copy_region", "copy kind": "annotation"}],
+    )
+    @parametrize(
+        "copy_kind, src_kind, dst_kind, expected, expected_name",
+        [
+            (
+                1,
+                1,
+                3,
+                ("HtoD", "pageable", "device"),
+                "Memcpy HtoD (Pageable -> Device)",
+            ),
+            (1, 2, 3, ("HtoD", "pinned", "device"), "Memcpy HtoD (Pinned -> Device)"),
+            (
+                2,
+                3,
+                1,
+                ("DtoH", "device", "pageable"),
+                "Memcpy DtoH (Device -> Pageable)",
+            ),
+            (2, 3, 2, ("DtoH", "device", "pinned"), "Memcpy DtoH (Device -> Pinned)"),
+            (3, 1, 4, ("HtoA", "pageable", "array"), "Memcpy HtoA (Pageable -> Array)"),
+            (4, 4, 1, ("AtoH", "array", "pageable"), "Memcpy AtoH (Array -> Pageable)"),
+            (5, 4, 4, ("AtoA", "array", "array"), "Memcpy AtoA (Array -> Array)"),
+            (6, 4, 3, ("AtoD", "array", "device"), "Memcpy AtoD (Array -> Device)"),
+            (7, 3, 4, ("DtoA", "device", "array"), "Memcpy DtoA (Device -> Array)"),
+            (8, 3, 3, ("DtoD", "device", "device"), "Memcpy DtoD (Device -> Device)"),
+            (
+                8,
+                5,
+                6,
+                ("DtoD", "managed", "device_static"),
+                "Memcpy DtoD (Managed -> Device Static)",
+            ),
+            (
+                8,
+                6,
+                7,
+                ("DtoD", "device_static", "managed_static"),
+                "Memcpy DtoD (Device Static -> Managed Static)",
+            ),
+            (
+                9,
+                1,
+                2,
+                ("HtoH", "pageable", "pinned"),
+                "Memcpy HtoH (Pageable -> Pinned)",
+            ),
+            (10, 3, 3, ("PtoP", "device", "device"), "Memcpy PtoP (Device -> Device)"),
+            (
+                0,
+                0,
+                0,
+                (0, "unknown", "unknown"),
+                "Memcpy <unknown> (Unknown -> Unknown)",
+            ),
+            (
+                99,
+                98,
+                97,
+                (99, 98, 97),
+                "Memcpy <unknown> (Unrecognized -> Unrecognized)",
+            ),
+        ],
+    )
+    def test_pftrace_memcpy_direction(
+        self, annotation, copy_kind, src_kind, dst_kind, expected, expected_name
+    ):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        def i64(value):
+            return np.array([value, value], dtype=np.int64)
+
+        columns = {
+            "gpu_memcpy": {
+                "start_ns": np.array([1000, 3000], dtype=np.int64),
+                "end_ns": np.array([2000, 4000], dtype=np.int64),
+                "device_id": i64(0),
+                "context_id": i64(1),
+                "stream_id": i64(7),
+                "correlation_id": i64(50),
+                "graph_id": i64(1),
+                "graph_node_id": i64(101),
+                "annotation": np.array([annotation, annotation], dtype=object),
+                "bytes": i64(4096),
+                "copy_kind": np.array([copy_kind, 8], dtype=np.int64),
+                "src_kind": np.array([src_kind, 3], dtype=np.int64),
+                "dst_kind": np.array([dst_kind, 3], dtype=np.int64),
+                "flags": i64(0),
+                "channel": i64(0),
+                "channel_type": i64(0),
+            },
+        }
+        window = {"columns": columns, "user_annotations": {}}
+        keys = ("copy kind", "src kind", "dst kind")
+        expected_copies = [expected, ("DtoD", "device", "device")]
+        expected_names = [expected_name, "Memcpy DtoD (Device -> Device)"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            cpu_path = os.path.join(directory, "cpu.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            json_path = os.path.join(directory, "out.json")
+            merge_trace_window_into_chrome_trace(cpu_path, json_path, window)
+            with open(json_path) as f:
+                chrome_events = json.load(f)["traceEvents"]
+            copy_events = [e for e in chrome_events if e.get("cat") == "gpu_memcpy"]
+            self.assertEqual(len(copy_events), 2)
+            self.assertEqual([e["name"] for e in copy_events], expected_names)
+            self.assertEqual(
+                [tuple(e["args"][key] for key in keys) for e in copy_events],
+                expected_copies,
+            )
+
+            pftrace_path = os.path.join(directory, "out.pftrace.gz")
+            merge_trace_window_into_chrome_trace(cpu_path, pftrace_path, window)
+            packets = _pftrace_packets(pftrace_path)
+            stages = _pftrace_render_stage_extra(packets)
+
+        names = {}
+        render_events = []
+        for packet in packets:
+            for fn, _wt, value in _pb_fields(packet):
+                if fn == 12:  # TracePacket.interned_data
+                    for ifn, _iwt, interned in _pb_fields(value):
+                        if ifn == 2:  # InternedData.event_names
+                            entry = {n: v for n, _w, v in _pb_fields(interned)}
+                            names[entry[1]] = entry[2].decode()
+                elif fn == 53:  # TracePacket.gpu_render_stage_event
+                    render_events.append({n: v for n, _w, v in _pb_fields(value)})
+        self.assertEqual([names[event[20]] for event in render_events], expected_names)
+        for event in render_events:
+            self.assertNotIn(19, event)  # kernel_iid
+            self.assertNotIn(21, event)  # launch
+
+        self.assertEqual(len(stages), 2)
+        self.assertEqual(
+            [tuple(args[key] for key in keys) for args in stages.values()],
+            [tuple(map(str, values)) for values in expected_copies],
+        )
+        for args in stages.values():
+            self.assertEqual(args["bytes"], "4096")
+            if annotation is None:
+                self.assertNotIn("record_function", args)
+            else:
+                self.assertEqual(args["record_function"], "copy_region")
+
+    @staticmethod
+    def _encode_csr(column, offsets, values, n=2):
+        import numpy as np
+
+        ts = np.arange(n, dtype=np.int64) + 1000
+        ids = np.ones(n, dtype=np.uint64)
+        group = [ts, ts + 10, ids, ids, [], [], [], [], None, None, None]
+        stages = [
+            ts,
+            ts + 10,
+            np.arange(1, n + 1, dtype=np.int64),
+            ts,
+            ids,
+            ids,
+            ids,
+            None,
+            None,
+        ]
+        render = [[], [], tuple(stages), [], None, None, None, None]
+        csr = (offsets, values)
+        if column == "json_annos":
+            group[7] = [csr]
+        elif column == "gpu_corr":
+            group[9] = csr
+        elif column == "event_wait":
+            stages[8] = csr
+            render[2] = tuple(stages)
+        else:
+            render[7] = csr
+        return gzip.decompress(
+            torch._C._profiler._cuspy.encode_pftrace(
+                0,
+                [(1, 0, True, 1, 1, "proc")],
+                ["op"],
+                [],
+                [tuple(group)],
+                tuple(render),
+            )
+        )
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    def test_csr_offsets_overflow(self):
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import _csr_offsets
+
+        offsets = _csr_offsets([range(2**31 - 1), range(8), range(0)])
+        self.assertEqual(offsets.dtype, np.dtype(np.int64))
+        self.assertEqual(offsets.tolist(), [0, 2**31 - 1, 2**31 + 7, 2**31 + 7])
+
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("column", ["json_annos", "gpu_corr", "event_wait", "render metadata"])
+    @parametrize("dtype", ["int32", "int64"])
+    @parametrize("n", [0, 2])
+    @parametrize("layout", ["contiguous", "unaligned", "strided"])
+    def test_pftrace_csr_valid(self, column, dtype, n, layout):
+        import numpy as np
+
+        if column in ("json_annos", "render metadata"):
+            blobs = [b'{"csr_a":1}', b'{"csr_b":2}'][:n]
+            offsets = np.array(
+                [0] + list(np.cumsum([len(b) for b in blobs])), dtype=dtype
+            )
+            values = b"".join(blobs)
+        else:
+            offsets = np.arange(n + 1, dtype=dtype)
+            values = np.array([123, 456][:n], dtype=np.int64)
+        if layout == "unaligned":
+            aligned = offsets
+            offsets = np.ndarray(
+                aligned.shape,
+                dtype=aligned.dtype,
+                buffer=bytearray(aligned.nbytes + 1),
+                offset=1,
+            )
+            offsets[:] = aligned
+        elif layout == "strided":
+            offsets = np.repeat(offsets, 2)[::2]
+        raw = self._encode_csr(column, offsets, values, n)
+        packets = [v for fn, _wt, v in _pb_fields(raw) if fn == 1]
+        if column == "render metadata":
+            expected = {
+                i + 1: {f"csr_{name}": str(i + 1)}
+                for i, name in enumerate(["a", "b"][:n])
+            }
+            self.assertEqual(_pftrace_render_stage_extra(packets), expected)
+        elif column == "json_annos":
+            events = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 11]
+            annotations = [
+                [
+                    {fn: v for fn, _wt, v in _pb_fields(a)}
+                    for fn, _wt, a in _pb_fields(e)
+                    if fn == 4
+                ]
+                for e in events
+                if any(fn == 4 for fn, _wt, _v in _pb_fields(e))
+            ]
+            self.assertEqual(
+                annotations, [[{10: b"csr_a", 4: 1}], [{10: b"csr_b", 4: 2}]][:n]
+            )
+        elif column == "event_wait":
+            stages = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 53]
+            waits = [[v for fn, _wt, v in _pb_fields(s) if fn == 18] for s in stages]
+            self.assertEqual(waits, [[v] for v in values.tolist()])
+        else:
+            events = [v for p in packets for fn, _wt, v in _pb_fields(p) if fn == 11]
+            corrs = [v for e in events for fn, _wt, v in _pb_fields(e) if fn == 3000]
+            submitted = [[v for fn, _wt, v in _pb_fields(c) if fn == 1] for c in corrs]
+            self.assertEqual(submitted, [[v] for v in values.tolist()])
+
+    @parametrize("column", ["json_annos", "gpu_corr", "event_wait", "render metadata"])
+    @parametrize(
+        "offsets, error",
+        [
+            ([], r"n \+ 1"),
+            ([0, 1], r"n \+ 1"),
+            ([0, 1, 2, 3], r"n \+ 1"),
+            ([[0, 1, 2]], "one-dimensional"),
+            ([1, 1, 2], "start at zero"),
+            ([-2147483638, -2147483631, -2147483624], "start at zero"),
+            ([0, -1, 2], "non-decreasing"),
+            ([0, 3, 2], "non-decreasing"),
+            ([0, 1, 1], "data length"),
+            ([0, 1, 3], "data length"),
+            ([0, 1, 2**32 + 2], "data length"),
+        ],
+    )
+    def test_pftrace_csr_invalid(self, column, offsets, error):
+        import numpy as np
+
+        values = (
+            b"{}"
+            if column in ("json_annos", "render metadata")
+            else np.ones(2, dtype=np.int64)
+        )
+        with self.assertRaisesRegex(ValueError, f"{column}.*{error}"):
+            self._encode_csr(column, np.array(offsets, dtype=np.int64), values)
+
+    @staticmethod
+    def _kernel_shmem_columns():
+        import numpy as np
+
+        # Kernel 0: static + dynamic (16 + 2048 = 2064)
+        # Kernel 1: static only (16 + 0 = 16)
+        # Kernel 2: zero shared memory (0 + 0 = 0, explicitly emitted on kernel launches)
+        return {
+            "start_ns": np.array([1000, 2000, 3000], dtype=np.int64),
+            "end_ns": np.array([1500, 2500, 3500], dtype=np.int64),
+            "device_id": np.zeros(3, dtype=np.int64),
+            "context_id": np.ones(3, dtype=np.int64),
+            "stream_id": np.full(3, 7, dtype=np.int64),
+            "correlation_id": np.array([1, 2, 3], dtype=np.int64),
+            "name": np.array(["k_both", "k_static", "k_zero"], dtype=object),
+            "grid_x": np.ones(3, dtype=np.int64),
+            "grid_y": np.ones(3, dtype=np.int64),
+            "grid_z": np.ones(3, dtype=np.int64),
+            "block_x": np.full(3, 128, dtype=np.int64),
+            "block_y": np.ones(3, dtype=np.int64),
+            "block_z": np.ones(3, dtype=np.int64),
+            "registers_per_thread": np.full(3, 32, dtype=np.int64),
+            "static_shared_memory": np.array([16, 16, 0], dtype=np.int64),
+            "dynamic_shared_memory": np.array([2048, 0, 0], dtype=np.int64),
+            "priority": np.zeros(3, dtype=np.int64),
+            "queued": np.zeros(3, dtype=np.int64),
+            "channel": np.zeros(3, dtype=np.int64),
+            "channel_type": np.zeros(3, dtype=np.int64),
+            "graph_id": np.zeros(3, dtype=np.int64),
+            "graph_node_id": np.zeros(3, dtype=np.int64),
+            "annotation": np.array([None, None, None], dtype=object),
+        }
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    def test_kernel_shared_memory_missing_columns(self):
+        from torch.profiler._cuspy.trace import _trace_window_entries
+
+        kernels = self._kernel_shmem_columns()
+        _, events = _trace_window_entries({"columns": {"kernel": kernels}}, base_ns=0)
+        js_kernels = [e for e in events if e.get("cat") == "kernel"]
+        self.assertEqual(
+            [e["args"]["shared memory"] for e in js_kernels], [2064, 16, 0]
+        )
+
+        # Missing either or both shared-memory columns omits shared memory in both
+        # Chrome JSON and PFTrace while keeping registers_per_thread (1) and thread_count (3).
+        for drop_keys in (
+            ("static_shared_memory", "dynamic_shared_memory"),
+            ("static_shared_memory",),
+            ("dynamic_shared_memory",),
+        ):
+            with self.subTest(drop_keys=drop_keys):
+                partial = {k: v for k, v in kernels.items() if k not in drop_keys}
+                _names, render = self._copy_render_payload({"kernel": partial})
+                launch_args = render[4][7]
+                self.assertEqual([iid for iid, _vals, _skip in launch_args], [1, 3])
+                _, partial_events = _trace_window_entries(
+                    {"columns": {"kernel": partial}}, base_ns=0
+                )
+                for e in partial_events:
+                    if e.get("cat") == "kernel":
+                        self.assertNotIn("shared memory", e["args"])
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    def test_pftrace_kernel_shared_memory(self):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        kernels = self._kernel_shmem_columns()
+        copies = {
+            "start_ns": np.array([4000], dtype=np.int64),
+            "end_ns": np.array([5000], dtype=np.int64),
+            "device_id": np.zeros(1, dtype=np.int64),
+            "context_id": np.ones(1, dtype=np.int64),
+            "stream_id": np.full(1, 7, dtype=np.int64),
+            "correlation_id": np.array([4], dtype=np.int64),
+            "bytes": np.array([4096], dtype=np.int64),
+            "copy_kind": np.array([1], dtype=np.int64),
+            "src_kind": np.array([2], dtype=np.int64),
+            "dst_kind": np.array([3], dtype=np.int64),
+            "flags": np.zeros(1, dtype=np.int64),
+            "channel": np.zeros(1, dtype=np.int64),
+            "channel_type": np.zeros(1, dtype=np.int64),
+            "graph_id": np.zeros(1, dtype=np.int64),
+            "graph_node_id": np.zeros(1, dtype=np.int64),
+            "annotation": np.array([None], dtype=object),
+        }
+        window = {"columns": {"kernel": kernels, "gpu_memcpy": copies}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu_path = os.path.join(tmp, "cpu.json")
+            pf_path = os.path.join(tmp, "out.pftrace.gz")
+            js_path = os.path.join(tmp, "out.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            merge_trace_window_into_chrome_trace(cpu_path, pf_path, window)
+            merge_trace_window_into_chrome_trace(cpu_path, js_path, window)
+
+            with open(js_path) as f:
+                js_events = [
+                    e
+                    for e in json.load(f)["traceEvents"]
+                    if e.get("ph") == "X" and e.get("cat") == "kernel"
+                ]
+            self.assertEqual(
+                [e["args"]["shared memory"] for e in js_events], [2064, 16, 0]
+            )
+
+            packets = _pftrace_packets(pf_path)
+            arg_names = {}
+            for p in packets:
+                for fn, _wt, interned in _pb_fields(p):
+                    if fn != 12:
+                        continue
+                    for ifn, _iwt, raw in _pb_fields(interned):
+                        if ifn == 1001:
+                            kv = {n: v for n, _, v in _pb_fields(raw)}
+                            arg_names[kv[1]] = kv[2].decode()
+            stage_launch_args = []
+            for p in packets:
+                for fn, _wt, stage in _pb_fields(p):
+                    if fn != 53:
+                        continue
+                    launches = [v for sfn, _, v in _pb_fields(stage) if sfn == 21]
+                    if not launches:
+                        stage_launch_args.append(None)
+                        continue
+                    args = {}
+                    for lfn, _, arg in _pb_fields(launches[0]):
+                        if lfn == 3:
+                            kv = {n: v for n, _, v in _pb_fields(arg)}
+                            args[arg_names[kv[1]]] = kv[4]
+                    stage_launch_args.append(args)
+
+            # 3 kernels carry shared_mem_dynamic (including 0); memcpy has no launch.
+            self.assertEqual(len(stage_launch_args), 4)
+            self.assertEqual(
+                [a["shared_mem_dynamic"] for a in stage_launch_args[:3]], [2064, 16, 0]
+            )
+            self.assertIsNone(stage_launch_args[3])
 
 
 class TestCuspyNative(TestCase):
