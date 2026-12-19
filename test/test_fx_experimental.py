@@ -2337,6 +2337,7 @@ if TEST_Z3:
 
     import torch._dynamo.config
 
+    from torch.fx.experimental import _config as fx_config
     from torch.fx.experimental.validator import SympyToZ3, TranslationValidator, ValidationException, z3str
     from torch.utils._sympy.functions import FloorDiv, Mod, BitwiseFn_bitwise_and
 
@@ -2470,6 +2471,48 @@ if TEST_Z3:
             validator.add_target_expr(s1 > s0 + 2)
 
             with self.assertRaisesRegex(ValidationException, "translation validation failed."):
+                validator.validate()
+
+        @fx_config.patch(translation_validation_timeout=1000)
+        def test_solve_eqs_for_floor_div(self):
+            (x, y, h), _, validator = self._prepare_for_translation_validation()
+            z, w, k = sympy.symbols("z w k", integer=True)
+            for symbol in (z, w, k):
+                validator.add_var(symbol, int)
+
+            validator.add_assertion(sympy.Eq(h, x * y * z))
+            validator.add_target_expr(sympy.Eq(w, k))
+            source = sympy.Eq(FloorDiv(h, w), FloorDiv(h, k))
+            validator.add_source_expr(validator.to_z3_boolean_expr(source))
+
+            with self.assertNoLogs("torch.fx.experimental.validator", level="WARNING"):
+                validator.validate()
+
+        @fx_config.patch(translation_validation_timeout=1000)
+        def test_solve_eqs_fallback_for_product_stride(self):
+            (x, y, h), _, validator = self._prepare_for_translation_validation()
+
+            validator.add_assertion(sympy.Eq(h, x * y))
+            for symbol in (x, y, h):
+                validator.add_target_expr(symbol >= 2)
+            validator.add_target_expr(sympy.Eq(Mod(h, 2), 0))
+            validator.add_source_expr(validator.to_z3_boolean_expr(sympy.Eq(Mod(h, 4), 0)))
+
+            with self.assertRaisesRegex(ValidationException, "translation validation failed"):
+                validator.validate()
+
+        @fx_config.patch(translation_validation_timeout=1000)
+        def test_solve_eqs_fallback_for_bitwise_guard(self):
+            (sx, sy, sh), (x, y, h), validator = self._prepare_for_translation_validation()
+
+            validator.add_assertion(y != 0)
+            validator.add_assertion(h == z3.ToInt(z3.ToReal(x) / z3.ToReal(y)))
+            validator.add_source_expr(z3.BV2Int(z3.Int2BV(h, 64) & 3) == 0)
+            validator.add_target_expr(sympy.Eq(sh, 6))
+            for symbol in (sx, sy, sh):
+                validator.add_target_expr(symbol >= 2)
+
+            with self.assertRaisesRegex(ValidationException, "translation validation failed"):
                 validator.validate()
 
         def test_z3str(self):
