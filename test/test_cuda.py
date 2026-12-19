@@ -198,7 +198,7 @@ def skip_background_threads_on_windows(f):
 
 
 def skip_unless_blas_library_selectable(backend):
-    # Windows ignores the setter; archs without hipBLASLt fall back to hipBLAS.
+    # Windows ROCm ignores the setter; archs without hipBLASLt fall back to hipBLAS.
     with blas_library_context(backend):
         effective = torch.backends.cuda.preferred_blas_library()
     if effective != torch.backends.cuda._BlasBackends[backend]:
@@ -1210,7 +1210,8 @@ print("RETRIED")
         self.assertEqual(q_copy[3], torch.cuda.IntStorage(10).fill_(10))
 
     @unittest.skipIf(
-        IS_WINDOWS_SM89_OR_ROCM, "preferred_blas_library not supported on Windows"
+        IS_WINDOWS and TEST_WITH_ROCM,
+        "preferred_blas_library not supported on Windows ROCm",
     )
     @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Does not work in fbcode yet")
     @setBlasBackendsToDefaultFinally
@@ -1263,6 +1264,12 @@ print("RETRIED")
             torch.backends.cuda.preferred_blas_library("hipblas")
             == torch._C._BlasBackend.Cublas
         )
+        if torch.version.cuda:
+            self.assertEqual(
+                torch.backends.cuda.preferred_blas_library("cublaslt"),
+                torch._C._BlasBackend.Cublaslt,
+            )
+            torch.backends.cuda.preferred_blas_library("cublas")
         # check bad strings
         with self.assertRaisesRegex(
             RuntimeError,
@@ -1689,7 +1696,6 @@ print(mem_after_first, torch.cuda.memory_allocated())
         skip_unless_blas_library_selectable(backend)
         test_script = f"""
 import torch
-torch.backends.cuda.preferred_blas_library("{backend}")
 original_size = torch.backends.cuda.blas_workspace_size(backend="{backend}")
 a = torch.randn(7, 7, device="cuda")
 out = torch.empty_like(a)
@@ -1704,6 +1710,8 @@ torch.cuda.synchronize()
 print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
 """
         env = os.environ.copy()
+        env.pop("TORCH_BLAS_PREFER_HIPBLASLT", None)
+        env["TORCH_BLAS_PREFER_CUBLASLT"] = "1" if backend == "cublaslt" else "0"
         env["TORCH_CUBLAS_WORKSPACE_CACHE"] = "1"
         env["TORCH_CUBLASLT_UNIFIED_WORKSPACE"] = "0"
         output = subprocess.check_output(

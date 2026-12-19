@@ -752,7 +752,7 @@ bool Context::ckGemmSupported() {
 }
 
 void Context::setBlasPreferredBackend(at::BlasBackend b) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && defined(USE_ROCM)
   TORCH_WARN_ONCE(
     "torch.backends.cuda.preferred_blas_library is an experimental feature. "
     "It is not supported on Windows."
