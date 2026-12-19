@@ -208,6 +208,10 @@ class TestAOTIPackageDeviceValidation(TestCase):
             ):
                 load_package("model.pt2")
 
+
+class TestAOTIPackageAvailability(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("device_type", ["cuda", "xpu"])
     def test_cpp_aoti_package_loader_validates_accelerator_availability(
         self, device_type
@@ -232,6 +236,7 @@ class TestAOTIPackageDeviceValidation(TestCase):
 
 
 instantiate_parametrized_tests(TestAOTIPackageDeviceValidation)
+instantiate_parametrized_tests(TestAOTIPackageAvailability)
 
 
 if __name__ == "__main__":
