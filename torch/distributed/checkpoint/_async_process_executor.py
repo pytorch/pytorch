@@ -4,12 +4,16 @@ import faulthandler
 import gc
 import logging
 import os
+import pickle
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
+from multiprocessing.reduction import ForkingPickler
 from typing import Any
 from uuid import uuid4
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed import PrefixStore, TCPStore
@@ -61,6 +65,7 @@ class _ProcessGroupInitInfo:
     tcp_store_master_addr: str
     tcp_store_master_port: int
     use_prefix_store: bool
+    startup_id: str
     disable_automatic_gc: bool
     disable_manual_gc: bool
 
@@ -84,7 +89,7 @@ class _ProcessGroupInitInfo:
             coordinator_rank=0,
         )
 
-        def get_master_addr_and_port() -> tuple[str, int]:
+        def get_master_addr_and_port() -> tuple[str, int, str]:
             if self.use_prefix_store:
                 master_addr = os.environ.get("MASTER_ADDR")
                 master_port = os.environ.get("MASTER_PORT")
@@ -99,19 +104,45 @@ class _ProcessGroupInitInfo:
                     master_addr = _get_fq_hostname()
                 master_port = get_free_port()
 
-            return master_addr, master_port
+            # With an init function, each startup's own namespace in a prefix
+            # store, which outlives the checkpoint processes: a process restarted
+            # after an init function failed never reads the rendezvous keys of one
+            # that exited.
+            return master_addr, master_port, uuid4().hex
 
-        self.tcp_store_master_addr, self.tcp_store_master_port = dist_wrapper.broadcast(
+        (
+            self.tcp_store_master_addr,
+            self.tcp_store_master_port,
+            self.startup_id,
+        ) = dist_wrapper.broadcast(
             step="get_master_addr_and_port",
             map_fun=get_master_addr_and_port,
         )
 
 
+def _init_fn_error_for_parent(error: BaseException) -> Exception:
+    """``error`` as the parent will raise it: an ``Exception`` that pickles."""
+    if isinstance(error, Exception):
+        try:
+            # The round trip the pipe makes.
+            pickle.loads(ForkingPickler.dumps(error))
+            return error
+        except Exception:
+            pass
+    return RuntimeError(f"checkpoint_process_init_fn raised {error!r}")
+
+
 class _AsyncCheckpointProcess:
+    # Whether the process was started with an init function, which can make it exit
+    # right after it replies.
+    _has_init_fn: bool = False
+
     def __init__(
         self,
         pg_init_info: _ProcessGroupInitInfo,
+        init_fn: Callable[[], None] | None = None,
     ):
+        self._has_init_fn = init_fn is not None
         self.ctx = mp.get_context("spawn")
         self._process_pipe, child_end = self.ctx.Pipe()
 
@@ -120,6 +151,7 @@ class _AsyncCheckpointProcess:
             args=(
                 pg_init_info,
                 child_end,
+                init_fn,
             ),
             daemon=True,
         )
@@ -153,7 +185,10 @@ class _AsyncCheckpointProcess:
         self._process_pipe.send(data)
 
     def _wait_for_response(self, timeout: float | None = None) -> Any:
-        if not self._save_process.is_alive():
+        # A process whose init function failed exits once it has sent the error.
+        if not self._save_process.is_alive() and not (
+            self._has_init_fn and self._process_pipe.poll()
+        ):
             logger.info("Checkpoint background process is dead calling join()...")
             self._save_process.join()
             exitcode = self._save_process.exitcode
@@ -236,6 +271,7 @@ class _AsyncCheckpointProcess:
     def _checkpointing_subprocess(
         pg_init_info: _ProcessGroupInitInfo,
         parent_conn,
+        init_fn: Callable[[], None] | None = None,
     ) -> None:
         # A spawned process does not inherit the parent's fault handler, so a
         # native crash here would otherwise leave no stack trace.
@@ -248,6 +284,18 @@ class _AsyncCheckpointProcess:
         # Only needs to execute once during the lifetime of the checkpoint background process.
         try:
             _init_logger(pg_init_info.global_rank)
+            # Run before process group setup, but its failure is raised only once
+            # every rank's process has joined the group, so that every rank fails.
+            init_fn_error: BaseException | None = None
+            if init_fn is not None:
+                try:
+                    init_fn()
+                except BaseException as e:
+                    init_fn_error = e
+            if init_fn_error is not None:
+                logger.error(
+                    "checkpoint_process_init_fn raised", exc_info=init_fn_error
+                )
 
             # Setup environment variables for process group initialization.
             os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "False"
@@ -267,7 +315,9 @@ class _AsyncCheckpointProcess:
                     "Initializing dist.ProcessGroup in checkpoint background process with prefix store"
                 )
                 store = PrefixStore(
-                    "AsyncCheckpointProcess/",
+                    "AsyncCheckpointProcess/"
+                    if init_fn is None
+                    else f"AsyncCheckpointProcess/{pg_init_info.startup_id}/",
                     TCPStore(
                         pg_init_info.tcp_store_master_addr,
                         pg_init_info.tcp_store_master_port,
@@ -281,7 +331,20 @@ class _AsyncCheckpointProcess:
                 )
             else:
                 dist.init_process_group(backend=dist.Backend.GLOO)
-            dist.barrier()
+            if init_fn is None:
+                dist.barrier()
+            else:
+                # The startup barrier, which also tells every rank's process
+                # whether init_fn failed in any of them.
+                failed = torch.tensor([int(init_fn_error is not None)], device="cpu")
+                dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+                if init_fn_error is not None:
+                    raise _init_fn_error_for_parent(init_fn_error)
+                if failed.item():
+                    raise RuntimeError(
+                        "checkpoint_process_init_fn failed in another rank's "
+                        "checkpoint process"
+                    )
 
             logger.info("Checkpoint background process is running...")
             parent_conn.send(_CheckpointSaveProcessControlOpts.INIT_COMPLETE)
@@ -366,6 +429,13 @@ class _AsyncCheckpointProcess:
 
 
 _CHECKPOINT_PROCESS: _AsyncCheckpointProcess | None = None
+# Called first by the next checkpoint process that starts.
+_CHECKPOINT_PROCESS_INIT_FN: Callable[[], None] | None = None
+
+
+def _set_checkpoint_process_init_fn(init_fn: Callable[[], None] | None) -> None:
+    global _CHECKPOINT_PROCESS_INIT_FN
+    _CHECKPOINT_PROCESS_INIT_FN = init_fn
 
 
 class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
@@ -383,6 +453,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         process_group: dist.ProcessGroup | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        checkpoint_process_init_fn: Callable[[], None] | None = None,
     ) -> Metadata:
         global _CHECKPOINT_PROCESS
         if _CHECKPOINT_PROCESS is None:
@@ -398,8 +469,11 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             @_dcp_method_logger(**ckpt_kwargs)
             def create_checkpoint_daemon_process() -> None:
                 global _CHECKPOINT_PROCESS
-                # pyrefly: ignore [bad-argument-type]
-                _CHECKPOINT_PROCESS = _AsyncCheckpointProcess(pg_init_info=pg_init_info)
+                _CHECKPOINT_PROCESS = _AsyncCheckpointProcess(
+                    # pyrefly: ignore [bad-argument-type]
+                    pg_init_info=pg_init_info,
+                    init_fn=checkpoint_process_init_fn,
+                )
 
             create_checkpoint_daemon_process()
 
@@ -449,10 +523,12 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
 
         global _CHECKPOINT_PROCESS
         pg_init_info: _ProcessGroupInitInfo | None = None
+        init_fn: Callable[[], None] | None = None
         if _CHECKPOINT_PROCESS is None:
             # Find a port on coordinator rank and broadcast
             # to all ranks.
             pg_init_info = _ProcessGroupInitInfo(process_group)
+            init_fn = _CHECKPOINT_PROCESS_INIT_FN
 
         f: Future = self._executor.submit(
             self._execute_save_impl,
@@ -463,6 +539,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            checkpoint_process_init_fn=init_fn,
         )
         f.add_done_callback(lambda f: self._executor.shutdown(wait=False))
 
