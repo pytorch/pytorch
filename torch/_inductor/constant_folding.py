@@ -477,15 +477,58 @@ def run_and_get_constant_graph(
     skip_constructors: bool = True,
     lifted_constant_names: list[str] | None = None,
     skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
+    *,
+    keep_views: bool = False,
 ) -> torch.fx.GraphModule:
     """
     Construct a GraphModule which corresponds to the part which could be
     constant folded in provided gm.
+
+    With `keep_views`, views of a weight stay in the main gm when nothing
+    folded reads that weight, so the weight is not copied into an output.
     """
 
     constant_graph_tag(
         gm, skip_constructors, lifted_constant_names, skip_folding_node_fn
     )
+
+    if keep_views:
+        # Views of computed values stay outputs: they share the storage of
+        # what the constant graph computes, so they cost no copy.
+        weight_views = OrderedSet[torch.fx.Node]()
+        for node in gm.graph.nodes:
+            if (
+                node.op == "call_function"
+                and isinstance(node.target, torch._ops.OpOverload)
+                and node.target.is_view
+                and all(
+                    is_const_source(arg, lifted_constant_names) or arg in weight_views
+                    for arg in node.all_input_nodes
+                )
+            ):
+                weight_views.add(node)
+
+        main_views = OrderedSet[torch.fx.Node]()
+
+        def only_main_reads(node: torch.fx.Node) -> bool:
+            return all(
+                u in main_views or u.meta[META_TAG] == MODULE_TAG for u in node.users
+            )
+
+        # Reverse order collects whole chains of views.
+        for node in reversed(weight_views):
+            if node.users and only_main_reads(node):
+                main_views.add(node)
+        # If something folded still reads the weight, the weight stays in the
+        # constant graph and would itself become an output, a copy of all of
+        # it, so its views stay folded too.
+        for node in gm.graph.nodes:
+            if is_const_source(node, lifted_constant_names) and only_main_reads(node):
+                views = [u for u in node.users if u in main_views]
+                while views:
+                    view = views.pop()
+                    view.meta[META_TAG] = MODULE_TAG
+                    views.extend(u for u in view.users if u in main_views)
 
     def untag(node: torch.fx.Node) -> bool:
         used_to_fold = False

@@ -3892,6 +3892,13 @@ def use_cpp_gemm_template(
         # Runtime constant folding computes these at model load; packing one
         # here would bake in its compile-time value.
         and mat2.get_name() not in V.graph.folded_constants
+        # With runtime constant folding, update_constant_buffer can also
+        # replace any constant after compilation, so a packed copy goes stale.
+        and not (
+            V.graph.aot_mode
+            and config.aot_inductor.use_runtime_constant_folding
+            and mat2.is_module_buffer()
+        )
     )
 
 

@@ -834,6 +834,8 @@ def split_const_gm(
     skip_constructor: bool = True,
     lifted_constant_names: list[str] | None = None,
     skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
+    *,
+    keep_views: bool = False,
 ) -> tuple[GraphModule, dict[str, int]]:
     """
     This function takes an GraphModule input "gm".
@@ -846,6 +848,8 @@ def split_const_gm(
 
     When a "skip_folding_node_fn" callback is passed, we will skip constant folding on
     the nodes for which the callback returns True.
+
+    With "keep_views", views of weights that nothing folded reads stay in gm.
 
     const_output_index is a mapping of corresponding node name from gm to the
     output index of const_gm.
@@ -860,7 +864,11 @@ def split_const_gm(
     )
 
     const_gm = run_and_get_constant_graph(
-        gm, skip_constructor, lifted_constant_names, skip_folding_node_fn
+        gm,
+        skip_constructor,
+        lifted_constant_names,
+        skip_folding_node_fn,
+        keep_views=keep_views,
     )
     const_result = const_gm() if lifted_constant_names is None else None
 
@@ -1827,6 +1835,7 @@ class _InProcessFxCompile(FxCompile):
                             node.target.startswith("_torchbind_obj")
                             or isinstance(node.meta.get("val", None), FakeScriptObject)
                         ),
+                        keep_views=config.aot_inductor.runtime_constant_folding_keep_views,
                     )
 
                     const_graph = GraphLowering(
