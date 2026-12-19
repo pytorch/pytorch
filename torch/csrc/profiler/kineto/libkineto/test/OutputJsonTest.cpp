@@ -21,6 +21,7 @@
 
 #include "include/Config.h"
 #include "include/GenericTraceActivity.h"
+#include "include/MetadataFieldCatalog.h"
 #include "include/ThreadUtil.h"
 #include "include/TraceSpan.h"
 #include "src/ActivityTrace.h"
@@ -83,8 +84,9 @@ void expectEventNameRoundTrips(const std::string& eventName) {
 // record_param_comms CPU op carrying collective metadata, flush it, and parse
 // the result. `quoted` selects whether string fields use the legacy RawJson
 // path with surrounding double quotes or the typed path with bare values.
-// Kineto must emit identical valid JSON either way.
-nlohmann::json writeCollectiveTrace(bool quoted) {
+// Kineto must emit identical valid JSON either way. `xpu` marks the kernel as
+// coming from the XPU plugin.
+nlohmann::json writeCollectiveTrace(bool quoted, bool xpu = false) {
   const auto traceFile =
       libkineto::test::createTempTraceFile("OutputJsonTest.", ".json");
 
@@ -123,6 +125,9 @@ nlohmann::json writeCollectiveTrace(bool quoted) {
   kernel.device = 0;
   kernel.resource = 0;
   kernel.linked = &recordOp;
+  if (xpu) {
+    kernel.addMetadata(XpuMetadataFields::kSyclQueue, uint64_t{1});
+  }
 
   TestableChromeTraceLogger logger(traceFile.path());
   logger.handleTraceStart({}, "");
@@ -228,6 +233,21 @@ TEST(OutputJsonTest, CollectiveMetadataToleratesQuotedAndUnquotedForms) {
   EXPECT_EQ(collectiveArgs(unquoted), expectedArgs);
   EXPECT_EQ(quoted["distributedInfo"], expectedDistInfo);
   EXPECT_EQ(unquoted["distributedInfo"], expectedDistInfo);
+}
+
+TEST(OutputJsonTest, XpuCollectiveKernelReportsXccl) {
+  const nlohmann::json trace =
+      writeCollectiveTrace(/*quoted=*/false, /*xpu=*/true);
+
+  const auto args = collectiveArgs(trace);
+  EXPECT_EQ(args["Collective name"], "allreduce");
+  EXPECT_EQ(args["Process Group Name"], "0");
+
+  const auto& distInfo = trace["distributedInfo"];
+  EXPECT_EQ(distInfo["backend"], "xccl");
+  EXPECT_EQ(distInfo["pg_config"][0]["backend_config"], "xpu:xccl");
+  EXPECT_EQ(distInfo["xccl_version"], "unknown");
+  EXPECT_FALSE(distInfo.contains("nccl_version"));
 }
 
 TEST(OutputJsonTest, ResourceInfoWithQuotesProducesValidJson) {

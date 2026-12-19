@@ -8,6 +8,7 @@ import unittest
 from collections import defaultdict
 
 import torch
+import torch.distributed as dist
 from torch.profiler import DeviceType
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -334,6 +335,37 @@ class XpuProfilerTest(TestCase):
             "ac2g flow(s) finish off the device (should end on a GPU track): "
             f"{[(e.get('pid'), e.get('tid')) for e in off_device][:3]}",
         )
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    @unittest.skipIf(
+        not dist.is_available() or not dist.is_xccl_available(),
+        "test requires XCCL",
+    )
+    def test_distributed_info_reports_xccl(self):
+        from torch._C._distributed_c10d import get_xccl_version
+
+        dist.init_process_group("xccl", store=dist.HashStore(), rank=0, world_size=1)
+        try:
+            t = torch.ones(8, device="xpu")
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.XPU,
+                ]
+            ) as p:
+                dist.all_reduce(t)
+                torch.xpu.synchronize()
+        finally:
+            dist.destroy_process_group()
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
+            p.export_chrome_trace(tmp.name)
+            with open(tmp.name) as f:
+                dist_info = json.load(f)["distributedInfo"]
+
+        self.assertEqual(dist_info["backend"], "xccl")
+        self.assertEqual(dist_info["xccl_version"], get_xccl_version())
+        self.assertNotIn("nccl_version", dist_info)
 
 
 if __name__ == "__main__":
