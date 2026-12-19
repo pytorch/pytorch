@@ -109,6 +109,13 @@ def get_constant_fqn(node: torch.fx.Node, constant_name: str) -> str:
     if len(node.meta["nn_module_stack"]) == 0:
         return constant_name
     parent_fqn = list(node.meta["nn_module_stack"].values())[-1][0]
+    # A bound method can put paths like block.forward.__self__.leaf in
+    # the stack. Unlifting cannot create a child over an nn.Module method.
+    parts = parent_fqn.split(".")
+    for i, part in enumerate(parts):
+        if part in torch.nn.Module.__dict__:
+            parent_fqn = ".".join(parts[:i])
+            break
     if len(parent_fqn) > 0:
         return f"{parent_fqn}.{constant_name}"
     else:
