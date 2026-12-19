@@ -1959,10 +1959,10 @@ int64_t count() {
             setup_context=lambda ctx, inputs, output: ctx.save_for_backward(*inputs),
         )
 
-        sentinel = object()
+        sentinel = (None, None, None)
         _forward_inputs.stack.append(sentinel)
+        depth = len(_forward_inputs.stack)
         try:
-            depth = len(_forward_inputs.stack)
 
             def check_stack():
                 self.assertEqual(len(_forward_inputs.stack), depth)
@@ -1989,7 +1989,10 @@ int64_t count() {
             self.assertEqual(g2, torch.full_like(x, 2.0))
             check_stack()
         finally:
-            self.assertIs(_forward_inputs.stack.pop(), sentinel)
+            tail = _forward_inputs.stack[depth - 1 :]
+            del _forward_inputs.stack[depth - 1 :]
+            self.assertEqual(len(tail), 1)
+            self.assertIs(tail[0], sentinel)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_mutated_version_bumps(self):
