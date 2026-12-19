@@ -5296,6 +5296,57 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
         self.assertEqual(opt_fn(x, y), fn(x, y))
 
+    def test_as_tensor_sequence_of_tensors(self):
+        # a sequence containing a tensor constructs exactly like torch.tensor
+        # and must trace through torch._refs.tensor instead of having the C++
+        # builtin fake-propagated; a bare tensor stays a passthrough
+        x = torch.tensor(3, dtype=torch.long)
+
+        def as_tensor_from_list(x):
+            return torch.as_tensor([x], dtype=torch.long)
+
+        def as_tensor_from_tuple_kwargs(x):
+            return torch.as_tensor(data=(x,), dtype=torch.long)
+
+        def tensor_from_list(x):
+            return torch.tensor([x], dtype=torch.long)
+
+        for fn in (as_tensor_from_list, as_tensor_from_tuple_kwargs, tensor_from_list):
+            opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
+            self.assertEqual(opt_fn(x), fn(x))
+
+        def as_tensor_passthrough(x):
+            return torch.as_tensor(x)
+
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_passthrough)
+        self.assertIs(opt_fn(x), x)
+
+        def as_tensor_cast(x):
+            return torch.as_tensor(x, dtype=torch.float32)
+
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(as_tensor_cast)
+        self.assertEqual(opt_fn(x), as_tensor_cast(x))
+
+    @parametrize("keyword", ["requires_grad", "pin_memory"])
+    def test_as_tensor_sequence_invalid_keyword(self, keyword):
+        def fn(x):
+            return torch.as_tensor([x], **{keyword: False})
+
+        x = torch.tensor(3)
+        with self.assertRaisesRegex(TypeError, keyword):
+            torch.compile(fn, backend="eager")(x)
+
+    @parametrize("factory", [torch.tensor, torch.as_tensor])
+    def test_as_tensor_sequence_of_tensors_meta_device(self, factory):
+        def fn(x):
+            return factory([[x]], dtype=torch.long, device="meta")
+
+        x = torch.arange(2)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual.shape, fn(x).shape)
+        self.assertEqual(actual.dtype, torch.long)
+        self.assertEqual(actual.device.type, "meta")
+
     def test_partials_as_input_partials_lambda(self):
         def fn(f0, f1, x):
             return f0(x) * f1(x)
@@ -8449,6 +8500,33 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
 
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_as_tensor_sequence_of_tensors(self, device):
+        def fn(x):
+            return torch.as_tensor([x], dtype=torch.long, device=device)
+
+        x = torch.tensor(3, device=device)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, fn(x))
+        self.assertEqual(actual.device, x.device)
+
+    @parametrize("factory", [torch.as_tensor, torch.tensor])
+    @parametrize("value", [7, [0, 1]])
+    def test_as_tensor_sequence_meta_ndim(self, device, factory, value):
+        def fn(x):
+            return x + factory([x], device="meta").ndim
+
+        x = torch.tensor(value, device=device)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("value", [1.5, [0, 1]])
+    def test_as_tensor_sequence_invalid_long(self, device, value):
+        def fn(x):
+            return torch.as_tensor([x], dtype=torch.long, device=device)
+
+        x = torch.tensor(value, device=device)
+        with self.assertRaisesRegex(TypeError, "only integer tensors"):
+            torch.compile(fn, backend="eager")(x)
 
     def test_torch_get_device_module(self, device):
         def f():

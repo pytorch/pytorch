@@ -210,6 +210,32 @@ def sumprod_generic(p: Iterable[Any], q: Iterable[Any], /) -> Any:
     return total
 
 
+def as_tensor_sequence(
+    data: Sequence[Any],
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | int | None = None,
+) -> torch.Tensor:
+    if device is not None and torch.device(device).type == "meta":
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    # Tensor.to would silently truncate floats or stack non-scalar leaves.
+    for item in torch.utils._pytree.tree_leaves(data):
+        if not isinstance(item, torch.Tensor):
+            continue
+        if torch._prims_common.is_integer_dtype(dtype or item.dtype) and (
+            item.numel() != 1 or item.is_floating_point() or item.is_complex()
+        ):
+            raise TypeError(
+                "only integer tensors of a single element can be converted to an index"
+            )
+        if item.numel() != 1:
+            raise ValueError(
+                "only one element tensors can be converted to Python scalars"
+            )
+    return torch.tensor(data, dtype=dtype, device=device)
+
+
 def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 

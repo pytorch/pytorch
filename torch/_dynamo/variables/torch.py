@@ -172,6 +172,19 @@ def _create_internal_torch_function(
     return SourcelessBuilder.create_internal_torch_function(value, kind)
 
 
+def _contains_tensor_leaf(x: VariableTracker) -> bool:
+    from .tensor import SymNodeVariable
+
+    # NB: This includes UnspecializedPythonVariable
+    if x.is_tensor() or isinstance(x, SymNodeVariable):
+        return True
+    elif isinstance(x, (ListVariable, TupleVariable)):
+        return any(_contains_tensor_leaf(y) for y in x.items)
+    # TODO: there maybe other recursive structures you need to
+    # check
+    return False
+
+
 def _is_supported_out_tensor_layout(
     fake_out: torch.Tensor, *, false_if_dde: bool
 ) -> bool:
@@ -2710,43 +2723,28 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 tx, torch._functorch.pyfunctorch.coerce_cinterpreter(cinterpreter)
             )
 
-        @register(torch.tensor)
+        @register(torch.tensor, torch.as_tensor)
         def handle_torch_tensor(
             self,
             tx: "InstructionTranslatorBase",
             *args: VariableTracker,
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
-            def check_any_unspec(x: VariableTracker) -> bool:
-                # NB: This includes UnspecializedPythonVariable
-                if x.is_tensor() or isinstance(x, SymNodeVariable):
-                    return True
-                elif isinstance(x, (ListVariable, TupleVariable)):
-                    return any(check_any_unspec(y) for y in x.items)
-                # TODO: there maybe other recursive structures you need to
-                # check
-                else:
-                    return False
-
-            data_arg = None
-            if args:
-                data_arg = args[0]
-            elif "data" in kwargs:
-                data_arg = kwargs["data"]
-
-            # NB: OK to pass torch.tensor(tensor), this will trace fine
-            if (
-                data_arg is not None
-                and not data_arg.is_tensor()
-                and check_any_unspec(data_arg)
-            ):
-                # This is slower and less canonical, so only use it if we
-                # have to
-                return _create_internal_torch_function(
-                    torch._refs.tensor
-                ).call_function(tx, [*args], kwargs)
-            else:
+            data = args[0] if args else kwargs.get("data")
+            if data is None or data.is_tensor() or not _contains_tensor_leaf(data):
                 return None
+
+            if self.value is torch.as_tensor:
+                if kwargs.keys() - {"data", "dtype", "device"}:
+                    return None
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, polyfills.as_tensor_sequence),
+                    list(args),
+                    kwargs,
+                )
+            return _create_internal_torch_function(torch._refs.tensor).call_function(
+                tx, [*args], kwargs
+            )
 
         @register(torch._C._pop_torch_function_stack)
         def handle_pop_torch_function(
