@@ -10069,6 +10069,48 @@ for dtype in (torch.int32, torch.int64):
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
 
+    def test_remove_no_ops_input_metadata_mutation(self):
+        def div_one(x):
+            y = x / 1
+            x.transpose_(0, 1)
+            return y
+
+        def mul_one(x):
+            y = x * 1
+            x.transpose_(0, 1)
+            return y
+
+        def add_zero(x):
+            y = x + 0
+            x.transpose_(0, 1)
+            return y
+
+        def sub_zero(x):
+            y = x - 0
+            x.transpose_(0, 1)
+            return y
+
+        for fn in (div_one, mul_one, add_zero, sub_zero):
+            torch._dynamo.reset()
+            x_eager = torch.randn(3, 4, device=self.device)
+            x_compiled = x_eager.clone()
+            eager = fn(x_eager)
+            compiled = torch.compile(fn, backend="inductor")(x_compiled)
+            self.assertEqual(compiled.shape, eager.shape)
+            self.assertEqual(compiled, eager)
+            self.assertEqual(x_compiled.shape, x_eager.shape)
+
+        # Outputs must not be aliased to each other by removing no-ops.
+        def two_outs(x):
+            t = x + 2
+            return t / 1, t * 1
+
+        torch._dynamo.reset()
+        x = torch.randn(3, 4, device=self.device)
+        out1, out2 = torch.compile(two_outs, backend="inductor")(x)
+        self.assertNotEqual(out1.untyped_storage().data_ptr(), out2.untyped_storage().data_ptr())
+        self.assertEqual((out1, out2), two_outs(x))
+
     def test_remove_noop_copy(self):
         def fn(x, y):
             x = x.cos()
