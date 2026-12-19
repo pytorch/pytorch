@@ -38,8 +38,7 @@ static_assert(
 
 namespace {
 
-constexpr const char* kInitCounterKey = "tccl_init_counter";
-constexpr const char* kInitSeqBroadcastKey = "tccl_init_seq";
+constexpr const char* kInitArrivalsKeyPrefix = "tccl_init_arrivals_n";
 constexpr int kQpMaxSendWr = 32;
 constexpr int kQpMaxRecvWr = 32;
 constexpr int kQpMaxSge = 1;
@@ -835,26 +834,19 @@ void checkLinkLayer(const std::string& rdma_device) {
           bsd_iface));
 }
 
-int64_t tcclInitSequence(
-    Store& store,
-    int rank,
-    std::chrono::milliseconds timeout) {
-  // All ranks must agree on ONE sequence number for this PG instance. Only rank
-  // 0 reserves it (Store::add, a server-side atomic) and broadcasts it; others
-  // read rank 0's value. A per-rank Store::add would hand each caller a
-  // different value, so key prefixes would diverge and ranks never find each
-  // other. Mirrors ProcessGroupNCCL's unique-id broadcast.
-  if (rank == 0) {
-    const int64_t seq = store.add(kInitCounterKey, 1);
-    const std::string s = std::to_string(seq);
-    store.set(kInitSeqBroadcastKey, std::vector<uint8_t>(s.begin(), s.end()));
-    return seq;
-  }
-  // Non-root ranks block here until rank 0 publishes the number. Bound by the
-  // backend timeout instead of the Store's default.
-  StoreTimeoutGuard guard(store, timeout);
-  const std::vector<uint8_t> bytes = store.get(kInitSeqBroadcastKey);
-  return std::stoll(std::string(bytes.begin(), bytes.end()));
+int64_t tcclInitSequence(Store& store, int size) {
+  TORCH_CHECK_WITH(
+      DistBackendError, size > 0, "tcclInitSequence: size must be > 0");
+  // Every rank adds once per PG incarnation, so incarnation k receives the
+  // values (k-1)*size+1 .. k*size and all its ranks derive the same k. Nothing
+  // is read back from a key a previous incarnation wrote, so a re-created PG
+  // cannot pick up a stale number. Incarnation k+1 cannot start adding before
+  // every rank of incarnation k has added, because k's destination exchange
+  // waits for all of them. The counter is per world size so that a re-created
+  // PG of another size does not inherit a count that is not a multiple of it.
+  const int64_t arrival =
+      store.add(kInitArrivalsKeyPrefix + std::to_string(size), 1);
+  return (arrival - 1) / size + 1;
 }
 
 void allgatherDestinationsViaStore(
