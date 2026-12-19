@@ -309,13 +309,13 @@ TORCH_API std::vector<std::string> resolveTcclPeerDevices(
 // sudo commands to run if the prerequisite isn't met.
 TORCH_API void checkLinkLayer(const std::string& rdma_device);
 
-// Reserve a unique init sequence number that ALL ranks of this PG instance
-// agree on. Used as a key prefix for destination exchange so PG re-init under
-// the same group_name cannot read stale destinations from a prior incarnation.
-// Only rank 0 reserves (Store::add) and broadcasts; others read it. Returns the
-// agreed counter value (1-indexed).
-TORCH_API int64_t
-tcclInitSequence(Store& store, int rank, std::chrono::milliseconds timeout);
+// Return an init sequence number that ALL ranks of this PG instance agree on,
+// unique among the PG instances of this world size in the store namespace.
+// Callers prefix their destination-exchange keys with it and with the world
+// size, so a PG re-created under the same group_name cannot read stale
+// destinations from a prior incarnation. Every rank must call it exactly once
+// per PG instance. Returns the agreed value (1-indexed).
+TORCH_API int64_t tcclInitSequence(Store& store, int size);
 
 // All-to-all destination exchange. Each rank publishes its
 // num_wires-sized vector of TCCLDestinations under keyPrefix +
