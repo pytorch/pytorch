@@ -7300,6 +7300,20 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(C.__constraints__, (int, str))
         self.assertIs(alias.__parameters__[0], T)
 
+    def test_typing_subscript_error_is_catchable(self):
+        def fn(x):
+            out = []
+            cases = ((typing.List, (int, str)), (typing.Union[int, T], (int, str)))
+            for alias, args in cases:
+                try:
+                    alias[args]
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_typing_union_and_optional(self):
         def fn(x):
             a = torch.jit.annotate(typing.Dict[str, typing.Optional[torch.Tensor]], {})
