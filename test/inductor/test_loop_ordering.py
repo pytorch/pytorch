@@ -437,6 +437,34 @@ class ImplDetailTest(MockSchedulerTest):
             z2 + 49 * z1 + 2401 * ModularIndexing(z3, 1, 64),
         )
 
+    @parametrize("simd_backend", [False, True])
+    @inductor_config.patch(loop_reindexing_after_fusion=True)
+    def test_cpu_fusion_loop_reordering_fallback(self, simd_backend):
+        scheduler = Scheduler.__new__(Scheduler)
+        node1, node2 = mock.Mock(), mock.Mock()
+        for node in (node1, node2):
+            node.get_device.return_value = torch.device("cpu")
+            node.is_cpu.return_value = True
+            node.is_template.return_value = False
+            node.read_writes.buffer_names.return_value = OrderedSet(["shared"])
+
+        backend = mock.Mock(spec=SIMDScheduling) if simd_backend else object()
+        with (
+            mock.patch.object(scheduler, "get_backend", return_value=backend),
+            mock.patch.object(scheduler, "_try_group_loop_orders", return_value=-1),
+            mock.patch.object(
+                scheduler, "_try_reorder_loops_for_candidates", return_value=-1
+            ),
+            mock.patch.object(
+                scheduler, "_try_reindex_pointwise_for_reduction", return_value=True
+            ),
+            mock.patch.object(scheduler, "score_fusion_memory", return_value=64),
+        ):
+            self.assertEqual(
+                scheduler.shared_data_after_reordering_loop(node1, node2),
+                64 if simd_backend else -1,
+            )
+
     def test_weighted_cost_penalizes_uncoalesced(self):
         self.assertEqual(MemoryCoalescing(10, 0).weighted_cost(), 10)
         self.assertEqual(MemoryCoalescing(0, 10).weighted_cost(), 160)

@@ -4129,6 +4129,139 @@ class TestNDPointwiseTiling(InductorTestCase):
             self.assertIn("tl.make_block_ptr", source)
 
     @requires_gpu()
+    @config.patch(
+        {
+            **tiled_reduction_config,
+            "triton.max_tiles": 4,
+            "triton.use_tensor_descriptor": False,
+        }
+    )
+    def test_nd_permute_layer_norm(self):
+        def fn(x):
+            x = x.permute(0, 2, 1, 3).contiguous()
+            return torch.nn.functional.layer_norm(x, (128,))
+
+        x = torch.randn((16, 8, 12, 128), device=GPU_TYPE)
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        source = "\n".join(code)
+        FileCheck().check_count("@triton.jit", 1, exactly=True).run(source)
+
+    @unittest.skipIf(
+        not platform_supports_tensor_descriptor(),
+        "Requires CUDA compute capability >= 9.0 and Triton tensor descriptors",
+    )
+    @config.patch(
+        {
+            **tiled_reduction_config,
+            "triton.max_tiles": 4,
+            "triton.use_tensor_descriptor": True,
+            "assume_aligned_inputs": True,
+            "mtia.disable_welford_reduction": True,
+        }
+    )
+    @parametrize("prefer_nd_tiling", [False, True])
+    def test_nd_permute_layer_norm_two_step_variance(self, prefer_nd_tiling: bool):
+        def fn(x):
+            x = x.permute(0, 2, 1, 3).contiguous()
+            return torch.nn.functional.layer_norm(x, (128,))
+
+        x = torch.randn((16, 8, 12, 128), device=GPU_TYPE)
+        with config.patch("triton.prefer_nd_tiling", prefer_nd_tiling):
+            actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        source = "\n".join(code)
+        FileCheck().check_count("@triton.jit", 1, exactly=True).run(source)
+        if prefer_nd_tiling:
+            self.assertIn("tl.make_tensor_descriptor", source)
+            self.assertIn(".load(", source)
+            self.assertIn(".store(", source)
+            self.assertNotIn("tl.load(", source)
+            self.assertNotIn("tl.store(", source)
+
+    @requires_gpu()
+    @config.patch(
+        {
+            "comprehensive_padding": True,
+            "padding_alignment_bytes": 64,
+            "padding_stride_threshold": 0,
+            "pad_outputs": True,
+            "split_reductions": False,
+            "loop_ordering_after_fusion": True,
+            "loop_reindexing_after_fusion": True,
+            "mtia.disable_welford_reduction": True,
+            "triton.prefer_nd_tiling": False,
+            "triton.use_tensor_descriptor": False,
+        }
+    )
+    def test_padded_layer_norm(self):
+        def fn(x, weight, bias):
+            x = x.permute(0, 2, 1, 3).contiguous()
+            var, mean = torch.var_mean(x, dim=-1, keepdim=True)
+            return (x - mean) * torch.rsqrt(var + 1e-5) * weight + bias
+
+        # Leave four unused rows in storage between groups of 12 logical rows.
+        x = torch.randn((16, 8, 16, 128), device=GPU_TYPE)[:, :, :12, :]
+        weight = torch.randn(128, device=GPU_TYPE, dtype=x.dtype)
+        bias = torch.randn_like(weight)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), x, weight, bias
+        )
+        self.assertEqual(actual, fn(x, weight, bias))
+        FileCheck().check_count("@triton.jit", 1, exactly=True).run("\n".join(code))
+
+    @requires_gpu()
+    @config.patch(
+        {
+            **tiled_reduction_config,
+            "triton.max_tiles": 4,
+            "triton.use_tensor_descriptor": False,
+        }
+    )
+    @parametrize("cross_row", [False, True])
+    def test_nd_permute_decomposed_layer_norm(self, cross_row):
+        def fn(x):
+            permuted = x.permute(0, 2, 1, 3).contiguous()
+            total = x.sum(dim=-1)
+            total_sq = permuted.square().sum(dim=-1)
+            permuted_mean = total.permute(0, 2, 1) / x.size(-1)
+            denominator = total_sq / x.size(-1) - permuted_mean.square() + 1e-5
+            if cross_row:
+                denominator = denominator + total_sq.transpose(1, 2) / x.size(-1)
+            return (
+                (permuted - permuted_mean.unsqueeze(-1))
+                * torch.rsqrt(denominator.unsqueeze(-1)),
+                total,
+                total_sq,
+            )
+
+        x = torch.randn((16, 8, 8 if cross_row else 12, 128), device=GPU_TYPE)
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        num_kernels = "\n".join(code).count("@triton.jit")
+        if cross_row:
+            self.assertGreater(num_kernels, 1)
+        else:
+            self.assertEqual(num_kernels, 1)
+
+    @requires_gpu()
+    @config.patch(
+        {
+            **tiled_reduction_config,
+            "triton.max_tiles": 4,
+            "triton.use_tensor_descriptor": False,
+        }
+    )
+    def test_nd_pointwise_after_non_last_reduction(self):
+        def fn(x):
+            return x - x.mean(dim=1, keepdim=True)
+
+        x = torch.randn((16, 8, 12, 128), device=GPU_TYPE)
+        actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        FileCheck().check_count("@triton.jit", 1, exactly=True).run("\n".join(code))
+
+    @requires_gpu()
     @config.patch({"cpp_wrapper": True, "triton.prefer_nd_tiling": True})
     @parametrize("rank", [4, 5])
     def test_nd_pointwise_cpp_wrapper(self, rank):
