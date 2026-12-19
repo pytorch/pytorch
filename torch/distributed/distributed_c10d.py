@@ -1367,7 +1367,6 @@ class GroupMember(metaclass=_WorldMeta):
 
 
 def _get_default_timeout(backend: str) -> timedelta:
-    # see note on nccl vs other backend timeout (constants.py)
     if backend in (Backend.NCCL, "nccl-legacy", "nccl2", "nccl-lazy"):
         if not isinstance(default_pg_nccl_timeout, timedelta):
             # TODO moco benchmark on CPU initializes pgnccl backend today, triggered this assert in CI before it was
@@ -2223,14 +2222,8 @@ def set_timeout(timeout: timedelta, group: ProcessGroup | None = None) -> None:
 
     Args:
         timeout (timedelta): Timeout to set for operations executed against the
-            process group. The default configured at initialization time is 10
-            minutes for NCCL and 30 minutes for other backends. For NCCL this is
-            the duration after which collectives are aborted asynchronously and
-            the process crashes; this is necessary because CUDA execution is
-            async, so it is not safe to keep running user code once an async NCCL
-            operation has failed (subsequent CUDA operations might run on
-            corrupted data). When ``TORCH_NCCL_BLOCKING_WAIT`` is set, the process
-            blocks and waits for this timeout instead.
+            process group. The default at initialization is 10 minutes.
+            See :func:`init_process_group` for how NCCL handles timeouts.
         group (ProcessGroup, optional): The process group to work on. The default
             is the general main process group. If another specific group is
             specified, the calling process must be part of :attr:`group`.
@@ -2330,11 +2323,12 @@ def init_process_group(
                                 to exchange connection/address information.
                                 Mutually exclusive with ``init_method``.
         timeout (timedelta, optional): Timeout for operations executed against
-            the process group. Default value is 10 minutes for NCCL and 30 minutes for other backends.
-            This is the duration after which collectives will be aborted asynchronously and the process will crash.
-            This is done since CUDA execution is async and it is no longer safe to continue executing user code since
-            failed async NCCL operations might result in subsequent CUDA operations running on corrupted data.
-            When TORCH_NCCL_BLOCKING_WAIT is set, the process will block and wait for this timeout.
+            the process group. Defaults to 10 minutes for all backends.
+            For NCCL, collectives are aborted asynchronously after this timeout
+            and the process crashes. Continuing after a failed asynchronous NCCL
+            operation is unsafe because subsequent CUDA operations might run on
+            corrupted data. When ``TORCH_NCCL_BLOCKING_WAIT`` is set, the process
+            blocks and waits for this timeout instead.
 
         group_name (str, optional, deprecated): Group name. This argument is ignored
         pg_options (``Backend.Options``, optional): process group options
@@ -6627,8 +6621,6 @@ def _create_process_group_wrapper(
 ) -> C10DBackend:
     if not is_gloo_available():
         raise AssertionError("ProcessGroupWrapper unsupported without GLOO backend.")
-
-    # (whc) this appears to be just for the gloo backend? if so, `default_pg_timeout` is appropriate...
 
     # Create a separate prefix store for the helper process group.
     prefix = f"{PG_WRAPPER_STORE_PREFIX}:{store_prefix}"

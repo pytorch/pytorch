@@ -158,7 +158,8 @@ static int nccl_nonblocking_timeout() {
       // NOLINTNEXTLINE(*-narrowing-conversions)
       timeout = strtol(val->c_str(), nullptr, 0);
     } else {
-      // Default value consistent with kBackendDefaultTimeout
+      // Keep the documented 1800s TORCH_NCCL_NONBLOCKING_TIMEOUT default
+      // independent of kBackendDefaultTimeout.
       timeout = 30 * 60;
     }
   }

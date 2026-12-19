@@ -35,7 +35,7 @@
 #define C10D_BACKEND_HAS_HOOKS 1
 
 constexpr auto kBackendDefaultTimeout =
-    std::chrono::milliseconds(30 * 60 * 1000);
+    std::chrono::milliseconds(10 * 60 * 1000);
 
 namespace c10d {
 
