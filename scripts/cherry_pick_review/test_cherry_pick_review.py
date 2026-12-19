@@ -788,19 +788,19 @@ def _tool(name: str, **tool_input) -> dict:
 class TestTranscript(unittest.TestCase):
     def test_reads_and_greps_of_the_inputs(self) -> None:
         messages = [
-            _tool("Read", file_path="/tmp/cp-review/facts.json"),
-            _tool("Read", file_path="/tmp/cp-review/release.diff", offset=1, limit=500),
-            _tool("Grep", pattern="foo", path="/tmp/cp-review/trunk.diff"),
-            {"type": "user", "message": {"content": "Read /tmp/cp-review/x.diff"}},
+            _tool("Read", file_path="/workspace/inputs/facts.json"),
+            _tool("Read", file_path="/workspace/inputs/release.diff", limit=500),
+            _tool("Grep", pattern="foo", path="/workspace/inputs/trunk.diff"),
+            {"type": "user", "message": {"content": "Read /workspace/inputs/x.diff"}},
         ]
         self.assertEqual(files_read(messages), ["release.diff", "trunk.diff"])
 
     def test_other_paths_and_odd_shapes_count_for_nothing(self) -> None:
         messages = [
-            _tool("Read", file_path="/tmp/cp-review/../cp-review/release.diff"),
+            _tool("Read", file_path="/workspace/inputs/../inputs/release.diff"),
             _tool("Read", file_path="/tmp/other/release.diff"),
-            _tool("Glob", pattern="/tmp/cp-review/release.diff"),
-            _tool("Read", file_path=["/tmp/cp-review/release.diff"]),
+            _tool("Glob", pattern="/workspace/inputs/release.diff"),
+            _tool("Read", file_path=["/workspace/inputs/release.diff"]),
             "garbage",
         ]
         self.assertEqual(files_read(messages), [])
