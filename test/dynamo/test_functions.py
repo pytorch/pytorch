@@ -8082,6 +8082,28 @@ class GraphModule(torch.nn.Module):
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
 
+    def test_attribute_bound_container_method_comparison(self):
+        # l.append on a list or dict VT is read through the VT's own methods.
+        def fn(x, d):
+            l, m = [], []
+            return (
+                x + 1,
+                l.append == l.append,
+                l.append != l.append,
+                l.append == [].append,
+                l.append == m.append,
+                l.append == l.pop,
+                d.get == d.get,
+                d.get == d.pop,
+                d.get == {}.get,
+                l.append.__self__ is l,
+                d.get.__self__ is d,
+            )
+
+        args = (torch.ones(1), {"a": 1})
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
     def test_bound_builtin_method_comparison_literal_receivers(self):
         def fn(x):
             int_descriptor = int.__dict__["conjugate"]

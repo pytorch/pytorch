@@ -88,6 +88,7 @@ from .base import (
 from .constant import ConstantVariable
 from .functions import (
     NestedUserFunctionVariable,
+    unimplemented_undecidable_method_receiver,
     UserFunctionVariable,
     UserMethodVariable,
 )
@@ -96,6 +97,7 @@ from .object_protocol import (
     mro_attr_source,
     mro_lookup,
     python_constant_repr_impl,
+    vt_identity_compare,
 )
 from .user_defined import (
     call_random_fn,
@@ -1779,6 +1781,9 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
     def as_python_constant(self) -> Any:
         return getattr(self.obj.as_python_constant(), self.method_name)
 
+    # The receiver itself, not the constant copy as_python_constant would give.
+    tp_getset = {"__self__": GetSet(lambda s, _: s.obj, readonly_setter)}
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             return hash(self.as_python_constant()), False
@@ -1812,6 +1817,22 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # meth_richcompare / method_richcompare: only == and != against another
+        # bound method; equal iff the receivers are the same object and the
+        # names resolve to the same function on their types.
+        if op not in ("__eq__", "__ne__") or not isinstance(other, CallMethodVariable):
+            return variables.ConstantVariable.create(NotImplemented)
+        same_self = vt_identity_compare(self.obj, other.obj)
+        if same_self is None:
+            unimplemented_undecidable_method_receiver(self, other, op)
+        fn = mro_lookup(self.obj.python_type(), self.method_name)
+        other_fn = mro_lookup(other.obj.python_type(), other.method_name)
+        equal = same_self.as_python_constant() and fn is other_fn
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
 class PythonModuleVariable(VariableTracker):
