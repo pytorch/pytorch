@@ -206,6 +206,24 @@ class TestBench(TestCase):
             self.assertTrue(name_win.startswith("fused_"))
             self.assertEqual(len(name_win.rsplit("_", 1)[-1]), 8)
 
+        # max_len caps the name on every platform. The hash keeps names that share
+        # the kept prefix apart.
+        longer = [FakeSchedulerNode(OrderedSet([*origins, FakeOrigin("extra")]))]
+        with mock.patch("torch._inductor.utils.is_windows", return_value=False):
+            capped = utils.get_fused_kernel_name(
+                node_schedule, "inductor_node", max_len=200
+            )
+            capped_longer = utils.get_fused_kernel_name(
+                longer, "inductor_node", max_len=200
+            )
+        self.assertLessEqual(len(capped), 200)
+        self.assertEqual(capped[:-9], name[: len(capped) - 9])
+        self.assertEqual(capped[:-9], capped_longer[:-9])
+        self.assertNotEqual(capped, capped_longer)
+        # max_len includes the 9-character "_<hash>" suffix.
+        with self.assertRaisesRegex(ValueError, "max_len must be greater than 9"):
+            utils.get_fused_kernel_name(node_schedule, "inductor_node", max_len=9)
+
     def test_do_bench_profile_result_requires_record_function_event(self):
         with self.assertRaisesRegex(RuntimeError, "Failed to capture"):
             utils._get_do_bench_profile_result(

@@ -31,6 +31,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     clear_caches,
     fresh_cache,
+    is_windows,
     run_and_get_code,
     run_and_get_kernels,
 )
@@ -776,7 +777,8 @@ class ComboKernelTests(TestCase):
             combo_events = [
                 e
                 for e in trace_json["traceEvents"]
-                if "triton_poi_fused_1" in e.get("name", "")
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_1.
+                if re.search(r"triton_poi_fused\w*?_1\b", e.get("name", ""))
             ]
             self.assertTrue(len(combo_events) > 0)
             # With proper block sizes (>=16), the grid should be much smaller
@@ -1311,7 +1313,8 @@ class ComboKernelTests(TestCase):
             triton_events = [
                 event
                 for event in trace_json["traceEvents"]
-                if "triton_poi_fused_0" in event["name"]
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_0.
+                if re.search(r"triton_poi_fused\w*?_0\b", event["name"])
             ]
             if torch._inductor.config.combo_kernel_per_subkernel_blocks:
                 self.assertEqual([3795, 1, 1], triton_events[0]["args"]["grid"])
@@ -1514,7 +1517,8 @@ class ComboKernelTests(TestCase):
             triton_events = [
                 event
                 for event in trace_json["traceEvents"]
-                if "triton_poi_fused_0" in event["name"]
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_0.
+                if re.search(r"triton_poi_fused\w*?_0\b", event["name"])
             ]
 
             if torch._inductor.config.combo_kernel_per_subkernel_blocks:
@@ -3478,6 +3482,29 @@ class ComboKernelMetadataTests(TestCase):
         out_compiled, code = run_and_get_code(torch.compile(fn), *inps)
         self.assertEqual(out_eager, out_compiled)
         return " ".join(code)
+
+    @requires_gpu_and_triton
+    @torch._inductor.config.patch(
+        {
+            "triton.descriptive_names": "inductor_node",
+            "triton.unique_kernel_names": True,
+        }
+    )
+    def test_combo_kernel_long_name_is_capped(self):
+        # A combo kernel is named after the origins of all its sub-kernels: here
+        # 275 characters, capped at 200 (50 on Windows) with a hash.
+        def fn(*xs):
+            return [x.sin().cos().exp().abs().neg().sigmoid().tanh() for x in xs]
+
+        inps = [torch.rand(1024, device=GPU_TYPE) for _ in range(6)]
+        code = self._combo_code(fn, inps)
+        (name,) = re.findall(r"@triton\.jit\ndef (triton_\w+)\(", code)
+        fused = name.removeprefix("triton_poi_").rsplit("_", 1)[0]
+        cap = 50 if is_windows() else 200
+        self.assertLessEqual(len(fused), cap)
+        # Stripping "_" from the end of the kept prefix can drop a few characters.
+        self.assertGreater(len(fused), cap - 10)
+        self.assertRegex(fused, r"^fused_\w+_[0-9a-f]{8}$")
 
     @requires_gpu_and_triton
     def test_combo_inductor_meta_has_optimize_mem(self):
