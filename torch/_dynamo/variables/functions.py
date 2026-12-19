@@ -30,7 +30,6 @@ import importlib.util
 import inspect
 import itertools
 import logging
-import operator
 import os
 import re
 import sys
@@ -50,6 +49,7 @@ from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
+from .._fuse_batch_p2p_waits import _fuse_batch_p2p_waits
 from ..bytecode_transformation import create_call_function, create_rot_n, is_generator
 from ..exc import (
     CompileOnOneRankUnsupported,
@@ -67,7 +67,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     CellContentsSource,
@@ -80,7 +80,6 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
-    check_unspec_or_constant_args,
     FrameState,
     identity,
     is_function,
@@ -165,8 +164,11 @@ _TIME_FUNCTION_NAMES = (
 
 PT2_ISSUE_TRACKER_URL = "https://github.com/pytorch/pytorch/issues/new?&labels=oncall%3A+pt2&projects=&template=pt2-bug-report.yml"
 
-# Module-level cache keyed by the code object
-_spec_cache: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+# Stub code objects for argument binding, keyed by the real code object
+_stub_code_cache: WeakKeyDictionary[types.CodeType, types.CodeType] = (
+    WeakKeyDictionary()
+)
+_BIND_STUB_GLOBALS = {"locals": locals}
 
 
 # Raised when get_function() cannot convert a nested function to a Python function.
@@ -184,51 +186,55 @@ def get_pytree_SUPPORTED_NODES_source() -> AttrSource:
     )
 
 
-class FunctionSpec:
-    def __init__(self, code: types.CodeType) -> None:
-        vn = code.co_varnames
+class _BindDefault:
+    """Placeholder for a default in a stub call; `key` is an index into
+    __defaults__ or a name in __kwdefaults__."""
 
-        self.posonly_count = code.co_posonlyargcount
-        self.arg_count = code.co_argcount
-        self.kwonly_count = code.co_kwonlyargcount
+    __slots__ = ("key",)
 
-        self.posonly_names = vn[: self.posonly_count]
-        self.pos_or_kw_names = vn[self.posonly_count : self.arg_count]
-        self.all_pos_names = self.posonly_names + self.pos_or_kw_names
-        self.kwonly_names = vn[self.arg_count : self.arg_count + self.kwonly_count]
+    def __init__(self, key: int | str) -> None:
+        self.key = key
 
-        off = self.arg_count + self.kwonly_count
-        self.varargs_name = vn[off] if code.co_flags & CO_VARARGS else None
-        off += 1 if self.varargs_name else 0
-        self.varkw_name = vn[off] if code.co_flags & CO_VARKEYWORDS else None
 
-    def update_defaults(
-        self, defaults: tuple[object, ...], kwdefaults: dict[str, object]
-    ) -> None:
-        # Defaults can change from function call to function call. So re-update
-        # them on every call.
-        self.defaults = defaults
-        self.kwdefaults = kwdefaults
+def _bind_template() -> dict[str, Any]:
+    return locals()
 
-        # Map positional-default names to their index in self.defaults. As in
-        # CPython, parameter i takes defaults[i - first]; leading extra defaults
-        # (more defaults than parameters) are never used.
-        first = len(self.all_pos_names) - len(self.defaults)
-        self.pos_default_map = {
-            name: i - first for i, name in enumerate(self.all_pos_names) if i >= first
+
+_CO_GENERATOR_FLAGS = (
+    inspect.CO_GENERATOR
+    | inspect.CO_COROUTINE
+    | inspect.CO_ITERABLE_COROUTINE
+    | inspect.CO_ASYNC_GENERATOR
+)
+
+
+def _get_bind_stub_code(code: types.CodeType) -> types.CodeType:
+    # The stub keeps the signature of `code` but its body is _bind_template's
+    # `return locals()`. Calling it makes CPython bind the arguments (and raise
+    # its exact TypeError) without running any user code.
+    stub = _stub_code_cache.get(code)
+    if stub is None:
+        t = _bind_template.__code__
+        body = {
+            attr: getattr(t, attr)
+            for attr in (
+                "co_code",
+                "co_consts",
+                "co_names",
+                "co_linetable",
+                "co_exceptiontable",
+            )
+            if hasattr(t, attr)
         }
-
-
-def _get_spec(code: types.CodeType) -> FunctionSpec:
-    spec = _spec_cache.get(code)
-    if spec is None:
-        spec = FunctionSpec(code)
-        _spec_cache[code] = spec
-    return spec
-
-
-class BindArgsTypeError(TypeError):
-    pass
+        stub = code.replace(
+            **body,
+            co_cellvars=(),
+            co_freevars=(),
+            co_flags=code.co_flags & ~_CO_GENERATOR_FLAGS,
+            co_stacksize=max(code.co_stacksize, t.co_stacksize),
+        )
+        _stub_code_cache[code] = stub
+    return stub
 
 
 def bind_args_cached(
@@ -239,8 +245,6 @@ def bind_args_cached(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> dict[str, VariableTracker]:
-    spec = _get_spec(func.__code__)
-
     se = tx.output.side_effects
     has_pending_defaults = se.has_pending_mutation_of_attr(vt, "__defaults__")
     has_pending_kwdefaults = se.has_pending_mutation_of_attr(vt, "__kwdefaults__")
@@ -260,8 +264,9 @@ def bind_args_cached(
             else {}
         )
 
-    return _bind_args_with_spec(
-        spec,
+    return _bind_args(
+        vt,
+        func.__code__,
         tx,
         fn_source,
         has_pending_defaults,
@@ -274,6 +279,7 @@ def bind_args_cached(
 
 
 def bind_args_nested(
+    vt: VariableTracker,
     tx: "InstructionTranslatorBase",
     code: types.CodeType,
     defaults: tuple[object, ...],
@@ -283,14 +289,14 @@ def bind_args_nested(
 ) -> dict[str, VariableTracker]:
     # Nested functions have no source and their defaults are already VTs, so
     # no guards or default sources are needed.
-    spec = _get_spec(code)
-    return _bind_args_with_spec(
-        spec, tx, None, False, False, defaults, kwdefaults, args, kwargs
+    return _bind_args(
+        vt, code, tx, None, False, False, defaults, kwdefaults, args, kwargs
     )
 
 
-def _bind_args_with_spec(
-    spec: FunctionSpec,
+def _bind_args(
+    fn_vt: VariableTracker,
+    code: types.CodeType,
     tx: "InstructionTranslatorBase",
     fn_source: Source | None,
     has_pending_defaults: bool,
@@ -300,104 +306,87 @@ def _bind_args_with_spec(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> dict[str, VariableTracker]:
+    # `tx` is the caller: binding errors are raised there. Bound values are
+    # built on the root tx.
+    root_tx = tx.output.root_tx
     # Fast path: simple positional-only, no defaults, no varargs/varkw
     # This is the common case for small utility functions called repeatedly.
     if (
-        not has_pending_defaults
-        and not has_pending_kwdefaults
-        and len(args) == spec.arg_count
-        and not defaults
+        not defaults
         and not kwargs
-        and not spec.varargs_name
-        and not spec.varkw_name
-        and not spec.kwonly_names
+        and not kwdefaults
+        and len(args) == code.co_argcount
+        and not code.co_kwonlyargcount
+        and not code.co_flags & (CO_VARARGS | CO_VARKEYWORDS)
     ):
         return {
-            name: wrap_bound_arg(tx, args[i])
-            for i, name in enumerate(spec.all_pos_names)
+            name: wrap_bound_arg(root_tx, arg)
+            for name, arg in zip(code.co_varnames, args)
         }
 
-    # Full path with all features
-    spec.update_defaults(defaults, kwdefaults)
+    stub = FunctionType(
+        _get_bind_stub_code(code),
+        _BIND_STUB_GLOBALS,
+        code.co_name,
+        tuple(_BindDefault(i) for i in range(len(defaults))),
+    )
+    stub.__kwdefaults__ = {name: _BindDefault(name) for name in kwdefaults}
+    try:
+        bound = stub(*args, **kwargs)
+    except TypeError:
+        # CPython's message uses the function's current __qualname__.
+        from .object_protocol import generic_getattr
+
+        qualname_vt = generic_getattr(tx, fn_vt, "__qualname__")
+        if qualname_vt.is_python_constant():
+            stub.__qualname__ = qualname_vt.as_python_constant()
+        try:
+            stub(*args, **kwargs)
+        except TypeError as e:
+            raise_type_error(tx, str(e))
+        raise AssertionError("binding failed only once") from None
+
     ba = {}
-    rem_kw = dict(kwargs)
     guarded_pos_defaults_len = False
-
-    # 1) Bind all positional (pos-only + pos-or-kw)
-    for i, name in enumerate(spec.all_pos_names):
-        if i < len(args):
-            ba[name] = wrap_bound_arg(tx, args[i])
-        elif name in rem_kw and (
-            # `kwargs` can have the same key as a pos-only arg `name`.
-            # If this case happens, we should not consume the `name` here and
-            # keep it in `kwargs`:
-            #   >>> def fn(a, /, **kwargs): return (a, kwargs)
-            #   >>> fn(1, a=2)
-            #   (1, {'a': 2})
-            name not in spec.posonly_names
-        ):
-            ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
-        elif name in spec.pos_default_map:
-            idx = spec.pos_default_map[name]
-            if fn_source and not has_pending_defaults and not guarded_pos_defaults_len:
-                # The parameter-to-default mapping depends on __defaults__
-                # length; guard it without wrapping every default value.
-                install_guard(
-                    AttrSource(fn_source, "__defaults__").make_guard(
-                        GuardBuilder.SEQUENCE_LENGTH
-                    ),
-                    recompile_hint=(
-                        "Dynamo used a positional default while tracing this "
-                        "function call. It guards the number of defaults because "
-                        "that count determines which parameter receives each value; "
-                        "a different count could change how the compiled call assigns "
-                        "arguments. Adding a default for an argument this call already "
-                        "supplies can trigger recompilation even if its result stays the "
-                        "same. Pass omitted arguments explicitly to avoid this guard."
-                    ),
-                )
-                guarded_pos_defaults_len = True
-            default_source = None
-            if (
-                fn_source
-                and not has_pending_defaults
-                and not (
-                    ConstantVariable.is_literal(spec.defaults[idx])
-                    and config.skip_guards_on_constant_func_defaults
-                )
-            ):
-                default_source = DefaultsSource(fn_source, idx)
-            ba[name] = wrap_bound_arg(tx, spec.defaults[idx], default_source)
-        else:
-            raise BindArgsTypeError(f"missing required positional argument: {name}")
-
-    # 2) *args
-    extra = args[len(spec.all_pos_names) :]
-    if spec.varargs_name:
-        ba[spec.varargs_name] = wrap_bound_arg(tx, tuple(extra))
-    elif extra:
-        raise BindArgsTypeError(
-            f"Too many positional arguments: got {len(args)}, expected {len(spec.all_pos_names)}"
-        )
-
-    # 3) Keyword-only
-    for name in spec.kwonly_names:
-        if name in rem_kw:
-            ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
-        elif name in spec.kwdefaults:
-            kwdefault_source = None
+    for name, val in bound.items():
+        if type(val) is not _BindDefault:
+            ba[name] = wrap_bound_arg(root_tx, val)
+            continue
+        key = val.key
+        source = None
+        if isinstance(key, str):
             if fn_source and not has_pending_kwdefaults:
-                kwdefault_source = DefaultsSource(fn_source, name, is_kw=True)
-            ba[name] = wrap_bound_arg(tx, spec.kwdefaults[name], kwdefault_source)
-        else:
-            raise BindArgsTypeError(f"Missing required keyword-only argument: {name}")
-
-    # 4) **kwargs
-    if spec.varkw_name:
-        ba[spec.varkw_name] = wrap_bound_arg(tx, rem_kw)
-    elif rem_kw:
-        raise BindArgsTypeError(f"Unexpected keyword arguments: {list(rem_kw)}")
-
+                source = DefaultsSource(fn_source, key, is_kw=True)
+            ba[name] = wrap_bound_arg(root_tx, kwdefaults[key], source)
+            continue
+        if fn_source and not has_pending_defaults and not guarded_pos_defaults_len:
+            # The parameter-to-default mapping depends on __defaults__
+            # length; guard it without wrapping every default value.
+            install_guard(
+                AttrSource(fn_source, "__defaults__").make_guard(
+                    GuardBuilder.SEQUENCE_LENGTH
+                ),
+                recompile_hint=(
+                    "Dynamo used a positional default while tracing this "
+                    "function call. It guards the number of defaults because "
+                    "that count determines which parameter receives each value; "
+                    "a different count could change how the compiled call assigns "
+                    "arguments. Adding a default for an argument this call already "
+                    "supplies can trigger recompilation even if its result stays the "
+                    "same. Pass omitted arguments explicitly to avoid this guard."
+                ),
+            )
+            guarded_pos_defaults_len = True
+        if (
+            fn_source
+            and not has_pending_defaults
+            and not (
+                ConstantVariable.is_literal(defaults[key])
+                and config.skip_guards_on_constant_func_defaults
+            )
+        ):
+            source = DefaultsSource(fn_source, key)
+        ba[name] = wrap_bound_arg(root_tx, defaults[key], source)
     return ba
 
 
@@ -539,6 +528,12 @@ class BaseUserFunctionVariable(VariableTracker):
         raise NotImplementedError
 
     def get_function(self) -> types.FunctionType:
+        raise NotImplementedError
+
+    def is_compiler_disabled(self) -> bool:
+        raise NotImplementedError
+
+    def is_forbidden(self) -> bool:
         raise NotImplementedError
 
     def bind_args(
@@ -713,6 +708,12 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self) -> types.FunctionType:
         return self.fn
 
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.fn)
+
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
         # functools.wraps) and can differ from its code object's co_name.
@@ -735,25 +736,19 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         trace_rules = torch._dynamo.trace_rules
-        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
-        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
-
         filename = self.get_filename()
-        if any(
-            normalize_path_separator(filename).startswith(d)
-            for d in BUILTIN_INLINE_WHEN_CALLED
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
         ):
             return False
-        if is_ngb_suppressed_module(filename):
+        if trace_rules.is_ngb_suppressed_module(filename):
             return False
         module = self.fn.__module__
-        qualname = self.fn.__qualname__
-        if (
-            type(module) is str
-            and type(qualname) is str
-            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
-        ):
-            return False
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -775,10 +770,8 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
         if not isinstance(fn, FunctionType):
             raise TypeError("Only supports regular Python functions.")
-        root_tx = parent.output.root_tx
-
         source = self.get_source()
-        result = bind_args_cached(self, fn, root_tx, source, args, kwargs)
+        result = bind_args_cached(self, fn, parent, source, args, kwargs)
 
         init_cellvars(parent, result, fn.__code__)
         closure = self.fn.__closure__ or ()
@@ -1338,6 +1331,10 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return FunctionType
 
+    def is_forbidden(self) -> bool:
+        # Forwards every call to map_fn; it has no function of its own.
+        return False
+
     def _matches_allowed_type(self, node: VariableTracker) -> bool:
         try:
             node_type = node.python_type()
@@ -1709,7 +1706,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             self._setup_exception(tx, arg)
             return self.gen_send_ex(tx, ConstantVariable.create(None), True)
 
-        from torch._dynamo.symbolic_convert import pyerr_given_exception_match
+        from torch._dynamo._exception_stack import pyerr_given_exception_match
 
         arg = args[1] if len(args) > 1 else args[0]
         yf = self.pygen_yf()
@@ -1810,6 +1807,12 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
 
     def has_self(self) -> bool:
         return self.vt.has_self()
+
+    def is_compiler_disabled(self) -> bool:
+        return self.vt.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.vt.is_forbidden()
 
     def _build_inline_tracer(
         self,
@@ -1914,6 +1917,12 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_function(self) -> types.FunctionType:
         return self.im_func.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.im_func.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.im_func.is_forbidden()
+
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1936,13 +1945,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
     def should_allow_nested_graph_breaks(self) -> bool:
         return self.im_func.should_allow_nested_graph_breaks()
-
-    @property
-    def fn(self) -> types.FunctionType:
-        # Call sites probe `vt.fn` to reach the underlying function (e.g. the
-        # skipped-function message in symbolic_convert); keep that working
-        # without duplicating im_func's state.
-        return self.get_function()
 
     @property
     def is_constant(self) -> bool:
@@ -2044,6 +2046,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         from ..trace_rules import is_leaf_function, is_nonstrict_trace_callable
         from .builder import SourcelessBuilder
 
+        # A nested function matches none of the special cases below.
+        if isinstance(self.im_func, NestedUserFunctionVariable):
+            return super().call_function(tx, args, kwargs)
+
         func = self.get_function()
 
         if is_nonstrict_trace_callable(func):
@@ -2097,6 +2103,16 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             # A function decorated with use_mem_pool: rebuild the context from
             # the decorator's arguments, as for the `with` form.
             args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
+            if not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             use_mem_pool = torch.cuda.use_mem_pool
             ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
             return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
@@ -2548,6 +2564,25 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type[types.FunctionType]:
         return types.FunctionType
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # func_descr_get, as in UserFunctionVariable.tp_descr_get_impl.
+        if obj is None:
+            return self
+        return UserMethodVariable(self, obj)
+
+    def is_compiler_disabled(self) -> bool:
+        # Created during tracing, so torch.compiler.disable never marked it.
+        return False
+
+    def is_forbidden(self) -> bool:
+        # Created during tracing, so forbid_in_graph never marked it.
+        return False
+
     def get_function(
         self,
         _converting: set[int] | None = None,
@@ -2669,13 +2704,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 cells.append(cell)
             closure_cells = tuple(cells)
 
+        code = self.code.as_python_constant()
+        # MAKE_FUNCTION takes __name__ from co_name; fn_name is the qualname.
         func = types.FunctionType(
-            self.code.as_python_constant(),
-            self.f_globals,
-            self.fn_name.as_python_constant(),
-            argdefs=None,
-            closure=closure_cells,
+            code, self.f_globals, code.co_name, argdefs=None, closure=closure_cells
         )
+        func.__qualname__ = self.fn_name.as_python_constant()
         if self.defaults:
             func.__defaults__ = self.defaults.as_python_constant()
         if self.kwdefaults:
@@ -2726,7 +2760,8 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             self.kwdefaults.keys_as_python_constant() if self.kwdefaults else {}  # type: ignore[missing-attribute]
         )
         result = bind_args_nested(
-            parent.output.root_tx,
+            self,
+            parent,
             code,
             defaults,
             kwdefaults,
@@ -2963,7 +2998,16 @@ class SkipFunctionVariable(VariableTracker):
             if not hasattr(value, "__self__") or isinstance(
                 value.__self__, types.ModuleType
             ):
-                install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                install_guard(
+                    source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                    recompile_hint=(
+                        f"Dynamo recognized {source.name} as a C built-in function "
+                        "and did not trace inside it. It guards that "
+                        f"{source.name} still refers to the same function. Replacing it "
+                        "can trigger recompilation even when the call's result "
+                        "is ignored."
+                    ),
+                )
         elif not is_wrapper_or_member_descriptor(value):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
@@ -3012,28 +3056,19 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            fn = cast(Callable[..., Any], self.value)
-            return VariableTracker.build(
-                tx, fn(*(a.as_python_constant() for a in args))
-            )
-
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            fold_fn = cast(Callable[..., Any], self.value)
-            result = fold_fn(
-                *(a.as_python_constant() for a in args),
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
+
+            return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
@@ -3322,7 +3357,16 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a missing {name!r} attribute on a wrapper "
+                    f"around {self.value.__qualname__}. When a context decorator "
+                    "such as torch.no_grad() creates a wrapper, it can copy "
+                    "attributes from the callable being wrapped. Dynamo checks "
+                    "that the callable lacks this attribute because adding it "
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
+                ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -3471,6 +3515,14 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
 
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
+
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(
+            self.get_function(), "_torchdynamo_disable", False
+        )
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.get_function())
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
@@ -3664,6 +3716,12 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def get_function(self):
         return self.fn.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.fn.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.fn.is_forbidden()
+
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker | None":
@@ -3679,6 +3737,55 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def get_real_python_backed_value(self) -> object:
         return self.fn.get_real_python_backed_value()
+
+
+class MethodTypeVariable(VariableTracker):  # noqa: RVT001
+    """A method created by an explicit types.MethodType(fn, obj) call, where
+    fn can be any callable VT."""
+
+    _cpython_type = types.MethodType
+
+    def __init__(
+        self, fn: VariableTracker, obj: VariableTracker, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.fn = fn
+        self.obj = obj
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self.fn}, {self.obj})"
+
+    def python_type(self) -> type:
+        return types.MethodType
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return self.fn.call_function(tx, [self.obj, *args], kwargs)
+
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        # Same as UserMethodVariable: method_getattro forwards to __func__.
+        from .object_protocol import generic_getattr
+
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
+        return generic_getattr(tx, self.fn, name)
+
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+        "__func__": Member(lambda s, _: s.fn, readonly_setter),
+    }
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.fn)
+        codegen(self.obj)
+        codegen.extend_output(create_call_function(2, False))
 
 
 def _traceable_collective_remaps() -> dict[Any, Any]:
@@ -3703,119 +3810,6 @@ def _traceable_collectives_source(
     inner_name = fn.__name__
     path_source = tx.import_source("torch.distributed._functional_collectives")
     return AttrSource(path_source, inner_name)
-
-
-def _fuse_batch_p2p_waits(gm: torch.fx.GraphModule) -> None:
-    from torch.distributed._functional_collectives import wait_tensor
-
-    batch_targets = {
-        torch.ops._c10d_functional.batch_p2p_ops,
-        torch.ops._c10d_functional.batch_p2p_ops.default,
-    }
-    wait_targets = {
-        wait_tensor,
-        torch.ops._c10d_functional.wait_tensor,
-        torch.ops._c10d_functional.wait_tensor.default,
-    }
-    graph = gm.graph
-    changed = False
-
-    for batch in list(graph.nodes):
-        if batch.target not in batch_targets:
-            continue
-
-        outputs: dict[int, torch.fx.Node] = {}
-        for user in batch.users:
-            if (
-                user.target is not operator.getitem
-                or len(user.args) != 2
-                or not isinstance(user.args[1], int)
-            ):
-                outputs.clear()
-                break
-            outputs[user.args[1]] = user
-        if (
-            not outputs
-            or len(outputs) != len(batch.users)
-            or sorted(outputs) != list(range(len(outputs)))
-        ):
-            continue
-
-        waits: list[torch.fx.Node] = []
-        for output in (outputs[i] for i in range(len(outputs))):
-            output_waits = [
-                user for user in output.users if user.target in wait_targets
-            ]
-            if len(output.users) != 1 or len(output_waits) != 1:
-                waits.clear()
-                break
-            wait = output_waits[0]
-            if wait.users:
-                waits.clear()
-                break
-            waits.append(wait)
-        if not waits:
-            continue
-
-        nodes = list(graph.nodes)
-        positions = {node: i for i, node in enumerate(nodes)}
-        first = min(waits, key=positions.__getitem__)
-        last = max(waits, key=positions.__getitem__)
-        between = nodes[positions[first] : positions[last] + 1]
-        if any(node not in waits for node in between):
-            continue
-
-        op_list = batch.args[0]
-        tensors = batch.args[3]
-        has_static_inputs = (
-            isinstance(op_list, (list, tuple))
-            and isinstance(tensors, (list, tuple))
-            and len(op_list) == len(tensors) == len(outputs)
-        )
-        insert_before = first
-        if has_static_inputs:
-            for op, tensor in zip(op_list, tensors):
-                if op != "irecv" or not isinstance(tensor, torch.fx.Node):
-                    continue
-                for user in tensor.users:
-                    if (
-                        user is not batch
-                        and positions[batch]
-                        < positions.get(user, -1)
-                        < positions[insert_before]
-                    ):
-                        insert_before = user
-
-        with graph.inserting_before(insert_before):
-            wait_tensors = graph.call_function(
-                torch.ops._c10d_functional.wait_tensors.default,
-                args=([outputs[i] for i in range(len(outputs))],),
-            )
-
-        if has_static_inputs:
-            for i, (op, tensor) in enumerate(zip(op_list, tensors)):
-                if op != "irecv" or not isinstance(tensor, torch.fx.Node):
-                    continue
-                users = [
-                    user
-                    for user in tensor.users
-                    if user is not batch and positions.get(user, -1) > positions[batch]
-                ]
-                if not users:
-                    continue
-                with graph.inserting_after(wait_tensors):
-                    waited = graph.call_function(
-                        operator.getitem, args=(wait_tensors, i)
-                    )
-                for user in users:
-                    user.replace_input_with(tensor, waited)
-        for wait in waits:
-            graph.erase_node(wait)
-        changed = True
-
-    if changed:
-        graph.lint()
-        gm.recompile()
 
 
 class CollectiveFunctionRewriteVariable(UserFunctionVariable):
@@ -4117,6 +4111,19 @@ class FunctoolsPartialVariable(VariableTracker):
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # partial_descr_get (3.14+): binds like a function, but a None instance
+        # also returns the partial itself.
+        # https://github.com/python/cpython/blob/v3.14.0/Modules/_functoolsmodule.c
+        if obj is None or obj.is_constant_none():
+            return self
+        return variables.MethodTypeVariable(self, obj)
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -4259,9 +4266,7 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:
@@ -4939,7 +4944,16 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                 default_source = DefaultsSource(factory_source, name, is_kw=True)
             else:
                 default_source = DefaultsSource(factory_source, default_index)
-            install_guard(default_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
+                    f"with {name!r} equal to its default. The compiled descriptor is "
+                    "reconstructed by calling from_tensor with only the tensor and "
+                    "block shape, so that default must stay the same. Changing it  "
+                    f"recompiles even when this call explicitly supplies {name!r}."
+                ),
+            )
         return TMADescriptorStableVariable(  # noqa: RVT001
             tensor=cast("TensorVariable", tensor),
             block_shape=cast("ListVariable", block_shape),
@@ -4974,9 +4988,17 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
                 tx, f"pytree_get_node_type requires exactly 1 argument, got {len(args)}"
             )
         type_source = None
-        if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
-            type_source = TypeSource(args[0].source)
+        if arg_source := args[0].source:
+            install_guard(
+                arg_source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    f"Dynamo resolved the type of {strip_local_scope(arg_source.name)!r} "
+                    "while tracing torch.utils._pytree._get_node_type. The traced "
+                    "code may depend on that type, so changing it requires "
+                    "recompilation."
+                ),
+            )
+            type_source = TypeSource(arg_source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
             collections_source = ImportSource("collections")

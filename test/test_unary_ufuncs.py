@@ -575,6 +575,17 @@ class TestUnaryUfuncs(TestCase):
             res_check = gen_tensor([21, 456])
             self.assertEqual(res, res_check)
 
+    @dtypes(torch.float32)
+    def test_round_decimals_rounding_boundaries(self, device, dtype):
+        for decimals, values, expected in [
+            (1, [0.25, 1.45], [0.2, 1.4]),
+            (-2, [250.0, 1949.9999], [200.0, 1900.0]),
+            (-1, [15.0, 1234.0], [20.0, 1230.0]),
+        ]:
+            x = torch.tensor(values, device=device, dtype=dtype)
+            expected = torch.tensor(expected, device=device, dtype=dtype)
+            self.assertEqual(torch.round(x, decimals=decimals), expected, atol=0, rtol=0)
+
     @dtypes(torch.cdouble)
     def test_complex_edge_values(self, device, dtype):
         # sqrt Test Reference: https://github.com/pytorch/pytorch/pull/47424

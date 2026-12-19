@@ -489,6 +489,60 @@ class TestReductionStrategy(TestCase):
         )
 
 
+class TestEmptyChannelShardStrategy(TestCase):
+    def setUp(self):
+        super().setUp()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=3, store=FakeStore()
+        )
+
+    def tearDown(self):
+        super().tearDown()
+        torch.distributed.destroy_process_group()
+
+    def test_pooling_and_upsampling_ops_share_one_filter(self):
+        # Every pooling, max_unpool and upsampling op with a single-dim strategy,
+        # forward and backward, checks its inputs for empty non-batch shards.
+        from torch.distributed.tensor._ops._math_ops import (
+            _pool_full_mesh_strategy_filter,
+        )
+
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        ops = [
+            op
+            for op in propagator.op_single_dim_strategy_funcs
+            if op._overloadname == "default"
+            and ("pool" in op._opname or "upsample" in op._opname)
+        ]
+        self.assertIn(torch.ops.aten._adaptive_avg_pool2d.default, ops)
+        self.assertIn(torch.ops.aten.upsample_nearest2d_backward.default, ops)
+        for op in ops:
+            info = propagator.op_single_dim_strategy_funcs[op]
+            self.assertIs(
+                info.full_mesh_strategy_filter,
+                _pool_full_mesh_strategy_filter,
+                msg=str(op),
+            )
+
+    def test_adaptive_avg_pool2d_backward(self):
+        # The filter does not depend on the device: on CPU and CUDA meshes
+        # alike, the 4 channels of 3 ranks, which leave the last rank none, are
+        # gathered, even though the CUDA kernel accepts an empty grad_input.
+        op = torch.ops.aten._adaptive_avg_pool2d_backward.default
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        for device_type in ("cpu", "cuda"):
+            mesh = DeviceMesh(device_type, torch.arange(3), _init_backend=False)
+            specs = []
+            for shape in [(2, 4, 2, 2), (2, 4, 8, 8)]:
+                t = torch.empty(shape, device="meta")
+                meta = TensorMeta(t.shape, t.stride(), t.dtype)
+                specs.append(DTensorSpec(mesh, (Shard(1),), tensor_meta=meta))
+            schema = OpSchema(op, tuple(specs), {})
+            out = propagator.propagate_op_sharding_non_cached(schema)
+            self.assertEqual(out.output_spec.placements, (Replicate(),))
+            self.assertTrue(out.needs_redistribute)
+
+
 # -------------Test op strategy registration-------------
 # custom op without List[Tensor] as input
 # reference: https://docs.pytorch.org/docs/stable/library.html#torch.library.register_autograd
@@ -983,7 +1037,7 @@ class TestOpSchemaMetaProperties(TestCase):
         bool_meta = TensorMeta(
             shape=torch.Size([8, 4]), stride=(4, 1), dtype=torch.bool
         )
-        # aten reductions read dim=[] as every dim; any/all and prims as no dim.
+        # ATen and prims.sum/var read dim=[] as every dim; any/all keep every dim.
         cases = [
             (
                 linear_reduction_single_dim_strategy,
@@ -995,7 +1049,13 @@ class TestOpSchemaMetaProperties(TestCase):
                 linear_reduction_single_dim_strategy,
                 torch.ops.prims.sum.default,
                 (meta, []),
-                [[0, 0], [1, 1], [Partial("sum")] * 2],
+                [[Partial("sum"), 0], [Partial("sum"), 1], [Partial("sum")] * 2],
+            ),
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.prims.prod.default,
+                (meta, []),
+                [[0, 0], [1, 1], [Partial("product")] * 2],
             ),
             (
                 std_var_single_dim_strategy,
@@ -1007,7 +1067,7 @@ class TestOpSchemaMetaProperties(TestCase):
                 std_var_single_dim_strategy,
                 torch.ops.prims.var.default,
                 (meta, [], 1.0),
-                [[0, 0], [1, 1]],
+                [],
             ),
             (
                 bool_reduction_single_dim_strategy,
