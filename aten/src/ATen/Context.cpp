@@ -652,13 +652,14 @@ at::BlasBackend Context::blasDefaultBackend() {
 }
 
 at::BlasBackend Context::blasPreferredBackend() {
-  if (blas_preferred_backend == at::BlasBackend::Default) {
-    blas_preferred_backend = blasDefaultBackend();
+  at::BlasBackend backend = blas_preferred_backend;
+  if (backend == at::BlasBackend::Default) {
+    backend = blasDefaultBackend();
   }
 
 #ifdef USE_ROCM
   // hipblaslt support for all archs is not as complete as hipblas
-  if (blas_preferred_backend == at::BlasBackend::Cublaslt) {
+  if (backend == at::BlasBackend::Cublaslt) {
     static const bool hipblaslt_unsupported = []() {
       if(!hasCuBLASLt())
       {
@@ -675,10 +676,10 @@ at::BlasBackend Context::blasPreferredBackend() {
       }
       return false;
     }();
-    if (hipblaslt_unsupported) blas_preferred_backend = at::BlasBackend::Cublas;
+    if (hipblaslt_unsupported) backend = at::BlasBackend::Cublas;
   }
 #endif
-  return blas_preferred_backend;
+  return backend;
 }
 
 #ifdef USE_ROCM
