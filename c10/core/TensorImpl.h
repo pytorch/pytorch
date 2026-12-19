@@ -58,6 +58,7 @@ C10_DECLARE_bool(caffe2_keep_on_shrink);
 // inputs in the same run, we will shrink the blob only if the memory gain
 // is larger than this flag in bytes.  This only applies to functions which
 // respect caffe2_keep_on_shrink.
+// CI timing experiment 20261219-r2-c10-pull; not for landing.
 C10_DECLARE_int64(caffe2_max_keep_on_shrink_memory);
 
 C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wswitch-default")
