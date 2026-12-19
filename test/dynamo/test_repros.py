@@ -3865,6 +3865,248 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(v.shape, ref_v.shape)
         self.assertIsInstance(v, Subclass)
 
+    @parametrize("call", ["overload", "packet"])
+    @parametrize("style", ["positional", "keyword"])
+    def test_inplace_view_on_input_via_ops_api(self, call, style):
+        # `torch.ops.aten.*` does not go through the is_tensor_method() path, so
+        # a rank-raising inplace view op on a graph input needs the same guard
+        # here. The "keyword" style passes self as a keyword: OpOverload/
+        # OpOverloadPacket __call__ is (self, /, *args, **kwargs), so those calls
+        # arrive with empty positional args and the guard must fall back to
+        # kwargs["self"].
+        def fn(x):
+            if style == "keyword":
+                if call == "overload":
+                    torch.ops.aten.unsqueeze_.default(self=x, dim=0)
+                else:
+                    torch.ops.aten.unsqueeze_(self=x, dim=0)
+            elif call == "overload":
+                torch.ops.aten.unsqueeze_.default(x, 0)
+            else:
+                torch.ops.aten.unsqueeze_(x, 0)
+            return x
+
+        x = torch.arange(24).reshape(1, 4, 6)
+        # fullgraph first: a failed compile caches nothing, so the next call traces again.
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "inplace view op on input tensor"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+        ref_x, opt_x = x.clone(), x.clone()
+        self.assertEqual(torch.compile(fn, backend="eager")(opt_x), fn(ref_x))
+        self.assertEqual(opt_x.shape, ref_x.shape)
+
+    @parametrize("op", ["transpose_", "t_", "squeeze_"])
+    def test_inplace_view_rank_preserving_on_input_via_ops_api(self, op):
+        # Rank-preserving or shrinking inplace views do not break guard
+        # creation, so the ops-API guard must not fire on them.
+        def fn(x):
+            if op == "transpose_":
+                torch.ops.aten.transpose_.default(x, 0, 1)
+            elif op == "t_":
+                torch.ops.aten.t_.default(x)
+            else:
+                torch.ops.aten.squeeze_.dim(x, 0)
+            return x
+
+        x = (
+            torch.arange(24).reshape(4, 6)
+            if op != "squeeze_"
+            else torch.arange(24).reshape(1, 4, 6)
+        )
+        ref = fn(x.clone())
+        out = torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+        self.assertEqual(out, ref)
+
+    @parametrize("op", ["transpose_", "t_"])
+    def test_inplace_view_descriptor_breaks_on_input(self, op):
+        # The torch.Tensor.<op>_ descriptor path keeps the source-based #198103
+        # graph break for every tagged op, even rank-preserving ones: falling
+        # back to eager preserves the version-counter increment that AOT would
+        # drop (t_ on a low-rank tensor is the case that bumps it).
+        def fn(x):
+            if op == "transpose_":
+                torch.Tensor.transpose_(x, 0, 1)
+            else:
+                torch.Tensor.t_(x)
+            return x
+
+        # t_ uses a 1-D input: its low-rank form is a metadata no-op, but the
+        # descriptor fallback must still run so the version counter is bumped.
+        x = torch.arange(24).reshape(4, 6) if op == "transpose_" else torch.arange(4.0)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "inplace view op on input tensor"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+
+    def test_inplace_view_later_break_keeps_earlier_view_mutation_via_ops_api(self):
+        # A rank-preserving op on a different input no longer graph-breaks, so
+        # an earlier inplace view mutation on a sourced view is not reloaded
+        # with its original shape when the frame resumes.
+        def fn(x, y):
+            a = x.real
+            prefix = a + 5
+            torch.ops.aten.unsqueeze_.default(a, 0)
+            torch.ops.aten.transpose_.default(y, 0, 1)
+            return prefix, a.sin(), y.cos()
+
+        x = torch.arange(6).reshape(2, 3).to(torch.complex64)
+        y = torch.arange(20.0).reshape(4, 5)
+        ref = fn(x.clone(), y.clone())
+        out = torch.compile(fn, backend="eager")(x.clone(), y.clone())
+        for expected, actual in zip(ref, out):
+            self.assertEqual(actual, expected)
+
+    def test_inplace_view_on_copy_via_ops_api(self):
+        def fn(x):
+            v = x.clone()
+            torch.ops.aten.unsqueeze_(v, 0)
+            return v
+
+        x = torch.arange(24).reshape(4, 6)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("op", ["set_source", "set_default", "resize_"])
+    def test_inplace_storage_replacement_on_input_via_ops_api(self, op):
+        # set_/resize_ carry the inplace_view tag but replace storage instead of
+        # creating a view; AOTAutograd traces them in-graph (see
+        # test_input_mutation_in_bw_storage_overlap_with_set_ in
+        # test_aot_autograd.py). A replacement that keeps or lowers the input's
+        # rank is safe to trace, so the ops-API guard must not fire.
+        def fn(x, y):
+            if op == "set_source":
+                torch.ops.aten.set_.source_Tensor(x, y)
+            elif op == "set_default":
+                torch.ops.aten.set_.default(x)
+            else:
+                torch.ops.aten.resize_.default(x, [3])
+            return x + 1
+
+        x = torch.arange(6, dtype=torch.float32)
+        y = torch.ones(3)
+        ref_x = x.clone()
+        ref = fn(ref_x, y.clone())
+        opt_x = x.clone()
+        out = torch.compile(fn, backend="eager", fullgraph=True)(opt_x, y.clone())
+        self.assertEqual(out, ref)
+        self.assertEqual(opt_x, ref_x)
+
+    def test_inplace_storage_replacement_rank_increase_on_input_via_ops_api(self):
+        # Raising the input's rank still breaks guard creation (the guard indexes
+        # the input's original shape), so the graph break must stay.
+        def fn(x, y):
+            torch.ops.aten.set_.source_Tensor(x, y)
+            return x + 1
+
+        x = torch.arange(6, dtype=torch.float32)
+        y = torch.ones(2, 3)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "inplace view op on input tensor"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, y)
+
+    def test_inplace_non_view_on_input_via_ops_api(self):
+        # add_ is inplace but not a view; the inplace_view guard must not fire.
+        def fn(x):
+            torch.ops.aten.add_(x, 1)
+            return x
+
+        x = torch.arange(24).reshape(4, 6)
+        ref_x, opt_x = x.clone(), x.clone()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(opt_x), fn(ref_x)
+        )
+        self.assertEqual(opt_x, ref_x)
+
+    @parametrize("alias", ["contiguous", "to_dtype", "to_device", "type", "mul_"])
+    @parametrize("call", ["overload", "packet"])
+    def test_inplace_view_on_noop_alias_of_input_via_ops_api(self, alias, call):
+        # Each alias is x itself in eager, so the ops-API guard must graph
+        # break for it just like it does for the input itself.
+        make_alias = {
+            "contiguous": lambda x: x.contiguous(),
+            "to_dtype": lambda x: x.to(x.dtype),
+            "to_device": lambda x: x.to(x.device),
+            "type": lambda x: x.type(x.dtype),
+            "mul_": lambda x: x.mul_(1),
+        }[alias]
+
+        def fn(x):
+            v = make_alias(x)
+            if call == "overload":
+                torch.ops.aten.unsqueeze_.default(v, 0)
+            else:
+                torch.ops.aten.unsqueeze_(v, 0)
+            return x
+
+        x = torch.arange(24).reshape(4, 6)
+        # fullgraph first: a failed compile caches nothing, so the next call traces again.
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "inplace view"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+        ref_x, opt_x = x.clone(), x.clone()
+        self.assertEqual(torch.compile(fn, backend="eager")(opt_x), fn(ref_x))
+        self.assertEqual(opt_x.shape, ref_x.shape)
+
+    @parametrize("attr", ["real", "data"])
+    def test_inplace_view_on_separate_views_via_ops_api(self, attr):
+        # A sourced view has its own fake tensor, so mutating its metadata does
+        # not touch the graph input's metadata or guards. The guard must not
+        # fire for it, and the eager aliasing of the two views must be kept:
+        # mutating `a` does not change the shape seen by `b`.
+        def fn(x):
+            a = getattr(x, attr)
+            b = getattr(x, attr)
+            prefix = a + 5
+            changed = torch.ops.aten.unsqueeze_.default(a, 0)
+            return prefix, changed, b.sin()
+
+        dtype = torch.complex64 if attr == "real" else torch.float32
+        x = torch.ones((2, 3), dtype=dtype)
+        ref = fn(x.clone())
+        out = torch.compile(fn, backend="eager")(x.clone())
+        self.assertEqual(out[0], ref[0])
+        self.assertEqual(out[1], ref[1])
+        self.assertEqual(out[2], ref[2])
+        self.assertEqual(out[2].shape, ref[2].shape)
+
+    def test_inplace_view_custom_packet_mixed_tags_via_ops_api(self):
+        # Custom packets may tag only some overloads. Calling an untagged
+        # overload through the packet must be traced, not graph-broken.
+        with torch.library._scoped_library("pr202867_probe", "DEF") as lib:
+            lib.define("step_(Tensor(a!) self) -> Tensor(a!)")
+            lib.define(
+                "step_.view(Tensor(a!) self, int dim) -> Tensor(a!)",
+                tags=(torch.Tag.inplace_view,),
+            )
+            lib.impl("step_", lambda x: x.add_(1), "CompositeImplicitAutograd")
+            lib.impl(
+                "step_.view",
+                lambda x, dim: x.unsqueeze_(dim),
+                "CompositeImplicitAutograd",
+            )
+
+            def fn(x):
+                torch.ops.pr202867_probe.step_(x)
+                return x * 2
+
+            x = torch.tensor([2, 4])
+            ref = fn(x.clone())
+            out = torch.compile(fn, backend="aot_eager", fullgraph=True)(x.clone())
+            self.assertEqual(out, ref)
+
+    @parametrize("ndim", [0, 1])
+    def test_inplace_view_t_on_low_rank_input_via_ops_api(self, ndim):
+        # `t_` on a tensor with fewer than 2 dims is `transpose_(0, 0)` in
+        # eager, i.e. a no-op, so it must not graph-break.
+        def fn(x):
+            torch.ops.aten.t_.default(x)
+            return x.sin()
+
+        x = torch.tensor(3.0) if ndim == 0 else torch.arange(8.0)[1::2]
+        ref = fn(x.clone())
+        out = torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+        self.assertEqual(out, ref)
+
     def test_inplace_unsqueeze_input(self):
         def backend(gm, example_inputs):
             tensor_inputs = [x for x in example_inputs if isinstance(x, torch.Tensor)]
