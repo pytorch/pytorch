@@ -1389,27 +1389,30 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     """Fill in correct argvals for EXTENDED_ARG ops"""
     output: list[Instruction] = []
 
-    def maybe_pop_n(n: int) -> None:
-        for _ in range(n):
-            if output and output[-1].opcode == dis.EXTENDED_ARG:
-                output.pop()
+    def set_extended_args(*args: int) -> None:
+        # Reuse existing prefixes so they keep their offsets on the final pass.
+        start = len(output)
+        for _ in args:
+            if start == 0 or output[start - 1].opcode != dis.EXTENDED_ARG:
+                break
+            start -= 1
+
+        for i, arg in enumerate(args, start):
+            if i < len(output):
+                output[i].arg = arg
+            else:
+                output.append(create_instruction("EXTENDED_ARG", arg=arg))
 
     for inst in instructions:
         if inst.opcode == dis.EXTENDED_ARG:
             # Leave this instruction alone for now so we never shrink code
             inst.arg = 0
         elif inst.arg and inst.arg > 0xFFFFFF:
-            maybe_pop_n(3)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 24))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 16))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 24, inst.arg >> 16, inst.arg >> 8)
         elif inst.arg and inst.arg > 0xFFFF:
-            maybe_pop_n(2)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 16))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 16, inst.arg >> 8)
         elif inst.arg and inst.arg > 0xFF:
-            maybe_pop_n(1)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 8)
         output.append(inst)
 
     added = len(output) - len(instructions)
@@ -1724,9 +1727,6 @@ def clean_and_assemble_instructions(
         devirtualize_jumps(instructions)
         # this pass might change offsets, if so we need to try again
         dirty = bool(fix_extended_args(instructions))
-
-    # The last pass can replace EXTENDED_ARG instructions without changing the layout.
-    update_offsets(instructions)
 
     remove_extra_line_nums(instructions)
     bytecode, lnotab = assemble(instructions, code_options["co_firstlineno"])
