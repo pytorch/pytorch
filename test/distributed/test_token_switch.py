@@ -2579,6 +2579,20 @@ def _source_rows(rank):
     return torch.arange(16, device="cuda") + 16 * rank + 1
 
 
+def _quantized_rows(rank):
+    # Exact FP8 mantissas 1..8 and a per-row E8M0 exponent make each
+    # (payload byte, scale byte) pair unique per source row.
+    row = torch.arange(16, device="cuda")
+    payload = (row % 8 + 1).float()[:, None].expand(16, 512).to(torch.float8_e4m3fn)
+    scales = (127 + 2 * rank + row // 8).to(torch.uint8)[:, None].expand(16, 16)
+    return payload, scales.contiguous()
+
+
+def _row_keys(payload, scales):
+    keys = scales[:, 0].int() * 256 + payload.view(torch.uint8)[:, 0].int()
+    return keys[keys != 0].sort().values
+
+
 @requires_nccl_ep()
 class TokenSwitchRoutingTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
@@ -2587,7 +2601,7 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
     def backend_str(cls, device):
         return "nccl"
 
-    def _switch(self, max_token_bytes=128):
+    def _switch(self, max_token_bytes=128, **kwargs):
         torch.cuda.set_device(self.rank)
         switch = TokenSwitchNCCL(
             dist.distributed_c10d._get_default_group(),
@@ -2595,16 +2609,17 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
             16,
             self.world_size * 16,
             max_token_bytes,
+            **kwargs,
         )
         self.addCleanup(switch.close)
         return switch
 
-    def _routing(self, switch, dtype, layout="flat"):
+    def _routing(self, switch, dtype, layout="flat", **kwargs):
         ids = torch.full(
             (16, 1), self.rank * NCCL_EXPERTS_PER_RANK, device="cuda", dtype=dtype
         )
         counts = torch.zeros(NCCL_EXPERTS_PER_RANK, device="cuda", dtype=torch.int32)
-        routing = switch.create_routing(ids, counts, layout=layout)
+        routing = switch.create_routing(ids, counts, layout=layout, **kwargs)
         return ids, counts, routing
 
     def _phase_destination(self, phase, rank=None):
@@ -2770,6 +2785,194 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
             del graph
             gc.collect()
             switch.close()
+
+    @skip_if_lt_x_gpu(2)
+    def test_quantized_fullgraph_changing_routes(self):
+        torch._dynamo.reset()
+        # The explicit SDK flow must override the environment's incompatible flow.
+        with patch.dict(os.environ, {"NCCL_EP_HT_PULL_PUSH": "1"}):
+            switch = self._switch(1024, ht_flow="push_pull")
+        capacity = self.world_size * 16
+        ids, counts, routing = self._routing(
+            switch, torch.int32, layout="expert_major", alignment=32
+        )
+        payload, scales = _quantized_rows(self.rank)
+        weights = torch.arange(16, device="cuda", dtype=torch.float32).reshape(16, 1)
+        weights = weights / 1000 + self.rank / 17
+
+        def decode(data, scale):
+            factors = torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
+            return (data.float() * factors).bfloat16()
+
+        expected = decode(payload, scales)
+
+        def protocol(payload, scales, weights, ids):
+            updated = switch.update_routing(routing, ids, counts)
+            received, scores, _, received_scales = switch.dispatch_quantized(
+                updated, payload, scales, weights, capacity
+            )
+            decoded = decode(received, received_scales)
+            combined = switch.combine_quantized(updated, decoded)
+            grad_data, grad_scales = switch.dispatch_backward_quantized(
+                updated, payload, scales, capacity
+            )
+            token_grads, score_grads = switch.combine_backward_quantized(
+                updated, decode(grad_data, grad_scales), scores
+            )
+            return (
+                combined,
+                token_grads,
+                score_grads,
+                decoded,
+                received,
+                received_scales,
+                grad_data,
+                grad_scales,
+            )
+
+        compiled = torch.compile(protocol, fullgraph=True)
+        self._warmup(lambda: compiled(payload, scales, weights, ids))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = compiled(payload, scales, weights, ids)
+        for phase in range(self.world_size + 2):
+            ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+            graph.replay()
+            (
+                combined,
+                token_grads,
+                score_grads,
+                decoded,
+                received,
+                received_scales,
+                grad_data,
+                grad_scales,
+            ) = outputs
+            torch.testing.assert_close(combined, expected, rtol=0, atol=0)
+            torch.testing.assert_close(token_grads, expected, rtol=0, atol=0)
+            torch.testing.assert_close(score_grads, weights, rtol=0, atol=0)
+            torch.testing.assert_close(
+                received.view(torch.uint8), grad_data.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(received_scales, grad_scales, rtol=0, atol=0)
+            sources = self._phase_sources(phase)
+            empty = torch.empty(0, dtype=torch.int32, device="cuda")
+            source_keys = [_row_keys(*_quantized_rows(source)) for source in sources]
+            expected_keys = torch.cat([empty, *source_keys])
+            self.assertEqual(
+                _row_keys(received, received_scales), expected_keys.sort().values
+            )
+            self.assertEqual(
+                decoded.float().sum(),
+                sum(
+                    decode(*_quantized_rows(source)).float().sum() for source in sources
+                ),
+                rtol=0,
+                atol=0,
+            )
+        del graph
+        gc.collect()
+
+    @skip_if_lt_x_gpu(2)
+    def test_quantized_rejects_oversized_and_unaligned_rows(self):
+        switch = self._switch(1024, ht_flow="push_pull")
+        capacity = self.world_size * 16
+        _, _, routing = self._routing(
+            switch, torch.int64, layout="expert_major", alignment=32
+        )
+        ep = switch._ep
+        handle = routing.handle
+
+        expert_tokens = torch.zeros(capacity, 1024, device="cuda", dtype=torch.bfloat16)
+        grad_weights = expert_tokens.new_zeros(capacity, dtype=torch.float32)
+        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
+            switch.combine_quantized(routing, expert_tokens)
+        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
+            switch.combine_backward_quantized(routing, expert_tokens, grad_weights)
+
+        # Combined token (1024 B) + scale (32 B) = 1056 B exceeds max_token_bytes=1024.
+        wide_tokens = torch.zeros(16, 1024, device="cuda", dtype=torch.float8_e4m3fn)
+        wide_out_tokens = torch.zeros(
+            capacity, 1024, device="cuda", dtype=torch.float8_e4m3fn
+        )
+        wide_scales = torch.zeros(16, 32, device="cuda", dtype=torch.uint8)
+        wide_out_scales = torch.zeros(capacity, 32, device="cuda", dtype=torch.uint8)
+        weights = torch.ones(16, 1, device="cuda", dtype=torch.float32)
+        out_weights = torch.zeros(capacity, device="cuda", dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
+        ):
+            switch.dispatch_quantized(
+                routing, wide_tokens, wide_scales, weights, capacity
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
+        ):
+            switch.dispatch_backward_quantized(
+                routing, wide_tokens, wide_scales, capacity
+            )
+        # Exercise the C++ pybind entrypoints directly (bypassing Python validation).
+        with self.assertRaisesRegex(
+            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
+        ):
+            ep._nccl_ep_dispatch_quantized(
+                handle,
+                wide_tokens,
+                wide_scales,
+                weights,
+                wide_out_tokens,
+                wide_out_scales,
+                out_weights,
+                None,
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
+        ):
+            ep._nccl_ep_dispatch_backward_quantized(
+                handle, wide_tokens, wide_scales, wide_out_tokens, wide_out_scales
+            )
+
+        # Direct C++ pybind must also reject non-16-byte-multiple and zero-width scales.
+        ok_tokens = torch.zeros(16, 512, device="cuda", dtype=torch.float8_e4m3fn)
+        ok_out_tokens = torch.zeros(
+            capacity, 512, device="cuda", dtype=torch.float8_e4m3fn
+        )
+        for bad_width in (4, 0):
+            bad_scales = torch.zeros(16, bad_width, device="cuda", dtype=torch.uint8)
+            bad_out_scales = torch.zeros(
+                capacity, bad_width, device="cuda", dtype=torch.uint8
+            )
+            with self.assertRaisesRegex(ValueError, "positive multiple of 16 bytes"):
+                ep._nccl_ep_dispatch_quantized(
+                    handle,
+                    ok_tokens,
+                    bad_scales,
+                    weights,
+                    ok_out_tokens,
+                    bad_out_scales,
+                    out_weights,
+                    None,
+                )
+            with self.assertRaisesRegex(ValueError, "positive multiple of 16 bytes"):
+                ep._nccl_ep_dispatch_backward_quantized(
+                    handle, ok_tokens, bad_scales, ok_out_tokens, bad_out_scales
+                )
+
+    @skip_if_lt_x_gpu(2)
+    def test_pull_push_rejects_mxfp8_combine(self):
+        switch = self._switch(1024, ht_flow="pull_push")
+        _, _, routing = self._routing(
+            switch, torch.int64, layout="expert_major", alignment=32
+        )
+        expert_tokens = torch.zeros(
+            self.world_size * 16, 512, device="cuda", dtype=torch.bfloat16
+        )
+        # The library reports only a generic status; the BF16 combine on the same
+        # inputs is the control showing that only the MXFP8 recipe is rejected.
+        switch.combine(routing, expert_tokens)
+        with self.assertRaisesRegex(RuntimeError, "invalid argument"):
+            switch.combine_quantized(routing, expert_tokens)
 
 
 if __name__ == "__main__":

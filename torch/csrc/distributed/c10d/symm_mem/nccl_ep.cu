@@ -781,13 +781,41 @@ int64_t nccl_ep_handle_get_num_recv_tokens(
 // Combine inputs are not bounded here: they may be sliced to the device-side
 // receive count.
 static int64_t check_rows(
-    const NcclEpHandle& handle, const at::Tensor& tokens, const char* name) {
+    const NcclEpHandle& handle,
+    const at::Tensor& tokens,
+    const char* name,
+    bool mxfp8 = false) {
     TORCH_CHECK_VALUE(tokens.dim() == 2, name, " must be 2D, got ", tokens.sizes());
-    const int64_t row_bytes = tokens.size(1) * tokens.element_size();
+    const int64_t hidden_size = tokens.size(1);
+    if (mxfp8) {
+        TORCH_CHECK_VALUE(
+            tokens.scalar_type() == at::kBFloat16,
+            "MXFP8 combine requires BF16 tokens, got ", tokens.scalar_type());
+        TORCH_CHECK_VALUE(
+            hidden_size > 0 && hidden_size % 512 == 0,
+            "MXFP8 combine hidden size must be a positive multiple of 512, got ",
+            hidden_size);
+    }
+    // MXFP8 stores one payload byte per element and one scale byte per block of 32.
+    const int64_t max_bytes = handle.group->max_token_bytes;
+    int64_t row_bytes = 0;
+    if (mxfp8) {
+        const int64_t scale_bytes = hidden_size / 32;
+        TORCH_CHECK_VALUE(
+            hidden_size <= std::numeric_limits<int64_t>::max() - scale_bytes,
+            name, " rows exceed max_token_bytes (", max_bytes, ")");
+        row_bytes = hidden_size + scale_bytes;
+    } else {
+        const int64_t elem_size = static_cast<int64_t>(tokens.element_size());
+        TORCH_CHECK_VALUE(
+            hidden_size <= std::numeric_limits<int64_t>::max() / elem_size,
+            name, " rows exceed max_token_bytes (", max_bytes, ")");
+        row_bytes = hidden_size * elem_size;
+    }
     TORCH_CHECK_VALUE(
-        row_bytes <= handle.group->max_token_bytes,
+        row_bytes <= max_bytes,
         name, " rows are ", row_bytes, " bytes, above max_token_bytes (",
-        handle.group->max_token_bytes, ")");
+        max_bytes, ")");
     return row_bytes;
 }
 
@@ -801,7 +829,7 @@ static void check_weights(
         " with top_k=", top_k, ", got ", weights.scalar_type(), " ", weights.sizes());
 }
 
-static void check_dispatch_shapes(
+static int64_t check_dispatch_shapes(
     const NcclEpHandle& handle,
     const at::Tensor& tokens,
     const std::optional<at::Tensor>& topk_weights,
@@ -849,6 +877,7 @@ static void check_dispatch_shapes(
             "out_topk_idx must be int64 [>= ", capacity, ", ", topk.size(1), "], got ",
             out_topk_idx->scalar_type(), " ", out_topk_idx->sizes());
     }
+    return row_bytes;
 }
 
 static void check_combine_shapes(
@@ -856,9 +885,10 @@ static void check_combine_shapes(
     const at::Tensor& expert_tokens,
     const at::Tensor& out_tokens,
     const std::optional<at::Tensor>& topk_weights,
-    const std::optional<at::Tensor>& out_topk_weights) {
+    const std::optional<at::Tensor>& out_topk_weights,
+    bool mxfp8) {
     const auto& topk = handle.state->topk_idx;
-    const auto row_bytes = check_rows(handle, expert_tokens, "expert_tokens");
+    const auto row_bytes = check_rows(handle, expert_tokens, "expert_tokens", mxfp8);
     TORCH_CHECK_VALUE(
         row_bytes > 0 && row_bytes % 16 == 0,
         "NCCL EP combine token rows must be a positive multiple of 16 bytes, got ",
@@ -892,10 +922,48 @@ static void nccl_ep_dispatch_impl(
     at::Tensor& out_tokens,
     std::optional<at::Tensor> out_topk_weights,
     std::optional<at::Tensor> out_topk_idx,
-    bool backward) {
+    bool backward,
+    const std::optional<at::Tensor>& scales = std::nullopt,
+    const std::optional<at::Tensor>& out_scales = std::nullopt,
+    ncclEpDispQuant_t quant_recipe = NCCL_EP_DISP_QUANT_NONE) {
+    TORCH_INTERNAL_ASSERT(
+        scales.has_value() == (quant_recipe == NCCL_EP_DISP_QUANT_FWD) &&
+        out_scales.has_value() == scales.has_value());
     NcclEpOperation operation(handle->group);
-    check_dispatch_shapes(
+    const int64_t token_row_bytes = check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
+    if (scales) {
+        TORCH_CHECK_VALUE(
+            scales->dim() == 2 && scales->size(0) == tokens.size(0) &&
+                out_scales->dim() == 2 &&
+                out_scales->size(0) >= out_tokens.size(0) &&
+                out_scales->size(1) == scales->size(1) &&
+                out_scales->element_size() == scales->element_size(),
+            "scales must be [num_tokens, n] and out_scales [>= out_tokens rows, n] "
+            "with the same element size, got ", scales->sizes(), " and ",
+            out_scales->sizes());
+        const int64_t scale_elem_size = static_cast<int64_t>(scales->element_size());
+        const int64_t max_bytes = handle->group->max_token_bytes;
+        TORCH_CHECK_VALUE(
+            scales->size(1) <= std::numeric_limits<int64_t>::max() / scale_elem_size,
+            "scale rows exceed max_token_bytes (", max_bytes, ")");
+        const int64_t scale_row_bytes = scales->size(1) * scale_elem_size;
+        TORCH_CHECK_VALUE(
+            scale_row_bytes > 0 && scale_row_bytes % 16 == 0,
+            "NCCL EP dispatch scale rows must be a positive multiple of 16 bytes, got ",
+            scale_row_bytes);
+        TORCH_CHECK_VALUE(
+            token_row_bytes <= max_bytes &&
+                scale_row_bytes <= max_bytes - token_row_bytes,
+            "quantized dispatch rows are ",
+            token_row_bytes, " + ", scale_row_bytes,
+            " bytes, above max_token_bytes (", max_bytes, ")");
+        for (const at::Tensor* value : {&*scales, &*out_scales}) {
+            TORCH_CHECK_VALUE(
+                reinterpret_cast<uintptr_t>(value->data_ptr()) % 16 == 0,
+                "MXFP8 scale storage must be 16-byte aligned");
+        }
+    }
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = handle->state->native_handle;
 
@@ -906,6 +974,13 @@ static void nccl_ep_dispatch_impl(
     if (topk_weights) operation.check_device(*topk_weights);
     if (out_topk_weights) operation.check_device(*out_topk_weights);
     if (out_topk_idx) operation.check_device(*out_topk_idx);
+    std::optional<EpTensor> in_scales, out_scales_desc;
+    if (scales) {
+        operation.check_device(*scales);
+        operation.check_device(*out_scales);
+        in_scales.emplace(make_ep_tensor(*scales, handle->group_name));
+        out_scales_desc.emplace(make_ep_tensor(*out_scales, handle->group_name));
+    }
     EpTensor in_tokens = make_ep_tensor(tokens, handle->group_name);
     std::optional<EpTensor> in_weights;
     if (topk_weights) in_weights.emplace(*topk_weights);
@@ -917,14 +992,17 @@ static void nccl_ep_dispatch_impl(
 
     ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
     inputs.tokens = &in_tokens.desc;
+    inputs.scales = in_scales ? &in_scales->desc : nullptr;
     inputs.topk_weights = in_weights ? &in_weights->desc : nullptr;
 
     ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
     outputs.tokens = &out_tok.desc;
+    outputs.scales = out_scales_desc ? &out_scales_desc->desc : nullptr;
     outputs.topk_weights = out_wts ? &out_wts->desc : nullptr;
     outputs.topk_idx = out_idx ? &out_idx->desc : nullptr;
 
     ncclEpDispatchConfig_t config = NCCL_EP_DISPATCH_CONFIG_INIT;
+    config.quant_recipe = quant_recipe;
     config.pass_direction = backward ? NCCL_EP_BWD_PASS : NCCL_EP_FWD_PASS;
 
     NCCL_EP_CHECK(ncclEpDispatch(
@@ -958,10 +1036,12 @@ static void nccl_ep_combine_impl(
     at::Tensor& out_tokens,
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
-    bool backward) {
+    bool backward,
+    ncclEpCombQuant_t quant_recipe = NCCL_EP_COMB_QUANT_NONE) {
     NcclEpOperation operation(handle->group);
     check_combine_shapes(
-        *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights);
+        *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights,
+        quant_recipe == NCCL_EP_COMB_QUANT_MXFP8);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = handle->state->native_handle;
 
@@ -984,6 +1064,7 @@ static void nccl_ep_combine_impl(
     outputs.topk_weights = out_weights ? &out_weights->desc : nullptr;
 
     ncclEpCombineConfig_t config = NCCL_EP_COMBINE_CONFIG_INIT;
+    config.quant_recipe = quant_recipe;
     config.pass_direction = backward ? NCCL_EP_BWD_PASS : NCCL_EP_FWD_PASS;
 
     NCCL_EP_CHECK(ncclEpCombine(
@@ -1041,6 +1122,49 @@ std::shared_ptr<NcclEpCommBorrowForTesting> nccl_ep_borrow_comm_for_testing(
     auto state = std::make_shared<NcclEpCommBorrowForTestingState>();
     state->guard = std::move(*guard);
     return std::make_shared<NcclEpCommBorrowForTesting>(std::move(state));
+}
+
+void nccl_ep_dispatch_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& tokens,
+    const at::Tensor& scales,
+    const at::Tensor& topk_weights,
+    at::Tensor& out_tokens,
+    at::Tensor& out_scales,
+    std::optional<at::Tensor> out_topk_weights,
+    std::optional<at::Tensor> out_topk_idx) {
+    nccl_ep_dispatch_impl(handle, tokens, topk_weights, out_tokens,
+        out_topk_weights, out_topk_idx, false,
+        scales, out_scales, NCCL_EP_DISP_QUANT_FWD);
+}
+
+void nccl_ep_dispatch_backward_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& tokens,
+    const at::Tensor& scales,
+    at::Tensor& out_tokens,
+    at::Tensor& out_scales) {
+    nccl_ep_dispatch_impl(handle, tokens, std::nullopt, out_tokens,
+        std::nullopt, std::nullopt, true,
+        scales, out_scales, NCCL_EP_DISP_QUANT_FWD);
+}
+
+void nccl_ep_combine_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& tokens,
+    at::Tensor& out_tokens) {
+    nccl_ep_combine_impl(handle, tokens, out_tokens, std::nullopt,
+        std::nullopt, false, NCCL_EP_COMB_QUANT_MXFP8);
+}
+
+void nccl_ep_combine_backward_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& tokens,
+    const at::Tensor& topk_weights,
+    at::Tensor& out_tokens,
+    at::Tensor& out_topk_weights) {
+    nccl_ep_combine_impl(handle, tokens, out_tokens, topk_weights,
+        out_topk_weights, true, NCCL_EP_COMB_QUANT_MXFP8);
 }
 
 } // namespace c10d::nccl_ep
@@ -1139,6 +1263,34 @@ void nccl_ep_set_pre_destroy_hook_for_testing(std::function<void()>) {
 
 std::shared_ptr<NcclEpCommBorrowForTesting> nccl_ep_borrow_comm_for_testing(
     const c10::intrusive_ptr<::c10d::ProcessGroup>&) {
+    not_supported();
+}
+
+void nccl_ep_dispatch_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&,
+    std::optional<at::Tensor>, std::optional<at::Tensor>) {
+    not_supported();
+}
+
+void nccl_ep_dispatch_backward_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>&,
+    const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&) {
+    not_supported();
+}
+
+void nccl_ep_combine_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>&,
+    const at::Tensor&, at::Tensor&) {
+    not_supported();
+}
+
+void nccl_ep_combine_backward_quantized(
+    const c10::intrusive_ptr<NcclEpHandle>&,
+    const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&) {
     not_supported();
 }
 
