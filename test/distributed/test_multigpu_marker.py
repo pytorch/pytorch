@@ -33,7 +33,6 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import IS_SANDCASTLE, run_tests, TestCase
 
-
 # The marker resolver lives in test/conftest.py. Make it importable whether this
 # file is run under pytest (test/ already on sys.path) or directly.
 _TEST_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -104,11 +103,14 @@ class TestMultiGpuMarker(TestCase):
         self.assertEqual(_resolve_gpu_requirement(item), 4)
 
     def test_real_fully_shard_2d_training(self):
+        # instantiate_device_type_tests consumes TestFullyShard2DTraining from
+        # the module scope; the file preserves the pre-instantiation class so
+        # the resolver can still be checked against its real decorator stamps.
         from distributed._composable.test_composability.test_2d_composability import (
-            TestFullyShard2DTraining,
+            _TestFullyShard2DTrainingStamps,
         )
 
-        item = _fake_item(TestFullyShard2DTraining.test_train_parity_2d_mlp)
+        item = _fake_item(_TestFullyShard2DTrainingStamps.test_train_parity_2d_mlp)
         self.assertEqual(_resolve_gpu_requirement(item), 4)
 
     def test_class_world_size_is_not_a_requirement(self):
