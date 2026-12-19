@@ -14925,6 +14925,46 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             )(x),
         )
 
+    def test_fullgraph_capture_cleans_up_globals(self):
+        from torch._dynamo.convert_frame import fullgraph_capture
+        from torch._dynamo.utils import dynamo_timed, get_metrics_context
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
+        before = {k for k in globals() if k.startswith(prefixes)}
+
+        def capture_and_run():
+            m = M()
+            x = torch.randn(2, 16)
+            expected = m(x)
+            mod_ref = weakref.ref(m)
+            weight_ref = weakref.ref(m.linear.weight)
+            with get_metrics_context(), dynamo_timed(""):
+                capture_output = fullgraph_capture(m, (x,))
+            # __compiled_fn_* is removed immediately; forward_callable binds it explicitly.
+            self.assertEqual(
+                {k for k in globals() if k.startswith("__compiled_fn")} - before,
+                set(),
+            )
+            self.assertEqual(capture_output.forward_callable()(m, x), expected)
+            return mod_ref, weight_ref
+
+        mod_ref, weight_ref = capture_and_run()
+        gc.collect()
+        self.assertIsNone(mod_ref())
+        self.assertIsNone(weight_ref())
+        self.assertEqual(
+            {k for k in globals() if k.startswith(prefixes)} - before,
+            set(),
+        )
+
     def test_torch_guards_stack_frame_register_inlining_deep(self):
         x = torch.tensor([0.5, 0.5])
         y = torch.tensor([0.75, 0.75, 0.75, 0.75])

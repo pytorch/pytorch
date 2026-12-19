@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import enum
 import functools
+import gc
 import logging
 import math
 import operator
@@ -19253,6 +19254,85 @@ def forward(self, q, k, v):
         x = torch.randn(1, 3200)
         ep = export(model, (x,))
         self.assertEqual(ep.module()(x), model(x))
+
+    def test_strict_export_releases_module_and_globals(self):
+        import torch._dynamo.functional_export as fe
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
+        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
+        before_globals = {k for k in globals() if k.startswith(prefixes)}
+
+        def export_once():
+            m = M()
+            x = torch.randn(2, 16)
+            expected = m(x)
+            mod_ref = weakref.ref(m)
+            weight_ref = weakref.ref(m.linear.weight)
+            ep = export(m, (x,), strict=True)
+            self.assertEqual(ep.module()(x), expected)
+            return mod_ref, weight_ref
+
+        for _ in range(2):
+            mod_ref, weight_ref = export_once()
+            gc.collect()
+            self.assertIsNone(mod_ref())
+            self.assertIsNone(weight_ref())
+            self.assertEqual(
+                {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
+                set(),
+            )
+            self.assertEqual(
+                {k for k in globals() if k.startswith(prefixes)} - before_globals,
+                set(),
+            )
+
+    def test_strict_export_failure_releases_globals(self):
+        import torch._dynamo.functional_export as fe
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                y = self.linear(x)
+                torch._dynamo.graph_break()
+                return y + 1
+
+        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
+        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
+        before_globals = {k for k in globals() if k.startswith(prefixes)}
+
+        def fail_once():
+            m = M()
+            mod_ref = weakref.ref(m)
+            weight_ref = weakref.ref(m.linear.weight)
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported, "graph_break"
+            ):
+                export(m, (torch.randn(2, 16),), strict=True)
+            return mod_ref, weight_ref
+
+        mod_ref, weight_ref = fail_once()
+        gc.collect()
+        self.assertIsNone(mod_ref())
+        self.assertIsNone(weight_ref())
+        self.assertEqual(
+            {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
+            set(),
+        )
+        self.assertEqual(
+            {k for k in globals() if k.startswith(prefixes)} - before_globals,
+            set(),
+        )
 
 
 @instantiate_parametrized_tests

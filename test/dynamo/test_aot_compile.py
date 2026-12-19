@@ -7247,7 +7247,7 @@ from user code:
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
         self._hide_leaked_dynamo_globals()
-        # The capture's own hook never reaches CleanupManager on this path, so
+        # _hide_leaked_dynamo_globals disowned the capture's hook above, so
         # stand in for a live compile that installed the key.
         hook = CleanupHook.create(globals(), key, _UNNAMED_SCOPE_NS)
         reloaded = AOTCompiledModel.deserialize(UnnamedScopeModule(), data)
@@ -9753,9 +9753,8 @@ from user code:
             # time and strip the name from whoever owns it by then.
             torch._dynamo.reset()
             for name in [k for k in list(g) if k.startswith("__builtins_dict__")]:
-                # Disown before deleting, as the other deleting sites here do:
-                # a capture takes ownership of the name even when, as with
-                # aot_compile, it registers no hook that could fire.
+                # Disown before deleting so any lingering hook cannot later pop
+                # a replacement binding installed under the same name.
                 CleanupHook.disown(g, name)
                 del g[name]
             before = set(CleanupManager.instance.values)
@@ -9765,20 +9764,21 @@ from user code:
                 result = action()
             return result, set(CleanupManager.instance.values) - before
 
-        # aot_compile registers no hook with CleanupManager, so this capture's
-        # ownership of the name can only ever be superseded, never fired.
         compiled_fn, capture_entries = with_a_fresh_counter(
             lambda: torch.compile(
                 target, fullgraph=True, backend="eager", options=options
             ).aot_compile(((x,), {}))
         )
-        self.assertEqual(capture_entries, set())
+        self.assertTrue(capture_entries)
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         kept = [str(guard) for guard in guards_state.output_graph.guards]
         self.assertEqual(any(builtins_key in k for k in kept), guard_reads_builtins)
         compiled_fn.save_compiled_function(self.path())
         del compiled_fn
+        for idx in capture_entries:
+            if idx in CleanupManager.instance.values:
+                CleanupManager.instance._remove_id(idx)
 
         def compile_live():
             live = torch.compile(target, fullgraph=True, backend="eager")
