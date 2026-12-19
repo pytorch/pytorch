@@ -1234,6 +1234,7 @@ def sample_inputs_mm(op_info, device, dtype, requires_grad, **kwargs):
 
 
 def sample_inputs_addmm(op_info, device, dtype, requires_grad, **kwargs):
+    has_explicit_scalars = 'alpha' in kwargs or 'beta' in kwargs
     alpha_val = kwargs.get('alpha', 2 + 3j if dtype.is_complex else 0.6 if dtype.is_floating_point else 2)
     beta_val = kwargs.get('beta', 1 + 2j if dtype.is_complex else 0.2 if dtype.is_floating_point else 3)
     tests_list = [
@@ -1275,6 +1276,25 @@ def sample_inputs_addmm(op_info, device, dtype, requires_grad, **kwargs):
         yield SampleInput(make_arg(S, M), make_arg(S, 0), make_arg(0, M), **kwargs)
         # empty matmul with broadcastable input
         yield SampleInput(make_arg(M), make_arg(S, 0), make_arg(0, M), **kwargs).with_metadata(broadcasts_input=True)
+
+        # Cover distinct alpha/beta combinations (including beta=0, beta=1, alpha=1,
+        # and a second non-unit pair on the same shape to exercise runtime scalar reuse).
+        if not has_explicit_scalars:
+            shape = (3, 3)
+            for beta_extra, alpha_extra in [
+                (0.0, 1.0),
+                (0.0, 0.5),
+                (1.0, 0.5),
+                (0.5, 1.0),
+                (0.75, -0.5),
+            ]:
+                yield SampleInput(
+                    make_arg(shape),
+                    make_arg(shape),
+                    make_arg(shape),
+                    alpha=alpha_extra,
+                    beta=beta_extra,
+                ).with_metadata(broadcasts_input=False)
 
 def sample_inputs_sparse_sampled_addmm(op_info, device, dtype, requires_grad, **kwargs):
     alpha = 2 + 3j if dtype.is_complex else 0.6
@@ -1451,6 +1471,21 @@ def sample_inputs_addbmm(op_info, device, dtype, requires_grad, **kwargs):
         yield SampleInput(input, args=(make_arg(batch1_shape), make_arg(batch2_shape)),
                           kwargs=dict(beta=beta, alpha=alpha), broadcasts_input=is_broadcasting)
 
+    if dtype.is_floating_point:
+        for beta_extra, alpha_extra in [
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (1.0, 0.5),
+            (0.5, 1.0),
+            (0.75, -0.5),
+        ]:
+            yield SampleInput(
+                make_arg((S, M)),
+                args=(make_arg((S, S, S)), make_arg((S, S, M))),
+                kwargs=dict(beta=beta_extra, alpha=alpha_extra),
+                broadcasts_input=False,
+            )
+
 def sample_inputs_addcmul_addcdiv(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     test_cases = [(((S, S), (S, S), (S, S)), False),
@@ -1566,6 +1601,22 @@ def sample_inputs_baddbmm(op_info, device, dtype, requires_grad, **kwargs):
             beta=beta * (1 + 2j),
             alpha=alpha * (2 + 3j),
         )
+
+    if dtype.is_floating_point:
+        for beta_extra, alpha_extra in [
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (1.0, 0.5),
+            (0.5, 1.0),
+            (0.75, -0.5),
+        ]:
+            yield SampleInput(
+                make_arg((S, S, M)),
+                make_arg((S, S, S)),
+                make_arg((S, S, M)),
+                beta=beta_extra,
+                alpha=alpha_extra,
+            ).with_metadata(broadcasts_input=False)
 
 # TODO: add reduction kwargs
 def sample_inputs_multilabel_soft_margin_loss(op_info, device, dtype, requires_grad, **kwargs):
